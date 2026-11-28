@@ -2271,6 +2271,18 @@ form, as several compute programs. The runtime runs them in order, round after r
   line) and crashed in the title (`+0x22bfc0`, null read after failed allocations), as the run
   before the split did at frame ~2890. 24ea had not been dispatched yet: 6 of 31 parts were
   made.
+* **Second run (18:09), after `americas --prebuild 24ea...` (9 min, peak 4.8 GB) and
+  `--prebuild wanted` (253 compute programs, 3 min): 24ea runs.**
+  - Its 31 parts were loaded in 125 ms.
+  - Each dispatch: 3,600 x 1 x 1 groups, 80 MiB of scratch (128 MiB buffer).
+  - The first ran 1 of its 256 rounds (no thread went back to an earlier part), so the budget
+    dropped to 8, and later dispatches never used up their rounds.
+  - No device loss, no crash.
+  - The run reached its 900 s timeout at frame ~2,920 (commit 16.5 GB) and was still loading
+    when it ended: 112,000 DirectStorage requests, 7.8 GB. The furthest before was a stall at
+    80,000.
+  - Not checked: whether 24ea's results are right (nothing on screen yet tells), and its GPU
+    time.
 * Tests: `AM_SPLIT=<n> am_tests translate_` runs every translator test split (2, 4, 1000 → up to
   15 parts), with predicated rounds as the runtime does them. All 29 pass.
   `AM_DXIL_LLVM_PASSES` now also applies to `dxil_compile_file` (hand-edited HLSL experiments).
