@@ -2251,9 +2251,26 @@ form, as several compute programs. The runtime runs them in order, round after r
   8), or 256 again when a dispatch used every round it had (logged: threads may be left
   unfinished). `AMERICAS_SPLIT_ROUNDS` fixes the budget, and `AMERICAS_SPLIT_SCRATCH_MB` caps
   the scratch (2048).
-* **Prebuild.** The pipeline library gets the parts from `d3d12x_prebuild_compute_pipelines`
-  (`tools\step3\prebuild-24ea-ours.ps1`), which now builds a program's parts when it has a
-  `.split`.
+* **Prebuild in americas.exe: AMD's driver caches compiled code per executable.** The pipeline
+  library (`cache\d3d12\host-pipelines.bin`, 175 KiB) holds only references on AMD. Parts
+  prebuilt by `am_tests_drv.exe` were compiled again in the game run (part 4: 0 s in the
+  prebuild, 128 s in the game); parts the game built load in 0 s in a later `americas.exe`.
+  - `americas --prebuild <markers>|wanted|large` builds compute pipelines in americas.exe and
+    ends without running the title (log `logs\prebuild.log`). A program's parts are built when
+    it has a `.split`. `wanted` = the programs runs waited for (`wanted-first.txt`), compute
+    only; `large` = every compute program over 256 KiB.
+  - `tools\step3\prebuild-americas.ps1 -What <...> -StopGB 16` runs it under a memory cap. A
+    program the cap ends it on goes to `cache\d3d12\prebuild-skip.txt`, and the build starts
+    again. Summary: `cache\shaders\bench\prebuild-americas.txt`.
+  - The test `d3d12x_prebuild_compute_pipelines` calls the same function
+    (`prebuild_compute_pipelines`, host_pipeline.cpp); it only serves the test executable's own
+    driver cache.
+* **First game run with the split (17:39):** 24ea's parts were built in the run (part 0
+  43 s, parts 3 and 4 about 2 minutes each), next to the loading's other large compute
+  programs. At frame ~3215 the run passed its 24 GB cap (commit 17.4 GB at the last memory
+  line) and crashed in the title (`+0x22bfc0`, null read after failed allocations), as the run
+  before the split did at frame ~2890. 24ea had not been dispatched yet: 6 of 31 parts were
+  made.
 * Tests: `AM_SPLIT=<n> am_tests translate_` runs every translator test split (2, 4, 1000 → up to
   15 parts), with predicated rounds as the runtime does them. All 29 pass.
   `AM_DXIL_LLVM_PASSES` now also applies to `dxil_compile_file` (hand-edited HLSL experiments).

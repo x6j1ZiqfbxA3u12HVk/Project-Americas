@@ -56,6 +56,12 @@ struct SplitProgram {
   bool described = false;  // a .split is there (used or not: the whole program is then not built)
 };
 bool load_precompiled_split(const std::string& marker, SplitProgram& out);
+// Builds compute pipelines before a run, in this process (AMD's driver keeps what it compiles
+// in a cache of the executable's own: built by another program, a game run compiles them
+// again): each named program, as the runtime makes it (its parts when it has a .split), into the
+// pipeline library under `cache`, one at a time. `markers`: comma-separated, or "large" for
+// every compute program in rt<N> over 256 KiB of DXIL. Returns how many failed.
+int prebuild_compute_pipelines(const std::string& markers, const std::wstring& cache);
 // A program a draw or dispatch waited for: listed in rt<N>\wanted-first.txt, which the next
 // `am-shaders precompile` compiles before everything else.
 void note_wanted(const std::string& marker);

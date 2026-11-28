@@ -3,12 +3,15 @@
 //   americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]
 //            [--allow-missing-cpu-features] [--console auto|series_s|series_x]
 //            [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]
-//            [-- <title arguments>]
+//            [--prebuild <markers>|wanted|large] [-- <title arguments>]
 //
 // --memory-limit caps the process's committed memory (a job object, which counts private memory;
 // the physical page pool holds itself to the same cap); --timeout ends the run after that many
 // seconds, report written. Both are for unattended test runs. --console overrides americas.ini.
 // --no-shader-service: do not start `am-shaders serve` (americas.ini shader_service = off).
+// --prebuild builds compute pipelines into the cache and ends, the title not run (AMD's driver
+// caches what it compiles per executable: only builds in this process serve game runs); its
+// log is prebuild.log. See d3d12x/host.h, prebuild_compute_pipelines.
 //
 // Without --title it runs the executable MicrosoftGame.Config names in game_dir (americas.ini).
 
@@ -21,6 +24,7 @@
 #include "core/text.h"
 #include "host/system.h"
 #include "runtime/console.h"
+#include "runtime/d3d12x/host.h"
 #include "runtime/files/console_paths.h"
 #include "runtime/hle/registry.h"
 #include "runtime/launcher_api.h"
@@ -45,7 +49,7 @@ int usage() {
                "usage: americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]\n"
                "                [--allow-missing-cpu-features] [--console auto|series_s|series_x]\n"
                "                [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]\n"
-               "                [-- <title arguments>]\n");
+               "                [--prebuild <markers>|wanted|large] [-- <title arguments>]\n");
   return 2;
 }
 
@@ -88,6 +92,7 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
 
   rt::RunOptions options;
   uint64_t memory_limit_mib = 0, timeout_s = 0;
+  std::string prebuild;
   std::string console_setting = config.console;
   bool shader_service = config.shader_service;
   options.logs_dir = config.logs_dir();
@@ -101,6 +106,8 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
       console_setting = narrow(info->argv[++i]);
     } else if (a == L"--force-relocation") {
       options.force_relocation = true;
+    } else if (a == L"--prebuild" && i + 1 < info->argc) {
+      prebuild = narrow(info->argv[++i]);
     } else if (a == L"--no-shader-service") {
       shader_service = false;
     } else if (a == L"--allow-missing-cpu-features") {
@@ -121,6 +128,11 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
     } else {
       return usage();
     }
+  }
+  if (!prebuild.empty()) {
+    rt::log_open(options.logs_dir / L"prebuild.log");
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    return rt::d3d12x::prebuild_compute_pipelines(prebuild, options.cache_dir.wstring()) ? 1 : 0;
   }
   if (options.title.empty()) {
     if (config.game_dir.empty()) {

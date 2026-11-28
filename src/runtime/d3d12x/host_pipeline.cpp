@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -147,6 +148,113 @@ bool load_precompiled_split(const std::string& marker, SplitProgram& out) {
     out.parts.push_back(std::move(code));
   }
   return true;
+}
+
+int prebuild_compute_pipelines(const std::string& markers, const std::wstring& cache) {
+  if (!present::host_gpu()) {
+    logf("prebuild: no host GPU");
+    return 1;
+  }
+  ID3D12RootSignature* root = translated_root_signature();
+  ID3D12RootSignature* split_root = translated_split_root_signature();
+  if (!root || !split_root) {
+    logf("prebuild: no translated root signatures");
+    return 1;
+  }
+  set_pipeline_cache_dir(cache);
+  const std::filesystem::path dir = std::filesystem::path(cache) / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
+  const auto read = [](const std::filesystem::path& f) {
+    std::ifstream in(f, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  // A compute program's DXIL: its DXIL part's program version names the stage (5: compute).
+  const auto compute = [](const std::vector<uint8_t>& dxil) {
+    std::string error;
+    const auto c = shader::parse_container(dxil, error);
+    const shader::Part* part = c ? c->find("DXIL") : nullptr;
+    if (!part || part->data.size() < 4) return false;
+    uint32_t version = 0;
+    std::memcpy(&version, part->data.data(), 4);
+    return (version >> 16) == 5;
+  };
+  std::vector<std::string> list;
+  if (markers == "wanted") {
+    // The programs runs waited for, in their order (each once).
+    std::set<std::string> seen;
+    std::ifstream in(dir / "wanted-first.txt");
+    for (std::string m; in >> m;) {
+      if (seen.insert(m).second) list.push_back(m);
+    }
+  } else if (markers == "large") {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+      const std::string name = e.path().filename().string();
+      if (e.path().extension() != ".dxil" || name.find(".part") != std::string::npos || e.file_size(ec) <= (256u << 10)) continue;
+      list.push_back(e.path().stem().string());
+    }
+    std::sort(list.begin(), list.end());
+  } else {
+    for (size_t at = 0; at < markers.size();) {
+      const size_t comma = std::min(markers.find(',', at), markers.size());
+      if (comma > at) list.push_back(markers.substr(at, comma - at));
+      at = comma + 1;
+    }
+  }
+  // Programs a prebuild was ended on (the caller's memory cap): skipped.
+  std::set<std::string> skip;
+  {
+    std::ifstream in(std::filesystem::path(cache) / "d3d12" / "prebuild-skip.txt");
+    for (std::string m; in >> m;) skip.insert(m);
+  }
+  logf("prebuild: %zu programs (%zu on the skip list)", list.size(), skip.size());
+  int failed = 0;
+  const auto build = [&](const std::string& what, ID3D12RootSignature* rs, const std::vector<uint8_t>& code) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = rs;
+    d.CS = {code.data(), code.size()};
+    const ULONGLONG t0 = GetTickCount64();
+    logf("prebuild: building %s", what.c_str());  // the program a cap ended the prebuild on
+    ID3D12PipelineState* pso = cached_compute_pipeline(d);
+    logf("prebuild: %s (%zu KiB of DXIL): %s in %.0f s", what.c_str(), code.size() >> 10, pso ? "built (or found)" : "FAILED",
+         (GetTickCount64() - t0) / 1000.0);
+    if (!pso) {
+      ++failed;
+      return false;
+    }
+    save_pipeline_cache();
+    pso->Release();
+    return true;
+  };
+  for (const std::string& m : list) {
+    if (skip.count(m)) continue;
+    // A program installed in parts: each part, as make_host_split makes them.
+    if (std::ifstream desc(dir / (m + ".split")); desc) {
+      std::string word;
+      uint32_t parts = 0;
+      while (desc >> word) {
+        if (word == "parts") desc >> parts;
+      }
+      for (uint32_t i = 0; i < parts; ++i) {
+        const std::vector<uint8_t> code = read(dir / (m + ".part" + std::to_string(i) + ".dxil"));
+        if (code.empty()) {
+          logf("prebuild: %s lacks part %u", m.c_str(), i);
+          ++failed;
+          break;
+        }
+        if (!build(m + " part " + std::to_string(i), split_root, code)) break;
+      }
+      continue;
+    }
+    const std::vector<uint8_t> code = read(dir / (m + ".dxil"));
+    if (code.empty()) {
+      logf("prebuild: %s: no DXIL", m.c_str());
+      continue;
+    }
+    if (!compute(code)) continue;  // a graphics program ("large")
+    build(m, root, code);
+  }
+  logf("prebuild: done, %d failed", failed);
+  return failed;
 }
 
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what) {

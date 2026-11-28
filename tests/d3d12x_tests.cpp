@@ -671,66 +671,7 @@ TEST_CASE(d3d12x_prebuild_compute_pipelines) {
   }
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (!rt::present::host_gpu()) return;
-  ID3D12RootSignature* root = translated_root_signature();
-  CHECK(root != nullptr);
-  if (!root) return;
-  set_pipeline_cache_dir(cache);
-  const std::filesystem::path dxil_dir = std::filesystem::path(cache) / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
-  std::string list = markers;
-  for (size_t at = 0; at < list.size();) {
-    const size_t comma = std::min(list.find(',', at), list.size());
-    const std::string m = list.substr(at, comma - at);
-    at = comma + 1;
-    if (m.empty()) continue;
-    // A program installed in parts (<marker>.split, host.h): each part, with the split root
-    // signature, as the runtime makes them.
-    if (std::ifstream desc(dxil_dir / (m + ".split")); desc) {
-      std::string word;
-      uint32_t parts = 0;
-      while (desc >> word) {
-        if (word == "parts") desc >> parts;
-      }
-      ID3D12RootSignature* split_root = translated_split_root_signature();
-      CHECK(split_root != nullptr);
-      for (uint32_t i = 0; i < parts && split_root; ++i) {
-        std::ifstream pin(dxil_dir / (m + ".part" + std::to_string(i) + ".dxil"), std::ios::binary);
-        std::vector<uint8_t> code((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
-        if (code.empty()) {
-          std::printf("    %s: no part %u\n", m.c_str(), i);
-          break;
-        }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-        d.pRootSignature = split_root;
-        d.CS = {code.data(), code.size()};
-        const ULONGLONG t0 = GetTickCount64();
-        ID3D12PipelineState* pso = cached_compute_pipeline(d);
-        std::printf("    %s part %u: %zu KiB of DXIL: %s in %.0f s\n", m.substr(0, 16).c_str(), i, code.size() >> 10,
-                    pso ? "built (or found)" : "FAILED", (GetTickCount64() - t0) / 1000.0);
-        CHECK(pso != nullptr);
-        if (!pso) break;
-        save_pipeline_cache();
-        pso->Release();
-      }
-      continue;
-    }
-    std::ifstream in(dxil_dir / (m + ".dxil"), std::ios::binary);
-    std::vector<uint8_t> code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (code.empty()) {
-      std::printf("    %s: no DXIL\n", m.c_str());
-      continue;
-    }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-    d.pRootSignature = root;
-    d.CS = {code.data(), code.size()};
-    const ULONGLONG t0 = GetTickCount64();
-    std::printf("    %s: %zu KiB of DXIL: building...\n", m.substr(0, 16).c_str(), code.size() >> 10);
-    ID3D12PipelineState* pso = cached_compute_pipeline(d);
-    std::printf("    %s: %s in %.0f s\n", m.substr(0, 16).c_str(), pso ? "built (or found)" : "FAILED", (GetTickCount64() - t0) / 1000.0);
-    if (pso) {
-      save_pipeline_cache();
-      pso->Release();
-    }
-  }
+  CHECK(rt::d3d12x::prebuild_compute_pipelines(markers, std::filesystem::path(cache).wstring()) == 0);
 }
 
 TEST_CASE(d3d12x_driver_pipeline_memory) {
