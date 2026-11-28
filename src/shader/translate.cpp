@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <set>
 #include <string_view>
@@ -3913,6 +3916,119 @@ bool mask_kinds(std::span<const uint32_t> code, const rd::ProgramScan& scan, con
   return true;
 }
 
+// Which SGPRs (and SCC, bit 128) may differ between lanes where each block starts, with lanes
+// as threads: lane masks (and EXEC), what a mask operation computes (SCC included), what a
+// vector instruction writes but readlane's, and what is computed from any of these. A mask
+// a scalar instruction reads as a number is read whole (Ctx::src): the same in every lane.
+// Without lanes as threads every SGPR is the wave's. Split mode restores the others with
+// WaveReadLaneFirst: loaded from a thread's record, AMD's compiler would take every one, and
+// every branch on one, as divergent.
+using LaneBits = std::bitset<129>;
+std::unordered_map<uint32_t, LaneBits> lane_varying(std::span<const uint32_t> code, const rd::ProgramScan& scan,
+                                                    const std::vector<CfgBlock>& blocks, bool wave64, bool lane,
+                                                    const std::unordered_map<uint32_t, MaskKinds>& kinds_at) {
+  std::unordered_map<uint32_t, LaneBits> out;
+  if (!lane) {
+    for (const CfgBlock& b : blocks) out[b.start] = LaneBits{};
+    return out;
+  }
+  using E = rd::Encoding;
+  using T = rd::OperandType;
+  std::unordered_map<uint32_t, size_t> index, first;  // a block's start: its index, its first instruction
+  for (size_t b = 0; b < blocks.size(); ++b) index[blocks[b].start] = b;
+  for (size_t k = 0; k < scan.starts.size(); ++k) {
+    if (index.count(scan.starts[k])) first[scan.starts[k]] = k;
+  }
+  const auto step = [&](const rd::Instruction& insn, MaskKinds& k, LaneBits& var) {
+    const MaskKinds before = k;
+    const MaskStep st = mask_step(insn, wave64, k);
+    const rd::InstructionInfo& info = *insn.info;
+    const E e = insn.encoding;
+    const bool valu = e == E::Vop1 || e == E::Vop2 || e == E::Vopc || e == E::Vop3 || e == E::Vop3p || e == E::Vintrp;
+    const std::string_view name = info.name;
+    bool v = st.mask_op || (valu && name != "v_readlane_b32" && name != "v_readfirstlane_b32");
+    for (int i = 0; i < info.operand_count && !v; ++i) {
+      const rd::OperandInfo& op = info.operands[i];
+      if (op.flags & rd::kOut) continue;
+      if (op.type == T::OPR_SSRC_SPECIAL_SCC) {
+        v = var[128];
+        continue;
+      }
+      if (!sgpr_operand(op.type)) continue;
+      uint32_t reg;
+      if (op.field == Field::Implicit) {
+        if (op.type == T::OPR_VCC) reg = 106;
+        else if (op.type == T::OPR_EXEC || op.type == T::OPR_SDST_EXEC) reg = 126;
+        else continue;
+      } else {
+        reg = insn.field(op.field);
+        if (op.field == Field::SBASE) reg *= 2;
+        else if (op.field == Field::SRSRC || op.field == Field::SSAMP) reg *= 4;
+      }
+      if (reg >= 128) continue;
+      const uint32_t count = std::min<uint32_t>(std::max<uint32_t>(1, op.bits / 32), 128 - reg);
+      for (uint32_t d = reg; d < reg + count; ++d) {
+        if (before[d] & kMask) continue;  // read whole
+        v = v || var[d];
+      }
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> written;
+    sgpr_writes(insn, wave64, written);
+    for (const auto& [r, n] : written) {
+      for (uint32_t d = r; d < r + n && d < 128; ++d) var[d] = v || d == 126 || d == 127 || (k[d] & kMask);
+    }
+    for (int i = 0; i < info.operand_count; ++i) {
+      const rd::OperandInfo& op = info.operands[i];
+      if (op.type == T::OPR_SSRC_SPECIAL_SCC && (op.flags & rd::kOut)) var[128] = v;
+    }
+  };
+  std::vector<LaneBits> in(blocks.size());
+  std::vector<bool> seen(blocks.size(), false), queued(blocks.size(), false);
+  if (blocks.empty()) return out;
+  {
+    const auto it = kinds_at.find(blocks[0].start);
+    if (it != kinds_at.end()) {
+      for (uint32_t r = 0; r < 128; ++r) in[0][r] = (it->second[r] & kMask) != 0;
+    }
+    in[0][126] = true;
+    if (wave64) in[0][127] = true;
+  }
+  seen[0] = queued[0] = true;
+  std::vector<size_t> work{0};
+  rd::Instruction insn;
+  while (!work.empty()) {
+    const size_t b = work.back();
+    work.pop_back();
+    queued[b] = false;
+    LaneBits var = in[b];
+    MaskKinds k{};
+    if (const auto it = kinds_at.find(blocks[b].start); it != kinds_at.end()) k = it->second;
+    const uint32_t end = b + 1 < blocks.size() ? blocks[b + 1].start : UINT32_MAX;
+    for (size_t i = first[blocks[b].start]; i < scan.starts.size() && scan.starts[i] < end; ++i) {
+      if (rd::decode(code, scan.starts[i], insn) != rd::DecodeStatus::Ok || !insn.info) break;
+      step(insn, k, var);
+    }
+    const auto edge = [&](uint32_t to) {
+      const auto it = index.find(to);
+      if (it == index.end()) return;
+      const size_t s = it->second;
+      const LaneBits x = in[s] | var;
+      if (seen[s] && x == in[s]) return;
+      seen[s] = true;
+      in[s] = x;
+      if (!queued[s]) {
+        queued[s] = true;
+        work.push_back(s);
+      }
+    };
+    const CfgBlock& blk = blocks[b];
+    if (blk.end == CfgBlock::Fall || blk.end == CfgBlock::Cond) edge(blk.next);
+    if (blk.end == CfgBlock::Jump || blk.end == CfgBlock::Cond) edge(blk.target);
+  }
+  for (size_t b = 0; b < blocks.size(); ++b) out[blocks[b].start] = in[b];
+  return out;
+}
+
 // A vertex or pixel shader: its interface as HLSL structs, a body function holding the
 // register file, and an entry that calls it. The host runs the lanes at its own wave size: the
 // emulated EXEC covers the lanes the host wave has.
@@ -4036,6 +4152,501 @@ std::string runtime_prelude() {
   h += format_table();
   h += kBufferHelpers;
   return h;
+}
+
+// Split mode (TranslateInput::split_parts): the goto form's blocks in parts of about equal size,
+// runs of their reverse postorder cut where the fewest branches cross (so only loops' back
+// branches go to an earlier part: 24ea's console layout scatters its blocks, and runs of the
+// layout were entered at up to 580 blocks each), each part a compute program of its own,
+// put together from the whole program's text
+// (`h`, cut at the given points: the helpers, the entry's signature, the declarations, the
+// prologue up to the V# parameters, the end macro). A thread's record in the scratch buffer:
+// the block it runs next (kSplitDone: ended), SCC, the runaway count, s[128], v[nv]; after a
+// group's records, a copy of its LDS. A part loads the record of a thread whose next block is
+// one of its entries (others return at once), runs, and at a branch into another part (or the
+// program's end) stores it again.
+// Split mode: a block at least this many branches reach starts a part (split_program).
+constexpr uint32_t kSplitJoinCut = 48;
+
+// Split mode: the registers live where each block starts (bits 0-127 s, 128 on v), from the
+// blocks' HLSL: a register's token not followed by " = " reads it (macros reading registers, as
+// AM_ACT reads EXEC, from their #defines in `h`; one indexed by a value reads them all); a write
+// at the block's top level, in a statement with no condition, kills it; a typed V#'s parameters
+// (am_tb<R>) read s[R..R+3]. Out parameters only ever get the helpers' locals. An exit then
+// stores only what its target can read.
+using LiveBits = std::bitset<384>;
+std::vector<LiveBits> live_at_starts(const std::vector<CfgBlock>& blocks, const std::string& h, uint32_t nv) {
+  const auto ident = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; };
+  LiveBits all_s, all_v;
+  for (uint32_t r = 0; r < 128; ++r) all_s.set(r);
+  for (uint32_t r = 0; r < nv && 128 + r < 384; ++r) all_v.set(128 + r);
+  // A token at `at` ("s[N]" or "v[N]"): its bit (or all of its file, indexed by a value), and
+  // where it ends; false if not a register.
+  const auto token = [&](const std::string& t, size_t at, LiveBits& bits, bool& indexed, size_t& end) {
+    const char r = t[at];
+    if ((r != 's' && r != 'v') || at + 2 >= t.size() || t[at + 1] != '[' || (at > 0 && ident(t[at - 1]))) return false;
+    size_t q = at + 2;
+    uint32_t n = 0;
+    bool digits = false;
+    while (q < t.size() && std::isdigit(static_cast<unsigned char>(t[q]))) {
+      n = n * 10 + static_cast<uint32_t>(t[q++] - '0');
+      digits = true;
+    }
+    bits.reset();
+    indexed = !digits || q >= t.size() || t[q] != ']';
+    if (indexed) {
+      bits = r == 's' ? all_s : all_v;
+      end = at + 2;
+    } else {
+      if (r == 's' && n < 128) bits.set(n);
+      if (r == 'v' && n < nv && 128 + n < 384) bits.set(128 + n);
+      end = q + 1;
+    }
+    return true;
+  };
+  // Macros that read registers.
+  std::unordered_map<std::string, LiveBits> macros;
+  for (size_t at = h.find("#define "); at != std::string::npos; at = h.find("#define ", at + 1)) {
+    const size_t name_at = at + 8;
+    size_t name_end = name_at;
+    while (name_end < h.size() && ident(h[name_end])) ++name_end;
+    size_t line_end = h.find('\n', name_end);
+    while (line_end != std::string::npos && line_end > 0 && h[line_end - 1] == '\\') line_end = h.find('\n', line_end + 1);
+    if (line_end == std::string::npos) line_end = h.size();
+    LiveBits reads, b;
+    bool indexed;
+    size_t end;
+    for (size_t q = name_end; q < line_end; ++q) {
+      if (token(h, q, b, indexed, end)) reads |= b;
+    }
+    if (reads.any()) macros[h.substr(name_at, name_end - name_at)] = reads;
+  }
+  const size_t nb = blocks.size();
+  std::vector<LiveBits> uses(nb), kills(nb);
+  for (size_t i = 0; i < nb; ++i) {
+    const std::string& t = blocks[i].code;
+    std::vector<bool> scope_cond{false};
+    size_t stmt = 0;   // where the statement started
+    LiveBits pending;  // its writes: they kill at its end (its right side reads first)
+    const auto conditional_stmt = [&](size_t upto) {
+      const std::string_view st(t.data() + stmt, upto - stmt);
+      for (const char* k : {"if", "for", "while", "switch", "else", "case", "do"}) {
+        for (size_t f = st.find(k); f != std::string_view::npos; f = st.find(k, f + 1)) {
+          const size_t e = f + std::strlen(k);
+          if ((f == 0 || !ident(st[f - 1])) && (e >= st.size() || !ident(st[e]))) return true;
+        }
+      }
+      return st.find('?') != std::string_view::npos;
+    };
+    for (size_t at = 0; at < t.size(); ++at) {
+      const char ch = t[at];
+      if (ch == '{' || ch == '}' || ch == ';') {
+        kills[i] |= pending;
+        pending.reset();
+        if (ch == '{') scope_cond.push_back(scope_cond.back() || conditional_stmt(at));
+        if (ch == '}' && scope_cond.size() > 1) scope_cond.pop_back();
+        stmt = at + 1;
+        continue;
+      }
+      LiveBits b;
+      bool indexed = false;
+      size_t end = 0;
+      if (token(t, at, b, indexed, end)) {
+        size_t q = end;
+        while (q < t.size() && t[q] == ' ') ++q;
+        const bool write = !indexed && q + 1 < t.size() && t[q] == '=' && t[q + 1] != '=';
+        if (!write) {
+          uses[i] |= b & ~kills[i];
+        } else if (!scope_cond.back() && !conditional_stmt(at)) {
+          pending |= b;
+        }
+        at = end - 1;
+        continue;
+      }
+      if (ident(ch) && (at == 0 || !ident(t[at - 1]))) {
+        size_t e = at;
+        while (e < t.size() && ident(t[e])) ++e;
+        const std::string name = t.substr(at, e - at);
+        if (const auto m = macros.find(name); m != macros.end()) uses[i] |= m->second & ~kills[i];
+        // A typed V#'s parameters (am_tb<R>) are made again from s[R..R+3] where a part starts.
+        if (name.size() > 5 && name.compare(0, 5, "am_tb") == 0 && std::isdigit(static_cast<unsigned char>(name[5]))) {
+          const uint32_t r = static_cast<uint32_t>(std::strtoul(name.c_str() + 5, nullptr, 10));
+          for (uint32_t q = r; q < r + 4 && q < 128; ++q) {
+            if (!kills[i][q]) uses[i].set(q);
+          }
+        }
+        at = e - 1;
+      }
+    }
+    kills[i] |= pending;
+  }
+  std::unordered_map<uint32_t, size_t> index;
+  for (size_t i = 0; i < nb; ++i) index[blocks[i].start] = i;
+  std::vector<std::vector<size_t>> preds(nb);
+  std::vector<std::vector<size_t>> succs(nb);
+  for (size_t i = 0; i < nb; ++i) {
+    const CfgBlock& b = blocks[i];
+    const auto add = [&](uint32_t to) {
+      if (const auto it = index.find(to); it != index.end()) {
+        succs[i].push_back(it->second);
+        preds[it->second].push_back(i);
+      }
+    };
+    if (b.end == CfgBlock::Fall || b.end == CfgBlock::Cond) add(b.next);
+    if (b.end == CfgBlock::Jump || b.end == CfgBlock::Cond) add(b.target);
+  }
+  std::vector<LiveBits> in(nb);
+  std::vector<bool> queued(nb, true);
+  std::vector<size_t> work;
+  for (size_t i = nb; i-- > 0;) work.push_back(i);
+  while (!work.empty()) {
+    const size_t b = work.back();
+    work.pop_back();
+    queued[b] = false;
+    LiveBits out;
+    for (const size_t q : succs[b]) out |= in[q];
+    const LiveBits x = uses[b] | (out & ~kills[b]);
+    if (x == in[b]) continue;
+    in[b] = x;
+    for (const size_t q : preds[b]) {
+      if (!queued[q]) {
+        queued[q] = true;
+        work.push_back(q);
+      }
+    }
+  }
+  return in;
+}
+
+void split_program(const TranslateInput& in, const Ctx& c, const std::vector<CfgBlock>& blocks, Translation& tr, const std::string& h,
+                   uint32_t nv, uint32_t tpg, size_t at_head, size_t at_sig, size_t at_decls, size_t at_typed, size_t at_prologue,
+                   size_t at_end_macro, const std::unordered_map<uint32_t, LaneBits>& varying) {
+  const uint32_t k = std::min<uint32_t>(in.split_parts, static_cast<uint32_t>(blocks.size()));
+  if (k < 2) return;
+  // Reverse postorder from the first block (the fall-through first); blocks no branch reaches
+  // after it, in their order.
+  const size_t nb = blocks.size();
+  std::unordered_map<uint32_t, size_t> index;
+  for (size_t i = 0; i < nb; ++i) index[blocks[i].start] = i;
+  const auto succ = [&](size_t i, std::vector<size_t>& out) {
+    out.clear();
+    const CfgBlock& b = blocks[i];
+    const auto add = [&](uint32_t t) {
+      if (const auto it = index.find(t); it != index.end()) out.push_back(it->second);
+    };
+    if (b.end == CfgBlock::Fall || b.end == CfgBlock::Cond) add(b.next);
+    if (b.end == CfgBlock::Jump || b.end == CfgBlock::Cond) add(b.target);
+  };
+  std::vector<size_t> order;  // blocks in reverse postorder
+  {
+    std::vector<bool> seen(nb, false);
+    std::vector<size_t> post;
+    std::vector<std::pair<size_t, std::vector<size_t>>> stack;
+    std::vector<size_t> ss;
+    succ(0, ss);
+    std::reverse(ss.begin(), ss.end());  // popped from the back: the fall-through first
+    stack.emplace_back(0, ss);
+    seen[0] = true;
+    while (!stack.empty()) {
+      auto& [b, rest] = stack.back();
+      size_t next = nb;
+      while (!rest.empty() && next == nb) {
+        const size_t t = rest.back();
+        rest.pop_back();
+        if (!seen[t]) next = t;
+      }
+      if (next == nb) {
+        post.push_back(b);
+        stack.pop_back();
+        continue;
+      }
+      seen[next] = true;
+      succ(next, ss);
+      std::reverse(ss.begin(), ss.end());
+      stack.emplace_back(next, ss);
+    }
+    order.assign(post.rbegin(), post.rend());
+    for (size_t i = 0; i < nb; ++i) {
+      if (!seen[i]) order.push_back(i);
+    }
+  }
+  std::vector<size_t> rank(nb);
+  for (size_t r = 0; r < nb; ++r) rank[order[r]] = r;
+  // At each cut (before order[c]): the blocks branches over it reach, from before (forward) and
+  // from after (back), counted once each.
+  std::vector<int64_t> width(nb + 1, 0);
+  {
+    std::vector<size_t> earliest(nb, nb), latest(nb, nb);
+    std::vector<size_t> ss;
+    for (size_t r = 0; r < nb; ++r) {
+      succ(order[r], ss);
+      for (const size_t t : ss) {
+        const size_t q = rank[t];
+        if (r < q) earliest[q] = std::min(earliest[q], r);
+        else if (latest[q] == nb || latest[q] < r) latest[q] = r;
+      }
+    }
+    std::vector<int64_t> d(nb + 2, 0);
+    for (size_t q = 0; q < nb; ++q) {
+      if (earliest[q] != nb) ++d[earliest[q] + 1], --d[q + 1];  // forward: cuts in (u, q]
+      if (latest[q] != nb) ++d[q + 1], --d[latest[q] + 1];      // back: cuts in (q, u]
+    }
+    int64_t w = 0;
+    for (size_t cpos = 0; cpos <= nb; ++cpos) width[cpos] = (w += d[cpos]);
+  }
+  size_t total = 0;
+  std::vector<size_t> bytes_before(nb + 1, 0);  // bytes of code before each cut
+  for (size_t r = 0; r < nb; ++r) bytes_before[r + 1] = (total += blocks[order[r]].code.size() + 1);
+  // Cut j near j/k of the code: the narrowest cut within an eighth of a part's size of there (no
+  // cut there, as in small programs: the nearest).
+  std::vector<size_t> cuts{0};
+  for (uint32_t j = 1; j < k && cuts.back() + 1 < nb; ++j) {
+    const size_t goal = total * j / k, slack = total / (8 * k);
+    size_t best = nb, nearest = nb;
+    for (size_t cpos = cuts.back() + 1; cpos < nb; ++cpos) {
+      const size_t off = bytes_before[cpos] > goal ? bytes_before[cpos] - goal : goal - bytes_before[cpos];
+      if (nearest == nb || off < (bytes_before[nearest] > goal ? bytes_before[nearest] - goal : goal - bytes_before[nearest])) nearest = cpos;
+      if (bytes_before[cpos] + slack < goal) continue;
+      if (bytes_before[cpos] > goal + slack) break;
+      if (best == nb || width[cpos] < width[best]) best = cpos;
+    }
+    cuts.push_back(best != nb ? best : nearest);
+  }
+  // A block hundreds of branches reach (24ea: an unrolled loop over the lanes' values whose
+  // ~1,900 steps each branch to its end once no lane is left) starts a part: branches to it
+  // leave their parts each by an exit of its own, and AMD's compiler gets no such join (a part
+  // holding one took past 16 GB).
+  {
+    std::vector<uint32_t> preds(nb, 0);
+    std::vector<size_t> ss;
+    for (size_t i = 0; i < nb; ++i) {
+      succ(i, ss);
+      for (const size_t t : ss) ++preds[t];
+    }
+    for (size_t r = 1; r < nb; ++r) {
+      if (preds[order[r]] >= kSplitJoinCut) cuts.push_back(r);
+    }
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+  }
+  cuts.push_back(nb);
+  if (cuts.size() < 3) return;  // one part
+  std::vector<uint32_t> part(nb);
+  std::unordered_map<uint32_t, uint32_t> part_at;  // a block's start: its part
+  for (size_t j = 0; j + 1 < cuts.size(); ++j) {
+    for (size_t r = cuts[j]; r < cuts[j + 1]; ++r) part[order[r]] = static_cast<uint32_t>(j);
+  }
+  for (size_t i = 0; i < nb; ++i) part_at[blocks[i].start] = part[i];
+  const uint32_t parts = static_cast<uint32_t>(cuts.size() - 1);
+  const std::vector<LiveBits> live = live_at_starts(blocks, h, nv);
+  // Entries: blocks a branch from another part reaches, and the program's first block.
+  std::vector<std::set<uint32_t>> entries(parts);
+  entries[0].insert(blocks[0].start);
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const CfgBlock& b = blocks[i];
+    const auto edge = [&](uint32_t t) {
+      const auto it = part_at.find(t);
+      if (it != part_at.end() && it->second != part[i]) entries[it->second].insert(t);
+    };
+    if (b.end == CfgBlock::Fall || b.end == CfgBlock::Cond) edge(b.next);
+    if (b.end == CfgBlock::Jump || b.end == CfgBlock::Cond) edge(b.target);
+  }
+  const uint32_t rec = (12 + 512 + 4 * nv + 15) & ~15u;
+  const bool lds = c.uses_lds || in.lds_bytes;
+  const uint32_t lds_n = lds ? std::max<uint32_t>(in.lds_bytes / 4, 1) : 0;
+  const uint32_t group = (tpg * rec + 4 * lds_n + 15) & ~15u;
+  tr.split_record_bytes = rec;
+  tr.split_group_bytes = group;
+
+  const std::string head = h.substr(0, at_head), sig = h.substr(at_head, at_sig - at_head);
+  const std::string decls = h.substr(at_sig, at_decls - at_sig), start = h.substr(at_decls, at_typed - at_decls);
+  const std::string end_macro = h.substr(at_prologue, at_end_macro - at_prologue);
+  std::string typed_decl, typed_init;
+  for (const uint32_t r : c.typed_vs) {
+    typed_decl += "  AmTyped am_tb" + num(r) + ";\n";
+    typed_init += "  am_tb" + num(r) + " = am_typed(uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "]));\n";
+  }
+  const std::string bind =
+      "// Split mode: a thread's record between parts (u3); groups in x, groups in y, the round (b1).\n"
+      "RWByteAddressBuffer am_split : register(u3);\n"
+      "cbuffer am_split_cb : register(b1) { uint4 am_split_args; };\n";
+  // Moving the registers: s in fours, v in fours and the rest.
+  // (A store moves only the fours holding a register the part writes, when `sw`/`vw` say which.)
+  const auto move = [&](bool store, const std::vector<bool>* sw = nullptr, const std::vector<bool>* vw = nullptr,
+                        const LaneBits* uni = nullptr) {
+    std::string out;
+    const auto load = [&](uint32_t r, const char* lane) {
+      const std::string t = std::string("t.") + lane;
+      return uni && (*uni)[r] ? "WaveReadLaneFirst(" + t + ")" : t;
+    };
+    const auto any = [](const std::vector<bool>* w, uint32_t first, uint32_t n) {
+      if (!w) return true;
+      for (uint32_t q = first; q < first + n && q < w->size(); ++q) {
+        if ((*w)[q]) return true;
+      }
+      return false;
+    };
+    for (uint32_t i = 0; i < 128; i += 4) {
+      if (store && !any(sw, i, 4)) continue;
+      const std::string at = "am_rec + " + num(12 + 4 * i) + "u";
+      if (store) out += "  am_split.Store4(" + at + ", uint4(s[" + num(i) + "], s[" + num(i + 1) + "], s[" + num(i + 2) + "], s[" + num(i + 3) + "]));\n";
+      else out += "  { uint4 t = am_split.Load4(" + at + "); s[" + num(i) + "] = " + load(i, "x") + "; s[" + num(i + 1) + "] = " + load(i + 1, "y") +
+                  "; s[" + num(i + 2) + "] = " + load(i + 2, "z") + "; s[" + num(i + 3) + "] = " + load(i + 3, "w") + "; }\n";
+    }
+    static const char* const kSfx[] = {"", "", "2", "3", "4"};
+    static const char* const kLane[] = {"x", "y", "z", "w"};
+    for (uint32_t j = 0; j < nv; j += 4) {
+      const uint32_t n = std::min<uint32_t>(4, nv - j);
+      if (store && !any(vw, j, n)) continue;
+      const std::string at = "am_rec + " + num(524 + 4 * j) + "u";
+      if (store) {
+        std::string val = n == 1 ? "v[" + num(j) + "]" : "uint" + num(n) + "(";
+        for (uint32_t q = 0; n > 1 && q < n; ++q) val += (q ? ", " : "") + std::string("v[") + num(j + q) + "]";
+        if (n > 1) val += ")";
+        out += "  am_split.Store" + std::string(kSfx[n]) + "(" + at + ", " + val + ");\n";
+      } else if (n == 1) {
+        out += "  v[" + num(j) + "] = am_split.Load(" + at + ");\n";
+      } else {
+        out += "  { uint" + num(n) + " t = am_split.Load" + kSfx[n] + "(" + at + ");";
+        for (uint32_t q = 0; q < n; ++q) out += " v[" + num(j + q) + "] = t." + kLane[q] + ";";
+        out += " }\n";
+      }
+    }
+    return out;
+  };
+  const auto lds_copy = [&](bool store) {
+    std::string out;
+    for (uint32_t q = 0; q * tpg < lds_n; ++q) {
+      out += "  { uint i = am_flat + " + num(q * tpg) + "u; if (i < " + num(lds_n) + "u) " +
+             (store ? "am_split.Store(am_ldsb + i * 4u, am_lds[i]);" : "am_lds[i] = am_split.Load(am_ldsb + i * 4u);") + " }\n";
+    }
+    return out;
+  };
+  // A thread that ends only marks its record; one that goes on in another part stores its state
+  // at an exit of that branch's own (am_exit_<block>_<n>): an exit shared by the branches to a
+  // block joins them all (up to 591 in a part of 24ea) with a phi a register, which took AMD's
+  // compiler past 16 GB where private exits take 8.
+  const std::string done = "{ am_split.Store(am_rec, " + hex32(Translation::kSplitDone) + "); return; }";
+  const auto exit_code = [&](const std::string& label, uint32_t to, const std::vector<bool>* sw, const std::vector<bool>* vw, bool with_lds,
+                             bool next_round) {
+    std::string out = label + ":\n  am_split.Store3(am_rec, uint3(" + num(to) + "u, uint(scc), am_spins));\n" + move(true, sw, vw);
+    // An earlier part runs this thread again in the next round: its flag.
+    if (next_round) {
+      out += "  if (am_split_args.z + 1u < " + num(Translation::kSplitMaxRounds) + "u) am_split.Store2((am_split_args.z + 1u) * 8u, uint2(1u, 0u));\n";
+    }
+    if (with_lds) out += "  GroupMemoryBarrierWithGroupSync();\n" + lds_copy(true);
+    return out + "  return;\n";
+  };
+  // Parts whose code uses the LDS copy it in at entry and out at exits; the others leave the
+  // group's copy in the scratch buffer as it is.
+  std::vector<bool> part_lds(parts, false);
+  for (size_t i = 0; i < blocks.size() && lds; ++i) {
+    if (blocks[i].code.find("am_lds[") != std::string::npos) part_lds[part[i]] = true;
+  }
+
+  for (uint32_t p = 0; p < parts; ++p) {
+    std::string e = "  uint am_spins = 0u;\n";
+    e += "  uint am_g = am_gid.x + am_split_args.x * (am_gid.y + am_split_args.y * am_gid.z);\n";
+    e += "  uint am_rec = " + num(Translation::kSplitFlagsBytes) + "u + am_g * " + num(group) + "u + am_flat * " + num(rec) + "u;\n";
+    e += "  uint am_ldsb = " + num(Translation::kSplitFlagsBytes) + "u + am_g * " + num(group) + "u + " + num(tpg * rec) + "u;\n";
+    e += "  uint am_next = 0u;\n";
+    // Round 0 starts every thread in part 0, whose exits all go to later parts: no round flag is
+    // set before the later parts run, so one thread clears them here.
+    if (p == 0) {
+      e += "  if (am_split_args.z == 0u) {\n    if (am_g == 0u && am_flat == 0u) {\n      for (uint am_r = 1u; am_r < " +
+           num(Translation::kSplitMaxRounds) + "u; ++am_r) am_split.Store2(am_r * 8u, uint2(0u, 0u));\n    }\n" + start + typed_init +
+           "    goto am_block_" + num(blocks[0].start) + ";\n  }\n";
+    }
+    if (part_lds[p]) e += lds_copy(false) + "  GroupMemoryBarrierWithGroupSync();\n";
+    // Every lane of the wave runs the same blocks (the goto form's branches are the wave's), so
+    // the next block and the runaway count are the wave's, and so is every register the program
+    // holds alike in every lane where the part is entered (lane_varying): those alike at every
+    // entry are restored as the wave's here, those alike at some entries in those entries' cases.
+    LaneBits all;
+    all.set();
+    for (const uint32_t t : entries[p]) {
+      const auto it = varying.find(t);
+      all &= it != varying.end() ? ~it->second : LaneBits{};
+    }
+    e += "  am_next = WaveReadLaneFirst(am_split.Load(am_rec));\n  switch (am_next) {\n";
+    for (const uint32_t t : entries[p]) e += "    case " + num(t) + "u:\n";
+    e += "      break;\n    default:\n      return;\n  }\n";
+    e += std::string("  { uint3 t = am_split.Load3(am_rec); scc = ") + (all[128] ? "WaveReadLaneFirst(t.y)" : "t.y") +
+         " != 0u; am_spins = WaveReadLaneFirst(t.z); }\n" + move(false, nullptr, nullptr, &all) + typed_init;
+    e += "  switch (am_next) {\n";
+    for (const uint32_t t : entries[p]) {
+      const auto it = varying.find(t);
+      const LaneBits here = (it != varying.end() ? ~it->second : LaneBits{}) & ~all;
+      std::string fix;
+      for (uint32_t r = 0; r < 128; ++r) {
+        if (here[r]) fix += " s[" + num(r) + "] = WaveReadLaneFirst(s[" + num(r) + "]);";
+      }
+      if (here[128]) fix += " scc = WaveReadLaneFirst(uint(scc)) != 0u;";
+      e += "    case " + num(t) + "u:" + fix + " goto am_block_" + num(t) + ";\n";
+    }
+    e += "    default: return;\n  }\n";
+
+    std::string body;
+    // Each branch out of the part its own exit (am_exit_<block>_<n>): a shared one would join
+    // every branch to that block with a phi a register, the join AMD's compiler cannot take.
+    std::vector<std::pair<std::string, uint32_t>> exits;
+    const auto go = [&](uint32_t from, uint32_t to) -> std::string {
+      const auto it = part_at.find(to);
+      const bool here = it != part_at.end() && it->second == p;
+      // A branch back in reverse postorder (every loop has one) counts against the runaway limit.
+      const auto ti = index.find(to);
+      const bool back = ti != index.end() && rank[ti->second] <= rank[index.at(from)];
+      const std::string guard = back ? "if (++am_spins > AM_SPIN_LIMIT) " + done + " " : std::string();
+      if (here) return back ? "{ " + guard + "goto am_block_" + num(to) + "; }" : "goto am_block_" + num(to) + ";";
+      exits.emplace_back("am_exit_" + num(to) + "_" + num(static_cast<uint32_t>(exits.size())), to);
+      return "{ " + guard + "goto " + exits.back().first + "; }";
+    };
+    for (size_t r = cuts[p]; r < cuts[p + 1]; ++r) {
+      const CfgBlock& b = blocks[order[r]];
+      std::string code = b.code;
+      for (size_t at = code.find("return;"); at != std::string::npos; at = code.find("return;", at + done.size())) code.replace(at, 7, done);
+      body += "am_block_" + num(b.start) + ":\n" + code;
+      switch (b.end) {
+        case CfgBlock::Fall: body += "      " + go(b.start, b.next) + "\n"; break;
+        case CfgBlock::Jump: body += "      " + go(b.start, b.target) + "\n"; break;
+        case CfgBlock::Cond: body += "      if (" + b.cond + ") " + go(b.start, b.target) + "\n      " + go(b.start, b.next) + "\n"; break;
+        case CfgBlock::Stop: break;
+      }
+    }
+    // The registers this part writes (its code's `s[N] =` and `v[N] =`; a VGPR indexed by a value:
+    // all). Part 0 starts the program, which sets them all.
+    std::vector<bool> sw(128, p == 0), vw(nv, p == 0);
+    if (p != 0) {
+      if (body.find("v[min(") != std::string::npos) vw.assign(nv, true);
+      for (size_t at = 0; at + 3 < body.size(); ++at) {
+        const char r = body[at];
+        if ((r != 's' && r != 'v') || body[at + 1] != '[') continue;
+        if (at > 0 && (std::isalnum(static_cast<unsigned char>(body[at - 1])) || body[at - 1] == '_')) continue;
+        size_t q = at + 2;
+        uint32_t n = 0;
+        bool digits = false;
+        while (q < body.size() && std::isdigit(static_cast<unsigned char>(body[q]))) {
+          n = n * 10 + static_cast<uint32_t>(body[q++] - '0');
+          digits = true;
+        }
+        if (!digits || q + 3 >= body.size() || body[q] != ']' || body[q + 1] != ' ' || body[q + 2] != '=' || body[q + 3] == '=') continue;
+        if (r == 's' && n < 128) sw[n] = true;
+        if (r == 'v' && n < nv) vw[n] = true;
+      }
+    }
+    // An exit stores what the part writes and its target can read (live_at_starts).
+    std::string exit_blocks;
+    for (const auto& [label, to] : exits) {
+      std::vector<bool> ls = sw, lv = vw;
+      if (const auto it = index.find(to); it != index.end()) {
+        const LiveBits& l = live[it->second];
+        for (uint32_t r = 0; r < 128; ++r) ls[r] = ls[r] && l[r];
+        for (uint32_t r = 0; r < nv && 128 + r < 384; ++r) lv[r] = lv[r] && l[128 + r];
+      }
+      exit_blocks += exit_code(label, to, &ls, &lv, part_lds[p], part_at[to] < p);
+    }
+    tr.parts.push_back(head + bind + sig + decls + typed_decl + end_macro + e + merge_lane_guards(body) + exit_blocks + "}\n");
+  }
 }
 
 Translation translate(const TranslateInput& in, Binding binding) {
@@ -4348,10 +4959,14 @@ Translation translate(const TranslateInput& in, Binding binding) {
          "]) {\n";
     h += "  SetMeshOutputCounts(" + num(std::max<uint32_t>(in.ms_max_vertices, 1)) + ", " + num(std::max<uint32_t>(in.ms_max_primitives, 1)) + ");\n";
     h += "  if (am_flat < " + num(std::max<uint32_t>(in.ms_max_primitives, 1)) + "u) am_tris[am_flat] = uint3(0u, 0u, 0u);\n";
-  } else {
+  }
+  // Where the pieces of the text end, for split mode (which puts them together per part).
+  const size_t at_head = h.size();
+  if (!mesh) {
     h += "\n[numthreads(" + num(tx) + ", " + num(ty) + ", " + num(tz) + ")]\n[WaveSize(" + num(tr.wave_size) + ")]\n";
     h += "void main(uint3 am_tid : SV_GroupThreadID, uint3 am_gid : SV_GroupID, uint am_flat : SV_GroupIndex) {\n";
   }
+  const size_t at_sig = h.size();
   h += "  uint s[128];\n  uint v[" + num(nv) + "];\n" + (c.uses_movrel ? "  const uint am_nv = " + num(nv) + "u;\n" : std::string()) + " ";
   for (uint32_t i = 0; i < 128; ++i) h += " s[" + num(i) + "] = 0u;";
   h += "\n ";
@@ -4364,6 +4979,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   h += "  uint am_dpp = 0u;\n  bool am_dpp_on = true;\n";
   for (const uint32_t r : c.image_vars) h += "  AmImage am_im_" + num(r) + " = (AmImage)0;\n";
   for (const uint32_t r : c.sampler_vars) h += "  AmSampler am_sm_" + num(r) + " = (AmSampler)0;\n";
+  const size_t at_decls = h.size();
   if (mesh) {
     // Eight system SGPRs, then the user data from s8 (the runtime's root constants are the SGPRs
     // from s0, user data at s8 on: s0-s19 at b0, s20-s31 at b1): s3 bits 24-27 the wave's index
@@ -4391,9 +5007,11 @@ Translation translate(const TranslateInput& in, Binding binding) {
     if (tid_comps >= 2) h += "  v[2] = am_tid.z;\n";
   }
   h += initial_exec(c.wave64, c.lane, false);
+  const size_t at_typed = h.size();
   for (const uint32_t r : c.typed_vs) {
     h += "  AmTyped am_tb" + num(r) + " = am_typed(uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "]));\n";
   }
+  const size_t at_prologue = h.size();
   // At s_endpgm the tests' binding dumps the registers; the runtime's has nothing to do.
   if (binding == Binding::Runtime) {
     h += "#define AM_END() {}\n";
@@ -4406,6 +5024,11 @@ Translation translate(const TranslateInput& in, Binding binding) {
     for (uint32_t q = 0; q < 128; ++q) d += " am_dump.Store(" + num(kDumpSgprs + 4 * q) + "u, s[" + num(q) + "]);";
     d += " am_dump.Store(" + num(kDumpSgprs + 512) + "u, scc ? 1u : 0u); } }\n";
     h += d;
+  }
+  const size_t at_end_macro = h.size();
+  if (in.split_parts >= 2 && goto_form && !mesh && tx * ty * tz == tr.wave_size) {
+    split_program(in, c, blocks, tr, h, nv, tx * ty * tz, at_head, at_sig, at_decls, at_typed, at_prologue, at_end_macro,
+                  lane_varying(in.code, scan, blocks, c.wave64, c.lane, kinds_at));
   }
   body = merge_lane_guards(body);
   h += "  uint am_spins = 0u;\n";

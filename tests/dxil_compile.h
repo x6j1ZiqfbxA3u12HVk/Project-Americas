@@ -24,7 +24,23 @@ inline host::CompileResult assemble_module(shader::dxil::Module& m) {
     r.messages = error;
     return r;
   }
-  const std::vector<uint8_t> bc = shader::dxil::write_bitcode(m);
+  std::vector<uint8_t> bc = shader::dxil::write_bitcode(m);
+  // AM_DXIL_LLVM_PASSES="-pass ...": DXC's LLVM passes run on it first (as am-shaders does).
+  if (char text[1024] = {}; GetEnvironmentVariableA("AM_DXIL_LLVM_PASSES", text, sizeof text) && text[0]) {
+    std::vector<std::wstring> passes;
+    std::wstring w;
+    for (const char* q = text;; ++q) {
+      if (*q == ' ' || *q == 0) {
+        if (!w.empty()) passes.push_back(w);
+        w.clear();
+        if (*q == 0) break;
+      } else {
+        w += static_cast<wchar_t>(*q);
+      }
+    }
+    const host::CompileResult o = host::optimize_dxil(bc, passes);
+    if (o.ok) bc = o.dxil;
+  }
   // AM_DXIL_BC=<file>: the module's bitcode kept there (llvm-bcanalyzer -dump reads it).
   if (char path[512] = {}; GetEnvironmentVariableA("AM_DXIL_BC", path, sizeof path) && path[0]) {
     if (FILE* f = nullptr; fopen_s(&f, path, "wb") == 0 && f) {

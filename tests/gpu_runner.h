@@ -38,11 +38,23 @@ struct GpuRun {
   std::vector<uint32_t> dump;
   std::vector<uint32_t> bindings;               // read back: the miss list
   std::vector<std::vector<uint8_t>> textures;   // each texture's subresource 0, rows packed tight
+  uint32_t split_unfinished = 0;                // split mode: threads not done after the rounds
 };
 
-// `args` is the constant buffer (32 user SGPRs, then the memory's GPU base address).
+// Split mode (shader/translate.h): the parts' DXIL, a group's scratch bytes and a thread's record,
+// and how many rounds of the parts to run; a thread not done after them fails the run.
+struct SplitRun {
+  std::vector<std::vector<uint8_t>> parts;
+  uint32_t group_bytes = 0, record_bytes = 0, threads_per_group = 64;
+  uint32_t flags_bytes = 0;  // the round flags before the groups' blocks
+  uint32_t rounds = 256;
+};
+
+// `args` is the constant buffer (32 user SGPRs, then the memory's GPU base address). With `split`,
+// its parts run instead of `dxil`, round after round (the records at u3, b1: groups, 1, round).
 GpuRun run_compute(const std::vector<uint8_t>& dxil, uint32_t groups, const std::vector<uint32_t>& args,
-                   std::vector<uint32_t> memory, size_t dump_dwords, const ImageSetup* images = nullptr);
+                   std::vector<uint32_t> memory, size_t dump_dwords, const ImageSetup* images = nullptr,
+                   const SplitRun* split = nullptr);
 
 // One draw of a vertex and pixel shader pair with the tests' binding model (as run_compute),
 // into a width x height R8G8B8A8 target cleared to 0. `vertices` are floats, `stride` bytes

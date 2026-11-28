@@ -2196,3 +2196,64 @@ under the cap), mesh pipelines refused (0x80070057).
   build (a list; 24ea on it) so a game run gets past it and shows what comes next, results
   missing; (b) the GPU-driven split; (c) find which part of the second phase explodes (machine
   code generation: register allocation over one loop of 400 K instructions) and shrink that.
+
+## 24ea runs split: GPU-driven parts the driver can build (2026-11-28, evening)
+
+**Split mode** (`TranslateInput::split_parts`, `AM_SHADERS_SPLIT=<n>` with `AM_SHADERS_OURS=1`
+in `am-shaders translate --raw <dir>`): a compute program whose group is one wave, in the goto
+form, as several compute programs. The runtime runs them in order, round after round.
+* **State between parts.** Each thread's record sits in a scratch buffer (u3): the next block,
+  SCC, the runaway count, s[128] and v[]. The group's LDS follows its records, copied only by
+  parts whose code uses it. Root constants (b1) give groups x, groups y and the round. The
+  buffer starts with 256 round flags (8 bytes each): an exit to an earlier part sets the next
+  round's flag. Part 0 clears the flags in round 0.
+* **Wave-uniform restore** (`lane_varying`): a dataflow over the console code that finds which
+  SGPRs (and SCC) may differ between lanes at each block start. Those are lane masks, results of
+  mask operations, and vector writes other than readlane. Everything else is restored with
+  `WaveReadLaneFirst`, at the part's top if it is uniform at every entry, or in that entry's
+  switch case. The next block and the runaway count are always the wave's. Loaded per lane, the
+  driver took every branch on an SGPR as divergent.
+* **Where the cuts go.** Reverse postorder, cut at the narrowest point within an eighth of a
+  part's size of each goal. 24ea's console layout scatters its blocks: runs of the layout
+  crossed up to 580 branches, reverse postorder 20-140. A part also starts at every block 48 or
+  more branches reach (`kSplitJoinCut`).
+* **Private exits.** Each branch out of a part gets an exit of its own (`am_exit_<block>_<n>`:
+  store, return). 24ea's two giant joins are the ends of an unrolled loop over the lanes'
+  values: about 1,900 steps, each branching to the end once no lane is left. Even divided among
+  parts they joined 300-600 branches. A shared exit's phis for every register took the driver
+  past 16 GB within two minutes (also with only 10 entries). The same part with private exits
+  built in 125 s at 8.2 GB.
+* **Exits store only what their target reads** (`live_at_starts`: liveness over the blocks'
+  HLSL). A register token not followed by " = " reads it. Macros that read registers, such as
+  `AM_ACT` reading EXEC, are found from their `#define`s, and `am_tb<R>` reads s[R..R+3]. A
+  write kills only at the block's top level, outside any condition, at the end of its
+  statement. With every written register stored at every exit, all ~177 stayed live through a
+  part. 24ea's waterfall exits now store 3 values instead of ~45. Its DXIL went from 6.3 MB to
+  4.0 MB in all, and part 7 (past 16 GB before) builds.
+* **24ea in 16 → 31 parts** (15 forced cuts; 4.0 MB of DXIL in all, 6 KB to 504 KB each), in
+  `cache\shaders\bench\split16l`, installed. With every written register stored at exits,
+  most parts built in under 1 GB and 45 s, but part 7 passed 16 GB. With live-only exits the
+  heaviest parts build too: part 5 2.2 GB / 100 s, part 7 4.9 GB / 127 s, part 4 3.0 GB / 75 s.
+  `tools\step3\drv-each.ps1` builds each part alone, smallest first, cap 16 GB (`-Only <regex>`).
+* **Runtime.** A `.split` descriptor in `dxil\rt6` ("key <the .src key> parts N group G record
+  R") makes `make_host_compute` build the parts (`make_host_split`, on the large lane, split
+  root signature) instead of the whole program. Install with `tools\step3\install-split.ps1
+  -Dir <raw dir> -Marker <m>` (`-Remove` takes them out). The parts are used only while the key
+  equals the installed `.src`; a recompile of the whole program makes them stale.
+  `split_dispatch` (list.cpp) runs them:
+  - one scratch buffer and one predicate buffer, shared by all lists (one queue, in order);
+  - round 0 runs directly; each later round copies its flag to the predicate and is predicated
+    on it;
+  - the regular root signature is bound again for the next dispatch.
+
+  Each program has a round budget that adapts (`HostSplit::rounds`): every dispatch's flags are
+  copied to a readback slot and read later. The budget becomes twice the rounds used (at least
+  8), or 256 again when a dispatch used every round it had (logged: threads may be left
+  unfinished). `AMERICAS_SPLIT_ROUNDS` fixes the budget, and `AMERICAS_SPLIT_SCRATCH_MB` caps
+  the scratch (2048).
+* **Prebuild.** The pipeline library gets the parts from `d3d12x_prebuild_compute_pipelines`
+  (`tools\step3\prebuild-24ea-ours.ps1`), which now builds a program's parts when it has a
+  `.split`.
+* Tests: `AM_SPLIT=<n> am_tests translate_` runs every translator test split (2, 4, 1000 → up to
+  15 parts), with predicated rounds as the runtime does them. All 29 pass.
+  `AM_DXIL_LLVM_PASSES` now also applies to `dxil_compile_file` (hand-edited HLSL experiments).

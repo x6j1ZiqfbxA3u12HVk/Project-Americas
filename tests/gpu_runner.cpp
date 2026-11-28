@@ -32,6 +32,7 @@ struct Gpu {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12RootSignature> root, graphics_root;  // the second also takes an input layout
+  ComPtr<ID3D12RootSignature> split_root;  // root's, then the records (u3) and four constants (b1)
   std::string why;
 };
 
@@ -81,6 +82,20 @@ const Gpu& gpu() {
       x.why = "cannot make the root signature";
       x.device.Reset();
       return x;
+    }
+    {
+      D3D12_ROOT_PARAMETER1 sp[6]{};
+      for (int i = 0; i < 4; ++i) sp[i] = params[i];
+      sp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+      sp[4].Descriptor = {3, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+      sp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+      sp[5].Constants = {1, 0, 4};
+      D3D12_VERSIONED_ROOT_SIGNATURE_DESC srd = rd;
+      srd.Desc_1_1 = {6, sp, 0, nullptr, rd.Desc_1_1.Flags};
+      ComPtr<ID3DBlob> sblob;
+      if (SUCCEEDED(D3D12SerializeVersionedRootSignature(&srd, &sblob, &errors))) {
+        x.device->CreateRootSignature(0, sblob->GetBufferPointer(), sblob->GetBufferSize(), IID_PPV_ARGS(&x.split_root));
+      }
     }
     rd.Desc_1_1.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     if (FAILED(D3D12SerializeVersionedRootSignature(&rd, &blob, &errors)) ||
@@ -244,7 +259,7 @@ bool make_texture(ID3D12Device* d, ID3D12GraphicsCommandList* list, const Textur
 }  // namespace
 
 GpuRun run_compute(const std::vector<uint8_t>& dxil, uint32_t groups, const std::vector<uint32_t>& args,
-                   std::vector<uint32_t> memory, size_t dump_dwords, const ImageSetup* images) {
+                   std::vector<uint32_t> memory, size_t dump_dwords, const ImageSetup* images, const SplitRun* split) {
   GpuRun run;
   const Gpu& g = gpu();
   if (!g.device) {
@@ -252,9 +267,34 @@ GpuRun run_compute(const std::vector<uint8_t>& dxil, uint32_t groups, const std:
     return run;
   }
   ID3D12Device* d = g.device.Get();
+  // Split mode: one pipeline a part, with the split root signature.
+  std::vector<ComPtr<ID3D12PipelineState>> part_psos;
+  if (split) {
+    if (!g.split_root) {
+      run.why = "no split root signature";
+      return run;
+    }
+    for (size_t i = 0; i < split->parts.size(); ++i) {
+      D3D12_COMPUTE_PIPELINE_STATE_DESC sd{};
+      sd.pRootSignature = g.split_root.Get();
+      sd.CS = {split->parts[i].data(), split->parts[i].size()};
+      ComPtr<ID3D12PipelineState> ps;
+      if (const HRESULT hr = d->CreateComputePipelineState(&sd, IID_PPV_ARGS(&ps)); FAILED(hr)) {
+        char code[64];
+        std::snprintf(code, sizeof code, " (part %zu, 0x%08lX)", i, static_cast<unsigned long>(hr));
+        run.why = "the driver refused a part" + std::string(code) + debug_messages(d);
+        return run;
+      }
+      part_psos.push_back(ps);
+    }
+  }
   D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
   pd.pRootSignature = g.root.Get();
   pd.CS = {dxil.data(), dxil.size()};
+  if (split) {
+    pd.pRootSignature = g.split_root.Get();
+    pd.CS = {split->parts[0].data(), split->parts[0].size()};
+  }
   ComPtr<ID3D12PipelineState> pso;
   if (const HRESULT hr = d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)); FAILED(hr)) {
     char code[48];
@@ -315,12 +355,53 @@ GpuRun run_compute(const std::vector<uint8_t>& dxil, uint32_t groups, const std:
   list->ResourceBarrier(2, in);
   ID3D12DescriptorHeap* heaps[] = {views.Get(), samplers.Get()};
   list->SetDescriptorHeaps(2, heaps);  // before the root signature, which indexes them directly
-  list->SetComputeRootSignature(g.root.Get());
+  list->SetComputeRootSignature(split ? g.split_root.Get() : g.root.Get());
   list->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(1, mem->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(2, dump->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(3, bind->GetGPUVirtualAddress());
-  list->Dispatch(groups, 1, 1);
+  ComPtr<ID3D12Resource> scratch, scratch_back;
+  const size_t scratch_bytes = split ? split->flags_bytes + std::max<size_t>(size_t{groups} * split->group_bytes, 16) : 0;
+  ComPtr<ID3D12Resource> predicate;
+  if (!split) {
+    list->Dispatch(groups, 1, 1);
+  } else {
+    // The parts in order, round after round; between dispatches every UAV write is seen. Round 0
+    // runs; a later round runs only when its flag (set by a thread going back to an earlier
+    // part) is: copied to the predicate buffer, its dispatches predicated on it.
+    scratch = buffer(d, scratch_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    scratch_back = buffer(d, scratch_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    predicate = buffer(d, std::max<size_t>(split->flags_bytes, 8), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->SetComputeRootUnorderedAccessView(4, scratch->GetGPUVirtualAddress());
+    D3D12_RESOURCE_BARRIER uav{};
+    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    const uint32_t rounds = std::min<uint32_t>(split->rounds, split->flags_bytes / 8);
+    bool predicate_readable = false;
+    for (uint32_t r = 0; r < rounds; ++r) {
+      if (r > 0) {
+        D3D12_RESOURCE_BARRIER before[2] = {transition(scratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                            transition(predicate.Get(), D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST)};
+        list->ResourceBarrier(predicate_readable ? 2 : 1, before);
+        list->CopyBufferRegion(predicate.Get(), 8ull * r, scratch.Get(), 8ull * r, 8);
+        D3D12_RESOURCE_BARRIER after[2] = {transition(scratch.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                                           transition(predicate.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION)};
+        list->ResourceBarrier(2, after);
+        predicate_readable = true;
+        list->SetPredication(predicate.Get(), 8ull * r, D3D12_PREDICATION_OP_EQUAL_ZERO);
+      }
+      for (size_t i = 0; i < part_psos.size(); ++i) {
+        list->SetPipelineState(part_psos[i].Get());
+        const uint32_t consts[4] = {groups, 1, r, 1};
+        list->SetComputeRoot32BitConstants(5, 4, consts, 0);
+        list->Dispatch(groups, 1, 1);
+        list->ResourceBarrier(1, &uav);
+      }
+      if (r > 0) list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    }
+    const D3D12_RESOURCE_BARRIER sb = transition(scratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &sb);
+    list->CopyBufferRegion(scratch_back.Get(), 0, scratch.Get(), 0, scratch_bytes);
+  }
   D3D12_RESOURCE_BARRIER out[3] = {transition(mem.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                    transition(dump.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                    transition(bind.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
@@ -368,6 +449,20 @@ GpuRun run_compute(const std::vector<uint8_t>& dxil, uint32_t groups, const std:
   std::memcpy(run.dump.data(), static_cast<uint8_t*>(p) + mem_bytes, dump_bytes);
   std::memcpy(run.bindings.data(), static_cast<uint8_t*>(p) + mem_bytes + dump_bytes, bind_bytes);
   back->Unmap(0, nullptr);
+  if (split) {
+    // Every thread's record must say it ended.
+    void* sq = nullptr;
+    scratch_back->Map(0, nullptr, &sq);
+    const auto* q = static_cast<const uint8_t*>(sq);
+    for (uint32_t gi = 0; gi < groups; ++gi) {
+      for (uint32_t t = 0; t < split->threads_per_group; ++t) {
+        uint32_t next = 0;
+        std::memcpy(&next, q + split->flags_bytes + size_t{gi} * split->group_bytes + size_t{t} * split->record_bytes, 4);
+        if (next != 0xFFFFFFFFu) ++run.split_unfinished;
+      }
+    }
+    scratch_back->Unmap(0, nullptr);
+  }
   run.textures.resize(ntex);
   for (size_t i = 0; i < ntex; ++i) {
     uint8_t* q = nullptr;

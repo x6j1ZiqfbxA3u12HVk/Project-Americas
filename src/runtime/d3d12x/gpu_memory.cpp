@@ -38,7 +38,7 @@ struct GpuMemory {
   bool started = false, usable = false;
   ComPtr<ID3D12Device3> device;
   ComPtr<ID3D12DescriptorHeap> heap;
-  ComPtr<ID3D12RootSignature> root, graphics_root, mesh_root;
+  ComPtr<ID3D12RootSignature> root, graphics_root, mesh_root, split_root;
   ComPtr<ID3D12Resource> table;   // default heap, R32 entries
   // Uploads of entries the GPU may still copy from, each with the fence value after the lists
   // that copy them (kPending until those are submitted).
@@ -120,6 +120,21 @@ struct GpuMemory {
     if (FAILED(D3D12SerializeVersionedRootSignature(&rd, &blob, &errors)) ||
         FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) {
       return fail("no root signature for translated programs");
+    }
+    // Split programs (translate.h, split mode): the compute parameters, then the threads' records
+    // (u3) and four constants (b1: groups in x and y, the round).
+    D3D12_ROOT_PARAMETER1 split[4]{};
+    split[0] = params[0];
+    split[1] = params[1];
+    split[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    split[2].Descriptor = {3, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    split[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    split[3].Constants = {1, 0, 4};
+    rd.Desc_1_1 = {4, split, 0, nullptr, rd.Desc_1_1.Flags};
+    blob.Reset();
+    if (FAILED(D3D12SerializeVersionedRootSignature(&rd, &blob, &errors)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&split_root)))) {
+      logf("gpu memory: no root signature for split programs");
     }
     D3D12_ROOT_PARAMETER1 stages[3]{};
     stages[0].ParameterType = stages[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -414,6 +429,12 @@ ID3D12RootSignature* translated_graphics_root_signature() {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
   return m ? m->graphics_root.Get() : nullptr;
+}
+
+ID3D12RootSignature* translated_split_root_signature() {
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  return m ? m->split_root.Get() : nullptr;
 }
 
 ID3D12RootSignature* translated_mesh_root_signature() {

@@ -105,6 +105,7 @@ struct PipelineState : Object {
   std::atomic<uint64_t> compute_missing_at{0};  // its program was not precompiled at this tick
   std::atomic<bool> compute_urgent{false};  // a dispatch waited: moved to the front once
   std::atomic<uint32_t> compute_threads[3] = {0, 0, 0};  // its program's group size (DXIL's PSV0), 0: not known
+  std::shared_ptr<const HostSplit> split;  // a program run in parts: set before host_compute
   uint32_t console_programs = 0;  // slot 57: GPU programs given by address
   std::string console_name;       // slot 57: the saved blocks' file, and the programs' markers
   std::unique_ptr<ConsolePipeline> console;
@@ -304,6 +305,7 @@ PipelineMaker& large_pipeline_maker() {
 struct MadeCompute {
   std::once_flag once;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+  std::shared_ptr<HostSplit> split;  // a program run in parts: pso is part 0
   HRESULT hr = E_FAIL;
 };
 std::shared_ptr<MadeCompute> made_compute(const std::string& marker) {
@@ -340,8 +342,74 @@ bool dxil_group_size(const std::vector<uint8_t>& dxil, uint32_t out[3]) {
   return false;
 }
 
+void make_host_compute(PipelineState* p, present::HostGpu* gpu, bool large_lane);
+
+// A program precompiled in parts (the driver cannot build it whole): one host pipeline a part,
+// with the split root signature, on the large lane.
+bool make_host_split(PipelineState* p, present::HostGpu* gpu, bool large_lane) {
+  const std::string& marker = p->compute_marker;
+  SplitProgram sp;
+  if (!load_precompiled_split(marker, sp)) {
+    if (!sp.described) return false;
+    // Parts were installed because the driver cannot build the program whole (24ea takes it
+    // past the run's memory cap): stale or broken parts leave it unmade, not built whole.
+    ++g_compute_refused;
+    p->compute_done = true;
+    release(p);
+    return true;
+  }
+  if (uint32_t g[3]; dxil_group_size(sp.parts[0], g)) {
+    for (int i = 0; i < 3; ++i) p->compute_threads[i] = g[i];
+  }
+  if (!large_lane) {
+    large_pipeline_maker().add([p, gpu] { make_host_compute(p, gpu, true); });
+    return true;
+  }
+  const std::shared_ptr<MadeCompute> m = made_compute(marker);
+  std::call_once(m->once, [&] {
+    auto split = std::make_shared<HostSplit>();
+    split->group_bytes = sp.group_bytes;
+    ID3D12RootSignature* root = translated_split_root_signature();
+    const ULONGLONG start = GetTickCount64();
+    size_t bytes = 0;
+    for (size_t i = 0; i < sp.parts.size() && root; ++i) {
+      D3D12_COMPUTE_PIPELINE_STATE_DESC host{};
+      host.pRootSignature = root;
+      host.CS = {sp.parts[i].data(), sp.parts[i].size()};
+      const ULONGLONG part_start = GetTickCount64();
+      Microsoft::WRL::ComPtr<ID3D12PipelineState> made;
+      made.Attach(cached_compute_pipeline(host));
+      logf("gpu: split program %s: part %zu of %zu (%zu KiB of DXIL) %s in %llu ms", marker.c_str(), i, sp.parts.size(),
+           sp.parts[i].size() >> 10, made ? "made" : "refused", static_cast<unsigned long long>(GetTickCount64() - part_start));
+      if (!made) {
+        split->parts.clear();
+        break;
+      }
+      bytes += sp.parts[i].size();
+      split->parts.push_back(std::move(made));
+    }
+    m->hr = split->parts.empty() ? E_FAIL : S_OK;
+    if (SUCCEEDED(m->hr)) {
+      m->pso = split->parts[0];
+      m->split = split;
+    }
+    ++(SUCCEEDED(m->hr) ? g_compute_made : g_compute_refused);
+    logf("gpu: split program %s: %zu parts (%zu KiB of DXIL) %s in %llu ms", marker.c_str(), sp.parts.size(), bytes >> 10,
+         SUCCEEDED(m->hr) ? "made" : "refused", static_cast<unsigned long long>(GetTickCount64() - start));
+  });
+  if (SUCCEEDED(m->hr)) {
+    p->host = m->pso;
+    p->split = m->split;
+    p->host_compute.store(p->host.Get(), std::memory_order_release);
+  }
+  p->compute_done = true;
+  release(p);
+  return true;
+}
+
 void make_host_compute(PipelineState* p, present::HostGpu* gpu, bool large_lane) {
   const std::string& marker = p->compute_marker;
+  if (make_host_split(p, gpu, large_lane)) return;
   std::vector<uint8_t> code;
   if (!load_precompiled(marker, code)) {
     note_wanted(marker);  // for the shader service, before any dispatch waits for it
@@ -554,6 +622,14 @@ ID3D12PipelineState* host_compute_pipeline(const void* object, const void** root
     }
   }
   return host;
+}
+
+const HostSplit* host_compute_split(const void* object) {
+  Object* o = object_of_kind(object, pipeline_kind());
+  if (!o) return nullptr;
+  const auto* p = static_cast<const PipelineState*>(o);
+  if (!p->compute || !p->host_compute.load(std::memory_order_acquire)) return nullptr;
+  return p->split.get();
 }
 
 ID3D12PipelineState* host_compute_pipeline_waiting(const void* object, const void** root_signature, uint32_t max_ms) {

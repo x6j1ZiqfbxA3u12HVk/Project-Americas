@@ -410,9 +410,208 @@ std::string dispatch_name(const void* list, uint32_t nth) {
   return "program " + it->second[nth];
 }
 
+// Split programs (shader/translate.h, split mode): their scratch (the round flags, then a block
+// a group) and the predicate later rounds run on (a copy of their flags). One of each for every
+// list: the console's queues all submit to the host's one queue, in order. Between split
+// dispatches the scratch is in the UAV state and the predicate in the copy-destination state.
+std::atomic<uint64_t> g_split_dispatches{0};
+
+ID3D12Resource* split_scratch(uint64_t bytes, ID3D12Resource** predicate) {
+  static std::mutex lock;
+  static Microsoft::WRL::ComPtr<ID3D12Resource> scratch, pred;
+  static std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;  // smaller ones, lists may still use them
+  static uint64_t have = 0;
+  std::lock_guard g(lock);
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu) return nullptr;
+  const auto make = [&](uint64_t size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = size;
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    d.Flags = flags;
+    Microsoft::WRL::ComPtr<ID3D12Resource> r;
+    if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&r)))) return r;
+    return r;
+  };
+  if (!pred) pred = make(shader::Translation::kSplitFlagsBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+  if (bytes > have) {
+    const uint64_t size = (bytes + (64ull << 20) - 1) & ~((64ull << 20) - 1);
+    Microsoft::WRL::ComPtr<ID3D12Resource> r = make(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    logf("gpu: split programs' scratch: %llu MiB%s", static_cast<unsigned long long>(size >> 20), r ? "" : " (not made)");
+    if (!r) return nullptr;
+    if (scratch) retired.push_back(scratch);
+    scratch = r;
+    have = size;
+  }
+  *predicate = pred.Get();
+  return pred ? scratch.Get() : nullptr;
+}
+
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  b.Transition.pResource = r;
+  b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  b.Transition.StateBefore = from;
+  b.Transition.StateAfter = to;
+  return b;
+}
+
+// The rounds split dispatches used, read back once the GPU has run them: each dispatch copies
+// its round flags to a slot of a buffer the CPU reads; a slot is read when it is used again
+// (16 dispatches on), or at the next dispatch half a second on, and its program's round budget
+// follows: twice the rounds it used (at least 8), all 256 again when it used every round it had
+// (threads may have been left unfinished, and are said).
+struct SplitSlot {
+  const HostSplit* program = nullptr;
+  uint32_t budget = 0;
+  uint64_t at = 0;  // when recorded (ticks); 0: free
+};
+
+void read_split_slot(SplitSlot& slot, const uint8_t* flags) {
+  using shader::Translation;
+  uint32_t last = 0;
+  for (uint32_t r = 1; r < Translation::kSplitMaxRounds; ++r) {
+    uint32_t flag = 0;
+    std::memcpy(&flag, flags + 8 * r, 4);
+    if (flag) last = r;
+  }
+  const uint32_t used = last + 1;
+  const bool all = used >= slot.budget;
+  const uint32_t next = all ? Translation::kSplitMaxRounds : std::clamp<uint32_t>(2 * used, 8, Translation::kSplitMaxRounds);
+  const uint32_t before = slot.program->rounds.exchange(next, std::memory_order_relaxed);
+  static std::atomic<int> told{0};
+  if ((all || before != next) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
+    logf("gpu: a split dispatch ran %u of its %u rounds%s; its program's budget now %u", used, slot.budget,
+         all ? " (all: threads may have been left unfinished)" : "", next);
+  }
+  slot.at = 0;
+}
+
+// A split program's dispatch: its parts in order, round after round, each dispatch seeing what
+// the one before wrote. Round 0 runs; a later round only when its flag is set (a thread went
+// back to an earlier part): copied to the predicate, its dispatches predicated on it. The
+// rounds recorded: the program's budget (above). AMERICAS_SPLIT_ROUNDS: a fixed number instead;
+// AMERICAS_SPLIT_SCRATCH_MB: the most scratch (2048).
+void split_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const HostSplit& sp, const uint32_t* cs, D3D12_GPU_VIRTUAL_ADDRESS table,
+                    uint64_t gx, uint64_t gy, uint64_t gz) {
+  using shader::Translation;
+  static const uint32_t fixed_rounds = [] {
+    char text[16] = {};
+    const uint32_t n = GetEnvironmentVariableA("AMERICAS_SPLIT_ROUNDS", text, sizeof text) ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
+    return n ? std::clamp<uint32_t>(n, 1, Translation::kSplitMaxRounds) : 0u;
+  }();
+  static const uint64_t cap = [] {
+    char text[16] = {};
+    return (GetEnvironmentVariableA("AMERICAS_SPLIT_SCRATCH_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 2048ull) << 20;
+  }();
+  const uint64_t groups = gx * gy * gz;
+  const uint64_t bytes = Translation::kSplitFlagsBytes + groups * sp.group_bytes;
+  ID3D12Resource* predicate = nullptr;
+  ID3D12Resource* scratch = bytes <= cap ? split_scratch(bytes, &predicate) : nullptr;
+  ID3D12RootSignature* root = translated_split_root_signature();
+  const uint32_t budget = fixed_rounds ? fixed_rounds : std::clamp<uint32_t>(sp.rounds.load(std::memory_order_relaxed), 1, Translation::kSplitMaxRounds);
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+    logf("gpu: split dispatch of %s: %llu x %llu x %llu groups, %zu parts, %u rounds, %llu MiB of scratch%s",
+         compute_marker_of(h.pipeline).substr(0, 16).c_str(), static_cast<unsigned long long>(gx), static_cast<unsigned long long>(gy),
+         static_cast<unsigned long long>(gz), sp.parts.size(), budget, static_cast<unsigned long long>(bytes >> 20),
+         !scratch ? (bytes > cap ? ": over the cap, skipped" : ": no scratch, skipped") : "");
+  }
+  if (!scratch || !root) {
+    ++g_dispatches_skipped;
+    return;
+  }
+  list->SetComputeRootSignature(root);
+  h.compute_bound = false;  // the next program run whole binds its own again
+  list->SetComputeRootUnorderedAccessView(1, table);
+  list->SetComputeRootUnorderedAccessView(2, scratch->GetGPUVirtualAddress());
+  list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
+  D3D12_RESOURCE_BARRIER uav{};
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  bool predicated = false;
+  for (uint32_t r = 0; r < budget; ++r) {
+    if (r > 0) {
+      const D3D12_RESOURCE_BARRIER before[2] = {
+          transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+          transition(predicate, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST)};
+      list->ResourceBarrier(predicated ? 2 : 1, before);
+      list->CopyBufferRegion(predicate, 8ull * r, scratch, 8ull * r, 8);
+      const D3D12_RESOURCE_BARRIER after[2] = {
+          transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+          transition(predicate, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION)};
+      list->ResourceBarrier(2, after);
+      predicated = true;
+      list->SetPredication(predicate, 8ull * r, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    }
+    for (const auto& part : sp.parts) {
+      list->SetPipelineState(part.Get());
+      const uint32_t consts[4] = {static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), r, 0};
+      list->SetComputeRoot32BitConstants(3, 4, consts, 0);
+      list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
+      list->ResourceBarrier(1, &uav);
+    }
+    if (r > 0) list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+  }
+  if (predicated) {
+    const D3D12_RESOURCE_BARRIER back = transition(predicate, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->ResourceBarrier(1, &back);
+  }
+  // Its flags to a readback slot (above).
+  {
+    constexpr uint32_t kSlots = 16;
+    static std::mutex lock;
+    static Microsoft::WRL::ComPtr<ID3D12Resource> back;
+    static const uint8_t* mapped = nullptr;
+    static SplitSlot slots[kSlots];
+    static uint32_t next_slot = 0;
+    static bool tried = false;
+    std::lock_guard g(lock);
+    if (!tried) {
+      tried = true;
+      D3D12_HEAP_PROPERTIES heap{};
+      heap.Type = D3D12_HEAP_TYPE_READBACK;
+      D3D12_RESOURCE_DESC d{};
+      d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      d.Width = uint64_t{Translation::kSplitFlagsBytes} * kSlots;
+      d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+      d.SampleDesc.Count = 1;
+      d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      if (present::HostGpu* gpu = present::host_gpu();
+          gpu && SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                IID_PPV_ARGS(&back)))) {
+        void* q = nullptr;
+        if (SUCCEEDED(back->Map(0, nullptr, &q))) mapped = static_cast<const uint8_t*>(q);
+      }
+    }
+    if (mapped) {
+      const uint64_t now = GetTickCount64();
+      for (uint32_t k = 0; k < kSlots; ++k) {
+        if (slots[k].at && now >= slots[k].at + 500) read_split_slot(slots[k], mapped + size_t{Translation::kSplitFlagsBytes} * k);
+      }
+      SplitSlot& slot = slots[next_slot];
+      if (slot.at) read_split_slot(slot, mapped + size_t{Translation::kSplitFlagsBytes} * next_slot);
+      const D3D12_RESOURCE_BARRIER to_copy = transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      list->ResourceBarrier(1, &to_copy);
+      list->CopyBufferRegion(back.Get(), uint64_t{Translation::kSplitFlagsBytes} * next_slot, scratch, 0, Translation::kSplitFlagsBytes);
+      const D3D12_RESOURCE_BARRIER to_uav = transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      list->ResourceBarrier(1, &to_uav);
+      slot = {&sp, budget, now};
+      next_slot = (next_slot + 1) % kSlots;
+    }
+  }
+  ++g_split_dispatches;
+  ++g_dispatches_run;
+}
+
 // A dispatch, when its compute pipeline has a host pipeline: the translated compute root
 // signature with the user data and the binding table, the dispatch, then a barrier so what it
-// wrote is seen by the work after it.
+// wrote is seen by the work after it. A program run in parts: split_dispatch.
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
@@ -447,7 +646,8 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
     std::string m = compute_marker_of(h.pipeline);
     if (std::find(h.dispatched.begin(), h.dispatched.end(), m) == h.dispatched.end()) h.dispatched.push_back(std::move(m));
   }
-  if (!h.compute_bound) {
+  const HostSplit* split = host_compute_split(h.pipeline);
+  if (!h.compute_bound && !split) {
     list->SetComputeRootSignature(translated_root_signature());
     list->SetComputeRootUnorderedAccessView(1, table);
     h.compute_bound = true;
@@ -522,6 +722,10 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
     const std::string d = text;
     const std::wstring w(d.begin(), d.end());
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
+  }
+  if (split) {
+    split_dispatch(h, list, *split, cs, table, gx, gy, gz);
+    return;
   }
   list->SetPipelineState(pso);
   list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
@@ -1598,11 +1802,12 @@ void frame_present() {
       ops += (ops.empty() ? "" : ", ") + (name ? std::string(name) : "slot " + std::to_string(op)) + " " +
              std::to_string(f.counts[op]);
     }
-    logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu, "
+    logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu (split %llu), "
          "waiting %llu",
          static_cast<unsigned long long>(f.frame), f.lists, f.commands, ops.c_str(),
          static_cast<unsigned long long>(g_draws_run.load()), static_cast<unsigned long long>(g_draws_skipped.load()),
-         static_cast<unsigned long long>(g_dispatches_run.load()), static_cast<unsigned long long>(g_dispatches_skipped.load()));
+         static_cast<unsigned long long>(g_dispatches_run.load()), static_cast<unsigned long long>(g_split_dispatches.load()),
+         static_cast<unsigned long long>(g_dispatches_skipped.load()));
     log_memory(f.frame);
     save_pipeline_cache();  // what this run compiled, for the next one
     logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), pipeline_cache_counts().c_str());

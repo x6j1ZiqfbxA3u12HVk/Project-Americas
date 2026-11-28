@@ -116,6 +116,39 @@ bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil) {
   return !dxil.empty();
 }
 
+bool load_precompiled_split(const std::string& marker, SplitProgram& out) {
+  TitleProcess* p = process();
+  if (marker.empty() || !p || p->cache_dir().empty()) return false;
+  const std::filesystem::path dir = p->cache_dir() / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
+  std::ifstream desc(dir / (marker + ".split"));
+  if (!desc) return false;
+  out.described = true;
+  std::string word, key, src;
+  uint32_t parts = 0;
+  while (desc >> word) {
+    if (word == "key") desc >> key;
+    else if (word == "parts") desc >> parts;
+    else if (word == "group") desc >> out.group_bytes;
+    else if (word == "record") desc >> out.record_bytes;
+  }
+  std::ifstream(dir / (marker + ".src")) >> src;
+  if (key.empty() || key != src || parts < 2 || parts > 64 || !out.group_bytes || !out.record_bytes) {
+    logf("gpu: split program %s not used (%s)", marker.c_str(), key != src ? "its parts are of another compile" : "a bad description");
+    return false;
+  }
+  out.parts.clear();
+  for (uint32_t i = 0; i < parts; ++i) {
+    std::ifstream in(dir / (marker + ".part" + std::to_string(i) + ".dxil"), std::ios::binary);
+    std::vector<uint8_t> code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (code.empty()) {
+      logf("gpu: split program %s lacks part %u", marker.c_str(), i);
+      return false;
+    }
+    out.parts.push_back(std::move(code));
+  }
+  return true;
+}
+
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what) {
   present::HostGpu* gpu = present::host_gpu();
   ID3D12RootSignature* root = translated_graphics_root_signature();

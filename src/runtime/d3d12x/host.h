@@ -7,7 +7,9 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -44,6 +46,16 @@ uint64_t copies_skipped();
 // from a description (the translated root signature is filled in), or nullptr.
 std::string program_marker(std::span<const uint8_t> container, uint32_t subobject);
 bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil);
+// A program the driver cannot build whole, precompiled in parts (shader/translate.h, split mode):
+// rt<N>\<marker>.split says "key <the .src key> parts <n> group <bytes> record <bytes>", next to
+// <marker>.part<i>.dxil. Used only while its key is the program's .src key (a program compiled
+// again leaves stale parts).
+struct SplitProgram {
+  std::vector<std::vector<uint8_t>> parts;
+  uint32_t group_bytes = 0, record_bytes = 0;
+  bool described = false;  // a .split is there (used or not: the whole program is then not built)
+};
+bool load_precompiled_split(const std::string& marker, SplitProgram& out);
 // A program a draw or dispatch waited for: listed in rt<N>\wanted-first.txt, which the next
 // `am-shaders precompile` compiles before everything else.
 void note_wanted(const std::string& marker);
@@ -65,6 +77,15 @@ ID3D12PipelineState* host_compute_pipeline(const void* console_pipeline, const v
 // the memory writes the title then waits for. All dispatches of one pipeline wait `max_ms` in
 // all, from the first. A program not precompiled (or refused) returns nullptr at once.
 ID3D12PipelineState* host_compute_pipeline_waiting(const void* console_pipeline, const void** root_signature, uint32_t max_ms);
+// A compute pipeline whose program runs in parts (load_precompiled_split): their host pipelines
+// (with the split root signature; host_compute_pipeline gives part 0) and the scratch bytes a
+// group needs. nullptr for a program that runs whole, or before its host pipeline is made.
+struct HostSplit {
+  std::vector<Microsoft::WRL::ComPtr<ID3D12PipelineState>> parts;
+  uint32_t group_bytes = 0;
+  mutable std::atomic<uint32_t> rounds{256};  // the rounds its dispatches record (list.cpp: from the rounds they used)
+};
+const HostSplit* host_compute_split(const void* console_pipeline);
 // Where a console compute pipeline's root parameters arrive, from its program's metadata: per
 // root parameter the user-data dword it starts at (s<user> for compute), its root type (0
 // constants, 1 root descriptor, 3 table, 5 / 6 heap addresses) and descriptor dwords. nullptr

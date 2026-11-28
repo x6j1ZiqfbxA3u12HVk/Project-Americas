@@ -51,8 +51,12 @@ Result run(const std::vector<uint32_t>& code, std::vector<uint32_t> user = {}, s
   in.lds_bytes = 16384;
   in.cs_rsrc2 = rsrc2;
   in.cs_threads[0] = 64;
-  const bool ours = am::test::use_ours();
+  // AM_SPLIT=<parts>: the program in parts (split mode, through ours), run round after round.
+  char split_text[16] = {};
+  const uint32_t split_parts = GetEnvironmentVariableA("AM_SPLIT", split_text, sizeof split_text) ? std::atoi(split_text) : 0;
+  const bool ours = am::test::use_ours() || split_parts >= 2;
   in.goto_form = ours;
+  in.split_parts = split_parts;
   const Translation t = translate(in, Binding::Test);
   CHECK(t.ok);
   r.structured = t.structured;
@@ -77,7 +81,31 @@ Result run(const std::vector<uint32_t>& code, std::vector<uint32_t> user = {}, s
   args[32] = static_cast<uint32_t>(base);
   args[33] = static_cast<uint32_t>(base >> 32);
   r.nv = t.vgpr_count;
-  const am::test::GpuRun g = am::test::run_compute(c.dxil, 1, args, memory, kDumpLanes / 4 + 64 * r.nv, images);
+  am::test::SplitRun split;
+  if (!t.parts.empty()) {
+    for (const std::string& part : t.parts) {
+      const am::host::CompileResult pc = am::test::compile_ours(part, t.entry, t.profile);
+      CHECK(pc.ok);
+      if (!pc.ok) {
+        std::printf("    ours (a part): %s\n", pc.messages.substr(0, 2000).c_str());
+        return r;
+      }
+      split.parts.push_back(pc.dxil);
+    }
+    split.group_bytes = t.split_group_bytes;
+    split.record_bytes = t.split_record_bytes;
+    split.flags_bytes = Translation::kSplitFlagsBytes;
+    split.threads_per_group = 64;
+    std::printf("    split into %zu parts\n", t.parts.size());
+  } else if (split_parts >= 2) {
+    std::printf("    not split (the whole program runs)\n");
+  }
+  const am::test::GpuRun g =
+      am::test::run_compute(c.dxil, 1, args, memory, kDumpLanes / 4 + 64 * r.nv, images, t.parts.empty() ? nullptr : &split);
+  if (!t.parts.empty()) {
+    if (g.split_unfinished) std::printf("    %u threads not done after %u rounds\n", g.split_unfinished, split.rounds);
+    CHECK(g.split_unfinished == 0);
+  }
   if (!g.ran) {
     std::printf("    skipped: %s\n", g.why.c_str());
     return r;
@@ -1481,4 +1509,32 @@ TEST_CASE(translate_ours_matches_dxc_on_game_programs) {
     std::ofstream(state / "finished.txt") << "done\n";
   }
   CHECK(!totals.count("differ") && !totals.count("ours-refused"));
+}
+
+// LDS kept across a loop (and, with AM_SPLIT, across parts and rounds: each part that uses it
+// copies the group's LDS in and out of the scratch buffer): lds[lane] = lane, five times + 1.
+TEST_CASE(translate_lds_across_a_loop) {
+  const Result r = run({
+      0x34020082,              // v_lshlrev_b32 v1, 2, v0
+      0xD8340000, 0x00000001,  // ds_write_b32 v1, v0                 lds[lane] = lane
+      0xBF8CC07F,              // s_waitcnt lgkmcnt(0)
+      0xBE800380,              // s_mov_b32 s0, 0
+      0xD8D80000, 0x03000001,  // ds_read_b32 v3, v1                  (loop)
+      0xBF8CC07F,              // s_waitcnt lgkmcnt(0)
+      0x4A060681,              // v_add_nc_u32 v3, 1, v3
+      0xD8340000, 0x00000301,  // ds_write_b32 v1, v3
+      0x80008100,              // s_add_u32 s0, s0, 1
+      0xBF0A8500,              // s_cmp_lt_u32 s0, 5
+      0xBF85FFF7,              // s_cbranch_scc1 -9
+      0xBF8CC07F,              // s_waitcnt lgkmcnt(0)
+      0xD8D80000, 0x04000001,  // ds_read_b32 v4, v1
+      0xBF8CC07F,              // s_waitcnt lgkmcnt(0)
+      0xBF810000,              // s_endpgm
+  });
+  if (!r.ran) return;
+  CHECK(r.s(0) == 5);
+  uint32_t wrong = 0;
+  for (uint32_t l = 0; l < 64; ++l) wrong += r.v(static_cast<int>(l), 4) != l + 5;
+  if (wrong) std::printf("    %u lanes wrong (lane 1: %u)\n", wrong, r.v(1, 4));
+  CHECK(wrong == 0);
 }

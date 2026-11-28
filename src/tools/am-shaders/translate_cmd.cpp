@@ -123,6 +123,12 @@ int translate(const std::string& wanted, const fs::path& pack_dir, const fs::pat
           shader::TranslateInput tin = input_of(shader->bytes, b, pr);
           tin.goto_form = ours && !nested;
           tin.any_depth = nested;
+          // AM_SHADERS_SPLIT=<parts> (with AM_SHADERS_OURS=1): also the program in parts
+          // (split mode), each written as <marker>.part<n>.hlsl / .dxil.
+          char split_text[16] = {};
+          if (GetEnvironmentVariableA("AM_SHADERS_SPLIT", split_text, sizeof split_text)) {
+            tin.split_parts = static_cast<uint32_t>(std::strtoul(split_text, nullptr, 10));
+          }
           const shader::Translation t = shader::translate(tin, shader::Binding::Runtime);
           if (!t.ok) {
             std::printf("%s: not translated: %s\n", wanted.c_str(), t.failure.c_str());
@@ -205,6 +211,60 @@ int translate(const std::string& wanted, const fs::path& pack_dir, const fs::pat
           std::printf("%s: %s in %.1f s (%zu bytes of DXIL)\n", wanted.c_str(), r.ok ? "compiled" : "compile failed",
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(), r.dxil.size());
           if (!r.ok) std::printf("%s\n", r.messages.substr(0, 2000).c_str());
+          // Split mode: each part through ours (and DXC's LLVM passes when AM_DXIL_LLVM_PASSES).
+          if (!t.parts.empty()) {
+            std::printf("%s: %zu parts, %u bytes of scratch a group (records of %u bytes)\n", wanted.c_str(), t.parts.size(),
+                        t.split_group_bytes, t.split_record_bytes);
+          }
+          size_t parts_made = 0;
+          for (size_t pi = 0; pi < t.parts.size(); ++pi) {
+            const std::string name = wanted + ".part" + std::to_string(pi);
+            std::ofstream(out_dir / widen(name + ".hlsl"), std::ios::binary) << t.parts[pi];
+            const auto p0 = std::chrono::steady_clock::now();
+            host::CompileResult part_result;
+            shader::dxil::Module pm;
+            if (!shader::dxil::compile_hlsl(t.parts[pi], "main", pm, part_result.messages, "cs_6_6") || !pm.finish(part_result.messages)) {
+              std::printf("%s: ours refused: %s\n", name.c_str(), part_result.messages.substr(0, 400).c_str());
+              continue;
+            }
+            std::vector<uint8_t> bc = shader::dxil::write_bitcode(pm);
+            char passes_text[1024] = {};
+            if (GetEnvironmentVariableA("AM_DXIL_LLVM_PASSES", passes_text, sizeof passes_text) && passes_text[0]) {
+              std::vector<std::wstring> passes;
+              std::string w;
+              for (const char* q = passes_text;; ++q) {
+                if (*q == ' ' || *q == 0) {
+                  if (!w.empty()) passes.push_back(widen(w));
+                  w.clear();
+                  if (*q == 0) break;
+                } else {
+                  w += *q;
+                }
+              }
+              const host::CompileResult o = host::optimize_dxil(bc, passes);
+              if (o.ok) bc = o.dxil;
+            }
+            part_result = host::assemble_dxil(bc);
+            uint64_t flags = 0;
+            if (!part_result.ok && shader::dxil::validator_flags(part_result.messages, flags)) {
+              pm.set_flags(flags);
+              part_result = host::assemble_dxil(shader::dxil::write_bitcode(pm));
+            }
+            if (part_result.ok) {
+              std::ofstream(out_dir / widen(name + ".dxil"), std::ios::binary)
+                  .write(reinterpret_cast<const char*>(part_result.dxil.data()), static_cast<std::streamsize>(part_result.dxil.size()));
+            }
+            std::printf("%s: %zu KiB of HLSL, %s in %.1f s (%zu bytes of DXIL) %s\n", name.c_str(), t.parts[pi].size() >> 10,
+                        part_result.ok ? "compiled" : "refused", std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count(),
+                        part_result.dxil.size(), part_result.ok ? "" : part_result.messages.substr(0, 400).c_str());
+            if (part_result.ok) ++parts_made;
+          }
+          // The parts' description for the runtime (host.h, load_precompiled_split), without the
+          // key: installing them in the cache adds the program's .src key.
+          if (!t.parts.empty() && parts_made == t.parts.size()) {
+            std::ofstream(out_dir / widen(wanted + ".split")) << "parts " << t.parts.size() << " group " << t.split_group_bytes << " record "
+                                                              << t.split_record_bytes << "\n";
+          }
           return r.ok ? 0 : 1;
         }
       }

@@ -75,6 +75,16 @@ struct TranslateInput {
   // The structured form however deeply it nests (for our compiler, which has no limit like DXC's
   // 256 brackets): no chained form. Programs that fit DXC's limit are unchanged.
   bool any_depth = false;
+  // Split mode (compute programs in the goto form whose group is one wave): the program as about
+  // this many compute programs ("parts": runs of its blocks in reverse postorder, cut where few
+  // branches cross, and before every block dozens of branches reach), for programs too large
+  // for the driver's compiler in one. A thread's state (the block it runs next, SCC, the runaway
+  // count, its SGPRs and VGPRs, and the group's LDS) waits in a scratch buffer (u3) between
+  // parts; root constants (b1) give the dispatch's groups in x and y and the round. Part 0 starts
+  // the program in round 0; a branch into another part saves the state (each branch at an exit
+  // of its own) and ends the thread's pass there; the runtime runs the parts in order, round
+  // after round, until every thread is done (Translation: split_*). 0 or 1: one program.
+  uint32_t split_parts = 0;
 };
 
 struct Translation {
@@ -87,6 +97,17 @@ struct Translation {
   bool structured = false;           // nested ifs and loops (else one loop over a switch)
   bool lanes = false;                // lanes as threads (else the wave's masks: see translate.cpp)
   int nested_depth = 0;              // the nested structured form's bracket depth (chains past 200)
+  // Split mode: each part's HLSL (part 0 starts the program; `hlsl` stays the whole program),
+  // the scratch bytes a thread group needs, and where in a group's block its LDS copy starts.
+  std::vector<std::string> parts;
+  uint32_t split_group_bytes = 0;
+  uint32_t split_record_bytes = 0;   // a thread's record: next block, SCC, runaway count, s[128], v[]
+  static constexpr uint32_t kSplitDone = 0xFFFFFFFFu;  // a record's next block when the thread has ended
+  // The scratch buffer starts with a flag a round (8 bytes, 64-bit for predication): a thread that
+  // branches to an earlier part sets the next round's, and the runtime runs a round only when its
+  // flag is set (D3D12 predication). Part 0 clears them at the start. The groups' blocks follow.
+  static constexpr uint32_t kSplitMaxRounds = 256;
+  static constexpr uint32_t kSplitFlagsBytes = 8 * kSplitMaxRounds;
   std::string failure;               // the first reason it failed
   std::map<std::string, int> unsupported;  // instruction names (or reasons) and how often
 };

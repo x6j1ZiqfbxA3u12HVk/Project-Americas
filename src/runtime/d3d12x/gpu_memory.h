@@ -48,6 +48,9 @@ ID3D12RootSignature* translated_graphics_root_signature();
 // (b1, the next 12), the pixel stage's at 2 (b0), the binding table at 3.
 constexpr uint32_t kMeshUserDataConstants = 32;
 ID3D12RootSignature* translated_mesh_root_signature();
+// Split programs' (translate.h): the compute root signature, then the threads' records as a root
+// UAV (u3) and four 32-bit constants (b1).
+ID3D12RootSignature* translated_split_root_signature();
 // The host GPU address of title memory [address, address + size): in a window of its own
 // allocation, or in the committed page pool where its pages lie in a row there; 0 when neither
 // (vertex and index buffers bind it in place).

@@ -682,6 +682,37 @@ TEST_CASE(d3d12x_prebuild_compute_pipelines) {
     const std::string m = list.substr(at, comma - at);
     at = comma + 1;
     if (m.empty()) continue;
+    // A program installed in parts (<marker>.split, host.h): each part, with the split root
+    // signature, as the runtime makes them.
+    if (std::ifstream desc(dxil_dir / (m + ".split")); desc) {
+      std::string word;
+      uint32_t parts = 0;
+      while (desc >> word) {
+        if (word == "parts") desc >> parts;
+      }
+      ID3D12RootSignature* split_root = translated_split_root_signature();
+      CHECK(split_root != nullptr);
+      for (uint32_t i = 0; i < parts && split_root; ++i) {
+        std::ifstream pin(dxil_dir / (m + ".part" + std::to_string(i) + ".dxil"), std::ios::binary);
+        std::vector<uint8_t> code((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+        if (code.empty()) {
+          std::printf("    %s: no part %u\n", m.c_str(), i);
+          break;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = split_root;
+        d.CS = {code.data(), code.size()};
+        const ULONGLONG t0 = GetTickCount64();
+        ID3D12PipelineState* pso = cached_compute_pipeline(d);
+        std::printf("    %s part %u: %zu KiB of DXIL: %s in %.0f s\n", m.substr(0, 16).c_str(), i, code.size() >> 10,
+                    pso ? "built (or found)" : "FAILED", (GetTickCount64() - t0) / 1000.0);
+        CHECK(pso != nullptr);
+        if (!pso) break;
+        save_pipeline_cache();
+        pso->Release();
+      }
+      continue;
+    }
     std::ifstream in(dxil_dir / (m + ".dxil"), std::ios::binary);
     std::vector<uint8_t> code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (code.empty()) {
@@ -709,7 +740,9 @@ TEST_CASE(d3d12x_driver_pipeline_memory) {
   const size_t count = GetEnvironmentVariableA("AM_PIPELINE_MEMORY_COUNT", count_text, sizeof count_text) ? std::stoul(count_text) : 12;
   rt::present::HostGpu* gpu = rt::present::host_gpu();
   if (!gpu) return;
-  ID3D12RootSignature* root = translated_root_signature();
+  // AM_PIPELINE_MEMORY_SPLIT=1: split programs' parts (their root signature).
+  ID3D12RootSignature* root =
+      GetEnvironmentVariableA("AM_PIPELINE_MEMORY_SPLIT", nullptr, 0) ? translated_split_root_signature() : translated_root_signature();
   CHECK(root != nullptr);
   if (!root) return;
   // The program kind of a DXIL container: its DXIL part's version word, kind in the high half.
