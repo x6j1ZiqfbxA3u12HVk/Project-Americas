@@ -2837,3 +2837,22 @@ run; the PC was in use):
   `d3d12x_gpu_validation_sees_a_view_of_another_kind` (runs only with `AMERICAS_D3D12_GBV=all`): it
   reports a heap index past the end; it lets a 2D view read as a 2D array pass.
   `tools\game-run-world-gbv.cmd` runs the world with it for `786280d5e79dfe03`.
+
+### The validation run (23:17, `logs\run-1129-2317-gbv-out-of-memory.txt`): out of memory, ended by hand
+
+* With the debug layer and GPU-based validation the load was slower (44,000 requests in ~8 min)
+  and at frame ~2630, before the world, the GPU's shared (system) memory ran out: `GPU local 6.1
+  of 15.1 GiB, shared 7.5 of 7.3 GiB`, process commit 15.4 GiB, working set 10.3 GiB (88 % of the
+  PC's memory, which Task Manager did not show against the app). Every allocation after it failed
+  (`CreateCommittedResource: E_OUTOFMEMORY`) and the debug layer printed one line each, 200 of them;
+  the user ended the run. No validation report: `786280d5…` had not run yet.
+* Debug-layer errors are now capped per id (10, then a count at each power of two, 300 lines in
+  all).
+* **The text regression the user saw in this run is fixed** (859aeee): it came from today's upkeep
+  change (misses read only when the table had not changed). The runtime is rebuilt with it.
+* **Next, when the PC is free (heavy):** the validation run again with a longer limit and less
+  shared memory: our windows over title memory alone are 4.2 GiB of it (the 1 GiB pool, 1.1 and
+  2.1 GiB allocations), the texture uploads in flight up to 512 MiB (`kUploadBudget`), and the
+  debug layer adds its own. A smaller upload budget during such runs, or validating without the
+  debug layer's other checks, would leave room. Then read the `GPU-BASED VALIDATION` lines for
+  `786280d5…`'s list.

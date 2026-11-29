@@ -172,14 +172,23 @@ namespace {
 
 // AMERICAS_D3D12_DEBUG: D3D12's debug layer, its warnings and errors in our log.
 void CALLBACK on_debug_message(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR text, void*) {
-  // Errors: the first 200. Warnings: the first 5 of each id (some come every frame).
+  // Warnings: the first 5 of each id (some come every frame). Errors: the first 10 of each id,
+  // then a count at each power of two, 300 lines in all (one failed allocation after another
+  // filled the console with the same line).
   static std::atomic<int> errors{0};
   static std::atomic<uint8_t> warnings[4096]{};
+  static std::atomic<uint32_t> error_ids[4096]{};
   if (severity > D3D12_MESSAGE_SEVERITY_WARNING) return;
   if (severity == D3D12_MESSAGE_SEVERITY_WARNING) {
     if (warnings[static_cast<unsigned>(id) % 4096].fetch_add(1, std::memory_order_relaxed) >= 5) return;
-  } else if (errors.fetch_add(1, std::memory_order_relaxed) >= 200) {
-    return;
+  } else {
+    const uint32_t n = error_ids[static_cast<unsigned>(id) % 4096].fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 10 && (n & (n - 1)) != 0) return;
+    if (errors.fetch_add(1, std::memory_order_relaxed) >= 300) return;
+    if (n > 10) {
+      logf("d3d12 debug (error, id %d): %u times so far", static_cast<int>(id), n);
+      return;
+    }
   }
   logf("d3d12 debug (%s, id %d): %s", severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error" : "warning", static_cast<int>(id), text);
 }
