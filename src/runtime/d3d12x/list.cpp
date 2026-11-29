@@ -27,6 +27,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 #include "core/text.h"
@@ -1262,6 +1263,139 @@ bool gpu_copy_memory(HostList& h, ID3D12GraphicsCommandList* list, uint64_t to, 
   return record_memory_copy(list, table, to, from, bytes, fill, value);
 }
 
+// Texel copies (TexelCopy): the source read through a UAV of its own (as the program that wrote
+// it did, so no state changes), each element written to title memory as translated programs
+// write it. Views are kept for each source subresource (the host textures stay referenced).
+ID3D12PipelineState* copy_texels_pipeline() {
+  static ID3D12PipelineState* const pso = []() -> ID3D12PipelineState* {
+    present::HostGpu* gpu = present::host_gpu();
+    ID3D12RootSignature* root = translated_split_root_signature();
+    if (!gpu || !root) return nullptr;
+    const std::string hlsl = shader::runtime_prelude() + R"(
+// am_user[0]: destination (lo, hi), row pitch, slice pitch; am_user[1]: width, rows, depth (in
+// elements), dwords an element; am_user[2]: the source corner (x, y), its view's heap index.
+[numthreads(8, 8, 1)]
+void am_copy_texels(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= am_user[1].x || id.y >= am_user[1].y || id.z >= am_user[1].z) return;
+  RWTexture2DArray<uint4> source = ResourceDescriptorHeap[am_user[2].z];
+  const uint4 v = source.Load(int3(am_user[2].x + id.x, am_user[2].y + id.y, 0));
+  const uint dwords = am_user[1].w;
+  const uint64_t at = am_u64(am_user[0].x, am_user[0].y) + uint64_t(id.z) * am_user[0].w + uint64_t(id.y) * am_user[0].z +
+                      uint64_t(id.x) * dwords * 4u;
+  am_store(at, v.x);
+  if (dwords >= 2u) am_store(at + 4u, v.y);
+  if (dwords >= 4u) {
+    am_store(at + 8u, v.z);
+    am_store(at + 12u, v.w);
+  }
+}
+)";
+    const host::CompileResult r = host::compile_hlsl(hlsl, "am_copy_texels", "cs_6_6");
+    if (!r.ok) {
+      logf("gpu: the texel copy program does not compile: %s", r.messages.substr(0, 300).c_str());
+      return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = root;
+    d.CS = {r.dxil.data(), r.dxil.size()};
+    ID3D12PipelineState* p = nullptr;
+    if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&p)))) return nullptr;
+    return p;
+  }();
+  return pso;
+}
+
+// The 32-bit-channel unsigned format of `bytes` an element a view of `format` may take: the
+// format itself or its typeless family's; 0 for the others (read as other types, not raw).
+DXGI_FORMAT raw_texel_format(DXGI_FORMAT format, uint32_t bytes) {
+  switch (format) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_UINT: return bytes == 16 ? DXGI_FORMAT_R32G32B32A32_UINT : DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_UINT: return bytes == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32_UINT: return bytes == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_UNKNOWN;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+
+std::atomic<uint64_t> g_texel_copies{0};
+
+// A heap index of a UAV of `texture`'s (mip, slice) as raw texels; 0 when none can be made.
+uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint32_t bytes) {
+  static std::mutex lock;
+  static std::map<std::tuple<ID3D12Resource*, uint32_t, uint32_t>, std::pair<ComPtr<ID3D12Resource>, uint32_t>> views;
+  std::lock_guard g(lock);
+  auto& v = views[{texture, mip, slice}];
+  if (v.second) return v.second;
+  present::HostGpu* gpu = present::host_gpu();
+  const D3D12_RESOURCE_DESC d = texture->GetDesc();
+  const DXGI_FORMAT format = raw_texel_format(d.Format, bytes);
+  if (!gpu || format == DXGI_FORMAT_UNKNOWN || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || views.size() > 4096) return 0;
+  D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+  const uint32_t index = allocate_view_slot(&handle);
+  if (!index) return 0;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+  u.Format = format;
+  u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+  u.Texture2DArray = {mip, slice, 1, 0};
+  gpu->device->CreateUnorderedAccessView(texture, nullptr, &u, handle);
+  v = {texture, index};
+  return index;
+}
+
+bool texel_copy_ok(const TexelCopy& t, uint64_t* bytes) {
+  if (t.element_bytes != 4 && t.element_bytes != 8 && t.element_bytes != 16) return false;
+  if (!t.source || !t.width || !t.rows || !t.depth || t.row_pitch > UINT32_MAX || t.slice_pitch > UINT32_MAX) return false;
+  *bytes = (uint64_t{t.depth} - 1) * t.slice_pitch + (uint64_t{t.rows} - 1) * t.row_pitch + uint64_t{t.width} * t.element_bytes;
+  return gpu_sees(t.to, *bytes) && copy_texels_pipeline() && translated_split_root_signature();
+}
+
+}  // namespace
+
+bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, const TexelCopy& t) {
+  uint64_t bytes = 0;
+  if (!table || !texel_copy_ok(t, &bytes)) return false;
+  const uint32_t view = texel_view(t.source, t.mip, t.slice, t.element_bytes);
+  if (!view) return false;
+  flush_page_table(list);
+  D3D12_RESOURCE_BARRIER uav{};
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  list->ResourceBarrier(1, &uav);  // after the work that wrote the source
+  list->SetComputeRootSignature(translated_split_root_signature());
+  list->SetComputeRootUnorderedAccessView(1, table);
+  list->SetComputeRootUnorderedAccessView(2, table);  // unused (u3)
+  const uint32_t user[12] = {static_cast<uint32_t>(t.to), static_cast<uint32_t>(t.to >> 32), static_cast<uint32_t>(t.row_pitch),
+                             static_cast<uint32_t>(t.slice_pitch), t.width, t.rows, t.depth, t.element_bytes / 4, t.x, t.y, view, 0};
+  list->SetComputeRoot32BitConstants(0, 12, user, 0);
+  list->SetPipelineState(copy_texels_pipeline());
+  list->Dispatch((t.width + 7) / 8, (t.rows + 7) / 8, t.depth);
+  list->ResourceBarrier(1, &uav);
+  notify_title_write(t.notify_at, t.notify_bytes, true);  // the texture is uploaded again once this has run
+  ++g_texel_copies;
+  return true;
+}
+
+namespace {
+
+// A list's texel copy into its host list; false when it cannot be done there (then copy.cpp
+// skips it, logged).
+bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCopy& t) {
+  uint64_t bytes = 0;
+  if (!texel_copy_ok(t, &bytes) || !texel_view(t.source, t.mip, t.slice, t.element_bytes)) return false;
+  const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
+  // A target drawn in this list goes back to COMMON first (as SetRenderTargets does), from which
+  // the UAV read promotes it.
+  for (const auto& [r, s] : h.states) {
+    if (r == t.source && s != D3D12_RESOURCE_STATE_COMMON) {
+      host_use(h, t.source, D3D12_RESOURCE_STATE_COMMON);
+      break;
+    }
+  }
+  h.compute_bound = false;  // the copy binds the split root signature; the next dispatch binds its own
+  return record_texel_copy(list, table, t);
+}
+
 void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
   const auto skip = [](const char* why) {
     ++g_indirect_skipped;
@@ -1363,6 +1497,7 @@ void forward(CommandList* l, Command& c) {
     case kCopyResource:
     case kCopyMemoryToMemory:
     case kFillMemory32:
+    case kCopyTextureRegion:
     case kDrawInstanced:
     case kDrawIndexedInstanced:
     case kDispatch:
@@ -1515,6 +1650,11 @@ void forward(CommandList* l, Command& c) {
       uint32_t value = 0;
       bool fill = false;
       if (memory_copy_of(c, to, from, bytes, fill, value)) c.on_gpu = gpu_copy_memory(h, list, to, from, bytes, fill, value);
+      return;
+    }
+    case kCopyTextureRegion: {  // from a texture the GPU writes (copy.cpp does the others)
+      TexelCopy t;
+      if (plan_texel_copy(c, r, t)) c.on_gpu = gpu_copy_texels(h, list, t);
       return;
     }
     case kSyncTopOfPipe:
@@ -2521,7 +2661,8 @@ void frame_present() {
     logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), pipeline_cache_counts().c_str());
     logf("frame %llu: compute pipelines %s; copies done on the GPU %llu, in title memory %llu, not done %llu; UAV clears done %llu, "
          "not done %llu",
-         static_cast<unsigned long long>(f.frame), compute_pipeline_counts().c_str(), static_cast<unsigned long long>(g_gpu_copies.load()),
+         static_cast<unsigned long long>(f.frame), compute_pipeline_counts().c_str(),
+         static_cast<unsigned long long>(g_gpu_copies.load() + g_texel_copies.load()),
          static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
          static_cast<unsigned long long>(g_clears_skipped.load()));
     if (!f.clears.empty()) logf("frame %llu: render-target clears:%s", static_cast<unsigned long long>(f.frame), f.clears.c_str());

@@ -269,6 +269,63 @@ void fill_memory(const Command& c) {
 
 }  // namespace
 
+bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
+  constexpr size_t kLoc = sizeof(D3D12_TEXTURE_COPY_LOCATION);
+  if (c.op != kCopyTextureRegion || c.data_size < 2 * kLoc || c.data_at + c.data_size > r.data.size()) return false;
+  D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+  std::memcpy(&dst, r.data.data() + c.data_at, kLoc);
+  std::memcpy(&src, r.data.data() + c.data_at + kLoc, kLoc);
+  if (src.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) return false;
+  D3D12_RESOURCE_DESC sdesc{};
+  uint64_t saddress = 0;
+  if (!resource_memory(src.pResource, &sdesc, &saddress) || sdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !gpu_written(saddress)) return false;
+  ID3D12Resource* host = host_texture(src.pResource, false);
+  if (!host) return false;
+  TextureLayout ls, ld;
+  Surface ss, sd;
+  if (!texture_surface(src.pResource, src.SubresourceIndex, ss, ls)) return false;
+  const bool dst_texture = dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  if (dst_texture) {
+    if (!texture_surface(dst.pResource, dst.SubresourceIndex, sd, ld) || ld.element_bytes != ls.element_bytes) return false;
+    D3D12_RESOURCE_DESC ddesc{};
+    uint64_t daddress = 0;
+    if (!resource_memory(dst.pResource, &ddesc, &daddress) || gpu_written(daddress)) return false;  // into a host texture: not here
+  } else {
+    ld = ls;
+    if (!footprint_surface(dst, ls.element_bytes, std::max<uint32_t>(ls.element_texels, 1), sd)) return false;
+  }
+  // Each side counts in its own texels: the source's box in the source's, the destination's
+  // corner in the destination's (a block-compressed one's are 4 a side to an element).
+  const uint32_t st = std::max<uint32_t>(ls.element_texels, 1), dt = std::max<uint32_t>(ld.element_texels, 1);
+  uint32_t x0 = 0, y0 = 0, w = ss.width, h = ss.rows;
+  const bool has_box = c.a[5] != 0 && c.data_size >= 2 * kLoc + sizeof(D3D12_BOX);
+  if (has_box) {
+    D3D12_BOX box{};
+    std::memcpy(&box, r.data.data() + c.data_at + 2 * kLoc, sizeof box);
+    if (box.back - box.front > 1) return false;  // 2D only
+    x0 = box.left / st;
+    y0 = box.top / st;
+    w = (box.right - box.left + st - 1) / st;
+    h = (box.bottom - box.top + st - 1) / st;
+  }
+  const uint32_t dx = static_cast<uint32_t>(c.a[1]) / dt, dy = static_cast<uint32_t>(c.a[2]) / dt, dz = static_cast<uint32_t>(c.a[3]);
+  w = std::min({w, ss.width > x0 ? ss.width - x0 : 0u, sd.width > dx ? sd.width - dx : 0u});
+  h = std::min({h, ss.rows > y0 ? ss.rows - y0 : 0u, sd.rows > dy ? sd.rows - dy : 0u});
+  if (!w || !h || dz >= sd.depth) return false;
+  const uint32_t mips = std::max<uint32_t>(sdesc.MipLevels, 1);
+  out.source = host;
+  out.mip = src.SubresourceIndex % mips;
+  out.slice = src.SubresourceIndex / mips;
+  out.x = x0, out.y = y0, out.width = w, out.rows = h, out.depth = 1;
+  out.element_bytes = ls.element_bytes;
+  out.to = sd.at(dx, dy, dz, ls.element_bytes);
+  out.row_pitch = sd.row_pitch;
+  out.slice_pitch = sd.slice_pitch;
+  out.notify_at = sd.base;
+  out.notify_bytes = sd.notify_bytes;
+  return true;
+}
+
 void run_copies(const Recording& r) {
   for (const Command& c : r.commands) {
     if (c.on_gpu) continue;  // recorded into the host list, run there in order

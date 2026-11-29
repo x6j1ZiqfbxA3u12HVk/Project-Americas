@@ -40,6 +40,20 @@ struct Recording;
 void run_copies(const Recording& r);
 uint64_t copies_done();
 uint64_t copies_skipped();
+// A CopyTextureRegion from a texture the GPU writes (its host texture) into title memory (a
+// texture's or a buffer footprint's), as rows of elements: the console's GPU texture compression
+// writes blocks as 64- or 128-bit texels, then copies them into the block-compressed texture.
+struct Command;
+struct TexelCopy {
+  ID3D12Resource* source = nullptr;  // the host texture
+  uint32_t mip = 0, slice = 0;
+  uint32_t x = 0, y = 0;  // the region's corner in the source, in its elements
+  uint32_t width = 0, rows = 0, depth = 0;  // in elements
+  uint32_t element_bytes = 0;
+  uint64_t to = 0, row_pitch = 0, slice_pitch = 0;  // the destination's first element, its pitches
+  uint64_t notify_at = 0, notify_bytes = 0;  // what the copy changes there
+};
+bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out);
 
 // host_pipeline.cpp: the 24-byte marker (hex) of a shader container's program of a stage (a
 // stream subobject type: 1 VS, 2 PS, 6 CS); its precompiled DXIL; a host graphics pipeline

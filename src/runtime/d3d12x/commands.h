@@ -156,6 +156,12 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
 bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, uint64_t to, uint64_t from, uint64_t bytes,
                         bool fill, uint32_t value);
 
+// A texel copy (host.h's TexelCopy: from a texture the GPU writes into title memory) on the GPU
+// in `list`'s order, the source read through a UAV (list.cpp). It binds the split root
+// signature. False when it cannot be done there.
+struct TexelCopy;
+bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, const TexelCopy& t);
+
 // PresentX ends the frame (submitted lists are counted in its summary as they go).
 void frame_present();
 

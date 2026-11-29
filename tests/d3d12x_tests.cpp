@@ -972,6 +972,89 @@ TEST_CASE(d3d12x_memory_copies_run_on_the_gpu_in_order) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// A copy from a texture the GPU writes into title memory, as the console's GPU texture
+// compression does it (128-bit texels, one a block, copied into the compressed texture's memory):
+// a region of the texture's elements lands at the destination's rows, nothing around them.
+TEST_CASE(d3d12x_texel_copy_from_a_gpu_texture_on_the_gpu) {
+  using namespace am;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu) return;
+  auto* mem = static_cast<uint32_t*>(rt::mem::allocate_title_range(65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  std::memset(mem, 0xEE, 65536);
+  CHECK(open_gpu_window(reinterpret_cast<uint64_t>(mem)));
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC td{};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = 8;
+  td.Height = 8;
+  td.DepthOrArraySize = 1;
+  td.MipLevels = 1;
+  td.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+  td.SampleDesc.Count = 1;
+  td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;  // as host textures the GPU writes
+  Microsoft::WRL::ComPtr<ID3D12Resource> texture, upload;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       IID_PPV_ARGS(&texture))));
+  heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC bd{};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = 256 * 8;
+  bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                       IID_PPV_ARGS(&upload))));
+  uint32_t* up = nullptr;
+  CHECK(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&up))));
+  for (uint32_t y = 0; y < 8; ++y) {
+    for (uint32_t x = 0; x < 8; ++x) {
+      for (uint32_t k = 0; k < 4; ++k) up[y * 64 + x * 4 + k] = (y << 12) | (x << 8) | k;  // 256-byte rows
+    }
+  }
+  upload->Unmap(0, nullptr);
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+  gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+  D3D12_TEXTURE_COPY_LOCATION dst{texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  D3D12_TEXTURE_COPY_LOCATION src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_UINT, 8, 8, 1, 256};
+  list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);  // the texture, as a dispatch would have written it
+  flush_page_table(list.Get());
+  flush_bindings(list.Get());
+  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+  list->SetDescriptorHeaps(2, heaps);
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  TexelCopy t;
+  t.source = texture.Get();
+  t.x = 2, t.y = 1, t.width = 3, t.rows = 2, t.depth = 1;
+  t.element_bytes = 16;
+  t.to = base + 1024 + 16;  // element (1, 0) of rows 512 bytes apart
+  t.row_pitch = 512;
+  t.slice_pitch = 4096;
+  t.notify_at = base + 1024, t.notify_bytes = 4096;
+  CHECK(record_texel_copy(list.Get(), bindings_table(), t));
+  list->Close();
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  int wrong = 0;
+  for (uint32_t i = 0; i < 16384; ++i) {
+    const uint64_t at = uint64_t{i} * 4;
+    uint32_t want = 0xEEEEEEEEu;
+    if (at >= 1024 && at < 1024 + 2 * 512) {
+      const uint32_t row = static_cast<uint32_t>((at - 1024) / 512), col = static_cast<uint32_t>((at - 1024) % 512 / 16), k = (at % 16) / 4;
+      if (col >= 1 && col <= 3) want = ((1 + row) << 12) | ((2 + col - 1) << 8) | k;
+    }
+    wrong += mem[i] != want;
+  }
+  CHECK(wrong == 0);
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 // DeserializeGraphicsPipelineStateX's description: the root signature, the register-state packet
 // and the pipeline metadata (address, size each), then four words a stage in the order PS, VS,
 // GS, ES, HS, LS (instructions, size, metadata, size). The pipeline takes its programs from the
