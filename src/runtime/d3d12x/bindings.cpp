@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -255,6 +256,9 @@ struct Bindings {
     uint32_t view = 0;
   };
   std::vector<Evicted> evicted;
+  // The host textures the images' views view, by the image's srv slot (textures the GPU writes;
+  // bindings_forget_host).
+  std::map<uint32_t, ID3D12Resource*> host_views;
   uint64_t frames = 0, evictions = 0;
   uint64_t made_since_check = 0, budget_drops = 0;  // the video memory budget (add_texture)
   const void* recording = nullptr;  // the list being flushed into
@@ -533,7 +537,7 @@ struct Bindings {
     for (auto it = evicted.begin(); it != evicted.end();) {
       if (!it->fence && frames >= it->frame + 3 && oldest_held > it->epoch) it->fence = gpu->signal();
       if (it->fence && gpu->done(it->fence)) {
-        release_view_slot(it->view);
+        if (it->view) release_view_slot(it->view);
         it = evicted.erase(it);
       } else {
         ++it;
@@ -893,6 +897,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         }
       }
     }
+    b->host_views[index] = host;
     b->images.push_back(ib);
     b->table_dirty = true;
     static std::atomic<int> told{0};
@@ -1126,6 +1131,28 @@ void count_host_memory(HostMemoryKind kind, ID3D12Resource* resource) {
 }
 
 uint64_t bindings_drop_epoch() { return g_drop_epoch.load(); }
+
+void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
+  if (!host) return;
+  std::lock_guard g(bindings().lock);
+  Bindings& b = bindings();
+  ID3D12Resource* t = host.Get();
+  std::vector<uint32_t> slots;
+  std::erase_if(b.images, [&](const shader::ImageBinding& i) {
+    auto it = b.host_views.find(i.srv);
+    if (it == b.host_views.end() || it->second != t) return false;
+    slots.push_back(i.srv);
+    if ((i.flags & shader::kImageHasUav) && i.uav) slots.push_back(i.uav);
+    b.host_views.erase(it);
+    return true;
+  });
+  // The texture and its views go together, once no work recorded before now can read them.
+  const uint64_t epoch = g_drop_epoch.load();
+  b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0]});
+  for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k]});
+  ++g_drop_epoch;
+  if (!slots.empty()) b.table_dirty = true;
+}
 
 void bindings_frame_ended() {
   std::lock_guard g(bindings().lock);

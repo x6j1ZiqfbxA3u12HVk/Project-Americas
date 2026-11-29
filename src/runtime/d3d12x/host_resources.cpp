@@ -100,7 +100,6 @@ struct Host {
   ViewHeap rtv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4096};
   ViewHeap dsv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024};
   // Textures of resources the title released, kept until the GPU work submitted before is done.
-  std::vector<std::pair<uint64_t, ComPtr<ID3D12Resource>>> retired;
 };
 
 Host& host() {
@@ -210,6 +209,8 @@ ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc) {
 
 void forget_host_texture(const void* console_resource) {
   Host& h = host();
+  ComPtr<ID3D12Resource> gone;
+  {
   std::lock_guard g(h.lock);
   auto it = h.textures.find(console_resource);
   if (it == h.textures.end()) return;
@@ -230,12 +231,12 @@ void forget_host_texture(const void* console_resource) {
       ++v;
     }
   }
-  // Work submitted so far may still use it: it is released once that work is done.
-  if (present::HostGpu* gpu = present::host_gpu(); gpu && t) {
-    std::erase_if(h.retired, [&](const auto& r) { return gpu->done(r.first); });
-    h.retired.emplace_back(gpu->signal(), std::move(it->second));
-  }
+  gone = std::move(it->second);
   h.textures.erase(it);
+  }
+  // Work recorded so far may still use it, held queues' lists submitted later too: the bindings
+  // release it (and drop the images viewing it) once none can (outside our lock: theirs first).
+  if (present::host_gpu()) bindings_forget_host(std::move(gone));
 }
 
 }  // namespace am::rt::d3d12x

@@ -17,6 +17,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 
@@ -41,6 +42,11 @@ void bindings_frame_ended();
 // texture is released only once no held queue keeps a list that began before its drop
 // (oldest_held_list_epoch, list.cpp), as such a list may still read its view.
 uint64_t bindings_drop_epoch();
+// A host texture whose console resource is gone (host_resources.cpp): the images viewing it leave
+// the table, and it and their views are released as dropped textures are (once no work recorded
+// before can read them). Before, a new resource at the same place with the same descriptor found
+// the old entry and read the freed texture.
+void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host);
 uint64_t oldest_held_list_epoch();  // list.cpp; UINT64_MAX when none is held
 // Where element (x, y) of a subresource lies in a texture's memory, as uploads read it (the 4 KiB
 // standard swizzle for that mode, row by row in our layout for the others, mip tails placed).
