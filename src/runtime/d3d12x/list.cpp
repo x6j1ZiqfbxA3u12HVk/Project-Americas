@@ -253,6 +253,7 @@ void capture(Recording& r, Command& c) {
 
 void forget_dispatch_names(const void* list);
 std::string dispatch_name(const void* list, uint32_t nth);
+std::string indirect_name(const void* list, uint32_t nth);
 
 ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   HostList& h = l->host;
@@ -296,7 +297,10 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   if (present::dred_enabled()) {
     forget_dispatch_names(h.list.Get());
     static std::once_flag once;
-    std::call_once(once, [] { present::set_dispatch_namer(&dispatch_name); });
+    std::call_once(once, [] {
+      present::set_dispatch_namer(&dispatch_name);
+      present::set_indirect_namer(&indirect_name);
+    });
   }
   h.ready = false;
   h.states.clear();
@@ -467,9 +471,24 @@ void note_dispatch_name(const void* list, std::string name) {
   if (v.size() < 16384) v.push_back(std::move(name));
 }
 
+std::map<const void*, std::vector<std::string>> g_indirect_names;  // the same for ExecuteIndirect
+
+void note_indirect_name(const void* list, std::string name) {
+  std::lock_guard g(g_dispatch_names_lock);
+  auto& v = g_indirect_names[list];
+  if (v.size() < 16384) v.push_back(std::move(name));
+}
+
+std::string indirect_name(const void* list, uint32_t nth) {
+  std::lock_guard g(g_dispatch_names_lock);
+  auto it = g_indirect_names.find(list);
+  return it == g_indirect_names.end() || nth >= it->second.size() ? std::string() : it->second[nth];
+}
+
 void forget_dispatch_names(const void* list) {
   std::lock_guard g(g_dispatch_names_lock);
   g_dispatch_names.erase(list);
+  g_indirect_names.erase(list);
 }
 
 std::string dispatch_name(const void* list, uint32_t nth) {
@@ -1235,7 +1254,9 @@ void copy_left(const char* why, uint64_t address) {
 }
 
 bool gpu_can_copy(uint64_t to, uint64_t from, uint64_t bytes, bool fill) {
-  if (!bytes || bytes > (uint64_t{1} << 32)) return false;
+  // AMERICAS_CPU_COPIES=1 (diagnosis): every buffer copy in title memory at submission, as before.
+  static const bool cpu_only = GetEnvironmentVariableA("AMERICAS_CPU_COPIES", nullptr, 0) != 0;
+  if (cpu_only || !bytes || bytes > (uint64_t{1} << 32)) return false;
   if (!gpu_reaches(to, bytes)) return copy_left("the GPU does not see its destination", to), false;
   if (!fill && !gpu_reaches(from, bytes)) return copy_left("the GPU does not see its source", from), false;
   return copy_memory_pipeline() && translated_split_root_signature();
@@ -1498,6 +1519,20 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   ind.offset = at;
   ind.count = a.indirect.Get();
   ind.count_offset = at + records;
+  {
+    // What it runs, with its arguments as the CPU sees them now (the GPU writes them; these are
+    // the last ones it wrote): in DRED's breadcrumbs, and the first few of each kind logged.
+    uint32_t words[8] = {};
+    guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
+    char text[256];
+    std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u", type, describe_pipeline(h.pipeline).substr(0, 120).c_str(), words[0],
+                  words[1], words[2], words[3], words[4]);
+    if (present::dred_enabled()) note_indirect_name(list, text);
+    static std::mutex told_lock;
+    static std::map<uint32_t, int> told;
+    std::lock_guard g(told_lock);
+    if (told[type]++ < 6) logf("gpu: ExecuteIndirect %s", text);
+  }
   const uint64_t before = g_draws_run.load() + g_dispatches_run.load();
   if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) dispatch(h, list, c, &ind);
   else if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) mesh_draw(h, list, c, &ind);

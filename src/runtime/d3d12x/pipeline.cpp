@@ -1018,7 +1018,9 @@ D3D12_DEPTH_STENCIL_DESC depth_stencil_of(const ConsolePipeline& c, DXGI_FORMAT 
   D3D12_DEPTH_STENCIL_DESC d{};
   d.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
   d.FrontFace = d.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
-  if (depth == DXGI_FORMAT_UNKNOWN) return d;
+  // AMERICAS_NO_CONSOLE_DEPTH=1 (diagnosis): console pipelines draw with depth off, as before.
+  static const bool off = GetEnvironmentVariableA("AMERICAS_NO_CONSOLE_DEPTH", nullptr, 0) != 0;
+  if (depth == DXGI_FORMAT_UNKNOWN || off) return d;
   if (c.has_depth_desc) return c.depth_desc;
   if (!c.has_depth_regs) return d;
   return console_depth_stencil(c.depth_control, c.stencil_control, c.stencil_masks);

@@ -51,5 +51,7 @@ void report_device_removed(ID3D12Device* device);
 // device-lost report.
 using DispatchNamer = std::string (*)(const void* list, uint32_t nth);
 void set_dispatch_namer(DispatchNamer namer);
+// The same for a list's ExecuteIndirect operations (the nth of the list's).
+void set_indirect_namer(DispatchNamer namer);
 
 }  // namespace am::rt::present

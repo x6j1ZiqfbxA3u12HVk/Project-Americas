@@ -58,6 +58,8 @@ const char* breadcrumb_name(D3D12_AUTO_BREADCRUMB_OP op) {
 // GPU got) and page faults; on device loss they go to the log, once.
 std::atomic<DispatchNamer> g_dispatch_namer{nullptr};
 void set_dispatch_namer(DispatchNamer namer) { g_dispatch_namer = namer; }
+std::atomic<DispatchNamer> g_indirect_namer{nullptr};
+void set_indirect_namer(DispatchNamer namer) { g_indirect_namer = namer; }
 
 void report_device_removed(ID3D12Device* device) {
   static std::atomic<bool> told{false};
@@ -88,6 +90,11 @@ void report_device_removed(ID3D12Device* device) {
           uint32_t nth = 0;
           for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
           if (const DispatchNamer namer = g_dispatch_namer.load()) context = namer(n->pCommandList, nth);
+        }
+        if (n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT && context.empty()) {
+          uint32_t nth = 0;
+          for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+          if (const DispatchNamer namer = g_indirect_namer.load()) context = namer(n->pCommandList, nth);
         }
         logf("gpu: DRED:   %s%u %s%s%s", i == done ? "-> " : "   ", i, name ? name : ("op " + std::to_string(n->pCommandHistory[i])).c_str(),
              context.empty() ? "" : ": ", context.c_str());
