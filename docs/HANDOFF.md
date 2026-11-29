@@ -2603,3 +2603,10 @@ lives and the world frames are black).
   ones in unfilled indirect records; AMD runs dispatch counts past 65,535; mesh maxima can come
   down to the lane count; D3D12 checks only the DXIL container hash. Their notes also say a texture
   slot shown before its upload ran caused a device loss for them: worth checking ours the same way.
+* **Last run (21:05, `AMERICAS_LIST_WAIT_MS=60000`):** the wait held its queue 60 s with the value
+  unwritten; the moment it was let go, the value was written ("now 2426, last written 2426"). So
+  **the writer is ordered behind the waiting list** (as if on the same queue after it, or behind
+  it in our held-queue order), which on the console would deadlock too: somewhere we put the
+  writer behind the waiter where the console does not. Look at which console queue each of the
+  two lists is executed on (log the queue and list in `queue_op` when a wait is held), and at
+  whether a queue's held op keeps another queue's work back.
