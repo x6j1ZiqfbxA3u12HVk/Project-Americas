@@ -770,6 +770,31 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     ++g_dispatches_skipped;
     return;
   }
+  // AMERICAS_SKIP_PROGRAMS=<marker prefix>,... (diagnosis): dispatches of those programs are
+  // skipped (to tell whether one is what a lost device stopped at).
+  static const std::vector<std::string> skip_programs = [] {
+    std::vector<std::string> out;
+    char text[1024] = {};
+    if (!GetEnvironmentVariableA("AMERICAS_SKIP_PROGRAMS", text, sizeof text)) return out;
+    for (const char* p = text; *p;) {
+      const char* comma = std::strchr(p, ',');
+      const std::string one(p, comma ? comma : p + std::strlen(p));
+      if (!one.empty()) out.push_back(one);
+      if (!comma) break;
+      p = comma + 1;
+    }
+    return out;
+  }();
+  if (!skip_programs.empty()) {
+    const std::string marker = compute_marker_of(h.pipeline);
+    for (const std::string& s : skip_programs) {
+      if (marker.compare(0, s.size(), s) != 0) continue;
+      ++g_dispatches_skipped;
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: a dispatch of %s skipped (AMERICAS_SKIP_PROGRAMS)", marker.c_str());
+      return;
+    }
+  }
   const void* rs_object = nullptr;
   // AMERICAS_PIPELINE_WAIT_MS: how long dispatches of one pipeline wait for it in all (5 s).
   static const uint32_t wait_ms = [] {
