@@ -111,8 +111,20 @@ struct Recording {
 };
 const Recording* recording_of(const void* list);
 
-// queue.cpp's ExecuteCommandListsX: submits the lists' host command lists, in order.
+// queue.cpp's ExecuteCommandLists2X: submits the lists' host command lists, in order (their
+// memory-value waits already met, or let go).
 void submit_lists(unsigned count, void* const* lists);
+// Whether a list's Wait32/64BitValueX are met, or will be by writes of work already submitted
+// (then the host queue's order runs the list after that work). Not met: its console queue holds
+// it. let_go_waits logs (and counts) a held list's waits still not met when it is let go.
+bool list_waits_ready(const void* list);
+void let_go_waits(const void* list);
+// `reach(object, value)` once the host GPU has run the work submitted so far (in order with
+// that work's memory-value writes): a console queue's Signal. The object is the caller's to keep
+// alive until then.
+void after_submitted_work(void (*reach)(void* object, uint64_t value), void* object, uint64_t value);
+// queue.cpp: memory values or fences changed (a held queue may go on).
+void queue_values_changed();
 
 // queue.cpp's ExecuteCommandLists hands each list here; PresentX ends the frame.
 void frame_execute(const void* list);

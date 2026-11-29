@@ -256,6 +256,66 @@ TEST_CASE(d3d12x_queue_signals_fence_at_once) {
   CHECK(slot<ULONG(WINAPI*)(void*)>(fence, 2)(fence) == 0);  // released and freed
 }
 
+// A queue's Wait holds that queue's later work (here a Signal) until another queue signals the
+// awaited value; the other queue goes on meanwhile.
+TEST_CASE(d3d12x_queue_wait_holds_only_its_queue) {
+  void* device = make_device();
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  void *a = nullptr, *b = nullptr, *f = nullptr, *g = nullptr;
+  using CreateQueueFn = HRESULT(WINAPI*)(void*, const void*, const GUID*, void**);
+  using CreateFenceFn = HRESULT(WINAPI*)(void*, UINT64, UINT, const GUID*, void**);
+  using FenceOpFn = HRESULT(WINAPI*)(void*, void*, UINT64);
+  using ValueFn = UINT64(WINAPI*)(void*);
+  CHECK(slot<CreateQueueFn>(device, 8)(device, &qd, nullptr, &a) == S_OK);
+  CHECK(slot<CreateQueueFn>(device, 8)(device, &qd, nullptr, &b) == S_OK);
+  CHECK(slot<CreateFenceFn>(device, 36)(device, 0, 0, nullptr, &f) == S_OK);
+  CHECK(slot<CreateFenceFn>(device, 36)(device, 0, 0, nullptr, &g) == S_OK);
+  CHECK(slot<FenceOpFn>(a, 17)(a, f, 1) == S_OK);  // A waits for F = 1
+  CHECK(slot<FenceOpFn>(a, 16)(a, g, 1) == S_OK);  // then signals G = 1
+  Sleep(20);
+  CHECK(slot<ValueFn>(g, 8)(g) == 0);              // held behind the wait
+  CHECK(slot<FenceOpFn>(b, 16)(b, f, 1) == S_OK);  // B signals F = 1
+  CHECK(slot<ValueFn>(f, 8)(f) == 1);
+  const ULONGLONG until = GetTickCount64() + 1000;
+  while (slot<ValueFn>(g, 8)(g) != 1 && GetTickCount64() < until) Sleep(1);
+  CHECK(slot<ValueFn>(g, 8)(g) == 1);              // A went on
+}
+
+// A list's memory-value wait (Wait32BitValueX) holds its queue, not the thread that submits it:
+// the value comes from a list submitted after it on another queue, and the waiting list's own
+// write lands once that one has run.
+TEST_CASE(d3d12x_list_wait_met_by_a_later_list_of_another_queue) {
+  void* device = make_device();
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  void *a = nullptr, *b = nullptr;
+  using CreateQueueFn = HRESULT(WINAPI*)(void*, const void*, const GUID*, void**);
+  CHECK(slot<CreateQueueFn>(device, 8)(device, &qd, nullptr, &a) == S_OK);
+  CHECK(slot<CreateQueueFn>(device, 8)(device, &qd, nullptr, &b) == S_OK);
+  const uint32_t desc[4] = {0, 2, 1, 0};
+  using CreateListFn = HRESULT(WINAPI*)(void*, const uint32_t*, void*, void*, const GUID*, void**);
+  void *waiter = nullptr, *writer = nullptr;
+  CHECK(slot<CreateListFn>(device, 73)(device, desc, nullptr, nullptr, nullptr, &waiter) == S_OK);
+  CHECK(slot<CreateListFn>(device, 73)(device, desc, nullptr, nullptr, nullptr, &writer) == S_OK);
+  alignas(8) static volatile uint32_t flag = 0, done = 0;
+  using WaitFn = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);
+  using WriteFn = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);
+  slot<WaitFn>(waiter, 73)(waiter, reinterpret_cast<uint64_t>(&flag), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 5, 0);
+  slot<WriteFn>(waiter, 71)(waiter, reinterpret_cast<uint64_t>(&done), 7, 0, 0);
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(waiter, 9)(waiter) == S_OK);
+  slot<WriteFn>(writer, 71)(writer, reinterpret_cast<uint64_t>(&flag), 5, 0, 0);
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(writer, 9)(writer) == S_OK);
+  using ExecuteFn = void(WINAPI*)(void*, UINT, void* const*, uint64_t, UINT);
+  const ULONGLONG t0 = GetTickCount64();
+  slot<ExecuteFn>(a, 35)(a, 1, &waiter, 0, 0);     // its wait not met: queue A holds it
+  CHECK(GetTickCount64() - t0 < 500);              // the submitting thread goes on
+  CHECK(done == 0);
+  slot<ExecuteFn>(b, 35)(b, 1, &writer, 0, 0);
+  const ULONGLONG until = GetTickCount64() + 1500;
+  while (done != 7 && GetTickCount64() < until) Sleep(1);
+  CHECK(flag == 5 && done == 7);
+  CHECK(GetTickCount64() - t0 < 1500);             // met, not let go after 2 s
+}
+
 // The lists' copies, done in title memory at submission: a buffer region, a whole buffer, and
 // rows of a buffer footprint into a texture subresource (texels linear in it, layout.h).
 TEST_CASE(d3d12x_copies_in_title_memory) {

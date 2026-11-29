@@ -1,5 +1,10 @@
-// Command queues and fences, null back end: work submitted to a queue counts as finished at
-// once, so a fence reaches a value as soon as anything signals it.
+// Command queues and fences. Each console queue runs its work in order, as on the console: a
+// queue's Signal reaches its fence once the host GPU has run the work submitted before it; a
+// queue's Wait, and a list's memory-value wait (Wait32/64BitValueX), hold that queue's later work
+// only. All console queues submit to the host's one queue: work goes at once unless its queue is
+// held; a held queue's work waits here and a thread of ours submits it, in order, once the wait
+// is met (a signal another queue issues, a value submitted work writes). A list's wait not met in
+// 2 s is let go, and a queue's Wait in 10 s, both logged.
 //
 // Slot numbers: D3D12's order where the game's calls agree with it (ID3D12Fence, the start of
 // ID3D12CommandQueue); the rest stay probes until the game shows what they are. Implemented slots
@@ -11,7 +16,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <set>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,12 +42,19 @@ namespace {
 // The fence's value is a 64-bit word in memory, as on the console, where the GPU writes it and
 // title code reads it directly (slot 12 gives its address).
 struct Fence : Object {
-  explicit Fence(uint64_t initial) : value(initial) {}
+  explicit Fence(uint64_t initial) : value(initial), issued(initial) {}
   std::mutex lock;
   std::atomic<uint64_t> value;
+  std::atomic<uint64_t> issued;  // the highest value a signal is issued for (reached, or after submitted work)
+  void issue(uint64_t v) {
+    uint64_t was = issued.load();
+    while (was < v && !issued.compare_exchange_weak(was, v)) {
+    }
+  }
   std::vector<std::pair<uint64_t, HANDLE>> waits;  // events to set when the value is reached
 
   void signal(uint64_t v) {
+    issue(v);
     std::vector<HANDLE> ready;
     {
       std::lock_guard g(lock);
@@ -83,8 +100,17 @@ HRESULT WINAPI fence_set_event_on_completion(Fence* self, UINT64 value, HANDLE e
 
 HRESULT WINAPI fence_signal(Fence* self, UINT64 value) {
   trace(self, 10, "Signal", value, 0, 0);
-  self->signal(value);
+  self->signal(value);  // the CPU's: at once
+  queue_values_changed();
   return S_OK;
+}
+
+// A queue's signal reaching its fence (after_submitted_work), which was kept alive until now.
+void fence_reach(void* object, uint64_t value) {
+  auto* f = static_cast<Fence*>(object);
+  f->signal(value);
+  release(f);
+  queue_values_changed();
 }
 
 const Kind& fence_kind() {
@@ -99,22 +125,143 @@ const Kind& fence_kind() {
 
 // ---- command queue ----
 
+// A queue's work in order: lists to submit, a signal, a wait.
+struct QueueOp {
+  enum Kind : uint8_t { kExecute, kSignal, kWait } kind = kExecute;
+  std::vector<void*> lists;  // kExecute: still to submit (referenced while held)
+  Fence* fence = nullptr;    // kSignal, kWait (referenced while held)
+  uint64_t value = 0;
+  uint64_t held_since = 0;   // the tick it first could not run
+};
+
 struct Queue : Object {
   Queue(const void* desc, size_t size) {
     std::memcpy(this->desc, desc, size < sizeof this->desc ? size : sizeof this->desc);
   }
   uint32_t desc[8] = {};
+  std::mutex lock;
+  std::deque<QueueOp> held;  // work behind a wait not met yet, in order
 };
+
+std::atomic<uint64_t> g_queue_holds{0};  // ops held behind a wait (for the log)
+
+// Runs `op` as far as it can (the queue's lock held); false while it waits.
+bool run_op(QueueOp& op) {
+  const uint64_t now = GetTickCount64();
+  switch (op.kind) {
+    case QueueOp::kSignal:
+      op.fence->issue(op.value);
+      add_ref(op.fence);  // until it reaches the value
+      after_submitted_work(&fence_reach, op.fence, op.value);
+      return true;
+    case QueueOp::kWait: {
+      if (op.fence->issued.load() >= op.value) return true;  // the host queue's order does the rest
+      if (!op.held_since) op.held_since = now;
+      if (now - op.held_since < 10000) return false;
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        logf("d3d12x: a queue waits for fence value %llu (issued %llu): not met in 10 s, let go", static_cast<unsigned long long>(op.value),
+             static_cast<unsigned long long>(op.fence->issued.load()));
+      }
+      return true;
+    }
+    case QueueOp::kExecute: {
+      size_t ready = 0;
+      for (; ready < op.lists.size(); ++ready) {
+        if (list_waits_ready(op.lists[ready])) continue;
+        if (!op.held_since) op.held_since = now;
+        if (ready > 0 || now - op.held_since < 2000) break;
+        let_go_waits(op.lists[ready]);  // the head list, held 2 s
+      }
+      if (ready) {
+        submit_lists(static_cast<unsigned>(ready), op.lists.data());
+        op.lists.erase(op.lists.begin(), op.lists.begin() + static_cast<std::ptrdiff_t>(ready));
+        op.held_since = 0;
+      }
+      return op.lists.empty();
+    }
+  }
+  return true;
+}
+
+// The held queues, and the thread that runs their work once it can.
+std::mutex g_held_lock;
+std::condition_variable g_held_wake;
+std::set<Queue*> g_held;  // referenced while in here
+bool g_held_changed = false;
+
+void release_op(QueueOp& op, bool referenced) {
+  if (!referenced) return;
+  for (void* l : op.lists) release(static_cast<Object*>(l));
+  if (op.fence) release(op.fence);
+}
+
+void run_held_queues() {
+  for (;;) {
+    std::vector<Queue*> queues;
+    {
+      std::unique_lock g(g_held_lock);
+      g_held_wake.wait_for(g, std::chrono::milliseconds(g_held.empty() ? 1000 : 1), [] { return g_held_changed; });
+      g_held_changed = false;
+      queues.assign(g_held.begin(), g_held.end());
+    }
+    for (Queue* q : queues) {
+      bool empty = false;
+      {
+        std::lock_guard g(q->lock);
+        while (!q->held.empty() && run_op(q->held.front())) {
+          release_op(q->held.front(), true);
+          q->held.pop_front();
+        }
+        empty = q->held.empty();
+      }
+      if (empty) {
+        std::lock_guard g(g_held_lock);
+        if (g_held.erase(q)) release(q);
+      }
+    }
+  }
+}
+
+// A queue's next op from the title: run at once when the queue holds nothing and it can run,
+// else held (in order) for run_held_queues.
+void queue_op(Queue* q, QueueOp op) {
+  std::lock_guard g(q->lock);
+  if (q->held.empty() && run_op(op)) return;
+  for (void* l : op.lists) add_ref(static_cast<Object*>(l));
+  if (op.fence) add_ref(op.fence);
+  q->held.push_back(std::move(op));
+  ++g_queue_holds;
+  static std::once_flag started;
+  std::call_once(started, [] { std::thread(run_held_queues).detach(); });
+  std::lock_guard h(g_held_lock);
+  if (g_held.insert(q).second) add_ref(q);
+  g_held_changed = true;
+  g_held_wake.notify_one();
+}
 
 HRESULT WINAPI queue_signal(Queue* self, Object* fence, UINT64 value) {
   trace(self, 16, "Signal", reinterpret_cast<uint64_t>(fence), value, 0);
-  if (Object* f = object_of_kind(fence, fence_kind())) static_cast<Fence*>(f)->signal(value);
+  Object* f = object_of_kind(fence, fence_kind());
+  if (!f) return E_INVALIDARG;
+  QueueOp op;
+  op.kind = QueueOp::kSignal;
+  op.fence = static_cast<Fence*>(f);
+  op.value = value;
+  queue_op(self, std::move(op));
   return S_OK;
 }
 
 HRESULT WINAPI queue_wait(Queue* self, Object* fence, UINT64 value) {
   trace(self, 17, "Wait", reinterpret_cast<uint64_t>(fence), value, 0);
-  return S_OK;  // the null back end has nothing to wait for
+  Object* f = object_of_kind(fence, fence_kind());
+  if (!f) return E_INVALIDARG;
+  QueueOp op;
+  op.kind = QueueOp::kWait;
+  op.fence = static_cast<Fence*>(f);
+  op.value = value;
+  queue_op(self, std::move(op));
+  return S_OK;
 }
 
 HRESULT WINAPI queue_get_timestamp_frequency(Queue* self, UINT64* frequency) {
@@ -134,8 +281,11 @@ void WINAPI queue_execute_command_lists(Queue* self, UINT count, void* const* li
 // submits its frame's lists here twice a frame.
 void WINAPI queue_execute_command_lists_x(Queue* self, UINT count, void* const* lists, uint64_t token, UINT flags) {
   trace(self, 35, "ExecuteCommandLists2X", count, token, flags);
-  for (UINT i = 0; lists && i < count; ++i) frame_execute(lists[i]);
-  submit_lists(count, lists);
+  if (!lists || !count) return;
+  for (UINT i = 0; i < count; ++i) frame_execute(lists[i]);
+  QueueOp op;
+  op.lists.assign(lists, lists + count);
+  queue_op(self, std::move(op));
 }
 
 // Slot 31: CopyPageMappingsBatchX(batch count, batches, pool, pool pages, flags). The pool is
@@ -214,6 +364,13 @@ const Kind& queue_kind() {
 }
 
 }  // namespace
+
+void queue_values_changed() {
+  std::lock_guard g(g_held_lock);
+  if (g_held.empty()) return;
+  g_held_changed = true;
+  g_held_wake.notify_one();
+}
 
 HRESULT create_queue(const void* desc, size_t desc_size, const GUID* riid, void** out, const char* how) {
   if (!out) return E_POINTER;

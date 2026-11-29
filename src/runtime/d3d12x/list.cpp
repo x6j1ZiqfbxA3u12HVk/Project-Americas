@@ -1303,6 +1303,8 @@ const Kind& list_kind() {
 struct ValueWrite {
   uint64_t address = 0, value = 0;
   uint32_t bytes = 4, flags = 0;  // flags 1: the GPU timestamp, 2: the system timestamp (64 bits)
+  void (*reach)(void* object, uint64_t value) = nullptr;  // in place of a write: a fence reaching `value`
+  void* object = nullptr;
 };
 
 // The last value our writes put at each address (to tell a wait whose writer never ran from one
@@ -1316,6 +1318,10 @@ void note_written(uint64_t address, uint64_t value) {
 }
 
 void write_value(const ValueWrite& w) {
+  if (w.reach) {
+    w.reach(w.object, w.value);
+    return;
+  }
   uint64_t v = w.value;
   note_written(w.address, v);
   if (w.bytes == 8 && (w.flags & 3)) {  // both clocks tick at the queue's timestamp frequency, QPC's
@@ -1378,6 +1384,7 @@ class ValueWriter {
         wake_.wait(g, [this] { return !queue_.empty(); });
         next = std::move(queue_.front());
         queue_.pop_front();
+        busy_ = true;
       }
       present::HostGpu* gpu = present::host_gpu();
       if (next.first && gpu && !gpu->done(next.first) && event) {
@@ -1394,14 +1401,45 @@ class ValueWriter {
         }
       }
       for (const ValueWrite& w : next.second) write_value(w);
+      {
+        std::lock_guard g(lock_);
+        busy_ = false;
+      }
+      queue_values_changed();
     }
   }
+
+ public:
+  // Whether a write still to come (its work submitted) puts a value meeting the wait there.
+  bool pending_meets(uint64_t address, uint32_t bytes, uint32_t comparison, uint64_t reference);
+  // Nothing queued or being written.
+  bool idle() {
+    std::lock_guard g(lock_);
+    return queue_.empty() && !busy_;
+  }
+
+ private:
 
   std::mutex lock_;
   std::condition_variable wake_;
   std::deque<std::pair<uint64_t, std::vector<ValueWrite>>> queue_;
   bool started_ = false;
+  bool busy_ = false;  // writing an entry taken off the queue
 };
+
+bool value_met(uint32_t comparison, uint64_t value, uint64_t reference);
+
+bool ValueWriter::pending_meets(uint64_t address, uint32_t bytes, uint32_t comparison, uint64_t reference) {
+  std::lock_guard g(lock_);
+  for (const auto& [fence, writes] : queue_) {
+    for (const ValueWrite& w : writes) {
+      if (w.reach || w.address != address || (w.flags & 3)) continue;
+      const uint64_t v = bytes == 4 ? (w.value & 0xFFFFFFFFu) : w.value;
+      if (value_met(comparison, v, reference)) return true;
+    }
+  }
+  return false;
+}
 
 ValueWriter& value_writer() {
   static ValueWriter* const w = new ValueWriter;
@@ -1430,25 +1468,27 @@ bool value_met(uint32_t comparison, uint64_t value, uint64_t reference) {
   }
 }
 
-// A list's waits hold its submission (the host queue cannot wait for memory): the values come
-// from earlier lists' writes or from the CPU. A wait not met in 2 s is let go, and said (and
-// counted in the frame log: on the console only the waiting queue waits, so a value another
-// queue's later list writes stalls our submitting thread instead).
+// A list's memory-value waits (Wait32/64BitValueX), as the console's GPU does them: the list's
+// queue waits, the others go on. Met now, or by a write of work already submitted (the host
+// queue runs this list after that work): ready. Else its console queue holds it (queue.cpp) until
+// a value changes; a wait not met in 2 s is let go, logged and counted in the frame log.
 std::atomic<uint64_t> g_waits_let_go{0};
-void wait_for_values(const Recording& r) {
+bool wait_ready(const Command& c) {
+  const uint32_t bytes = c.op == kWaitValue32 ? 4 : 8;
+  const uint64_t address = c.a[0], reference = bytes == 4 ? (c.a[2] & 0xFFFFFFFFu) : c.a[2];
+  const uint32_t comparison = static_cast<uint32_t>(c.a[1]);
+  if (address < 0x10000) return true;
+  return value_met(comparison, read_value(address, bytes), reference) || value_writer().pending_meets(address, bytes, comparison, reference);
+}
+
+void log_unmet_waits(const Recording& r) {
   for (const Command& c : r.commands) {
     if (c.op != kWaitValue32 && c.op != kWaitValue64) continue;
     const uint32_t bytes = c.op == kWaitValue32 ? 4 : 8;
     const uint64_t address = c.a[0], reference = bytes == 4 ? (c.a[2] & 0xFFFFFFFFu) : c.a[2];
     const uint32_t comparison = static_cast<uint32_t>(c.a[1]);
-    if (address < 0x10000) continue;
-    const ULONGLONG start = GetTickCount64();
-    bool met = value_met(comparison, read_value(address, bytes), reference);
-    while (!met && GetTickCount64() - start < 2000) {
-      Sleep(0);
-      met = value_met(comparison, read_value(address, bytes), reference);
-    }
-    if (!met) {
+    if (wait_ready(c)) continue;
+    {
       ++g_waits_let_go;
       static std::atomic<int> logged{0};
       if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -1618,6 +1658,37 @@ const Recording* recording_of(const void* list) {
   return o ? &static_cast<CommandList*>(o)->rec : nullptr;
 }
 
+std::atomic<uint64_t> g_last_submitted{0};  // the host fence of the latest submission
+
+bool list_waits_ready(const void* list) {
+  const Recording* r = recording_of(list);
+  if (!r) return true;
+  for (const Command& c : r->commands) {
+    if ((c.op == kWaitValue32 || c.op == kWaitValue64) && !wait_ready(c)) return false;
+  }
+  return true;
+}
+
+void let_go_waits(const void* list) {
+  if (const Recording* r = recording_of(list)) log_unmet_waits(*r);
+}
+
+void after_submitted_work(void (*reach)(void* object, uint64_t value), void* object, uint64_t value) {
+  // Nothing in flight (the host GPU has run every submission, no write is pending): at once, as
+  // an idle console queue's signal lands.
+  const uint64_t last = g_last_submitted.load(std::memory_order_acquire);
+  present::HostGpu* gpu = present::host_gpu();
+  if ((!last || !gpu || gpu->done(last)) && value_writer().idle()) {
+    reach(object, value);
+    return;
+  }
+  ValueWrite w;
+  w.reach = reach;
+  w.object = object;
+  w.value = value;
+  value_writer().add(last, {w});
+}
+
 void submit_lists(UINT count, void* const* lists) {
   if (!lists) return;
   present::HostGpu* gpu = present::host_gpu();
@@ -1628,7 +1699,6 @@ void submit_lists(UINT count, void* const* lists) {
     Object* o = object_of_kind(lists[i], list_kind());
     if (!o) continue;
     const Recording& r = static_cast<CommandList*>(o)->rec;
-    wait_for_values(r);
     run_copies(r);  // in title memory, before the uploads below read it
     collect_writes(r, writes);
     if (!gpu) continue;
@@ -1646,6 +1716,7 @@ void submit_lists(UINT count, void* const* lists) {
   ID3D12CommandList* uploads = texture_uploads_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
+  g_last_submitted.store(done, std::memory_order_release);
   {
     std::vector<std::string> programs;
     for (HostList* h : owners) {
