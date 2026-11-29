@@ -75,7 +75,12 @@ enum Op : uint16_t {
   kWriteValue64 = 72,
   kWaitValue32 = 73,
   kWaitValue64 = 74,
+  kSetPixelShaderZOrder = 75,  // a pixel shader's depth-test order forced (a hint: ignored)
+  kSetShadingRate = 126,       // variable-rate shading (ignored: full rate)
+  kSyncTopOfPipe = 131,        // pipeline syncs: flags, control flags, address, size
+  kSyncBottomOfPipe = 132,
   kReset = 139,
+  kSetQuadSampleMask = 142,    // a sample mask a pixel of each 2x2 quad, over the pipeline's
   kBarrier = 146,
 };
 

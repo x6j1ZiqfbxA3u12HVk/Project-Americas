@@ -1088,6 +1088,25 @@ void forward(CommandList* l, const Command& c) {
     case kDispatch:
     case 80: dispatch(h, list, c); return;
     case 129: mesh_draw(h, list, c); return;
+    case kSyncTopOfPipe:
+    case kSyncBottomOfPipe: {
+      // The console's pipeline syncs (flushes, idles, cache writebacks and invalidations, by
+      // their flags): on the host, all earlier work's memory writes seen by what follows.
+      if (!c.a[0]) return;
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+      list->ResourceBarrier(1, &b);
+      return;
+    }
+    case kSetQuadSampleMask: {
+      // A sample mask a pixel of each 2x2 quad over the pipeline's: the host's comes from the
+      // pipeline only. Logged, to see what the title masks.
+      static std::atomic<int> told{0};
+      if (c.a[0] != ~uint64_t{0} && told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        logf("gpu: a quad sample mask 0x%016llx (not applied: the host's comes from the pipeline)", static_cast<unsigned long long>(c.a[0]));
+      }
+      return;
+    }
     case kClearUavUint:
     case kClearUavFloat: clear_uav(h, list, c, l->rec); return;
     // Vertex and index buffers in place: title memory at its host GPU address (null when the
@@ -1573,6 +1592,11 @@ const char* op_name(uint16_t op) {
     case kEndEvent: return "EndEvent";
     case kExecuteIndirect: return "ExecuteIndirect";
     case kSetDepthBounds: return "OMSetDepthBounds";
+    case kSetPixelShaderZOrder: return "SetPixelShaderDepthForceZOrder";
+    case kSetShadingRate: return "RSSetShadingRate";
+    case kSyncTopOfPipe: return "SyncTopOfPipe";
+    case kSyncBottomOfPipe: return "SyncBottomOfPipe";
+    case kSetQuadSampleMask: return "OMSetQuadSampleMask";
     case kWriteValue32: return "WriteValue32";
     case kWriteValue64: return "WriteValue64";
     case kWaitValue32: return "WaitValue32";
