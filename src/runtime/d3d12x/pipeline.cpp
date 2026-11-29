@@ -1721,7 +1721,14 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   };
   std::atomic<int> failed{0}, waiting{0};
   std::atomic<size_t> next{0};
-  const int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 2, 8);
+  // One driver compile a hardware thread: each runs on one thread, and graphics programs (well
+  // under 1 MiB of DXIL) take well under a gigabyte each; half the threads left the CPU half idle.
+  // AMERICAS_PREBUILD_JOBS sets another count.
+  int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 2, 16);
+  if (char text[8] = {}; GetEnvironmentVariableA("AMERICAS_PREBUILD_JOBS", text, sizeof text)) {
+    workers = std::clamp(std::atoi(text), 1, 16);
+  }
+  logf("prebuild: %d at a time", workers);
   set_compile_slots(workers);
   const auto work = [&] {
     for (size_t at; (at = next.fetch_add(1)) < recipes.size();) {
