@@ -273,8 +273,17 @@ HRESULT WINAPI queue_get_timestamp_frequency(Queue* self, UINT64* frequency) {
   return S_OK;
 }
 
+// Slot 10, D3D12's ExecuteCommandLists(count, lists): as ExecuteCommandLists2X without its frame
+// token.
 void WINAPI queue_execute_command_lists(Queue* self, UINT count, void* const* lists) {
   trace(self, 10, "ExecuteCommandLists", count, reinterpret_cast<uint64_t>(lists), 0);
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: ExecuteCommandLists (slot 10) with %u lists", count);
+  if (!lists || !count) return;
+  for (UINT i = 0; i < count; ++i) frame_execute(lists[i]);
+  QueueOp op;
+  op.lists.assign(lists, lists + count);
+  queue_op(self, std::move(op));
 }
 
 // Slot 35, ExecuteCommandLists2X(count, lists, frame token, flags): the game

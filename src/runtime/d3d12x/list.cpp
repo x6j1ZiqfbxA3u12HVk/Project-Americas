@@ -62,9 +62,16 @@ HRESULT WINAPI allocator_reset(Allocator* self) {
   return S_OK;
 }
 
+// Slot 9, SetAllocatorCallbackX(callback, context): the title's own allocator for the memory the
+// allocator's lists use. Ours allocate their own (AllocateFromCommandAllocatorX): kept, not called.
+void WINAPI allocator_set_callback(Allocator* self, uint64_t callback, uint64_t context) {
+  trace(self, 9, "SetAllocatorCallbackX", callback, context, 0);
+}
+
 const Kind& allocator_kind() {
   static const Kind k("command allocator", 32, {
       {8, "Reset", reinterpret_cast<void*>(&allocator_reset)},
+      {9, "SetAllocatorCallbackX", reinterpret_cast<void*>(&allocator_set_callback)},
   });
   return k;
 }

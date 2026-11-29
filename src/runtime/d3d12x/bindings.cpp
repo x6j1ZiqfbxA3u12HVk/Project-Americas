@@ -318,8 +318,11 @@ struct Bindings {
     for (uint32_t k = 0; k < written; ++k) {
       uint32_t r[12];
       std::memcpy(r, p + 32 + size_t{k} * 48, sizeof r);
+      // An all-zero T# is the console's null texture (reads give zero, as ours do): not a miss.
+      const bool null_image = r[0] == 1 && !(r[4] | r[5] | r[6] | r[7] | r[8] | r[9] | r[10] | r[11]);
       if (r[0] == 2) add_sampler(r + 4);
-      else if (r[0] == 1 && add_from_descriptor(r + 4)) {
+      else if (null_image) {
+      } else if (r[0] == 1 && add_from_descriptor(r + 4)) {
       } else if (r[0] == 1 && unknown_images.fetch_add(1) < 8) {
         logf("gpu: a shader used a texture we did not make (T# %08x %08x %08x %08x %08x %08x %08x %08x)", r[4], r[5], r[6], r[7],
              r[8], r[9], r[10], r[11]);

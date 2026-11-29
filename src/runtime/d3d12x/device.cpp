@@ -252,6 +252,19 @@ HRESULT WINAPI create_command_signature(Device*, const D3D12_COMMAND_SIGNATURE_D
   return S_OK;
 }
 
+// Slot 74, RegisterPagePoolX(pool address, pages, handle out): locks a page pool's physical pages
+// for the GPU's page mappings (queue slot 31). Our mappings take pool pages as they come; the
+// handle names the pool (its address).
+HRESULT WINAPI register_page_pool_x(Device*, uint64_t pool, UINT pages, HANDLE* handle) {
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+    logf("d3d12x: RegisterPagePoolX(0x%llx, %u pages)", static_cast<unsigned long long>(pool), pages);
+  }
+  if (!handle) return E_POINTER;
+  *handle = reinterpret_cast<HANDLE>(pool | 1);
+  return pool && pages ? S_OK : E_INVALIDARG;
+}
+
 // Slot 127: committed resource creation, shaped like D3D12's CreateCommittedResource3: (heap
 // properties, heap flags, description, initial barrier layout, clear value, protected session,
 // castable format count, castable formats, riid, out). The game asks for ID3D12Resource.
@@ -283,6 +296,7 @@ std::vector<Method> device_methods() {
       {71, "CreatePlacedRawUnorderedAccessViewX", reinterpret_cast<void*>(&create_uav_x)},
       {39, "CreateQueryHeap", reinterpret_cast<void*>(&create_query_heap)},
       {41, "CreateCommandSignature", reinterpret_cast<void*>(&create_command_signature)},
+      {74, "RegisterPagePoolX", reinterpret_cast<void*>(&register_page_pool_x)},
       {73, "CreateCommandListX", reinterpret_cast<void*>(&create_command_list_x)},
       {86, "CreatePipelineState", reinterpret_cast<void*>(&create_pipeline_state)},
       {127, "CreateCommittedResource3", reinterpret_cast<void*>(&create_committed_resource_x)},
