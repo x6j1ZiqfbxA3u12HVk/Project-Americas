@@ -279,20 +279,27 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   D3D12_RESOURCE_DESC sdesc{};
   uint64_t saddress = 0;
   if (!resource_memory(src.pResource, &sdesc, &saddress) || sdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !gpu_written(saddress)) return false;
+  // Past here a copy the GPU should do: why it cannot is logged (the first few).
+  const auto no = [](const char* why) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: a copy from a texture the GPU writes not planned: %s", why);
+    return false;
+  };
   ID3D12Resource* host = host_texture(src.pResource, false);
-  if (!host) return false;
+  if (!host) return no("no host texture");
   TextureLayout ls, ld;
   Surface ss, sd;
-  if (!texture_surface(src.pResource, src.SubresourceIndex, ss, ls)) return false;
+  if (!texture_surface(src.pResource, src.SubresourceIndex, ss, ls)) return no("its source cannot be laid out");
   const bool dst_texture = dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   if (dst_texture) {
-    if (!texture_surface(dst.pResource, dst.SubresourceIndex, sd, ld) || ld.element_bytes != ls.element_bytes) return false;
+    if (!texture_surface(dst.pResource, dst.SubresourceIndex, sd, ld)) return no("its destination cannot be laid out");
+    if (ld.element_bytes != ls.element_bytes) return no("elements of different sizes");
     D3D12_RESOURCE_DESC ddesc{};
     uint64_t daddress = 0;
-    if (!resource_memory(dst.pResource, &ddesc, &daddress) || gpu_written(daddress)) return false;  // into a host texture: not here
+    if (!resource_memory(dst.pResource, &ddesc, &daddress) || gpu_written(daddress)) return no("into a texture the GPU writes");
   } else {
     ld = ls;
-    if (!footprint_surface(dst, ls.element_bytes, std::max<uint32_t>(ls.element_texels, 1), sd)) return false;
+    if (!footprint_surface(dst, ls.element_bytes, std::max<uint32_t>(ls.element_texels, 1), sd)) return no("a footprint of no resource");
   }
   // Each side counts in its own texels: the source's box in the source's, the destination's
   // corner in the destination's (a block-compressed one's are 4 a side to an element).
@@ -302,7 +309,7 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   if (has_box) {
     D3D12_BOX box{};
     std::memcpy(&box, r.data.data() + c.data_at + 2 * kLoc, sizeof box);
-    if (box.back - box.front > 1) return false;  // 2D only
+    if (box.back - box.front > 1) return no("a box of several slices");
     x0 = box.left / st;
     y0 = box.top / st;
     w = (box.right - box.left + st - 1) / st;
@@ -311,7 +318,7 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   const uint32_t dx = static_cast<uint32_t>(c.a[1]) / dt, dy = static_cast<uint32_t>(c.a[2]) / dt, dz = static_cast<uint32_t>(c.a[3]);
   w = std::min({w, ss.width > x0 ? ss.width - x0 : 0u, sd.width > dx ? sd.width - dx : 0u});
   h = std::min({h, ss.rows > y0 ? ss.rows - y0 : 0u, sd.rows > dy ? sd.rows - dy : 0u});
-  if (!w || !h || dz >= sd.depth) return false;
+  if (!w || !h || dz >= sd.depth) return no("an empty region");
   const uint32_t mips = std::max<uint32_t>(sdesc.MipLevels, 1);
   out.source = host;
   out.mip = src.SubresourceIndex % mips;

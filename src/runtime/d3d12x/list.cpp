@@ -1219,9 +1219,26 @@ bool memory_copy_of(const Command& c, uint64_t& to, uint64_t& from, uint64_t& by
   }
 }
 
+// Whether the GPU sees [address, address + size), opening the allocations there for it first
+// (as vertex and index buffers are) when it does not yet.
+bool gpu_reaches(uint64_t address, uint64_t size) {
+  if (gpu_sees(address, size)) return true;
+  open_gpu_window(address);
+  if (size > 1) open_gpu_window(address + size - 1);
+  return gpu_sees(address, size);
+}
+
+// Why a copy stays in title memory (the first few, logged).
+void copy_left(const char* why, uint64_t address) {
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: a copy left to title memory: %s (0x%llx)", why, static_cast<unsigned long long>(address));
+}
+
 bool gpu_can_copy(uint64_t to, uint64_t from, uint64_t bytes, bool fill) {
-  return bytes && bytes <= (uint64_t{1} << 32) && gpu_sees(to, bytes) && (fill || gpu_sees(from, bytes)) && copy_memory_pipeline() &&
-         translated_split_root_signature();
+  if (!bytes || bytes > (uint64_t{1} << 32)) return false;
+  if (!gpu_reaches(to, bytes)) return copy_left("the GPU does not see its destination", to), false;
+  if (!fill && !gpu_reaches(from, bytes)) return copy_left("the GPU does not see its source", from), false;
+  return copy_memory_pipeline() && translated_split_root_signature();
 }
 
 }  // namespace
@@ -1348,7 +1365,8 @@ bool texel_copy_ok(const TexelCopy& t, uint64_t* bytes) {
   if (t.element_bytes != 4 && t.element_bytes != 8 && t.element_bytes != 16) return false;
   if (!t.source || !t.width || !t.rows || !t.depth || t.row_pitch > UINT32_MAX || t.slice_pitch > UINT32_MAX) return false;
   *bytes = (uint64_t{t.depth} - 1) * t.slice_pitch + (uint64_t{t.rows} - 1) * t.row_pitch + uint64_t{t.width} * t.element_bytes;
-  return gpu_sees(t.to, *bytes) && copy_texels_pipeline() && translated_split_root_signature();
+  if (!gpu_reaches(t.to, *bytes)) return copy_left("the GPU does not see the texture it copies into", t.to), false;
+  return copy_texels_pipeline() && translated_split_root_signature();
 }
 
 }  // namespace
@@ -1382,7 +1400,8 @@ namespace {
 // skips it, logged).
 bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCopy& t) {
   uint64_t bytes = 0;
-  if (!texel_copy_ok(t, &bytes) || !texel_view(t.source, t.mip, t.slice, t.element_bytes)) return false;
+  if (!texel_copy_ok(t, &bytes)) return false;
+  if (!texel_view(t.source, t.mip, t.slice, t.element_bytes)) return copy_left("no raw view of its source", t.to), false;
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
   // A target drawn in this list goes back to COMMON first (as SetRenderTargets does), from which
   // the UAV read promotes it.
