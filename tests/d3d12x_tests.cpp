@@ -758,6 +758,41 @@ TEST_CASE(d3d12x_driver_pipeline_memory) {
 // programs' root signature, its vertex inputs float4s named in AM_PIPELINE_LAYOUT (comma
 // separated semantics, index 0), one R8G8B8A8 target: to reproduce a pipeline the driver's
 // compiler fails on, outside a game run. Without the variables the test does nothing.
+// DeserializeGraphicsPipelineStateX's description: the root signature, the register-state packet
+// and the pipeline metadata (address, size each), then four words a stage in the order PS, VS,
+// GS, ES, HS, LS (instructions, size, metadata, size). The pipeline takes its programs from the
+// stage entries, in that order, whatever lies past the description.
+TEST_CASE(d3d12x_deserialized_pipeline_takes_its_stages) {
+  using namespace am;
+  // A console program starts with two VOP3 v_nops with literals (the 24-byte marker).
+  const auto program = [](uint32_t tag) {
+    std::vector<uint32_t> w = {0xD5800000u, 0x11110000u | tag, 0x22220000u | tag, 0xD5800000u, 0x33330000u | tag, 0x44440000u | tag, 0xBF810000u, 0};
+    return w;
+  };
+  std::vector<uint32_t> ps = program(1), vs = program(2);
+  std::vector<uint8_t> packet(0x100, 0), metadata(0x40, 0);
+  const uint32_t blend0 = 0x20010001u;
+  std::memcpy(packet.data() + 0xD0, &blend0, 4);
+  uint64_t desc[29 + 4] = {};
+  desc[1] = reinterpret_cast<uint64_t>(packet.data());
+  desc[2] = packet.size();
+  desc[3] = reinterpret_cast<uint64_t>(metadata.data());
+  desc[4] = metadata.size();
+  desc[5] = reinterpret_cast<uint64_t>(ps.data());  // PS
+  desc[6] = ps.size() * 4;
+  desc[9] = reinterpret_cast<uint64_t>(vs.data());  // VS
+  desc[10] = vs.size() * 4;
+  // Past the description: words that look like another (address, size) pair.
+  desc[29] = reinterpret_cast<uint64_t>(ps.data());
+  desc[30] = ps.size() * 4;
+  void* out = nullptr;
+  CHECK(SUCCEEDED(rt::d3d12x::create_console_pipeline("DeserializeGraphicsPipelineStateX", false, desc, nullptr, &out)));
+  const std::string text = rt::d3d12x::describe_pipeline(out);
+  std::printf("    %s\n", text.c_str());
+  // Two programs, the PS's then the VS's (their marker words 1 and 2).
+  CHECK(text.find(" 1111000122220001 1111000222220002") != std::string::npos);
+}
+
 // Not a test: AM_PIPELINE_MS=<ms.dxil> AM_PIPELINE_PS=<ps.dxil> (programs a game run's log names
 // for a mesh pipeline it could not make) makes the mesh pipeline as the runtime does, with one
 // R8G8B8A8 target; with AMERICAS_D3D12_DEBUG=1 the debug layer says why D3D12 refuses it.

@@ -122,13 +122,13 @@ HRESULT WINAPI create_pipeline_state(Device*, const D3D12_PIPELINE_STATE_STREAM_
 // Slots 57 and 67: console pipeline creations, (description, riid, out, ...). Slot 55: a
 // pipeline derived from another with some state replaced: (base pipeline, count, descriptions,
 // riid, out); each description is a type and the state (2: a D3D12_BLEND_DESC).
-HRESULT WINAPI create_pipeline_57(Device*, const void* desc, const GUID* riid, void** out) {
-  return create_console_pipeline("pipeline (slot 57)", desc, riid, out);
+HRESULT WINAPI deserialize_graphics_pipeline_state_x(Device*, const void* desc, const GUID* riid, void** out) {
+  return create_console_pipeline("DeserializeGraphicsPipelineStateX", false, desc, riid, out);
 }
-HRESULT WINAPI create_pipeline_67(Device*, const void* desc, const GUID* riid, void** out) {
-  return create_console_pipeline("pipeline (slot 67)", desc, riid, out);
+HRESULT WINAPI deserialize_compute_pipeline_state_x(Device*, const void* desc, const GUID* riid, void** out) {
+  return create_console_pipeline("DeserializeComputePipelineStateX", true, desc, riid, out);
 }
-HRESULT WINAPI create_pipeline_55(Device*, uint64_t a1, UINT count, const void* desc, const GUID* riid, void** out) {
+HRESULT WINAPI create_derived_graphics_pipeline_state_x(Device*, uint64_t a1, UINT count, const void* desc, const GUID* riid, void** out) {
   return create_derived_pipeline(reinterpret_cast<const void*>(a1), count, desc, riid, out);
 }
 
@@ -261,18 +261,18 @@ std::vector<Method> device_methods() {
       {27, "CreateCommittedResource", reinterpret_cast<void*>(&create_committed_resource_slot)},
       {36, "CreateFence", reinterpret_cast<void*>(&create_fence_slot)},
       {48, "CreateCommandQueueX", reinterpret_cast<void*>(&create_command_queue_x)},
-      {55, "CreatePipelineX (55)", reinterpret_cast<void*>(&create_pipeline_55)},
-      {57, "CreatePipelineX (57)", reinterpret_cast<void*>(&create_pipeline_57)},
+      {55, "CreateDerivedGraphicsPipelineStateX", reinterpret_cast<void*>(&create_derived_graphics_pipeline_state_x)},
+      {57, "DeserializeGraphicsPipelineStateX", reinterpret_cast<void*>(&deserialize_graphics_pipeline_state_x)},
       {62, "CreateComputePipelineStateX", reinterpret_cast<void*>(&create_compute_pipeline_x)},
-      {67, "CreatePipelineX (67)", reinterpret_cast<void*>(&create_pipeline_67)},
-      {70, "CreateShaderResourceViewX", reinterpret_cast<void*>(&create_view_x)},
-      {71, "CreateUnorderedAccessViewX", reinterpret_cast<void*>(&create_uav_x)},
+      {67, "DeserializeComputePipelineStateX", reinterpret_cast<void*>(&deserialize_compute_pipeline_state_x)},
+      {70, "CreatePlacedRawShaderResourceViewX", reinterpret_cast<void*>(&create_view_x)},
+      {71, "CreatePlacedRawUnorderedAccessViewX", reinterpret_cast<void*>(&create_uav_x)},
       {39, "CreateQueryHeap", reinterpret_cast<void*>(&create_query_heap)},
       {41, "CreateCommandSignature", reinterpret_cast<void*>(&create_command_signature)},
       {73, "CreateCommandListX", reinterpret_cast<void*>(&create_command_list_x)},
       {86, "CreatePipelineState", reinterpret_cast<void*>(&create_pipeline_state)},
-      {127, "CreateCommittedResourceX", reinterpret_cast<void*>(&create_committed_resource_x)},
-      {133, "CreatePlacedResourceX", reinterpret_cast<void*>(&create_placed_resource_x)},
+      {127, "CreateCommittedResource3", reinterpret_cast<void*>(&create_committed_resource_x)},
+      {133, "CreatePlacedResourceX1", reinterpret_cast<void*>(&create_placed_resource_x)},
   };
   add_view_methods(m);
   add_frame_methods(m);

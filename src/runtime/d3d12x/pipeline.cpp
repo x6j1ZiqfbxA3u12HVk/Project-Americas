@@ -664,7 +664,7 @@ HRESULT create_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, u
   if (!out) return E_POINTER;
   *out = nullptr;
   if (!desc || !desc->CS.pShaderBytecode || !desc->CS.BytecodeLength) return E_INVALIDARG;
-  PipelineState* p = new_pipeline("compute (slot 62)", reinterpret_cast<Object*>(desc->pRootSignature));
+  PipelineState* p = new_pipeline("CreateComputePipelineStateX", reinterpret_cast<Object*>(desc->pRootSignature));
   add_shader(p, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, desc->CS);
   p->extra[0] = extra0;
   p->extra[1] = extra1;
@@ -686,7 +686,7 @@ HRESULT create_pipeline_from_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc
   *out = nullptr;
   if (!desc || !desc->pPipelineStateSubobjectStream || !desc->SizeInBytes) return E_INVALIDARG;
   const auto* stream = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
-  PipelineState* p = new_pipeline("stream (slot 86)", nullptr);
+  PipelineState* p = new_pipeline("CreatePipelineState", nullptr);
   std::string types;
   size_t at = 0;
   // The host description, with D3D12's defaults where the stream says nothing.
@@ -1324,7 +1324,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   ConsolePipeline* cp = &c;
   graphics_pipeline_maker().add([owner, cp, job] {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
-    pso.Attach(make_host_graphics_pipeline(job->d, "a console pipeline (slot 57)"));
+    pso.Attach(make_host_graphics_pipeline(job->d, "a DeserializeGraphicsPipelineStateX pipeline"));
     {
       std::lock_guard g(cp->lock);
       cp->made[job->key] = pso;
@@ -1335,13 +1335,17 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   return nullptr;
 }
 
-// Slot 57's description: the root signature, then (address, size) pairs: blocks of metadata in
-// title memory and GPU programs already in GPU memory, each program after its metadata. The
-// pairs end at the first one that is neither. Saved as one file: for each block its address
+// DeserializeGraphicsPipelineStateX (slot 57) and DeserializeComputePipelineStateX (slot 67):
+// the root signature; the pipeline's register-state packet and its metadata, each an address
+// and a size; then one entry a stage, four words: the program's instructions (in GPU memory)
+// and size, its metadata and size. Graphics stages in the order PS, VS, GS, ES, HS, LS (a mesh
+// program is the GS stage's); compute has CS only. Saved as one file: for each block its address
 // (8 bytes), size and kind (4 each; kind 1 for a program), then its bytes.
+enum DeserializeStage : uint8_t { kDeserializePs, kDeserializeVs, kDeserializeGs, kDeserializeEs, kDeserializeHs, kDeserializeLs };
 void capture_console_blocks(PipelineState* p, const void* desc, bool compute) {
-  uint64_t words[33] = {};
-  if (!desc || !read_guarded(desc, words, sizeof words)) return;
+  constexpr int kStages = 6;
+  uint64_t words[5 + 4 * kStages] = {};
+  if (!desc || !read_guarded(desc, words, compute ? 9 * sizeof(uint64_t) : sizeof words)) return;
   if (is_object(reinterpret_cast<void*>(words[0])) && !p->root_signature) {
     p->root_signature = reinterpret_cast<Object*>(words[0]);
     add_ref(p->root_signature);
@@ -1350,56 +1354,63 @@ void capture_console_blocks(PipelineState* p, const void* desc, bool compute) {
   uint32_t programs = 0;
   std::string markers;
   auto console = std::make_unique<ConsolePipeline>();
-  int metadata = 0;
-  for (int i = 1; i + 1 < 33; i += 2) {
-    const uint64_t address = words[i], size = words[i + 1];
-    if (!address && !size) continue;
-    if (address < 0x10000 || !size || size > (1u << 20)) break;
+  // One block into the bundle; false when it cannot be read.
+  const auto take = [&](uint64_t address, uint64_t size, bool program) {
+    if (address < 0x10000 || !size || size > (1u << 20)) return false;
     block.resize(size);
-    if (!read_guarded(reinterpret_cast<const void*>(address), block.data(), size)) break;
-    const uint32_t kind = is_console_program(block.data(), block.size()) ? 1 : 0;
-    const uint32_t size32 = static_cast<uint32_t>(size);
+    if (!read_guarded(reinterpret_cast<const void*>(address), block.data(), size)) return false;
+    const uint32_t kind = program ? 1 : 0, size32 = static_cast<uint32_t>(size);
     bundle.insert(bundle.end(), reinterpret_cast<const uint8_t*>(&address), reinterpret_cast<const uint8_t*>(&address) + 8);
     bundle.insert(bundle.end(), reinterpret_cast<const uint8_t*>(&size32), reinterpret_cast<const uint8_t*>(&size32) + 4);
     bundle.insert(bundle.end(), reinterpret_cast<const uint8_t*>(&kind), reinterpret_cast<const uint8_t*>(&kind) + 4);
     bundle.insert(bundle.end(), block.begin(), block.end());
-    if (compute) {
-      // Compute pipelines: no blend or input layout. The block after the program says where
-      // the root parameters arrive: from +0x18, 32-byte records; tag 0x41 is a resource the
-      // code reads: byte 5 its root type, byte 20 descriptor dwords, byte 21 the user-data
-      // dword (sN for compute), byte 22 the root parameter; 0x43 ends the list.
-      if (!kind && programs > 0 && p->compute_layout.empty() && block.size() >= 0x18 && block[0] == 0x03 && block[1] == 0x04) {
-        for (size_t at = 0x18; at + 32 <= block.size(); at += 32) {
-          if (block[at] == 0x43) break;
-          if (block[at] != 0x41) continue;
-          const UserSlot u{block[at + 5], block[at + 21], block[at + 22], block[at + 20]};
-          bool seen = false;
-          for (const UserSlot& e : p->compute_layout) seen = seen || (e.slot == u.slot && e.user == u.user);
-          if (!seen) p->compute_layout.push_back(u);
-        }
-      }
-    } else if (!kind && metadata == 0 && block.size() >= 0xF0) {
-      std::memcpy(console->blend, block.data() + 0xD0, sizeof console->blend);
-    } else if (!kind && metadata == 1) {
-      read_input_layout(block, *console);
+    return true;
+  };
+  // The packet: the blend registers (CB_BLEND0..7_CONTROL) at +0xD0. The pipeline metadata: the
+  // input layout.
+  if (take(words[1], words[2], false) && !compute && block.size() >= 0xF0) std::memcpy(console->blend, block.data() + 0xD0, sizeof console->blend);
+  if (take(words[3], words[4], false) && !compute) read_input_layout(block, *console);
+  for (int stage = 0; stage < (compute ? 1 : kStages); ++stage) {
+    const uint64_t* e = words + 5 + 4 * stage;
+    if (!e[0]) continue;
+    if (!take(e[0], e[1], true) || block.size() < 24) continue;
+    if (!is_console_program(block.data(), block.size())) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: a pipeline's stage %d program does not look like one", stage);
     }
-    if (!kind) ++metadata;
-    if (kind && block.size() >= 24) {
-      static const char* const kHex = "0123456789abcdef";
-      std::string m;
-      for (size_t k = 0; k < 24; ++k) {
-        m += kHex[block[k] >> 4];
-        m += kHex[block[k] & 15];
-      }
-      console->markers.push_back(std::move(m));
+    static const char* const kHex = "0123456789abcdef";
+    std::string m;
+    for (size_t k = 0; k < 24; ++k) {
+      m += kHex[block[k] >> 4];
+      m += kHex[block[k] & 15];
     }
-    if (kind) {
-      ++programs;
-      char m[32];
-      uint32_t w[3];
-      std::memcpy(w, block.data(), sizeof w);
-      std::snprintf(m, sizeof m, " %08x%08x", w[1], w[2]);
-      markers += m;
+    console->markers.push_back(std::move(m));
+    ++programs;
+    char text[32];
+    uint32_t w[3];
+    std::memcpy(w, block.data(), sizeof w);
+    std::snprintf(text, sizeof text, " %08x%08x", w[1], w[2]);
+    markers += text;
+    // A compute program's metadata says where the root parameters arrive: from +0x18, 32-byte
+    // records; tag 0x41 is a resource the code reads: byte 5 its root type, byte 20 descriptor
+    // dwords, byte 21 the user-data dword (sN for compute), byte 22 the root parameter; 0x43 ends
+    // the list.
+    if (take(e[2], e[3], false) && compute && p->compute_layout.empty() && block.size() >= 0x18 && block[0] == 0x03 && block[1] == 0x04) {
+      for (size_t at = 0x18; at + 32 <= block.size(); at += 32) {
+        if (block[at] == 0x43) break;
+        if (block[at] != 0x41) continue;
+        const UserSlot u{block[at + 5], block[at + 21], block[at + 22], block[at + 20]};
+        bool seen = false;
+        for (const UserSlot& x : p->compute_layout) seen = seen || (x.slot == u.slot && x.user == u.user);
+        if (!seen) p->compute_layout.push_back(u);
+      }
+    }
+    if (!compute && stage >= kDeserializeEs) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        static const char* const kNames[] = {"PS", "VS", "GS", "ES", "HS", "LS"};
+        logf("d3d12x: a console pipeline with an %s program (%s)", kNames[stage], console->markers.back().substr(0, 16).c_str());
+      }
     }
   }
   if (bundle.empty()) return;
@@ -1423,11 +1434,11 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
   *out = nullptr;
   Object* o = base ? object_of_kind(base, pipeline_kind()) : nullptr;
   if (!o) {
-    logf("d3d12x: slot 55: the base %p is not one of our pipelines", base);
+    logf("d3d12x: CreateDerivedGraphicsPipelineStateX: the base %p is not one of our pipelines", base);
     return E_INVALIDARG;
   }
   const auto* b = static_cast<PipelineState*>(o);
-  PipelineState* p = new_pipeline("pipeline (slot 55)", b->root_signature);
+  PipelineState* p = new_pipeline("CreateDerivedGraphicsPipelineStateX", b->root_signature);
   p->shaders = b->shaders;
   p->console_programs = b->console_programs;
   p->console_name = b->console_name;
@@ -1454,36 +1465,54 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
     p->console->has_blend_desc = b->console->has_blend_desc;
     p->console->blend_desc = b->console->blend_desc;
   }
-  // The replaced state: a type, then the state (2: blend). Only the first of `count` is read.
-  uint32_t type = 0;
-  read_guarded(desc, &type, sizeof type);
-  D3D12_BLEND_DESC blend{};
-  const bool is_blend = type == 2 && read_guarded(static_cast<const uint8_t*>(desc) + 4, &blend, sizeof blend);
-  if (is_blend && p->console) {
-    p->console->has_blend_desc = true;
-    p->console->blend_desc = blend;
+  // The replaced states: `count` entries of 332 bytes, a type (0 depth-stencil, 1 rasterizer,
+  // 2 blend, 3 sample mask, 4 pixel shader options, 5 depth-stencil options, 6 shader limits,
+  // 7 tessellation parameters) and the state. A stream pipeline (the title's full description)
+  // takes the D3D12 ones in place; a console pipeline takes blend (its depth state is not read
+  // yet). The others are hints for the console's hardware.
+  constexpr size_t kEntry = 4 + sizeof(D3D12_BLEND_DESC);
+  std::string types;
+  for (UINT k = 0; k < count && k < 16; ++k) {
+    const uint8_t* e = static_cast<const uint8_t*>(desc) + k * kEntry;
+    uint32_t type = 0;
+    if (!read_guarded(e, &type, sizeof type)) break;
+    types += (types.empty() ? "" : " ") + std::to_string(type);
+    if (type == 0) {
+      D3D12_DEPTH_STENCIL_DESC d{};
+      if (p->stream && read_guarded(e + 4, &d, sizeof d)) p->stream->desc.DepthStencilState = d;
+    } else if (type == 1) {
+      D3D12_RASTERIZER_DESC r{};
+      if (p->stream && read_guarded(e + 4, &r, sizeof r)) p->stream->desc.RasterizerState = r;
+    } else if (type == 2) {
+      D3D12_BLEND_DESC blend{};
+      if (!read_guarded(e + 4, &blend, sizeof blend)) continue;
+      if (p->console) {
+        p->console->has_blend_desc = true;
+        p->console->blend_desc = blend;
+      }
+      if (p->stream) p->stream->desc.BlendState = blend;
+    } else if (type == 3) {
+      UINT mask = UINT_MAX;
+      if (p->stream && read_guarded(e + 4, &mask, sizeof mask)) p->stream->desc.SampleMask = mask;
+    }
   }
   if (p->stream) {
-    if (is_blend) p->stream->desc.BlendState = blend;
     std::lock_guard g(p->stream->lock);
     make_stream_host(p);
   }
   static std::atomic<int> logged{0};
-  if (logged.fetch_add(1, std::memory_order_relaxed) < 8 || (!is_blend && logged.load() < 64)) {
-    logf("d3d12x: slot 55: %s derived (%u descriptions, the first of type %u)%s = %p", b->made_by, count, type,
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("d3d12x: CreateDerivedGraphicsPipelineStateX: %s derived (states of types %s)%s = %p", b->made_by, types.c_str(),
          p->console || p->host || p->stream ? "" : " (the base has no host pipeline)", static_cast<void*>(p));
   }
   *out = p;
   return S_OK;
 }
 
-HRESULT create_console_pipeline(const char* how, const void* desc, const GUID* /*riid*/, void** out) {
+HRESULT create_console_pipeline(const char* how, bool compute, const void* desc, const GUID* /*riid*/, void** out) {
   if (!out) return E_POINTER;
   PipelineState* p = new_pipeline(how, nullptr);
-  // Slots 57 (graphics) and 67 (compute) describe their pipelines the same way: the root
-  // signature object, then (address, size) blocks of metadata and GPU programs.
-  if (std::strstr(how, "57")) capture_console_blocks(p, desc, false);
-  else if (std::strstr(how, "67")) capture_console_blocks(p, desc, true);
+  capture_console_blocks(p, desc, compute);
   find_shaders(p, desc);
   log_first_bytes(how, desc, p);
   *out = p;

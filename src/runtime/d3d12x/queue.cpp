@@ -62,7 +62,7 @@ UINT64 WINAPI fence_get_completed_value(Fence* self) { return self->value.load()
 // Slot 12: the address of the fence's value. The game's wait loop reads it until the value it
 // waits for arrives.
 const volatile uint64_t* WINAPI fence_value_address(Fence* self) {
-  trace(self, 12, "value address", reinterpret_cast<uint64_t>(&self->value), 0, 0);
+  trace(self, 12, "GetGpuAddressX", reinterpret_cast<uint64_t>(&self->value), 0, 0);
   return reinterpret_cast<const volatile uint64_t*>(&self->value);
 }
 
@@ -92,7 +92,7 @@ const Kind& fence_kind() {
       {8, "GetCompletedValue", reinterpret_cast<void*>(&fence_get_completed_value)},
       {9, "SetEventOnCompletion", reinterpret_cast<void*>(&fence_set_event_on_completion)},
       {10, "Signal", reinterpret_cast<void*>(&fence_signal)},
-      {12, "value address", reinterpret_cast<void*>(&fence_value_address)},
+      {12, "GetGpuAddressX", reinterpret_cast<void*>(&fence_value_address)},
   });
   return k;
 }
@@ -130,10 +130,10 @@ void WINAPI queue_execute_command_lists(Queue* self, UINT count, void* const* li
   trace(self, 10, "ExecuteCommandLists", count, reinterpret_cast<uint64_t>(lists), 0);
 }
 
-// Slot 35: the console's ExecuteCommandLists(count, lists, frame token, flags); the game
+// Slot 35, ExecuteCommandLists2X(count, lists, frame token, flags): the game
 // submits its frame's lists here twice a frame.
 void WINAPI queue_execute_command_lists_x(Queue* self, UINT count, void* const* lists, uint64_t token, UINT flags) {
-  trace(self, 35, "ExecuteCommandListsX", count, token, flags);
+  trace(self, 35, "ExecuteCommandLists2X", count, token, flags);
   for (UINT i = 0; lists && i < count; ++i) frame_execute(lists[i]);
   submit_lists(count, lists);
 }
@@ -207,7 +207,7 @@ const Kind& queue_kind() {
       {17, "Wait", reinterpret_cast<void*>(&queue_wait)},
       {18, "GetTimestampFrequency", reinterpret_cast<void*>(&queue_get_timestamp_frequency)},
       {32, "PresentX", reinterpret_cast<void*>(&queue_present_x)},
-      {35, "ExecuteCommandListsX", reinterpret_cast<void*>(&queue_execute_command_lists_x)},
+      {35, "ExecuteCommandLists2X", reinterpret_cast<void*>(&queue_execute_command_lists_x)},
       {31, "CopyPageMappingsBatchX", reinterpret_cast<void*>(&queue_copy_page_mappings)},
   });
   return k;

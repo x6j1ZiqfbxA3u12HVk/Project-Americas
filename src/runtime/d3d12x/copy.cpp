@@ -181,11 +181,37 @@ void copy_texture_region(const Command& c, const Recording& r) {
   ++g_copies_done;
 }
 
+// CopyMemoryToMemoryX(destination, source, size, flags) and FillMemoryWith32BitValueX
+// (destination, size, value, flags): GPU addresses are title memory's.
+void copy_memory(const Command& c) {
+  if (!c.a[2]) return;
+  if (!move_bytes(c.a[0], c.a[1], c.a[2])) return skipped("CopyMemoryToMemoryX outside readable memory");
+  notify_title_write(c.a[0], c.a[2]);
+  ++g_copies_done;
+}
+
+void fill_memory(const Command& c) {
+  const uint64_t to = c.a[0], size = c.a[1] & ~uint64_t{3};
+  const uint32_t value = static_cast<uint32_t>(c.a[2]);
+  if (!size) return;
+  bool ok = true;
+  __try {
+    for (uint64_t at = 0; at < size; at += 4) *reinterpret_cast<volatile uint32_t*>(to + at) = value;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    ok = false;
+  }
+  if (!ok) return skipped("FillMemoryWith32BitValueX outside writable memory");
+  notify_title_write(to, size);
+  ++g_copies_done;
+}
+
 }  // namespace
 
 void run_copies(const Recording& r) {
   for (const Command& c : r.commands) {
     switch (c.op) {
+      case kCopyMemoryToMemory: copy_memory(c); break;
+      case kFillMemory32: fill_memory(c); break;
       case kCopyBufferRegion: copy_buffer_region(c); break;
       case kCopyResource: copy_resource(c); break;
       case kCopyTextureRegion: copy_texture_region(c, r); break;

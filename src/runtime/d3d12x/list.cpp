@@ -1192,8 +1192,9 @@ HRESULT WINAPI list_close(CommandList* self) {
   return S_OK;
 }
 
-// Slot 148: space for `size` bytes at `alignment` that the list's commands use (the BVH builder
-// writes its build inputs there); nullptr when there is no memory (the caller then throws).
+// Slot 148, AllocateFromCommandAllocatorX: space for `size` bytes at `alignment` that the list's
+// commands use (the BVH builder writes its build inputs there); nullptr when there is no memory
+// (the caller then throws).
 void* WINAPI list_allocate_space(CommandList* self, uint64_t size, uint64_t alignment) {
   constexpr uint64_t kChunk = 1u << 20;
   alignment = std::max<uint64_t>(std::bit_ceil(std::max<uint64_t>(alignment, 16)), 16);
@@ -1267,9 +1268,9 @@ uint64_t WINAPI copy_resource_x(CommandList* self, uint64_t dst, uint64_t src, u
 std::vector<Method> list_methods() {
   std::vector<Method> m = {
       {kClose, "Close", reinterpret_cast<void*>(&list_close)},
-      {kReset, "Reset", reinterpret_cast<void*>(&list_reset)},
+      {kReset, "ResetX", reinterpret_cast<void*>(&list_reset)},
       {kClearDepthStencilView, "ClearDepthStencilView", reinterpret_cast<void*>(&clear_depth_stencil)},
-      {148, "AllocateSpace", reinterpret_cast<void*>(&list_allocate_space)},
+      {148, "AllocateFromCommandAllocatorX", reinterpret_cast<void*>(&list_allocate_space)},
       {80, "DispatchX", reinterpret_cast<void*>(&dispatch_with_initiator)},
       {85, "CopyTextureRegionX", reinterpret_cast<void*>(&copy_texture_region_x)},
       {86, "CopyResourceX", reinterpret_cast<void*>(&copy_resource_x)},
@@ -1287,7 +1288,7 @@ std::vector<Method> list_methods() {
       rec_method<75>(), rec_method<126>(), rec_method<131>(), rec_method<132>(), rec_method<142>(),
       // BeginQuery / EndQuery (28, 29; queries are answered when resolved, 30), DriverHintX (101,
       // answers 0), DispatchMesh (129: mesh shaders are not translated yet; taken and counted).
-      rec_method<28>(), rec_method<29>(), rec_method<30>(), rec_method<101>(), rec_method<129>(),
+      rec_method<28>(), rec_method<29>(), rec_method<30>(), rec_method<31>(), rec_method<101>(), rec_method<129>(),
   };
   return m;
 }
@@ -1469,7 +1470,7 @@ void wait_for_values(const Recording& r) {
 
 void collect_writes(const Recording& r, std::vector<ValueWrite>& out) {
   for (const Command& c : r.commands) {
-    if (c.op == 30) {
+    if (c.op == kResolveQueryData) {
       // ResolveQueryData(heap, type, first, count, buffer, offset): nothing is measured on the host;
       // each query gets a plausible result once the list has run. Occlusion (0): a million
       // samples passed; binary occlusion (1): visible, so nothing is culled by a query;
@@ -1542,9 +1543,6 @@ std::string describe_clear(const Recording& r, const Command& c) {
 const char* op_name(uint16_t op) {
   switch (op) {
     case kClose: return "Close";
-    case 28: return "BeginQuery";
-    case 29: return "EndQuery";
-    case 30: return "ResolveQueryData";
     case 80: return "DispatchX";
     case 101: return "DriverHintX";
     case 129: return "DispatchMesh";
@@ -1595,17 +1593,21 @@ const char* op_name(uint16_t op) {
     case kBeginEvent: return "BeginEvent";
     case kEndEvent: return "EndEvent";
     case kExecuteIndirect: return "ExecuteIndirect";
-    case kSetDepthBounds: return "OMSetDepthBounds";
-    case kSetPixelShaderZOrder: return "SetPixelShaderDepthForceZOrder";
+    case kSetDepthBounds: return "OMSetDepthBoundsX";
+    case kInsertGpuMarker: return "InsertGpuMarker";
+    case kInsertTimingMarker: return "InsertTimingMarker";
+    case kCopyMemoryToMemory: return "CopyMemoryToMemoryX";
+    case kFillMemory32: return "FillMemoryWith32BitValueX";
+    case kSetPixelShaderZOrder: return "SetPixelShaderDepthForceZOrderX";
     case kSetShadingRate: return "RSSetShadingRate";
-    case kSyncTopOfPipe: return "SyncTopOfPipe";
-    case kSyncBottomOfPipe: return "SyncBottomOfPipe";
-    case kSetQuadSampleMask: return "OMSetQuadSampleMask";
-    case kWriteValue32: return "WriteValue32";
-    case kWriteValue64: return "WriteValue64";
-    case kWaitValue32: return "WaitValue32";
-    case kWaitValue64: return "WaitValue64";
-    case kReset: return "Reset";
+    case kSyncTopOfPipe: return "SyncTopOfPipeX";
+    case kSyncBottomOfPipe: return "SyncBottomOfPipeX";
+    case kSetQuadSampleMask: return "OMSetSampleMaskX";
+    case kWriteValue32: return "Write32BitValueBottomOfPipeX";
+    case kWriteValue64: return "Write64BitValueBottomOfPipeX";
+    case kWaitValue32: return "Wait32BitValueX";
+    case kWaitValue64: return "Wait64BitValueX";
+    case kReset: return "ResetX";
     case kBarrier: return "Barrier";
     default: return nullptr;
   }

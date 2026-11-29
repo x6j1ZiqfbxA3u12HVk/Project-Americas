@@ -2,13 +2,17 @@
 
 // Command lists record what the title asks for, so a back end can run it.
 //
-// The console's command list has the same methods as D3D12's ID3D12GraphicsCommandList, in
-// D3D12's order up to SetPipelineState (slot 25), then four slots later from SetDescriptorHeaps
-// (D3D12's 28, the console's 32) to ExecuteIndirect; Close is 9, Reset 139, the barrier call
-// 146 (learned from the game's calls and their call sites). After ExecuteIndirect come the
-// console's own: depth bounds (70), memory value writes at the bottom of the pipe (71: 32 bits,
-// 72: 64 bits; address, value, flush, flags) and waits for memory values (73: 32 bits, 74: 64
-// bits; address, comparison, reference). The game's queues and its CPU wait on those values.
+// The console's command list (ID3D12GraphicsCommandList up to List8, its methods in their
+// declaration order after IUnknown's three): D3D12's methods up to ExecuteBundle (27), then
+// BeginQuery, EndQuery, ResolveQueryData, SetPredication (28-31), SetDescriptorHeaps (32) on to
+// DiscardResource (55), SetMarker, BeginEvent, EndEvent, InsertGpuMarker, InsertTimingMarker
+// (56-60), ExecuteIndirect (61), then the console's own: CopyMemoryToMemoryX (62),
+// FillMemoryWith32BitValueX (63), OMSetDepthBoundsX (70), Write32/64BitValueBottomOfPipeX (71,
+// 72: address, value, flush, flags), Wait32/64BitValueX (73, 74: address, comparison,
+// reference), DispatchX (80), CopyTextureRegionX and CopyResourceX (85, 86), DriverHintX (101),
+// DispatchMesh (129), SyncTopOfPipeX and SyncBottomOfPipeX (131, 132), ResetX (139),
+// OMSetSampleMaskX (142), Barrier (146), AllocateFromCommandAllocatorX (148). The game's queues
+// and its CPU wait on the memory values.
 //
 // The title's code records most commands inline: it writes packets into a buffer in the list
 // object (cursor at +0x18, end at +0x30) and calls the method only when the buffer is full. Our
@@ -62,25 +66,29 @@ enum Op : uint16_t {
   kClearUavUint = 53,
   kClearUavFloat = 54,
   kDiscardResource = 55,
-  kBeginQuery = 56,
-  kEndQuery = 57,
-  kResolveQueryData = 58,
-  kSetPredication = 59,
-  kSetMarker = 60,
-  kBeginEvent = 61,
-  kEndEvent = 62,
-  kExecuteIndirect = 63,
-  kSetDepthBounds = 70,
-  kWriteValue32 = 71,
-  kWriteValue64 = 72,
-  kWaitValue32 = 73,
-  kWaitValue64 = 74,
-  kSetPixelShaderZOrder = 75,  // a pixel shader's depth-test order forced (a hint: ignored)
-  kSetShadingRate = 126,       // variable-rate shading (ignored: full rate)
-  kSyncTopOfPipe = 131,        // pipeline syncs: flags, control flags, address, size
-  kSyncBottomOfPipe = 132,
-  kReset = 139,
-  kSetQuadSampleMask = 142,    // a sample mask a pixel of each 2x2 quad, over the pipeline's
+  kBeginQuery = 28,
+  kEndQuery = 29,
+  kResolveQueryData = 30,
+  kSetPredication = 31,
+  kSetMarker = 56,
+  kBeginEvent = 57,
+  kEndEvent = 58,
+  kInsertGpuMarker = 59,
+  kInsertTimingMarker = 60,
+  kExecuteIndirect = 61,
+  kCopyMemoryToMemory = 62,   // CopyMemoryToMemoryX(destination, source, size, flags)
+  kFillMemory32 = 63,         // FillMemoryWith32BitValueX(destination, size, value, flags)
+  kSetDepthBounds = 70,        // OMSetDepthBoundsX
+  kWriteValue32 = 71,          // Write32BitValueBottomOfPipeX
+  kWriteValue64 = 72,          // Write64BitValueBottomOfPipeX
+  kWaitValue32 = 73,           // Wait32BitValueX
+  kWaitValue64 = 74,           // Wait64BitValueX
+  kSetPixelShaderZOrder = 75,  // SetPixelShaderDepthForceZOrderX (a hint: ignored)
+  kSetShadingRate = 126,       // RSSetShadingRate (ignored: full rate)
+  kSyncTopOfPipe = 131,        // SyncTopOfPipeX(flags, control flags, address, size)
+  kSyncBottomOfPipe = 132,     // SyncBottomOfPipeX(flags, control flags, address, size)
+  kReset = 139,                // ResetX
+  kSetQuadSampleMask = 142,    // OMSetSampleMaskX: a sample mask a pixel of each 2x2 quad
   kBarrier = 146,
 };
 
