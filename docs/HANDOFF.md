@@ -2539,3 +2539,13 @@ simpler.
   every frame (`…fef8`, `…fe08`, …: their writers come late) and a few dispatches still wait.
 * Diagnosis switches added: `AMERICAS_CPU_COPIES=1`, `AMERICAS_NO_CONSOLE_DEPTH=1`,
   `AMERICAS_SKIP_PROGRAMS=<marker prefixes>`; DRED names ExecuteIndirect operations.
+* **Run 20:17** (lifetime fixes, no skip): the device was still lost (page fault at
+  `0x128128000`, near the earlier `0x128108000`): the lifetime gaps were real but not this
+  fault. `786280d5…` is still the program whose absence keeps the device alive; next, a run with
+  `AMERICAS_D3D12_DEBUG` (GPU-based validation) to name the access.
+* **"no precompiled shader" in the world:** 590 mesh programs have no DXIL: their translations
+  fail D3D12's validation, almost all with "vertex plus primitive output size is greater than
+  32768" (D3D12's 32 KiB mesh output limit; the console has none so small). Translated mesh
+  programs declare every output a float4 at the program's maximum vertex count; packing outputs
+  to the components the program writes (and the pixel shader reads) is the way under the limit.
+  The world's geometry draws through mesh programs, so these are likely much of what it lacks.
