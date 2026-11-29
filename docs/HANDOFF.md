@@ -2897,3 +2897,27 @@ run; the PC was in use):
   one that crashes alone on the skip list (graphics recipes are skipped by the name the log gives
   them), and goes on with every thread. Names repeat (the same programs with other states), so
   "in flight" counts begins against ends per name.
+
+## READ THIS FIRST: where things stand (2026-11-30, ~00:20)
+
+* **Graphics prebuild done** (00:12): 2,328 recipes; 8 refused, 10 skipped because AMD's compiler
+  crashes on them (`cache\d3d12\prebuild-skip.txt`). **Game runs now refuse those 10 too**
+  (`compiler_crashes_on`, pipeline.cpp: their draws are skipped, logged once each), which would
+  otherwise crash the game the same way. 138 tests pass; committed.
+* **The world-start device loss is still open**: every loss is in compute program
+  `786280d5e79dfe03…`, an indirect dispatch, page fault at an address no allocation covers.
+  Fixed on the way (all real, none was it): binding/page table order (upkeep per submission),
+  cube/3D views read as 2D, target-copy leak. The GPU-validation run reached the world but stalled
+  on in-game graphics compiles until the title's watchdog ended it.
+* **Next, in order:**
+  1. A world run, DRED only, in its own console: `cmd /c start "" "C:\Project Americas\tools\game-run-world-dred.cmd"`.
+     No in-game compile stalls now. See whether `786280d5…` still loses the device.
+  2. If it does: `tools\game-run-world-gbv.cmd` (validation for that program, 30 min, upload budget
+     128 MiB, no state tracking) and read the `GPU-BASED VALIDATION` lines. If it reports nothing,
+     try with state tracking (destroyed-resource checks may need it) and a smaller budget.
+  3. The 10 pipelines AMD's compiler crashes on: compile one alone in a test and find what in our
+     DXIL does it (mesh programs `085a80d5`, `6f8680d5`, `cf1d80d5`, `066e80d5`, `c03180d5`, graphics
+     `878980d5`).
+* Rules learned tonight: start game runs with `start` in their own console (the user watches);
+  heavy runs are fine when the user says so; the debug layer plus validation needs the shared
+  GPU memory: watch `shared X of 7.3 GiB` in the frame lines.

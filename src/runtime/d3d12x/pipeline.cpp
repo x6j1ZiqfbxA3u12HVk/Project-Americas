@@ -172,6 +172,35 @@ std::filesystem::path runtime_shader_dir() {
   return dir;
 }
 
+// A graphics recipe's name in the prebuild's log and skip list.
+std::string recipe_name(const GraphicsRecipe& r) {
+  return (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
+         (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
+}
+
+// Whether AMD's compiler crashed on this pipeline in a prebuild (cache\d3d12\prebuild-skip.txt,
+// written by the prebuild script): made in a game run it would end the game the same way
+// (amdxc64.dll, an access violation), so it is not made and its draws are skipped.
+bool compiler_crashes_on(const GraphicsRecipe& r) {
+  static const std::set<std::string> skip = [] {
+    std::set<std::string> s;
+    TitleProcess* p = process();
+    if (!p || p->cache_dir().empty()) return s;
+    std::ifstream in(p->cache_dir() / "d3d12" / "prebuild-skip.txt");
+    for (std::string l; std::getline(in, l);) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      if (l.rfind("graphics ", 0) == 0 || l.rfind("mesh ", 0) == 0) s.insert(l);
+    }
+    return s;
+  }();
+  if (skip.empty() || !skip.count(recipe_name(r))) return false;
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("gpu: %s: not made (AMD's compiler crashed on it in a prebuild; its draws are skipped)", recipe_name(r).c_str());
+  }
+  return true;
+}
+
 void save_once(const std::string& name, const uint8_t* bytes, size_t size) {
   static std::mutex lock;
   static std::set<std::string> saved;
@@ -590,6 +619,7 @@ void make_stream_host(PipelineState* p) {
   recipe.elements = s.elements;
   recipe.names = s.names;
   note_graphics_recipe(recipe);  // for the next prebuild
+  if (compiler_crashes_on(recipe)) return;
   // The host's typeless or sRGB render-target formats come from the title's view at draw time;
   // the pipeline takes the description's.
   p->host.Attach(make_host_graphics_pipeline(host, "a stream pipeline"));
@@ -1329,6 +1359,10 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   recipe.mesh = true;
   recipe.states = s;
   note_graphics_recipe(recipe);  // for the next prebuild
+  if (compiler_crashes_on(recipe)) {
+    c.made[key] = nullptr;
+    return nullptr;
+  }
   c.making.insert(key);
   add_ref(owner);  // kept alive until its pipeline is made
   ConsolePipeline* cp = &c;
@@ -1470,6 +1504,10 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     recipe.elements = c.elements;
     recipe.names = c.names;
     note_graphics_recipe(recipe);
+  }
+  if (compiler_crashes_on(recipe)) {
+    c.made[key] = nullptr;
+    return nullptr;
   }
   // Everything the description points to, kept with the job.
   struct Job {
@@ -1750,8 +1788,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   const auto work = [&] {
     for (size_t at; (at = next.fetch_add(1)) < recipes.size();) {
       const GraphicsRecipe& r = recipes[at];
-      const std::string name = (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
-                               (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
+      const std::string name = recipe_name(r);
       if (only_listed && !only.count(name)) continue;
       if (skip.count(name)) {
         ++skipped;
