@@ -3,15 +3,17 @@
 //   americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]
 //            [--allow-missing-cpu-features] [--console auto|series_s|series_x]
 //            [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]
-//            [--prebuild <markers>|wanted|large] [-- <title arguments>]
+//            [--prebuild <markers>|wanted|large|all|graphics] [-- <title arguments>]
 //
 // --memory-limit caps the process's committed memory (a job object, which counts private memory;
 // the physical page pool holds itself to the same cap); --timeout ends the run after that many
 // seconds, report written. Both are for unattended test runs. --console overrides americas.ini.
 // --no-shader-service: do not start `am-shaders serve` (americas.ini shader_service = off).
-// --prebuild builds compute pipelines into the cache and ends, the title not run (AMD's driver
-// caches what it compiles per executable: only builds in this process serve game runs); its
-// log is prebuild.log. See d3d12x/host.h, prebuild_compute_pipelines.
+// --prebuild builds pipelines into the cache and ends, the title not run (AMD's driver caches
+// what it compiles per executable: only builds in this process serve game runs); its log is
+// prebuild.log. "graphics": the graphics and mesh pipelines runs made; "wanted" and "all" build
+// those after the compute programs. See d3d12x/host.h, prebuild_compute_pipelines and
+// prebuild_graphics_pipelines.
 //
 // Without --title it runs the executable MicrosoftGame.Config names in game_dir (americas.ini).
 
@@ -49,7 +51,7 @@ int usage() {
                "usage: americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]\n"
                "                [--allow-missing-cpu-features] [--console auto|series_s|series_x]\n"
                "                [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]\n"
-               "                [--prebuild <markers>|wanted|large] [-- <title arguments>]\n");
+               "                [--prebuild <markers>|wanted|large|all|graphics] [-- <title arguments>]\n");
   return 2;
 }
 
@@ -132,7 +134,10 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
   if (!prebuild.empty()) {
     rt::log_open(options.logs_dir / L"prebuild.log");
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-    return rt::d3d12x::prebuild_compute_pipelines(prebuild, options.cache_dir.wstring()) ? 1 : 0;
+    const std::wstring cache = options.cache_dir.wstring();
+    int failed = prebuild == "graphics" ? 0 : rt::d3d12x::prebuild_compute_pipelines(prebuild, cache);
+    if (prebuild == "graphics" || prebuild == "wanted" || prebuild == "all") failed += rt::d3d12x::prebuild_graphics_pipelines(cache);
+    return failed ? 1 : 0;
   }
   if (options.title.empty()) {
     if (config.game_dir.empty()) {

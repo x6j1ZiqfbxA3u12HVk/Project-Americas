@@ -8,7 +8,9 @@
 #include <wrl/client.h>
 
 #include <filesystem>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace am::rt::d3d12x {
 
@@ -16,6 +18,14 @@ namespace am::rt::d3d12x {
 ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc);
 // The same for a graphics pipeline; `result` gets the driver's answer when it compiles.
 ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT* result = nullptr);
+// A pipeline-state stream's pipeline (a mesh pipeline), named by `kind` and `identity` (what
+// makes it what it is, pointers left out); `code_bytes` its programs' size.
+ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
+                                            const std::vector<std::span<const uint8_t>>& identity, uint64_t code_bytes,
+                                            HRESULT* result = nullptr);
+// A description's states, field by field (padding left out: equal states give equal bytes), for
+// naming a pipeline.
+std::string canonical_states(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d);
 // Writes the library to disk if pipelines were stored since the last save.
 void save_pipeline_cache();
 // The cache folder (the one holding d3d12\host-pipelines.bin) when no title process gives it:

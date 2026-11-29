@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <vector>
@@ -90,6 +91,31 @@ void note_wanted(const std::string& marker);
 // rt<N>\dispatched.txt, for `americas --prebuild wanted`.
 void note_dispatched(const std::string& marker);
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what);
+
+// What a host graphics pipeline is made from, to make it again before a run (the driver takes
+// 10-35 s and up to 2 GB for one in game): its programs by marker (their DXIL may be compiled again
+// meanwhile: the prebuild takes what is there then), whether it is a mesh pipeline (MS, PS) and
+// drawn as a rect list, its states (pointers left out) and its input layout. Each pipeline a run
+// makes is noted once in <cache>\d3d12\graphics-recipes.bin (note_graphics_recipe).
+struct GraphicsRecipe {
+  bool mesh = false, rect_list = false;
+  std::string vs, ps, ms;  // markers ("": none)
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC states{};
+  std::vector<D3D12_INPUT_ELEMENT_DESC> elements;  // SemanticName from `names`
+  std::vector<std::string> names;
+};
+void note_graphics_recipe(const GraphicsRecipe& r);
+void append_graphics_recipe(const std::filesystem::path& file, const GraphicsRecipe& r);  // no check for one there
+std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& file);
+// A mesh pipeline (the translated mesh root signature filled in) from its programs and the
+// description's states (blend, sample mask, rasterizer, depth, target and depth formats, samples):
+// from the pipeline library, or compiled and stored. nullptr if the driver refuses it (`result`).
+ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
+                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result = nullptr);
+// Builds every graphics and mesh pipeline runs noted (read_graphics_recipes) into the pipeline
+// library under `cache`, as the runtime makes them, before a run (americas --prebuild graphics).
+// Returns how many failed.
+int prebuild_graphics_pipelines(const std::wstring& cache);
 
 // pipeline.cpp: a console pipeline's host pipeline (nullptr when there is none) and its console
 // root signature object. The console's own pipelines (slot 57) are made at their first draw, for

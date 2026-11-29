@@ -303,6 +303,140 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
   return failed.load();
 }
 
+namespace {
+
+// A recipe as bytes: a version word, flags (1 mesh, 2 rect list), the three markers, the
+// description (pointers zeroed), then each input element (name, index, format, slot, offset,
+// class, step rate). Records in the file are a length word, then these bytes.
+constexpr uint32_t kRecipeVersion = 1;
+
+std::string recipe_bytes(const GraphicsRecipe& r) {
+  std::string out;
+  const auto put = [&](const void* p, size_t n) { out.append(static_cast<const char*>(p), n); };
+  const auto u32 = [&](uint32_t v) { put(&v, sizeof v); };
+  const auto str = [&](const std::string& s) {
+    u32(static_cast<uint32_t>(s.size()));
+    out += s;
+  };
+  u32(kRecipeVersion);
+  const uint8_t flags = (r.mesh ? 1 : 0) | (r.rect_list ? 2 : 0);
+  put(&flags, 1);
+  str(r.vs);
+  str(r.ps);
+  str(r.ms);
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
+  std::memcpy(&d, &r.states, sizeof d);
+  d.pRootSignature = nullptr;
+  d.VS = d.PS = d.DS = d.HS = d.GS = {};
+  d.StreamOutput = {};
+  d.InputLayout = {};
+  d.CachedPSO = {};
+  put(&d, sizeof d);
+  u32(static_cast<uint32_t>(r.elements.size()));
+  for (size_t k = 0; k < r.elements.size(); ++k) {
+    const D3D12_INPUT_ELEMENT_DESC& e = r.elements[k];
+    str(k < r.names.size() ? r.names[k] : std::string());
+    for (const uint32_t v : {e.SemanticIndex, static_cast<uint32_t>(e.Format), e.InputSlot, e.AlignedByteOffset,
+                             static_cast<uint32_t>(e.InputSlotClass), e.InstanceDataStepRate}) {
+      u32(v);
+    }
+  }
+  return out;
+}
+
+bool recipe_from(std::string_view b, GraphicsRecipe& r) {
+  size_t at = 0;
+  const auto get = [&](void* to, size_t n) {
+    if (b.size() - at < n) return false;
+    std::memcpy(to, b.data() + at, n);
+    at += n;
+    return true;
+  };
+  const auto u32 = [&](uint32_t& v) { return get(&v, sizeof v); };
+  const auto str = [&](std::string& s) {
+    uint32_t n = 0;
+    if (!u32(n) || n > 4096 || b.size() - at < n) return false;
+    s.assign(b.data() + at, n);
+    at += n;
+    return true;
+  };
+  uint32_t version = 0, count = 0;
+  uint8_t flags = 0;
+  if (!u32(version) || version != kRecipeVersion || !get(&flags, 1) || !str(r.vs) || !str(r.ps) || !str(r.ms)) return false;
+  if (!get(&r.states, sizeof r.states) || !u32(count) || count > 64) return false;
+  r.mesh = (flags & 1) != 0;
+  r.rect_list = (flags & 2) != 0;
+  r.elements.assign(count, {});
+  r.names.assign(count, {});
+  for (uint32_t k = 0; k < count; ++k) {
+    D3D12_INPUT_ELEMENT_DESC& e = r.elements[k];
+    uint32_t v[6];
+    if (!str(r.names[k])) return false;
+    for (uint32_t& x : v) {
+      if (!u32(x)) return false;
+    }
+    e.SemanticIndex = v[0];
+    e.Format = static_cast<DXGI_FORMAT>(v[1]);
+    e.InputSlot = v[2];
+    e.AlignedByteOffset = v[3];
+    e.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(v[4]);
+    e.InstanceDataStepRate = v[5];
+  }
+  for (size_t k = 0; k < count; ++k) r.elements[k].SemanticName = r.names[k].c_str();
+  return at == b.size();
+}
+
+// Each record of the file, as bytes.
+std::vector<std::string> recipe_records(const std::filesystem::path& file) {
+  std::vector<std::string> out;
+  std::ifstream in(file, std::ios::binary);
+  for (uint32_t n = 0; in.read(reinterpret_cast<char*>(&n), sizeof n);) {
+    if (n > (1u << 16)) break;
+    std::string rec(n, '\0');
+    if (!in.read(rec.data(), n)) break;
+    out.push_back(std::move(rec));
+  }
+  return out;
+}
+
+}  // namespace
+
+void note_graphics_recipe(const GraphicsRecipe& r) {
+  TitleProcess* p = process();
+  if (!p || p->cache_dir().empty()) return;
+  static std::mutex lock;
+  static std::set<std::string> known;
+  static bool read = false;
+  const std::filesystem::path file = p->cache_dir() / "d3d12" / "graphics-recipes.bin";
+  const std::string rec = recipe_bytes(r);
+  std::lock_guard g(lock);
+  if (!read) {  // each pipeline once in the file, over all runs
+    read = true;
+    for (std::string& x : recipe_records(file)) known.insert(std::move(x));
+  }
+  if (!known.insert(rec).second) return;
+  append_graphics_recipe(file, r);
+}
+
+void append_graphics_recipe(const std::filesystem::path& file, const GraphicsRecipe& r) {
+  const std::string rec = recipe_bytes(r);
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  std::ofstream out(file, std::ios::binary | std::ios::app);
+  const uint32_t n = static_cast<uint32_t>(rec.size());
+  out.write(reinterpret_cast<const char*>(&n), sizeof n);
+  out.write(rec.data(), static_cast<std::streamsize>(rec.size()));
+}
+
+std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& file) {
+  std::vector<GraphicsRecipe> out;
+  for (const std::string& rec : recipe_records(file)) {
+    GraphicsRecipe r;
+    if (recipe_from(rec, r)) out.push_back(std::move(r));
+  }
+  return out;
+}
+
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what) {
   present::HostGpu* gpu = present::host_gpu();
   ID3D12RootSignature* root = translated_graphics_root_signature();

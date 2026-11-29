@@ -42,6 +42,7 @@
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/process.h"
+#include "shader/translate.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -547,12 +548,14 @@ void make_stream_host(PipelineState* p) {
   D3D12_GRAPHICS_PIPELINE_STATE_DESC host = s.desc;
   std::vector<std::vector<uint8_t>> dxil;
   bool all = !p->shaders.empty(), missing = false;
+  GraphicsRecipe recipe;
   for (const Shader& sh : p->shaders) {
     if (sh.stage != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS && sh.stage != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
       all = false;
       break;
     }
     const std::string marker = program_marker(sh.bytecode, sh.stage);
+    (sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ? recipe.vs : recipe.ps) = marker;
     std::vector<uint8_t> code;
     if (!load_precompiled(marker, code)) {
       note_wanted(marker);  // every missing one, so the service compiles them together
@@ -582,6 +585,11 @@ void make_stream_host(PipelineState* p) {
   }
   for (size_t k = 0; k < s.elements.size(); ++k) s.elements[k].SemanticName = s.names[k].c_str();
   host.InputLayout = {s.elements.empty() ? nullptr : s.elements.data(), static_cast<UINT>(s.elements.size())};
+  recipe.rect_list = s.rect_list;
+  recipe.states = s.desc;
+  recipe.elements = s.elements;
+  recipe.names = s.names;
+  note_graphics_recipe(recipe);  // for the next prebuild
   // The host's typeless or sRGB render-target formats come from the title's view at draw time;
   // the pipeline takes the description's.
   p->host.Attach(make_host_graphics_pipeline(host, "a stream pipeline"));
@@ -1239,18 +1247,49 @@ struct MeshStream {
   StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
   StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_format;
   StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
+  // Given, though a mesh pipeline takes its topology from its program: left out, D3D12 stores the
+  // pipeline with one and its library then refuses to load it for the stream without one.
+  StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
 };
 #pragma warning(pop)
 
-ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline& c, std::vector<uint8_t> ms, std::vector<uint8_t> ps,
-                                           const std::vector<uint32_t>& key, DXGI_FORMAT depth) {
+}  // namespace
+
+ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
+                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result) {
+  if (result) *result = E_FAIL;
   ID3D12RootSignature* root = translated_mesh_root_signature();
-  if (!root) {
+  if (!root || ms.empty()) return nullptr;
+  MeshStream s{};
+  s.root.value = root;
+  s.ms.value = {ms.data(), ms.size()};
+  s.ps.value = ps.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{ps.data(), ps.size()};
+  s.blend.value = states.BlendState;
+  s.sample_mask.value = states.SampleMask;
+  s.rasterizer.value = states.RasterizerState;
+  s.depth.value = states.DepthStencilState;
+  s.targets.value.NumRenderTargets = states.NumRenderTargets;
+  std::copy(std::begin(states.RTVFormats), std::end(states.RTVFormats), s.targets.value.RTFormats);
+  s.depth_format.value = states.DSVFormat;
+  s.samples.value = states.SampleDesc;
+  s.topology.value = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof s, &s};
+  const std::string named = canonical_states(states);
+  return cached_stream_pipeline("mesh", desc,
+                                {{reinterpret_cast<const uint8_t*>(named.data()), named.size()}, {ms.data(), ms.size()}, {ps.data(), ps.size()}},
+                                ms.size() + ps.size(), result);
+}
+
+namespace {
+
+ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline& c, std::vector<uint8_t> ms, std::vector<uint8_t> ps,
+                                           const std::vector<uint32_t>& key, DXGI_FORMAT depth, GraphicsRecipe recipe) {
+  if (!translated_mesh_root_signature()) {
     c.failed = true;
     return nullptr;
   }
   struct Job {
-    MeshStream s;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC states{};
     std::vector<uint8_t> ms, ps;
     std::vector<uint32_t> key;
   };
@@ -1258,34 +1297,29 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   job->ms = std::move(ms);
   job->ps = std::move(ps);
   job->key = key;
-  MeshStream& s = job->s;
-  s.root.value = root;
-  s.ms.value = {job->ms.data(), job->ms.size()};
-  s.ps.value = job->ps.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{job->ps.data(), job->ps.size()};
-  s.blend.value.IndependentBlendEnable = TRUE;
-  for (int k = 0; k < 8; ++k) s.blend.value.RenderTarget[k] = blend_of(c.blend[k]);
-  if (c.has_blend_desc) s.blend.value = c.blend_desc;
-  apply_target_mask(c, s.blend.value);
-  s.sample_mask.value = UINT_MAX;
-  s.rasterizer.value = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
-                        D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
-  s.depth.value = depth_stencil_of(c, depth);
-  s.targets.value.NumRenderTargets = static_cast<UINT>(key.size() - 2);
-  for (size_t k = 0; k + 2 < key.size(); ++k) s.targets.value.RTFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
-  s.depth_format.value = depth;
-  s.samples.value = {1, 0};
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC& s = job->states;
+  s.BlendState.IndependentBlendEnable = TRUE;
+  for (int k = 0; k < 8; ++k) s.BlendState.RenderTarget[k] = blend_of(c.blend[k]);
+  if (c.has_blend_desc) s.BlendState = c.blend_desc;
+  apply_target_mask(c, s.BlendState);
+  s.SampleMask = UINT_MAX;
+  s.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
+                       D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+  s.DepthStencilState = depth_stencil_of(c, depth);
+  s.NumRenderTargets = static_cast<UINT>(key.size() - 2);
+  for (size_t k = 0; k + 2 < key.size(); ++k) s.RTVFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
+  s.DSVFormat = depth;
+  s.SampleDesc = {1, 0};
+  recipe.mesh = true;
+  recipe.states = s;
+  note_graphics_recipe(recipe);  // for the next prebuild
   c.making.insert(key);
   add_ref(owner);  // kept alive until its pipeline is made
   ConsolePipeline* cp = &c;
   graphics_pipeline_maker().add([owner, cp, job] {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
-    present::HostGpu* gpu = present::host_gpu();
-    Microsoft::WRL::ComPtr<ID3D12Device2> device;
     HRESULT hr = E_FAIL;
-    if (gpu && SUCCEEDED(gpu->device.As(&device))) {
-      const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof job->s, &job->s};
-      hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(&pso));
-    }
+    pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr));  // from the library, or compiled
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
       // Its programs, for d3d12x_mesh_pipeline_from_files (which says D3D12's reason).
@@ -1318,6 +1352,8 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   if (auto it = c.made.find(key); it != c.made.end()) return it->second.Get();
   if (c.making.count(key)) return nullptr;
   std::vector<uint8_t> vs, ps, ms;
+  GraphicsRecipe recipe;
+  recipe.rect_list = rect_list;
   for (const std::string& m : c.markers) {
     std::vector<uint8_t> code;
     if (!load_precompiled(m, code)) {
@@ -1326,10 +1362,16 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
       return nullptr;
     }
     const int kind = dxil_kind(code);
-    if (kind == 1 && vs.empty()) vs = std::move(code);
-    else if (kind == 0 && ps.empty()) ps = std::move(code);
-    else if (kind == 13 && ms.empty()) ms = std::move(code);
-    else {
+    if (kind == 1 && vs.empty()) {
+      vs = std::move(code);
+      recipe.vs = m;
+    } else if (kind == 0 && ps.empty()) {
+      ps = std::move(code);
+      recipe.ps = m;
+    } else if (kind == 13 && ms.empty()) {
+      ms = std::move(code);
+      recipe.ms = m;
+    } else {
       c.failed = true;  // a stage we do not make yet (amplification, geometry, ...)
       return nullptr;
     }
@@ -1340,7 +1382,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
       return nullptr;
     }
     c.mesh = true;
-    return console_mesh_pipeline(owner, c, std::move(ms), std::move(ps), key, depth);
+    return console_mesh_pipeline(owner, c, std::move(ms), std::move(ps), key, depth, recipe);
   }
   if (vs.empty() || !c.layout_ok) {
     c.failed = true;
@@ -1393,6 +1435,12 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   if (!gs.empty()) d.GS = {gs.data(), gs.size()};
   d.DSVFormat = depth;
   d.DepthStencilState = depth_stencil_of(c, depth);
+  if (debug_ps.empty() && debug_vs.empty()) {  // for the next prebuild
+    recipe.states = d;
+    recipe.elements = c.elements;
+    recipe.names = c.names;
+    note_graphics_recipe(recipe);
+  }
   // Everything the description points to, kept with the job.
   struct Job {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
@@ -1625,6 +1673,76 @@ HRESULT create_console_pipeline(const char* how, bool compute, const void* desc,
   log_first_bytes(how, desc, p);
   *out = p;
   return S_OK;
+}
+
+int prebuild_graphics_pipelines(const std::wstring& cache) {
+  if (!present::host_gpu()) {
+    logf("prebuild: no host GPU");
+    return 1;
+  }
+  set_pipeline_cache_dir(cache);
+  const std::filesystem::path base(cache);
+  const std::filesystem::path dir = base / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
+  const std::vector<GraphicsRecipe> recipes = read_graphics_recipes(base / "d3d12" / "graphics-recipes.bin");
+  logf("prebuild: %zu graphics pipelines runs made", recipes.size());
+  const auto read = [&](const std::string& m) {
+    std::ifstream in(dir / (m + ".dxil"), std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  std::atomic<int> failed{0}, waiting{0};
+  std::atomic<size_t> next{0};
+  const int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 2, 8);
+  set_compile_slots(workers);
+  const auto work = [&] {
+    for (size_t at; (at = next.fetch_add(1)) < recipes.size();) {
+      const GraphicsRecipe& r = recipes[at];
+      const std::vector<uint8_t> vs = r.vs.empty() ? std::vector<uint8_t>{} : read(r.vs);
+      const std::vector<uint8_t> ps = r.ps.empty() ? std::vector<uint8_t>{} : read(r.ps);
+      const std::vector<uint8_t> ms = r.ms.empty() ? std::vector<uint8_t>{} : read(r.ms);
+      if ((!r.vs.empty() && vs.empty()) || (!r.ps.empty() && ps.empty()) || (!r.ms.empty() && ms.empty())) {
+        ++waiting;  // a program not compiled (yet): the shader service makes it, a later prebuild this
+        continue;
+      }
+      std::string what = (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
+                         (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
+      const ULONGLONG t0 = GetTickCount64();
+      logf("prebuild: building %s", what.c_str());
+      ID3D12PipelineState* pso = nullptr;
+      if (r.mesh) {
+        pso = make_host_mesh_pipeline(ms, ps, r.states);
+      } else {
+        // As console_host_pipeline and make_stream_host make it: the generated geometry shader
+        // for a rect list or stages that do not link, the input layout, the states.
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = r.states;
+        d.VS = {vs.data(), vs.size()};
+        d.PS = ps.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{ps.data(), ps.size()};
+        bool gs_failed = false;
+        const std::vector<uint8_t> gs = vs.empty() ? std::vector<uint8_t>{} : geometry_shader(vs, ps, r.rect_list, gs_failed);
+        if (gs_failed) {
+          ++failed;
+          continue;
+        }
+        if (!gs.empty()) d.GS = {gs.data(), gs.size()};
+        std::vector<D3D12_INPUT_ELEMENT_DESC> elements = r.elements;
+        for (size_t k = 0; k < elements.size(); ++k) elements[k].SemanticName = r.names[k].c_str();
+        d.InputLayout = {elements.empty() ? nullptr : elements.data(), static_cast<UINT>(elements.size())};
+        pso = make_host_graphics_pipeline(d, "a prebuilt pipeline");
+      }
+      logf("prebuild: %s: %s in %.0f s", what.c_str(), pso ? "built (or found)" : "FAILED", (GetTickCount64() - t0) / 1000.0);
+      if (!pso) {
+        ++failed;
+        continue;
+      }
+      save_pipeline_cache();
+      pso->Release();
+    }
+  };
+  std::vector<std::thread> others;
+  for (int k = 1; k < workers; ++k) others.emplace_back(work);
+  work();
+  for (std::thread& t : others) t.join();
+  logf("prebuild: graphics done, %d failed, %d wait for programs not compiled yet", failed.load(), waiting.load());
+  return failed.load();
 }
 
 }  // namespace am::rt::d3d12x

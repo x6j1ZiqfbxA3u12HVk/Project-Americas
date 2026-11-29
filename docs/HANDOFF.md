@@ -2610,3 +2610,37 @@ lives and the world frames are black).
   writer behind the waiter where the console does not. Look at which console queue each of the
   two lists is executed on (log the queue and list in `queue_op` when a wait is held), and at
   whether a queue's held op keeps another queue's work back.
+
+## The world-start deadlock found in code; graphics pipelines prebuilt (2026-11-30)
+
+* **Why the waited value was written only once the wait was let go:** we held a console list
+  whole until every Wait32/64BitValueX in it was met, and wrote its values only once all of it
+  had run. The console's command processor stands at a wait (a packet, per the SDK): the work
+  before it has run, and other queues may wait for exactly that work's value writes. A list that
+  writes X, waits for Y, while another queue waits for X and then writes Y, deadlocked here.
+  **Fixed (1d7f461):** a list is cut at each wait into parts (`Part` in list.cpp): the host list
+  so far is closed as a part, the next part gets the state set so far again (targets, viewports,
+  scissors, topology, blend factor, stencil reference, index and vertex buffers; pipelines and
+  roots are bound by its first draw), and a held queue submits each part once the wait before it
+  is met, with its own copies and value writes. Test `d3d12x_list_wait_holds_only_the_work_after_it`
+  (it fails on the old code exactly as the game did). **Not yet run in the game**: the next world
+  run should show no "a list's wait held its queue ... let go" and, if this was it, no device
+  loss in `786280d5…` (it ran on inputs the deadlocked work had not written).
+* **Graphics and mesh pipelines prebuilt:** each graphics, stream or mesh pipeline a run makes is
+  noted once as a recipe in `cache\d3d12\graphics-recipes.bin` (programs by marker, rect list,
+  states, input layout). `americas --prebuild graphics` builds them all into the pipeline library
+  as the runtime makes them (same geometry shader, same states); `wanted` and `all` build them
+  after the compute programs (`tools\step3\prebuild-americas.ps1 -What graphics`). A recipe whose
+  program is not compiled yet waits for a later prebuild. Test `d3d12x_graphics_recipes_prebuild`
+  (built, then loaded from the library on a second prebuild).
+  - Graphics pipelines are now named by their states field by field (padding no longer changes
+    the name): graphics entries stored under the old names are not found again (compiled once more).
+  - **Mesh pipelines were compiled every run**: they did not go through the library at all, and
+    D3D12's library refuses to load a mesh stream stored without a PRIMITIVE_TOPOLOGY subobject
+    ("the desc does not match the one used to create the PSO"). They now carry TRIANGLE and are
+    stored and loaded like the others.
+  - `AMERICAS_TRACE_LIBRARY=1` logs library misses and refused stores.
+* **Next:** (1) when the PC is free: a game run (graphics recipes get noted; the list cut in
+  action), then `prebuild-americas.ps1 -What graphics`, then a world run; (2) the debug layer's
+  dual-source blend refusals (targets past 0 with SRC1 factors) and console depth format 118;
+  (3) the 590 mesh programs over 32 KiB recompiled (`am-shaders serve` retries them).

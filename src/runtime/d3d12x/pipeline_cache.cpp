@@ -180,14 +180,65 @@ void store(const std::wstring& name, ID3D12PipelineState* pso) {
   std::lock_guard g(c.lock);
   ID3D12PipelineLibrary* lib = library();
   if (!lib) return;
-  if (SUCCEEDED(lib->StorePipeline(name.c_str(), pso))) {
+  const HRESULT hr = lib->StorePipeline(name.c_str(), pso);
+  if (SUCCEEDED(hr)) {
     // Saved every 64 new pipelines, 10 s after the last save (and by save_pipeline_cache), so
     // a run that ends early keeps what it compiled.
     if (++c.stored_since_save >= 64 || GetTickCount64() - c.saved_at >= 10000) save_locked();
+  } else if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
+    logf("gpu: library store refused (0x%08lx): %s", static_cast<unsigned long>(hr), narrow(name).substr(0, 16).c_str());
   }
 }
 
 }  // namespace
+
+std::string canonical_states(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
+  std::string out;
+  const auto put = [&](uint64_t v) { out.append(reinterpret_cast<const char*>(&v), sizeof v); };
+  const auto bits = [](float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof u);
+    return uint64_t{u};
+  };
+  put(static_cast<uint64_t>(d.BlendState.AlphaToCoverageEnable));
+  put(static_cast<uint64_t>(d.BlendState.IndependentBlendEnable));
+  for (const D3D12_RENDER_TARGET_BLEND_DESC& t : d.BlendState.RenderTarget) {
+    for (const int64_t v : {int64_t{t.BlendEnable}, int64_t{t.LogicOpEnable}, int64_t{t.SrcBlend}, int64_t{t.DestBlend}, int64_t{t.BlendOp},
+                            int64_t{t.SrcBlendAlpha}, int64_t{t.DestBlendAlpha}, int64_t{t.BlendOpAlpha}, int64_t{t.LogicOp},
+                            int64_t{t.RenderTargetWriteMask}}) {
+      put(static_cast<uint64_t>(v));
+    }
+  }
+  put(d.SampleMask);
+  const D3D12_RASTERIZER_DESC& r = d.RasterizerState;
+  for (const int64_t v : {int64_t{r.FillMode}, int64_t{r.CullMode}, int64_t{r.FrontCounterClockwise}, int64_t{r.DepthBias},
+                          int64_t{r.DepthClipEnable}, int64_t{r.MultisampleEnable}, int64_t{r.AntialiasedLineEnable}, int64_t{r.ForcedSampleCount},
+                          int64_t{r.ConservativeRaster}}) {
+    put(static_cast<uint64_t>(v));
+  }
+  put(bits(r.DepthBiasClamp));
+  put(bits(r.SlopeScaledDepthBias));
+  const D3D12_DEPTH_STENCIL_DESC& z = d.DepthStencilState;
+  for (const int64_t v : {int64_t{z.DepthEnable}, int64_t{z.DepthWriteMask}, int64_t{z.DepthFunc}, int64_t{z.StencilEnable},
+                          int64_t{z.StencilReadMask}, int64_t{z.StencilWriteMask}}) {
+    put(static_cast<uint64_t>(v));
+  }
+  for (const D3D12_DEPTH_STENCILOP_DESC& f : {z.FrontFace, z.BackFace}) {
+    for (const int64_t v : {int64_t{f.StencilFailOp}, int64_t{f.StencilDepthFailOp}, int64_t{f.StencilPassOp}, int64_t{f.StencilFunc}}) {
+      put(static_cast<uint64_t>(v));
+    }
+  }
+  put(d.IBStripCutValue);
+  put(d.PrimitiveTopologyType);
+  put(d.NumRenderTargets);
+  for (const DXGI_FORMAT f : d.RTVFormats) put(f);
+  put(d.DSVFormat);
+  put(d.SampleDesc.Count);
+  put(d.SampleDesc.Quality);
+  put(d.NodeMask);
+  put(d.Flags);
+  return out;
+}
 
 ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) {
   present::HostGpu* gpu = present::host_gpu();
@@ -217,13 +268,9 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
   present::HostGpu* gpu = present::host_gpu();
   if (result) *result = E_FAIL;
   if (!gpu) return nullptr;
-  // Everything the description holds but pointers: their contents are added apart.
-  D3D12_GRAPHICS_PIPELINE_STATE_DESC flat = desc;
-  flat.pRootSignature = nullptr;
-  flat.VS = flat.PS = flat.DS = flat.HS = flat.GS = {};
-  flat.StreamOutput = {};
-  flat.InputLayout = {};
-  flat.CachedPSO = {};
+  // Its states field by field (a prebuild makes the same description from a recipe: padding may
+  // differ), its programs and input layout.
+  const std::string states = canonical_states(desc);
   std::string layout;
   for (UINT k = 0; k < desc.InputLayout.NumElements; ++k) {
     const D3D12_INPUT_ELEMENT_DESC& e = desc.InputLayout.pInputElementDescs[k];
@@ -232,16 +279,23 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
               std::to_string(e.InstanceDataStepRate) + ";";
   }
   const std::wstring name =
-      name_of("graphics", {bytes_of(flat), code_of(desc.VS), code_of(desc.PS), code_of(desc.GS), code_of(desc.DS), code_of(desc.HS),
-                           {reinterpret_cast<const uint8_t*>(layout.data()), layout.size()}});
+      name_of("graphics states", {{reinterpret_cast<const uint8_t*>(states.data()), states.size()}, code_of(desc.VS), code_of(desc.PS),
+                                  code_of(desc.GS), code_of(desc.DS), code_of(desc.HS),
+                                  {reinterpret_cast<const uint8_t*>(layout.data()), layout.size()}});
   Cache& c = cache();
   if (!name.empty()) {
     std::lock_guard g(c.lock);
     ID3D12PipelineState* pso = nullptr;
-    if (ID3D12PipelineLibrary* lib = library(); lib && SUCCEEDED(lib->LoadGraphicsPipeline(name.c_str(), &desc, IID_PPV_ARGS(&pso)))) {
+    ID3D12PipelineLibrary* lib = library();
+    const HRESULT got = lib ? lib->LoadGraphicsPipeline(name.c_str(), &desc, IID_PPV_ARGS(&pso)) : E_FAIL;
+    if (SUCCEEDED(got)) {
       ++c.loaded;
       if (result) *result = S_OK;
       return pso;
+    }
+    if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
+      logf("gpu: library miss (0x%08lx): graphics %s, GS %zu bytes", static_cast<unsigned long>(got), narrow(name).substr(0, 16).c_str(),
+           static_cast<size_t>(desc.GS.BytecodeLength));
     }
   }
   // The programs this thread hands the driver, kept until its next build: when the driver's
@@ -264,6 +318,44 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
   ID3D12PipelineState* pso = compile("graphics", desc.VS.BytecodeLength + desc.PS.BytecodeLength + desc.GS.BytecodeLength, [&] {
     ID3D12PipelineState* p = nullptr;
     hr = gpu->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&p));
+    return SUCCEEDED(hr) ? p : nullptr;
+  });
+  if (result) *result = hr;
+  if (pso) {
+    ++c.made;
+    store(name, pso);
+  }
+  return pso;
+}
+
+ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
+                                            const std::vector<std::span<const uint8_t>>& identity, uint64_t code_bytes, HRESULT* result) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (result) *result = E_FAIL;
+  ComPtr<ID3D12Device2> device;
+  if (!gpu || FAILED(gpu->device.As(&device))) return nullptr;
+  const std::wstring name = name_of(kind, identity);
+  Cache& c = cache();
+  if (!name.empty()) {
+    std::lock_guard g(c.lock);
+    ComPtr<ID3D12PipelineLibrary1> lib;
+    ID3D12PipelineState* pso = nullptr;
+    ID3D12PipelineLibrary* l = library();
+    const HRESULT qi = l ? l->QueryInterface(IID_PPV_ARGS(&lib)) : E_FAIL;
+    const HRESULT got = SUCCEEDED(qi) ? lib->LoadPipeline(name.c_str(), &desc, IID_PPV_ARGS(&pso)) : qi;
+    if (SUCCEEDED(got)) {
+      ++c.loaded;
+      if (result) *result = S_OK;
+      return pso;
+    }
+    if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
+      logf("gpu: library miss (0x%08lx): %s %s", static_cast<unsigned long>(got), kind, narrow(name).substr(0, 16).c_str());
+    }
+  }
+  HRESULT hr = E_FAIL;
+  ID3D12PipelineState* pso = compile(kind, code_bytes, [&] {
+    ID3D12PipelineState* p = nullptr;
+    hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(&p));
     return SUCCEEDED(hr) ? p : nullptr;
   });
   if (result) *result = hr;
