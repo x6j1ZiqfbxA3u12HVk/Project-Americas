@@ -2504,3 +2504,12 @@ simpler.
     (an empty chunk read through), fixed before the second run.
 * **Running:** `prebuild-americas.ps1 -What all`. **Next:** once it has built the compute
   programs, one world run: no 5 s stalls, the copies on the GPU, the captures.
+* **Depth state found** (committed, 127 tests): the register packet keeps a render-state group
+  (depth control, stencil control, the two stencil reference/mask words, a word, CB_TARGET_MASK,
+  CB_BLEND0..7) at +0xB8, or +0x10C in packets of 448 bytes and more, the depth-writing ones
+  (surveyed over the 428,716 bundles in `cache\shaders\runtime\*.cpipe`). Console pipelines drew
+  with depth off until now: nothing wrote depth (depth prepass, shadow maps); the longer packets'
+  blend was read from the wrong register. Now applied; test `d3d12x_console_depth_stencil_from_registers`.
+* **Prebuild:** ~214 compute programs over 960 KB were left at 18:20 (92 over 1 MiB, built alone);
+  about two hours at ~5 a minute. The runtime DLL cannot be relinked while it runs (only
+  `--target am_tests`); build it fully before the next game run.
