@@ -2667,7 +2667,7 @@ lives and the world frames are black).
   action), then `prebuild-americas.ps1 -What graphics`, then a world run; (2) the 590 mesh
   programs over 32 KiB recompiled (`am-shaders serve` retries them).
 
-## READ THIS FIRST: tonight's world runs; the world-start hang is an ExecuteIndirect page fault (2026-11-29, ~22:20)
+## Tonight's world runs; the world-start hang is an ExecuteIndirect page fault (2026-11-29, ~22:20)
 
 Four world runs tonight (`tools\game-run-world-debug.cmd`: D3D12 debug layer + DRED, 15 min,
 visible window; logs in `C:\Project Americas\logs\run-1129-*.txt`). What they showed, in order:
@@ -2737,3 +2737,50 @@ visible window; logs in `C:\Project Americas\logs\run-1129-*.txt`). What they sh
 Still open from before: `prebuild-americas.ps1 -What graphics` (not run tonight: every run
 ended in the hang first; run it before the next world run to avoid compile stalls), and the 590
 mesh programs over 32 KiB (`am-shaders serve` retries them).
+
+## READ THIS FIRST: the GPU's tables went back in time (2026-11-29, ~23:00)
+
+The likely cause of the world-start page fault, found in the code (not yet confirmed by a game
+run; the PC was in use):
+
+* **What was wrong.** The binding table (each console T#/S# to its host view) and the page table
+  were uploaded inside whichever title list first set its heaps after a change (`set_heaps`). The
+  GPU runs lists in the order they are submitted, not recorded. A list recorded earlier and
+  submitted later (another console queue's, a part held behind a wait, a worker thread's) put an
+  older table back over a newer one, and every list after it looked textures up in that old table
+  until the next change: views of textures dropped since, whose memory is freed 3 frames after the
+  drop. A shader sampling or storing through such a view faults at memory no live or recently freed
+  allocation covers, which is what DRED showed at `0x128108000` (no allocation listed, live or
+  freed), in a texture-heavy compute program (`786280d5…`: samples, gathers, 10 image stores). The
+  page table had the same flaw: a list submitted first ran without the pages it needed.
+* **Correction to the section above:** the faulting op is not the type-1 indexed draw. In DRED runs
+  every draw sets a marker right before its ExecuteIndirect, and none was there; the op order
+  (copy dispatch, barriers, ExecuteIndirect, UAV barrier, barrier) is an indirect dispatch's.
+* **Fixed (this commit):**
+  - title lists no longer carry the upkeep. Each submission is preceded by one upkeep list (the
+    page table's changes, texture uploads, the binding table or the misses' readback; bindings.cpp
+    `upkeep_for_submission`), made and submitted under one lock (`submit_pieces`), so the GPU runs
+    upkeeps in the order they were made and its tables only move forward.
+  - each table upload is a version; a dropped texture (and its view slot) is released only once the
+    GPU has run a version without it, on top of the old rules (3 frames, held lists, a fence).
+  - outgrown tables are kept for good (lists recorded before a growth bind them by address), their
+    headers zeroed by the upkeep that grew the table, so lookups there miss. The table starts at
+    4 MiB (runs reached 1 MiB), so growth is rare.
+  - copies on the GPU (`record_memory_copy`, `record_texel_copy`) no longer flush the page table
+    into the title's list: the upkeep before their submission has every page mapped until then.
+  - test `d3d12x_tables_follow_the_submission_order`: two console lists fill memory the GPU has not
+    seen, recorded in one order, submitted in the other. It fails on the old code (the list
+    submitted first wrote nowhere) and passes now. 135 tests pass.
+* **DRED:** ExecuteIndirect now sets a marker (type, pipeline, the arguments as the CPU saw them)
+  that DRED keeps with the breadcrumbs of a released list too (the faulting list was released, so
+  our by-address names were lost); the report shows 6 ops before the stop instead of 3.
+* **Fact:** AMD gives an opened heap a GPU address of its own (the test's window over
+  `0x100000000` is at GPU `0x200510000`): GPU addresses are not title addresses here.
+* **Next:** a world run, `tools\game-run-world-debug.cmd` (debug layer and DRED, ~5 min to where it
+  hung). Expect no page fault at the world's start and fewer texture re-creations. If it still
+  faults, the DRED marker names the operation and the log has every window's GPU address. Then the
+  open items from before: `prebuild-americas.ps1 -What graphics` (in-game graphics compiles stall
+  the world), the 590 mesh programs over 32 KiB (the shader service retries them; it must be the
+  current build, the runtime replaces an older one at start), and the leak noted while reading:
+  copies of render targets in another format (`target_copies`) and their table entries are never
+  dropped when the target goes.

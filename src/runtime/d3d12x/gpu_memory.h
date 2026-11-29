@@ -59,7 +59,8 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size);
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
 // Gives a slot back (once no submitted work reads it): the next allocation takes it.
 void release_view_slot(uint32_t index);
-// Records the page table's pending updates into `list` (before work that reads them).
+// Records the page table's pending updates into `list` (before work that reads them): the
+// runtime does it in each submission's upkeep (upkeep_for_submission), tests on their lists.
 void flush_page_table(ID3D12GraphicsCommandList* list);
 // `list` (one that flushed) was submitted; `fence_value` follows it: its uploads are freed once
 // that completes.
@@ -78,7 +79,7 @@ const void* gpu_bytes_at(uint64_t address, uint64_t* bytes);
 // addresses themselves. False where the GPU sees pages no view of the title's shows.
 bool gpu_write_ranges(uint64_t address, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& out);
 // Whether the page table maps every 64 KiB page of [address, address + size): the GPU sees
-// memory there (once the list flushes the page table).
+// memory there (once the upkeep ahead of the list's submission has run).
 bool gpu_sees(uint64_t address, uint64_t size);
 
 }  // namespace am::rt::d3d12x

@@ -1096,6 +1096,48 @@ TEST_CASE(d3d12x_memory_copies_run_on_the_gpu_in_order) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// The GPU's tables (the page table, the binding table) follow the order lists are submitted in,
+// not recorded in. Two console lists fill title memory the GPU has not seen before, recorded in
+// one order and submitted in the other: the one submitted first must already find the memory
+// in the page table. (With the tables' upkeep inside the list that recorded first, the list
+// submitted first ran without it and its fill went nowhere; at the world's start the same with
+// the binding table put an older table back on the GPU, with views of textures freed since.)
+TEST_CASE(d3d12x_tables_follow_the_submission_order) {
+  using namespace am;
+  void* device = make_device();
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu) return;
+  auto* mem = static_cast<uint32_t*>(rt::mem::allocate_title_range(65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  using Create = HRESULT(WINAPI*)(void*, const uint32_t*, void*, void*, const GUID*, void**);
+  using Fill = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);  // FillMemoryWith32BitValueX
+  const uint32_t list_desc[4] = {0, 2, 1, 0};
+  void* first = nullptr;
+  void* second = nullptr;
+  CHECK(slot<Create>(device, 73)(device, list_desc, nullptr, nullptr, nullptr, &first) == S_OK);
+  CHECK(slot<Create>(device, 73)(device, list_desc, nullptr, nullptr, nullptr, &second) == S_OK);
+  slot<Fill>(first, 63)(first, base, 64, 0x11111111u, 0);  // recorded first: the memory's window opens here
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(first, 9)(first) == S_OK);
+  slot<Fill>(second, 63)(second, base + 64, 64, 0x22222222u, 0);
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(second, 9)(second) == S_OK);
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  void* queue = nullptr;
+  CHECK(slot<HRESULT(WINAPI*)(void*, const void*, const GUID*, void**)>(device, 8)(device, &qd, nullptr, &queue) == S_OK);
+  using Execute = void(WINAPI*)(void*, UINT, void* const*, uint64_t, UINT);
+  slot<Execute>(queue, 35)(queue, 1, &second, 0, 0);  // submitted first
+  slot<Execute>(queue, 35)(queue, 1, &first, 0, 0);
+  gpu->wait_idle();
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  int wrong = 0;
+  for (int i = 0; i < 16; ++i) wrong += mem[i] != 0x11111111u;
+  for (int i = 16; i < 32; ++i) wrong += mem[i] != 0x22222222u;
+  for (int i = 32; i < 64; ++i) wrong += mem[i] != 0u;
+  CHECK(wrong == 0);
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 // A copy from a texture the GPU writes into title memory, as the console's GPU texture
 // compression does it (128-bit texels, one a block, copied into the compressed texture's memory):
 // a region of the texture's elements lands at the destination's rows, nothing around them.

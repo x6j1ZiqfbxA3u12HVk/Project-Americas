@@ -52,21 +52,25 @@ uint64_t oldest_held_list_epoch();  // list.cpp; UINT64_MAX when none is held
 // standard swizzle for that mode, row by row in our layout for the others, mip tails placed).
 struct TextureLayout;
 uint64_t texture_element_offset(const TextureLayout& layout, uint32_t subresource, uint32_t x, uint32_t y);
-// Records the table's upkeep into `list`, before its draws.
+// Records the table's upkeep into `list` (the table when it changed, else the misses' readback).
+// The runtime does it in each submission's upkeep (upkeep_for_submission); tests on their lists.
 void flush_bindings(ID3D12GraphicsCommandList* list);
 // Textures of another format over a render target's memory (the title views a target's bytes
 // as another format: R32_UINT drawn, R9G9B9E5 read) are copies of it. Whether `target` has
 // any; and recording the copies (`target` in COPY_SOURCE) after the title drew into it.
 bool target_has_copies(ID3D12Resource* target);
 void copy_target(ID3D12GraphicsCommandList* list, ID3D12Resource* target);
-// At a submission: the uploads of textures whose memory changed (live ones checked now), as a
-// closed list to run ahead of the title's; nullptr when there are none. bindings_submitted
-// follows with that list.
-ID3D12CommandList* texture_uploads_for_submission();
+// At a submission, made and submitted in one order with it (list.cpp): the page table's changes,
+// the uploads of textures whose memory changed (live ones checked now), and the binding table or
+// the misses' readback, as a closed list to run ahead of the title's; nullptr when it cannot be
+// made. So the GPU's tables only move forward, whatever order the title's lists were recorded in.
+// bindings_submitted and page_table_submitted follow with that list.
+ID3D12CommandList* upkeep_for_submission();
 // `list` (one that flushed) was submitted; `fence_value` follows it: what it reads is freed and
 // its readback read once that completes.
 void bindings_submitted(uint64_t fence_value, const void* list);
-// The table (root UAV u0 of translated programs) and the shader-visible sampler heap.
+// The table (root UAV u0 of translated programs; made on first use) and the shader-visible
+// sampler heap.
 D3D12_GPU_VIRTUAL_ADDRESS bindings_table();
 ID3D12DescriptorHeap* sampler_heap();
 

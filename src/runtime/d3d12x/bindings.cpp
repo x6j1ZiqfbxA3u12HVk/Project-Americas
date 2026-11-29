@@ -232,32 +232,46 @@ struct Bindings {
   // The misses' readback: recorded into a list, then submitted (with the fence value after it).
   enum class Readback { idle, recorded, in_flight } readback_state = Readback::idle;
   uint64_t readback_fence = 0;
-  // Buffers the GPU may still read (uploads, a replaced table), each with the fence value after
-  // the lists that use them; kPending until those lists are submitted.
+  // Buffers the GPU may still read (uploads), each with the fence value after the lists that use
+  // them; kPending until those lists are submitted.
   static constexpr uint64_t kPending = UINT64_MAX;
   struct Retired {
     uint64_t fence;
     const void* list;  // the list that reads it
     ComPtr<ID3D12Resource> resource;
     uint64_t bytes = 0;  // its size (upload memory in flight)
-    // An outgrown table: other lists recorded before it was replaced read it too (their root
-    // UAV is its address), held ones submitted late; kept until none from before remains.
-    bool shared = false;
-    uint64_t epoch = 0;
   };
   static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
   uint64_t uploads_deferred = 0;
   std::vector<Retired> retired;
-  // Textures dropped because the title's memory under them now holds another texture: their
-  // resource and view slot go once the GPU is past a fence signalled 3 frames later, once no held
-  // queue keeps a list that began before the drop (lists recorded before the drop may still read
-  // them; held ones are submitted late, seconds behind their waits, and a texture freed before
-  // they ran was a GPU page fault at the world's first frames).
+  // The table's versions. Each upload of it is one, made by the upkeep ahead of a submission
+  // (upkeep_for_submission), so the GPU runs them in order and its table only moves forward.
+  // (Uploaded inside the title's lists instead, a list recorded earlier and submitted later put
+  // an older table back over a newer one: views of textures freed since, a GPU page fault.)
+  uint64_t table_version = 0;  // the newest uploaded
+  uint64_t version_done = 0;   // the newest the GPU has run
+  struct VersionUpload {
+    uint64_t version, fence;
+    const void* list;
+  };
+  std::vector<VersionUpload> version_uploads;
+  // Outgrown tables: lists recorded before the growth bind them (their root UAV is the address)
+  // and may run any time later, so they are kept, their headers emptied by the upkeep that grew
+  // the table (every lookup misses, no miss is queued).
+  std::vector<ComPtr<ID3D12Resource>> outgrown;
+  size_t outgrown_emptied = 0;  // outgrown[0, this) are emptied
+  ComPtr<ID3D12Resource> zeros;  // an upload buffer of zeroed headers
+  static constexpr uint64_t kFirstTableBytes = uint64_t{4} << 20;
+  // Textures dropped (from the table, or the title's own released): their resource and view slot
+  // go once the GPU has run a table without them (`version`), and is past a fence signalled 3
+  // frames later, once no held queue keeps a list that began before the drop (render targets are
+  // bound in lists directly; held lists are submitted late, seconds behind their waits).
   struct Evicted {
     uint64_t frame = 0, fence = 0;
     uint64_t epoch = 0;  // the drop epoch it was dropped in
     ComPtr<ID3D12Resource> resource;
     uint32_t view = 0;
+    uint64_t version = 0;  // the first table version without it (0: it was in none)
   };
   std::vector<Evicted> evicted;
   // The host textures the images' views view, by the image's srv slot (textures the GPU writes;
@@ -536,13 +550,15 @@ struct Bindings {
   // Lets go of the buffers the GPU is done with; logs the ones waiting as they grow.
   void reclaim() {
     present::HostGpu* gpu = present::host_gpu();
-    const uint64_t oldest = oldest_held_list_epoch();
-    std::erase_if(retired, [gpu, oldest](const Retired& r) {
-      return r.fence != kPending && gpu->done(r.fence) && (!r.shared || oldest > r.epoch);
+    std::erase_if(retired, [gpu](const Retired& r) { return r.fence != kPending && gpu->done(r.fence); });
+    std::erase_if(version_uploads, [this, gpu](const VersionUpload& v) {
+      if (v.fence == kPending || !gpu->done(v.fence)) return false;
+      version_done = std::max(version_done, v.version);
+      return true;
     });
     const uint64_t oldest_held = oldest_held_list_epoch();
     for (auto it = evicted.begin(); it != evicted.end();) {
-      if (!it->fence && frames >= it->frame + 3 && oldest_held > it->epoch) it->fence = gpu->signal();
+      if (!it->fence && version_done >= it->version && frames >= it->frame + 3 && oldest_held > it->epoch) it->fence = gpu->signal();
       if (it->fence && gpu->done(it->fence)) {
         if (it->view) release_view_slot(it->view);
         it = evicted.erase(it);
@@ -563,11 +579,10 @@ struct Bindings {
     }
   }
 
-  ID3D12CommandList* uploads_for_submission() {
+  // The upkeep list of a submission, open (begin_upkeep), then filled and closed (end_upkeep):
+  // the page table's changes go in between, under the GPU memory's lock and not ours.
+  ID3D12GraphicsCommandList* begin_upkeep() {
     if (!usable) return nullptr;
-    reclaim();
-    check_live();
-    if (std::none_of(textures.begin(), textures.end(), [](const Texture& t) { return t.dirty && t.resource; })) return nullptr;
     present::HostGpu* gpu = present::host_gpu();
     UploadList* u = nullptr;
     for (UploadList& c : upload_lists) {
@@ -584,12 +599,24 @@ struct Bindings {
           FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, c.allocator.Get(), nullptr, IID_PPV_ARGS(&c.list)))) {
         return nullptr;
       }
-      c.list->SetName(L"texture uploads");
+      c.list->SetName(L"upkeep: page table, texture uploads, bindings");
       upload_lists.push_back(std::move(c));
       u = &upload_lists.back();
     }
     u->fence = kPending;
-    recording = u->list.Get();
+    return u->list.Get();
+  }
+
+  ID3D12CommandList* end_upkeep(ID3D12GraphicsCommandList* list) {
+    UploadList* u = nullptr;
+    for (UploadList& c : upload_lists) {
+      if (c.list.Get() == list) u = &c;
+    }
+    if (!u) return nullptr;
+    reclaim();
+    take_misses();  // textures they add are uploaded below, and in the table
+    check_live();
+    recording = list;
     // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
     // kUploadBudget the remaining textures stay dirty for a later submission. Unbounded, it
     // reached gigabytes while the GPU was busy, and the process's commit with it.
@@ -603,7 +630,7 @@ struct Bindings {
         continue;
       }
       const size_t before = retired.size();
-      upload_texture(u->list.Get(), t);
+      upload_texture(list, t);
       for (size_t k = before; k < retired.size(); ++k) in_flight += retired[k].bytes;
     }
     if (deferred) {
@@ -613,10 +640,37 @@ struct Bindings {
         logf("bindings: %zu texture uploads wait for the GPU (%s of uploads in flight)", deferred, format_bytes(in_flight).c_str());
       }
     }
-    if (FAILED(u->list->Close())) return nullptr;
-    return u->list.Get();
+    flush(list);  // the table after the textures it views, or the misses' readback
+    if (FAILED(list->Close())) {
+      u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
+      table_dirty = true;
+      return nullptr;
+    }
+    return list;
   }
 
+  // The table, made or grown to hold `bytes` (lists bind it as they record, so it exists from
+  // the first). An outgrown one is kept and emptied (flush).
+  bool ensure_table(uint64_t bytes) {
+    if (table && table_bytes >= bytes) return true;
+    const uint64_t size = std::max({bytes, table_bytes * 2, kFirstTableBytes});
+    ComPtr<ID3D12Resource> grown = buffer(size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (!grown) return false;  // the old table stays (and stays dirty): tried again at the next flush
+    if (table) {
+      outgrown.push_back(table);
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        logf("bindings: the table grows to %s at GPU 0x%llx", format_bytes(size).c_str(),
+             static_cast<unsigned long long>(grown->GetGPUVirtualAddress()));
+      }
+    }
+    table = std::move(grown);  // committed: zeroed, every lookup misses until the first upload
+    table_bytes = size;
+    return true;
+  }
+
+  // The table's upkeep, recorded into `list` (the upkeep ahead of a submission; tests call it on
+  // their own lists): the table when it changed (one version more), else the misses' readback.
   void flush(ID3D12GraphicsCommandList* list) {
     if (!usable) return;
     // Freed once the GPU has run the lists that read them.
@@ -629,27 +683,32 @@ struct Bindings {
       std::vector<uint32_t> words = shader::build_bindings(images, sampler_bindings, 256);
       if (words.empty()) return;
       const uint64_t bytes = words.size() * 4;
-      if (!table || table_bytes < bytes) {
-        ComPtr<ID3D12Resource> grown =
-            buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        if (!grown) return;  // the old table stays (and stays dirty): tried again at the next flush
-        if (table) {
-          retired.push_back({kPending, recording, table, table->GetDesc().Width, true, g_drop_epoch.load()});
-          ++g_drop_epoch;
-          static std::atomic<int> told{0};
-          if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-            logf("bindings: the table grows to %s at GPU 0x%llx", format_bytes(bytes).c_str(),
-                 static_cast<unsigned long long>(grown->GetGPUVirtualAddress()));
-          }
-        }
-        table = std::move(grown);
-        table_bytes = bytes;
-      }
+      if (!ensure_table(bytes)) return;
       ComPtr<ID3D12Resource> up = buffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
       void* p = nullptr;
       if (!up || FAILED(up->Map(0, nullptr, &p))) return;
       std::memcpy(p, words.data(), bytes);
       up->Unmap(0, nullptr);
+      // Outgrown tables lose their header (32 bytes): lists bound to them find nothing.
+      constexpr uint64_t kHeaderBytes = 32;
+      if (outgrown_emptied < outgrown.size() && !zeros) {
+        zeros = buffer(kHeaderBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        void* z = nullptr;
+        if (zeros && SUCCEEDED(zeros->Map(0, nullptr, &z))) {
+          std::memset(z, 0, kHeaderBytes);
+          zeros->Unmap(0, nullptr);
+        } else {
+          zeros.Reset();
+        }
+      }
+      for (; zeros && outgrown_emptied < outgrown.size(); ++outgrown_emptied) {
+        ID3D12Resource* old = outgrown[outgrown_emptied].Get();
+        b.Transition = {old, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        list->ResourceBarrier(1, &b);
+        list->CopyBufferRegion(old, 0, zeros.Get(), 0, kHeaderBytes);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1, &b);
+      }
       misses_at = words[4];
       misses_capacity = words[5];
       b.Transition = {table.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
@@ -659,6 +718,7 @@ struct Bindings {
       list->ResourceBarrier(1, &b);
       const uint64_t up_bytes = up->GetDesc().Width;
       retired.push_back({kPending, recording, std::move(up), up_bytes});
+      version_uploads.push_back({++table_version, kPending, recording});
       table_dirty = false;
       return;  // a fresh table has no misses to read
     }
@@ -1009,7 +1069,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         Texture& old = b->textures[k];
         const uint32_t view_index = old.view;
         std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index});
+        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1});
       }
       ++g_drop_epoch;
       b->textures.erase(b->textures.begin(), b->textures.begin() + static_cast<std::ptrdiff_t>(drop));
@@ -1033,7 +1093,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }
     const uint32_t view_index = it->view;
     std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index});
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1});
     ++g_drop_epoch;
     ++b->evictions;
     it = b->textures.erase(it);
@@ -1123,10 +1183,17 @@ void flush_bindings(ID3D12GraphicsCommandList* list) {
   if (Bindings* b = ready()) b->flush(list);
 }
 
-ID3D12CommandList* texture_uploads_for_submission() {
+ID3D12CommandList* upkeep_for_submission() {
+  ID3D12GraphicsCommandList* list = nullptr;
+  {
+    std::lock_guard g(bindings().lock);
+    Bindings* b = ready();
+    if (!b || !(list = b->begin_upkeep())) return nullptr;
+  }
+  flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
-  return b ? b->uploads_for_submission() : nullptr;
+  return b ? b->end_upkeep(list) : nullptr;
 }
 
 void bindings_submitted(uint64_t fence_value, const void* list) {
@@ -1138,6 +1205,9 @@ void bindings_submitted(uint64_t fence_value, const void* list) {
   for (auto& r : b.retired) {
     if (r.fence == Bindings::kPending && r.list == list) r.fence = fence_value;
   }
+  for (auto& v : b.version_uploads) {
+    if (v.fence == Bindings::kPending && v.list == list) v.fence = fence_value;
+  }
   if (b.readback_state == Bindings::Readback::recorded && b.readback_list == list) {
     b.readback_state = Bindings::Readback::in_flight;
     b.readback_fence = fence_value;
@@ -1147,7 +1217,7 @@ void bindings_submitted(uint64_t fence_value, const void* list) {
 D3D12_GPU_VIRTUAL_ADDRESS bindings_table() {
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
-  return b && b->table ? b->table->GetGPUVirtualAddress() : 0;
+  return b && b->ensure_table(0) ? b->table->GetGPUVirtualAddress() : 0;
 }
 
 ID3D12DescriptorHeap* sampler_heap() {
@@ -1189,8 +1259,9 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   });
   // The texture and its views go together, once no work recorded before now can read them.
   const uint64_t epoch = g_drop_epoch.load();
-  b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0]});
-  for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k]});
+  const uint64_t version = slots.empty() ? 0 : b.table_version + 1;  // in the table: until a table without it has run
+  b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0], version});
+  for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k], version});
   ++g_drop_epoch;
   if (!slots.empty()) b.table_dirty = true;
 }

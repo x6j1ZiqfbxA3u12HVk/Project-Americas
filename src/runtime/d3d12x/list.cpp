@@ -108,7 +108,6 @@ using Microsoft::WRL::ComPtr;
 struct Part {
   ComPtr<ID3D12GraphicsCommandList> host;  // closed; null: nothing for the host GPU (or given)
   std::atomic<uint64_t>* allocator_fence = nullptr;
-  bool flushed = false;
   uint64_t epoch = 0;
   std::vector<std::string> dispatched;
   uint32_t from = 0, to = 0;   // its commands [from, to): their copies and value writes go with it
@@ -147,13 +146,12 @@ struct HostList {
   std::vector<uint32_t> constants[kParams];
   bool bound = false;  // the translated root signature and heap are set in the host list
   bool mesh_bound = false;  // that root signature is the mesh pipelines' (else the graphics one)
-  bool heaps_set = false;  // the shader and sampler heaps, the page table and bindings flushed
+  bool heaps_set = false;  // the shader and sampler heaps are set
   bool compute_bound = false;  // the translated compute root signature and table are set
   // Compute state, kept apart from graphics as D3D12 does.
   const void* compute_root_signature = nullptr;
   uint64_t compute_args[kParams] = {};
   std::vector<uint32_t> compute_constants[kParams];
-  bool flushed = false;  // it holds the image bindings' upkeep (and their misses' readback)
   uint64_t epoch = 0;  // the bindings' drop epoch when it began (bindings_drop_epoch)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
@@ -353,7 +351,6 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.mesh_bound = false;
   h.heaps_set = false;
   h.compute_bound = false;
-  h.flushed = false;
   h.has_viewport = h.has_scissor = h.has_topology = false;
   return h.list.Get();
 }
@@ -490,13 +487,12 @@ void note_unreachable_buffer() {
   if (logged.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: a vertex or index buffer outside GPU-reachable title memory (bound null)");
 }
 
-// Once a list: the page table's and the bindings' upkeep, then the shader and sampler heaps.
-// Returns the binding table's address (0: none, so nothing can run).
+// Once a list: the shader and sampler heaps. Returns the binding table's address (0: none, so
+// nothing can run). The page table's and the bindings' upkeep is not in the title's lists but
+// ahead of each submission (upkeep_for_submission): lists run in the order they are submitted,
+// not recorded, and a list recorded earlier must not put older tables back.
 D3D12_GPU_VIRTUAL_ADDRESS set_heaps(HostList& h, ID3D12GraphicsCommandList* list) {
   if (!h.heaps_set) {
-    flush_page_table(list);
-    flush_bindings(list);  // builds the table first: it is never bound null
-    h.flushed = true;
     ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
     if (!heaps[0] || !heaps[1]) return 0;
     list->SetDescriptorHeaps(2, heaps);
@@ -1382,7 +1378,6 @@ bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRE
   if (!table || !gpu_can_copy(to, from, bytes, fill)) return false;
   ID3D12PipelineState* copy = copy_memory_pipeline();
   ID3D12RootSignature* split_root = translated_split_root_signature();
-  flush_page_table(list);  // pages mapped since the list's first flush
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   list->ResourceBarrier(1, &uav);  // after the work before it
@@ -1510,7 +1505,6 @@ bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRES
   if (!table || !texel_copy_ok(t, &bytes)) return false;
   const uint32_t view = texel_view(t.source, t.mip, t.slice, t.element_bytes);
   if (!view) return false;
-  flush_page_table(list);
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   list->ResourceBarrier(1, &uav);  // after the work that wrote the source
@@ -1645,7 +1639,14 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     char text[256];
     std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u", type, describe_pipeline(h.pipeline).substr(0, 120).c_str(), words[0],
                   words[1], words[2], words[3], words[4]);
-    if (present::dred_enabled()) note_indirect_name(list, text);
+    if (present::dred_enabled()) {
+      note_indirect_name(list, text);
+      // Also a marker: DRED keeps its text with the list's breadcrumbs, a released list's too
+      // (then its address, which note_indirect_name keys by, is gone).
+      const std::string marker = std::string("ExecuteIndirect ") + text;
+      const std::wstring w(marker.begin(), marker.end());
+      list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
+    }
     static std::mutex told_lock;
     static std::map<uint32_t, int> told;
     std::lock_guard g(told_lock);
@@ -1721,7 +1722,6 @@ void cut_at_wait(CommandList* l) {
   if (h.ready) {
     p.host = std::move(h.list);
     p.allocator_fence = &h.allocators[h.current].fence;
-    p.flushed = h.flushed;
     p.epoch = h.epoch;
     p.dispatched = std::move(h.dispatched);
     h.ready = false;
@@ -2023,7 +2023,6 @@ void take_closed(CommandList* l, ListWork& w) {
     q.from = part.from, q.to = part.to, q.gate = part.gate;
     q.host = std::move(part.host);
     q.allocator_fence = part.allocator_fence;
-    q.flushed = part.flushed;
     q.epoch = part.epoch;
     q.dispatched = std::move(part.dispatched);
     w.parts.push_back(std::move(q));
@@ -2036,7 +2035,6 @@ void take_closed(CommandList* l, ListWork& w) {
     last.host = std::move(h.list);
     last.epoch = h.epoch;
     last.allocator_fence = &h.allocators[h.current].fence;
-    last.flushed = h.flushed;
     last.dispatched = std::move(h.dispatched);
     h.ready = false;
   }
@@ -2589,7 +2587,6 @@ struct Piece {
   const Recording* rec = nullptr;
   ID3D12GraphicsCommandList* host = nullptr;
   std::atomic<uint64_t>* allocator_fence = nullptr;
-  bool flushed = false;
   const std::vector<std::string>* dispatched = nullptr;
   uint32_t from = 0, to = UINT32_MAX;  // its commands (a part of the list)
   bool counted = true;                 // the list's first piece: in the frame's summary
@@ -2600,7 +2597,6 @@ Piece piece_of(const Recording& r, const Part& part, bool counted) {
   p.rec = &r;
   p.host = part.host.Get();
   p.allocator_fence = part.allocator_fence;
-  p.flushed = part.flushed;
   p.dispatched = &part.dispatched;
   p.from = part.from;
   p.to = part.to;
@@ -2622,10 +2618,20 @@ void submit_pieces(const std::vector<Piece>& pieces) {
     if (!writes.empty()) value_writer().add(0, std::move(writes));  // nothing runs on the host: in order, now
     return;
   }
-  // Textures whose memory the title wrote before submitting are uploaded ahead of its lists.
-  ID3D12CommandList* uploads = texture_uploads_for_submission();
+  // The upkeep runs ahead of the title's lists: the page table's changes, textures whose memory
+  // the title wrote before submitting, the binding table. It is made and submitted under one
+  // lock, so the GPU runs upkeeps in the order they were made and its tables only move forward
+  // (several threads submit: the title's queues, held queues' thread).
+  static std::mutex order;
+  std::unique_lock in_order(order);
+  ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
+  if (uploads) {
+    page_table_submitted(done, uploads);
+    bindings_submitted(done, uploads);
+  }
+  in_order.unlock();
   g_last_submitted.store(done, std::memory_order_release);
   {
     std::vector<std::string> programs;
@@ -2637,15 +2643,9 @@ void submit_pieces(const std::vector<Piece>& pieces) {
     }
     note_submitted(done, std::move(programs));
   }
-  if (uploads) bindings_submitted(done, uploads);
   if (!writes.empty()) value_writer().add(done, std::move(writes));
   for (const Piece& p : pieces) {
-    if (!p.host) continue;
-    if (p.allocator_fence) p.allocator_fence->store(done);
-    if (p.flushed) {  // this list holds the page table's and the bindings' upkeep
-      page_table_submitted(done, p.host);
-      bindings_submitted(done, p.host);
-    }
+    if (p.host && p.allocator_fence) p.allocator_fence->store(done);
   }
 }
 
@@ -2675,7 +2675,6 @@ void submit_lists(UINT count, void* const* lists) {
     if (gpu && h.ready) {
       p.host = h.list.Get();
       p.allocator_fence = &h.allocators[h.current].fence;
-      p.flushed = h.flushed;
       p.dispatched = &h.dispatched;
       owners.push_back(&h);
     }

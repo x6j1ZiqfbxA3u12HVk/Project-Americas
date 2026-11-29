@@ -78,7 +78,7 @@ void report_device_removed(ID3D12Device* device) {
       ++stopped;
       logf("gpu: DRED: list %p stopped after %u of %u operations", static_cast<const void*>(n->pCommandList), done,
            n->BreadcrumbCount);
-      const UINT from = done > 3 ? done - 3 : 0, to = std::min<UINT>(n->BreadcrumbCount, done + 4);
+      const UINT from = done > 6 ? done - 6 : 0, to = std::min<UINT>(n->BreadcrumbCount, done + 4);
       for (UINT i = from; i < to; ++i) {
         const char* name = breadcrumb_name(n->pCommandHistory[i]);
         std::string context;
