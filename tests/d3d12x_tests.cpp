@@ -1138,6 +1138,48 @@ TEST_CASE(d3d12x_tables_follow_the_submission_order) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// A cube or 3D view's T# keeps its own type, never the 2D one: the table binds 2D views only,
+// and a 2D view read by a cube instruction (a TextureCube) faulted on the GPU past the texture's
+// end. The cube's T# must not even equal the 2D view's of the same memory, which the table has.
+TEST_CASE(d3d12x_cube_and_3d_views_keep_their_type) {
+  using namespace am;
+  auto* mem = static_cast<uint8_t*>(rt::mem::allocate_title_range(1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d.Width = 64;
+  d.Height = 64;
+  d.DepthOrArraySize = 1;
+  d.MipLevels = 1;
+  d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  d.SampleDesc.Count = 1;
+  D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+  v.Format = d.Format;
+  v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  uint32_t flat[8] = {}, cube[8] = {}, volume[8] = {};
+  bind_texture_view(d, v, base, flat);
+  CHECK((flat[3] >> 28) == 9u);
+  D3D12_RESOURCE_DESC c = d;
+  c.DepthOrArraySize = 6;
+  D3D12_SHADER_RESOURCE_VIEW_DESC cv = v;
+  cv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+  cv.TextureCube.MipLevels = 1;
+  bind_texture_view(c, cv, base, cube);
+  CHECK((cube[3] >> 28) != 9u);
+  CHECK(!std::equal(cube, cube + 8, flat));
+  D3D12_RESOURCE_DESC t = d;
+  t.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  t.DepthOrArraySize = 4;
+  D3D12_SHADER_RESOURCE_VIEW_DESC tv = v;
+  tv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+  tv.Texture3D.MipLevels = 1;
+  bind_texture_view(t, tv, base, volume);
+  CHECK((volume[3] >> 28) != 9u);
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
 // A copy from a texture the GPU writes into title memory, as the console's GPU texture
 // compression does it (128-bit texels, one a block, copied into the compressed texture's memory):
 // a region of the texture's elements lands at the destination's rows, nothing around them.

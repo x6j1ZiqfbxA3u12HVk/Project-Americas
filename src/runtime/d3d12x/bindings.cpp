@@ -223,6 +223,7 @@ struct Bindings {
   // Copies of render targets in another format (see target_has_copies).
   struct TargetCopy {
     ComPtr<ID3D12Resource> target, copy;
+    uint32_t view = 0;  // the copy's view slot (its image's srv)
   };
   std::vector<TargetCopy> target_copies;
   bool table_dirty = true;
@@ -932,7 +933,16 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   TextureLayout layout;
   if (!texture_layout(resource, layout)) return;
   // The T#: address >> 8, format, size, channel order (B8G8R8A8 reads its channels swapped), the
-  // whole mip chain, the swizzle mode, 2D.
+  // whole mip chain, the swizzle mode, the view's type. Cube and 3D views keep their own type (11,
+  // 10): only 2D views are bound so far, and a 2D view read by a cube or 3D instruction (as a
+  // TextureCube or Texture3D) is undefined. On the development PC's AMD GPU it read faces past the
+  // end of a one-face texture: a page fault at the world's start, at an address no allocation
+  // covers. Such T#s are not in the table and never made from title memory
+  // (texture_from_descriptor takes 2D only): shaders read zeros there until cubes are done.
+  // 1D and array views stay 2D: read through 2D views, as the table's flags say, they are safe.
+  const uint32_t type = view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY ? 11u
+                        : view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D || resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 10u
+                                                                                                                                         : 9u;
   const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   words[0] = static_cast<uint32_t>(address >> 8);
   words[1] = static_cast<uint32_t>(address >> 40) & 0xFF;
@@ -942,9 +952,9 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   words[2] |= ((height - 1) & 0xFFFF) << 14;
   words[2] |= 1u << 31;  // resource level
   const uint32_t sel = bgra ? (6u | (5u << 3) | (4u << 6) | (7u << 9)) : (4u | (5u << 3) | (6u << 6) | (7u << 9));
-  words[3] = sel | ((mips - 1) << 16) | ((layout.swizzle_mode & 31) << 20) | (9u << 28);
+  words[3] = sel | ((mips - 1) << 16) | ((layout.swizzle_mode & 31) << 20) | (type << 28);
   words[5] = ((mips - 1) & 15) << 4;
-  if (resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || resource.DepthOrArraySize != 1) return;  // 2D only for now
+  if (type != 9 || resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || resource.DepthOrArraySize != 1) return;  // 2D only for now
 
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
@@ -971,7 +981,10 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     if (!index) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
     uint32_t image_flags = 0;
-    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, mips, image_flags)) return;
+    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, mips, image_flags)) {
+      release_view_slot(index);  // a view the host takes none of: the slot is free again
+      return;
+    }
     b->device->CreateShaderResourceView(host, &v, slot);
     shader::ImageBinding ib;
     std::copy(words, words + 8, ib.words);
@@ -1039,14 +1052,17 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       if (!index) return;
       D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
       uint32_t image_flags = 0;
-      if (!host_view_desc(b->device.Get(), resource.Format, v, 1, image_flags)) return;
+      if (!host_view_desc(b->device.Get(), resource.Format, v, 1, image_flags)) {
+        release_view_slot(index);
+        return;
+      }
       b->device->CreateShaderResourceView(copy.Get(), &v, slot);
       shader::ImageBinding ib;
       std::copy(words, words + 8, ib.words);
       ib.srv = ib.alt = index;
       ib.flags = image_flags;
       b->images.push_back(ib);
-      b->target_copies.push_back({target, std::move(copy)});
+      b->target_copies.push_back({target, std::move(copy), index});
       b->table_dirty = true;
       logf("gpu: texture %ux%u, format %u, at 0x%s: a copy of the render target there (format %u): view %u", width, height,
            resource.Format, hex(address).c_str(), td.Format, index);
@@ -1125,7 +1141,10 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (!index) return;
   D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
   uint32_t image_flags = 0;
-  if (!host_view_desc(b->device.Get(), resource.Format, v, mips, image_flags)) return;
+  if (!host_view_desc(b->device.Get(), resource.Format, v, mips, image_flags)) {
+    release_view_slot(index);
+    return;
+  }
   b->device->CreateShaderResourceView(t.resource.Get(), &v, slot);
   shader::ImageBinding ib;
   std::copy(words, words + 8, ib.words);
@@ -1257,8 +1276,21 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
     b.host_views.erase(it);
     return true;
   });
+  // Its copies in other formats go with it (they were kept for good, the target too).
+  std::vector<std::pair<ComPtr<ID3D12Resource>, uint32_t>> copies;
+  std::erase_if(b.target_copies, [&](Bindings::TargetCopy& c) {
+    if (c.target.Get() != t) return false;
+    const uint32_t view = c.view;
+    std::erase_if(b.images, [view](const shader::ImageBinding& i) { return i.srv == view; });
+    copies.emplace_back(std::move(c.copy), view);
+    return true;
+  });
   // The texture and its views go together, once no work recorded before now can read them.
   const uint64_t epoch = g_drop_epoch.load();
+  if (!copies.empty()) {
+    for (auto& [copy, view] : copies) b.evicted.push_back({b.frames, 0, epoch, std::move(copy), view, b.table_version + 1});
+    b.table_dirty = true;
+  }
   const uint64_t version = slots.empty() ? 0 : b.table_version + 1;  // in the table: until a table without it has run
   b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0], version});
   for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k], version});
