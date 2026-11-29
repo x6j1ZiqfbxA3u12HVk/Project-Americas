@@ -973,7 +973,17 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   const uint32_t sel = bgra ? (6u | (5u << 3) | (4u << 6) | (7u << 9)) : (4u | (5u << 3) | (6u << 6) | (7u << 9));
   words[3] = sel | ((mips - 1) << 16) | ((layout.swizzle_mode & 31) << 20) | (type << 28);
   words[5] = ((mips - 1) & 15) << 4;
-  if (type != 9 || resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || resource.DepthOrArraySize != 1) return;  // 2D only for now
+  if (type == 10) words[4] = (std::max<uint32_t>(resource.DepthOrArraySize, 1) - 1) & 0x1FFF;  // a 3D texture's depth
+  // Bound: 2D views, and the 3D and cube textures the GPU writes (their host textures are of
+  // their own kind: views of that kind, below). 3D and cube textures in title memory are not
+  // made yet (their uploads go by slice and face).
+  const D3D12_RESOURCE_DESC hd = host ? host->GetDesc() : D3D12_RESOURCE_DESC{};
+  const bool host_3d = host && type == 10 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  const bool host_cube = host && type == 11 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.DepthOrArraySize >= 6 &&
+                         hd.DepthOrArraySize % 6 == 0;
+  if (!host_3d && !host_cube && (type != 9 || resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || resource.DepthOrArraySize != 1)) {
+    return;
+  }
 
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
@@ -1004,10 +1014,44 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       release_view_slot(index);  // a view the host takes none of: the slot is free again
       return;
     }
+    // A 3D texture or a cube (its T#'s type, a host texture of that kind): views of its own kind,
+    // as the shaders' image helpers read them (a 3D view to sample, load and store; a cube view
+    // to sample, a 2D array of its faces to load and store). A 2D view of either, read by a 3D or
+    // cube instruction, is undefined.
+    const D3D12_RESOURCE_DESC hd = host->GetDesc();
+    const uint32_t kind = words[3] >> 28;
+    const bool three_d = kind == 10 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool cube = kind == 11 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.DepthOrArraySize >= 6 &&
+                      hd.DepthOrArraySize % 6 == 0;
+    const UINT slices = hd.DepthOrArraySize;
+    if (three_d) {
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+      v.Texture3D = {0, mips, 0.0f};
+    } else if (cube && slices == 6) {
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+      v.TextureCube = {0, mips, 0.0f};
+    } else if (cube) {
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+      v.TextureCubeArray = {0, mips, 0, slices / 6, 0.0f};
+      image_flags |= shader::kImageArray;
+    }
     b->device->CreateShaderResourceView(host, &v, slot);
     shader::ImageBinding ib;
     std::copy(words, words + 8, ib.words);
     ib.srv = ib.alt = index;
+    if (cube) {
+      D3D12_CPU_DESCRIPTOR_HANDLE alt_slot{};
+      const uint32_t alt = allocate_view_slot(&alt_slot);
+      if (!alt) {
+        release_view_slot(index);
+        return;
+      }
+      D3D12_SHADER_RESOURCE_VIEW_DESC a = v;
+      a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+      a.Texture2DArray = {0, mips, 0, slices, 0, 0.0f};
+      b->device->CreateShaderResourceView(host, &a, alt_slot);
+      ib.alt = alt;
+    }
     ib.flags = image_flags;
     // A texture shaders write: a writable view of its first mip too (typed stores need a format
     // the device stores; sRGB views write through their UNORM twin).
@@ -1023,6 +1067,13 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
           D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
           u.Format = f;
           u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+          if (three_d) {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            u.Texture3D = {0, 0, UINT_MAX};  // every depth slice of the first mip
+          } else if (cube) {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            u.Texture2DArray = {0, 0, slices, 0};  // every face
+          }
           b->device->CreateUnorderedAccessView(host, nullptr, &u, uav_slot);
           ib.uav = uav;
           ib.flags |= shader::kImageHasUav;
@@ -1296,6 +1347,7 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
     auto it = b.host_views.find(i.srv);
     if (it == b.host_views.end() || it->second != t) return false;
     slots.push_back(i.srv);
+    if (i.alt && i.alt != i.srv) slots.push_back(i.alt);  // a cube's view of its faces
     if ((i.flags & shader::kImageHasUav) && i.uav) slots.push_back(i.uav);
     b.host_views.erase(it);
     return true;
