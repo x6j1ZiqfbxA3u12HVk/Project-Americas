@@ -2349,3 +2349,56 @@ simpler.
   pipelines draw without depth testing), root signatures and the user-data layout, descriptors
   (our V#/T# encoding against D3D12XBOX views), memory (XMemAlloc attributes), DirectStorage,
   the title services (XGameRuntime), geometry/hull stages.
+
+## How the console gets its shaders, and what that means for ours (2026-11-29)
+
+* **The console never compiles a shader at runtime.** Its compiler (DXC with the console's
+  LLVM-based back end) compiles HLSL all the way to the GPU's machine code on the developers'
+  PCs ("precompilation"); pipelines are serialized offline on a PC and the game loads them with
+  DeserializeGraphicsPipelineStateX / DeserializeComputePipelineStateX, which "never invokes
+  runtime shader compilation". So 24ea costs the console nothing but loading 334 KB of code: the
+  16 GB of RAM never meets a compiler. Its back end is a heavyweight offline compiler that may
+  take long; PC drivers are just-in-time compilers.
+* **The game ships machine code only.** Three build modes exist: A, ISA with the DXIL stripped;
+  B, DXIL kept beside the ISA (recompiled from it if the ISA does not fit); C, DXIL only. Every
+  one of the game's 25,889 containers is mode A (the DXIL part is the console's data and a
+  dummy 4-byte bitcode). There is no DXIL to give the PC driver: the RDNA 2 machine code is the
+  only form of each program, so translating it is the only way, and the ISA is the ground
+  truth for what a shader does.
+* **Why the PC pays where the console does not.** D3D12 on PC takes only DXIL and the PC GPU
+  runs its own machine code, so the driver compiles our translation at runtime (or in our
+  prebuild). That compile is the PC-only cost of the giants.
+* **24ea natively:** 74,594 instructions (334 KB), almost all scalar (s_or 11,258, v_mov
+  6,242, s_add 4,711, s_mul 3,966, branches), 1,377 far jumps (s_getpc/s_setpc pairs), 2,453
+  descriptor loads, 1,889 `buffer_load_format_x` and 1,989 `v_readfirstlane`. On the console each
+  formatted load is one instruction (the hardware converts the format); our translation
+  inlines a software format decode at each (the V# is read from memory at runtime, so the
+  format is not known when translating). That and per-lane masking are most of our 8-10x
+  growth (5.7 MB of HLSL, 2.85 MB of DXIL for 334 KB of code). **Next for the giants:** a
+  smaller decode (fold it where the format word is a constant; share the conversion), which
+  cuts what the driver has to compile.
+* **Geometry:** mesh programs run as the NGG geometry stage; vertex programs are NGG only when
+  built with `__XBOX_PRECOMPILE_NGG` (their culling code is then in the ISA we translate).
+  The game's vertex records are the legacy VS stage (2,191), plus 195 ES+GS pairs.
+* **Game run (06:32) after the queue fix and slot corrections:** loading was much faster
+  - frame 2,700 after 2.5 min (5 before);
+  - 180,000 DirectStorage requests and 13.3 GB by the 900 s timeout (best before: 118,000 /
+    8.2 GB in 20 min);
+  - no list wait let go, no crash, commit 10-12 GB.
+
+  Found:
+  - **ExecuteIndirect (61) is called hundreds of times a frame** (512+ logged) and not run on
+    the host. Until the slot fix it was taken as "BeginEvent" and dropped silently. It is the
+    game's GPU-driven drawing: the most likely single reason the world does not draw.
+  - **The GPU hung** at ~85,000 requests (`the device was lost (0x887a0001)`, DEVICE_HUNG).
+    Everything after it fails: binding uploads, Present, every mesh pipeline (0x887a0005), and
+    24ea's parts (refused, so 24ea did not run this time). The run before the queue fix had
+    24ea running and no hang. Next run: `AMERICAS_D3D12_DRED=1` to see which work hung.
+  - Refused mesh pipelines now name their programs (e.g. `8411...` with `9711...`), for
+    `d3d12x_mesh_pipeline_from_files`.
+
+  **Why the screen still shows only the loading screen:** the game is still loading at 15 min.
+  Its GPU-driven draws (ExecuteIndirect) are skipped. Mesh pipelines (9,282 of the game's
+  programs) are refused by D3D12. Console pipelines draw without depth testing. And this run's
+  device loss. Order of work: the hang (DRED), ExecuteIndirect, mesh linkage (per-primitive
+  attributes), depth state from the register packet.
