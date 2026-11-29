@@ -2476,3 +2476,31 @@ simpler.
   driver: 23 dispatches waited 5 s and were skipped while compute programs of 0.95-1.4 MiB DXIL
   compiled in 31-46 s each. `rt6\dispatched.txt` now lists 491 programs the game dispatched;
   `--prebuild all` builds them first. The prebuild was paused for the run at 2,524 of 18,463.
+
+## The world's first frames: what is missing (2026-11-29, evening)
+
+* **Runs 17:58 and 18:00** (`tools\game-run-world.cmd`: captures every 30 s, a data breakpoint
+  on `0xd8437fe58`). The value the loading waited for is written now: our value writer puts the
+  frame number there (`hw watch: … = 0x95c, written … americas_rt.dll`); the title's own code only
+  zeroes it at boot. Its neighbours (`…fe00`, `…fe08`, `…fe10`, `…fe68`, `…fee8`, `…fef8`: one
+  per queue or pass) are waited for with the next frame number and are let go after 2 s, "last
+  written" one frame behind: their writers come late, because the title's recording threads stop
+  5 s at each dispatch whose pipeline the driver is still building (75 world programs the prebuild
+  had not reached yet, ~40 s each). The captures in the world phase are black.
+* **Fixed** (committed, 126 tests):
+  - Buffer copies and fills (CopyBufferRegion, CopyResource of buffers, CopyMemoryToMemoryX,
+    FillMemoryWith32BitValueX) run on the GPU in the list's order, by a small program reading and
+    writing title memory through the page table (a CPU-side record of the page table says where
+    the GPU sees memory; elsewhere they stay on the CPU path). Before, they ran on the CPU at
+    submission, before the GPU work ahead of them: a copy of what a dispatch wrote copied old bytes.
+    Test `d3d12x_memory_copies_run_on_the_gpu_in_order`.
+  - **The game compresses textures on the GPU**: a compute pass writes BC1/BC3 blocks as
+    R32G32_UINT / R32G32B32A32_UINT texels (330x330 into 5808x5808 BC1, 512x512 into 2048x2048
+    BC3, 64x64 into 256x256, 1x1 into the mip tails), then CopyTextureRegion moves them into the
+    compressed texture. We skipped every such copy. They now run on the GPU: the source read
+    through a UAV, each element written into the destination's title memory, which is uploaded
+    again once the copy has run. Test `d3d12x_texel_copy_from_a_gpu_texture_on_the_gpu`.
+  - A crash on the game's first CopyMemoryToMemoryX in the first version of the page record
+    (an empty chunk read through), fixed before the second run.
+* **Running:** `prebuild-americas.ps1 -What all`. **Next:** once it has built the compute
+  programs, one world run: no 5 s stalls, the copies on the GPU, the captures.
