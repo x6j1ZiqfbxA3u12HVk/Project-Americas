@@ -2402,3 +2402,41 @@ simpler.
   programs) are refused by D3D12. Console pipelines draw without depth testing. And this run's
   device loss. Order of work: the hang (DRED), ExecuteIndirect, mesh linkage (per-primitive
   attributes), depth state from the register packet.
+
+## Loading errors fixed; why the screen stays dark (2026-11-29, morning)
+
+* **Fixed** (all committed, 121 tests):
+  - **ExecuteIndirect** (list slot 61) runs on the host. Argument records and count are copied
+    from title memory on the GPU, in list order, by a copy program into the allocator's buffer;
+    the host's ExecuteIndirect reads them. Signatures: draw (0), indexed draw (1), dispatch (2 and
+    the console's single-argument 105), mesh dispatch (10). Indirect dispatches of split programs
+    are skipped (logged). Test `d3d12x_indirect_arguments_copied_on_the_gpu`.
+  - `forward()` passed only listed commands to the host: the pipeline syncs, OMSetSampleMaskX
+    and ExecuteIndirect never reached it. Now they do.
+  - Helper programs' prelude lacked `AM_NULL_VIEW` (any helper reading title memory failed).
+  - **Mesh pipelines:** a console mesh program may export only some declared outputs; D3D12
+    refuses a pixel shader reading one never written. Unexported components get 0 at the
+    position export; 19 of 22 refused pairs link (19 programs installed in rt6, old ones in
+    `cache\shaders\bench\mesh-before-fix`; the service recompiles the rest as stale when idle).
+    The other 3: outputs declared narrow (over 16 rows, D3D12's 32 KiB mesh output limit)
+    against float4 pixel inputs ("hardware register component mask does not match"); needs
+    either a pixel-shader variant matching the mesh packing or fewer declared vertices.
+  - Copies read and write title memory as the GPU sees it (through its own page mappings);
+    failures say where.
+  - D3D12's ExecuteCommandLists (queue slot 10) runs lists; RegisterPagePoolX (device 74)
+    returns a handle; SetAllocatorCallbackX (allocator 9) is kept; all-zero T#s are null
+    textures, not misses.
+* **The screen** (captures `logs\script-N.bmp`, run 07:14): the game's loading screen, which we
+  draw and present: a dark navy background with the loading spinner bottom right (tiny at 4K),
+  the same for 15 minutes. Its frame: two full-screen draws, two 30-index draws (the spinner), a
+  final full-screen pass, three dispatches, all made. The menus before it drew too. So the host
+  GPU, the driver and presenting work; the game never leaves the loading screen.
+* **What stops loading** (DRED run, 07:14): no device loss with DRED on. At ~85,000 requests a
+  list waits for the value at `0xd8437fe58` (comparison 7, reference = the frame counter, 3095),
+  "never written by a list of ours"; let go after 2 s, then the title's watchdog ends the run
+  (`+0x23cf683` writes to 0). Same address family as the old notes (`0xd8437fe38..0xd84380078`,
+  16 bytes apart). Ruled out: the quiet list slots (now known: pipeline syncs etc.), DMA lists
+  (the type-6 lists ask for the graphics list IID), unregistered list slots (no probe calls).
+  **Next:** find the writer. Watch that address (a data breakpoint on the title's threads for
+  CPU writes, and log any recorded command whose arguments point within 64 bytes of it), then
+  give the writer what it waits for.
