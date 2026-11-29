@@ -1730,9 +1730,33 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   }
   logf("prebuild: %d at a time", workers);
   set_compile_slots(workers);
+  // Pipelines AMD's compiler crashed on (cache\d3d12\prebuild-skip.txt, by the name logged below:
+  // tools' prebuild script finds them), and with AMERICAS_PREBUILD_ONLY=<file> only those listed.
+  const auto lines_of = [](const std::filesystem::path& f) {
+    std::set<std::string> s;
+    std::ifstream in(f);
+    for (std::string l; std::getline(in, l);) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      if (!l.empty()) s.insert(l);
+    }
+    return s;
+  };
+  const std::set<std::string> skip = lines_of(base / "d3d12" / "prebuild-skip.txt");
+  std::set<std::string> only;
+  char only_file[1024] = {};
+  const bool only_listed = GetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only_file, sizeof only_file) != 0;
+  if (only_listed) only = lines_of(only_file);
+  std::atomic<int> skipped{0};
   const auto work = [&] {
     for (size_t at; (at = next.fetch_add(1)) < recipes.size();) {
       const GraphicsRecipe& r = recipes[at];
+      const std::string name = (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
+                               (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
+      if (only_listed && !only.count(name)) continue;
+      if (skip.count(name)) {
+        ++skipped;
+        continue;
+      }
       const std::vector<uint8_t> vs = r.vs.empty() ? std::vector<uint8_t>{} : read(r.vs);
       const std::vector<uint8_t> ps = r.ps.empty() ? std::vector<uint8_t>{} : read(r.ps);
       const std::vector<uint8_t> ms = r.ms.empty() ? std::vector<uint8_t>{} : read(r.ms);
@@ -1740,8 +1764,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         ++waiting;  // a program not compiled (yet): the shader service makes it, a later prebuild this
         continue;
       }
-      std::string what = (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
-                         (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
+      const std::string& what = name;
       const ULONGLONG t0 = GetTickCount64();
       logf("prebuild: building %s", what.c_str());
       ID3D12PipelineState* pso = nullptr;
@@ -1778,7 +1801,8 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   for (int k = 1; k < workers; ++k) others.emplace_back(work);
   work();
   for (std::thread& t : others) t.join();
-  logf("prebuild: graphics done, %d failed, %d wait for programs not compiled yet", failed.load(), waiting.load());
+  logf("prebuild: graphics done, %d failed, %d wait for programs not compiled yet, %d skipped (the compiler crashed on them)",
+       failed.load(), waiting.load(), skipped.load());
   return failed.load();
 }
 
