@@ -2549,3 +2549,57 @@ simpler.
   programs declare every output a float4 at the program's maximum vertex count; packing outputs
   to the components the program writes (and the pixel shader reads) is the way under the limit.
   The world's geometry draws through mesh programs, so these are likely much of what it lacks.
+
+## Where the GPU hang stands; what to do next (2026-11-29, ~21:10)
+
+**Read this first next session.** The world's start still loses the device (DXGI "device hung",
+0x887A0006) in every run without `AMERICAS_SKIP_PROGRAMS=786280d5e79dfe03` (with it the device
+lives and the world frames are black).
+
+* **What it is, as far as known:** at the world's start a list waits for a memory value in the
+  `0xd8437f…` family (`…fef8`, `…fe08`, this run `…fbf8`; comparison >=, reference = the frame
+  number) that **no list of ours ever writes**. Held 2 s (or 60 s with
+  `AMERICAS_LIST_WAIT_MS=60000`: measured, "a list's wait held its queue 60000 ms"), it is let go;
+  right after, the device hangs in an ExecuteIndirect dispatch of program `786280d5…`, which
+  presumably runs on inputs the missing work should have produced. So: **find the writer.** Next
+  step: `AMERICAS_HW_WATCH=<address>` (CPU writes, with stacks) on the waited address (it moves a
+  little run to run; read it from the first "a list waits for the value" line), and list which
+  queue/list should write it (the "12 written addresses within its 8 KiB" are the neighbours our
+  value writer does write: compare which Write*BitValueBottomOfPipeX targets appear, per queue).
+  Suspects: a list we never submit, a value write in a command we drop, work skipped while its
+  pipeline compiles in game (graphics pipelines still compile in game, see below).
+* **Ruled out tonight (each fixed anyway, all committed and tested):**
+  - unfilled indirect records (all ones) run as billions of groups: now run empty (AMD: x up to
+    2^20 as the console's 32-bit counts; others 65,535). Test
+    `d3d12x_indirect_records_the_title_left_unfilled_run_empty`.
+  - dropped textures freed while held lists could read them; released render targets left in the
+    binding table (a new one at the same place reused the freed view); an outgrown binding table
+    freed while held lists still read it: all now wait until no held list from before remains
+    (`bindings_drop_epoch`, `oldest_held_list_epoch`).
+  - the D3D12 debug layer (`tools\game-run-world-debug.cmd`, `AMERICAS_D3D12_DEBUG=1`) shows no
+    descriptor or state errors before the loss; only CreateBlendState refusals (dual-source blend
+    factors on targets past 0: those pipelines are refused, their draws skipped) and format 118 (a
+    console-only depth format: no host texture). Both are worth fixing next for correctness.
+* **Mesh programs over D3D12's 32 KiB of outputs (590 had no DXIL):** when the record's maxima do
+  not fit they come down to the lane count (lane n writes vertex n and primitive n); where even
+  that does not fit, the program is compiled without the validator and the container signed by us
+  (`host::sign_dxil_container`; test `dxil_container_signed_as_the_validator_signs`: our hash is
+  the validator's, byte for byte). `cc1980d5…` now compiles (59 KB). **Not yet done:** recompile
+  the 590 (they are in `rt6\failures.tsv`; a new build retries them: run
+  `am-shaders precompile` or let `am-shaders serve` do it), then see whether the driver takes
+  outputs past 32 KiB in game (the other projects report drivers do).
+* **Graphics pipelines still compile in game** (12-35 s each, 0.5-1.8 GB of commit each; once the
+  process hit its 24 GB cap and the video decoder crashed on a failed allocation). The prebuild
+  covers compute only: a graphics pipeline also needs the render-target and depth formats of the
+  draw. Next: record each graphics pipeline's key (programs, formats, the derived states) as runs
+  make them, and prebuild those as compute ones are.
+* **Tools made tonight** (`C:\Project Americas\tools`): `game-run-world.cmd` (captures every 30 s),
+  `game-run-world-dred.cmd` (DRED: names the operation a lost device stopped at, ExecuteIndirect
+  included), `game-run-world-debug.cmd` (debug layer), `game-run-world-skip.cmd`
+  (`AMERICAS_SKIP_PROGRAMS`), `game-run-world-wait60.cmd`. Logs of each run are kept as
+  `logs\run-1129-HHMM-*.txt`. Switches: `AMERICAS_CPU_COPIES`, `AMERICAS_NO_CONSOLE_DEPTH`,
+  `AMERICAS_SKIP_PROGRAMS`, `AMERICAS_LIST_WAIT_MS`.
+* **The other projects' notes** (read to understand, nothing copied) explained: the title leaves all
+  ones in unfilled indirect records; AMD runs dispatch counts past 65,535; mesh maxima can come
+  down to the lane count; D3D12 checks only the DXIL container hash. Their notes also say a texture
+  slot shown before its upload ran caused a device loss for them: worth checking ours the same way.
