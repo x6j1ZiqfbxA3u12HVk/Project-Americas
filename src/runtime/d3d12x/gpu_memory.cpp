@@ -245,10 +245,12 @@ struct GpuMemory {
       return fail("no buffer over an opened allocation");
     }
     w.buffer->SetName(widen("window over 0x" + hex(base) + " (" + format_bytes(size) + ")").c_str());
+    const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
     const uint32_t n = add_window(std::move(w));
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
-      logf("gpu memory: window %u over the allocation at 0x%s (%s)", n, hex(base).c_str(), format_bytes(size).c_str());
+      logf("gpu memory: window %u over the allocation at 0x%s (%s), at GPU 0x%s", n, hex(base).c_str(), format_bytes(size).c_str(),
+           hex(gpu_at).c_str());
     }
     std::vector<uint32_t> entries(size / kPage);
     for (uint32_t k = 0; k < entries.size(); ++k) entries[k] = (n << 16) | k;
@@ -300,8 +302,10 @@ struct GpuMemory {
       return;
     }
     w.buffer->SetName(L"window over the physical page pool");
+    const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
     pool_window = add_window(std::move(w));
-    logf("gpu memory: window %u over the physical page pool, %s", pool_window, format_bytes(pages * kPage).c_str());
+    logf("gpu memory: window %u over the physical page pool, %s, at GPU 0x%s", pool_window, format_bytes(pages * kPage).c_str(),
+         hex(gpu_at).c_str());
   }
 
   // A heap index for a texture view, from the top down; 0 when the heap is full.

@@ -1066,6 +1066,56 @@ TEST_CASE(translate_pixel_shader_depth_export) {
   if (!cp.ok) std::printf("    %s: %s\n", ours ? "ours" : "DXC", cp.messages.substr(0, 1500).c_str());
 }
 
+// A pixel program after a mesh program whose outputs are packed (more than fit as float4s, each
+// then at its own width): linked, its inputs are the mesh outputs as declared there, a narrow
+// one read as a float4 (the rest 0). Compiled by DXC; a pixel program reading past the mesh
+// outputs is not linked.
+TEST_CASE(translate_pixel_shader_linked_to_packed_mesh_outputs) {
+  std::vector<StageOutput> mesh = {{"COLOR", 0, 4}};
+  for (uint32_t k = 0; k < 16; ++k) mesh.push_back({"TEXCOORD", k, 2});
+  CHECK(mesh_output_width(mesh, 0) == 4 && mesh_output_width(mesh, 1) == 2);
+  const std::vector<StageOutput> few(mesh.begin(), mesh.begin() + 15);
+  CHECK(mesh_output_width(few, 1) == 4);  // they fit as float4s: not packed
+  const std::vector<uint32_t> ps_code = {
+      0xc8000000,              // v_interp_p1_f32 v0, v0, attr0.x
+      0xc8010001,              // v_interp_p2_f32 v0, v1, attr0.x
+      0xc8090101,              // v_interp_p2_f32 v2, v1, attr0.y
+      0xc81d0501,              // v_interp_p2_f32 v7, v1, attr1.y
+      0xc80d0601,              // v_interp_p2_f32 v3, v1, attr1.z (past TEXCOORD0's width: 0)
+      0x5e080500,              // v_cvt_pkrtz_f16_f32 v4, v0, v2
+      0x5e0a0f03,              // v_cvt_pkrtz_f16_f32 v5, v3, v7
+      0xf8001c0f, 0x00000504,  // exp mrt0, v4, v4, v5, v5 done compr vm
+      0xbf810000,              // s_endpgm
+  };
+  TranslateInput ps;
+  ps.code = ps_code;
+  ps.stage = HwStage::Ps;
+  ps.vgprs = 8;
+  ps.inputs = {{"COLOR", 0, 4, 0}, {"TEXCOORD", 0, 4, 0}};
+  ps.outputs = {{"SV_Target", 0}};
+  TranslateInput wide = ps;
+  wide.inputs.resize(20, {"TEXCOORD", 0, 4, 0});
+  CHECK(!link_to_mesh(wide, mesh));
+  CHECK(link_to_mesh(ps, mesh) && ps.inputs.size() == 17 && ps.inputs[1].components == 2 && ps.inputs[16].semantic_index == 15);
+  const bool ours = am::test::use_ours();
+  ps.goto_form = ours;
+  const Translation tp = translate(ps, Binding::Test);
+  CHECK(tp.ok && tp.hlsl.find("float2 i1 : TEXCOORD0;") != std::string::npos && tp.hlsl.find("float4 i0 : COLOR0;") != std::string::npos);
+  if (!tp.ok) {
+    std::printf("    not translated: %s\n", tp.failure.c_str());
+    return;
+  }
+  std::string why;
+  if (!am::host::dxc_available(&why)) {
+    std::printf("    skipped: %s\n", why.c_str());
+    return;
+  }
+  const am::host::CompileResult cp =
+      ours ? am::test::compile_ours(tp.hlsl, tp.entry, tp.profile) : am::host::compile_hlsl(tp.hlsl, tp.entry, tp.profile);
+  CHECK(cp.ok);
+  if (!cp.ok) std::printf("    %s: %s\n", ours ? "ours" : "DXC", cp.messages.substr(0, 1500).c_str());
+}
+
 // Half-precision compares: VOPC to VCC with an f16 inline constant, VOP3 to an SGPR pair.
 TEST_CASE(translate_f16_compares) {
   const Result r = run({

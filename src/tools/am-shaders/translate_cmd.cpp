@@ -1226,6 +1226,23 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
   // version did not), found in the background (below) and compiled again when idle.
   std::vector<std::string> stale;
   std::set<std::string> stale_set;
+  // "<ps>~<ms>": a pixel program linked to a mesh program whose outputs are packed (its inputs laid
+  // out as that program writes them, shader::link_to_mesh); the runtime asks for it so. Its parts.
+  const auto linked_parts = [](const std::string& m) -> std::pair<std::string, std::string> {
+    const size_t at = m.find('~');
+    if (at == std::string::npos) return {m, std::string()};
+    return {m.substr(0, at), m.substr(at + 1)};
+  };
+  // Under `lock`: whether `m` is a program we have (both programs, for a linked one).
+  const auto have_program = [&](const std::string& m) {
+    const auto [own, mesh] = linked_parts(m);
+    return where.count(own) != 0 && (mesh.empty() || where.count(mesh) != 0);
+  };
+  // Under `lock`: a program's code size (a linked one's: its pixel program's).
+  const auto code_of = [&](const std::string& m) {
+    const auto it = where.find(linked_parts(m).first);
+    return it == where.end() ? size_t{0} : it->second.code_size;
+  };
   // Under `lock`: whether `m` needs compiling: no DXIL yet, DXIL compiled unoptimized or from an
   // older translation, or DXIL from before the guards for a program that can loop.
   const auto needs = [&](const std::string& m) {
@@ -1443,14 +1460,14 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
         for (const std::string& m : fresh) {
           std::lock_guard<std::mutex> g(lock);
           if (!needs(m)) continue;
-          if (!where.count(m)) unknown = true;
+          if (!have_program(m)) unknown = true;
           if (!taken.count(m)) urgent.push_back(m);
         }
         if (unknown) {
           if (const size_t added = add_runtime_files()) {
             std::lock_guard<std::mutex> g(lock);
             for (const std::string& m : fresh) {
-              if (where.count(m) && !taken.count(m) && needs(m)) urgent.push_back(m);
+              if (have_program(m) && !taken.count(m) && needs(m)) urgent.push_back(m);
             }
             say("serve: %zu new stream containers mapped\n", added);
           }
@@ -1461,18 +1478,24 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
   }).detach();
 
   const auto compile_one = [&](const std::string& marker, bool waited) {
-    Location at;
-    fs::path file;
+    const auto [own, linked_mesh] = linked_parts(marker);
+    Location at, mesh_at;
+    fs::path file, mesh_file;
     {
       std::lock_guard<std::mutex> g(lock);
-      auto it = where.find(marker);
-      if (it == where.end()) {
+      auto it = where.find(own);
+      auto mesh_it = linked_mesh.empty() ? where.end() : where.find(linked_mesh);
+      if (it == where.end() || (!linked_mesh.empty() && mesh_it == where.end())) {
         say("serve: %s is in no container we have\n", marker.c_str());
         std::fflush(stdout);
         return;
       }
       at = it->second;
       file = files[at.file];
+      if (!linked_mesh.empty()) {
+        mesh_at = mesh_it->second;
+        mesh_file = files[mesh_at.file];
+      }
     }
     std::string error;
     const auto fail = [&](std::string why) {
@@ -1491,8 +1514,23 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
     const auto shader = load(file, error);
     if (!shader) return fail("cannot read its container: " + error);
     const shader::NativeBlob& b = shader->shader.blobs[at.blob];
+    // A linked pixel program: its inputs as the mesh program writes its outputs.
+    std::vector<shader::StageOutput> mesh_outputs;
+    if (!linked_mesh.empty()) {
+      const auto mesh = load(mesh_file, error);
+      if (!mesh) return fail("cannot read its mesh program's container: " + error);
+      const shader::NativeBlob& mb = mesh->shader.blobs[mesh_at.blob];
+      mesh_outputs = input_of(mesh->bytes, mb, mb.programs[mesh_at.program]).outputs;
+      shader::TranslateInput probe = input_of(shader->bytes, b, b.programs[at.program]);
+      if (!shader::link_to_mesh(probe, mesh_outputs)) return fail("it reads attributes past its mesh program's outputs");
+    }
+    const auto input = [&] {
+      shader::TranslateInput in = input_of(shader->bytes, b, b.programs[at.program]);
+      if (!linked_mesh.empty()) shader::link_to_mesh(in, mesh_outputs);
+      return in;
+    };
     bool ours = service_ours();
-    shader::Translation t = service_translation(input_of(shader->bytes, b, b.programs[at.program]), ours);
+    shader::Translation t = service_translation(input(), ours);
     if (!t.ok) return fail(t.failure);
     // The dispatcher form (one loop over a switch) of a large program keeps DXC busy for hours
     // (two of about 80,000 instructions ran past 45 minutes at 3 GB each): refused until such
@@ -1545,7 +1583,7 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
         say("  %s %s: %s; DXC takes it\n", shader::hw_stage_name(at.stage), marker.c_str(), c.messages.substr(0, 160).c_str());
         std::fflush(stdout);
         ours = false;
-        t = service_translation(input_of(shader->bytes, b, b.programs[at.program]), false);
+        t = service_translation(input(), false);
         if (!t.ok) return fail(t.failure);
         key = service_key(t, false);
         std::lock_guard<std::mutex> g(lock);
@@ -1597,11 +1635,11 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
     if (recent.size() > 40) recent.pop_front();
     uint64_t left_code = 0, recent_code = 0;
     const size_t left = urgent.size() + bulk.size() + stale.size() + upgrades.size() + deferred_huge.size();
-    for (const std::string& m : urgent) left_code += where[m].code_size;
-    for (const std::string& m : bulk) left_code += where[m].code_size;
-    for (const std::string& m : upgrades) left_code += where[m].code_size;
-    for (const std::string& m : stale) left_code += where[m].code_size;
-    for (const auto& d : deferred_huge) left_code += where[d.first].code_size;
+    for (const std::string& m : urgent) left_code += code_of(m);
+    for (const std::string& m : bulk) left_code += code_of(m);
+    for (const std::string& m : upgrades) left_code += code_of(m);
+    for (const std::string& m : stale) left_code += code_of(m);
+    for (const auto& d : deferred_huge) left_code += code_of(d.first);
     for (const auto& r : recent) recent_code += r.second;
     const double window = std::chrono::duration<double>(now - recent.front().first).count();
     std::string eta = "estimating";

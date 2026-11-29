@@ -1106,6 +1106,14 @@ std::vector<SignatureElement> signature(const std::vector<uint8_t>& dxil, const 
 }
 std::vector<SignatureElement> output_signature(const std::vector<uint8_t>& dxil) { return signature(dxil, "OSG1"); }
 
+// Whether a mesh program declares its outputs packed (shader::mesh_output_width: more than fit
+// as float4s): a pixel program then takes its linked variant.
+bool mesh_outputs_packed(const std::vector<uint8_t>& ms) {
+  size_t outputs = 0;
+  for (const SignatureElement& e : signature(ms, "OSG1")) outputs += e.system_value == 0;
+  return 1 + outputs > shader::kMeshFloat4Rows;
+}
+
 // Whether the pixel stage's inputs sit in the registers the vertex stage writes them to. The
 // translator packs each stage's own signature in order, so a pixel program that reads fewer
 // of the vertex program's outputs (a gap) has the later ones in other registers, and the host
@@ -1388,6 +1396,20 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     if (!vs.empty()) {
       c.failed = true;
       return nullptr;
+    }
+    // After packed mesh outputs, the pixel program laid out as the mesh program writes them
+    // (shader::link_to_mesh; D3D12 links nothing else), which the shader service makes as
+    // <pixel marker>~<mesh marker>.
+    if (!ps.empty() && mesh_outputs_packed(ms)) {
+      const std::string linked = recipe.ps + "~" + recipe.ms;
+      std::vector<uint8_t> code;
+      if (!load_precompiled(linked, code)) {
+        note_wanted(linked);  // a draw waits for it
+        c.retry_at = GetTickCount64() + kMissingRetryMs;
+        return nullptr;
+      }
+      ps = std::move(code);
+      recipe.ps = linked;
     }
     c.mesh = true;
     return console_mesh_pipeline(owner, c, std::move(ms), std::move(ps), key, depth, recipe);

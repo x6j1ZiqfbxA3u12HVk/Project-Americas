@@ -2666,3 +2666,74 @@ lives and the world frames are black).
 * **Next:** (1) when the PC is free: a game run (graphics recipes get noted; the list cut in
   action), then `prebuild-americas.ps1 -What graphics`, then a world run; (2) the 590 mesh
   programs over 32 KiB recompiled (`am-shaders serve` retries them).
+
+## READ THIS FIRST: tonight's world runs; the world-start hang is an ExecuteIndirect page fault (2026-11-29, ~22:20)
+
+Four world runs tonight (`tools\game-run-world-debug.cmd`: D3D12 debug layer + DRED, 15 min,
+visible window; logs in `C:\Project Americas\logs\run-1129-*.txt`). What they showed, in order:
+
+1. **Device lost in the menus (INVALID_CALL, empty DRED): fixed, 011a554.** The console's
+   D16_UNORM_S8_UINT (118) is made as D24S8 since e6d811f, and the title views its stencil as
+   R8_UINT; D3D12 takes no such view of a depth texture. `host_view_desc` (bindings.cpp, declared
+   in host.h) now gives a depth texture's 8-bit views its stencil (plane 1) and every other view
+   its depth plane's one format; depth views of typed depth textures take their own format
+   (`dsv_view_format`); depth targets are not copied into other formats. Test
+   `d3d12x_depth_texture_views_take_their_planes`. Log: `run-1129-2153-debug-r8stencil.txt`.
+2. **The menus and the load now run through** (script step 1 after 7-8 taps, Confirm, loading
+   screen captures), with **no "a list's wait held its queue ... let go"**: the list cut at
+   memory-value waits (1d7f461) holds in the game; the old world-start deadlock did not come back.
+3. **The world start still hangs the GPU (DEVICE_HUNG with a page fault), deterministically**:
+   both runs faulted at GPU address **0x128108000**. With DRED looking at every list now
+   (e1461bd; it stopped at 64 before, and a split dispatch alone records hundreds):
+   `list (released) stopped after 536 of 1154 operations: -> 536 ExecuteIndirect`, an indexed
+   draw (`ExecuteIndirect type 1`). Logs: `run-1129-2158-debug-hung-24ea.txt`,
+   `run-1129-2207-debug-hung-indirect.txt`.
+   - What it is not: the indirect arguments (copied into a host buffer of the list first, no
+     addresses in them), the binding table (logged GPU 0x25b6ac000 ... 0x499a80000), the split
+     scratch (GPU 0x534700000). The 24ea split dispatch ran just before both times (first time
+     in a game) but finished.
+   - What 0x128108000 is: **a title address** inside the title's second 3840x2160 committed
+     render target (0x126be0000 + 31.9 MiB); no window covers it (windows: pool, 0xd80200000,
+     0xdc9600000, 0x100350000, 0x100360000). Root views and VB/IB views are the only raw
+     addresses the GPU takes (VB/IB views are bounds-checked to their size), so the draw's
+     vertex or index buffer view, or a root view, most likely points there.
+   - **Next step:** the build as committed logs every window's GPU address ("window N
+     over ... at GPU 0x..."), the physical page pool's too. Run `game-run-world-debug.cmd` once
+     (about 5 minutes to the hang) and compare: if the pool or a window's GPU range holds
+     0x128108000, the draw reads through a view of pages that went away (pool views of title
+     pages the title freed or moved); if the driver gives opened heaps GPU address = CPU address,
+     a VB/IB view was translated by `host_gpu_address` (gpu_memory.cpp) to memory whose window
+     no longer covers it. Then log the indirect draw's bound IB/VB views (list.cpp
+     kSetIndexBuffer/kSetVertexBuffers, `execute_indirect`) for that draw.
+4. **Mesh pipelines refused (debug id 662, ~29 at the world load): mesh -> pixel linkage.** A
+   mesh program with more than 15 outputs declares them packed at their own widths (32 KiB
+   mesh output limit, 0297f2d), but a pixel program declares its inputs as float4s, so D3D12
+   refuses to link them and those draws are dropped. Survey of the corpus: 1,137 pixel programs
+   read more than 15 inputs, 906 vertex/mesh programs write more than 15 outputs.
+   **Done in the last commit tonight (all 134 tests pass; not yet seen in a game run):** a
+   linked pixel variant, compiled on demand only for the pairs the game uses:
+   - translator: `mesh_output_width` (one rule for mesh declarations and exports) and
+     `link_to_mesh(ps, mesh_outputs)` (translate.h/.cpp): the pixel inputs become the mesh
+     outputs as declared (attribute N = output N, same names, widths, order); narrow inputs read
+     through `am_f4` (the helpers are emitted only then, so no other pixel program's text, and
+     so no stored DXIL, changes);
+   - service (am-shaders serve): a wanted marker `<ps>~<ms>` is compiled as that variant;
+   - runtime (pipeline.cpp `console_host_pipeline`): a mesh program whose DXIL output
+     signature is packed (`mesh_outputs_packed`) takes `<ps>~<ms>.dxil`, asking the service for
+     it when missing; recipes record the linked marker, so `--prebuild graphics` builds them.
+   - test `translate_pixel_shader_linked_to_packed_mesh_outputs`.
+   The next world run should show no id 662, and the service log the `~` programs. The shader
+   service running now (`am-shaders-1e3000-1dd803b`) is an older build that does not know `~`
+   markers: let the runtime replace it with the new am-shaders.exe (it compares builds at
+   start), or restart it with `tools\start-shader-service.ps1`.
+5. **Dual-source blend refusals (debug id 113) were still there**: a single bound target with
+   the console's state given for every target (not independent). Fixed in e1461bd (targets past
+   the bound ones stop blending; test extended); not yet seen in a run.
+6. Smaller: a lost device read every fence as done and reset allocators still in use (id 541
+   after the loss): guarded (e1461bd). During the load the texture budget dropped ~37,000
+   textures ("dropped 36822 (for the budget 7484)") at 12.2 of 13.8 GiB GPU local: heavy churn,
+   worth a look after the hang.
+
+Still open from before: `prebuild-americas.ps1 -What graphics` (not run tonight: every run
+ended in the hang first; run it before the next world run to avoid compile stalls), and the 590
+mesh programs over 32 KiB (`am-shaders serve` retries them).

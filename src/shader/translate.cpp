@@ -1661,8 +1661,7 @@ const std::unordered_map<std::string, Handler>& table() {
           field = "am_verts[am_flat].pos";
           std::string zeros;
           for (size_t o = 0; o < c.input->outputs.size() && o < c.mesh_written.size(); ++o) {
-            const bool narrow = 1 + c.input->outputs.size() > kMeshFloat4Rows;
-            const uint32_t width = narrow ? std::min<uint32_t>(c.input->outputs[o].components, 4) : 4;
+            const uint32_t width = mesh_output_width(c.input->outputs, o);
             for (uint32_t k = 0; k < width; ++k) {
               if (!((c.mesh_written[o] >> k) & 1u)) zeros += " am_verts[am_flat].o" + num(static_cast<uint32_t>(o)) + "." + kChan[k] + " = 0.0f;";
             }
@@ -1693,8 +1692,7 @@ const std::unordered_map<std::string, Handler>& table() {
       std::string body;
       for (uint32_t k = 0; k < 4; ++k) {
         if (!((en >> k) & 1u) && !(compr && stage != HwStage::Ps && k < 2)) continue;
-        if (stage == HwStage::Ms && tgt >= 32 && 1 + c.input->outputs.size() > kMeshFloat4Rows &&
-            k >= c.input->outputs[tgt - 32].components) {
+        if (stage == HwStage::Ms && tgt >= 32 && k >= mesh_output_width(c.input->outputs, tgt - 32)) {
           continue;  // past the output's width (declared narrow)
         }
         std::string value;
@@ -4073,14 +4071,25 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   }
   h += "\nstruct AmIn {\n";
   if (!vs) h += "  float4 am_pos : SV_Position;\n";
+  // A pixel shader's inputs are float4s, but after packed mesh outputs at their widths
+  // (link_to_mesh); read as float4s all the same (AM_IN, am_f4).
+  const auto input_width = [&](size_t k) { return vs ? 4u : std::clamp<uint32_t>(in.inputs[k].components, 1, 4); };
+  bool narrow_inputs = false;  // only then the text differs from a plain pixel shader's
+  for (size_t k = 0; k < in.inputs.size(); ++k) narrow_inputs = narrow_inputs || input_width(k) < 4;
   for (size_t k = 0; k < in.inputs.size(); ++k) {
     const bool per_vertex = !vs && c.per_vertex_attrs.count(static_cast<uint32_t>(k));
-    h += std::string("  ") + (per_vertex ? "nointerpolation " : "") + "float4 i" + num(static_cast<uint32_t>(k)) + " : " +
-         in.inputs[k].semantic + num(in.inputs[k].semantic_index) + ";\n";
+    const uint32_t w = input_width(k);
+    h += std::string("  ") + (per_vertex ? "nointerpolation " : "") + "float" + (w > 1 ? num(w) : std::string()) + " i" +
+         num(static_cast<uint32_t>(k)) + " : " + in.inputs[k].semantic + num(in.inputs[k].semantic_index) + ";\n";
   }
   // Last, so the attributes keep their registers.
   if (!vs && !c.per_vertex_attrs.empty()) h += "  float3 am_bary_in : SV_Barycentrics;\n";
   h += "};\n";
+  if (!vs && narrow_inputs) {
+    // Narrow inputs as float4s (the rest 0).
+    h += "float4 am_f4(float x) { return float4(x, 0.0f, 0.0f, 0.0f); }\nfloat4 am_f4(float2 x) { return float4(x, 0.0f, 0.0f); }\n"
+         "float4 am_f4(float3 x) { return float4(x, 0.0f); }\nfloat4 am_f4(float4 x) { return x; }\n";
+  }
   if (!vs) {
     // An attribute's value: interpolated by the host, or here from its three vertices.
     if (!c.per_vertex_attrs.empty()) h += "static float3 am_bary;\n";
@@ -4091,7 +4100,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
         h += "#define AM_IN" + n + " (am_bary.x * asfloat(am_vtx" + n + "[0]) + am_bary.y * asfloat(am_vtx" + n +
              "[1]) + am_bary.z * asfloat(am_vtx" + n + "[2]))\n";
       } else {
-        h += "#define AM_IN" + n + " am_in.i" + n + "\n";
+        h += "#define AM_IN" + n + (input_width(k) < 4 ? " am_f4(am_in.i" + n + ")\n" : " am_in.i" + n + "\n");
       }
     }
   }
@@ -4149,8 +4158,9 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
     if (!c.per_vertex_attrs.empty()) fetch += "  am_bary = am_in.am_bary_in;\n";
     for (uint32_t k : c.per_vertex_attrs) {
       for (int vtx = 0; vtx < 3; ++vtx) {
-        fetch += "  am_vtx" + num(k) + "[" + std::to_string(vtx) + "] = asuint(GetAttributeAtVertex(am_in.i" + num(k) + ", " +
-                 std::to_string(vtx) + "));\n";
+        const std::string at_vertex = "GetAttributeAtVertex(am_in.i" + num(k) + ", " + std::to_string(vtx) + ")";
+        fetch += "  am_vtx" + num(k) + "[" + std::to_string(vtx) + "] = asuint(" + (narrow_inputs ? "am_f4(" + at_vertex + ")" : at_vertex) +
+                 ");\n";
       }
     }
     // A lane that exports no depth keeps the rasterized one.
@@ -4666,6 +4676,20 @@ void split_program(const TranslateInput& in, const Ctx& c, const std::vector<Cfg
   }
 }
 
+uint32_t mesh_output_width(const std::vector<StageOutput>& outputs, size_t k) {
+  if (k >= outputs.size() || 1 + outputs.size() <= kMeshFloat4Rows) return 4;
+  return std::clamp<uint32_t>(outputs[k].components, 1, 4);
+}
+
+bool link_to_mesh(TranslateInput& ps, const std::vector<StageOutput>& mesh_outputs) {
+  if (ps.stage != HwStage::Ps || ps.inputs.size() > mesh_outputs.size()) return false;
+  ps.inputs.clear();
+  for (size_t k = 0; k < mesh_outputs.size(); ++k) {
+    ps.inputs.push_back({mesh_outputs[k].semantic, mesh_outputs[k].semantic_index, mesh_output_width(mesh_outputs, k), 0});
+  }
+  return true;
+}
+
 Translation translate(const TranslateInput& in, Binding binding) {
   Translation tr;
   tr.wave_size = in.wave32 ? 32 : 64;
@@ -4974,10 +4998,9 @@ Translation translate(const TranslateInput& in, Binding binding) {
     tr.profile = "ms_6_6";
     if (binding == Binding::Runtime && 8 + in.ms_user_sgprs > 20) h += "cbuffer am_args_hi : register(b1) { uint4 am_user_hi[3]; };\n";
     h += "struct AmMeshVert {\n  float4 pos : SV_Position;\n";
-    const bool packed = 1 + in.outputs.size() > kMeshFloat4Rows;
     uint32_t columns = 4;  // the vertex outputs' components, the position's first
     for (size_t k = 0; k < in.outputs.size(); ++k) {
-      const uint32_t w = packed ? std::clamp<uint32_t>(in.outputs[k].components, 1, 4) : 4;
+      const uint32_t w = mesh_output_width(in.outputs, k);
       columns += w;
       h += std::string("  float") + (w > 1 ? num(w) : std::string()) + " o" + num(static_cast<uint32_t>(k)) + " : " +
            in.outputs[k].semantic + num(in.outputs[k].semantic_index) + ";\n";

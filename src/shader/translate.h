@@ -114,6 +114,16 @@ struct Translation {
 
 Translation translate(const TranslateInput& in, Binding binding);
 
+// The width a mesh program declares its output k at: a float4, or the output's own width when its
+// outputs as float4s would pass D3D12's mesh output limit (packed: kMeshFloat4Rows).
+uint32_t mesh_output_width(const std::vector<StageOutput>& outputs, size_t k);
+// A pixel program made to follow a mesh program whose outputs are packed (D3D12 links a pixel
+// shader only to inputs laid out as the stage before writes them, and a pixel shader's are
+// float4s): its inputs become the mesh outputs as the mesh program declares them (attribute N =
+// output N, as the hardware's parameters: the same names, widths and order). False when the
+// pixel program reads an attribute past them.
+bool link_to_mesh(TranslateInput& ps, const std::vector<StageOutput>& mesh_outputs);
+
 // For the tests' binding model: the dump's layout.
 constexpr uint32_t kDumpSgprs = 0;     // 128 SGPRs, then SCC, written by thread 0 of group 0
 constexpr uint32_t kDumpLanes = 1024;  // from here, each thread's VGPRs (vgpr_count dwords)
