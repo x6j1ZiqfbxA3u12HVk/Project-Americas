@@ -2921,3 +2921,27 @@ run; the PC was in use):
 * Rules learned tonight: start game runs with `start` in their own console (the user watches);
   heavy runs are fine when the user says so; the debug layer plus validation needs the shared
   GPU memory: watch `shared X of 7.3 GiB` in the frame lines.
+
+## READ THIS FIRST: 2026-11-30, ~00:45
+
+* **World run, DRED only, no in-game compiles** (00:18, `logs\run-1130-0018-dred-hung.txt`): the
+  device is still lost at the world's start, same place (`-> 606 ExecuteIndirect`, page fault, no
+  allocation there), with no list wait let go and nothing compiled in game. So it is neither stalls
+  nor held lists: deterministic, in `786280d5…`'s indirect dispatch.
+* **The UI's text was gone again; fixed (211b29d).** The game builds its 33x33x33 colour table on
+  the GPU (a placed 3D texture, R16G16B16A16_FLOAT, UAV). Since d892c84 3D and cube views were not
+  bound (and before it, bound as 2D views of a 3D resource: invalid); shaders read zeros through
+  it. Host textures of those kinds now get views of their own kind (3D: a 3D view; cube: a cube or
+  cube-array view, a 2D array of its faces for loads, a 2D-array UAV for stores), as the shaders'
+  helpers read them. The run after it (00:26, `run-1130-0026-dred-3dviews.txt`): no "texture we
+  did not make" through the menus (8 before). The device was still lost at the world's start.
+* **Typeless views (b759820):** views of typeless colour formats (R32G32B32A32_TYPELESS in the
+  world) were refused ("no shader view of format 1"); they read as float (unorm for 8/10-bit now).
+* **AMD compiler crashes (handoff step 3):** the five mesh programs it crashes on all have 128
+  threads, 128 vertices and primitives (maxima lowered from 256 because their outputs passed 32 KiB)
+  and 56-60 output components, 28-31 KiB of outputs: they fit and pass DXC's validator, so the
+  no-validator path is not it. Not solved.
+* **Next:** the GPU-validation run (`tools\game-run-world-gbv.cmd`, 30 min, heavy): with no in-game
+  compiles it should reach `786280d5…`'s list; read the `GPU-BASED VALIDATION` lines. Also a world
+  refusal still seen: a 2D T# of mode 2 (`0fe0a200 c0000000 8007c007 90200fac`) not made from
+  title memory.
