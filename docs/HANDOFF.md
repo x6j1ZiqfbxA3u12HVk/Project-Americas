@@ -2877,3 +2877,23 @@ run; the PC was in use):
   `game-run-world-dred.cmd`) and what validation says of it (`game-run-world-gbv.cmd`).
 * Pipelines are kept: the second world run tonight loaded 893 from the library and compiled 5 (the
   first compiled 47). Validation's own instrumented copies are compiled fresh every run.
+
+### The graphics prebuild (2026-11-29 23:46 onward)
+
+* `prebuild-americas.ps1 -What graphics`: 2,328 recipes. It now runs one driver compile per
+  hardware thread (8 here; it was 4: half the CPU idle; `AMERICAS_PREBUILD_JOBS` sets another
+  count). About 1,500 were in the library already (found in 0 s); new ones take ~18 s each.
+* **AMD's shader compiler (`amdxc64.dll` 32.0.32029.2010) crashes the process** (0xC0000005,
+  offset 0x861b9f every time). Two kinds:
+  - some **mesh** pipelines crash it even alone: so far mesh programs `085a80d506c3fe03`,
+    `6f8680d5f613ff03`, `cf1d80d5f155fe03` (with two pixel programs), `066e80d5560dff03`,
+    `c03180d5a211ff03` (see `cache\d3d12\prebuild-skip.txt`). Next: compile one alone in a test
+    and compare its DXIL to mesh programs that build (output sizes past 32 KiB? the
+    no-validator path? a construct of ours?); in game these pipelines would crash the game too.
+  - other crashes happen only with many compiles at once: the pipelines in flight then build fine
+    one at a time.
+* The prebuild script handles both: after a crash it builds the pipelines that were in flight one
+  at a time (`AMERICAS_PREBUILD_ONLY` = `cache\d3d12\prebuild-suspects.txt`, one job), puts the
+  one that crashes alone on the skip list (graphics recipes are skipped by the name the log gives
+  them), and goes on with every thread. Names repeat (the same programs with other states), so
+  "in flight" counts begins against ends per name.
