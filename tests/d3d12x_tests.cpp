@@ -932,6 +932,24 @@ TEST_CASE(d3d12x_indirect_arguments_copied_on_the_gpu) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// Our DXIL container hash is the validator's: a container it signed, its hash cleared and signed
+// by us, comes back the same (so a container compiled without the validator can be signed).
+TEST_CASE(dxil_container_signed_as_the_validator_signs) {
+  using namespace am;
+  if (!host::dxc_available()) return;
+  for (const char* src : {"[numthreads(8, 1, 1)] void main(uint3 i : SV_DispatchThreadID) {}",
+                          "RWByteAddressBuffer b : register(u0);\n[numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) "
+                          "{ b.Store(i.x * 4, i.x * 3 + 1); }"}) {
+    const host::CompileResult r = host::compile_hlsl(src, "main", "cs_6_6");
+    CHECK(r.ok);
+    if (!r.ok) continue;
+    std::vector<uint8_t> ours = r.dxil;
+    std::fill(ours.begin() + 4, ours.begin() + 20, uint8_t{0});
+    host::sign_dxil_container(ours);
+    CHECK(ours == r.dxil);
+  }
+}
+
 // Indirect records as the GPU takes them: one the title has not filled (all ones) runs empty, so a
 // dispatch of billions of groups cannot keep the GPU until Windows resets it; real records stay.
 TEST_CASE(d3d12x_indirect_records_the_title_left_unfilled_run_empty) {

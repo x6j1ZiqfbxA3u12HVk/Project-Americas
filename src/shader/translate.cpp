@@ -4975,18 +4975,29 @@ Translation translate(const TranslateInput& in, Binding binding) {
     if (binding == Binding::Runtime && 8 + in.ms_user_sgprs > 20) h += "cbuffer am_args_hi : register(b1) { uint4 am_user_hi[3]; };\n";
     h += "struct AmMeshVert {\n  float4 pos : SV_Position;\n";
     const bool packed = 1 + in.outputs.size() > kMeshFloat4Rows;
+    uint32_t columns = 4;  // the vertex outputs' components, the position's first
     for (size_t k = 0; k < in.outputs.size(); ++k) {
       const uint32_t w = packed ? std::clamp<uint32_t>(in.outputs[k].components, 1, 4) : 4;
+      columns += w;
       h += std::string("  float") + (w > 1 ? num(w) : std::string()) + " o" + num(static_cast<uint32_t>(k)) + " : " +
            in.outputs[k].semantic + num(in.outputs[k].semantic_index) + ";\n";
     }
     h += "};\n";
+    // D3D12 caps a mesh shader's outputs at 32 KiB (4 bytes a vertex output component, times the
+    // maximum vertex count rounded up to 32); the console's are larger. Lane n writes only vertex
+    // n and primitive n, so maxima past the lane count are never reached: when the record's do
+    // not fit, they come down to it.
+    uint32_t max_vertices = std::max<uint32_t>(in.ms_max_vertices, 1), max_primitives = std::max<uint32_t>(in.ms_max_primitives, 1);
+    const auto output_bytes = [&](uint32_t vertices) { return 4u * columns * ((vertices + 31) / 32 * 32); };
+    if (output_bytes(max_vertices) > 32768u) {
+      max_vertices = std::min(max_vertices, tx);
+      max_primitives = std::min(max_primitives, tx);
+    }
     h += "\n[outputtopology(\"triangle\")]\n[numthreads(" + num(tx) + ", 1, 1)]\n";
-    h += "void main(uint3 am_gid : SV_GroupID, uint am_flat : SV_GroupIndex, out vertices AmMeshVert am_verts[" +
-         num(std::max<uint32_t>(in.ms_max_vertices, 1)) + "], out indices uint3 am_tris[" + num(std::max<uint32_t>(in.ms_max_primitives, 1)) +
-         "]) {\n";
-    h += "  SetMeshOutputCounts(" + num(std::max<uint32_t>(in.ms_max_vertices, 1)) + ", " + num(std::max<uint32_t>(in.ms_max_primitives, 1)) + ");\n";
-    h += "  if (am_flat < " + num(std::max<uint32_t>(in.ms_max_primitives, 1)) + "u) am_tris[am_flat] = uint3(0u, 0u, 0u);\n";
+    h += "void main(uint3 am_gid : SV_GroupID, uint am_flat : SV_GroupIndex, out vertices AmMeshVert am_verts[" + num(max_vertices) +
+         "], out indices uint3 am_tris[" + num(max_primitives) + "]) {\n";
+    h += "  SetMeshOutputCounts(" + num(max_vertices) + ", " + num(max_primitives) + ");\n";
+    h += "  if (am_flat < " + num(max_primitives) + "u) am_tris[am_flat] = uint3(0u, 0u, 0u);\n";
   }
   // Where the pieces of the text end, for split mode (which puts them together per part).
   const size_t at_head = h.size();

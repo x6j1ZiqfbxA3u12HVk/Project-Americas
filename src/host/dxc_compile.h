@@ -32,4 +32,9 @@ CompileResult optimize_dxil(const std::vector<uint8_t>& module, const std::vecto
 // Whether a compiler was found (probe_dxc), and why not.
 bool dxc_available(std::string* why = nullptr);
 
+// The hash a DXIL container carries at bytes 4-19, which D3D12 checks (over the bytes from 20 on):
+// MD5's rounds, with a last block of its own (the bit count first, twice the length plus one
+// last). Writing it signs a container the validator did not.
+void sign_dxil_container(std::vector<uint8_t>& container);
+
 }  // namespace am::host

@@ -187,7 +187,13 @@ bool run_op(QueueOp& op) {
         }
         if (held ? list_work_waits_ready(*op.works[ready]) : list_waits_ready(op.lists[ready])) continue;
         if (!op.held_since) op.held_since = now;
-        if (ready > 0 || now - op.held_since < 2000) break;
+        // AMERICAS_LIST_WAIT_MS (diagnosis): how long a list's unmet wait holds its queue before it
+        // is let go (2000 ms; the console's waits hold as long as it takes).
+        static const uint64_t let_go_ms = [] {
+          char text[16] = {};
+          return GetEnvironmentVariableA("AMERICAS_LIST_WAIT_MS", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 2000ull;
+        }();
+        if (ready > 0 || now - op.held_since < let_go_ms) break;
         if (held) {
           let_go_list_work_waits(*op.works[ready]);  // the head list, held 2 s
         } else {
