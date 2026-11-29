@@ -1430,7 +1430,10 @@ bool value_met(uint32_t comparison, uint64_t value, uint64_t reference) {
 }
 
 // A list's waits hold its submission (the host queue cannot wait for memory): the values come
-// from earlier lists' writes or from the CPU. A wait not met in 2 s is let go, and said.
+// from earlier lists' writes or from the CPU. A wait not met in 2 s is let go, and said (and
+// counted in the frame log: on the console only the waiting queue waits, so a value another
+// queue's later list writes stalls our submitting thread instead).
+std::atomic<uint64_t> g_waits_let_go{0};
 void wait_for_values(const Recording& r) {
   for (const Command& c : r.commands) {
     if (c.op != kWaitValue32 && c.op != kWaitValue64) continue;
@@ -1445,6 +1448,7 @@ void wait_for_values(const Recording& r) {
       met = value_met(comparison, read_value(address, bytes), reference);
     }
     if (!met) {
+      ++g_waits_let_go;
       static std::atomic<int> logged{0};
       if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
         std::string last = "never written by a list of ours";
@@ -1864,11 +1868,11 @@ void frame_present() {
              std::to_string(f.counts[op]);
     }
     logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu (split %llu), "
-         "waiting %llu",
+         "waiting %llu; list waits let go %llu",
          static_cast<unsigned long long>(f.frame), f.lists, f.commands, ops.c_str(),
          static_cast<unsigned long long>(g_draws_run.load()), static_cast<unsigned long long>(g_draws_skipped.load()),
          static_cast<unsigned long long>(g_dispatches_run.load()), static_cast<unsigned long long>(g_split_dispatches.load()),
-         static_cast<unsigned long long>(g_dispatches_skipped.load()));
+         static_cast<unsigned long long>(g_dispatches_skipped.load()), static_cast<unsigned long long>(g_waits_let_go.load()));
     log_memory(f.frame);
     save_pipeline_cache();  // what this run compiled, for the next one
     logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), pipeline_cache_counts().c_str());
