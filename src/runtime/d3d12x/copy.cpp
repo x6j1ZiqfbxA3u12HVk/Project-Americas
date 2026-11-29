@@ -12,10 +12,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <vector>
 
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/d3d12x.h"
+#include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/layout.h"
 #include "runtime/log.h"
@@ -25,19 +27,63 @@ namespace {
 
 std::atomic<uint64_t> g_copies_done{0}, g_copies_skipped{0};
 
-bool move_bytes(uint64_t to, uint64_t from, uint64_t size) {
+bool guarded_move(void* to, const void* from, size_t size) {
   __try {
-    std::memmove(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), static_cast<size_t>(size));
+    std::memmove(to, from, size);
     return true;
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     return false;
   }
 }
 
+// A copy as the GPU makes it: title memory as the GPU sees it, through its own page mappings
+// (queue slot 31: where the game maps streamed pages into its tiled heaps the CPU's view of the
+// address shows other pages, or none). Without such mappings the addresses themselves.
+uint64_t g_last_failed_to = 0, g_last_failed_from = 0;
+bool move_bytes(uint64_t to, uint64_t from, uint64_t size) {
+  if (!size) return true;
+  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+  for (uint64_t at = 0; at < size;) {
+    uint64_t run = 0;
+    const void* source = gpu_bytes_at(from + at, &run);
+    const uint64_t n = std::min(size - at, std::max<uint64_t>(run, 1));
+    if (!source || !guarded_move(bytes.data() + at, source, static_cast<size_t>(n))) {
+      g_last_failed_from = from + at;
+      g_last_failed_to = 0;
+      return false;
+    }
+    at += n;
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  if (!gpu_write_ranges(to, size, ranges)) {
+    g_last_failed_to = to;
+    g_last_failed_from = 0;
+    return false;
+  }
+  uint64_t done = 0;
+  for (const auto& [first, end] : ranges) {
+    if (done + (end - first) > size || !guarded_move(reinterpret_cast<void*>(first), bytes.data() + done, static_cast<size_t>(end - first))) {
+      g_last_failed_to = first;
+      g_last_failed_from = 0;
+      return false;
+    }
+    done += end - first;
+  }
+  return done == size;
+}
+
 void skipped(const char* why) {
   ++g_copies_skipped;
   static std::atomic<int> told{0};
-  if (told.fetch_add(1, std::memory_order_relaxed) < 16) logf("gpu: a copy not done: %s", why);
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    if (g_last_failed_from || g_last_failed_to) {
+      logf("gpu: a copy not done: %s (%s 0x%llx)", why, g_last_failed_from ? "reading" : "writing",
+           static_cast<unsigned long long>(g_last_failed_from ? g_last_failed_from : g_last_failed_to));
+    } else {
+      logf("gpu: a copy not done: %s", why);
+    }
+  }
+  g_last_failed_from = g_last_failed_to = 0;
 }
 
 // One side of a region copy: where element (x, y) of depth slice z is.
