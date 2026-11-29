@@ -124,6 +124,11 @@ struct Ctx {
   std::set<uint32_t> per_vertex_attrs;
   // The pixel shader exports depth (MRTZ): AmOut gains SV_Depth.
   bool depth_export = false;
+  // Mesh: the components of each declared output some export writes (bit k: channel k). The
+  // others get 0 where the position is exported: the console's pixel shader reads its parameter
+  // cache whatever the mesh program wrote, but D3D12 refuses to link a pipeline whose pixel
+  // shader reads an output the mesh program never writes.
+  std::vector<uint8_t> mesh_written;
   bool uses_lod = false;     // image_get_lod: the level-of-detail helpers
   bool uses_typed = false;   // typed buffer loads: kTypedHelpers (only then, so other programs' source stays the same)
   // The V#s (first SGPR) buffer_load_format reads: their base, range and format parameters are
@@ -1652,7 +1657,18 @@ const std::unordered_map<std::string, Handler>& table() {
                  "uint3(x & 0x3FFu, (x >> 10) & 0x3FFu, (x >> 20) & 0x3FFu)); }");
           return true;
         }
-        if (tgt == 12) field = "am_verts[am_flat].pos";
+        if (tgt == 12) {
+          field = "am_verts[am_flat].pos";
+          std::string zeros;
+          for (size_t o = 0; o < c.input->outputs.size() && o < c.mesh_written.size(); ++o) {
+            const bool narrow = 1 + c.input->outputs.size() > kMeshFloat4Rows;
+            const uint32_t width = narrow ? std::min<uint32_t>(c.input->outputs[o].components, 4) : 4;
+            for (uint32_t k = 0; k < width; ++k) {
+              if (!((c.mesh_written[o] >> k) & 1u)) zeros += " am_verts[am_flat].o" + num(static_cast<uint32_t>(o)) + "." + kChan[k] + " = 0.0f;";
+            }
+          }
+          if (!zeros.empty()) c.line("if (AM_ACT != 0u) {" + zeros + " }");
+        }
         else if (tgt >= 32 && tgt < 64 && tgt - 32 < c.input->outputs.size()) field = "am_verts[am_flat].o" + num(tgt - 32);
         else if (tgt == 9 || (tgt >= 13 && tgt < 16) || tgt >= 32) return true;  // null, other positions, unused params
         else return c.fail("mesh exp to target " + num(tgt));
@@ -4684,6 +4700,17 @@ Translation translate(const TranslateInput& in, Binding binding) {
   }
   Ctx c;
   c.input = &in;
+  if (mesh) {
+    // The output components the program's exports write (Ctx::mesh_written).
+    c.mesh_written.assign(in.outputs.size(), 0);
+    for (const uint32_t at : scan.starts) {
+      rd::Instruction insn;
+      if (rd::decode(in.code, at, insn) != rd::DecodeStatus::Ok || !insn.info || std::string_view(insn.info->name) != "exp") continue;
+      const uint32_t tgt = insn.field(Field::TGT), en = insn.field(Field::EN), compr = insn.field(Field::COMPR);
+      if (tgt < 32 || tgt - 32 >= in.outputs.size()) continue;
+      c.mesh_written[tgt - 32] |= static_cast<uint8_t>((en & 0xF) | (compr ? 0x3 : 0));
+    }
+  }
   c.wave64 = !in.wave32;
   // Lanes as threads, unless a register holds a mask on one path and a number on another. The
   // SGPRs the program starts with: user data (and a compute shader's group ids) are numbers,
