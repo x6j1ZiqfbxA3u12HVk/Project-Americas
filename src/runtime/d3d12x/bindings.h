@@ -72,6 +72,8 @@ void bindings_submitted(uint64_t fence_value, const void* list);
 // The table (root UAV u0 of translated programs; made on first use) and the shader-visible
 // sampler heap.
 D3D12_GPU_VIRTUAL_ADDRESS bindings_table();
+// How many samplers the table has (for tests: a sampler shaders queued as a miss is added).
+size_t bindings_sampler_count();
 ID3D12DescriptorHeap* sampler_heap();
 
 // An RDNA 2 image descriptor's GPU format for a DXGI format (0 when we have none).

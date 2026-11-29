@@ -2784,3 +2784,56 @@ run; the PC was in use):
   current build, the runtime replaces an older one at start), and the leak noted while reading:
   copies of render targets in another format (`target_copies`) and their table entries are never
   dropped when the target goes.
+
+### The first world run after it (22:46, `logs\run-1129-2246-debug-hung-after-table-fix.txt`)
+
+* The menus and the load ran through (73,000+ storage requests, no list wait let go), and the
+  device was lost again at the world's first frames: DEVICE_HUNG with a page fault at GPU
+  `0x1a5dc2000`, again in an indirect dispatch (`605 marker`, `-> 606 ExecuteIndirect`), again no
+  allocation there, live or freed. So the table ordering was real but not this fault.
+* The marker's text did not show (DRED keeps no context for SetMarker here), and with the debug
+  layer on the by-address names did not match DRED's list addresses either: for naming, run with
+  DRED alone (`tools\game-run-world-dred.cmd`), as the earlier runs that named `786280d5…` did.
+* Window GPU addresses this run: pool `0x20d380000` (1 GiB), `0xd80200000` at `0x36fb94000`,
+  `0xdc9600000` at `0x3b8f94000`; the fault lies below all of them (an early host allocation's
+  range, or none).
+* **Found in the code (d892c84):** `bind_texture_view` wrote a 2D-type T# for every view, cube and
+  3D views included, and bound none of those; the shader's miss then made a 2D texture from the
+  T# (`add_from_descriptor` takes type 9), and a cube instruction read that 2D view as a
+  TextureCube: undefined, it can address faces past a one-face texture, which is a fault at an
+  address no allocation covers. `786280d5…` samples a cube, stores to a cube and samples a 3D
+  texture. Cube views now carry T# type 11 and 3D views 10: never bound, never made from title
+  memory, shaders read zeros there (cube maps and 3D textures are still to do: a host texture of
+  six faces or slices, the T#'s depth, uploads per slice). Test
+  `d3d12x_cube_and_3d_views_keep_their_type`.
+* Also fixed: copies of render targets in another format and their table entries now go with the
+  target; a view slot is given back when the host takes no view of it.
+* After the loss the debug layer reported ExecuteIndirect draws with no primitive topology set
+  (id 219, ~200 times). All came after the loss; worth a look if they show before one.
+* The title's crash reporter tried `submit.backtrace.io` once the device was gone: refused
+  (offline), as it must be.
+
+### The second world run (23:05, DRED only, `logs\run-1129-2318-dred-hung-786280d5.txt`)
+
+* Faster load (80,000 requests before the world, no list wait let go), and the same loss: page
+  fault at GPU `0x164108000`, in `-> 606 ExecuteIndirect: type 2, DeserializeComputePipelineStateX
+  blocks d870631beb10cce7: 03fe9de7032ecef0`. Those code words are the marker's words 2-3 byte by
+  byte reversed: the program is **`786280d5e79dfe03…` again**, as in every loss since 19:45. DRED
+  lists no allocation at the address, live or freed.
+* The cube/3D fix did not help it: its body (not the shared helpers in its preamble) uses only 2D
+  samples (32), gathers (40), loads (16), stores (9), one 1D sample (2) and title-memory loads. All of
+  those are bounds-checked (heap views, raw windows); the only unchecked access is the binding
+  table's root UAV, read where its own header says. So a view of something no longer there (a
+  descriptor whose resource is gone or not yet mapped) is still the best guess; the other projects
+  saw losses inside a texture made and shown a tenth of a second before (in their design the lists
+  on the GPU read a slot by index while it was rewritten; ours reads slots through a table uploaded
+  ahead of each submission, which should rule that out if submissions do not overlap on the GPU).
+* Two fault addresses share their low bits: `0x128108000` and `0x164108000`, both `0x108000` past a
+  64 MiB boundary. Worth keeping in mind (a resource of about 1 MiB read 32 KiB past its end?).
+* **New tool: GPU-based validation for chosen programs.** `AMERICAS_D3D12_GBV=<marker prefixes>`
+  (or `all`) turns on the debug layer with D3D12's GPU-based validation, patching nothing by
+  default; a list that dispatches a named program is validated (`gbv_validate_list`). A bad access is
+  reported in the log as `GPU-BASED VALIDATION: ...` and skipped, so the device may live. Checked by
+  `d3d12x_gpu_validation_sees_a_view_of_another_kind` (runs only with `AMERICAS_D3D12_GBV=all`): it
+  reports a heap index past the end; it lets a 2D view read as a 2D array pass.
+  `tools\game-run-world-gbv.cmd` runs the world with it for `786280d5e79dfe03`.

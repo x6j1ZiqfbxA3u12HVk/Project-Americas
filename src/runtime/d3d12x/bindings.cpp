@@ -645,6 +645,7 @@ struct Bindings {
     if (FAILED(list->Close())) {
       u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
       table_dirty = true;
+      if (readback_state == Readback::recorded && readback_list == list) readback_state = Readback::idle;
       return nullptr;
     }
     return list;
@@ -671,13 +672,17 @@ struct Bindings {
   }
 
   // The table's upkeep, recorded into `list` (the upkeep ahead of a submission; tests call it on
-  // their own lists): the table when it changed (one version more), else the misses' readback.
+  // their own lists): the misses' readback, then the table when it changed (one version more).
+  // The readback comes first, whether or not the table changes: there is one upkeep a submission
+  // and the table changes at nearly every one while the game loads, so read only when it did not,
+  // the misses were never read and the textures shaders asked for (the UI's text) never made.
   void flush(ID3D12GraphicsCommandList* list) {
     if (!usable) return;
     // Freed once the GPU has run the lists that read them.
     reclaim();
     recording = list;
     take_misses();
+    if (table && misses_capacity && readback_state == Readback::idle) read_misses(list, !table_dirty);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     if (table_dirty) {
@@ -721,10 +726,14 @@ struct Bindings {
       retired.push_back({kPending, recording, std::move(up), up_bytes});
       version_uploads.push_back({++table_version, kPending, recording});
       table_dirty = false;
-      return;  // a fresh table has no misses to read
     }
-    if (!table || readback_state != Readback::idle) return;
-    // The misses so far go to the readback buffer; the count starts again at 0.
+  }
+
+  // The misses the GPU queued so far go to the readback buffer; with `reset`, the count starts
+  // again at 0 (a table upload after it starts it again anyway).
+  void read_misses(ID3D12GraphicsCommandList* list, bool reset) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     const uint64_t miss_bytes = uint64_t{misses_capacity} * 48;
     if (!readback) readback = buffer(32 + miss_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
     if (!readback) return;
@@ -742,11 +751,15 @@ struct Bindings {
     list->ResourceBarrier(1, &b);
     list->CopyBufferRegion(readback.Get(), 0, table.Get(), 0, 32);
     list->CopyBufferRegion(readback.Get(), 32, table.Get(), misses_at, miss_bytes);
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    list->ResourceBarrier(1, &b);
-    list->CopyBufferRegion(table.Get(), 24, header_upload.Get(), 0, 4);
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    if (reset) {
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+      list->ResourceBarrier(1, &b);
+      list->CopyBufferRegion(table.Get(), 24, header_upload.Get(), 0, 4);
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    } else {
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     list->ResourceBarrier(1, &b);
     readback_state = Readback::recorded;
@@ -1237,6 +1250,11 @@ D3D12_GPU_VIRTUAL_ADDRESS bindings_table() {
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
   return b && b->ensure_table(0) ? b->table->GetGPUVirtualAddress() : 0;
+}
+
+size_t bindings_sampler_count() {
+  std::lock_guard g(bindings().lock);
+  return bindings().sampler_bindings.size();
 }
 
 ID3D12DescriptorHeap* sampler_heap() {

@@ -46,6 +46,12 @@ HostGpu* host_gpu();
 // AMERICAS_D3D12_DRED: D3D12's device-removed data (breadcrumbs, page faults) is kept, and
 // written to the log when the device is lost.
 bool dred_enabled();
+// AMERICAS_D3D12_GBV: D3D12's GPU-based validation (with the debug layer), "all" or a comma list
+// of program marker prefixes whose lists are validated (gbv_program_wanted, gbv_validate_list):
+// each descriptor access of theirs is checked and a bad one skipped and reported in the log.
+const std::string& gbv_programs();
+bool gbv_program_wanted(const std::string& marker);
+void gbv_validate_list(ID3D12GraphicsCommandList* list);
 void report_device_removed(ID3D12Device* device);
 // Names the `nth` dispatch recorded in a host command list (set by the D3D12.X layer), for the
 // device-lost report.

@@ -822,6 +822,14 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       return;
     }
   }
+  // AMERICAS_D3D12_GBV=<marker prefix>,...: the list running such a program is validated on the GPU.
+  if (!present::gbv_programs().empty() && present::gbv_program_wanted(compute_marker_of(h.pipeline))) {
+    present::gbv_validate_list(list);
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: GPU-based validation for a list running %s", compute_marker_of(h.pipeline).substr(0, 16).c_str());
+    }
+  }
   const void* rs_object = nullptr;
   // AMERICAS_PIPELINE_WAIT_MS: how long dispatches of one pipeline wait for it in all (5 s).
   static const uint32_t wait_ms = [] {

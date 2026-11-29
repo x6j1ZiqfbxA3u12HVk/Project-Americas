@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <vector>
 
@@ -47,6 +48,16 @@ void* make_device() {
   void* device = nullptr;
   create_device(nullptr, params, nullptr, &device);
   return device;
+}
+
+// Runs a test list holding the tables' upkeep (flush_page_table, flush_bindings) and waits,
+// telling the bindings and the page table it was submitted, as the runtime's upkeep does.
+void run_flushed(am::rt::present::HostGpu* gpu, ID3D12GraphicsCommandList* list) {
+  ID3D12CommandList* lists[] = {list};
+  const uint64_t done = gpu->submit(1, lists);
+  bindings_submitted(done, list);
+  page_table_submitted(done, list);
+  gpu->wait(done);
 }
 
 const GUID kIDXGIDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
@@ -799,8 +810,7 @@ TEST_CASE(d3d12x_translated_program_uses_title_memory_in_place) {
   list->SetComputeRoot32BitConstants(0, kUserDataConstants, user, 0);
   list->Dispatch(1, 1, 1);
   list->Close();
-  ID3D12CommandList* lists[] = {list.Get()};
-  gpu->wait(gpu->submit(1, lists));
+  run_flushed(gpu, list.Get());
   CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
   CHECK(mem[0x40] == 42);  // 40 + 2, written by the GPU into the title's own pages
   VirtualFree(mem, 0, MEM_RELEASE);
@@ -958,8 +968,7 @@ TEST_CASE(d3d12x_indirect_arguments_copied_on_the_gpu) {
   list->ResourceBarrier(1, &t);
   list->CopyBufferRegion(back.Get(), 0, args.Get(), 0, 4096);
   list->Close();
-  ID3D12CommandList* lists[] = {list.Get()};
-  gpu->wait(gpu->submit(1, lists));
+  run_flushed(gpu, list.Get());
   CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
   uint32_t* out = nullptr;
   CHECK(SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(&out))));
@@ -1039,8 +1048,7 @@ TEST_CASE(d3d12x_indirect_records_the_title_left_unfilled_run_empty) {
   list->ResourceBarrier(1, &to_copy);
   list->CopyBufferRegion(back.Get(), 0, args.Get(), 0, 4096);
   list->Close();
-  ID3D12CommandList* lists[] = {list.Get()};
-  gpu->wait(gpu->submit(1, lists));
+  run_flushed(gpu, list.Get());
   CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
   uint32_t* out = nullptr;
   CHECK(SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(&out))));
@@ -1082,8 +1090,7 @@ TEST_CASE(d3d12x_memory_copies_run_on_the_gpu_in_order) {
   CHECK(record_memory_copy(list.Get(), bindings_table(), base + 4002, base + 1001, 37, false, 0));  // what the first wrote
   CHECK(record_memory_copy(list.Get(), bindings_table(), base + 8002, 0, 12, true, 0xAABBCCDDu));    // the pattern from +8002
   list->Close();
-  ID3D12CommandList* lists[] = {list.Get()};
-  gpu->wait(gpu->submit(1, lists));
+  run_flushed(gpu, list.Get());
   CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
   std::vector<uint8_t> want = before;
   std::memmove(want.data() + 1001, before.data() + 3, 37);
@@ -1180,6 +1187,159 @@ TEST_CASE(d3d12x_cube_and_3d_views_keep_their_type) {
   CHECK((volume[3] >> 28) != 9u);
   VirtualFree(mem, 0, MEM_RELEASE);
 }
+// What shaders queue as misses (a T# or S# the table lacks) is read back and added even when the
+// table changes at every upkeep, as it does while the game loads. (Read only when it had not
+// changed, the misses were never read with one upkeep a submission: the UI's text went missing.)
+TEST_CASE(d3d12x_misses_are_read_while_the_table_changes) {
+  using namespace am;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  std::string why;
+  if (!gpu || !host::dxc_available(&why)) return;
+  auto* mem = static_cast<uint8_t*>(rt::mem::allocate_title_range(1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  // Each new 2D texture view changes the table.
+  uint32_t next_texture = 0;
+  const auto change_table = [&] {
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = 16;
+    d.Height = 16;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.Format = d.Format;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    uint32_t words[8] = {};
+    bind_texture_view(d, v, reinterpret_cast<uint64_t>(mem) + 65536ull * next_texture++, words);
+  };
+  // Records the table's upkeep (and `then`) into a list of its own, runs it, and waits.
+  const auto upkeep = [&](ID3D12PipelineState* pso, const std::function<void(ID3D12GraphicsCommandList*)>& then) {
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+    gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), pso, IID_PPV_ARGS(&list));
+    flush_bindings(list.Get());
+    if (then) then(list.Get());
+    list->Close();
+    ID3D12CommandList* lists[] = {list.Get()};
+    const uint64_t done = gpu->submit(1, lists);
+    bindings_submitted(done, list.Get());
+    gpu->wait(done);
+  };
+  const char* hlsl = R"(
+RWByteAddressBuffer am_bindings : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+  uint n;
+  am_bindings.InterlockedAdd(24u, 1u, n);
+  if (n >= am_bindings.Load(20u)) return;
+  uint at = am_bindings.Load(16u) + n * 48u;
+  am_bindings.Store4(at, uint4(2u, 0u, 0u, 0u));              // a sampler
+  am_bindings.Store4(at + 16u, uint4(0x7A5u, 0u, 0u, 0u));    // its S#
+  am_bindings.Store4(at + 32u, uint4(0u, 0u, 0u, 0u));
+}
+)";
+  const host::CompileResult c = host::compile_hlsl(hlsl, "main", "cs_6_6");
+  CHECK(c.ok);
+  if (!c.ok) return;
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+  pd.pRootSignature = translated_root_signature();
+  pd.CS = {c.dxil.data(), c.dxil.size()};
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+  CHECK(SUCCEEDED(gpu->device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso))));
+  const size_t samplers = bindings_sampler_count();
+  change_table();
+  upkeep(pso.Get(), [&](ID3D12GraphicsCommandList* list) {  // the table, then a shader queues a miss
+    list->SetComputeRootSignature(translated_root_signature());
+    list->SetComputeRootUnorderedAccessView(1, bindings_table());
+    list->Dispatch(1, 1, 1);
+  });
+  for (int k = 0; k < 3; ++k) {  // the table changes at every upkeep
+    change_table();
+    upkeep(nullptr, nullptr);
+  }
+  CHECK(bindings_sampler_count() == samplers + 1);
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
+// Not a test without AMERICAS_D3D12_GBV=all: what D3D12's GPU-based validation sees of a shader
+// indexing the descriptor heap (SM 6.6) as translated programs do. On the development PC it
+// reports an index past the heap's end (and skips the read: the device lives), and lets a 2D view
+// read as a Texture2DArray pass. Its report is in the log.
+TEST_CASE(d3d12x_gpu_validation_sees_a_view_of_another_kind) {
+  using namespace am;
+  if (rt::present::gbv_programs() != "all") return;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  std::string why;
+  if (!gpu || !host::dxc_available(&why)) return;
+  const char* hlsl = R"(
+cbuffer am_args : register(b0) { uint4 am_user[5]; };
+RWByteAddressBuffer am_out : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+  Texture2DArray<float4> t = ResourceDescriptorHeap[am_user[0].x];
+  am_out.Store(0, asuint(t.Load(int4(0, 0, 3, 0)).x));
+  Texture2D<float4> past = ResourceDescriptorHeap[am_user[0].y];  // past the heap's end
+  am_out.Store(4, asuint(past.Load(int3(0, 0, 0)).x));
+}
+)";
+  const host::CompileResult c = host::compile_hlsl(hlsl, "main", "cs_6_6");
+  CHECK(c.ok);
+  if (!c.ok) return;
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+  pd.pRootSignature = translated_root_signature();
+  pd.CS = {c.dxil.data(), c.dxil.size()};
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+  CHECK(SUCCEEDED(gpu->device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso))));
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC td{};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = 16;
+  td.Height = 16;
+  td.DepthOrArraySize = 1;
+  td.MipLevels = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  Microsoft::WRL::ComPtr<ID3D12Resource> texture, out;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture))));
+  D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out))));
+  D3D12_CPU_DESCRIPTOR_HANDLE at{};
+  const uint32_t slot = allocate_view_slot(&at);
+  CHECK(slot != 0);
+  D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+  sv.Format = td.Format;
+  sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sv.Texture2D.MipLevels = 1;
+  gpu->device->CreateShaderResourceView(texture.Get(), &sv, at);
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+  gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), pso.Get(), IID_PPV_ARGS(&list));
+  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+  list->SetDescriptorHeaps(2, heaps);
+  list->SetComputeRootSignature(translated_root_signature());
+  list->SetComputeRootUnorderedAccessView(1, out->GetGPUVirtualAddress());
+  uint32_t user[kUserDataConstants] = {slot, 1u << 20};
+  list->SetComputeRoot32BitConstants(0, kUserDataConstants, user, 0);
+  list->Dispatch(1, 1, 1);
+  list->Close();
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  gpu->wait(gpu->submit(0, nullptr));  // the debug layer reports what it found at a later queue call
+  Sleep(500);
+  gpu->wait(gpu->submit(0, nullptr));
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  std::printf("    GPU-based validation's report, if any, is in the log\n");
+  release_view_slot(slot);
+}
+
 // A copy from a texture the GPU writes into title memory, as the console's GPU texture
 // compression does it (128-bit texels, one a block, copied into the compressed texture's memory):
 // a region of the texture's elements lands at the destination's rows, nothing around them.
@@ -1246,8 +1406,7 @@ TEST_CASE(d3d12x_texel_copy_from_a_gpu_texture_on_the_gpu) {
   t.notify_at = base + 1024, t.notify_bytes = 4096;
   CHECK(record_texel_copy(list.Get(), bindings_table(), t));
   list->Close();
-  ID3D12CommandList* lists[] = {list.Get()};
-  gpu->wait(gpu->submit(1, lists));
+  run_flushed(gpu, list.Get());
   CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
   int wrong = 0;
   for (uint32_t i = 0; i < 16384; ++i) {

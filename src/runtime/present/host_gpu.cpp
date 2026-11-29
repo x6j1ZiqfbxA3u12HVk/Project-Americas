@@ -34,6 +34,35 @@ bool dred_enabled() {
   return on;
 }
 
+const std::string& gbv_programs() {
+  static const std::string programs = [] {
+    char text[1024] = {};
+    const DWORD n = GetEnvironmentVariableA("AMERICAS_D3D12_GBV", text, sizeof text);
+    return n && n < sizeof text ? std::string(text, n) : std::string();
+  }();
+  return programs;
+}
+
+bool gbv_program_wanted(const std::string& marker) {
+  const std::string& p = gbv_programs();
+  if (p.empty() || p == "all") return false;  // none, or every list already
+  for (size_t at = 0; at < p.size();) {
+    size_t end = p.find(',', at);
+    if (end == std::string::npos) end = p.size();
+    const std::string prefix = p.substr(at, end - at);
+    if (!prefix.empty() && marker.compare(0, prefix.size(), prefix) == 0) return true;
+    at = end + 1;
+  }
+  return false;
+}
+
+void gbv_validate_list(ID3D12GraphicsCommandList* list) {
+  ComPtr<ID3D12DebugCommandList1> d;
+  if (!list || FAILED(list->QueryInterface(IID_PPV_ARGS(&d)))) return;
+  D3D12_DEBUG_COMMAND_LIST_GPU_BASED_VALIDATION_SETTINGS s{D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_GUARDED_VALIDATION};
+  d->SetDebugParameter(D3D12_DEBUG_COMMAND_LIST_PARAMETER_GPU_BASED_VALIDATION_SETTINGS, &s, sizeof s);
+}
+
 namespace {
 
 const char* breadcrumb_name(D3D12_AUTO_BREADCRUMB_OP op) {
@@ -165,11 +194,17 @@ HostGpu* make() {
       logf("gpu: DRED on (breadcrumbs, page faults)");
     }
   }
-  const bool debug = GetEnvironmentVariableA("AMERICAS_D3D12_DEBUG", nullptr, 0) != 0;
+  const bool gbv = !gbv_programs().empty();
+  const bool debug = gbv || GetEnvironmentVariableA("AMERICAS_D3D12_DEBUG", nullptr, 0) != 0;
   if (debug) {
     ComPtr<ID3D12Debug> d;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&d)))) d->EnableDebugLayer();
-    else logf("gpu: no D3D12 debug layer (install Windows' Graphics Tools)");
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&d)))) {
+      d->EnableDebugLayer();
+      ComPtr<ID3D12Debug1> d1;
+      if (gbv && SUCCEEDED(d.As(&d1))) d1->SetEnableGPUBasedValidation(TRUE);
+    } else {
+      logf("gpu: no D3D12 debug layer (install Windows' Graphics Tools)");
+    }
   }
   auto* g = new HostGpu;
   if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&g->factory)))) {
@@ -191,6 +226,23 @@ HostGpu* make() {
     if (SUCCEEDED(g->device.As(&q)) &&
         SUCCEEDED(q->RegisterMessageCallback(&on_debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie))) {
       logf("gpu: D3D12 debug layer on; its messages follow in this log");
+    }
+  }
+  if (gbv) {
+    // GPU-based validation patches shaders to check each descriptor access (kind, state, a
+    // destroyed resource) and skips the bad ones. For all programs it costs every pipeline a
+    // second compile, so by default none is patched and only lists that run the named programs
+    // are (gbv_list_wanted).
+    ComPtr<ID3D12DebugDevice1> dd;
+    D3D12_DEBUG_DEVICE_GPU_BASED_VALIDATION_SETTINGS s{};
+    s.MaxMessagesPerCommandList = 64;
+    s.DefaultShaderPatchMode = gbv_programs() == "all" ? D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_GUARDED_VALIDATION
+                                                       : D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_NONE;
+    s.PipelineStateCreateFlags = D3D12_GPU_BASED_VALIDATION_PIPELINE_STATE_CREATE_FLAG_NONE;
+    if (SUCCEEDED(g->device.As(&dd)) && SUCCEEDED(dd->SetDebugParameter(D3D12_DEBUG_DEVICE_PARAMETER_GPU_BASED_VALIDATION_SETTINGS, &s, sizeof s))) {
+      logf("gpu: GPU-based validation on (%s)", gbv_programs().c_str());
+    } else {
+      logf("gpu: GPU-based validation asked for, not available");
     }
   }
   D3D12_COMMAND_QUEUE_DESC qd{};
