@@ -2283,6 +2283,14 @@ form, as several compute programs. The runtime runs them in order, round after r
     80,000.
   - Not checked: whether 24ea's results are right (nothing on screen yet tells), and its GPU
     time.
+* **Diagnostics added after it:**
+  - GPU time: each split dispatch's readback slot also gets timestamps at its start and end.
+    The first 16 dispatches (then every 1,000th) log `a split dispatch took N ms on the GPU`.
+  - Mesh pipelines D3D12 refuses: the log line now names the programs. Then
+    `AMERICAS_D3D12_DEBUG=1 AM_PIPELINE_MS=<rt6\ms.dxil> AM_PIPELINE_PS=<rt6\ps.dxil>
+    am_tests d3d12x_mesh_pipeline_from_files` makes the pipeline as the runtime does, and the
+    debug layer gives the reason (suspected: pixel inputs declared float4 where the mesh program
+    narrowed its outputs).
 * Tests: `AM_SPLIT=<n> am_tests translate_` runs every translator test split (2, 4, 1000 → up to
   15 parts), with predicated rounds as the runtime does them. All 29 pass.
   `AM_DXIL_LLVM_PASSES` now also applies to `dxil_compile_file` (hand-edited HLSL experiments).

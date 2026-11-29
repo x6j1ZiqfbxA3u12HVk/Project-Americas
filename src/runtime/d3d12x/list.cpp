@@ -463,18 +463,68 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from,
 }
 
 // The rounds split dispatches used, read back once the GPU has run them: each dispatch copies
-// its round flags to a slot of a buffer the CPU reads; a slot is read when it is used again
-// (16 dispatches on), or at the next dispatch half a second on, and its program's round budget
-// follows: twice the rounds it used (at least 8), all 256 again when it used every round it had
-// (threads may have been left unfinished, and are said).
+// its round flags to a slot of a buffer the CPU reads, with GPU timestamps at its start and
+// end; a slot is read when it is used again (16 dispatches on), or at the next dispatch half a
+// second on, and its program's round budget follows: twice the rounds it used (at least 8), all
+// 256 again when it used every round it had (threads may have been left unfinished, and are
+// said). The first dispatches' GPU times are logged.
 struct SplitSlot {
   const HostSplit* program = nullptr;
   uint32_t budget = 0;
   uint64_t at = 0;  // when recorded (ticks); 0: free
 };
+constexpr uint32_t kSplitSlots = 16;
+constexpr uint64_t kSplitSlotBytes = shader::Translation::kSplitFlagsBytes + 256;  // flags, then two timestamps
 
-void read_split_slot(SplitSlot& slot, const uint8_t* flags) {
+struct SplitReadback {
+  std::mutex lock;
+  Microsoft::WRL::ComPtr<ID3D12Resource> back;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
+  const uint8_t* mapped = nullptr;
+  uint64_t frequency = 0;
+  SplitSlot slots[kSplitSlots];
+  uint32_t next = 0;
+};
+
+SplitReadback& split_readback() {
+  static SplitReadback* const r = [] {
+    auto* x = new SplitReadback;
+    present::HostGpu* gpu = present::host_gpu();
+    if (!gpu) return x;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = kSplitSlotBytes * kSplitSlots;
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&x->back)))) {
+      void* q = nullptr;
+      if (SUCCEEDED(x->back->Map(0, nullptr, &q))) x->mapped = static_cast<const uint8_t*>(q);
+    }
+    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2 * kSplitSlots, 0};
+    if (FAILED(gpu->device->CreateQueryHeap(&qd, IID_PPV_ARGS(&x->queries)))) x->queries.Reset();
+    UINT64 f = 0;
+    if (gpu->queue && SUCCEEDED(gpu->queue->GetTimestampFrequency(&f))) x->frequency = f;
+    return x;
+  }();
+  return *r;
+}
+
+void read_split_slot(SplitSlot& slot, const uint8_t* flags, uint64_t frequency) {
   using shader::Translation;
+  if (frequency) {
+    uint64_t t[2] = {};
+    std::memcpy(t, flags + Translation::kSplitFlagsBytes, sizeof t);
+    static std::atomic<int> timed{0};
+    const int n = timed.fetch_add(1, std::memory_order_relaxed);
+    if (t[1] > t[0] && (n < 16 || n % 1000 == 0)) {
+      logf("gpu: a split dispatch took %.2f ms on the GPU (%u rounds recorded)", 1000.0 * static_cast<double>(t[1] - t[0]) / static_cast<double>(frequency),
+           slot.budget);
+    }
+  }
   uint32_t last = 0;
   for (uint32_t r = 1; r < Translation::kSplitMaxRounds; ++r) {
     uint32_t flag = 0;
@@ -527,6 +577,21 @@ void split_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const HostSpli
     ++g_dispatches_skipped;
     return;
   }
+  // Its readback slot (above): earlier slots read, this one's start timestamp.
+  SplitReadback& rb = split_readback();
+  uint32_t slot_index = kSplitSlots;
+  if (rb.mapped) {
+    std::lock_guard g(rb.lock);
+    const uint64_t now = GetTickCount64();
+    for (uint32_t k = 0; k < kSplitSlots; ++k) {
+      if (rb.slots[k].at && now >= rb.slots[k].at + 500) read_split_slot(rb.slots[k], rb.mapped + kSplitSlotBytes * k, rb.frequency);
+    }
+    slot_index = rb.next;
+    rb.next = (rb.next + 1) % kSplitSlots;
+    if (rb.slots[slot_index].at) read_split_slot(rb.slots[slot_index], rb.mapped + kSplitSlotBytes * slot_index, rb.frequency);
+    rb.slots[slot_index] = {};
+  }
+  if (slot_index < kSplitSlots && rb.queries) list->EndQuery(rb.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot_index);
   list->SetComputeRootSignature(root);
   h.compute_bound = false;  // the next program run whole binds its own again
   list->SetComputeRootUnorderedAccessView(1, table);
@@ -562,48 +627,20 @@ void split_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const HostSpli
     const D3D12_RESOURCE_BARRIER back = transition(predicate, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST);
     list->ResourceBarrier(1, &back);
   }
-  // Its flags to a readback slot (above).
-  {
-    constexpr uint32_t kSlots = 16;
-    static std::mutex lock;
-    static Microsoft::WRL::ComPtr<ID3D12Resource> back;
-    static const uint8_t* mapped = nullptr;
-    static SplitSlot slots[kSlots];
-    static uint32_t next_slot = 0;
-    static bool tried = false;
-    std::lock_guard g(lock);
-    if (!tried) {
-      tried = true;
-      D3D12_HEAP_PROPERTIES heap{};
-      heap.Type = D3D12_HEAP_TYPE_READBACK;
-      D3D12_RESOURCE_DESC d{};
-      d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-      d.Width = uint64_t{Translation::kSplitFlagsBytes} * kSlots;
-      d.Height = d.DepthOrArraySize = d.MipLevels = 1;
-      d.SampleDesc.Count = 1;
-      d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-      if (present::HostGpu* gpu = present::host_gpu();
-          gpu && SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                                IID_PPV_ARGS(&back)))) {
-        void* q = nullptr;
-        if (SUCCEEDED(back->Map(0, nullptr, &q))) mapped = static_cast<const uint8_t*>(q);
-      }
+  // Its flags and end timestamp to its readback slot.
+  if (slot_index < kSplitSlots) {
+    const uint64_t base = kSplitSlotBytes * slot_index;
+    if (rb.queries) {
+      list->EndQuery(rb.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot_index + 1);
+      list->ResolveQueryData(rb.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot_index, 2, rb.back.Get(), base + Translation::kSplitFlagsBytes);
     }
-    if (mapped) {
-      const uint64_t now = GetTickCount64();
-      for (uint32_t k = 0; k < kSlots; ++k) {
-        if (slots[k].at && now >= slots[k].at + 500) read_split_slot(slots[k], mapped + size_t{Translation::kSplitFlagsBytes} * k);
-      }
-      SplitSlot& slot = slots[next_slot];
-      if (slot.at) read_split_slot(slot, mapped + size_t{Translation::kSplitFlagsBytes} * next_slot);
-      const D3D12_RESOURCE_BARRIER to_copy = transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      list->ResourceBarrier(1, &to_copy);
-      list->CopyBufferRegion(back.Get(), uint64_t{Translation::kSplitFlagsBytes} * next_slot, scratch, 0, Translation::kSplitFlagsBytes);
-      const D3D12_RESOURCE_BARRIER to_uav = transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      list->ResourceBarrier(1, &to_uav);
-      slot = {&sp, budget, now};
-      next_slot = (next_slot + 1) % kSlots;
-    }
+    const D3D12_RESOURCE_BARRIER to_copy = transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &to_copy);
+    list->CopyBufferRegion(rb.back.Get(), base, scratch, 0, Translation::kSplitFlagsBytes);
+    const D3D12_RESOURCE_BARRIER to_uav = transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1, &to_uav);
+    std::lock_guard g(rb.lock);
+    rb.slots[slot_index] = {&sp, budget, GetTickCount64()};
   }
   ++g_split_dispatches;
   ++g_dispatches_run;

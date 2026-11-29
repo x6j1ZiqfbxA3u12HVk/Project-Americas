@@ -1194,7 +1194,16 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
       hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(&pso));
     }
     static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 32) logf("gpu: host pipeline for a mesh pipeline: %s (0x%08x)", pso ? "made" : "FAILED", static_cast<unsigned>(hr));
+    if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
+      // Its programs, for d3d12x_mesh_pipeline_from_files (which says D3D12's reason).
+      std::string programs;
+      {
+        std::lock_guard g(cp->lock);
+        for (const std::string& m : cp->markers) programs += " " + m;
+      }
+      logf("gpu: host pipeline for a mesh pipeline: %s (0x%08x)%s%s", pso ? "made" : "FAILED", static_cast<unsigned>(hr), pso ? "" : ", programs",
+           pso ? "" : programs.c_str());
+    }
     {
       std::lock_guard g(cp->lock);
       cp->made[job->key] = pso;

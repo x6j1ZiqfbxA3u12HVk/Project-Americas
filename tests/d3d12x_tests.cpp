@@ -758,6 +758,50 @@ TEST_CASE(d3d12x_driver_pipeline_memory) {
 // programs' root signature, its vertex inputs float4s named in AM_PIPELINE_LAYOUT (comma
 // separated semantics, index 0), one R8G8B8A8 target: to reproduce a pipeline the driver's
 // compiler fails on, outside a game run. Without the variables the test does nothing.
+// Not a test: AM_PIPELINE_MS=<ms.dxil> AM_PIPELINE_PS=<ps.dxil> (programs a game run's log names
+// for a mesh pipeline it could not make) makes the mesh pipeline as the runtime does, with one
+// R8G8B8A8 target; with AMERICAS_D3D12_DEBUG=1 the debug layer says why D3D12 refuses it.
+TEST_CASE(d3d12x_mesh_pipeline_from_files) {
+  using namespace am;
+  char ms_path[1024] = {}, ps_path[1024] = {};
+  if (!GetEnvironmentVariableA("AM_PIPELINE_MS", ms_path, sizeof ms_path) || !GetEnvironmentVariableA("AM_PIPELINE_PS", ps_path, sizeof ps_path)) {
+    return;
+  }
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu) return;
+  const auto read = [](const char* p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  const std::vector<uint8_t> ms = read(ms_path), ps = read(ps_path);
+  struct alignas(void*) Root { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE; ID3D12RootSignature* value; };
+  struct alignas(void*) Ms { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS; D3D12_SHADER_BYTECODE value; };
+  struct alignas(void*) Ps { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS; D3D12_SHADER_BYTECODE value; };
+  struct alignas(void*) Raster { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER; D3D12_RASTERIZER_DESC value; };
+  struct alignas(void*) Targets { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS; D3D12_RT_FORMAT_ARRAY value; };
+  struct Stream {
+    Root root;
+    Ms ms;
+    Ps ps;
+    Raster raster;
+    Targets targets;
+  } s{};
+  s.root.value = translated_mesh_root_signature();
+  s.ms.value = {ms.data(), ms.size()};
+  s.ps.value = {ps.data(), ps.size()};
+  s.raster.value = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+  s.targets.value.NumRenderTargets = 1;
+  s.targets.value.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  Microsoft::WRL::ComPtr<ID3D12Device2> device;
+  CHECK(SUCCEEDED(gpu->device.As(&device)));
+  if (!device) return;
+  const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof s, &s};
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+  const HRESULT hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(&pso));
+  std::printf("    mesh pipeline from %s + %s: 0x%08lx\n", ms_path, ps_path, static_cast<unsigned long>(hr));
+  CHECK(SUCCEEDED(hr));
+}
+
 TEST_CASE(d3d12x_graphics_pipeline_from_files) {
   using namespace am;
   char vs_path[1024] = {}, ps_path[1024] = {}, layout_text[512] = {};
