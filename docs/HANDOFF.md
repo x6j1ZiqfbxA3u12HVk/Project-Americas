@@ -2470,3 +2470,9 @@ simpler.
   any time (end americas.exe): what it built stays in the library and the driver's cache.
 * **Next:** one short run to read the frame summary's "lists executed before Close" and whether
   the `0xd8437fe58` wait is met now.
+* **Confirming run (17:39, closed by hand at 85,000 requests, ~5 min):** no list is ever
+  executed before its Close and no queue held work (the game closes lists before executing
+  them), so that was not the cause; no waits were let go. What stalls the world is still the
+  driver: 23 dispatches waited 5 s and were skipped while compute programs of 0.95-1.4 MiB DXIL
+  compiled in 31-46 s each. `rt6\dispatched.txt` now lists 491 programs the game dispatched;
+  `--prebuild all` builds them first. The prebuild was paused for the run at 2,524 of 18,463.
