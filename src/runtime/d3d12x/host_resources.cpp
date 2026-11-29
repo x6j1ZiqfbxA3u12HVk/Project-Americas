@@ -13,6 +13,7 @@
 #include "core/text.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
@@ -127,6 +128,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
   d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   d.Alignment = 0;
+  d.Format = static_cast<DXGI_FORMAT>(host_format(d.Format));  // the console's own formats: the host's nearest
   // Multisampled targets are single-sampled here for now: shaders sample them as plain 2D
   // textures (the console reads sample 0 that way), which D3D12 allows only without samples.
   d.SampleDesc = {1, 0};
@@ -157,7 +159,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
   const D3D12_CPU_DESCRIPTOR_HANDLE slot = h.rtv_heap.take(gpu->device.Get());
   if (!slot.ptr) return {};
   D3D12_RENDER_TARGET_VIEW_DESC v{};
-  v.Format = typed_format(format ? static_cast<DXGI_FORMAT>(format) : texture->GetDesc().Format);
+  v.Format = typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
   v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D;
   if (v.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
   gpu->device->CreateRenderTargetView(texture, &v, slot);
@@ -167,12 +169,12 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
 
 DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format) {
   if (!texture) return DXGI_FORMAT_UNKNOWN;
-  return depth_format(format ? static_cast<DXGI_FORMAT>(format) : texture->GetDesc().Format);
+  return depth_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
 }
 
 DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format) {
   if (!texture) return DXGI_FORMAT_UNKNOWN;
-  return typed_format(format ? static_cast<DXGI_FORMAT>(format) : texture->GetDesc().Format);
+  return typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
@@ -185,7 +187,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
   const D3D12_CPU_DESCRIPTOR_HANDLE slot = h.dsv_heap.take(gpu->device.Get());
   if (!slot.ptr) return {};
   D3D12_DEPTH_STENCIL_VIEW_DESC v{};
-  v.Format = depth_format(format ? static_cast<DXGI_FORMAT>(format) : texture->GetDesc().Format);
+  v.Format = depth_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
   v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DARRAY : D3D12_DSV_DIMENSION_TEXTURE2D;
   if (v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
   gpu->device->CreateDepthStencilView(texture, &v, slot);

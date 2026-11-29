@@ -4,7 +4,27 @@
 
 namespace am::rt::d3d12x {
 
+uint32_t host_format(uint32_t f) {
+  switch (f) {
+    case 116:
+    case 117: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case 118: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    case 119: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case 120: return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    default: return f;
+  }
+}
+
 FormatSize format_size(uint32_t f) {
+  // The console's own: their size in title memory (depth and stencil are separate planes there).
+  switch (f) {
+    case 116:
+    case 117: return {4, 1};
+    case 118:
+    case 119: return {2, 1};
+    case 120: return {1, 1};
+    default: break;
+  }
   switch (static_cast<DXGI_FORMAT>(f)) {
     case DXGI_FORMAT_R32G32B32A32_TYPELESS:
     case DXGI_FORMAT_R32G32B32A32_FLOAT:

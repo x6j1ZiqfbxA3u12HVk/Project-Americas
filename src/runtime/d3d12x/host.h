@@ -91,6 +91,12 @@ void note_wanted(const std::string& marker);
 // rt<N>\dispatched.txt, for `americas --prebuild wanted`.
 void note_dispatched(const std::string& marker);
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what);
+// A blend state and target list D3D12 takes: dual-source factors (SRC1_*) only on target 0, and
+// with them a single target. The console takes either. Factors of a target that does not blend are
+// reset (they do nothing); SRC1 factors on another target become its own source's; dual source on
+// target 0 with other targets: those drop out of the pipeline when nothing writes them (write mask
+// 0), else target 0's SRC1 factors become its source's (D3D12 cannot do both: logged).
+void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]);
 
 // What a host graphics pipeline is made from, to make it again before a run (the driver takes
 // 10-35 s and up to 2 GB for one in game): its programs by marker (their DXIL may be compiled again

@@ -437,11 +437,59 @@ std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& f
   return out;
 }
 
+void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]) {
+  const auto dual = [](D3D12_BLEND f) { return f >= D3D12_BLEND_SRC1_COLOR && f <= D3D12_BLEND_INV_SRC1_ALPHA; };
+  const auto uses_dual = [&](const D3D12_RENDER_TARGET_BLEND_DESC& t) {
+    return dual(t.SrcBlend) || dual(t.DestBlend) || dual(t.SrcBlendAlpha) || dual(t.DestBlendAlpha);
+  };
+  const auto plain = [](D3D12_RENDER_TARGET_BLEND_DESC& t) {
+    t.SrcBlend = t.SrcBlendAlpha = D3D12_BLEND_ONE;
+    t.DestBlend = t.DestBlendAlpha = D3D12_BLEND_ZERO;
+    t.BlendOp = t.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+  };
+  // SRC1_COLOR, INV_SRC1_COLOR, SRC1_ALPHA, INV_SRC1_ALPHA (16-19) as SRC_COLOR ... INV_SRC_ALPHA (3-6).
+  const auto own_source = [&](D3D12_RENDER_TARGET_BLEND_DESC& t) {
+    for (D3D12_BLEND* f : {&t.SrcBlend, &t.DestBlend, &t.SrcBlendAlpha, &t.DestBlendAlpha}) {
+      if (dual(*f)) *f = static_cast<D3D12_BLEND>(*f - (D3D12_BLEND_SRC1_COLOR - D3D12_BLEND_SRC_COLOR));
+    }
+  };
+  if (!b.IndependentBlendEnable) {  // target 0's state for every target
+    for (int k = 1; k < 8; ++k) b.RenderTarget[k] = b.RenderTarget[0];
+    b.IndependentBlendEnable = TRUE;
+  }
+  for (int k = 0; k < 8; ++k) {
+    D3D12_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[k];
+    if (!t.BlendEnable && uses_dual(t)) plain(t);
+    if (k > 0 && t.BlendEnable) own_source(t);
+  }
+  if (!(b.RenderTarget[0].BlendEnable && uses_dual(b.RenderTarget[0])) || targets <= 1) return;
+  bool others_written = false;
+  for (UINT k = 1; k < targets && k < 8; ++k) others_written = others_written || (formats[k] != DXGI_FORMAT_UNKNOWN && b.RenderTarget[k].RenderTargetWriteMask);
+  if (!others_written) {
+    for (UINT k = 1; k < 8; ++k) {
+      formats[k] = DXGI_FORMAT_UNKNOWN;
+      b.RenderTarget[k].BlendEnable = FALSE;
+      plain(b.RenderTarget[k]);
+    }
+    targets = 1;
+    return;
+  }
+  own_source(b.RenderTarget[0]);
+  for (int k = 1; k < 8; ++k) {
+    if (b.RenderTarget[k].BlendEnable) own_source(b.RenderTarget[k]);
+  }
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+    logf("gpu: dual-source blending on target 0 with %u targets written: blended with the source's own factors (D3D12 takes one target with it)", targets);
+  }
+}
+
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what) {
   present::HostGpu* gpu = present::host_gpu();
   ID3D12RootSignature* root = translated_graphics_root_signature();
   if (!gpu || !root) return nullptr;
   desc.pRootSignature = root;
+  legal_blend(desc.BlendState, desc.NumRenderTargets, desc.RTVFormats);
   HRESULT hr = E_FAIL;
   ID3D12PipelineState* pso = cached_graphics_pipeline(desc, &hr);  // from the library, or compiled
   if (pso) hr = S_OK;

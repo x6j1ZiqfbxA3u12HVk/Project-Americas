@@ -2640,7 +2640,16 @@ lives and the world frames are black).
     ("the desc does not match the one used to create the PSO"). They now carry TRIANGLE and are
     stored and loaded like the others.
   - `AMERICAS_TRACE_LIBRARY=1` logs library misses and refused stores.
+* **Dual-source blending** (the debug layer's CreateBlendState refusals; those pipelines and their
+  draws were dropped): D3D12 takes SRC1 factors on target 0 only, and with them a single target.
+  `legal_blend` (host_pipeline.cpp) makes the console's state legal: factors of targets that do not
+  blend reset; SRC1 on another target becomes its own source's; dual source on target 0 with other
+  targets drops those from the pipeline when their write mask is 0 (exact), else target 0 blends
+  with its source's factors (approximate, logged). Test `d3d12x_blend_made_legal_for_dual_source`.
+* **Format 118** is the console's DXGI_FORMAT_D16_UNORM_S8_UINT (119 and 120 its depth and stencil
+  views; 116/117 the 10-bit floats with 2-bit alpha). `host_format` (formats.cpp) makes them the
+  host's nearest (D24_UNORM_S8_UINT family; 16-bit floats) where a format meets D3D12; their sizes
+  in title memory are known now (2, 2, 1 bytes; was "no size for format 118").
 * **Next:** (1) when the PC is free: a game run (graphics recipes get noted; the list cut in
-  action), then `prebuild-americas.ps1 -What graphics`, then a world run; (2) the debug layer's
-  dual-source blend refusals (targets past 0 with SRC1 factors) and console depth format 118;
-  (3) the 590 mesh programs over 32 KiB recompiled (`am-shaders serve` retries them).
+  action), then `prebuild-americas.ps1 -What graphics`, then a world run; (2) the 590 mesh
+  programs over 32 KiB recompiled (`am-shaders serve` retries them).

@@ -1265,16 +1265,24 @@ ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, con
   s.ms.value = {ms.data(), ms.size()};
   s.ps.value = ps.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{ps.data(), ps.size()};
   s.blend.value = states.BlendState;
+  UINT targets = states.NumRenderTargets;
+  DXGI_FORMAT formats[8];
+  std::copy(std::begin(states.RTVFormats), std::end(states.RTVFormats), formats);
+  legal_blend(s.blend.value, targets, formats);
   s.sample_mask.value = states.SampleMask;
   s.rasterizer.value = states.RasterizerState;
   s.depth.value = states.DepthStencilState;
-  s.targets.value.NumRenderTargets = states.NumRenderTargets;
-  std::copy(std::begin(states.RTVFormats), std::end(states.RTVFormats), s.targets.value.RTFormats);
+  s.targets.value.NumRenderTargets = targets;
+  std::copy(std::begin(formats), std::end(formats), s.targets.value.RTFormats);
   s.depth_format.value = states.DSVFormat;
   s.samples.value = states.SampleDesc;
   s.topology.value = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof s, &s};
-  const std::string named = canonical_states(states);
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC as_made = states;  // named as made (its blend made legal)
+  as_made.BlendState = s.blend.value;
+  as_made.NumRenderTargets = targets;
+  std::copy(std::begin(formats), std::end(formats), as_made.RTVFormats);
+  const std::string named = canonical_states(as_made);
   return cached_stream_pipeline("mesh", desc,
                                 {{reinterpret_cast<const uint8_t*>(named.data()), named.size()}, {ms.data(), ms.size()}, {ps.data(), ps.size()}},
                                 ms.size() + ps.size(), result);

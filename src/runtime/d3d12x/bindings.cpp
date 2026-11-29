@@ -706,7 +706,8 @@ Bindings* ready() {
 // read in shaders. False when there is none: an invalid view would remove the device.
 bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
                     uint32_t& image_flags) {
-  DXGI_FORMAT f = v.Format ? v.Format : resource_format;
+  resource_format = static_cast<DXGI_FORMAT>(host_format(resource_format));  // the console's own formats: the host's
+  DXGI_FORMAT f = static_cast<DXGI_FORMAT>(host_format(v.Format ? v.Format : resource_format));
   UINT plane = 0;
   image_flags = shader::kImageFloat;
   switch (f) {
@@ -1021,7 +1022,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   hd.Height = height;
   hd.DepthOrArraySize = 1;
   hd.MipLevels = static_cast<UINT16>(mips);
-  hd.Format = resource.Format;
+  hd.Format = static_cast<DXGI_FORMAT>(host_format(resource.Format));
   hd.SampleDesc.Count = 1;
   D3D12_HEAP_PROPERTIES hp{};
   hp.Type = D3D12_HEAP_TYPE_DEFAULT;

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include "runtime/present/host_gpu.h"
 #include "runtime/present/presenter.h"
+#include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/d3d12x/root_signature.h"
@@ -1273,6 +1274,81 @@ TEST_CASE(d3d12x_mesh_pipeline_from_files) {
   const HRESULT hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(&pso));
   std::printf("    mesh pipeline from %s + %s: 0x%08lx\n", ms_path, ps_path, static_cast<unsigned long>(hr));
   CHECK(SUCCEEDED(hr));
+}
+
+// Blend states as the console takes them, made what D3D12 takes: dual-source factors (SRC1_*) on
+// target 0 only, and with them one target. A pipeline with each is made.
+TEST_CASE(d3d12x_blend_made_legal_for_dual_source) {
+  D3D12_BLEND_DESC b{};
+  b.IndependentBlendEnable = TRUE;
+  for (D3D12_RENDER_TARGET_BLEND_DESC& t : b.RenderTarget) {
+    t = {FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_SRC1_COLOR, D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE, D3D12_BLEND_SRC1_ALPHA,
+         D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+  }
+  const auto two = [](UINT& n, DXGI_FORMAT (&f)[8]) {
+    n = 2;
+    for (DXGI_FORMAT& x : f) x = DXGI_FORMAT_UNKNOWN;
+    f[0] = f[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  };
+  UINT n_off, n_masked, n_both, n_other;
+  DXGI_FORMAT f_off[8], f_masked[8], f_both[8], f_other[8];
+  // Not blending, SRC1 left in its factors (as the game's): reset, nothing else changes.
+  D3D12_BLEND_DESC off = b;
+  two(n_off, f_off);
+  legal_blend(off, n_off, f_off);
+  CHECK(off.RenderTarget[1].DestBlend == D3D12_BLEND_ZERO && off.RenderTarget[1].RenderTargetWriteMask == D3D12_COLOR_WRITE_ENABLE_ALL && n_off == 2);
+  // Dual source on target 0, target 1 bound but not written: target 1 leaves the pipeline.
+  D3D12_BLEND_DESC masked = b;
+  masked.RenderTarget[0].BlendEnable = TRUE;
+  masked.RenderTarget[1].RenderTargetWriteMask = 0;
+  two(n_masked, f_masked);
+  legal_blend(masked, n_masked, f_masked);
+  CHECK(masked.RenderTarget[0].DestBlend == D3D12_BLEND_SRC1_COLOR && n_masked == 1 && f_masked[1] == DXGI_FORMAT_UNKNOWN);
+  // Dual source on target 0, target 1 written: both stay, target 0 blends with its source's factors.
+  D3D12_BLEND_DESC both = b;
+  both.RenderTarget[0].BlendEnable = TRUE;
+  both.RenderTarget[1].BlendEnable = TRUE;
+  two(n_both, f_both);
+  legal_blend(both, n_both, f_both);
+  CHECK(n_both == 2 && both.RenderTarget[0].DestBlend == D3D12_BLEND_SRC_COLOR && both.RenderTarget[1].DestBlend == D3D12_BLEND_SRC_COLOR);
+  // SRC1 on target 1 alone: its own source's factor.
+  D3D12_BLEND_DESC other = b;
+  other.RenderTarget[1].BlendEnable = TRUE;
+  two(n_other, f_other);
+  legal_blend(other, n_other, f_other);
+  CHECK(other.RenderTarget[1].BlendEnable && other.RenderTarget[1].DestBlend == D3D12_BLEND_SRC_COLOR &&
+        other.RenderTarget[1].DestBlendAlpha == D3D12_BLEND_SRC_ALPHA && n_other == 2);
+  // The console's own depth format and its views become the host's.
+  CHECK(host_format(118) == DXGI_FORMAT_D24_UNORM_S8_UINT && host_format(119) == DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
+        host_format(120) == DXGI_FORMAT_X24_TYPELESS_G8_UINT && host_format(DXGI_FORMAT_R8G8B8A8_UNORM) == DXGI_FORMAT_R8G8B8A8_UNORM);
+  CHECK(format_size(118).bytes == 2 && format_size(120).bytes == 1);
+  // D3D12 takes the made states: pipelines with two targets from each.
+  am::rt::present::HostGpu* gpu = am::rt::present::host_gpu();
+  std::string why;
+  if (!gpu || !am::host::dxc_available(&why) || !translated_graphics_root_signature()) return;
+  const am::host::CompileResult vs = am::host::compile_hlsl("float4 main(float4 p : POSITION0) : SV_Position { return p; }", "main", "vs_6_6");
+  const am::host::CompileResult ps = am::host::compile_hlsl(
+      "struct O { float4 a : SV_Target0; float4 b : SV_Target1; };\nO main() { O o; o.a = 1; o.b = 0.5; return o; }", "main", "ps_6_6");
+  CHECK(vs.ok && ps.ok);
+  if (!vs.ok || !ps.ok) return;
+  D3D12_INPUT_ELEMENT_DESC e{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+  for (const D3D12_BLEND_DESC* given : {&b, &masked, &both, &other}) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+    d.VS = {vs.dxil.data(), vs.dxil.size()};
+    d.PS = {ps.dxil.data(), ps.dxil.size()};
+    d.BlendState = *given;
+    d.SampleMask = UINT_MAX;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.InputLayout = {&e, 1};
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = 2;
+    d.RTVFormats[0] = d.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    ID3D12PipelineState* pso = make_host_graphics_pipeline(d, "a blend test");
+    CHECK(pso != nullptr);
+    if (pso) pso->Release();
+  }
 }
 
 // Graphics and mesh pipelines are noted as recipes as runs make them; a prebuild makes them again
