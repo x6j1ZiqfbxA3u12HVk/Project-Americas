@@ -316,6 +316,61 @@ TEST_CASE(d3d12x_list_wait_met_by_a_later_list_of_another_queue) {
   CHECK(GetTickCount64() - t0 < 1500);             // met, not let go after 2 s
 }
 
+// A list executed before its Close runs asynchronously, as on the console: its queue's later
+// work (here a Signal) backs up behind it, and what it records after the execute is part of it.
+// Close submits it all.
+TEST_CASE(d3d12x_list_executed_before_close_holds_its_queue) {
+  void* device = make_device();
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  void *queue = nullptr, *fence = nullptr, *list = nullptr;
+  CHECK(slot<HRESULT(WINAPI*)(void*, const void*, const GUID*, void**)>(device, 8)(device, &qd, nullptr, &queue) == S_OK);
+  CHECK(slot<HRESULT(WINAPI*)(void*, UINT64, UINT, const GUID*, void**)>(device, 36)(device, 0, 0, nullptr, &fence) == S_OK);
+  const uint32_t desc[4] = {0, 6, 1, 0};  // automatic kickoffs off, as the game's
+  using CreateListFn = HRESULT(WINAPI*)(void*, const uint32_t*, void*, void*, const GUID*, void**);
+  CHECK(slot<CreateListFn>(device, 73)(device, desc, nullptr, nullptr, nullptr, &list) == S_OK);
+  alignas(8) static volatile uint32_t before = 0, after = 0;
+  using WriteFn = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);
+  using ExecuteFn = void(WINAPI*)(void*, UINT, void* const*, uint64_t, UINT);
+  using ValueFn = UINT64(WINAPI*)(void*);
+  slot<WriteFn>(list, 71)(list, reinterpret_cast<uint64_t>(&before), 1, 0, 0);
+  slot<ExecuteFn>(queue, 35)(queue, 1, &list, 0, 0);  // still open
+  CHECK(slot<HRESULT(WINAPI*)(void*, void*, UINT64)>(queue, 16)(queue, fence, 1) == S_OK);
+  slot<WriteFn>(list, 71)(list, reinterpret_cast<uint64_t>(&after), 2, 0, 0);  // recorded after the execute
+  Sleep(30);
+  CHECK(before == 0 && after == 0 && slot<ValueFn>(fence, 8)(fence) == 0);  // nothing runs before the Close
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(list, 9)(list) == S_OK);
+  const ULONGLONG until = GetTickCount64() + 1000;
+  while (slot<ValueFn>(fence, 8)(fence) != 1 && GetTickCount64() < until) Sleep(1);
+  CHECK(before == 1 && after == 2 && slot<ValueFn>(fence, 8)(fence) == 1);
+}
+
+// A list its queue holds (behind a memory-value wait) keeps the work it was executed with when
+// the title resets it and records it again meanwhile, as an executed list does on the console.
+TEST_CASE(d3d12x_held_list_keeps_its_work_through_reset) {
+  void* device = make_device();
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  void *queue = nullptr, *list = nullptr;
+  CHECK(slot<HRESULT(WINAPI*)(void*, const void*, const GUID*, void**)>(device, 8)(device, &qd, nullptr, &queue) == S_OK);
+  const uint32_t desc[4] = {0, 6, 1, 0};
+  using CreateListFn = HRESULT(WINAPI*)(void*, const uint32_t*, void*, void*, const GUID*, void**);
+  CHECK(slot<CreateListFn>(device, 73)(device, desc, nullptr, nullptr, nullptr, &list) == S_OK);
+  alignas(8) static volatile uint32_t flag = 0, done = 0, later = 0;
+  using WaitFn = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);
+  using WriteFn = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);
+  using ExecuteFn = void(WINAPI*)(void*, UINT, void* const*, uint64_t, UINT);
+  slot<WaitFn>(list, 73)(list, reinterpret_cast<uint64_t>(&flag), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 5, 0);
+  slot<WriteFn>(list, 71)(list, reinterpret_cast<uint64_t>(&done), 7, 0, 0);
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(list, 9)(list) == S_OK);
+  slot<ExecuteFn>(queue, 35)(queue, 1, &list, 0, 0);  // held: the flag is not 5 yet
+  CHECK(slot<HRESULT(WINAPI*)(void*, void*, void*)>(list, 139)(list, nullptr, nullptr) == S_OK);  // ResetX
+  slot<WriteFn>(list, 71)(list, reinterpret_cast<uint64_t>(&later), 3, 0, 0);
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(list, 9)(list) == S_OK);  // closed, never executed
+  flag = 5;
+  const ULONGLONG until = GetTickCount64() + 1500;
+  while (done != 7 && GetTickCount64() < until) Sleep(1);
+  CHECK(done == 7 && later == 0);
+}
+
 // The lists' copies, done in title memory at submission: a buffer region, a whole buffer, and
 // rows of a buffer footprint into a texture subresource (texels linear in it, layout.h).
 TEST_CASE(d3d12x_copies_in_title_memory) {

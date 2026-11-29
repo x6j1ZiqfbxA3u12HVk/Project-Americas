@@ -610,7 +610,10 @@ ID3D12PipelineState* host_compute_pipeline(const void* object, const void** root
   if (!p->compute) return nullptr;
   if (root_signature) *root_signature = p->root_signature;
   ID3D12PipelineState* host = p->host_compute.load(std::memory_order_acquire);
-  if (!host && !p->compute_tried.load() && !p->compute_urgent.exchange(true)) queue_host_compute(p, true);  // a dispatch waits
+  if (!host && !p->compute_tried.load() && !p->compute_urgent.exchange(true)) {
+    note_dispatched(p->compute_marker);  // for the next prebuild
+    queue_host_compute(p, true);  // a dispatch waits
+  }
   if (!host && p->compute_tried.load()) {
     note_wanted(p->compute_marker);  // tried, nothing made: not precompiled (or refused)
     // Not precompiled then: looked for again a while later (am-shaders serve may have made it).

@@ -15,6 +15,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "runtime/d3d12x/gpu_memory.h"
@@ -78,6 +79,24 @@ void note_wanted(const std::string& marker) {
   if (!noted.insert(marker).second) return;
   const std::filesystem::path dir = p->cache_dir() / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
   std::ofstream(dir / "wanted-first.txt", std::ios::app) << marker << '\n';
+}
+
+void note_dispatched(const std::string& marker) {
+  TitleProcess* p = process();
+  if (marker.empty() || !p || p->cache_dir().empty()) return;
+  static std::mutex lock;
+  static std::set<std::string> noted;
+  static bool read = false;
+  std::lock_guard g(lock);
+  const std::filesystem::path file =
+      p->cache_dir() / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion)) / "dispatched.txt";
+  if (!read) {  // each program once in the file, over all runs
+    read = true;
+    std::ifstream in(file);
+    for (std::string m; in >> m;) noted.insert(m);
+  }
+  if (!noted.insert(marker).second) return;
+  std::ofstream(file, std::ios::app) << marker << '\n';
 }
 
 bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil) {
@@ -178,12 +197,26 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     return (version >> 16) == 5;
   };
   std::vector<std::string> list;
-  if (markers == "wanted") {
-    // The programs runs waited for, in their order (each once).
+  if (markers == "wanted" || markers == "all") {
+    // The programs runs waited for, then those dispatched, in their order (each once).
     std::set<std::string> seen;
-    std::ifstream in(dir / "wanted-first.txt");
-    for (std::string m; in >> m;) {
-      if (seen.insert(m).second) list.push_back(m);
+    for (const char* name : {"wanted-first.txt", "dispatched.txt"}) {
+      std::ifstream in(dir / name);
+      for (std::string m; in >> m;) {
+        if (seen.insert(m).second) list.push_back(m);
+      }
+    }
+    if (markers == "all") {  // then every other compute program, smallest first
+      std::vector<std::pair<uintmax_t, std::string>> rest;
+      std::error_code ec;
+      for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (e.path().extension() != ".dxil" || name.find(".part") != std::string::npos) continue;
+        std::string m = e.path().stem().string();
+        if (!seen.count(m)) rest.emplace_back(e.file_size(ec), std::move(m));
+      }
+      std::sort(rest.begin(), rest.end());
+      for (auto& r : rest) list.push_back(std::move(r.second));
     }
   } else if (markers == "large") {
     std::error_code ec;
@@ -207,7 +240,7 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     for (std::string m; in >> m;) skip.insert(m);
   }
   logf("prebuild: %zu programs (%zu on the skip list)", list.size(), skip.size());
-  int failed = 0;
+  std::atomic<int> failed{0};
   const auto build = [&](const std::string& what, ID3D12RootSignature* rs, const std::vector<uint8_t>& code) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
     d.pRootSignature = rs;
@@ -225,36 +258,44 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     pso->Release();
     return true;
   };
-  for (const std::string& m : list) {
-    if (skip.count(m)) continue;
-    // A program installed in parts: each part, as make_host_split makes them.
-    if (std::ifstream desc(dir / (m + ".split")); desc) {
-      std::string word;
-      uint32_t parts = 0;
-      while (desc >> word) {
-        if (word == "parts") desc >> parts;
-      }
-      for (uint32_t i = 0; i < parts; ++i) {
-        const std::vector<uint8_t> code = read(dir / (m + ".part" + std::to_string(i) + ".dxil"));
-        if (code.empty()) {
-          logf("prebuild: %s lacks part %u", m.c_str(), i);
-          ++failed;
-          break;
+  // Two at a time, as the driver compiles in game runs (pipeline_cache.cpp), in list order.
+  std::atomic<size_t> next{0};
+  const auto work = [&] {
+    for (size_t at; (at = next.fetch_add(1)) < list.size();) {
+      const std::string& m = list[at];
+      if (skip.count(m)) continue;
+      // A program installed in parts: each part, as make_host_split makes them.
+      if (std::ifstream desc(dir / (m + ".split")); desc) {
+        std::string word;
+        uint32_t parts = 0;
+        while (desc >> word) {
+          if (word == "parts") desc >> parts;
         }
-        if (!build(m + " part " + std::to_string(i), split_root, code)) break;
+        for (uint32_t i = 0; i < parts; ++i) {
+          const std::vector<uint8_t> code = read(dir / (m + ".part" + std::to_string(i) + ".dxil"));
+          if (code.empty()) {
+            logf("prebuild: %s lacks part %u", m.c_str(), i);
+            ++failed;
+            break;
+          }
+          if (!build(m + " part " + std::to_string(i), split_root, code)) break;
+        }
+        continue;
       }
-      continue;
+      const std::vector<uint8_t> code = read(dir / (m + ".dxil"));
+      if (code.empty()) {
+        logf("prebuild: %s: no DXIL", m.c_str());
+        continue;
+      }
+      if (!compute(code)) continue;  // a graphics program
+      build(m, root, code);
     }
-    const std::vector<uint8_t> code = read(dir / (m + ".dxil"));
-    if (code.empty()) {
-      logf("prebuild: %s: no DXIL", m.c_str());
-      continue;
-    }
-    if (!compute(code)) continue;  // a graphics program ("large")
-    build(m, root, code);
-  }
-  logf("prebuild: done, %d failed", failed);
-  return failed;
+  };
+  std::thread second(work);
+  work();
+  second.join();
+  logf("prebuild: done, %d failed", failed.load());
+  return failed.load();
 }
 
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what) {

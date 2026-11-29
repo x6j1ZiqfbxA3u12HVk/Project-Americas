@@ -4,7 +4,10 @@
 // only. All console queues submit to the host's one queue: work goes at once unless its queue is
 // held; a held queue's work waits here and a thread of ours submits it, in order, once the wait
 // is met (a signal another queue issues, a value submitted work writes). A list's wait not met in
-// 2 s is let go, and a queue's Wait in 10 s, both logged.
+// 2 s is let go, and a queue's Wait in 10 s, both logged. A list executed before its Close holds
+// its queue until the Close, as the console's asynchronous execution does (its later work backs
+// up behind it). Held lists are kept as their work (take_list_work), so the title may Reset and
+// record a list again before its queue gets to it.
 //
 // Slot numbers: D3D12's order where the game's calls agree with it (ID3D12Fence, the start of
 // ID3D12CommandQueue); the rest stay probes until the game shows what they are. Implemented slots
@@ -128,10 +131,12 @@ const Kind& fence_kind() {
 // A queue's work in order: lists to submit, a signal, a wait.
 struct QueueOp {
   enum Kind : uint8_t { kExecute, kSignal, kWait } kind = kExecute;
-  std::vector<void*> lists;  // kExecute: still to submit (referenced while held)
+  std::vector<void*> lists;  // kExecute, run at once: still to submit
+  std::vector<std::shared_ptr<ListWork>> works;  // kExecute, held: their work, still to submit
   Fence* fence = nullptr;    // kSignal, kWait (referenced while held)
   uint64_t value = 0;
-  uint64_t held_since = 0;   // the tick it first could not run
+  uint64_t held_since = 0;   // the tick its head list's waits were first not met
+  uint64_t open_since = 0;   // the tick its head list was first found not closed
 };
 
 struct Queue : Object {
@@ -166,19 +171,41 @@ bool run_op(QueueOp& op) {
       return true;
     }
     case QueueOp::kExecute: {
+      const bool held = !op.works.empty();
+      const size_t count = held ? op.works.size() : op.lists.size();
       size_t ready = 0;
-      for (; ready < op.lists.size(); ++ready) {
-        if (list_waits_ready(op.lists[ready])) continue;
+      for (; ready < count; ++ready) {
+        if (!(held ? list_work_closed(*op.works[ready]) : list_closed(op.lists[ready]))) {
+          // Executed before its Close: the queue waits for it (the title closes it).
+          if (ready == 0 && !op.open_since) op.open_since = now;
+          if (ready == 0 && now - op.open_since >= 10000) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: a list executed before its Close is still open after 10 s");
+            op.open_since = now;
+          }
+          break;
+        }
+        if (held ? list_work_waits_ready(*op.works[ready]) : list_waits_ready(op.lists[ready])) continue;
         if (!op.held_since) op.held_since = now;
         if (ready > 0 || now - op.held_since < 2000) break;
-        let_go_waits(op.lists[ready]);  // the head list, held 2 s
+        if (held) {
+          let_go_list_work_waits(*op.works[ready]);  // the head list, held 2 s
+        } else {
+          let_go_waits(op.lists[ready]);
+        }
       }
       if (ready) {
-        submit_lists(static_cast<unsigned>(ready), op.lists.data());
-        op.lists.erase(op.lists.begin(), op.lists.begin() + static_cast<std::ptrdiff_t>(ready));
+        if (held) {
+          submit_list_works(op.works.data(), ready);
+          op.works.erase(op.works.begin(), op.works.begin() + static_cast<std::ptrdiff_t>(ready));
+        } else {
+          submit_lists(static_cast<unsigned>(ready), op.lists.data());
+          op.lists.erase(op.lists.begin(), op.lists.begin() + static_cast<std::ptrdiff_t>(ready));
+        }
         op.held_since = 0;
+        op.open_since = 0;
       }
-      return op.lists.empty();
+      return held ? op.works.empty() : op.lists.empty();
     }
   }
   return true;
@@ -192,8 +219,7 @@ bool g_held_changed = false;
 
 void release_op(QueueOp& op, bool referenced) {
   if (!referenced) return;
-  for (void* l : op.lists) release(static_cast<Object*>(l));
-  if (op.fence) release(op.fence);
+  if (op.fence) release(op.fence);  // a held op's works hold their own lists
 }
 
 void run_held_queues() {
@@ -228,7 +254,9 @@ void run_held_queues() {
 void queue_op(Queue* q, QueueOp op) {
   std::lock_guard g(q->lock);
   if (q->held.empty() && run_op(op)) return;
-  for (void* l : op.lists) add_ref(static_cast<Object*>(l));
+  // Held: its lists' work is taken now (or at their Close), as the title may reset them.
+  for (void* l : op.lists) op.works.push_back(take_list_work(l));
+  op.lists.clear();
   if (op.fence) add_ref(op.fence);
   q->held.push_back(std::move(op));
   ++g_queue_holds;
@@ -280,7 +308,6 @@ void WINAPI queue_execute_command_lists(Queue* self, UINT count, void* const* li
   static std::atomic<int> told{0};
   if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: ExecuteCommandLists (slot 10) with %u lists", count);
   if (!lists || !count) return;
-  for (UINT i = 0; i < count; ++i) frame_execute(lists[i]);
   QueueOp op;
   op.lists.assign(lists, lists + count);
   queue_op(self, std::move(op));
@@ -291,7 +318,6 @@ void WINAPI queue_execute_command_lists(Queue* self, UINT count, void* const* li
 void WINAPI queue_execute_command_lists_x(Queue* self, UINT count, void* const* lists, uint64_t token, UINT flags) {
   trace(self, 35, "ExecuteCommandLists2X", count, token, flags);
   if (!lists || !count) return;
-  for (UINT i = 0; i < count; ++i) frame_execute(lists[i]);
   QueueOp op;
   op.lists.assign(lists, lists + count);
   queue_op(self, std::move(op));

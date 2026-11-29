@@ -53,12 +53,29 @@ namespace {
 
 // ---- allocator ----
 
+// Space a list hands out for data its commands carry (slot 148): title memory from the graphics
+// allocator, which the GPU reads as it reads the rest of the title's memory. It lives as long as
+// the list's commands do, in the command allocator the list records with: its chunks are handed
+// out again from the start when that allocator is reset (the title does so once the GPU is done
+// with its lists), not when a list is.
+struct ListSpace {
+  std::vector<std::pair<uint8_t*, uint64_t>> chunks;
+  size_t chunk = 0;
+  uint64_t used = 0;
+  size_t space_count() const { return chunks.size(); }
+};
+
 struct Allocator : Object {
   uint32_t type = 0;
+  std::mutex lock;
+  ListSpace space;
 };
 
 HRESULT WINAPI allocator_reset(Allocator* self) {
   trace(self, 8, "Reset", 0, 0, 0);
+  std::lock_guard g(self->lock);
+  self->space.chunk = 0;
+  self->space.used = 0;
   return S_OK;
 }
 
@@ -88,7 +105,9 @@ using Microsoft::WRL::ComPtr;
 struct HostList {
   struct Allocator {
     ComPtr<ID3D12CommandAllocator> allocator;
-    uint64_t fence = 0;  // reusable once the host fence reaches this; UINT64_MAX while recording
+    // Reusable once the host fence reaches this; UINT64_MAX while recording and until submitted.
+    // Set by whichever thread submits (a held queue's), hence atomic.
+    std::atomic<uint64_t> fence{0};
     // ExecuteIndirect's arguments, copied from title memory on the GPU (indirect_arguments);
     // reused from the start once the allocator is.
     ComPtr<ID3D12Resource> indirect;
@@ -96,7 +115,10 @@ struct HostList {
     std::vector<ComPtr<ID3D12Resource>> indirect_retired;  // outgrown, kept until reused
   };
   ComPtr<ID3D12GraphicsCommandList> list;
-  std::vector<Allocator> allocators;
+  std::deque<Allocator> allocators;  // a deque: held work keeps pointers to its allocator
+  // Host lists a held queue's work took and has since submitted (or dropped), to record into
+  // again (g_spare_lock): D3D12 lets a list be reset once it has been executed.
+  std::vector<ComPtr<ID3D12GraphicsCommandList>> spare;
   size_t current = 0;
   bool open = false, ready = false;  // recording; closed and waiting to be submitted
   std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> states;
@@ -127,24 +149,47 @@ struct HostList {
   D3D12_VIEWPORT viewport{};
 };
 
-// Space a list hands out for data its commands carry (slot 148): title memory from the graphics
-// allocator, which the GPU reads as it reads the rest of the title's memory. Chunks stay with the
-// list and are handed out again from the start when the list is reset.
-struct ListSpace {
-  std::vector<std::pair<uint8_t*, uint64_t>> chunks;
-  size_t chunk = 0;
-  uint64_t used = 0;
-  size_t space_count() const { return chunks.size(); }
-};
-
 struct CommandList : Object {
   uint8_t console[kConsoleFields - sizeof(void*)] = {};  // the console object's fields, as the title sees them
   uint32_t desc[4] = {};
   Object* allocator = nullptr;
   Recording rec;
   HostList host;
-  ListSpace space;
+  ListSpace space;  // without an allocator of ours (then reset with the list)
+  // Work its queues took while it was still open (executed before Close): filled at Close.
+  std::mutex work_lock;  // rec.closed, awaiting, and taking the list's work
+  std::vector<std::shared_ptr<ListWork>> awaiting;
 };
+
+std::mutex g_spare_lock;  // every HostList's spare
+
+}  // namespace
+
+// A list's work as a held queue took it (queue.cpp): what the list recorded and its closed host
+// list, apart from the list, which the title may Reset and record again before the queue
+// submits this (D3D12 and the console let a list be reset once it is executed). A list executed
+// before its Close (the console runs such a list asynchronously, backing up its queue) gives
+// its work at Close.
+struct ListWork {
+  CommandList* list = nullptr;      // referenced while the work lives
+  std::atomic<bool> closed{false};  // taken: the list was closed
+  Recording rec;
+  ComPtr<ID3D12GraphicsCommandList> host;           // closed; null: nothing for the host GPU
+  std::atomic<uint64_t>* allocator_fence = nullptr;  // of the host allocator it was recorded with
+  bool flushed = false;
+  std::vector<std::string> dispatched;
+  ~ListWork() {
+    if (host) {  // never submitted: its allocator is free again, its host list spare
+      if (allocator_fence) allocator_fence->store(0);
+      std::lock_guard g(g_spare_lock);
+      list->host.spare.push_back(std::move(host));
+    }
+    if (list) release(list);
+  }
+};
+
+namespace {
+
 
 const Kind& list_kind();
 
@@ -221,12 +266,21 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
     }
   }
   if (pick == h.allocators.size()) {
-    HostList::Allocator a;
-    if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a.allocator)))) return nullptr;
-    h.allocators.push_back(std::move(a));
+    HostList::Allocator& made = h.allocators.emplace_back();
+    if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&made.allocator)))) {
+      h.allocators.pop_back();
+      return nullptr;
+    }
   }
   ID3D12CommandAllocator* a = h.allocators[pick].allocator.Get();
   a->Reset();
+  if (!h.list) {  // its last one went with held work: a spare, or a new one
+    std::lock_guard g(g_spare_lock);
+    if (!h.spare.empty()) {
+      h.list = std::move(h.spare.back());
+      h.spare.pop_back();
+    }
+  }
   if (!h.list) {
     if (FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, nullptr, IID_PPV_ARGS(&h.list)))) return nullptr;
   } else if (FAILED(h.list->Reset(a, nullptr))) {
@@ -1422,9 +1476,35 @@ void WINAPI clear_depth_stencil(CommandList* self, uint64_t handle, UINT flags, 
   forward(self, self->rec.commands.back());
 }
 
+std::atomic<uint64_t> g_executed_open{0};  // lists executed before their Close
+std::atomic<uint64_t> g_works_taken{0};    // lists a held queue took the work of
+
+// Under l->work_lock, `l` closed: its recording and host list become `w`'s.
+void take_closed(CommandList* l, ListWork& w) {
+  w.rec = l->rec;
+  HostList& h = l->host;
+  if (h.open) host_close(h);
+  if (h.ready) {
+    w.host = std::move(h.list);  // the list records into a spare or a new one from now
+    w.allocator_fence = &h.allocators[h.current].fence;
+    w.flushed = h.flushed;
+    w.dispatched = std::move(h.dispatched);
+    h.ready = false;
+  }
+  w.closed.store(true, std::memory_order_release);
+}
+
+// Close also submits the work of a list executed before it (its queue waited for this).
 HRESULT WINAPI list_close(CommandList* self) {
-  self->rec.closed = true;
-  host_close(self->host);
+  std::vector<std::shared_ptr<ListWork>> waiting;
+  {
+    std::lock_guard g(self->work_lock);
+    self->rec.closed = true;
+    host_close(self->host);
+    waiting.swap(self->awaiting);
+    for (const auto& w : waiting) take_closed(self, *w);
+  }
+  if (!waiting.empty()) queue_values_changed();
   return S_OK;
 }
 
@@ -1434,7 +1514,11 @@ HRESULT WINAPI list_close(CommandList* self) {
 void* WINAPI list_allocate_space(CommandList* self, uint64_t size, uint64_t alignment) {
   constexpr uint64_t kChunk = 1u << 20;
   alignment = std::max<uint64_t>(std::bit_ceil(std::max<uint64_t>(alignment, 16)), 16);
-  ListSpace& a = self->space;
+  Object* o = self->allocator ? object_of_kind(self->allocator, allocator_kind()) : nullptr;
+  Allocator* owner = o ? static_cast<Allocator*>(o) : nullptr;
+  std::unique_lock<std::mutex> g;
+  if (owner) g = std::unique_lock(owner->lock);
+  ListSpace& a = owner ? owner->space : self->space;
   for (;;) {
     if (a.chunk < a.space_count()) {
       auto [base, capacity] = a.chunks[a.chunk];
@@ -1461,7 +1545,15 @@ void* WINAPI list_allocate_space(CommandList* self, uint64_t size, uint64_t alig
 }
 
 HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeline*/) {
-  self->space.chunk = 0;
+  std::lock_guard g(self->work_lock);
+  if (!self->awaiting.empty()) {
+    // Executed, then reset without a Close: its queue goes on without it.
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: a list executed before its Close was reset without one: dropped");
+    for (const auto& w : self->awaiting) w->closed.store(true, std::memory_order_release);
+    self->awaiting.clear();
+  }
+  self->space.chunk = 0;  // the list's own (its allocator's goes on until that is reset)
   self->space.used = 0;
   self->rec.commands.clear();
   self->rec.data.clear();
@@ -1925,24 +2017,29 @@ void after_submitted_work(void (*reach)(void* object, uint64_t value), void* obj
   value_writer().add(last, {w});
 }
 
-void submit_lists(UINT count, void* const* lists) {
-  if (!lists) return;
+namespace {
+
+void frame_record(const Recording& r);
+
+// One list's part of a submission: its recording (copies and value writes run on the host) and
+// its closed host list, if any.
+struct Piece {
+  const Recording* rec = nullptr;
+  ID3D12GraphicsCommandList* host = nullptr;
+  std::atomic<uint64_t>* allocator_fence = nullptr;
+  bool flushed = false;
+  const std::vector<std::string>* dispatched = nullptr;
+};
+
+void submit_pieces(const std::vector<Piece>& pieces) {
   present::HostGpu* gpu = present::host_gpu();
   std::vector<ID3D12CommandList*> host_lists;
-  std::vector<HostList*> owners;
   std::vector<ValueWrite> writes;
-  for (UINT i = 0; i < count; ++i) {
-    Object* o = object_of_kind(lists[i], list_kind());
-    if (!o) continue;
-    const Recording& r = static_cast<CommandList*>(o)->rec;
-    run_copies(r);  // in title memory, before the uploads below read it
-    collect_writes(r, writes);
-    if (!gpu) continue;
-    HostList& h = static_cast<CommandList*>(o)->host;
-    if (h.open) host_close(h);  // the title submits only closed lists; be safe
-    if (!h.ready) continue;
-    host_lists.push_back(h.list.Get());
-    owners.push_back(&h);
+  for (const Piece& p : pieces) {
+    frame_record(*p.rec);
+    run_copies(*p.rec);  // in title memory, before the uploads below read it
+    collect_writes(*p.rec, writes);
+    if (gpu && p.host) host_lists.push_back(p.host);
   }
   if (host_lists.empty()) {
     if (!writes.empty()) value_writer().add(0, std::move(writes));  // nothing runs on the host: in order, now
@@ -1955,8 +2052,9 @@ void submit_lists(UINT count, void* const* lists) {
   g_last_submitted.store(done, std::memory_order_release);
   {
     std::vector<std::string> programs;
-    for (HostList* h : owners) {
-      for (const std::string& m : h->dispatched) {
+    for (const Piece& p : pieces) {
+      if (!p.host || !p.dispatched) continue;
+      for (const std::string& m : *p.dispatched) {
         if (std::find(programs.begin(), programs.end(), m) == programs.end()) programs.push_back(m);
       }
     }
@@ -1964,19 +2062,111 @@ void submit_lists(UINT count, void* const* lists) {
   }
   if (uploads) bindings_submitted(done, uploads);
   if (!writes.empty()) value_writer().add(done, std::move(writes));
-  for (HostList* h : owners) {
-    h->allocators[h->current].fence = done;
-    h->ready = false;
-    if (h->flushed) {  // this list holds the page table's and the bindings' upkeep
-      page_table_submitted(done, h->list.Get());
-      bindings_submitted(done, h->list.Get());
+  for (const Piece& p : pieces) {
+    if (!p.host) continue;
+    if (p.allocator_fence) p.allocator_fence->store(done);
+    if (p.flushed) {  // this list holds the page table's and the bindings' upkeep
+      page_table_submitted(done, p.host);
+      bindings_submitted(done, p.host);
     }
   }
 }
 
-void frame_execute(const void* list) {
-  const Recording* r = recording_of(list);
-  if (!r) return;
+}  // namespace
+
+void submit_lists(UINT count, void* const* lists) {
+  if (!lists) return;
+  const bool gpu = present::host_gpu() != nullptr;
+  std::vector<Piece> pieces;
+  std::vector<HostList*> owners;
+  for (UINT i = 0; i < count; ++i) {
+    Object* o = object_of_kind(lists[i], list_kind());
+    if (!o) continue;
+    CommandList* l = static_cast<CommandList*>(o);
+    Piece p;
+    p.rec = &l->rec;
+    HostList& h = l->host;
+    if (gpu && h.open) host_close(h);  // the title submits only closed lists; be safe
+    if (gpu && h.ready) {
+      p.host = h.list.Get();
+      p.allocator_fence = &h.allocators[h.current].fence;
+      p.flushed = h.flushed;
+      p.dispatched = &h.dispatched;
+      owners.push_back(&h);
+    }
+    pieces.push_back(p);
+  }
+  submit_pieces(pieces);
+  for (HostList* h : owners) h->ready = false;
+}
+
+bool list_closed(const void* list) {
+  Object* o = object_of_kind(list, list_kind());
+  if (!o) return true;
+  CommandList* l = static_cast<CommandList*>(o);
+  std::lock_guard g(l->work_lock);
+  return l->rec.closed;
+}
+
+std::shared_ptr<ListWork> take_list_work(void* list) {
+  auto w = std::make_shared<ListWork>();
+  Object* o = object_of_kind(list, list_kind());
+  if (!o) {
+    w->closed.store(true);
+    return w;
+  }
+  CommandList* l = static_cast<CommandList*>(o);
+  add_ref(l);
+  w->list = l;
+  ++g_works_taken;
+  std::lock_guard g(l->work_lock);
+  if (l->rec.closed) {
+    take_closed(l, *w);
+  } else {
+    l->awaiting.push_back(w);
+    const uint64_t n = ++g_executed_open;
+    if (n <= 4) logf("d3d12x: a list was executed before its Close (%llu so far): its queue waits for the Close", static_cast<unsigned long long>(n));
+  }
+  return w;
+}
+
+bool list_work_closed(const ListWork& w) { return w.closed.load(std::memory_order_acquire); }
+
+bool list_work_waits_ready(const ListWork& w) {
+  for (const Command& c : w.rec.commands) {
+    if ((c.op == kWaitValue32 || c.op == kWaitValue64) && !wait_ready(c)) return false;
+  }
+  return true;
+}
+
+void let_go_list_work_waits(const ListWork& w) { log_unmet_waits(w.rec); }
+
+void submit_list_works(const std::shared_ptr<ListWork>* works, size_t count) {
+  std::vector<Piece> pieces;
+  for (size_t i = 0; i < count; ++i) {
+    ListWork& w = *works[i];
+    Piece p;
+    p.rec = &w.rec;
+    p.host = w.host.Get();
+    p.allocator_fence = w.allocator_fence;
+    p.flushed = w.flushed;
+    p.dispatched = &w.dispatched;
+    pieces.push_back(p);
+  }
+  submit_pieces(pieces);
+  for (size_t i = 0; i < count; ++i) {
+    ListWork& w = *works[i];
+    if (!w.host) continue;
+    std::lock_guard g(g_spare_lock);  // executed: the list may record into it again
+    w.list->host.spare.push_back(std::move(w.host));
+  }
+}
+
+namespace {
+
+// A submitted list's commands, counted (and the first frames' described) for the frame's summary.
+void frame_record(const Recording& rec) {
+  const Recording* r = &rec;
   FrameLog& f = frame_log();
   std::lock_guard g(f.lock);
   ++f.lists;
@@ -1992,6 +2182,8 @@ void frame_execute(const void* list) {
     }
   }
 }
+
+}  // namespace
 
 // Where memory goes: the process's commit (video memory allocations count too), the title's own
 // physical pages in use, the GPU's local and shared memory against their budgets, and what each
@@ -2177,12 +2369,14 @@ void frame_present() {
              std::to_string(f.counts[op]);
     }
     logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu (split %llu), "
-         "waiting %llu; list waits let go %llu; ExecuteIndirect run %llu, not run %llu",
+         "waiting %llu; list waits let go %llu; ExecuteIndirect run %llu, not run %llu; lists executed before Close %llu, "
+         "taken by held queues %llu",
          static_cast<unsigned long long>(f.frame), f.lists, f.commands, ops.c_str(),
          static_cast<unsigned long long>(g_draws_run.load()), static_cast<unsigned long long>(g_draws_skipped.load()),
          static_cast<unsigned long long>(g_dispatches_run.load()), static_cast<unsigned long long>(g_split_dispatches.load()),
          static_cast<unsigned long long>(g_dispatches_skipped.load()), static_cast<unsigned long long>(g_waits_let_go.load()),
-         static_cast<unsigned long long>(g_indirect_run.load()), static_cast<unsigned long long>(g_indirect_skipped.load()));
+         static_cast<unsigned long long>(g_indirect_run.load()), static_cast<unsigned long long>(g_indirect_skipped.load()),
+         static_cast<unsigned long long>(g_executed_open.load()), static_cast<unsigned long long>(g_works_taken.load()));
     log_memory(f.frame);
     save_pipeline_cache();  // what this run compiled, for the next one
     logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), pipeline_cache_counts().c_str());

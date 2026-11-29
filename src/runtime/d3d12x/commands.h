@@ -22,6 +22,7 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace am::rt::d3d12x {
@@ -122,6 +123,18 @@ void submit_lists(unsigned count, void* const* lists);
 // it. let_go_waits logs (and counts) a held list's waits still not met when it is let go.
 bool list_waits_ready(const void* list);
 void let_go_waits(const void* list);
+// Whether the title has closed `list` since its last Reset.
+bool list_closed(const void* list);
+// A list's work as a held queue keeps it (list.cpp), apart from the list: the title may Reset
+// and record the list again before its queue submits this. A list executed before its Close
+// (the console runs it asynchronously; its queue backs up until the Close) gives its work at
+// Close: closed until then is false.
+struct ListWork;
+std::shared_ptr<ListWork> take_list_work(void* list);
+bool list_work_closed(const ListWork& w);
+bool list_work_waits_ready(const ListWork& w);
+void let_go_list_work_waits(const ListWork& w);
+void submit_list_works(const std::shared_ptr<ListWork>* works, size_t count);  // in order, as submit_lists
 // `reach(object, value)` once the host GPU has run the work submitted so far (in order with
 // that work's memory-value writes): a console queue's Signal. The object is the caller's to keep
 // alive until then.
@@ -135,8 +148,7 @@ void queue_values_changed();
 bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
                              uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max);
 
-// queue.cpp's ExecuteCommandLists hands each list here; PresentX ends the frame.
-void frame_execute(const void* list);
+// PresentX ends the frame (submitted lists are counted in its summary as they go).
 void frame_present();
 
 }  // namespace am::rt::d3d12x

@@ -41,6 +41,7 @@ struct Cache {
   std::vector<uint8_t> blob;  // the library was made from it: kept for the library's life
   fs::path file;
   uint64_t stored_since_save = 0;
+  uint64_t saved_at = 0;  // tick of the last save
   std::atomic<uint64_t> loaded{0}, made{0};
 };
 
@@ -104,6 +105,7 @@ void save_locked() {
   std::error_code ec;
   fs::rename(tmp, c.file, ec);
   c.stored_since_save = 0;
+  c.saved_at = GetTickCount64();
 }
 
 std::wstring name_of(const char* kind, const std::vector<std::span<const uint8_t>>& parts) {
@@ -175,9 +177,9 @@ void store(const std::wstring& name, ID3D12PipelineState* pso) {
   ID3D12PipelineLibrary* lib = library();
   if (!lib) return;
   if (SUCCEEDED(lib->StorePipeline(name.c_str(), pso))) {
-    // Saved every 64 new pipelines (and by save_pipeline_cache), so a run that ends early
-    // still keeps most of what it compiled.
-    if (++c.stored_since_save >= 64) save_locked();
+    // Saved every 64 new pipelines, 10 s after the last save (and by save_pipeline_cache), so
+    // a run that ends early keeps what it compiled.
+    if (++c.stored_since_save >= 64 || GetTickCount64() - c.saved_at >= 10000) save_locked();
   }
 }
 

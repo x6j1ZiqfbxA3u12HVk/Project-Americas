@@ -197,6 +197,40 @@ TEST_CASE(translate_vector_alu_and_exec) {
   CHECK(lanes_ok);
 }
 
+// The game's video pass (pixel program 5e9d...): sRGB encoding with EXEC as the branch, its own
+// words. v_cmpx keeps the lanes above 0.0031308 for 1.055 x^(1/2.4) - 0.055; s_andn2 turns to
+// the others for 12.92 x; EXEC comes back from s[0:1]. Here x = lane / 64.
+TEST_CASE(translate_video_srgb_with_exec_branches) {
+  const Result r = run({
+      0x7E040D00,              // v_cvt_f32_u32 v2, v0
+      0x100404FF, 0x3C800000,  // v_mul_f32 v2, 1/64, v2
+      0xBE80047E,              // s_mov_b64 s[0:1], exec
+      0x7C2204FF, 0x3B4D2E1C,  // v_cmpx_lt_f32 0.0031308, v2
+      0x7E044F02,              // v_log_f32 v2, v2
+      0xBE8203FF, 0x3F870A3D,  // s_mov_b32 s2, 1.055
+      0x0E0404FF, 0x3ED55555,  // v_mul_legacy_f32 v2, 1/2.4, v2
+      0x7E044B02,              // v_exp_f32 v2, v2
+      0xD54B0002, 0x03FC0502, 0xBD6147AE,  // v_fma_f32 v2, v2, s2, -0.055
+      0x8AFE7E00,              // s_andn2_b64 exec, s[0:1], exec
+      0x0E0404FF, 0x414EB852,  // v_mul_legacy_f32 v2, 12.92, v2
+      0xBEFE0400,              // s_mov_b64 exec, s[0:1]
+      0xBF810000,              // s_endpgm
+  });
+  if (!r.ran) return;
+  bool ok = true;
+  for (int l = 0; l < 64 && ok; ++l) {
+    const float x = static_cast<float>(l) / 64.0f;
+    const float want = x > 0.0031308f ? 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f : 12.92f * x;
+    const float got = f(r.v(l, 2));
+    if (std::fabs(got - want) > 1e-3f) {
+      std::printf("    lane %d: x %f, got %f, want %f\n", l, x, got, want);
+      ok = false;
+    }
+  }
+  CHECK(ok);
+  CHECK(r.s(126) == 0xFFFFFFFFu && r.s(127) == 0xFFFFFFFFu);  // EXEC restored
+}
+
 TEST_CASE(translate_scalar_vector_and_buffer_memory) {
   // Memory at a 64-bit GPU address: a value, a V# for the buffer at +0x100, the buffer itself.
   const uint64_t base = 0x123400000ull;
