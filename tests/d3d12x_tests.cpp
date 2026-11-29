@@ -30,6 +30,7 @@
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/d3d12x/root_signature.h"
+#include "shader/image_bindings.h"
 #include "test.h"
 
 using namespace am::rt::d3d12x;
@@ -1349,6 +1350,63 @@ TEST_CASE(d3d12x_blend_made_legal_for_dual_source) {
     CHECK(pso != nullptr);
     if (pso) pso->Release();
   }
+}
+
+// A depth texture's shader views as the title gives them: its 8-bit views read its stencil (on
+// plane 1), any other its depth in the one format the plane is read as; the console's 16-bit
+// depth with stencil (118) is 24-bit here, and its views (119, 120, 16-bit) follow. A view the
+// host would refuse (the stencil of depth without one) is none, and the device stays.
+TEST_CASE(d3d12x_depth_texture_views_take_their_planes) {
+  using namespace am;
+  D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+  uint32_t flags = 0;
+  am::rt::present::HostGpu* gpu = am::rt::present::host_gpu();
+  if (!gpu) return;
+  ID3D12Device* device = gpu->device.Get();
+  const auto view = [&](uint32_t resource, uint32_t format) {
+    v = {};
+    v.Format = static_cast<DXGI_FORMAT>(format);
+    return host_view_desc(device, static_cast<DXGI_FORMAT>(resource), v, 1, flags);
+  };
+  CHECK(view(118, DXGI_FORMAT_R8_UINT) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT && v.Texture2D.PlaneSlice == 1 &&
+        flags == shader::kImageUint);
+  CHECK(view(118, 120) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT && v.Texture2D.PlaneSlice == 1);
+  CHECK(view(118, 119) && v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS && v.Texture2D.PlaneSlice == 0 && flags == shader::kImageFloat);
+  CHECK(view(118, DXGI_FORMAT_R16_UNORM) && v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
+  CHECK(view(DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R8_UINT) && v.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT &&
+        v.Texture2D.PlaneSlice == 1);
+  CHECK(view(DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_UINT) && v.Format == DXGI_FORMAT_R32_FLOAT);
+  CHECK(!view(DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8_UINT));
+  CHECK(view(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT) && v.Format == DXGI_FORMAT_R32_UINT);  // not a depth texture
+  // Made on a texture of the console's format, with its depth view: the device takes them.
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d.Width = 64;
+  d.Height = 64;
+  d.DepthOrArraySize = 1;
+  d.MipLevels = 1;
+  d.Format = static_cast<DXGI_FORMAT>(am::rt::d3d12x::host_format(118));
+  d.SampleDesc.Count = 1;
+  d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  Microsoft::WRL::ComPtr<ID3D12Resource> t;
+  CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t))));
+  if (!t) return;
+  CHECK(host_dsv_format(t.Get(), DXGI_FORMAT_D16_UNORM) == DXGI_FORMAT_D24_UNORM_S8_UINT && host_dsv_format(t.Get(), 118) == DXGI_FORMAT_D24_UNORM_S8_UINT);
+  CHECK(host_dsv(t.Get(), DXGI_FORMAT_D16_UNORM).ptr != 0);
+  D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> h;
+  CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h))));
+  if (!h) return;
+  const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  D3D12_CPU_DESCRIPTOR_HANDLE at = h->GetCPUDescriptorHandleForHeapStart();
+  for (const uint32_t f : {static_cast<uint32_t>(DXGI_FORMAT_R8_UINT), 119u, 120u, static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)}) {
+    CHECK(view(d.Format, f));
+    device->CreateShaderResourceView(t.Get(), &v, at);
+    at.ptr += step;
+  }
+  CHECK(device->GetDeviceRemovedReason() == S_OK);
 }
 
 // Graphics and mesh pipelines are noted as recipes as runs make them; a prebuild makes them again

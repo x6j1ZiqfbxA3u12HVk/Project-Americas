@@ -2611,7 +2611,7 @@ lives and the world frames are black).
   two lists is executed on (log the queue and list in `queue_op` when a wait is held), and at
   whether a queue's held op keeps another queue's work back.
 
-## The world-start deadlock found in code; graphics pipelines prebuilt (2026-11-30)
+## The world-start deadlock found in code; graphics pipelines prebuilt (2026-11-29, ~21:45)
 
 * **Why the waited value was written only once the wait was let go:** we held a console list
   whole until every Wait32/64BitValueX in it was met, and wrote its values only once all of it

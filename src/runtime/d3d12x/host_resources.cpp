@@ -167,9 +167,23 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
   return slot;
 }
 
+// The format of a depth view of `texture`: a typed depth texture's own (D3D12 takes no other; the
+// console's 16-bit depth with stencil is 24-bit here, which the title's views do not say), a
+// typeless one's from the view's.
+DXGI_FORMAT dsv_view_format(ID3D12Resource* texture, uint32_t format) {
+  const DXGI_FORMAT own = texture->GetDesc().Format;
+  switch (own) {
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return own;
+    default: return depth_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : own);
+  }
+}
+
 DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format) {
   if (!texture) return DXGI_FORMAT_UNKNOWN;
-  return depth_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
+  return dsv_view_format(texture, format);
 }
 
 DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format) {
@@ -187,7 +201,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
   const D3D12_CPU_DESCRIPTOR_HANDLE slot = h.dsv_heap.take(gpu->device.Get());
   if (!slot.ptr) return {};
   D3D12_DEPTH_STENCIL_VIEW_DESC v{};
-  v.Format = depth_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
+  v.Format = dsv_view_format(texture, format);
   v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DARRAY : D3D12_DSV_DIMENSION_TEXTURE2D;
   if (v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
   gpu->device->CreateDepthStencilView(texture, &v, slot);

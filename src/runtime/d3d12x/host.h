@@ -29,6 +29,13 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format);
 // The formats host_rtv and host_dsv give a texture's views.
 DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format);
 DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format);
+// A shader view of a host texture of `resource_format` the host accepts, from the title's view
+// `v` (bindings.cpp): depth formats as their readable twins, a depth texture's depth plane in the
+// one format it is read as and its stencil (an 8-bit view) on plane 1 as unsigned integers, only
+// formats the device reads in shaders. False when there is none: an invalid view removes the
+// device. `image_flags`: how shaders read it (shader::kImage*).
+bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
+                    uint32_t& image_flags);
 // Drops a console resource's host texture and its views (the console resource is going away).
 void forget_host_texture(const void* console_resource);
 // The host texture of a GPU-written console resource whose memory starts at `address` (its

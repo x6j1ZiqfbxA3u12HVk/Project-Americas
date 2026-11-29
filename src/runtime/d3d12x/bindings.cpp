@@ -701,39 +701,65 @@ Bindings* ready() {
   return b.usable ? &b : nullptr;
 }
 
-// A texture view the host accepts, from the title's: depth formats as their readable twins,
-// stencil views on plane 1 (and read as unsigned integers), and only formats the device can
-// read in shaders. False when there is none: an invalid view would remove the device.
+}  // namespace
+
+// A texture view the host accepts, from the title's (host.h).
 bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
                     uint32_t& image_flags) {
   resource_format = static_cast<DXGI_FORMAT>(host_format(resource_format));  // the console's own formats: the host's
   DXGI_FORMAT f = static_cast<DXGI_FORMAT>(host_format(v.Format ? v.Format : resource_format));
   UINT plane = 0;
   image_flags = shader::kImageFloat;
-  switch (f) {
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_R32_TYPELESS: f = DXGI_FORMAT_R32_FLOAT; break;
-    case DXGI_FORMAT_D16_UNORM:
-    case DXGI_FORMAT_R16_TYPELESS: f = DXGI_FORMAT_R16_UNORM; break;
+  // A depth texture: its depth in the one format the host reads that plane as, whatever the view
+  // says (the console's 16-bit depth is 24-bit here); an 8-bit view is of its stencil (the
+  // console's own plane), read on plane 1 as unsigned integers. D3D12 takes no other view of it.
+  DXGI_FORMAT depth_view = DXGI_FORMAT_UNKNOWN, stencil_view = DXGI_FORMAT_UNKNOWN;
+  switch (resource_format) {
+    case DXGI_FORMAT_D32_FLOAT: depth_view = DXGI_FORMAT_R32_FLOAT; break;
+    case DXGI_FORMAT_D16_UNORM: depth_view = DXGI_FORMAT_R16_UNORM; break;
     case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24G8_TYPELESS: f = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+      depth_view = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+      stencil_view = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+      break;
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS: f = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-      plane = 1;
-      image_flags = shader::kImageUint;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+      depth_view = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+      stencil_view = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
       break;
     default: break;
   }
-  // A depth-stencil texture read as its depth: the view format its family takes.
-  if (plane == 0 && (resource_format == DXGI_FORMAT_R32G8X24_TYPELESS || resource_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) &&
-      (f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_R32_TYPELESS)) {
-    f = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-  }
-  if (plane == 0 && (resource_format == DXGI_FORMAT_R24G8_TYPELESS || resource_format == DXGI_FORMAT_D24_UNORM_S8_UINT) &&
-      (f == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_R32_TYPELESS)) {
-    f = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+  if (depth_view) {
+    switch (f) {
+      case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+      case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+      case DXGI_FORMAT_R8_TYPELESS:
+      case DXGI_FORMAT_R8_UINT:
+      case DXGI_FORMAT_R8_SINT:
+      case DXGI_FORMAT_R8_UNORM:
+      case DXGI_FORMAT_R8_SNORM:
+        if (!stencil_view) {
+          static std::atomic<int> told{0};
+          if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+            logf("gpu: no stencil view (format %u) of depth texture format %u: it has no stencil", f, resource_format);
+          }
+          return false;
+        }
+        f = stencil_view;
+        plane = 1;
+        image_flags = shader::kImageUint;
+        break;
+      default: f = depth_view; break;
+    }
+  } else {
+    // Another texture: depth formats in its views as their readable twins.
+    switch (f) {
+      case DXGI_FORMAT_D32_FLOAT:
+      case DXGI_FORMAT_R32_TYPELESS: f = DXGI_FORMAT_R32_FLOAT; break;
+      case DXGI_FORMAT_D16_UNORM:
+      case DXGI_FORMAT_R16_TYPELESS: f = DXGI_FORMAT_R16_UNORM; break;
+      default: break;
+    }
   }
   D3D12_FEATURE_DATA_FORMAT_SUPPORT support{f, {}, {}};
   if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
@@ -750,8 +776,6 @@ bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHA
   v.Texture2D = {0, mips, plane, 0.0f};
   return true;
 }
-
-}  // namespace
 
 uint32_t image_format(uint32_t dxgi) {
   switch (static_cast<DXGI_FORMAT>(dxgi)) {
@@ -927,8 +951,9 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (ID3D12Resource* target = host_texture_at(address, &target_desc)) {
     const D3D12_RESOURCE_DESC td = target->GetDesc();
     const FormatSize a = format_size(td.Format), c = format_size(resource.Format);
+    // Not of a depth target: D3D12 copies depth only into depth of its own format.
     if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
-        a.block == 1 && c.block == 1 && td.Format != resource.Format) {
+        a.block == 1 && c.block == 1 && td.Format != resource.Format && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
       D3D12_RESOURCE_DESC cd{};
       cd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
       cd.Width = width;
