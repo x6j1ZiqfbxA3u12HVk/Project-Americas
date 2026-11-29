@@ -2440,3 +2440,33 @@ simpler.
   **Next:** find the writer. Watch that address (a data breakpoint on the title's threads for
   CPU writes, and log any recorded command whose arguments point within 64 bytes of it), then
   give the writer what it waits for.
+
+## Queues as the console runs them; the world's compute programs prebuilt (2026-11-29, afternoon)
+
+* **The user's run (08:03, every shader translated):** no unimplemented console calls; no list
+  waits let go. Mesh pipelines: 32 made, none refused. Frame summaries stop after frame 3000
+  (~88,000 requests): the game starts dispatching world compute programs, each pipeline is made
+  at its first dispatch and the dispatch waits for it, and the driver took 3-16 s for each of
+  ~30 large ones (170-250 KiB of DXIL), two at a time. The frame stalls for minutes: loading
+  looks stopped.
+* **Fixed** (committed, 124 tests):
+  - A list executed before its Close holds its queue until the Close, and what it records after
+    the execute is part of it (the console's asynchronous execution; the game's lists turn
+    automatic kickoffs off and never call KickoffX). Before, such a list was submitted as it
+    stood: later commands, its later value writes too, never ran. That is a candidate writer
+    for the counter at `0xd8437fe58` that "no list of ours" wrote. The frame summary now counts
+    "lists executed before Close". Test `d3d12x_list_executed_before_close_holds_its_queue`.
+  - A held queue keeps each list's work apart from the list, so the title may Reset and record
+    it again before the queue submits it. Before, the reset dropped the held work and the queue
+    ran the new recording instead. Test `d3d12x_held_list_keeps_its_work_through_reset`.
+  - AllocateFromCommandAllocatorX space lives in the command allocator ("same lifetime as the
+    associated command list") and is reused at the allocator's Reset, not the list's.
+  - `americas --prebuild wanted` also takes `rt6\dispatched.txt` (each compute program a
+    dispatch asked for; the runtime notes them). `--prebuild all` adds every other compute
+    program, smallest first. Prebuilds compile two at a time. The pipeline library is saved 10 s
+    after a new pipeline (in-game compiles were lost when a run ended between saves).
+* **Running:** `tools\step3\prebuild-americas.ps1 -What all` (log `logs\prebuild.log`, summary
+  `cache\shaders\bench\prebuild-americas.txt`). The programs runs asked for come first. Stop it
+  any time (end americas.exe): what it built stays in the library and the driver's cache.
+* **Next:** one short run to read the frame summary's "lists executed before Close" and whether
+  the `0xd8437fe58` wait is met now.
