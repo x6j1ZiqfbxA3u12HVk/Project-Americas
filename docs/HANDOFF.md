@@ -2856,3 +2856,24 @@ run; the PC was in use):
   debug layer adds its own. A smaller upload budget during such runs, or validating without the
   debug layer's other checks, would leave room. Then read the `GPU-BASED VALIDATION` lines for
   `786280d5…`'s list.
+
+### The validation run, second try (23:33, `logs\run-1129-2333-gbv-watchdog.txt`)
+
+* With validation's resource state tracking off (`SetGPUBasedValidationFlags(DISABLE_STATE_TRACKING)`;
+  the unit test still sees a heap index past the end) and `AMERICAS_UPLOAD_BUDGET_MB=128`, shared
+  GPU memory stayed at 4.5 of 7.3 GiB and the run reached the world (`tools\game-run-world-gbv.cmd`,
+  30 min).
+* `786280d5…` was recorded into a validated list, and then **no device loss and no validation
+  report**: the world's graphics pipelines (about 38, 200-370 KiB of DXIL, 10-25 s each in the
+  driver, commit swinging up to 23 GiB) were compiled one after another, the frame stood at 2291 for
+  ~10 minutes, and the title's watchdog ended the run (`+0x23cf683` writes 0). The validated list
+  most likely never ran behind those compiles. (Without state tracking, validation may also not
+  see a descriptor of a destroyed resource: to check if it reports nothing next time.)
+* None of those graphics pipelines had been compiled before: the earlier runs lost the device
+  before reaching them. They are in the library now (saved 10 s after each) and in the recipes.
+* **Running when this was written:** `prebuild-americas.ps1 -What graphics` (every graphics, stream
+  and mesh recipe noted so far into the library; log `logs\prebuild.log`). Then the next world run
+  meets no in-game compiles, and shows whether `786280d5…` still loses the device (DRED-only:
+  `game-run-world-dred.cmd`) and what validation says of it (`game-run-world-gbv.cmd`).
+* Pipelines are kept: the second world run tonight loaded 893 from the library and compiled 5 (the
+  first compiled 47). Validation's own instrumented copies are compiled fresh every run.

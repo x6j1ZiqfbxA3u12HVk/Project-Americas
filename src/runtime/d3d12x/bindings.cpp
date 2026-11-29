@@ -621,12 +621,18 @@ struct Bindings {
     // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
     // kUploadBudget the remaining textures stay dirty for a later submission. Unbounded, it
     // reached gigabytes while the GPU was busy, and the process's commit with it.
+    // AMERICAS_UPLOAD_BUDGET_MB: another budget (diagnosis runs that need the shared memory).
+    static const uint64_t budget = [] {
+      char text[16] = {};
+      const uint64_t mb = GetEnvironmentVariableA("AMERICAS_UPLOAD_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 0;
+      return mb ? mb << 20 : kUploadBudget;
+    }();
     uint64_t in_flight = 0;
     for (const Retired& r : retired) in_flight += r.bytes;
     size_t deferred = 0;
     for (Texture& t : textures) {
       if (!t.dirty || !t.resource) continue;
-      if (in_flight >= kUploadBudget) {
+      if (in_flight >= budget) {
         ++deferred;
         continue;
       }

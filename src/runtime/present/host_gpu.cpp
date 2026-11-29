@@ -211,6 +211,11 @@ HostGpu* make() {
       d->EnableDebugLayer();
       ComPtr<ID3D12Debug1> d1;
       if (gbv && SUCCEEDED(d.As(&d1))) d1->SetEnableGPUBasedValidation(TRUE);
+      // Without resource state tracking: it keeps state for every subresource of tens of thousands
+      // of resources, and with it the GPU's shared memory ran out before the world. The descriptor
+      // checks (heap bounds, descriptors of resources gone) are what is wanted.
+      ComPtr<ID3D12Debug3> d3;
+      if (gbv && SUCCEEDED(d.As(&d3))) d3->SetGPUBasedValidationFlags(D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING);
     } else {
       logf("gpu: no D3D12 debug layer (install Windows' Graphics Tools)");
     }
