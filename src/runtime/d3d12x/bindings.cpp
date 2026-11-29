@@ -240,6 +240,10 @@ struct Bindings {
     const void* list;  // the list that reads it
     ComPtr<ID3D12Resource> resource;
     uint64_t bytes = 0;  // its size (upload memory in flight)
+    // An outgrown table: other lists recorded before it was replaced read it too (their root
+    // UAV is its address), held ones submitted late; kept until none from before remains.
+    bool shared = false;
+    uint64_t epoch = 0;
   };
   static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
   uint64_t uploads_deferred = 0;
@@ -532,7 +536,10 @@ struct Bindings {
   // Lets go of the buffers the GPU is done with; logs the ones waiting as they grow.
   void reclaim() {
     present::HostGpu* gpu = present::host_gpu();
-    std::erase_if(retired, [gpu](const Retired& r) { return r.fence != kPending && gpu->done(r.fence); });
+    const uint64_t oldest = oldest_held_list_epoch();
+    std::erase_if(retired, [gpu, oldest](const Retired& r) {
+      return r.fence != kPending && gpu->done(r.fence) && (!r.shared || oldest > r.epoch);
+    });
     const uint64_t oldest_held = oldest_held_list_epoch();
     for (auto it = evicted.begin(); it != evicted.end();) {
       if (!it->fence && frames >= it->frame + 3 && oldest_held > it->epoch) it->fence = gpu->signal();
@@ -626,7 +633,12 @@ struct Bindings {
         ComPtr<ID3D12Resource> grown =
             buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (!grown) return;  // the old table stays (and stays dirty): tried again at the next flush
-        if (table) retired.push_back({kPending, recording, table, table->GetDesc().Width});
+        if (table) {
+          retired.push_back({kPending, recording, table, table->GetDesc().Width, true, g_drop_epoch.load()});
+          ++g_drop_epoch;
+          static std::atomic<int> told{0};
+          if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("bindings: the table grows to %s", format_bytes(bytes).c_str());
+        }
         table = std::move(grown);
         table_bytes = bytes;
       }
