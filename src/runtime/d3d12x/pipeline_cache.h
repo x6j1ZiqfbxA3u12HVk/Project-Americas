@@ -21,6 +21,9 @@ void save_pipeline_cache();
 // The cache folder (the one holding d3d12\host-pipelines.bin) when no title process gives it:
 // for building pipelines ahead of a run (the prebuild test).
 void set_pipeline_cache_dir(const std::filesystem::path& dir);
+// How many driver compiles may run at once (two by default, for game runs); a program over
+// 1 MiB of DXIL compiles alone. Raised only, before compiles start (the prebuild).
+void set_compile_slots(int slots);
 // "pipelines loaded from the library N, compiled M", for the frame summary.
 std::string pipeline_cache_counts();
 

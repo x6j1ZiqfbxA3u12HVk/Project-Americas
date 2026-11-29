@@ -258,7 +258,11 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     pso->Release();
     return true;
   };
-  // Two at a time, as the driver compiles in game runs (pipeline_cache.cpp), in list order.
+  // Half the processor's threads at a time (no game runs beside a prebuild; a program over 1 MiB
+  // of DXIL still compiles alone), in list order.
+  const int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 2, 8);
+  set_compile_slots(workers);
+  logf("prebuild: %d at a time", workers);
   std::atomic<size_t> next{0};
   const auto work = [&] {
     for (size_t at; (at = next.fetch_add(1)) < list.size();) {
@@ -291,9 +295,10 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
       build(m, root, code);
     }
   };
-  std::thread second(work);
+  std::vector<std::thread> others;
+  for (int k = 1; k < workers; ++k) others.emplace_back(work);
   work();
-  second.join();
+  for (std::thread& t : others) t.join();
   logf("prebuild: done, %d failed", failed.load());
   return failed.load();
 }
