@@ -2250,7 +2250,7 @@ void log_unmet_waits(const Recording& r) {
           for (const auto& [a, v] : g_written) close_by += a - (address & ~0xFFFull) < 0x2000;
           last += ", " + std::to_string(close_by) + " written addresses within its 8 KiB";
         }
-        logf("gpu: a list waits for the value at 0x%s (comparison %u, reference %llu, now %llu; %s): not met in 2 s, let go",
+        logf("gpu: a list waits for the value at 0x%s (comparison %u, reference %llu, now %llu; %s): not met, let go",
              hex(address).c_str(), comparison, static_cast<unsigned long long>(reference),
              static_cast<unsigned long long>(read_value(address, bytes)), last.c_str());
       }

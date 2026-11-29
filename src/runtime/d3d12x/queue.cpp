@@ -194,6 +194,12 @@ bool run_op(QueueOp& op) {
           return GetEnvironmentVariableA("AMERICAS_LIST_WAIT_MS", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 2000ull;
         }();
         if (ready > 0 || now - op.held_since < let_go_ms) break;
+        {
+          static std::atomic<int> told{0};
+          if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+            logf("d3d12x: a list's wait held its queue %llu ms: let go", static_cast<unsigned long long>(now - op.held_since));
+          }
+        }
         if (held) {
           let_go_list_work_waits(*op.works[ready]);  // the head list, held 2 s
         } else {
