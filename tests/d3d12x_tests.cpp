@@ -1055,6 +1055,25 @@ TEST_CASE(d3d12x_texel_copy_from_a_gpu_texture_on_the_gpu) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// A console pipeline's depth-stencil state from its packet's registers, with values the game's
+// pipelines carry: a reversed-Z test without writes, a depth-writing less-than, a stencil test
+// (equal, both faces) that counts up where it passes, and depth and stencil off.
+TEST_CASE(d3d12x_console_depth_stencil_from_registers) {
+  using namespace am;
+  D3D12_DEPTH_STENCIL_DESC d = console_depth_stencil(0x007007e2u, 0, 0x0100ff00u);
+  CHECK(d.DepthEnable && d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO && d.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+  CHECK(!d.StencilEnable);
+  d = console_depth_stencil(0x00700796u, 0, 0x0100ff00u);
+  CHECK(d.DepthEnable && d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL && d.DepthFunc == D3D12_COMPARISON_FUNC_LESS);
+  d = console_depth_stencil(0x002002f1u, 0x00080080u, 0x01ffff00u);
+  CHECK(!d.DepthEnable && d.StencilEnable && d.StencilReadMask == 0xFF && d.StencilWriteMask == 0xFF);
+  CHECK(d.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_EQUAL && d.BackFace.StencilFunc == D3D12_COMPARISON_FUNC_EQUAL);
+  CHECK(d.FrontFace.StencilPassOp == D3D12_STENCIL_OP_INCR && d.BackFace.StencilPassOp == D3D12_STENCIL_OP_INCR);
+  CHECK(d.FrontFace.StencilFailOp == D3D12_STENCIL_OP_KEEP && d.FrontFace.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP);
+  d = console_depth_stencil(0x007007f0u, 0, 0x0100ff00u);
+  CHECK(!d.DepthEnable && !d.StencilEnable);
+}
+
 // DeserializeGraphicsPipelineStateX's description: the root signature, the register-state packet
 // and the pipeline metadata (address, size each), then four words a stage in the order PS, VS,
 // GS, ES, HS, LS (instructions, size, metadata, size). The pipeline takes its programs from the

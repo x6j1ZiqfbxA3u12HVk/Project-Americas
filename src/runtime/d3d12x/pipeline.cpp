@@ -63,9 +63,16 @@ struct ConsolePipeline {
   std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
   std::vector<std::string> names;  // the elements' semantic names
   bool layout_ok = false;
-  uint32_t blend[8] = {};  // CB_BLEND0..7_CONTROL, from the first metadata block
+  uint32_t blend[8] = {};  // CB_BLEND0..7_CONTROL, from the register packet
   bool has_blend_desc = false;  // a derived pipeline's blend state (slot 55), in place of `blend`
   D3D12_BLEND_DESC blend_desc{};
+  // The rest of the packet's render-state group: DB_DEPTH_CONTROL, DB_STENCIL_CONTROL,
+  // DB_STENCILREFMASK and its back-face twin, CB_TARGET_MASK.
+  bool has_depth_regs = false;
+  uint32_t depth_control = 0, stencil_control = 0, stencil_masks = 0, stencil_masks_bf = 0;
+  uint32_t target_mask = 0xFFFFFFFFu;
+  bool has_depth_desc = false;  // a derived pipeline's depth-stencil state, in place of the registers
+  D3D12_DEPTH_STENCIL_DESC depth_desc{};
   std::mutex lock;
   bool failed = false;  // a stage or layout we cannot make: not tried again
   bool mesh = false;    // a mesh program and a pixel shader: drawn with DispatchMesh
@@ -962,6 +969,86 @@ D3D12_RENDER_TARGET_BLEND_DESC blend_of(uint32_t v) {
   return d;
 }
 
+// The register packet's render-state group, in the order the console keeps it: depth control,
+// stencil control, the two stencil reference/mask words, a word, the target mask, then
+// CB_BLEND0..7_CONTROL. It starts at +0xB8, or at +0x10C in the longer packets (more registers
+// ahead of it: the pipelines that write depth). Both stencil words carry the same op value byte,
+// which tells the group is there.
+void read_render_state(const std::vector<uint8_t>& packet, ConsolePipeline& c) {
+  const size_t base = packet.size() >= 448 ? 0x10C : 0xB8;
+  uint32_t r[14] = {};
+  if (packet.size() >= base + sizeof r) std::memcpy(r, packet.data() + base, sizeof r);
+  if (packet.size() < base + sizeof r || (r[2] >> 24) != (r[3] >> 24)) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: a register packet of %zu bytes without its render-state group where expected", packet.size());
+    if (packet.size() >= 0xF0) std::memcpy(c.blend, packet.data() + 0xD0, sizeof c.blend);
+    return;
+  }
+  c.depth_control = r[0];
+  c.stencil_control = r[1];
+  c.stencil_masks = r[2];
+  c.stencil_masks_bf = r[3];
+  c.target_mask = r[5];
+  std::memcpy(c.blend, r + 6, sizeof c.blend);
+  c.has_depth_regs = true;
+}
+
+// DB_STENCIL_CONTROL's 4-bit ops: keep, zero, ones, replace (test value, op value), add and
+// subtract clamped, invert, add and subtract wrapped, then logic ops D3D12 has none of.
+D3D12_STENCIL_OP stencil_op(uint32_t v) {
+  switch (v & 15) {
+    case 1: return D3D12_STENCIL_OP_ZERO;
+    case 3:
+    case 4: return D3D12_STENCIL_OP_REPLACE;
+    case 5: return D3D12_STENCIL_OP_INCR_SAT;
+    case 6: return D3D12_STENCIL_OP_DECR_SAT;
+    case 7: return D3D12_STENCIL_OP_INVERT;
+    case 8: return D3D12_STENCIL_OP_INCR;
+    case 9: return D3D12_STENCIL_OP_DECR;
+    default: return D3D12_STENCIL_OP_KEEP;
+  }
+}
+
+// The registers' compare functions (never, less, equal, less-equal, greater, not-equal,
+// greater-equal, always) in D3D12's order, one up.
+D3D12_COMPARISON_FUNC compare_of(uint32_t v) { return static_cast<D3D12_COMPARISON_FUNC>((v & 7) + 1); }
+
+// A console pipeline's depth-stencil state for a draw with `depth` bound (off without one).
+D3D12_DEPTH_STENCIL_DESC depth_stencil_of(const ConsolePipeline& c, DXGI_FORMAT depth) {
+  D3D12_DEPTH_STENCIL_DESC d{};
+  d.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+  d.FrontFace = d.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+  if (depth == DXGI_FORMAT_UNKNOWN) return d;
+  if (c.has_depth_desc) return c.depth_desc;
+  if (!c.has_depth_regs) return d;
+  return console_depth_stencil(c.depth_control, c.stencil_control, c.stencil_masks);
+}
+
+}  // namespace
+
+D3D12_DEPTH_STENCIL_DESC console_depth_stencil(uint32_t dc, uint32_t sc, uint32_t stencil_masks) {
+  D3D12_DEPTH_STENCIL_DESC d{};
+  d.DepthEnable = (dc >> 1) & 1;
+  d.DepthWriteMask = d.DepthEnable && ((dc >> 2) & 1) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+  d.DepthFunc = compare_of(dc >> 4);
+  d.StencilEnable = dc & 1;
+  d.StencilReadMask = static_cast<UINT8>(stencil_masks >> 8);
+  d.StencilWriteMask = static_cast<UINT8>(stencil_masks >> 16);
+  d.FrontFace = {stencil_op(sc), stencil_op(sc >> 8), stencil_op(sc >> 4), compare_of(dc >> 8)};
+  d.BackFace = (dc >> 7) & 1 ? D3D12_DEPTH_STENCILOP_DESC{stencil_op(sc >> 12), stencil_op(sc >> 20), stencil_op(sc >> 16), compare_of(dc >> 20)}
+                             : d.FrontFace;
+  return d;
+}
+
+namespace {
+
+// Each target's write mask from CB_TARGET_MASK (4 bits a target), unless a derived pipeline's
+// blend state gave its own.
+void apply_target_mask(const ConsolePipeline& c, D3D12_BLEND_DESC& b) {
+  if (!c.has_depth_regs || c.has_blend_desc) return;
+  for (int k = 0; k < 8; ++k) b.RenderTarget[k].RenderTargetWriteMask = static_cast<UINT8>((c.target_mask >> (4 * k)) & 0xF);
+}
+
 // The shader kind in a DXIL container's program header (0 pixel, 1 vertex, ...); -1 without one.
 int dxil_kind(const std::vector<uint8_t>& dxil) {
   std::string error;
@@ -1176,10 +1263,11 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   s.blend.value.IndependentBlendEnable = TRUE;
   for (int k = 0; k < 8; ++k) s.blend.value.RenderTarget[k] = blend_of(c.blend[k]);
   if (c.has_blend_desc) s.blend.value = c.blend_desc;
+  apply_target_mask(c, s.blend.value);
   s.sample_mask.value = UINT_MAX;
   s.rasterizer.value = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
                         D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
-  s.depth.value = {};  // depth testing stays off until the depth registers are read, as for the others
+  s.depth.value = depth_stencil_of(c, depth);
   s.targets.value.NumRenderTargets = static_cast<UINT>(key.size() - 2);
   for (size_t k = 0; k + 2 < key.size(); ++k) s.targets.value.RTFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
   s.depth_format.value = depth;
@@ -1290,6 +1378,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   d.BlendState.IndependentBlendEnable = TRUE;
   for (int k = 0; k < 8; ++k) d.BlendState.RenderTarget[k] = blend_of(c.blend[k]);
   if (c.has_blend_desc) d.BlendState = c.blend_desc;
+  apply_target_mask(c, d.BlendState);
   d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   d.NumRenderTargets = static_cast<UINT>(key.size() - 2);
   for (size_t k = 0; k + 2 < key.size(); ++k) d.RTVFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
@@ -1300,7 +1389,8 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     return nullptr;
   }
   if (!gs.empty()) d.GS = {gs.data(), gs.size()};
-  d.DSVFormat = depth;  // depth testing stays off until the depth registers are read
+  d.DSVFormat = depth;
+  d.DepthStencilState = depth_stencil_of(c, depth);
   // Everything the description points to, kept with the job.
   struct Job {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
@@ -1369,9 +1459,9 @@ void capture_console_blocks(PipelineState* p, const void* desc, bool compute) {
     bundle.insert(bundle.end(), block.begin(), block.end());
     return true;
   };
-  // The packet: the blend registers (CB_BLEND0..7_CONTROL) at +0xD0. The pipeline metadata: the
-  // input layout.
-  if (take(words[1], words[2], false) && !compute && block.size() >= 0xF0) std::memcpy(console->blend, block.data() + 0xD0, sizeof console->blend);
+  // The packet: its render-state group (depth, stencil, target mask, blend). The pipeline
+  // metadata: the input layout.
+  if (take(words[1], words[2], false) && !compute) read_render_state(block, *console);
   if (take(words[3], words[4], false) && !compute) read_input_layout(block, *console);
   for (int stage = 0; stage < (compute ? 1 : kStages); ++stage) {
     const uint64_t* e = words + 5 + 4 * stage;
@@ -1467,12 +1557,20 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
     std::copy(std::begin(b->console->blend), std::end(b->console->blend), p->console->blend);
     p->console->has_blend_desc = b->console->has_blend_desc;
     p->console->blend_desc = b->console->blend_desc;
+    p->console->has_depth_regs = b->console->has_depth_regs;
+    p->console->depth_control = b->console->depth_control;
+    p->console->stencil_control = b->console->stencil_control;
+    p->console->stencil_masks = b->console->stencil_masks;
+    p->console->stencil_masks_bf = b->console->stencil_masks_bf;
+    p->console->target_mask = b->console->target_mask;
+    p->console->has_depth_desc = b->console->has_depth_desc;
+    p->console->depth_desc = b->console->depth_desc;
   }
   // The replaced states: `count` entries of 332 bytes, a type (0 depth-stencil, 1 rasterizer,
   // 2 blend, 3 sample mask, 4 pixel shader options, 5 depth-stencil options, 6 shader limits,
   // 7 tessellation parameters) and the state. A stream pipeline (the title's full description)
-  // takes the D3D12 ones in place; a console pipeline takes blend (its depth state is not read
-  // yet). The others are hints for the console's hardware.
+  // takes the D3D12 ones in place; a console pipeline takes blend and depth-stencil (in place of
+  // its registers). The others are hints for the console's hardware.
   constexpr size_t kEntry = 4 + sizeof(D3D12_BLEND_DESC);
   std::string types;
   for (UINT k = 0; k < count && k < 16; ++k) {
@@ -1482,7 +1580,12 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
     types += (types.empty() ? "" : " ") + std::to_string(type);
     if (type == 0) {
       D3D12_DEPTH_STENCIL_DESC d{};
-      if (p->stream && read_guarded(e + 4, &d, sizeof d)) p->stream->desc.DepthStencilState = d;
+      if (!read_guarded(e + 4, &d, sizeof d)) continue;
+      if (p->console) {
+        p->console->has_depth_desc = true;
+        p->console->depth_desc = d;
+      }
+      if (p->stream) p->stream->desc.DepthStencilState = d;
     } else if (type == 1) {
       D3D12_RASTERIZER_DESC r{};
       if (p->stream && read_guarded(e + 4, &r, sizeof r)) p->stream->desc.RasterizerState = r;

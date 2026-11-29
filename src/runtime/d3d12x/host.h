@@ -54,6 +54,10 @@ struct TexelCopy {
   uint64_t notify_at = 0, notify_bytes = 0;  // what the copy changes there
 };
 bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out);
+// pipeline.cpp: a console pipeline's depth-stencil state from its register packet's
+// DB_DEPTH_CONTROL, DB_STENCIL_CONTROL and DB_STENCILREFMASK (the masks; the reference is the
+// list's, OMSetStencilRef).
+D3D12_DEPTH_STENCIL_DESC console_depth_stencil(uint32_t depth_control, uint32_t stencil_control, uint32_t stencil_masks);
 
 // host_pipeline.cpp: the 24-byte marker (hex) of a shader container's program of a stage (a
 // stream subobject type: 1 VS, 2 PS, 6 CS); its precompiled DXIL; a host graphics pipeline
