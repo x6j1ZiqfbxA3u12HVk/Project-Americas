@@ -1127,12 +1127,44 @@ ID3D12PipelineState* copy_arguments_pipeline() {
     const std::string hlsl = shader::runtime_prelude() + R"(
 RWByteAddressBuffer am_dst : register(u3);
 // am_user[0]: source (lo, hi), dwords, destination byte offset; am_user[1]: count source (lo, hi),
-// whether there is one, the max count; the count goes after the records.
+// whether there is one, the max count; am_user[2]: a record's dwords, its kind (0 copied as it
+// is, 1 draw, 2 indexed draw, 3 dispatch, 4 mesh dispatch), the widest dispatch in x the host
+// runs. The count goes after the records. One thread a record.
+//
+// A record's counts as the GPU would take them: the title leaves all ones in the records it has
+// not filled (the work that fills them did not run, or not yet), and run as asked such a record
+// is a dispatch of billions of groups, which keeps the GPU until Windows resets it. A record that
+// cannot be the title's runs empty: draws of 2^24 vertices or instances and more; dispatches
+// over 2^20 groups in x (the console's counts are 32 bits; AMD's hardware runs up to there as
+// asked, other hosts up to D3D12's 65,535) or 65,535 in y or z, or 2^26 groups in all; mesh
+// dispatches over D3D12's limits.
 [numthreads(64, 1, 1)]
 void am_copy_arguments(uint3 id : SV_DispatchThreadID) {
   const uint64_t source = am_u64(am_user[0].x, am_user[0].y);
   const uint dwords = am_user[0].z, to = am_user[0].w;
-  if (id.x < dwords) am_dst.Store(to + id.x * 4u, am_load(source + uint64_t(id.x) * 4u));
+  const uint per = max(am_user[2].x, 1u), kind = am_user[2].y, widest = am_user[2].z;
+  if (id.x < dwords / per) {
+    const uint first = id.x * per;
+    for (uint k = 0u; k < per; ++k) am_dst.Store(to + (first + k) * 4u, am_load(source + uint64_t(first + k) * 4u));
+    if (kind != 0u) {
+      uint3 a = uint3(am_load(source + uint64_t(first) * 4u), am_load(source + uint64_t(first + 1u) * 4u),
+                      per >= 3u ? am_load(source + uint64_t(first + 2u) * 4u) : 0u);
+      bool empty = false;
+      if (kind <= 2u) {
+        empty = a.x >= (1u << 24) || a.y >= (1u << 24);
+      } else if (kind == 3u) {
+        empty = a.x > (1u << 20) || a.y > 65535u || a.z > 65535u ||
+                uint64_t(a.x) * uint64_t(a.y) * uint64_t(a.z) > (uint64_t(1) << 26);
+        a.x = min(a.x, widest);
+      } else {
+        empty = a.x > 65535u || a.y > 65535u || a.z > 65535u || uint64_t(a.x) * uint64_t(a.y) * uint64_t(a.z) > (uint64_t(1) << 22);
+      }
+      if (empty) a = uint3(0u, 0u, 0u);
+      am_dst.Store(to + first * 4u, a.x);
+      am_dst.Store(to + (first + 1u) * 4u, a.y);
+      if (kind >= 3u) am_dst.Store(to + (first + 2u) * 4u, a.z);
+    }
+  }
   if (id.x == 0u) {
     const uint count = am_user[1].z != 0u ? am_load(am_u64(am_user[1].x, am_user[1].y)) : am_user[1].w;
     am_dst.Store(to + dwords * 4u, min(count, am_user[1].w));
@@ -1176,7 +1208,7 @@ ID3D12CommandSignature* host_signature(D3D12_INDIRECT_ARGUMENT_TYPE type, uint32
 }  // namespace
 
 bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
-                             uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max) {
+                             uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max, uint32_t stride, uint32_t kind) {
   ID3D12PipelineState* copy = copy_arguments_pipeline();
   ID3D12RootSignature* split_root = translated_split_root_signature();
   if (!copy || !split_root || !to) return false;
@@ -1187,11 +1219,20 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
   list->SetComputeRootSignature(split_root);
   list->SetComputeRootUnorderedAccessView(1, table);
   list->SetComputeRootUnorderedAccessView(2, to->GetGPUVirtualAddress());
-  const uint32_t user[8] = {static_cast<uint32_t>(source), static_cast<uint32_t>(source >> 32), dwords, static_cast<uint32_t>(at),
-                            static_cast<uint32_t>(count_source), static_cast<uint32_t>(count_source >> 32), count_source ? 1u : 0u, max};
-  list->SetComputeRoot32BitConstants(0, 8, user, 0);
+  // The widest dispatch in x the host runs: AMD's hardware takes the console's 32-bit counts as
+  // they are (its dispatch packets are the console's), D3D12 promises 65,535.
+  static const uint32_t widest = [] {
+    present::HostGpu* gpu = present::host_gpu();
+    DXGI_ADAPTER_DESC1 d{};
+    return gpu && gpu->adapter && SUCCEEDED(gpu->adapter->GetDesc1(&d)) && d.VendorId == 0x1002 ? (1u << 20) : 65535u;
+  }();
+  const uint32_t per = std::max<uint32_t>(stride / 4, 1);
+  const uint32_t user[12] = {static_cast<uint32_t>(source), static_cast<uint32_t>(source >> 32), dwords, static_cast<uint32_t>(at),
+                             static_cast<uint32_t>(count_source), static_cast<uint32_t>(count_source >> 32), count_source ? 1u : 0u, max,
+                             per, kind, widest, 0};
+  list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy);
-  list->Dispatch(std::max<UINT>(1, (dwords + 63) / 64), 1, 1);
+  list->Dispatch(std::max<UINT>(1, (dwords / per + 63) / 64), 1, 1);
   list->ResourceBarrier(1, &uav);
   return true;
 }
@@ -1543,7 +1584,12 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
   if (!table) return skip("no binding table");
   h.compute_bound = false;  // the copy binds the split root signature; the next dispatch binds its own
-  if (!copy_indirect_arguments(list, table, a.indirect.Get(), at, source, static_cast<uint32_t>(records / 4), count_source, max)) {
+  const uint32_t kind = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW            ? 1u
+                        : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? 2u
+                        : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH      ? 3u
+                                                                                  : 4u;
+  if (!copy_indirect_arguments(list, table, a.indirect.Get(), at, source, static_cast<uint32_t>(records / 4), count_source, max, stride,
+                               kind)) {
     return skip("no copy program");
   }
   D3D12_RESOURCE_BARRIER to_args{};

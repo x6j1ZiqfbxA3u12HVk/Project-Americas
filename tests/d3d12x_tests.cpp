@@ -932,6 +932,74 @@ TEST_CASE(d3d12x_indirect_arguments_copied_on_the_gpu) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// Indirect records as the GPU takes them: one the title has not filled (all ones) runs empty, so a
+// dispatch of billions of groups cannot keep the GPU until Windows resets it; real records stay.
+TEST_CASE(d3d12x_indirect_records_the_title_left_unfilled_run_empty) {
+  using namespace am;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu) return;
+  auto* mem = static_cast<uint32_t*>(rt::mem::allocate_title_range(65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  CHECK(open_gpu_window(reinterpret_cast<uint64_t>(mem)));
+  const uint32_t dispatches[6] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 100, 2, 1};  // at +0
+  const uint32_t meshes[6] = {70000, 1, 1, 5, 1, 1};                                     // at +256
+  const uint32_t draws[8] = {48, 1, 0, 0, 0xFFFFFFFFu, 1, 0, 0};                         // at +512
+  std::memcpy(mem, dispatches, sizeof dispatches);
+  std::memcpy(mem + 64, meshes, sizeof meshes);
+  std::memcpy(mem + 128, draws, sizeof draws);
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC b{};
+  b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  b.Width = 4096;
+  b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+  b.SampleDesc.Count = 1;
+  b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  b.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  Microsoft::WRL::ComPtr<ID3D12Resource> args, back;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       IID_PPV_ARGS(&args))));
+  heap.Type = D3D12_HEAP_TYPE_READBACK;
+  b.Flags = D3D12_RESOURCE_FLAG_NONE;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&back))));
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+  gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+  flush_page_table(list.Get());
+  flush_bindings(list.Get());
+  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+  list->SetDescriptorHeaps(2, heaps);
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 0, base, 6, 0, 2, 12, 3));          // dispatches
+  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 256, base + 256, 6, 0, 2, 12, 4));  // mesh dispatches
+  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 512, base + 512, 8, 0, 2, 16, 1));  // draws
+  D3D12_RESOURCE_BARRIER to_copy{};
+  to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  to_copy.Transition = {args.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+  list->ResourceBarrier(1, &to_copy);
+  list->CopyBufferRegion(back.Get(), 0, args.Get(), 0, 4096);
+  list->Close();
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  uint32_t* out = nullptr;
+  CHECK(SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(&out))));
+  if (out) {
+    CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0);        // never filled: empty
+    CHECK(out[3] == 100 && out[4] == 2 && out[5] == 1);      // a real dispatch as asked
+    CHECK(out[6] == 2);                                      // the count
+    CHECK(out[64] == 0 && out[65] == 0 && out[66] == 0);     // past D3D12's mesh limit: empty
+    CHECK(out[67] == 5 && out[68] == 1 && out[69] == 1);
+    CHECK(out[128] == 48 && out[129] == 1);                  // a real draw
+    CHECK(out[132] == 0 && out[133] == 0);                   // never filled: empty
+  }
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 // Buffer copies and fills run on the GPU in the list's order (as the console's CP does them): an
 // unaligned copy, a second copy that reads what the first wrote, an unaligned fill; the bytes
 // around each stay as they were.

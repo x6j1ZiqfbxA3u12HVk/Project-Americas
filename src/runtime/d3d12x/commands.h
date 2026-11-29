@@ -142,12 +142,15 @@ void submit_list_works(const std::shared_ptr<ListWork>* works, size_t count);  /
 void after_submitted_work(void (*reach)(void* object, uint64_t value), void* object, uint64_t value);
 // queue.cpp: memory values or fences changed (a held queue may go on).
 void queue_values_changed();
-// ExecuteIndirect's argument copy (list.cpp): `dwords` dwords from title memory at `source`, then
-// the count (the dword at `count_source`, or `max` without one; at most `max`), into `to` (a UAV
-// buffer) at `at`, on the GPU in `list`'s order. `table`: the binding table. It binds the split
-// root signature. False without the copy program.
+// ExecuteIndirect's argument copy (list.cpp): `dwords` dwords from title memory at `source`, records
+// of `stride` bytes, then the count (the dword at `count_source`, or `max` without one; at most
+// `max`), into `to` (a UAV buffer) at `at`, on the GPU in `list`'s order. `kind` (1 draw, 2 indexed
+// draw, 3 dispatch, 4 mesh dispatch; 0 copied as it is): a record whose counts cannot be the
+// title's (all ones: one it has not filled) runs empty. `table`: the binding table. It binds the
+// split root signature. False without the copy program.
 bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
-                             uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max);
+                             uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max, uint32_t stride = 4,
+                             uint32_t kind = 0);
 
 // A memory copy or fill (`fill`: `bytes` of the 32-bit pattern `value`) between title addresses,
 // on the GPU in `list`'s order, as translated programs read and write memory (list.cpp; the
