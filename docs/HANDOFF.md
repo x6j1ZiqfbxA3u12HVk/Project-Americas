@@ -2294,3 +2294,58 @@ form, as several compute programs. The runtime runs them in order, round after r
 * Tests: `AM_SPLIT=<n> am_tests translate_` runs every translator test split (2, 4, 1000 → up to
   15 parts), with predicated rounds as the runtime does them. All 29 pass.
   `AM_DXIL_LLVM_PASSES` now also applies to `dxil_compile_file` (hand-edited HLSL experiments).
+
+## The runtime checked against the console's own API (2026-11-29)
+
+The user gave access to the console SDK (docs and headers; read to understand, our own code,
+real API names allowed). Unpacked outside the repository: `C:\Project Americas\tools\gdkx-docs`
+(Markdown docs) and `tools\gdkx-headers` (the Series X|S D3D12 header only). The user's rule:
+before building or keeping anything complex, check how the console does it, then make it ours,
+simpler.
+
+* **Slot numbers.** Each interface's slots are IUnknown's three, then its function tables in
+  inheritance order (`slots.py` in a session scratchpad did this; anchors all agree: Close 9,
+  DrawInstanced 12, SetDescriptorHeaps 32, Wait64BitValueX 74, DispatchMesh 129, ResetX 139,
+  Barrier 146, AllocateFromCommandAllocatorX 148). What it fixed:
+  - list slots 56-63 were misnamed. They are SetMarker, BeginEvent, EndEvent, InsertGpuMarker,
+    InsertTimingMarker, **ExecuteIndirect (61)**, **CopyMemoryToMemoryX (62)** and
+    **FillMemoryWith32BitValueX (63)**; the copy and fill were dropped and now run in title
+    memory with the other copies. 28-31 are BeginQuery, EndQuery, ResolveQueryData and
+    SetPredication.
+  - the quiet slots: 75 SetPixelShaderDepthForceZOrderX and 126 RSSetShadingRate (hints,
+    ignored); 131/132 **SyncTopOfPipeX / SyncBottomOfPipeX** (pipeline flushes and cache
+    syncs: now a host UAV barrier); 142 OMSetSampleMaskX (a sample mask per pixel of a quad:
+    logged, the host's comes from the pipeline).
+  - device 55/57/67 are CreateDerivedGraphicsPipelineStateX, DeserializeGraphicsPipelineStateX
+    and DeserializeComputePipelineStateX; 70/71 CreatePlacedRawShader/UnorderedAccessViewX;
+    127 CreateCommittedResource3; 133 CreatePlacedResourceX1. Queue 35 is
+    ExecuteCommandLists2X, fence 12 GetGpuAddressX. All renamed in the code.
+* **Pipeline descriptions by their layout.** DeserializeGraphicsPipelineStateX's description is
+  the root signature, the register-state packet and the pipeline metadata (address and size
+  each), then four words a stage (instructions, size, metadata, size) in the order PS, VS, GS,
+  ES, HS, LS. Mesh programs run as the GS stage on this GPU. Compute has CS only. We had walked
+  (address, size) pairs until one looked wrong; `capture_console_blocks` now reads the fields
+  (test `d3d12x_deserialized_pipeline_takes_its_stages`). CreateDerivedGraphicsPipelineStateX
+  takes N entries of 332 bytes (type: 0 depth-stencil, 1 rasterizer, 2 blend, 3 sample mask, 4
+  pixel shader options, 5 depth-stencil options, 6 shader limits, 7 tessellation); we read only
+  the first, as blend. Now all are read; stream pipelines take 0-3, console pipelines blend
+  (their depth state from the packet is still not read: next for graphics).
+* **Queue semantics (the loading crawl).** On the console a queue's Signal lands when the GPU has
+  run the queue's earlier work, and Wait / Wait32/64BitValueX hold only that queue. We
+  signalled at once, ignored Wait, and held the submitting thread up to 2 s per unmet list
+  wait. The values those waits want come from a list submitted later on another queue: a 2 s
+  stall each time during loading ("20 frames a minute"). Now each console queue keeps its order:
+  a Signal lands after the work submitted so far (at once when nothing is in flight); work
+  behind an unmet wait is held and a thread of ours submits it when a fence or value changes;
+  waits not met are let go after 2 s (lists) / 10 s (queue Wait). Tests
+  `d3d12x_queue_wait_holds_only_its_queue`, `d3d12x_list_wait_met_by_a_later_list_of_another_queue`.
+  The frame log counts `list waits let go`. **Not yet run in the game.**
+* **Shaders.** The console's mesh export is "thread N exports to slot N" (our model). Pixel
+  shaders may read per-primitive attributes, which our mesh translation does not export: the
+  likely cause of `host pipeline for a mesh pipeline: FAILED (0x80070057)` (the log now names the
+  programs; `d3d12x_mesh_pipeline_from_files` with `AMERICAS_D3D12_DEBUG=1` gives D3D12's
+  reason).
+* **Still to check against it:** the register-state packet (depth, rasterizer: console
+  pipelines draw without depth testing), root signatures and the user-data layout, descriptors
+  (our V#/T# encoding against D3D12XBOX views), memory (XMemAlloc attributes), DirectStorage,
+  the title services (XGameRuntime), geometry/hull stages.
