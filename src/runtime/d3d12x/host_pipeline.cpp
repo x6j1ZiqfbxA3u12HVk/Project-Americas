@@ -462,7 +462,13 @@ void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]) 
     if (!t.BlendEnable && uses_dual(t)) plain(t);
     if (k > 0 && t.BlendEnable) own_source(t);
   }
-  if (!(b.RenderTarget[0].BlendEnable && uses_dual(b.RenderTarget[0])) || targets <= 1) return;
+  if (!(b.RenderTarget[0].BlendEnable && uses_dual(b.RenderTarget[0]))) return;
+  // Targets past the bound ones draw nothing, yet D3D12 refuses dual source when they blend.
+  for (UINT k = std::max<UINT>(targets, 1); k < 8; ++k) {
+    b.RenderTarget[k].BlendEnable = FALSE;
+    plain(b.RenderTarget[k]);
+  }
+  if (targets <= 1) return;
   bool others_written = false;
   for (UINT k = 1; k < targets && k < 8; ++k) others_written = others_written || (formats[k] != DXGI_FORMAT_UNKNOWN && b.RenderTarget[k].RenderTargetWriteMask);
   if (!others_written) {

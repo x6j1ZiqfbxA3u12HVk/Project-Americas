@@ -305,7 +305,8 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   if (!gpu) return nullptr;
   size_t pick = h.allocators.size();
   for (size_t i = 0; i < h.allocators.size(); ++i) {
-    if (gpu->done(h.allocators[i].fence)) {
+    // UINT64_MAX: recording or not yet submitted (a lost device reads every fence as done).
+    if (h.allocators[i].fence != UINT64_MAX && gpu->done(h.allocators[i].fence)) {
       pick = i;
       break;
     }
@@ -574,7 +575,9 @@ ID3D12Resource* split_scratch(uint64_t bytes, ID3D12Resource** predicate) {
   if (bytes > have) {
     const uint64_t size = (bytes + (64ull << 20) - 1) & ~((64ull << 20) - 1);
     Microsoft::WRL::ComPtr<ID3D12Resource> r = make(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    logf("gpu: split programs' scratch: %llu MiB%s", static_cast<unsigned long long>(size >> 20), r ? "" : " (not made)");
+    // Its GPU address too: reached through a root view (not bounds-checked), a page fault past it is its.
+    logf("gpu: split programs' scratch: %llu MiB%s at GPU 0x%llx", static_cast<unsigned long long>(size >> 20), r ? "" : " (not made)",
+         r ? static_cast<unsigned long long>(r->GetGPUVirtualAddress()) : 0ull);
     if (!r) return nullptr;
     if (scratch) retired.push_back(scratch);
     scratch = r;

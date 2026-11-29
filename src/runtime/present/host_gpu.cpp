@@ -70,10 +70,12 @@ void report_device_removed(ID3D12Device* device) {
   if (!dred_enabled() || FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) return;
   D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 crumbs{};
   if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&crumbs))) {
-    int lists = 0;
-    for (const D3D12_AUTO_BREADCRUMB_NODE1* n = crumbs.pHeadAutoBreadcrumbNode; n && lists < 64; n = n->pNext, ++lists) {
+    // Every list DRED kept (a split dispatch alone records hundreds): the unfinished ones shown.
+    int stopped = 0, lists = 0;
+    for (const D3D12_AUTO_BREADCRUMB_NODE1* n = crumbs.pHeadAutoBreadcrumbNode; n && stopped < 8 && lists < 100000; n = n->pNext, ++lists) {
       const UINT done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
       if (done >= n->BreadcrumbCount) continue;  // finished: not the culprit
+      ++stopped;
       logf("gpu: DRED: list %p stopped after %u of %u operations", static_cast<const void*>(n->pCommandList), done,
            n->BreadcrumbCount);
       const UINT from = done > 3 ? done - 3 : 0, to = std::min<UINT>(n->BreadcrumbCount, done + 4);
@@ -100,6 +102,7 @@ void report_device_removed(ID3D12Device* device) {
              context.empty() ? "" : ": ", context.c_str());
       }
     }
+    logf("gpu: DRED: %d lists looked at, %d unfinished shown", lists, stopped);
   }
   D3D12_DRED_PAGE_FAULT_OUTPUT1 fault{};
   if (SUCCEEDED(dred->GetPageFaultAllocationOutput1(&fault)) && fault.PageFaultVA) {

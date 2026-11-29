@@ -2650,6 +2650,19 @@ lives and the world frames are black).
   views; 116/117 the 10-bit floats with 2-bit alpha). `host_format` (formats.cpp) makes them the
   host's nearest (D24_UNORM_S8_UINT family; 16-bit floats) where a format meets D3D12; their sizes
   in title memory are known now (2, 2, 1 bytes; was "no size for format 118").
+  - **That removed the device in the menus** (frame ~110-180, `0x887a0001` INVALID_CALL, DRED
+    empty; the first two world runs tonight): the 118 textures are made now, and the title views
+    their stencil as R8_UINT, which D3D12 takes of no depth texture (the debug layer, id 28:
+    "for the resource format D24_UNORM_S8_UINT ... the view can't be R8_UINT"). The missing
+    "no size for format 118" warning hid them from the log. **Fixed (011a554):**
+    `host_view_desc` (bindings.cpp, now declared in host.h) gives a depth texture's 8-bit views its
+    stencil on plane 1 and every other view its depth plane's one readable format; a stencil view
+    of depth without one is refused (logged). Depth views of a typed depth texture take its own
+    format (`dsv_view_format`), and depth targets are not copied into other formats. Test
+    `d3d12x_depth_texture_views_take_their_planes` (clean under the debug layer).
+  - Lesson: an INVALID_CALL loss with an empty DRED is an invalid API call, not GPU work: run
+    `tools\game-run-world-debug.cmd` (debug layer and DRED) to the loss and read the
+    `d3d12 debug (error` line before it.
 * **Next:** (1) when the PC is free: a game run (graphics recipes get noted; the list cut in
   action), then `prebuild-americas.ps1 -What graphics`, then a world run; (2) the 590 mesh
   programs over 32 KiB recompiled (`am-shaders serve` retries them).

@@ -637,7 +637,10 @@ struct Bindings {
           retired.push_back({kPending, recording, table, table->GetDesc().Width, true, g_drop_epoch.load()});
           ++g_drop_epoch;
           static std::atomic<int> told{0};
-          if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("bindings: the table grows to %s", format_bytes(bytes).c_str());
+          if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+            logf("bindings: the table grows to %s at GPU 0x%llx", format_bytes(bytes).c_str(),
+                 static_cast<unsigned long long>(grown->GetGPUVirtualAddress()));
+          }
         }
         table = std::move(grown);
         table_bytes = bytes;

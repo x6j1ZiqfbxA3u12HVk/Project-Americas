@@ -1319,6 +1319,16 @@ TEST_CASE(d3d12x_blend_made_legal_for_dual_source) {
   legal_blend(other, n_other, f_other);
   CHECK(other.RenderTarget[1].BlendEnable && other.RenderTarget[1].DestBlend == D3D12_BLEND_SRC_COLOR &&
         other.RenderTarget[1].DestBlendAlpha == D3D12_BLEND_SRC_ALPHA && n_other == 2);
+  // Dual source on target 0, one target, the same state for every target (not independent): the
+  // others stop blending (D3D12 counts targets past the bound ones too).
+  D3D12_BLEND_DESC single = b;
+  single.IndependentBlendEnable = FALSE;
+  single.RenderTarget[0].BlendEnable = TRUE;
+  UINT n_single = 1;
+  DXGI_FORMAT f_single[8] = {DXGI_FORMAT_R8G8B8A8_UNORM};
+  legal_blend(single, n_single, f_single);
+  CHECK(n_single == 1 && single.RenderTarget[0].BlendEnable && single.RenderTarget[0].DestBlend == D3D12_BLEND_SRC1_COLOR &&
+        !single.RenderTarget[1].BlendEnable && !single.RenderTarget[7].BlendEnable);
   // The console's own depth format and its views become the host's.
   CHECK(host_format(118) == DXGI_FORMAT_D24_UNORM_S8_UINT && host_format(119) == DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
         host_format(120) == DXGI_FORMAT_X24_TYPELESS_G8_UINT && host_format(DXGI_FORMAT_R8G8B8A8_UNORM) == DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -1333,7 +1343,8 @@ TEST_CASE(d3d12x_blend_made_legal_for_dual_source) {
   CHECK(vs.ok && ps.ok);
   if (!vs.ok || !ps.ok) return;
   D3D12_INPUT_ELEMENT_DESC e{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
-  for (const D3D12_BLEND_DESC* given : {&b, &masked, &both, &other}) {
+  const std::pair<const D3D12_BLEND_DESC*, UINT> made[] = {{&b, 2}, {&masked, 2}, {&both, 2}, {&other, 2}, {&single, 1}};
+  for (const auto& [given, targets] : made) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.VS = {vs.dxil.data(), vs.dxil.size()};
     d.PS = {ps.dxil.data(), ps.dxil.size()};
@@ -1343,8 +1354,8 @@ TEST_CASE(d3d12x_blend_made_legal_for_dual_source) {
     d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     d.InputLayout = {&e, 1};
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    d.NumRenderTargets = 2;
-    d.RTVFormats[0] = d.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.NumRenderTargets = targets;
+    for (UINT k = 0; k < targets; ++k) d.RTVFormats[k] = DXGI_FORMAT_R8G8B8A8_UNORM;
     d.SampleDesc.Count = 1;
     ID3D12PipelineState* pso = make_host_graphics_pipeline(d, "a blend test");
     CHECK(pso != nullptr);
