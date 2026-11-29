@@ -787,6 +787,25 @@ Bindings* ready() {
 }  // namespace
 
 // A texture view the host accepts, from the title's (host.h).
+// A typeless colour format's member a view reads it as when the view names no type of its own:
+// float, or unorm for the 8- and 10-bit families (D3D12 takes no typeless shader view; the
+// title's views of these were refused, and shaders read zeros through them).
+DXGI_FORMAT typed_member(DXGI_FORMAT f) {
+  switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case DXGI_FORMAT_R32G32B32_TYPELESS: return DXGI_FORMAT_R32G32B32_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
+    case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    default: return f;
+  }
+}
+
 bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
                     uint32_t& image_flags) {
   resource_format = static_cast<DXGI_FORMAT>(host_format(resource_format));  // the console's own formats: the host's
@@ -841,7 +860,7 @@ bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHA
       case DXGI_FORMAT_R32_TYPELESS: f = DXGI_FORMAT_R32_FLOAT; break;
       case DXGI_FORMAT_D16_UNORM:
       case DXGI_FORMAT_R16_TYPELESS: f = DXGI_FORMAT_R16_UNORM; break;
-      default: break;
+      default: f = typed_member(f); break;
     }
   }
   D3D12_FEATURE_DATA_FORMAT_SUPPORT support{f, {}, {}};
@@ -861,7 +880,7 @@ bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHA
 }
 
 uint32_t image_format(uint32_t dxgi) {
-  switch (static_cast<DXGI_FORMAT>(dxgi)) {
+  switch (typed_member(static_cast<DXGI_FORMAT>(dxgi))) {
     case DXGI_FORMAT_R8_UNORM: return 1;
     case DXGI_FORMAT_R8_SNORM: return 2;
     case DXGI_FORMAT_R8_UINT: return 5;
@@ -910,7 +929,8 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
   // The DXGI format with this image format; channels swapped (z y x w) means B8G8R8A8.
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   for (uint32_t f = 1; f < 120 && !format; ++f) {
-    if (image_format(f) == image) format = static_cast<DXGI_FORMAT>(f);
+    const DXGI_FORMAT d = static_cast<DXGI_FORMAT>(f);
+    if (typed_member(d) == d && image_format(f) == image) format = d;  // a typed format, not its typeless family's
   }
   if (!format || !address || !width || !height) return false;
   const bool swapped = (w[3] & 0xFFF) == (6u | (5u << 3) | (4u << 6) | (7u << 9));
