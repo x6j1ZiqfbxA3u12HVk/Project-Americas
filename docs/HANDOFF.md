@@ -2513,3 +2513,29 @@ simpler.
 * **Prebuild:** ~214 compute programs over 960 KB were left at 18:20 (92 over 1 MiB, built alone);
   about two hours at ~5 a minute. The runtime DLL cannot be relinked while it runs (only
   `--target am_tests`); build it fully before the next game run.
+
+## The world's start: a GPU hang found and fixed, what comes next (2026-11-29, night)
+
+* **Prebuild done** (19:43): every compute program in the library but `a2fc80d5…` (1.75 MB:
+  past the 14 GB cap, on `cache\d3d12\prebuild-skip.txt`). In-game compute compiles: none.
+* **GPU hang at the world's first frames** (runs 19:45, 19:50, 19:57, 20:04, all at the same
+  operation): DRED (`tools\game-run-world-dred.cmd`) named an ExecuteIndirect dispatch, a page
+  fault, program `786280d5e79dfe03…` (355 KiB of DXIL; texture-heavy: samples, gathers, 10
+  image stores), one that only ran once prebuilt (before, it was skipped while compiling).
+  `AMERICAS_SKIP_PROGRAMS=786280d5e79dfe03` kept the device alive (run 20:10). Two lifetime
+  gaps fixed (committed): dropped textures were freed while held queues' lists (submitted
+  seconds late) could read them; and a released render target stayed in the binding table, so
+  a new one at the same place with the same descriptor (transient targets, made every frame)
+  read the freed texture. Run 20:17 tests the second without the skip.
+* **Also found:** buffer copies reach the GPU now (1,110 in one load; their memory is opened for
+  the GPU as vertex buffers' is). The game's GPU texture compression copies cannot yet: their
+  destinations are in the streaming memory D3D12 cannot open in place; next, a host copy into
+  the bindings' texture itself (and a mismatch of element sizes in some, logged).
+* **Next blockers seen:** (1) graphics pipelines are compiled in game: 12-35 s each, 0.4-1.8 GB
+  of commit each; with the title's own memory the process reached the 24 GB commit cap and the
+  video decoder (Bink) crashed on a failed allocation. Graphics pipelines need a prebuild too:
+  record each one's key (programs, target and depth formats) as runs make them, build them
+  ahead. (2) The world runs at under 2 frames a second: memory-value waits let go after 2 s
+  every frame (`…fef8`, `…fe08`, …: their writers come late) and a few dispatches still wait.
+* Diagnosis switches added: `AMERICAS_CPU_COPIES=1`, `AMERICAS_NO_CONSOLE_DEPTH=1`,
+  `AMERICAS_SKIP_PROGRAMS=<marker prefixes>`; DRED names ExecuteIndirect operations.
