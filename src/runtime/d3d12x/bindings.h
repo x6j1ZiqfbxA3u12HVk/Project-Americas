@@ -37,6 +37,11 @@ void count_host_memory(HostMemoryKind kind, ID3D12Resource* resource);
 std::string host_memory_counts();
 // Called once a frame (PresentX): dropped textures are released some frames later.
 void bindings_frame_ended();
+// How many times textures were dropped so far. A host list notes it when it begins: a dropped
+// texture is released only once no held queue keeps a list that began before its drop
+// (oldest_held_list_epoch, list.cpp), as such a list may still read its view.
+uint64_t bindings_drop_epoch();
+uint64_t oldest_held_list_epoch();  // list.cpp; UINT64_MAX when none is held
 // Where element (x, y) of a subresource lies in a texture's memory, as uploads read it (the 4 KiB
 // standard swizzle for that mode, row by row in our layout for the others, mip tails placed).
 struct TextureLayout;

@@ -24,6 +24,8 @@
 namespace am::rt::d3d12x {
 namespace {
 
+std::atomic<uint64_t> g_drop_epoch{0};  // bindings_drop_epoch
+
 using Microsoft::WRL::ComPtr;
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -242,10 +244,13 @@ struct Bindings {
   uint64_t uploads_deferred = 0;
   std::vector<Retired> retired;
   // Textures dropped because the title's memory under them now holds another texture: their
-  // resource and view slot go once the GPU is past a fence signalled 3 frames later (lists
-  // recorded before the drop may still read them).
+  // resource and view slot go once the GPU is past a fence signalled 3 frames later, once no held
+  // queue keeps a list that began before the drop (lists recorded before the drop may still read
+  // them; held ones are submitted late, seconds behind their waits, and a texture freed before
+  // they ran was a GPU page fault at the world's first frames).
   struct Evicted {
     uint64_t frame = 0, fence = 0;
+    uint64_t epoch = 0;  // the drop epoch it was dropped in
     ComPtr<ID3D12Resource> resource;
     uint32_t view = 0;
   };
@@ -524,8 +529,9 @@ struct Bindings {
   void reclaim() {
     present::HostGpu* gpu = present::host_gpu();
     std::erase_if(retired, [gpu](const Retired& r) { return r.fence != kPending && gpu->done(r.fence); });
+    const uint64_t oldest_held = oldest_held_list_epoch();
     for (auto it = evicted.begin(); it != evicted.end();) {
-      if (!it->fence && frames >= it->frame + 3) it->fence = gpu->signal();
+      if (!it->fence && frames >= it->frame + 3 && oldest_held > it->epoch) it->fence = gpu->signal();
       if (it->fence && gpu->done(it->fence)) {
         release_view_slot(it->view);
         it = evicted.erase(it);
@@ -957,8 +963,9 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         Texture& old = b->textures[k];
         const uint32_t view_index = old.view;
         std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-        b->evicted.push_back({b->frames, 0, std::move(old.resource), view_index});
+        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index});
       }
+      ++g_drop_epoch;
       b->textures.erase(b->textures.begin(), b->textures.begin() + static_cast<std::ptrdiff_t>(drop));
       b->budget_drops += drop;
       b->table_dirty = true;
@@ -980,7 +987,8 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }
     const uint32_t view_index = it->view;
     std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-    b->evicted.push_back({b->frames, 0, std::move(it->resource), view_index});
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index});
+    ++g_drop_epoch;
     ++b->evictions;
     it = b->textures.erase(it);
     b->table_dirty = true;
@@ -1116,6 +1124,8 @@ void count_host_memory(HostMemoryKind kind, ID3D12Resource* resource) {
   g_host_bytes[static_cast<int>(kind)] += a.SizeInBytes;
   ++g_host_count[static_cast<int>(kind)];
 }
+
+uint64_t bindings_drop_epoch() { return g_drop_epoch.load(); }
 
 void bindings_frame_ended() {
   std::lock_guard g(bindings().lock);

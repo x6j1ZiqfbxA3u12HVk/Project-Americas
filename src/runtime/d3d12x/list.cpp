@@ -139,6 +139,7 @@ struct HostList {
   uint64_t compute_args[kParams] = {};
   std::vector<uint32_t> compute_constants[kParams];
   bool flushed = false;  // it holds the image bindings' upkeep (and their misses' readback)
+  uint64_t epoch = 0;  // the bindings' drop epoch when it began (bindings_drop_epoch)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
   uint32_t target_count = 0;
@@ -171,8 +172,21 @@ std::mutex g_spare_lock;  // every HostList's spare
 // submits this (D3D12 and the console let a list be reset once it is executed). A list executed
 // before its Close (the console runs such a list asynchronously, backing up its queue) gives
 // its work at Close.
+// The drop epochs of the host lists held queues keep, recorded and not yet submitted.
+std::mutex g_held_epochs_lock;
+std::multiset<uint64_t> g_held_epochs;
+void hold_epoch(uint64_t e) {
+  std::lock_guard g(g_held_epochs_lock);
+  g_held_epochs.insert(e);
+}
+void release_epoch(uint64_t e) {
+  std::lock_guard g(g_held_epochs_lock);
+  if (auto it = g_held_epochs.find(e); it != g_held_epochs.end()) g_held_epochs.erase(it);
+}
+
 struct ListWork {
   CommandList* list = nullptr;      // referenced while the work lives
+  uint64_t epoch = 0;               // its host list's drop epoch (held while `host` is)
   std::atomic<bool> closed{false};  // taken: the list was closed
   Recording rec;
   ComPtr<ID3D12GraphicsCommandList> host;           // closed; null: nothing for the host GPU
@@ -181,6 +195,7 @@ struct ListWork {
   std::vector<std::string> dispatched;
   ~ListWork() {
     if (host) {  // never submitted: its allocator is free again, its host list spare
+      release_epoch(epoch);
       if (allocator_fence) allocator_fence->store(0);
       std::lock_guard g(g_spare_lock);
       list->host.spare.push_back(std::move(host));
@@ -294,6 +309,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.current = pick;
   h.open = true;
   h.dispatched.clear();
+  h.epoch = bindings_drop_epoch();
   if (present::dred_enabled()) {
     forget_dispatch_names(h.list.Get());
     static std::once_flag once;
@@ -1819,6 +1835,8 @@ void take_closed(CommandList* l, ListWork& w) {
   if (h.open) host_close(h);
   if (h.ready) {
     w.host = std::move(h.list);  // the list records into a spare or a new one from now
+    w.epoch = h.epoch;
+    hold_epoch(w.epoch);
     w.allocator_fence = &h.allocators[h.current].fence;
     w.flushed = h.flushed;
     w.dispatched = std::move(h.dispatched);
@@ -2433,6 +2451,11 @@ void submit_lists(UINT count, void* const* lists) {
   for (HostList* h : owners) h->ready = false;
 }
 
+uint64_t oldest_held_list_epoch() {
+  std::lock_guard g(g_held_epochs_lock);
+  return g_held_epochs.empty() ? UINT64_MAX : *g_held_epochs.begin();
+}
+
 bool list_closed(const void* list) {
   Object* o = object_of_kind(list, list_kind());
   if (!o) return true;
@@ -2492,6 +2515,7 @@ void submit_list_works(const std::shared_ptr<ListWork>* works, size_t count) {
     if (!w.host) continue;
     std::lock_guard g(g_spare_lock);  // executed: the list may record into it again
     w.list->host.spare.push_back(std::move(w.host));
+    release_epoch(w.epoch);
   }
 }
 
