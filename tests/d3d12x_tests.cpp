@@ -316,6 +316,42 @@ TEST_CASE(d3d12x_list_wait_met_by_a_later_list_of_another_queue) {
   CHECK(GetTickCount64() - t0 < 1500);             // met, not let go after 2 s
 }
 
+// A wait in the middle of a list holds only what follows it, as the console's command processor
+// stands at the wait: the work before it runs, and another queue may be waiting for exactly that.
+// Here list A writes X, waits for Y, writes Z; list B (another queue) waits for X, writes Y.
+// Holding all of A deadlocks until a wait is let go; cut at its wait, Z lands at once.
+TEST_CASE(d3d12x_list_wait_holds_only_the_work_after_it) {
+  void* device = make_device();
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  void *qa = nullptr, *qb = nullptr;
+  using CreateQueueFn = HRESULT(WINAPI*)(void*, const void*, const GUID*, void**);
+  CHECK(slot<CreateQueueFn>(device, 8)(device, &qd, nullptr, &qa) == S_OK);
+  CHECK(slot<CreateQueueFn>(device, 8)(device, &qd, nullptr, &qb) == S_OK);
+  const uint32_t desc[4] = {0, 2, 1, 0};
+  using CreateListFn = HRESULT(WINAPI*)(void*, const uint32_t*, void*, void*, const GUID*, void**);
+  void *a = nullptr, *b = nullptr;
+  CHECK(slot<CreateListFn>(device, 73)(device, desc, nullptr, nullptr, nullptr, &a) == S_OK);
+  CHECK(slot<CreateListFn>(device, 73)(device, desc, nullptr, nullptr, nullptr, &b) == S_OK);
+  alignas(8) static volatile uint32_t x = 0, y = 0, z = 0;
+  using WaitFn = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);
+  using WriteFn = void(WINAPI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t);
+  slot<WriteFn>(a, 71)(a, reinterpret_cast<uint64_t>(&x), 1, 0, 0);
+  slot<WaitFn>(a, 73)(a, reinterpret_cast<uint64_t>(&y), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1, 0);
+  slot<WriteFn>(a, 71)(a, reinterpret_cast<uint64_t>(&z), 3, 0, 0);
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(a, 9)(a) == S_OK);
+  slot<WaitFn>(b, 73)(b, reinterpret_cast<uint64_t>(&x), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1, 0);
+  slot<WriteFn>(b, 71)(b, reinterpret_cast<uint64_t>(&y), 1, 0, 0);
+  CHECK(slot<HRESULT(WINAPI*)(void*)>(b, 9)(b) == S_OK);
+  using ExecuteFn = void(WINAPI*)(void*, UINT, void* const*, uint64_t, UINT);
+  const ULONGLONG t0 = GetTickCount64();
+  slot<ExecuteFn>(qa, 35)(qa, 1, &a, 0, 0);
+  slot<ExecuteFn>(qb, 35)(qb, 1, &b, 0, 0);
+  const ULONGLONG until = t0 + 1500;
+  while (z != 3 && GetTickCount64() < until) Sleep(1);
+  CHECK(x == 1 && y == 1 && z == 3);
+  CHECK(GetTickCount64() - t0 < 1500);  // met, not let go after 2 s
+}
+
 // A list executed before its Close runs asynchronously, as on the console: its queue's later
 // work (here a Signal) backs up behind it, and what it records after the execute is part of it.
 // Close submits it all.

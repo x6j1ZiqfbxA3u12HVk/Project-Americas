@@ -37,7 +37,8 @@ ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc);
 // copy.cpp: a submitted list's copies (buffer and texture regions, whole resources), done in
 // title memory in list order; how many were done and skipped so far.
 struct Recording;
-void run_copies(const Recording& r);
+// The copies of commands [from, to) (a part of a list cut at its waits; all by default).
+void run_copies(const Recording& r, size_t from = 0, size_t to = SIZE_MAX);
 uint64_t copies_done();
 uint64_t copies_skipped();
 // A CopyTextureRegion from a texture the GPU writes (its host texture) into title memory (a

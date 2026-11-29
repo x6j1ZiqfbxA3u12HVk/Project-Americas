@@ -100,6 +100,21 @@ constexpr size_t kConsoleFields = 0x1000;
 
 using Microsoft::WRL::ComPtr;
 
+// A console list's host work up to one of its memory-value waits, or its end. The console runs a
+// list up to a wait (Wait32/64BitValueX: a packet its command processor stops at) and stands
+// there: the work before it has run, and other queues may be waiting for exactly that work's
+// value writes. So a list is cut at each wait into parts, and a queue gives the host GPU each part
+// once the wait before it is met: holding the whole list instead deadlocks such a handshake.
+struct Part {
+  ComPtr<ID3D12GraphicsCommandList> host;  // closed; null: nothing for the host GPU (or given)
+  std::atomic<uint64_t>* allocator_fence = nullptr;
+  bool flushed = false;
+  uint64_t epoch = 0;
+  std::vector<std::string> dispatched;
+  uint32_t from = 0, to = 0;   // its commands [from, to): their copies and value writes go with it
+  uint32_t gate = UINT32_MAX;  // the wait before it (a command), none for the first
+};
+
 // The host command list of a console list. It opens on the first command after a Reset, keeps
 // each resource's state within itself (every resource enters and leaves the list in COMMON, so
 // lists can be submitted in any order) and closes with the console list.
@@ -149,6 +164,17 @@ struct HostList {
   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;  // the bound depth view's format
   bool rect_list = false;  // the console's rect list topology is set
   D3D12_VIEWPORT viewport{};
+  // Parts closed at the list's memory-value waits (Part); where the open part's commands begin
+  // and the wait before it.
+  std::vector<Part> parts;
+  uint32_t part_from = 0, gate = UINT32_MAX;
+  // The latest commands (index + 1; 0: none) setting what a new host list does not inherit and
+  // draws do not set again, replayed at the start of each part after a wait: targets, viewports,
+  // scissors, topology, blend factor, stencil reference, index buffer, and each vertex slot's.
+  uint32_t last_targets = 0, last_viewports = 0, last_scissors = 0, last_topology = 0, last_blend = 0, last_stencil = 0,
+           last_index = 0;
+  uint32_t vertex_slots[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+  bool replay = false;  // the open part follows a wait: the state above is given to it first
 };
 
 struct CommandList : Object {
@@ -186,19 +212,21 @@ void release_epoch(uint64_t e) {
 
 struct ListWork {
   CommandList* list = nullptr;      // referenced while the work lives
-  uint64_t epoch = 0;               // its host list's drop epoch (held while `host` is)
   std::atomic<bool> closed{false};  // taken: the list was closed
   Recording rec;
-  ComPtr<ID3D12GraphicsCommandList> host;           // closed; null: nothing for the host GPU
-  std::atomic<uint64_t>* allocator_fence = nullptr;  // of the host allocator it was recorded with
-  bool flushed = false;
-  std::vector<std::string> dispatched;
+  std::vector<Part> parts;   // its host work in order, cut at its memory-value waits; each part's
+                             // drop epoch held while it has its host list
+  size_t next = 0;           // the next part to submit
+  size_t let_go = SIZE_MAX;  // the part whose wait was let go
+  bool counted = false;      // in the frame's summary (with its first part)
   ~ListWork() {
-    if (host) {  // never submitted: its allocator is free again, its host list spare
-      release_epoch(epoch);
-      if (allocator_fence) allocator_fence->store(0);
+    for (size_t i = next; i < parts.size(); ++i) {
+      Part& p = parts[i];
+      if (!p.host) continue;  // never submitted: its allocator is free again, its host list spare
+      release_epoch(p.epoch);
+      if (p.allocator_fence) p.allocator_fence->store(0);
       std::lock_guard g(g_spare_lock);
-      list->host.spare.push_back(std::move(host));
+      if (list) list->host.spare.push_back(std::move(p.host));
     }
     if (list) release(list);
   }
@@ -1631,7 +1659,84 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
 }
 
 // The host call for a command, made as the title makes the console one.
+void forward(CommandList* l, Command& c);
+
+// The latest command setting each piece of state a new host list lacks (HostList::last_*).
+void note_state(HostList& h, const Command& c, uint32_t index) {
+  const uint32_t n = index + 1;
+  switch (c.op) {
+    case kSetRenderTargets: h.last_targets = n; break;
+    case kSetViewports: h.last_viewports = n; break;
+    case kSetScissorRects: h.last_scissors = n; break;
+    case kSetPrimitiveTopology: h.last_topology = n; break;
+    case kSetBlendFactor: h.last_blend = n; break;
+    case kSetStencilRef: h.last_stencil = n; break;
+    case kSetIndexBuffer: h.last_index = n; break;
+    case kSetVertexBuffers: {
+      const uint64_t start = c.a[0], count = c.a[1];
+      for (uint64_t s = start; s < start + count && s < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++s) h.vertex_slots[s] = n;
+      break;
+    }
+    default: break;
+  }
+}
+
+void forget_state(HostList& h) {
+  h.last_targets = h.last_viewports = h.last_scissors = h.last_topology = h.last_blend = h.last_stencil = h.last_index = 0;
+  std::fill(std::begin(h.vertex_slots), std::end(h.vertex_slots), 0u);
+}
+
+// The state set so far given to the part just begun (its host list inherits nothing); the
+// pipeline, root signatures, arguments and heaps are set by its first draw or dispatch.
+void replay_state(CommandList* l) {
+  HostList& h = l->host;
+  std::vector<uint32_t> again;
+  for (const uint32_t n : {h.last_targets, h.last_viewports, h.last_scissors, h.last_topology, h.last_blend, h.last_stencil, h.last_index}) {
+    if (n) again.push_back(n - 1);
+  }
+  std::vector<uint32_t> slots;
+  for (const uint32_t n : h.vertex_slots) {
+    if (n && std::find(slots.begin(), slots.end(), n - 1) == slots.end()) slots.push_back(n - 1);
+  }
+  std::sort(slots.begin(), slots.end());  // in their order: a later one wins its slots
+  again.insert(again.end(), slots.begin(), slots.end());
+  for (const uint32_t i : again) {
+    if (i < l->rec.commands.size()) forward(l, l->rec.commands[i]);
+  }
+}
+
+// A memory-value wait recorded: the host list so far is closed as a part of its own, and the
+// title's calls record into a new one, which runs once the wait is met (Part).
+void cut_at_wait(CommandList* l) {
+  HostList& h = l->host;
+  const uint32_t at = static_cast<uint32_t>(l->rec.commands.size() - 1);
+  Part p;
+  p.from = h.part_from;
+  p.to = at;
+  p.gate = h.gate;
+  if (h.open) host_close(h);
+  if (h.ready) {
+    p.host = std::move(h.list);
+    p.allocator_fence = &h.allocators[h.current].fence;
+    p.flushed = h.flushed;
+    p.epoch = h.epoch;
+    p.dispatched = std::move(h.dispatched);
+    h.ready = false;
+  }
+  h.parts.push_back(std::move(p));
+  h.part_from = at + 1;
+  h.gate = at;
+  h.replay = true;
+  static std::atomic<uint64_t> cuts{0};
+  if (cuts.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: a list is cut at a memory-value wait (%zu parts so far)", h.parts.size() + 1);
+}
+
 void forward(CommandList* l, Command& c) {
+  if (c.op == kWaitValue32 || c.op == kWaitValue64) {
+    cut_at_wait(l);
+    return;
+  }
+  note_state(l->host, c, static_cast<uint32_t>(&c - l->rec.commands.data()));
   if (track(l->host, l->rec, c)) return;
   switch (c.op) {
     case kCopyBufferRegion:
@@ -1664,6 +1769,10 @@ void forward(CommandList* l, Command& c) {
   }
   ID3D12GraphicsCommandList* list = host_begin(l);
   if (!list) return;
+  if (l->host.replay) {
+    l->host.replay = false;
+    replay_state(l);
+  }
   HostList& h = l->host;
   const Recording& r = l->rec;
   const uint8_t* data = data_of(r, c);
@@ -1904,14 +2013,33 @@ void take_closed(CommandList* l, ListWork& w) {
   w.rec = l->rec;
   HostList& h = l->host;
   if (h.open) host_close(h);
+  // The parts' host lists go with the work (the list records into spares or new ones from now);
+  // their command ranges stay with the list, which may be executed again.
+  for (Part& part : h.parts) {
+    Part q;
+    q.from = part.from, q.to = part.to, q.gate = part.gate;
+    q.host = std::move(part.host);
+    q.allocator_fence = part.allocator_fence;
+    q.flushed = part.flushed;
+    q.epoch = part.epoch;
+    q.dispatched = std::move(part.dispatched);
+    w.parts.push_back(std::move(q));
+  }
+  Part last;
+  last.from = h.part_from;
+  last.to = static_cast<uint32_t>(w.rec.commands.size());
+  last.gate = h.gate;
   if (h.ready) {
-    w.host = std::move(h.list);  // the list records into a spare or a new one from now
-    w.epoch = h.epoch;
-    hold_epoch(w.epoch);
-    w.allocator_fence = &h.allocators[h.current].fence;
-    w.flushed = h.flushed;
-    w.dispatched = std::move(h.dispatched);
+    last.host = std::move(h.list);
+    last.epoch = h.epoch;
+    last.allocator_fence = &h.allocators[h.current].fence;
+    last.flushed = h.flushed;
+    last.dispatched = std::move(h.dispatched);
     h.ready = false;
+  }
+  w.parts.push_back(std::move(last));
+  for (const Part& part : w.parts) {
+    if (part.host) hold_epoch(part.epoch);
   }
   w.closed.store(true, std::memory_order_release);
 }
@@ -1980,11 +2108,22 @@ HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeli
   self->rec.commands.clear();
   self->rec.data.clear();
   self->rec.closed = false;
-  // A host list never submitted gives its allocator back.
+  // A host list never submitted gives its allocator back, its parts' too.
   HostList& h = self->host;
   if (h.open) host_close(h);
   if (h.ready) h.allocators[h.current].fence = 0;
   h.ready = false;
+  for (Part& part : h.parts) {
+    if (!part.host) continue;
+    if (part.allocator_fence) part.allocator_fence->store(0);
+    std::lock_guard sg(g_spare_lock);
+    h.spare.push_back(std::move(part.host));
+  }
+  h.parts.clear();
+  h.part_from = 0;
+  h.gate = UINT32_MAX;
+  h.replay = false;
+  forget_state(h);
   if (allocator) self->allocator = allocator;
   return S_OK;
 }
@@ -2231,13 +2370,14 @@ bool wait_ready(const Command& c) {
   return value_met(comparison, read_value(address, bytes), reference) || value_writer().pending_meets(address, bytes, comparison, reference);
 }
 
-void log_unmet_waits(const Recording& r) {
-  for (const Command& c : r.commands) {
-    if (c.op != kWaitValue32 && c.op != kWaitValue64) continue;
+void log_unmet_wait(const Command& c);
+
+void log_unmet_wait(const Command& c) {
+  {
     const uint32_t bytes = c.op == kWaitValue32 ? 4 : 8;
     const uint64_t address = c.a[0], reference = bytes == 4 ? (c.a[2] & 0xFFFFFFFFu) : c.a[2];
     const uint32_t comparison = static_cast<uint32_t>(c.a[1]);
-    if (wait_ready(c)) continue;
+    if (wait_ready(c)) return;
     {
       ++g_waits_let_go;
       static std::atomic<int> logged{0};
@@ -2258,8 +2398,9 @@ void log_unmet_waits(const Recording& r) {
   }
 }
 
-void collect_writes(const Recording& r, std::vector<ValueWrite>& out) {
-  for (const Command& c : r.commands) {
+void collect_writes(const Recording& r, std::vector<ValueWrite>& out, size_t from = 0, size_t to = SIZE_MAX) {
+  for (size_t i = from; i < std::min(to, r.commands.size()); ++i) {
+    const Command& c = r.commands[i];
     if (c.op == kResolveQueryData) {
       // ResolveQueryData(heap, type, first, count, buffer, offset): nothing is measured on the host;
       // each query gets a plausible result once the list has run. Occlusion (0): a million
@@ -2419,10 +2560,6 @@ bool list_waits_ready(const void* list) {
   return true;
 }
 
-void let_go_waits(const void* list) {
-  if (const Recording* r = recording_of(list)) log_unmet_waits(*r);
-}
-
 void after_submitted_work(void (*reach)(void* object, uint64_t value), void* object, uint64_t value) {
   // Nothing in flight (the host GPU has run every submission, no write is pending): at once, as
   // an idle console queue's signal lands.
@@ -2451,16 +2588,31 @@ struct Piece {
   std::atomic<uint64_t>* allocator_fence = nullptr;
   bool flushed = false;
   const std::vector<std::string>* dispatched = nullptr;
+  uint32_t from = 0, to = UINT32_MAX;  // its commands (a part of the list)
+  bool counted = true;                 // the list's first piece: in the frame's summary
 };
+
+Piece piece_of(const Recording& r, const Part& part, bool counted) {
+  Piece p;
+  p.rec = &r;
+  p.host = part.host.Get();
+  p.allocator_fence = part.allocator_fence;
+  p.flushed = part.flushed;
+  p.dispatched = &part.dispatched;
+  p.from = part.from;
+  p.to = part.to;
+  p.counted = counted;
+  return p;
+}
 
 void submit_pieces(const std::vector<Piece>& pieces) {
   present::HostGpu* gpu = present::host_gpu();
   std::vector<ID3D12CommandList*> host_lists;
   std::vector<ValueWrite> writes;
   for (const Piece& p : pieces) {
-    frame_record(*p.rec);
-    run_copies(*p.rec);  // in title memory, before the uploads below read it
-    collect_writes(*p.rec, writes);
+    if (p.counted) frame_record(*p.rec);
+    run_copies(*p.rec, p.from, p.to);  // in title memory, before the uploads below read it
+    collect_writes(*p.rec, writes, p.from, p.to);
     if (gpu && p.host) host_lists.push_back(p.host);
   }
   if (host_lists.empty()) {
@@ -2501,14 +2653,22 @@ void submit_lists(UINT count, void* const* lists) {
   const bool gpu = present::host_gpu() != nullptr;
   std::vector<Piece> pieces;
   std::vector<HostList*> owners;
+  std::vector<std::pair<CommandList*, Part*>> given;  // parts whose host lists go now
   for (UINT i = 0; i < count; ++i) {
     Object* o = object_of_kind(lists[i], list_kind());
     if (!o) continue;
     CommandList* l = static_cast<CommandList*>(o);
-    Piece p;
-    p.rec = &l->rec;
     HostList& h = l->host;
     if (gpu && h.open) host_close(h);  // the title submits only closed lists; be safe
+    // Its parts before its waits (all met: queue.cpp holds a list whose waits are not), in order.
+    for (Part& part : h.parts) {
+      pieces.push_back(piece_of(l->rec, part, pieces.empty() || pieces.back().rec != &l->rec));
+      if (part.host) given.emplace_back(l, &part);
+    }
+    Piece p;
+    p.rec = &l->rec;
+    p.from = h.part_from;
+    p.counted = h.parts.empty();
     if (gpu && h.ready) {
       p.host = h.list.Get();
       p.allocator_fence = &h.allocators[h.current].fence;
@@ -2520,6 +2680,10 @@ void submit_lists(UINT count, void* const* lists) {
   }
   submit_pieces(pieces);
   for (HostList* h : owners) h->ready = false;
+  for (auto& [l, part] : given) {  // executed: their host lists may be recorded into again
+    std::lock_guard g(g_spare_lock);
+    l->host.spare.push_back(std::move(part->host));
+  }
 }
 
 uint64_t oldest_held_list_epoch() {
@@ -2559,35 +2723,33 @@ std::shared_ptr<ListWork> take_list_work(void* list) {
 
 bool list_work_closed(const ListWork& w) { return w.closed.load(std::memory_order_acquire); }
 
-bool list_work_waits_ready(const ListWork& w) {
-  for (const Command& c : w.rec.commands) {
-    if ((c.op == kWaitValue32 || c.op == kWaitValue64) && !wait_ready(c)) return false;
+size_t submit_list_work_parts(ListWork& w) {
+  size_t sent = 0;
+  while (w.next < w.parts.size()) {
+    Part& part = w.parts[w.next];
+    const bool gated = part.gate != UINT32_MAX && part.gate < w.rec.commands.size() && w.let_go != w.next;
+    if (gated && !wait_ready(w.rec.commands[part.gate])) break;
+    // One part at a time: the next one's wait may be met by this one's writes.
+    submit_pieces({piece_of(w.rec, part, !w.counted)});
+    w.counted = true;
+    if (part.host) {
+      release_epoch(part.epoch);
+      std::lock_guard g(g_spare_lock);  // executed: the list may record into it again
+      if (w.list) w.list->host.spare.push_back(std::move(part.host));
+    }
+    ++w.next;
+    ++sent;
   }
-  return true;
+  return sent;
 }
 
-void let_go_list_work_waits(const ListWork& w) { log_unmet_waits(w.rec); }
+bool list_work_done(const ListWork& w) { return w.next >= w.parts.size(); }
 
-void submit_list_works(const std::shared_ptr<ListWork>* works, size_t count) {
-  std::vector<Piece> pieces;
-  for (size_t i = 0; i < count; ++i) {
-    ListWork& w = *works[i];
-    Piece p;
-    p.rec = &w.rec;
-    p.host = w.host.Get();
-    p.allocator_fence = w.allocator_fence;
-    p.flushed = w.flushed;
-    p.dispatched = &w.dispatched;
-    pieces.push_back(p);
-  }
-  submit_pieces(pieces);
-  for (size_t i = 0; i < count; ++i) {
-    ListWork& w = *works[i];
-    if (!w.host) continue;
-    std::lock_guard g(g_spare_lock);  // executed: the list may record into it again
-    w.list->host.spare.push_back(std::move(w.host));
-    release_epoch(w.epoch);
-  }
+void let_go_list_work_wait(ListWork& w) {
+  if (w.next >= w.parts.size()) return;
+  const uint32_t gate = w.parts[w.next].gate;
+  if (gate < w.rec.commands.size()) log_unmet_wait(w.rec.commands[gate]);
+  w.let_go = w.next;
 }
 
 namespace {

@@ -121,9 +121,8 @@ const Recording* recording_of(const void* list);
 void submit_lists(unsigned count, void* const* lists);
 // Whether a list's Wait32/64BitValueX are met, or will be by writes of work already submitted
 // (then the host queue's order runs the list after that work). Not met: its console queue holds
-// it. let_go_waits logs (and counts) a held list's waits still not met when it is let go.
+// it.
 bool list_waits_ready(const void* list);
-void let_go_waits(const void* list);
 // Whether the title has closed `list` since its last Reset.
 bool list_closed(const void* list);
 // A list's work as a held queue keeps it (list.cpp), apart from the list: the title may Reset
@@ -133,9 +132,13 @@ bool list_closed(const void* list);
 struct ListWork;
 std::shared_ptr<ListWork> take_list_work(void* list);
 bool list_work_closed(const ListWork& w);
-bool list_work_waits_ready(const ListWork& w);
-void let_go_list_work_waits(const ListWork& w);
-void submit_list_works(const std::shared_ptr<ListWork>* works, size_t count);  // in order, as submit_lists
+// A list is cut at each of its memory-value waits into parts (list.cpp): a held list's work goes
+// part by part. submit_list_work_parts submits, in order, the parts whose waits are met (or let
+// go) and says how many; list_work_done once all are. let_go_list_work_wait lets the wait before
+// the next part go (logged and counted).
+size_t submit_list_work_parts(ListWork& w);
+bool list_work_done(const ListWork& w);
+void let_go_list_work_wait(ListWork& w);
 // `reach(object, value)` once the host GPU has run the work submitted so far (in order with
 // that work's memory-value writes): a console queue's Signal. The object is the caller's to keep
 // alive until then.

@@ -150,6 +150,52 @@ struct Queue : Object {
 
 std::atomic<uint64_t> g_queue_holds{0};  // ops held behind a wait (for the log)
 
+// AMERICAS_LIST_WAIT_MS (diagnosis): how long a list's unmet wait holds its queue before it is let
+// go (2000 ms; the console's waits hold as long as it takes).
+uint64_t list_wait_let_go_ms() {
+  static const uint64_t ms = [] {
+    char text[16] = {};
+    return GetEnvironmentVariableA("AMERICAS_LIST_WAIT_MS", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 2000ull;
+  }();
+  return ms;
+}
+
+// A held op's lists, part by part (each list is cut at its memory-value waits): a part goes to
+// the host GPU as soon as the wait before it is met; the parts before it went already, so work
+// another queue waits for is not held behind this queue's wait. A wait not met in the let-go
+// time is let go (logged). False while it waits.
+bool run_held_lists(QueueOp& op, uint64_t now) {
+  while (!op.works.empty()) {
+    ListWork& w = *op.works.front();
+    if (!list_work_closed(w)) {
+      // Executed before its Close: the queue waits for it (the title closes it).
+      if (!op.open_since) op.open_since = now;
+      if (now - op.open_since >= 10000) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: a list executed before its Close is still open after 10 s");
+        op.open_since = now;
+      }
+      return false;
+    }
+    op.open_since = 0;
+    const size_t sent = submit_list_work_parts(w);
+    if (list_work_done(w)) {
+      op.works.erase(op.works.begin());
+      op.held_since = 0;
+      continue;
+    }
+    if (sent || !op.held_since) op.held_since = now;  // waits from now (or since its last part went)
+    if (now - op.held_since < list_wait_let_go_ms()) return false;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      logf("d3d12x: a list's wait held its queue %llu ms: let go", static_cast<unsigned long long>(now - op.held_since));
+    }
+    let_go_list_work_wait(w);
+    op.held_since = 0;
+  }
+  return true;
+}
+
 // Runs `op` as far as it can (the queue's lock held); false while it waits.
 bool run_op(QueueOp& op) {
   const uint64_t now = GetTickCount64();
@@ -171,53 +217,16 @@ bool run_op(QueueOp& op) {
       return true;
     }
     case QueueOp::kExecute: {
-      const bool held = !op.works.empty();
-      const size_t count = held ? op.works.size() : op.lists.size();
+      if (!op.works.empty()) return run_held_lists(op, now);
+      // Straight from the title: the lists that are closed and whose every wait is met go now;
+      // from the first that is not, the queue holds them (queue_op), to go part by part.
       size_t ready = 0;
-      for (; ready < count; ++ready) {
-        if (!(held ? list_work_closed(*op.works[ready]) : list_closed(op.lists[ready]))) {
-          // Executed before its Close: the queue waits for it (the title closes it).
-          if (ready == 0 && !op.open_since) op.open_since = now;
-          if (ready == 0 && now - op.open_since >= 10000) {
-            static std::atomic<int> told{0};
-            if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: a list executed before its Close is still open after 10 s");
-            op.open_since = now;
-          }
-          break;
-        }
-        if (held ? list_work_waits_ready(*op.works[ready]) : list_waits_ready(op.lists[ready])) continue;
-        if (!op.held_since) op.held_since = now;
-        // AMERICAS_LIST_WAIT_MS (diagnosis): how long a list's unmet wait holds its queue before it
-        // is let go (2000 ms; the console's waits hold as long as it takes).
-        static const uint64_t let_go_ms = [] {
-          char text[16] = {};
-          return GetEnvironmentVariableA("AMERICAS_LIST_WAIT_MS", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 2000ull;
-        }();
-        if (ready > 0 || now - op.held_since < let_go_ms) break;
-        {
-          static std::atomic<int> told{0};
-          if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
-            logf("d3d12x: a list's wait held its queue %llu ms: let go", static_cast<unsigned long long>(now - op.held_since));
-          }
-        }
-        if (held) {
-          let_go_list_work_waits(*op.works[ready]);  // the head list, held 2 s
-        } else {
-          let_go_waits(op.lists[ready]);
-        }
-      }
+      while (ready < op.lists.size() && list_closed(op.lists[ready]) && list_waits_ready(op.lists[ready])) ++ready;
       if (ready) {
-        if (held) {
-          submit_list_works(op.works.data(), ready);
-          op.works.erase(op.works.begin(), op.works.begin() + static_cast<std::ptrdiff_t>(ready));
-        } else {
-          submit_lists(static_cast<unsigned>(ready), op.lists.data());
-          op.lists.erase(op.lists.begin(), op.lists.begin() + static_cast<std::ptrdiff_t>(ready));
-        }
-        op.held_since = 0;
-        op.open_since = 0;
+        submit_lists(static_cast<unsigned>(ready), op.lists.data());
+        op.lists.erase(op.lists.begin(), op.lists.begin() + static_cast<std::ptrdiff_t>(ready));
       }
-      return held ? op.works.empty() : op.lists.empty();
+      return op.lists.empty();
     }
   }
   return true;

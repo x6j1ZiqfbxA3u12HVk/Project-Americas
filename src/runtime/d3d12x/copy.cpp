@@ -333,8 +333,9 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   return true;
 }
 
-void run_copies(const Recording& r) {
-  for (const Command& c : r.commands) {
+void run_copies(const Recording& r, size_t from, size_t to) {
+  for (size_t i = from; i < std::min(to, r.commands.size()); ++i) {
+    const Command& c = r.commands[i];
     if (c.on_gpu) continue;  // recorded into the host list, run there in order
     switch (c.op) {
       case kCopyMemoryToMemory: copy_memory(c); break;
