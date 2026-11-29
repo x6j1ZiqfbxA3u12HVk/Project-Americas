@@ -2519,9 +2519,10 @@ void frame_present() {
     log_memory(f.frame);
     save_pipeline_cache();  // what this run compiled, for the next one
     logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), pipeline_cache_counts().c_str());
-    logf("frame %llu: compute pipelines %s; copies done %llu, not done %llu; UAV clears done %llu, not done %llu",
-         static_cast<unsigned long long>(f.frame), compute_pipeline_counts().c_str(), static_cast<unsigned long long>(copies_done()),
-         static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
+    logf("frame %llu: compute pipelines %s; copies done on the GPU %llu, in title memory %llu, not done %llu; UAV clears done %llu, "
+         "not done %llu",
+         static_cast<unsigned long long>(f.frame), compute_pipeline_counts().c_str(), static_cast<unsigned long long>(g_gpu_copies.load()),
+         static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
          static_cast<unsigned long long>(g_clears_skipped.load()));
     if (!f.clears.empty()) logf("frame %llu: render-target clears:%s", static_cast<unsigned long long>(f.frame), f.clears.c_str());
     if (!f.pipelines.empty()) logf("frame %llu: pipelines and draws:%s", static_cast<unsigned long long>(f.frame), f.pipelines.c_str());

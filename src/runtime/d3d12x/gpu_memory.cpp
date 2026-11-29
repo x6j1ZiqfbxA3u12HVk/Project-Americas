@@ -62,12 +62,12 @@ struct GpuMemory {
   void add_pending(uint64_t first, std::vector<uint32_t> entries) {
     for (uint64_t k = 0; k < entries.size(); ++k) {
       const uint64_t page = first + k;
-      auto& chunk = known[page >> 10];
-      if (!chunk) {
-        if (!entries[k]) continue;
-        chunk = std::make_unique<uint32_t[]>(1024);  // zeroed
+      auto it = known.find(page >> 10);
+      if (it == known.end()) {
+        if (!entries[k]) continue;  // no chunk is made for pages that stay unmapped
+        it = known.emplace(page >> 10, std::make_unique<uint32_t[]>(1024)).first;  // zeroed
       }
-      chunk[page & 1023] = entries[k];
+      it->second[page & 1023] = entries[k];
     }
     pending.emplace_back(first, std::move(entries));
   }
@@ -616,7 +616,7 @@ bool gpu_sees(uint64_t address, uint64_t size) {
   std::lock_guard p(m.pending_lock);
   for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
     auto it = m.known.find(page >> 10);
-    if (it == m.known.end() || !it->second[page & 1023]) return false;
+    if (it == m.known.end() || !it->second || !it->second[page & 1023]) return false;
   }
   return true;
 }
