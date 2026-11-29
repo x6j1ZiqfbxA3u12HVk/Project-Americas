@@ -932,6 +932,46 @@ TEST_CASE(d3d12x_indirect_arguments_copied_on_the_gpu) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// Buffer copies and fills run on the GPU in the list's order (as the console's CP does them): an
+// unaligned copy, a second copy that reads what the first wrote, an unaligned fill; the bytes
+// around each stay as they were.
+TEST_CASE(d3d12x_memory_copies_run_on_the_gpu_in_order) {
+  using namespace am;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu) return;
+  auto* mem = static_cast<uint8_t*>(rt::mem::allocate_title_range(65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  for (int i = 0; i < 65536; ++i) mem[i] = static_cast<uint8_t>(i * 7 + 1);
+  std::vector<uint8_t> before(mem, mem + 65536);
+  CHECK(open_gpu_window(reinterpret_cast<uint64_t>(mem)));
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+  gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+  flush_page_table(list.Get());
+  flush_bindings(list.Get());
+  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+  list->SetDescriptorHeaps(2, heaps);
+  CHECK(record_memory_copy(list.Get(), bindings_table(), base + 1001, base + 3, 37, false, 0));   // 37 bytes, both unaligned
+  CHECK(record_memory_copy(list.Get(), bindings_table(), base + 4002, base + 1001, 37, false, 0));  // what the first wrote
+  CHECK(record_memory_copy(list.Get(), bindings_table(), base + 8002, 0, 12, true, 0xAABBCCDDu));    // the pattern from +8002
+  list->Close();
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  std::vector<uint8_t> want = before;
+  std::memmove(want.data() + 1001, before.data() + 3, 37);
+  std::memmove(want.data() + 4002, before.data() + 3, 37);
+  const uint8_t pattern[4] = {0xDD, 0xCC, 0xBB, 0xAA};
+  for (int i = 0; i < 12; ++i) want[8002 + i] = pattern[i & 3];
+  int wrong = 0;
+  for (int i = 0; i < 65536; ++i) wrong += mem[i] != want[i];
+  CHECK(wrong == 0);
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 // DeserializeGraphicsPipelineStateX's description: the root signature, the register-state packet
 // and the pipeline metadata (address, size each), then four words a stage in the order PS, VS,
 // GS, ES, HS, LS (instructions, size, metadata, size). The pipeline takes its programs from the

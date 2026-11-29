@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "core/text.h"
@@ -54,6 +56,21 @@ struct GpuMemory {
   // memory's view listener adds to it while holding the title memory's lock.
   std::mutex pending_lock;
   std::vector<std::pair<uint64_t, std::vector<uint32_t>>> pending;
+  // The page table as the CPU knows it (under pending_lock), 1024 entries a chunk: which pages
+  // the GPU sees (gpu_sees).
+  std::unordered_map<uint64_t, std::unique_ptr<uint32_t[]>> known;
+  void add_pending(uint64_t first, std::vector<uint32_t> entries) {
+    for (uint64_t k = 0; k < entries.size(); ++k) {
+      const uint64_t page = first + k;
+      auto& chunk = known[page >> 10];
+      if (!chunk) {
+        if (!entries[k]) continue;
+        chunk = std::make_unique<uint32_t[]>(1024);  // zeroed
+      }
+      chunk[page & 1023] = entries[k];
+    }
+    pending.emplace_back(first, std::move(entries));
+  }
   // The pool's views on the CPU side (first page -> pages, first pool page), for host addresses.
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> pool_views;
   // The GPU's own mappings as the CPU reads them (first page -> run); their own lock.
@@ -236,7 +253,7 @@ struct GpuMemory {
     std::vector<uint32_t> entries(size / kPage);
     for (uint32_t k = 0; k < entries.size(); ++k) entries[k] = (n << 16) | k;
     std::lock_guard p(pending_lock);
-    pending.emplace_back(base / kPage, std::move(entries));
+    add_pending(base / kPage, std::move(entries));
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 32) logf("gpu memory: window %u over 0x%s, %s", n, hex(base).c_str(), format_bytes(size).c_str());
     return true;
@@ -365,7 +382,7 @@ void on_view(uint64_t address, uint64_t pages, int64_t pool_page) {
   const uint64_t first = address / kPage;
   m.pool_views.erase(m.pool_views.lower_bound(first), m.pool_views.lower_bound(first + pages));
   if (pool_page >= 0) m.pool_views[first] = {pages, static_cast<uint64_t>(pool_page)};
-  m.pending.emplace_back(first, std::move(entries));
+  m.add_pending(first, std::move(entries));
 }
 
 // Opens the pool once it exists (the title makes it when it first asks for pages). The section
@@ -590,7 +607,18 @@ void map_gpu_pages(uint64_t address, const int64_t* pages, uint64_t count, uint6
     if (pages[k] >= 0) entries[k] = (m.pool_window << 16) | static_cast<uint32_t>(pages[k]);
   }
   std::lock_guard p(m.pending_lock);
-  m.pending.emplace_back(address / kPage, std::move(entries));
+  m.add_pending(address / kPage, std::move(entries));
+}
+
+bool gpu_sees(uint64_t address, uint64_t size) {
+  if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
+  GpuMemory& m = memory();
+  std::lock_guard p(m.pending_lock);
+  for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
+    auto it = m.known.find(page >> 10);
+    if (it == m.known.end() || !it->second[page & 1023]) return false;
+  }
+  return true;
 }
 
 void page_table_submitted(uint64_t fence_value, const void* list) {

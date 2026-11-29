@@ -4,13 +4,16 @@
 // title's later work and our texture uploads read. Textures keep their elements linear in each
 // subresource (layout.h), so a region copy is a copy of rows; mip-tail subresources sit at their
 // slot in the tail block. Copies from memory the GPU writes (render targets, storage textures)
-// cannot be done here and are skipped, counted and logged.
+// cannot be done here and are skipped, counted and logged. Copies between memory the GPU sees
+// (buffers, CopyMemoryToMemoryX, FillMemoryWith32BitValueX) run on the host GPU instead, in the
+// list's order as on the console (list.cpp); those left here are the others.
 
 #include <windows.h>
 #include <d3d12.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -215,7 +218,20 @@ void copy_texture_region(const Command& c, const Recording& r) {
   h = std::min({h, ss.rows > y0 ? ss.rows - y0 : 0u, sd.rows > dy ? sd.rows - dy : 0u});
   d = std::min({d, ss.depth > z0 ? ss.depth - z0 : 0u, sd.depth > dz ? sd.depth - dz : 0u});
   if (!w || !h || !d) return;
-  if (src_texture && gpu_written(ss.base)) return skipped("CopyTextureRegion from memory the GPU writes");
+  if (src_texture && gpu_written(ss.base)) {
+    // What it is (to see which the title needs on the host): the source, and the destination,
+    // a texture the GPU writes too, another texture, or a buffer footprint.
+    D3D12_RESOURCE_DESC sdesc{}, ddesc{};
+    resource_memory(src.pResource, &sdesc, nullptr);
+    const bool dst_desc = dst_texture && resource_memory(dst.pResource, &ddesc, nullptr);
+    char what[256];
+    std::snprintf(what, sizeof what,
+                  "CopyTextureRegion from memory the GPU writes (%llux%u format %u subresource %u, %ux%u at %u,%u, to %s %llux%u format %u)",
+                  static_cast<unsigned long long>(sdesc.Width), sdesc.Height, sdesc.Format, src.SubresourceIndex, w * et, h * et, x0 * et,
+                  y0 * et, !dst_texture ? "a footprint" : gpu_written(sd.base) ? "a texture the GPU writes" : "a texture",
+                  static_cast<unsigned long long>(dst_desc ? ddesc.Width : 0), dst_desc ? ddesc.Height : 0, dst_desc ? ddesc.Format : 0);
+    return skipped(what);
+  }
   for (uint32_t z = 0; z < d; ++z) {
     for (uint32_t y = 0; y < h; ++y) {
       if (!move_bytes(sd.at(dx, dy + y, dz + z, eb), ss.at(x0, y0 + y, z0 + z, eb), uint64_t{w} * eb)) {
@@ -255,6 +271,7 @@ void fill_memory(const Command& c) {
 
 void run_copies(const Recording& r) {
   for (const Command& c : r.commands) {
+    if (c.on_gpu) continue;  // recorded into the host list, run there in order
     switch (c.op) {
       case kCopyMemoryToMemory: copy_memory(c); break;
       case kFillMemory32: fill_memory(c); break;

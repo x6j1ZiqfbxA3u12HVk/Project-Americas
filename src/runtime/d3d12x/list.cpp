@@ -1137,6 +1137,131 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
 
 namespace {
 
+// Memory copies and fills on the GPU, in the list's order (the console's CopyBufferRegion,
+// CopyResource of buffers, CopyMemoryToMemoryX, FillMemoryWith32BitValueX are GPU commands):
+// title memory read and written as translated programs do, through the page table, so a copy
+// sees what the work before it wrote. Each thread writes one dword of the destination (the bytes
+// in range only), striding over the rest.
+ID3D12PipelineState* copy_memory_pipeline() {
+  static ID3D12PipelineState* const pso = []() -> ID3D12PipelineState* {
+    present::HostGpu* gpu = present::host_gpu();
+    ID3D12RootSignature* root = translated_split_root_signature();
+    if (!gpu || !root) return nullptr;
+    const std::string hlsl = shader::runtime_prelude() + R"(
+// am_user[0]: destination (lo, hi), source (lo, hi); am_user[1]: bytes (lo, hi), the fill value,
+// 1 to fill; am_user[2].x: the groups dispatched.
+[numthreads(64, 1, 1)]
+void am_copy_memory(uint3 id : SV_DispatchThreadID) {
+  const uint64_t to = am_u64(am_user[0].x, am_user[0].y), from = am_u64(am_user[0].z, am_user[0].w);
+  const uint64_t end = to + am_u64(am_user[1].x, am_user[1].y);
+  const uint64_t stride = uint64_t(am_user[2].x) * 256u;
+  const uint lead = uint(to & 3u);
+  for (uint64_t at = (to & ~uint64_t(3)) + uint64_t(id.x) * 4u; at < end; at += stride) {
+    const uint lo = at < to ? lead : 0u;
+    const uint hi = end - at >= 4u ? 4u : uint(end - at);
+    const uint mask = (hi == 4u ? 0xFFFFFFFFu : (1u << (hi * 8u)) - 1u) & ~((1u << (lo * 8u)) - 1u);
+    uint v;
+    if (am_user[1].w != 0u) {
+      const uint r = lead * 8u;  // the pattern starts at the destination's first byte
+      v = r == 0u ? am_user[1].z : (am_user[1].z << r) | (am_user[1].z >> (32u - r));
+    } else {
+      const uint64_t s = at + (from - to);  // where this dword's bytes come from
+      const uint sh = uint(s & 3u) * 8u;
+      const uint64_t sa = s & ~uint64_t(3);
+      v = sh == 0u ? am_load(sa) : (am_load(sa) >> sh) | (am_load(sa + 4u) << (32u - sh));
+    }
+    am_store_masked(at, v, mask);
+  }
+}
+)";
+    const host::CompileResult r = host::compile_hlsl(hlsl, "am_copy_memory", "cs_6_6");
+    if (!r.ok) {
+      logf("gpu: the memory copy program does not compile: %s", r.messages.substr(0, 300).c_str());
+      return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = root;
+    d.CS = {r.dxil.data(), r.dxil.size()};
+    ID3D12PipelineState* p = nullptr;
+    if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&p)))) return nullptr;
+    return p;
+  }();
+  return pso;
+}
+
+std::atomic<uint64_t> g_gpu_copies{0};
+
+// A buffer copy or fill as title addresses: false for the others (texture copies).
+bool memory_copy_of(const Command& c, uint64_t& to, uint64_t& from, uint64_t& bytes, bool& fill, uint32_t& value) {
+  fill = false;
+  value = 0;
+  from = 0;
+  D3D12_RESOURCE_DESC dd{}, sd{};
+  uint64_t da = 0, sa = 0;
+  switch (c.op) {
+    case kCopyBufferRegion:  // (dst, dst offset, src, src offset, bytes)
+      if (!resource_memory(reinterpret_cast<const void*>(c.a[0]), &dd, &da) || !resource_memory(reinterpret_cast<const void*>(c.a[2]), &sd, &sa)) return false;
+      to = da + c.a[1], from = sa + c.a[3], bytes = c.a[4];
+      return true;
+    case kCopyResource:  // (dst, src): buffers only
+      if (!resource_memory(reinterpret_cast<const void*>(c.a[0]), &dd, &da) || !resource_memory(reinterpret_cast<const void*>(c.a[1]), &sd, &sa)) return false;
+      if (dd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || sd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+      to = da, from = sa, bytes = std::min<uint64_t>(dd.Width, sd.Width);
+      return true;
+    case kCopyMemoryToMemory:  // (dst, src, bytes, flags)
+      to = c.a[0], from = c.a[1], bytes = c.a[2];
+      return true;
+    case kFillMemory32:  // (dst, bytes, value, flags)
+      to = c.a[0], bytes = c.a[1] & ~uint64_t{3}, value = static_cast<uint32_t>(c.a[2]), fill = true;
+      return true;
+    default: return false;
+  }
+}
+
+bool gpu_can_copy(uint64_t to, uint64_t from, uint64_t bytes, bool fill) {
+  return bytes && bytes <= (uint64_t{1} << 32) && gpu_sees(to, bytes) && (fill || gpu_sees(from, bytes)) && copy_memory_pipeline() &&
+         translated_split_root_signature();
+}
+
+}  // namespace
+
+bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, uint64_t to, uint64_t from, uint64_t bytes,
+                        bool fill, uint32_t value) {
+  if (!table || !gpu_can_copy(to, from, bytes, fill)) return false;
+  ID3D12PipelineState* copy = copy_memory_pipeline();
+  ID3D12RootSignature* split_root = translated_split_root_signature();
+  flush_page_table(list);  // pages mapped since the list's first flush
+  D3D12_RESOURCE_BARRIER uav{};
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  list->ResourceBarrier(1, &uav);  // after the work before it
+  list->SetComputeRootSignature(split_root);
+  list->SetComputeRootUnorderedAccessView(1, table);
+  list->SetComputeRootUnorderedAccessView(2, table);  // unused (u3)
+  const uint64_t dwords = ((to & 3) + bytes + 3) / 4;
+  const uint32_t groups = static_cast<uint32_t>(std::min<uint64_t>((dwords + 63) / 64, 4096));
+  const uint32_t user[12] = {static_cast<uint32_t>(to), static_cast<uint32_t>(to >> 32), static_cast<uint32_t>(from), static_cast<uint32_t>(from >> 32),
+                             static_cast<uint32_t>(bytes), static_cast<uint32_t>(bytes >> 32), value, fill ? 1u : 0u,
+                             groups, 0, 0, 0};
+  list->SetComputeRoot32BitConstants(0, 12, user, 0);
+  list->SetPipelineState(copy);
+  list->Dispatch(groups, 1, 1);
+  list->ResourceBarrier(1, &uav);  // before the work after it
+  notify_title_write(to, bytes, true);  // textures over it: checked again once it has run
+  ++g_gpu_copies;
+  return true;
+}
+
+namespace {
+
+// A list's memory copy or fill into its host list; false when the GPU does not see both sides
+// (then copy.cpp does it in title memory at submission).
+bool gpu_copy_memory(HostList& h, ID3D12GraphicsCommandList* list, uint64_t to, uint64_t from, uint64_t bytes, bool fill, uint32_t value) {
+  if (!gpu_can_copy(to, from, bytes, fill)) return false;
+  const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
+  h.compute_bound = false;  // the copy binds the split root signature; the next dispatch binds its own
+  return record_memory_copy(list, table, to, from, bytes, fill, value);
+}
+
 void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
   const auto skip = [](const char* why) {
     ++g_indirect_skipped;
@@ -1231,9 +1356,13 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
 }
 
 // The host call for a command, made as the title makes the console one.
-void forward(CommandList* l, const Command& c) {
+void forward(CommandList* l, Command& c) {
   if (track(l->host, l->rec, c)) return;
   switch (c.op) {
+    case kCopyBufferRegion:
+    case kCopyResource:
+    case kCopyMemoryToMemory:
+    case kFillMemory32:
     case kDrawInstanced:
     case kDrawIndexedInstanced:
     case kDispatch:
@@ -1378,6 +1507,16 @@ void forward(CommandList* l, const Command& c) {
     case 80: dispatch(h, list, c); return;
     case 129: mesh_draw(h, list, c); return;
     case kExecuteIndirect: execute_indirect(h, list, c); return;
+    case kCopyBufferRegion:
+    case kCopyResource:
+    case kCopyMemoryToMemory:
+    case kFillMemory32: {
+      uint64_t to = 0, from = 0, bytes = 0;
+      uint32_t value = 0;
+      bool fill = false;
+      if (memory_copy_of(c, to, from, bytes, fill, value)) c.on_gpu = gpu_copy_memory(h, list, to, from, bytes, fill, value);
+      return;
+    }
     case kSyncTopOfPipe:
     case kSyncBottomOfPipe: {
       // The console's pipeline syncs (flushes, idles, cache writebacks and invalidations, by

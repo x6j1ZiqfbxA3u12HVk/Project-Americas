@@ -77,5 +77,8 @@ const void* gpu_bytes_at(uint64_t address, uint64_t* bytes);
 // [first, end) ranges: its views of the pages the GPU's own mapping placed, elsewhere the
 // addresses themselves. False where the GPU sees pages no view of the title's shows.
 bool gpu_write_ranges(uint64_t address, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& out);
+// Whether the page table maps every 64 KiB page of [address, address + size): the GPU sees
+// memory there (once the list flushes the page table).
+bool gpu_sees(uint64_t address, uint64_t size);
 
 }  // namespace am::rt::d3d12x

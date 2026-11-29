@@ -105,6 +105,7 @@ struct Command {
   uint32_t data_at = 0, data_size = 0;  // in the list's data
   uint64_t a[7] = {};
   float f[2] = {};  // float arguments (ClearDepthStencilView's depth)
+  bool on_gpu = false;  // a copy the host GPU runs in the list's order (copy.cpp leaves it)
 };
 
 // The commands a list holds since its last Reset, for a back end; nullptr if `list` is not one.
@@ -147,6 +148,13 @@ void queue_values_changed();
 // root signature. False without the copy program.
 bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
                              uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max);
+
+// A memory copy or fill (`fill`: `bytes` of the 32-bit pattern `value`) between title addresses,
+// on the GPU in `list`'s order, as translated programs read and write memory (list.cpp; the
+// shader heap set, `table` the binding table). It binds the split root signature. False when the
+// page table does not map both ranges.
+bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, uint64_t to, uint64_t from, uint64_t bytes,
+                        bool fill, uint32_t value);
 
 // PresentX ends the frame (submitted lists are counted in its summary as they go).
 void frame_present();
