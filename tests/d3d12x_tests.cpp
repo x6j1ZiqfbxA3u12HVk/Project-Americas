@@ -818,6 +818,65 @@ TEST_CASE(d3d12x_driver_pipeline_memory) {
 // programs' root signature, its vertex inputs float4s named in AM_PIPELINE_LAYOUT (comma
 // separated semantics, index 0), one R8G8B8A8 target: to reproduce a pipeline the driver's
 // compiler fails on, outside a game run. Without the variables the test does nothing.
+// ExecuteIndirect's arguments are in title memory, written by the GPU: the runtime copies them,
+// and the count (at most the max count), on the GPU into a buffer the host's ExecuteIndirect reads.
+TEST_CASE(d3d12x_indirect_arguments_copied_on_the_gpu) {
+  using namespace am;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu) return;
+  auto* mem = static_cast<uint32_t*>(rt::mem::allocate_title_range(65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  for (uint32_t i = 0; i < 24; ++i) mem[16 + i] = 1000 + i;  // two 48-byte records at +64
+  mem[100] = 7;                                               // a count past the max (2)
+  CHECK(open_gpu_window(reinterpret_cast<uint64_t>(mem)));
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC b{};
+  b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  b.Width = 4096;
+  b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+  b.SampleDesc.Count = 1;
+  b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  b.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  Microsoft::WRL::ComPtr<ID3D12Resource> args, back;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       IID_PPV_ARGS(&args))));
+  heap.Type = D3D12_HEAP_TYPE_READBACK;
+  b.Flags = D3D12_RESOURCE_FLAG_NONE;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&back))));
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+  gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+  flush_page_table(list.Get());
+  flush_bindings(list.Get());
+  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+  list->SetDescriptorHeaps(2, heaps);
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 256, base + 64, 24, base + 400, 2));
+  D3D12_RESOURCE_BARRIER t{};
+  t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  t.Transition.pResource = args.Get();
+  t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  t.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  t.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  list->ResourceBarrier(1, &t);
+  list->CopyBufferRegion(back.Get(), 0, args.Get(), 0, 4096);
+  list->Close();
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  uint32_t* out = nullptr;
+  CHECK(SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(&out))));
+  if (out) {
+    CHECK(out[64] == 1000 && out[64 + 23] == 1023);  // the records at byte 256
+    CHECK(out[64 + 24] == 2);                       // then the count, held to the max
+  }
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 // DeserializeGraphicsPipelineStateX's description: the root signature, the register-state packet
 // and the pipeline metadata (address, size each), then four words a stage in the order PS, VS,
 // GS, ES, HS, LS (instructions, size, metadata, size). The pipeline takes its programs from the

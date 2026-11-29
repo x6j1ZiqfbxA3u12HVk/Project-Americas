@@ -4164,6 +4164,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
 
 std::string runtime_prelude() {
   std::string h = kHelpers;
+  h += "#define AM_NULL_VIEW " + num(kNullMemoryView) + "u\n";  // as the translated programs define it
   h += kRuntimeBinding;
   h += format_table();
   h += kBufferHelpers;

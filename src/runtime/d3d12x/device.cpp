@@ -221,6 +221,20 @@ const Kind& command_signature_kind() {
   static const Kind k("command signature", 16, {});
   return k;
 }
+}  // namespace
+
+bool command_signature_shape(const void* object, uint32_t* stride, uint32_t* first_type, uint32_t* count) {
+  Object* o = object_of_kind(object, command_signature_kind());
+  if (!o) return false;
+  const auto* s = static_cast<const CommandSignature*>(o);
+  *stride = s->stride;
+  *count = static_cast<uint32_t>(s->arguments.size());
+  *first_type = s->arguments.empty() ? 0xFFFFFFFFu : static_cast<uint32_t>(s->arguments[0].Type);
+  return true;
+}
+
+namespace {
+
 HRESULT WINAPI create_command_signature(Device*, const D3D12_COMMAND_SIGNATURE_DESC* desc, Object* /*root*/, const GUID* /*riid*/,
                                         void** out) {
   if (!out) return E_POINTER;

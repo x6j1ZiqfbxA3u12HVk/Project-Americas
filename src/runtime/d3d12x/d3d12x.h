@@ -72,6 +72,9 @@ HRESULT create_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, u
                                 const GUID* riid, void** out);
 HRESULT create_pipeline_from_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, const GUID* riid, void** out);
 HRESULT create_console_pipeline(const char* how, bool compute, const void* desc, const GUID* riid, void** out);
+// device.cpp: a command signature's byte stride, its first argument's type and its argument
+// count; false when `object` is not one of ours.
+bool command_signature_shape(const void* object, uint32_t* stride, uint32_t* first_type, uint32_t* count);
 // Slot 55: a pipeline derived from `base` (one of ours) with the state in `desc` replaced: a type
 // (2: a D3D12_BLEND_DESC follows it) and the state.
 HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, const GUID* riid, void** out);

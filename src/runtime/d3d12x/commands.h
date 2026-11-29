@@ -18,6 +18,9 @@
 // object (cursor at +0x18, end at +0x30) and calls the method only when the buffer is full. Our
 // list objects keep both fields 0, so every command reaches its method.
 
+#include <windows.h>
+#include <d3d12.h>
+
 #include <cstdint>
 #include <vector>
 
@@ -125,6 +128,12 @@ void let_go_waits(const void* list);
 void after_submitted_work(void (*reach)(void* object, uint64_t value), void* object, uint64_t value);
 // queue.cpp: memory values or fences changed (a held queue may go on).
 void queue_values_changed();
+// ExecuteIndirect's argument copy (list.cpp): `dwords` dwords from title memory at `source`, then
+// the count (the dword at `count_source`, or `max` without one; at most `max`), into `to` (a UAV
+// buffer) at `at`, on the GPU in `list`'s order. `table`: the binding table. It binds the split
+// root signature. False without the copy program.
+bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
+                             uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max);
 
 // queue.cpp's ExecuteCommandLists hands each list here; PresentX ends the frame.
 void frame_execute(const void* list);
