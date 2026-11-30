@@ -174,16 +174,23 @@ fault on our DXIL.
 the game's own CPU writes never reach). Fixed in bde0b30 (such textures are uploaded from title
 memory itself): confirmed by the user (the video plays normally).
 
+**Run 2311 (narrowed GPU validation of `03ff73111a9829d6`'s pipelines,
+`logs\run-1130-2311-gbv-03ff7311.txt`):** no validation error at all, then `0x887a0007` with no
+breadcrumbs. Right before it the driver itself was failing: compute pipelines refused with E_FAIL in
+0 ms, `cannot open the allocation ... for the GPU` (OpenExistingHeapFromAddress), process commit
+19 GiB with a 1.5 GiB working set (heavy paging on 16 GB). So two suspects remain, not yet told
+apart: (a) the mesh programs' real path (bad descriptor indices), (b) the system running out of
+memory/driver resources once the world's mesh work starts.
+
 **Next steps, in order:**
-1. **The world's mesh device loss.** GPU-based validation narrowed to those pipelines:
-   `-Set AMERICAS_D3D12_GBV=03ff73111a9829d6` (mesh draws are matched by their pipeline's
-   description since f2e676d; validating every mesh pipeline made the recording threads build
-   instrumented shaders in AMD's compiler for minutes: too slow to reach the world). A run with it
-   was started at 23:11 (`logs\run-1130-2311-gbv-03ff7311.txt`): read its `d3d12 debug (error` and
-   `GPU-BASED VALIDATION` lines. Then read that mesh program (`am-shaders disasm` / `translate`):
-   which descriptors it takes from the game's heap (s23 + index * 32) and how our translation
-   indexes ResourceDescriptorHeap with them. **Check how the reference translates the same mesh
-   program's descriptor and meshlet reads first** (rule 3: its `*-shader` crate).
+1. **Tell (a) from (b):** the same run with the G-buffer/world mesh draws skipped but the copies on
+   (a switch to skip draws of pipelines by description is needed; `AMERICAS_SKIP_PROGRAMS` covers
+   compute only): if the device survives, it is the mesh programs; then read `03ff7311…` and
+   `235180d5…` (`am-shaders disasm`/`translate`) for how they index the game's heap (s23 + index *
+   32), and compare with how the reference handles heap-indexed descriptors (rule 3: it mirrors the
+   game's heap into a host heap one for one and indexes that). If it still dies, it is memory: look
+   at the process commit / working set before the loss and what grows (`AMERICAS_SAMPLE`, the frame
+   lines' `memory:` breakdown).
 2. When the world draws: `-Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1` shows primitives
    and pixels in the G-buffer; then the gaps of the copies (the game's own CPU writes into lazy views
    that are not texture memory are not seen: the reference guards physical-page views read-only).
