@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1804,10 +1805,38 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   const bool only_listed = GetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only_file, sizeof only_file) != 0;
   if (only_listed) only = lines_of(only_file);
   std::atomic<int> skipped{0};
+  // Progress, every 5 s: how many of the pipelines are done, how many the driver had to compile
+  // (the others were in its cache: found in well under a second), and the time left estimated
+  // from the share that needs compiling and the driver's average time, over the threads.
+  const ULONGLONG started = GetTickCount64();
+  std::atomic<size_t> done{0}, compiled{0};
+  std::atomic<uint64_t> compile_ms{0};
+  std::mutex report_lock;
+  ULONGLONG last_report = started;
+  const size_t total = only_listed ? only.size() : recipes.size();
+  const auto progress = [&](bool force) {
+    const ULONGLONG now = GetTickCount64();
+    std::lock_guard g(report_lock);
+    if (!force && now - last_report < 5000) return;
+    last_report = now;
+    const size_t d = done.load(), c = compiled.load(), left = total > d ? total - d : 0;
+    const double avg = c ? double(compile_ms.load()) / double(c) / 1000.0 : 0.0;
+    const double share = d ? double(c) / double(d) : 0.0;
+    const double eta = double(left) * share * avg / std::max(workers, 1);
+    const unsigned long long secs = (now - started) / 1000;
+    char left_text[48];
+    if (!left) std::snprintf(left_text, sizeof left_text, "none left");
+    else if (!c) std::snprintf(left_text, sizeof left_text, "time left not known yet");
+    else std::snprintf(left_text, sizeof left_text, "about %.0f min left", std::ceil(eta / 60.0));
+    logf("prebuild: progress %zu of %zu (%.0f %%): %zu compiled by the driver (%.1f s each on average), %zu found in its cache; "
+         "%llu min %02llu s so far, %s",
+         d, total, total ? 100.0 * double(d) / double(total) : 100.0, c, avg, d - c, secs / 60, secs % 60, left_text);
+  };
   const auto work = [&] {
-    for (size_t at; (at = next.fetch_add(1)) < recipes.size();) {
+    for (size_t at; (at = next.fetch_add(1)) < recipes.size(); progress(false)) {
       const GraphicsRecipe& r = recipes[at];
       const std::string name = recipe_name(r);
+      if (!only_listed || only.count(name)) ++done;
       if (only_listed && !only.count(name)) continue;
       if (skip.count(name)) {
         ++skipped;
@@ -1844,7 +1873,12 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         d.InputLayout = {elements.empty() ? nullptr : elements.data(), static_cast<UINT>(elements.size())};
         pso = make_host_graphics_pipeline(d, "a prebuilt pipeline");
       }
-      logf("prebuild: %s: %s in %.0f s", what.c_str(), pso ? "built (or found)" : "FAILED", (GetTickCount64() - t0) / 1000.0);
+      const ULONGLONG took = GetTickCount64() - t0;
+      if (took >= 1000) {  // the driver compiled it (a pipeline in its cache is found in milliseconds)
+        ++compiled;
+        compile_ms += took;
+      }
+      logf("prebuild: %s: %s in %.0f s", what.c_str(), pso ? "built (or found)" : "FAILED", took / 1000.0);
       if (!pso) {
         ++failed;
         continue;
@@ -1857,6 +1891,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   for (int k = 1; k < workers; ++k) others.emplace_back(work);
   work();
   for (std::thread& t : others) t.join();
+  progress(true);
   logf("prebuild: graphics done, %d failed, %d wait for programs not compiled yet, %d skipped (the compiler crashed on them)",
        failed.load(), waiting.load(), skipped.load());
   return failed.load();

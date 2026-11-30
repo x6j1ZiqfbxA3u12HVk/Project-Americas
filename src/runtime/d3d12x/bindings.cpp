@@ -760,6 +760,40 @@ struct Bindings {
     retired.push_back({kPending, recording, std::move(u.up), up_bytes});
   }
 
+  // AMERICAS_PROBE_R32=1 (diagnosis): a small R32_FLOAT texture's first mip as title memory holds
+  // it when it is uploaded (the game's CPU-made occlusion depth pyramids are such textures): the
+  // range of its values and how many are 0, logged for its first uploads. Linear layouts only.
+  std::map<uint64_t, uint32_t> probed;
+  void probe_r32(const Texture& t) {
+    static const bool on = GetEnvironmentVariableA("AMERICAS_PROBE_R32", nullptr, 0) != 0;
+    if (!on || t.desc.Format != DXGI_FORMAT_R32_FLOAT || t.size > (256u << 10) || t.layout.subresources.empty()) return;
+    const uint32_t n = ++probed[t.address];
+    if (n > 6 && n % 50) return;
+    const SubresourceLayout& s = t.layout.subresources[0];
+    const uint32_t w = static_cast<uint32_t>(t.desc.Width), h = t.desc.Height;
+    if (!w || !h || s.row_pitch < w * 4u) return;
+    std::vector<float> row(w);
+    float lo = 1e30f, hi = -1e30f;
+    uint64_t zero_count = 0, nans = 0;
+    double sum = 0;
+    for (uint32_t y = 0; y < h && y < s.rows; ++y) {
+      if (!read_gpu(t.address + s.offset + uint64_t{y} * s.row_pitch, row.data(), uint64_t{w} * 4)) return;
+      for (const float v : row) {
+        if (v != v) {
+          ++nans;
+          continue;
+        }
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+        zero_count += v == 0.0f;
+        sum += v;
+      }
+    }
+    logf("probe: R32F %ux%u (%u mips, mode %u) at 0x%s, upload %u: mip 0 min %g max %g mean %g, %llu of %u zero, %llu NaN", w, h,
+         t.desc.MipLevels, t.layout.swizzle_mode, hex(t.address).c_str(), n, lo, hi, sum / std::max<double>(1.0, double(w) * h),
+         static_cast<unsigned long long>(zero_count), w * h, static_cast<unsigned long long>(nans));
+  }
+
   // The uploads read on the GPU (Upload::gpu), recorded into the upkeep list: each subresource
   // detiled into `staging` by the upload program, then the staging buffer copied into the textures.
   void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging) {
@@ -777,6 +811,7 @@ struct Bindings {
     for (const Upload& u : uploads) {
       if (!u.gpu || u.which.empty()) continue;
       const Texture& t = *u.t;
+      probe_r32(t);
       const int lg = element_log2(t.layout.element_bytes);
       const bool detile = t.layout.swizzle_mode == kSw4kS && lg >= 0;
       for (const UINT k : u.which) {
@@ -1756,6 +1791,16 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
            resource.Format, hex(address).c_str(), td.Format, index);
       return;
     }
+  }
+  // AMERICAS_SKIP_TEXTURE=<width>x<height>f<format> (diagnosis): title-memory textures of that
+  // size and format are not made, so shaders read zeros from them (the GPU culling's occlusion
+  // pyramids, 128x72f41, to tell whether their test culls the world).
+  {
+    static const std::string skip = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_SKIP_TEXTURE", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    if (!skip.empty() && skip == std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(resource.Format)) return;
   }
   // A budget for our copies of the title's textures: they are a second copy of title memory,
   // and on a 16 GB PC the title's own pages and unbounded copies did not fit (video memory
