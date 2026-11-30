@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <cmath>
 #include <cstring>
@@ -354,6 +356,72 @@ struct Bindings;
 void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
                  const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout);
 bool texture_from_descriptor(const uint32_t words[8], D3D12_RESOURCE_DESC& desc, uint64_t& address);
+
+// Threads that fill texture uploads with the upkeep's (Bindings::fill_uploads), made once at device
+// creation (start_upload_workers) and kept: a thread made later, under the bindings' lock, runs the
+// title's thread-start code (its TLS callbacks and DLL entry points, process.cpp on_thread), which
+// waited for a title lock whose holder waited for ours: a game run froze in the menus so.
+struct UploadWorkers {
+  std::mutex lock;
+  std::condition_variable wake, done;
+  std::function<void(size_t)> job;
+  size_t count = 0, generation = 0, workers = 0, picked = 0, busy = 0;
+  std::atomic<size_t> next{0};
+
+  void start() {
+    std::lock_guard g(lock);
+    if (workers) return;
+    workers = std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 2, 8) - 1;
+    for (size_t k = 0; k < workers; ++k) {
+      std::thread([this] {
+        size_t seen = 0;
+        for (;;) {
+          std::function<void(size_t)> work;
+          size_t items = 0;
+          {
+            std::unique_lock g(lock);
+            wake.wait(g, [&] { return generation != seen; });
+            seen = generation;
+            work = job;
+            items = count;
+            ++picked;
+            ++busy;
+          }
+          for (size_t i; (i = next.fetch_add(1)) < items;) work(i);
+          std::lock_guard g(lock);
+          --busy;
+          done.notify_all();
+        }
+      }).detach();
+    }
+  }
+
+  // Runs f(0) ... f(n - 1) on the workers and this thread; returns once every worker has taken this
+  // job and finished it (so none takes it late), all done.
+  void run(size_t n, const std::function<void(size_t)>& f) {
+    {
+      std::lock_guard g(lock);
+      if (!workers) {
+        for (size_t i = 0; i < n; ++i) f(i);
+        return;
+      }
+      job = f;
+      count = n;
+      picked = 0;
+      next.store(0);
+      ++generation;
+    }
+    wake.notify_all();
+    for (size_t i; (i = next.fetch_add(1)) < n;) f(i);
+    std::unique_lock g(lock);
+    done.wait(g, [&] { return picked == workers && busy == 0; });
+  }
+};
+
+UploadWorkers& upload_workers() {
+  static UploadWorkers* const w = new UploadWorkers;
+  return *w;
+}
 
 struct Bindings {
   std::mutex lock;
@@ -879,15 +947,7 @@ struct Bindings {
       for (Upload& u : uploads) fill_upload(u);
       return;
     }
-    const size_t workers = std::min<size_t>(n, std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, 8));
-    std::atomic<size_t> next{0};
-    const auto work = [&] {
-      for (size_t i; (i = next.fetch_add(1)) < n;) fill_upload(uploads[i]);
-    };
-    std::vector<std::thread> others;
-    for (size_t k = 1; k < workers; ++k) others.emplace_back(work);
-    work();
-    for (std::thread& t : others) t.join();
+    upload_workers().run(n, [&](size_t i) { fill_upload(uploads[i]); });  // made once (UploadWorkers)
   }
 
   // Textures whose memory changed since their upload are uploaded again. Live ones (new, or
@@ -946,6 +1006,7 @@ struct Bindings {
     written_ranges.clear();
     mem::take_written(written_ranges);
     for (const auto& [first, end] : written_ranges) {
+      lazy_pool_range_written(first, end - first);  // the GPU's copies of lazy-pool pages there too
       for (Texture& t : textures) {
         if (t.watched && std::any_of(t.watch_ranges.begin(), t.watch_ranges.end(),
                                      [&](const auto& r) { return r.first < end && first < r.second; })) {
@@ -2098,6 +2159,8 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   ++g_drop_epoch;
   if (!slots.empty()) b.table_dirty = true;
 }
+
+void start_upload_workers() { upload_workers().start(); }
 
 void bindings_frame_ended() {
   std::lock_guard g(bindings().lock);

@@ -36,9 +36,17 @@ $lines += "`"$root\build\release\bin\americas.exe`" --timeout $($Minutes * 60) -
 $lines += 'set CODE=%ERRORLEVEL%'
 $lines += "copy /y `"$root\logs\run.log`" `"$keep`" >nul"
 $lines += 'echo.'
-$lines += "echo Run ended (code %CODE%); its log is kept as $keep"
+$lines += "echo Run ended (code %CODE%); its log is kept as $keep. This window closes in 10 s."
+$lines += 'timeout /t 10 /nobreak >nul'
 New-Item -ItemType Directory -Force "$root\tools\runs" | Out-Null
 $cmd = "$root\tools\runs\run-$stamp-$safe.cmd"
 Set-Content -Path $cmd -Value $lines -Encoding ASCII
-Start-Process -FilePath cmd.exe -ArgumentList '/c', "start `"`" `"$cmd`"" -WorkingDirectory $root
+# `cmd /c` inside `start`: the window closes when the run ends (a bare `start x.cmd` keeps it open
+# at a prompt). Windows left over from earlier runs (at a prompt, the game gone) are closed first.
+Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
+  Where-Object { $_.CommandLine -like "*$root\tools\runs\*" } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+# A classic console window (conhost), not a Windows Terminal tab: two runs' tabs stopped reading the
+# game's output and hung (the game's logging no longer waits for the console, but the tab was dead).
+Start-Process -FilePath conhost.exe -ArgumentList "cmd.exe /c `"$cmd`"" -WorkingDirectory $root
 "started $stamp '$safe' ($Minutes min, $MemoryMiB MiB, switches: $($Set -join ',')); log kept as $keep when it ends"

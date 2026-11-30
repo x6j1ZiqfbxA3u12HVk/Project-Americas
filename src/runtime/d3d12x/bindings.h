@@ -69,6 +69,9 @@ ID3D12CommandList* upkeep_for_submission();
 // `list` (one that flushed) was submitted; `fence_value` follows it: what it reads is freed and
 // its readback read once that completes.
 void bindings_submitted(uint64_t fence_value, const void* list);
+// Makes the threads that fill texture uploads, once; called at device creation, where no lock of
+// ours is held (a thread's start runs the title's thread-start code).
+void start_upload_workers();
 // The table (root UAV u0 of translated programs; made on first use) and the shader-visible
 // sampler heap.
 D3D12_GPU_VIRTUAL_ADDRESS bindings_table();

@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <map>
@@ -107,6 +108,7 @@ struct GpuMemory {
   uint64_t lazy_pages = 0;
   struct LazyChunk {
     uint32_t window = UINT32_MAX;  // UINT32_MAX: refused
+    uint64_t retry_at = 0;         // refused for want of room: asked again from this tick on
     ComPtr<ID3D12Resource> vram;
     const uint8_t* mirror = nullptr;  // the chunk's pages as the CPU sees them (a read-only view)
     uint64_t pages = 0;
@@ -114,27 +116,36 @@ struct GpuMemory {
     uint64_t dirty_count = 0;
   };
   std::unordered_map<uint64_t, LazyChunk> lazy_chunks;
+  // Windows that are lazy-pool copies (by window number; read without the lock by gpu_sees): a
+  // copy holds what was last uploaded, which the game's own CPU writes may have changed since.
+  std::array<std::atomic<uint8_t>, 65536> lazy_ids{};
   std::vector<uint64_t> dirty_chunks;  // chunks with pages to upload, in the order they got them
   uint64_t lazy_uploaded = 0;
-  // The copies' budget: at most 40 % of the adapter's local memory budget (as DXGI tells it, which
-  // Windows sizes to the card): past it a chunk gets no copy (logged; its pages read zeros), so
-  // the copies never take the card's memory from the render targets and textures.
+  // Room for another copy: the card's memory as DXGI reports it, all of it but a reserve of
+  // kLazyReserve (Windows' own use, a target or two made next); nothing else limits the copies.
+  // AMERICAS_LAZY_COPY_MB sets a ceiling of their own if one is ever wanted (unset: none).
+  static constexpr uint64_t kLazyReserve = uint64_t{512} << 20;
   uint64_t lazy_bytes = 0;
-  uint64_t lazy_budget() {
-    static uint64_t budget = 0;
-    if (!budget) {
-      budget = uint64_t{2} << 30;
-      if (present::HostGpu* gpu = present::host_gpu()) {
-        ComPtr<IDXGIAdapter3> a3;
-        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
-        if (gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
-            local.Budget) {
-          budget = local.Budget / 10 * 4;
-        }
-      }
-      logf("gpu memory: lazy pool copies in video memory: at most %s", format_bytes(budget).c_str());
+  bool lazy_room(uint64_t bytes, uint64_t* free_bytes) {
+    static const uint64_t ceiling = [] {
+      char text[24] = {};
+      return GetEnvironmentVariableA("AMERICAS_LAZY_COPY_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) << 20 : 0ull;
+    }();
+    if (ceiling && lazy_bytes + bytes > ceiling) {
+      *free_bytes = ceiling - std::min(ceiling, lazy_bytes);
+      return false;
     }
-    return budget;
+    present::HostGpu* gpu = present::host_gpu();
+    ComPtr<IDXGIAdapter3> a3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (!gpu || !gpu->adapter || FAILED(gpu->adapter.As(&a3)) || FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+        !local.Budget) {
+      *free_bytes = 0;
+      return true;  // no answer: as before the budget existed
+    }
+    const uint64_t used = local.CurrentUsage + kLazyReserve;
+    *free_bytes = local.Budget > used ? local.Budget - used : 0;
+    return bytes <= *free_bytes;
   }
   void mark_lazy(LazyChunk& c, uint64_t chunk, uint64_t page) {
     if (page >= c.pages || c.dirty[page]) return;
@@ -142,18 +153,23 @@ struct GpuMemory {
     if (c.dirty_count++ == 0) dirty_chunks.push_back(chunk);
   }
   uint32_t lazy_window(uint64_t chunk) {
-    if (auto it = lazy_chunks.find(chunk); it != lazy_chunks.end()) return it->second.window;
+    if (auto it = lazy_chunks.find(chunk); it != lazy_chunks.end()) {
+      if (it->second.window != UINT32_MAX || !it->second.retry_at || GetTickCount64() < it->second.retry_at) return it->second.window;
+      lazy_chunks.erase(it);  // refused for want of room a while ago: there may be room now
+    }
     LazyChunk& c = lazy_chunks[chunk];
     const uint64_t first = chunk * kLazyChunkPages;
     if (!lazy_section || first >= lazy_pages || windows.size() + 2 >= next_view) return c.window;
     c.pages = std::min(kLazyChunkPages, lazy_pages - first);
     const uint64_t bytes = c.pages * kPage, offset = first * kPage;
-    if (lazy_bytes + bytes > lazy_budget()) {
+    uint64_t free_bytes = 0;
+    if (!lazy_room(bytes, &free_bytes)) {
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
-        logf("gpu memory: lazy pool chunk %llu has no video memory copy: the copies' budget (%s) is taken",
-             static_cast<unsigned long long>(chunk), format_bytes(lazy_budget()).c_str());
+        logf("gpu memory: lazy pool chunk %llu has no video memory copy: the card has %s free (copies so far %s)",
+             static_cast<unsigned long long>(chunk), format_bytes(free_bytes).c_str(), format_bytes(lazy_bytes).c_str());
       }
+      c.retry_at = GetTickCount64() + 1000;  // asked again in a second: there may be room then
       return c.window;
     }
     c.mirror = static_cast<const uint8_t*>(
@@ -177,6 +193,7 @@ struct GpuMemory {
     w.size = bytes;
     w.buffer = c.vram;
     c.window = add_window(std::move(w));
+    lazy_ids[c.window & 0xFFFF].store(1, std::memory_order_relaxed);
     c.dirty.assign(c.pages, 0);
     for (uint64_t k = 0; k < c.pages; ++k) mark_lazy(c, chunk, k);
     static std::atomic<int> told{0};
@@ -194,46 +211,32 @@ struct GpuMemory {
   }
   // Up to kLazyUploadBytes of dirty pages into their copies, in `list` (the upkeep's, ahead of the
   // submission's work). Under lock.
-  void upload_lazy(ID3D12GraphicsCommandList* list) {
-    if (dirty_chunks.empty()) return;
-    uint64_t want = 0;
-    for (uint64_t chunk : dirty_chunks) want += lazy_chunks[chunk].dirty_count * kPage;
-    const uint64_t bytes = std::min(want, kLazyUploadBytes);
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                           D3D12_RESOURCE_FLAG_NONE};
-    ComPtr<ID3D12Resource> upload;
-    uint8_t* p = nullptr;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))) ||
-        FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p)))) {
-      return;
-    }
-    upload->SetName(L"lazy pool pages");
-    uint64_t at = 0;
-    while (!dirty_chunks.empty() && at + kPage <= bytes) {
+  // The dirty lazy-pool pages to upload now (at most kLazyUploadBytes), their marks cleared. Taken
+  // under the lock; the copying is done by record_lazy_copies with the lock released: reading a
+  // page the title never touched faults, and the fault handler takes title memory's lock, which a
+  // title thread mapping pages holds while it waits for ours (the hang of edbfc91's first runs).
+  struct LazyCopy {
+    ComPtr<ID3D12Resource> vram;  // the chunk's copy
+    const uint8_t* from;          // the page in the chunk's read-only view
+    uint64_t to;                  // its offset in the copy
+  };
+  std::vector<LazyCopy> take_lazy() {
+    std::vector<LazyCopy> plan;
+    uint64_t bytes = 0;
+    while (!dirty_chunks.empty() && bytes + kPage <= kLazyUploadBytes) {
       const uint64_t chunk = dirty_chunks.front();
       LazyChunk& c = lazy_chunks[chunk];
-      D3D12_RESOURCE_BARRIER b{};
-      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      b.Transition = {c.vram.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-      list->ResourceBarrier(1, &b);
-      for (uint64_t k = 0; k < c.pages && at + kPage <= bytes; ++k) {
+      for (uint64_t k = 0; k < c.pages && bytes + kPage <= kLazyUploadBytes; ++k) {
         if (!c.dirty[k]) continue;
-        // Pages the title has not touched are not committed in the section: they read as zeros.
-        if (!copy_guarded(p + at, c.mirror + k * kPage, kPage)) std::memset(p + at, 0, kPage);
-        list->CopyBufferRegion(c.vram.Get(), k * kPage, upload.Get(), at, kPage);
-        at += kPage;
+        plan.push_back({c.vram, c.mirror + k * kPage, k * kPage});
+        bytes += kPage;
         c.dirty[k] = 0;
         --c.dirty_count;
       }
-      std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-      list->ResourceBarrier(1, &b);
       if (!c.dirty_count) dirty_chunks.erase(dirty_chunks.begin());
     }
-    upload->Unmap(0, nullptr);
-    lazy_uploaded += at;
-    uploads.push_back({kPending, list, std::move(upload)});
+    lazy_uploaded += bytes;
+    return plan;
   }
   static bool copy_guarded(void* to, const void* from, size_t size) {
     __try {
@@ -516,7 +519,6 @@ struct GpuMemory {
     if (present::HostGpu* gpu = present::host_gpu()) {
       std::erase_if(uploads, [gpu](const Upload& u) { return u.fence != kPending && gpu->done(u.fence); });
     }
-    upload_lazy(list);
     if (pending.empty()) return;
     size_t bytes = 0;
     for (const auto& [first, entries] : pending) bytes += entries.size() * 4;
@@ -857,6 +859,10 @@ bool gpu_sees(uint64_t address, uint64_t size) {
   for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
     auto it = m.known.find(page >> 10);
     if (it == m.known.end() || !it->second || !it->second[page & 1023]) return false;
+    // A lazy-pool copy: not taken as the GPU's view of the memory by those who read title memory
+    // through the page table (texture uploads): the game's CPU may have written it since (the
+    // loading video's planes came out green so). They read title memory itself instead.
+    if (m.lazy_ids[(it->second[page & 1023] >> 16) & 0xFFFF].load(std::memory_order_relaxed)) return false;
   }
   return true;
 }
@@ -868,10 +874,69 @@ void page_table_submitted(uint64_t fence_value, const void* list) {
   }
 }
 
+namespace {
+
+// Lazy-pool pages into their video memory copies, in `list` (the upkeep's, which only the
+// submitting thread records into), with the GPU memory's lock not held (GpuMemory::take_lazy).
+void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMemory::LazyCopy>& plan) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (plan.empty() || !gpu) return;
+  const uint64_t bytes = plan.size() * kPage;
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                         D3D12_RESOURCE_FLAG_NONE};
+  ComPtr<ID3D12Resource> upload;
+  uint8_t* p = nullptr;
+  if (FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                  IID_PPV_ARGS(&upload))) ||
+      FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p)))) {
+    return;
+  }
+  upload->SetName(L"lazy pool pages");
+  ID3D12Resource* open = nullptr;  // the copy in COPY_DEST now
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  for (size_t k = 0; k < plan.size(); ++k) {
+    const GpuMemory::LazyCopy& c = plan[k];
+    // Pages the title has not touched are not committed in the section: they read as zeros.
+    if (!GpuMemory::copy_guarded(p + k * kPage, c.from, kPage)) std::memset(p + k * kPage, 0, kPage);
+    if (c.vram.Get() != open) {
+      if (open) {
+        b.Transition = {open, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+        list->ResourceBarrier(1, &b);
+      }
+      open = c.vram.Get();
+      b.Transition = {open, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+      list->ResourceBarrier(1, &b);
+    }
+    list->CopyBufferRegion(open, c.to, upload.Get(), k * kPage, kPage);
+  }
+  if (open) {
+    b.Transition = {open, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+    list->ResourceBarrier(1, &b);
+  }
+  upload->Unmap(0, nullptr);
+  std::lock_guard g(memory().lock);
+  if (GpuMemory* m = ready()) {
+    std::lock_guard p2(m->pending_lock);
+    m->uploads.push_back({GpuMemory::kPending, list, std::move(upload)});
+  }
+}
+
+}  // namespace
+
 void flush_page_table(ID3D12GraphicsCommandList* list) {
   open_pool_if_ready();
-  std::lock_guard g(memory().lock);
-  if (GpuMemory* m = ready()) m->flush(list);
+  std::vector<GpuMemory::LazyCopy> plan;
+  {
+    std::lock_guard g(memory().lock);
+    if (GpuMemory* m = ready()) {
+      plan = m->take_lazy();
+      m->flush(list);
+    }
+  }
+  record_lazy_copies(list, plan);
 }
 
 }  // namespace am::rt::d3d12x

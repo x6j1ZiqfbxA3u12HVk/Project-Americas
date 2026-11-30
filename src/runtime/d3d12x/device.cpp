@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/root_signature.h"
@@ -335,6 +336,7 @@ HRESULT WINAPI create_device(void* adapter, const uint32_t* params, const GUID* 
   auto* d = make_object<Device>(device_kind());
   if (params) std::memcpy(d->params, params, sizeof d->params);
   logf("D3D12XboxCreateDevice(adapter %p, iid %s)", adapter, riid ? guid_text(*riid).c_str() : "null");
+  start_upload_workers();  // threads made here, with no lock of ours held (bindings.h)
   logf("  parameters: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
        d->params[0], d->params[1], d->params[2], d->params[3], d->params[4], d->params[5], d->params[6], d->params[7],
        d->params[8], d->params[9], d->params[10], d->params[11], d->params[12], d->params[13], d->params[14],
