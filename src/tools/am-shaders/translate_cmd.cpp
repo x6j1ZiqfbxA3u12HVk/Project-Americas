@@ -148,6 +148,7 @@ int translate(const std::string& wanted, const fs::path& pack_dir, const fs::pat
                       shader::hw_stage_name(pr.stage), !t.structured ? "dispatcher" : chained ? "chained structured" : "structured",
                       t.lanes ? "lanes as threads" : "the wave's masks", t.hlsl.size() >> 10, deepest, t.nested_depth,
                       narrow(hlsl.wstring()).c_str());
+          if (!t.lanes && !shader::mask_conflict().empty()) std::printf("  masks because of %s\n", shader::mask_conflict().c_str());
           std::fflush(stdout);
           // AM_SHADERS_O0=1: unoptimized over 1 MiB, as the service once did (to compare what the driver does).
           const bool huge = t.hlsl.size() > (1u << 20) && GetEnvironmentVariableA("AM_SHADERS_O0", nullptr, 0);

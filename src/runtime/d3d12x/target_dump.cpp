@@ -1,0 +1,266 @@
+// AMERICAS_DUMP_TARGETS=1 (diagnosis): the render targets of the world frame the frame summary
+// describes in full (list.cpp, traced_summary) are read back once that frame is presented and
+// saved as logs\target-<n>-<width>x<height>-f<format>.bmp, each with its channels' means and
+// how many of its pixels are not black: where a frame's image is lost (geometry that never
+// reaches the G-buffer, lighting or a composite that writes nothing) shows as the first target
+// that stays black.
+
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "runtime/d3d12x/commands.h"
+#include "runtime/d3d12x/host.h"
+#include "runtime/log.h"
+#include "runtime/present/host_gpu.h"
+#include "runtime/process.h"
+
+namespace am::rt::d3d12x {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+struct Target {
+  ComPtr<ID3D12Resource> resource;
+  DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;  // the format the title draws it as
+  std::string label;
+};
+
+std::mutex g_lock;
+std::vector<Target> g_targets;
+
+bool dump_wanted() {
+  static const bool on = GetEnvironmentVariableA("AMERICAS_DUMP_TARGETS", nullptr, 0) != 0;
+  return on;
+}
+
+float half_to_float(uint16_t h) {
+  const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+  float v;
+  if (e == 0) v = std::ldexp(static_cast<float>(m), -24);
+  else if (e == 31) v = m ? 0.0f : 65504.0f;
+  else v = std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
+  return s ? -v : v;
+}
+
+// A texel as up to four floats (0-1 for normalized formats), by the view's format; false for
+// formats this does not read (their first bytes are shown as they are).
+bool texel(DXGI_FORMAT f, const uint8_t* p, float out[4], uint32_t& channels) {
+  switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+      for (int k = 0; k < 4; ++k) out[k] = p[k] / 255.0f;
+      channels = 4;
+      return true;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      out[0] = p[2] / 255.0f, out[1] = p[1] / 255.0f, out[2] = p[0] / 255.0f, out[3] = p[3] / 255.0f;
+      channels = 4;
+      return true;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+      uint16_t h[4];
+      std::memcpy(h, p, 8);
+      for (int k = 0; k < 4; ++k) out[k] = half_to_float(h[k]);
+      channels = 4;
+      return true;
+    }
+    case DXGI_FORMAT_R16G16_FLOAT: {
+      uint16_t h[2];
+      std::memcpy(h, p, 4);
+      out[0] = half_to_float(h[0]), out[1] = half_to_float(h[1]), out[2] = out[3] = 0;
+      channels = 2;
+      return true;
+    }
+    case DXGI_FORMAT_R10G10B10A2_UNORM: {
+      uint32_t v;
+      std::memcpy(&v, p, 4);
+      out[0] = (v & 1023) / 1023.0f, out[1] = ((v >> 10) & 1023) / 1023.0f, out[2] = ((v >> 20) & 1023) / 1023.0f, out[3] = (v >> 30) / 3.0f;
+      channels = 4;
+      return true;
+    }
+    case DXGI_FORMAT_R11G11B10_FLOAT: {
+      uint32_t v;
+      std::memcpy(&v, p, 4);
+      const auto packed_float = [](uint32_t bits, int mant) {  // 5-bit exponent, no sign
+        const uint32_t e = bits >> mant, m = bits & ((1u << mant) - 1);
+        if (e == 0) return std::ldexp(static_cast<float>(m), -14 - mant);
+        return std::ldexp(static_cast<float>(m | (1u << mant)), static_cast<int>(e) - 15 - mant);
+      };
+      out[0] = packed_float(v & 2047, 6), out[1] = packed_float((v >> 11) & 2047, 6), out[2] = packed_float(v >> 22, 5), out[3] = 1;
+      channels = 3;
+      return true;
+    }
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+      std::memcpy(out, p, 4);
+      out[1] = out[2] = out[3] = 0;
+      channels = 1;
+      return true;
+    case DXGI_FORMAT_R8_UNORM:
+      out[0] = p[0] / 255.0f, out[1] = out[2] = out[3] = 0;
+      channels = 1;
+      return true;
+    case DXGI_FORMAT_R8G8_UNORM:
+      out[0] = p[0] / 255.0f, out[1] = p[1] / 255.0f, out[2] = out[3] = 0;
+      channels = 2;
+      return true;
+    case DXGI_FORMAT_R16_FLOAT: {
+      uint16_t h;
+      std::memcpy(&h, p, 2);
+      out[0] = half_to_float(h), out[1] = out[2] = out[3] = 0;
+      channels = 1;
+      return true;
+    }
+    default: return false;
+  }
+}
+
+uint32_t bytes_of(DXGI_FORMAT f) {
+  switch (f) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
+      return 8;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+      return 16;
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UINT:
+      return 1;
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UINT:
+      return 2;
+    default:
+      return 4;
+  }
+}
+
+void save(const std::filesystem::path& file, const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h) {
+  const uint32_t row = (w * 3 + 3) & ~3u, image = row * h;
+  uint8_t header[54] = {'B', 'M'};
+  const auto put = [&](size_t at, uint32_t v) { std::memcpy(header + at, &v, 4); };
+  put(2, 54 + image), put(10, 54), put(14, 40), put(18, w), put(22, h), put(34, image);
+  header[26] = 1, header[28] = 24;
+  std::vector<uint8_t> out(image, 0);
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      const uint8_t* from = rgb.data() + (uint64_t{h - 1 - y} * w + x) * 3;
+      uint8_t* to = out.data() + uint64_t{y} * row + x * 3;
+      to[0] = from[2], to[1] = from[1], to[2] = from[0];
+    }
+  }
+  std::ofstream f(file, std::ios::binary);
+  f.write(reinterpret_cast<const char*>(header), sizeof header);
+  f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+}
+
+}  // namespace
+
+void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::string& label) {
+  if (!dump_wanted() || !resource) return;
+  std::lock_guard g(g_lock);
+  for (const Target& t : g_targets) {
+    if (t.resource.Get() == resource) return;
+  }
+  if (g_targets.size() < 64) g_targets.push_back({resource, view, label});
+}
+
+void dump_frame_targets() {
+  if (!dump_wanted()) return;
+  std::vector<Target> targets;
+  {
+    std::lock_guard g(g_lock);
+    targets.swap(g_targets);
+  }
+  present::HostGpu* gpu = present::host_gpu();
+  TitleProcess* proc = process();
+  if (!gpu || !proc || targets.empty()) return;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))) return;
+  logf("targets: reading back the %zu render targets of the world frame", targets.size());
+  int n = 0;
+  for (const Target& t : targets) {
+    ++n;
+    const D3D12_RESOURCE_DESC d = t.resource->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1) continue;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT rows = 0;
+    UINT64 row_bytes = 0, total = 0;
+    gpu->device->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &row_bytes, &total);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    b.Width = total;
+    b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+    b.SampleDesc.Count = 1;
+    b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> back;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&back))) ||
+        FAILED(allocator->Reset()) ||
+        FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+      continue;
+    }
+    D3D12_TEXTURE_COPY_LOCATION src{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    src.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = fp;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);  // from COMMON (the lists leave targets so), promoted
+    if (FAILED(list->Close())) continue;
+    ID3D12CommandList* lists[] = {list.Get()};
+    gpu->wait(gpu->submit(1, lists));
+    const uint8_t* p = nullptr;
+    if (FAILED(back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p))))) continue;
+    const uint32_t w = static_cast<uint32_t>(d.Width), h = d.Height;
+    const DXGI_FORMAT f = t.view ? t.view : d.Format;
+    const uint32_t eb = bytes_of(f);
+    std::vector<uint8_t> rgb(uint64_t{w} * h * 3);
+    double sum[4] = {}, peak[4] = {};
+    uint64_t lit = 0;
+    uint32_t channels = 4;
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* row = p + fp.Offset + uint64_t{y} * fp.Footprint.RowPitch;
+      for (uint32_t x = 0; x < w; ++x) {
+        float v[4] = {};
+        const uint8_t* at = row + uint64_t{x} * eb;
+        if (!texel(f, at, v, channels)) {
+          for (uint32_t k = 0; k < 4 && k < eb; ++k) v[k] = at[k] / 255.0f;
+          channels = std::min<uint32_t>(eb, 4);
+        }
+        bool any = false;
+        for (uint32_t k = 0; k < channels && k < 3; ++k) any = any || v[k] != 0.0f;
+        lit += any;
+        for (int k = 0; k < 4; ++k) {
+          sum[k] += v[k];
+          peak[k] = std::max<double>(peak[k], v[k]);
+        }
+        uint8_t* o = rgb.data() + (uint64_t{y} * w + x) * 3;
+        for (int k = 0; k < 3; ++k) {
+          const float c = channels == 1 ? v[0] : (k < static_cast<int>(channels) ? v[k] : 0.0f);
+          o[k] = static_cast<uint8_t>(std::clamp(c / (1.0f + std::max(c, 0.0f) * (f == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1.0f : 0.0f)), 0.0f, 1.0f) * 255.0f);
+        }
+      }
+    }
+    back->Unmap(0, nullptr);
+    const double pixels = static_cast<double>(w) * h;
+    char name[96];
+    std::snprintf(name, sizeof name, "target-%02d-%ux%u-f%u.bmp", n, w, h, static_cast<unsigned>(f));
+    save(proc->logs_dir() / name, rgb, w, h);
+    logf("targets: %s (%s): %.1f%% of pixels not black; means %.4f %.4f %.4f %.4f, peaks %.3f %.3f %.3f %.3f", name, t.label.c_str(),
+         100.0 * lit / pixels, sum[0] / pixels, sum[1] / pixels, sum[2] / pixels, sum[3] / pixels, peak[0], peak[1], peak[2], peak[3]);
+  }
+}
+
+}  // namespace am::rt::d3d12x

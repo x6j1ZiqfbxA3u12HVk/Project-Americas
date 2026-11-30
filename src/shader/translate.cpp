@@ -1649,12 +1649,15 @@ const std::unordered_map<std::string, Handler>& table() {
       const HwStage stage = c.input->stage;
       std::string field;
       if (stage == HwStage::Ms) {
-        // Lane n exports vertex n (pos, param N) and primitive n (prim: three 10-bit vertex
-        // indices, bit 31 culls it: all three 0, no area).
+        // Lane n exports vertex n (pos, param N) and primitive n (prim: three 9-bit vertex
+        // indices at bits 0, 10 and 20, each with its edge flag above it (bits 9, 19, 29: only
+        // the console's edge-flag rasterisation reads them); bit 31 culls it: all three 0, no
+        // area). Read as 10-bit indices, a set edge flag put the index 512 past the group's
+        // vertices and the host dropped the triangle: the world's mesh geometry drew nothing.
         if (tgt == 20) {
           c.touch_v(src[0]);
           c.line("if (AM_ACT != 0u) { uint x = v[" + num(src[0]) + "]; am_tris[am_flat] = select(asint(x) < 0, uint3(0u, 0u, 0u), "
-                 "uint3(x & 0x3FFu, (x >> 10) & 0x3FFu, (x >> 20) & 0x3FFu)); }");
+                 "uint3(x & 0x1FFu, (x >> 10) & 0x1FFu, (x >> 20) & 0x1FFu)); }");
           return true;
         }
         if (tgt == 12) {
@@ -3859,6 +3862,9 @@ MaskStep mask_step(const rd::Instruction& insn, bool wave64, MaskKinds& k) {
 // What each SGPR holds where each block starts (by its first dword), with lanes as threads;
 // false when the program reads a register holding a mask on one path and a number on another
 // (it then keeps the wave's masks).
+// The instruction that kept the last program from lanes as threads (mask_kinds), for tools.
+thread_local std::string t_mask_conflict;
+
 bool mask_kinds(std::span<const uint32_t> code, const rd::ProgramScan& scan, const std::set<uint32_t>& starts, bool wave64, bool vs,
                 const MaskKinds& entry, std::unordered_map<uint32_t, MaskKinds>& at) {
   struct Block {
@@ -3910,7 +3916,12 @@ bool mask_kinds(std::span<const uint32_t> code, const rd::ProgramScan& scan, con
     MaskKinds k = in[b];
     for (size_t i = blocks[b].first; i <= blocks[b].last; ++i) {
       if (rd::decode(code, scan.starts[i], insn) != rd::DecodeStatus::Ok || !insn.info) return false;
-      if (mask_step(insn, wave64, k).conflict) return false;
+      if (mask_step(insn, wave64, k).conflict) {
+        char where[16];
+        std::snprintf(where, sizeof where, "%x", scan.starts[i] * 4u);
+        t_mask_conflict = std::string(insn.info->name) + " at byte 0x" + where;
+        return false;
+      }
     }
     for (const uint32_t pc : blocks[b].succ) {
       const auto it = index.find(pc);
@@ -4175,6 +4186,8 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   tr.ok = true;
   return tr;
 }
+
+std::string mask_conflict() { return t_mask_conflict; }
 
 std::string runtime_prelude() {
   std::string h = kHelpers;
@@ -4761,6 +4774,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
     kinds[124] = kNum;
     kinds[126] = kMask;
     if (c.wave64) kinds[127] = kMask;
+    t_mask_conflict.clear();
     c.lane = mask_kinds(in.code, scan, starts, c.wave64, in.stage == HwStage::Vs, kinds, kinds_at);
   }
   tr.lanes = c.lane;

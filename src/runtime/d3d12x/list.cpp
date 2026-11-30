@@ -1904,6 +1904,61 @@ IndirectTrace* indirect_trace() {
   return made;
 }
 
+// Every 5 s with AMERICAS_INDIRECT_TRACE: the ExecuteIndirect calls the GPU ran since, by kind
+// (C dispatch, M mesh, I indexed draw, D draw), with how many ran a count of 0 (nothing drawn) and
+// the calls named most among those: a GPU-driven frame whose culling finds nothing draws nothing.
+void report_indirect() {
+  IndirectTrace* t = indirect_trace();
+  if (!t) return;
+  static uint64_t reported = 0, at_tick = 0;
+  const uint64_t now = GetTickCount64();
+  if (now - at_tick < 5000) return;
+  at_tick = now;
+  std::lock_guard g(t->lock);
+  // Calls more than 512 back are run (or never will be); the ring holds kSlots.
+  const uint64_t end = t->next > 512 ? t->next - 512 : 0;
+  if (end + IndirectTrace::kSlots < t->next || reported + IndirectTrace::kSlots < end) reported = end > IndirectTrace::kSlots ? end - IndirectTrace::kSlots + 512 : 0;
+  struct Tally { uint64_t calls = 0, zero = 0, unreached = 0, total = 0, empty = 0; };
+  std::map<char, Tally> by;
+  std::map<std::string, uint64_t> zero_names;
+  for (uint64_t n = reported; n < end; ++n) {
+    const uint32_t slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
+    uint32_t w[IndirectTrace::kSlotBytes / 4];
+    std::memcpy(w, t->p + uint64_t{slot} * IndirectTrace::kSlotBytes, sizeof w);
+    const std::string& name = t->names[slot];
+    Tally& y = by[name.empty() ? '?' : name[0]];
+    ++y.calls;
+    if (w[12] == 0xEEEEEEEEu) {
+      ++y.unreached;
+      continue;
+    }
+    y.total += w[12];
+    // The first record draws nothing: no mesh groups, no vertices or instances, no groups.
+    const char kind = name.empty() ? '?' : name[0];
+    const bool empty = kind == 'M' ? w[0] == 0 : kind == 'C' ? (w[0] == 0 || w[1] == 0 || w[2] == 0) : (w[0] == 0 || w[1] == 0);
+    if (w[12] != 0 && empty) {
+      ++y.empty;
+      ++zero_names["(empty first record) " + name.substr(0, 40)];
+    }
+    if (w[12] == 0) {
+      ++y.zero;
+      ++zero_names[name.substr(0, 50)];
+    }
+  }
+  reported = end;
+  std::string line;
+  for (const auto& [k, y] : by) {
+    line += std::string(line.empty() ? "" : "; ") + k + ": " + std::to_string(y.calls) + " calls, " + std::to_string(y.zero) + " with count 0, " +
+            std::to_string(y.unreached) + " not reached, " + std::to_string(y.empty) + " whose first record is empty, " + std::to_string(y.total) +
+            " records in all";
+  }
+  if (!line.empty()) logf("gpu: indirect calls in 5 s: %s", line.c_str());
+  std::vector<std::pair<uint64_t, std::string>> top;
+  for (const auto& [name, n] : zero_names) top.emplace_back(n, name);
+  std::sort(top.rbegin(), top.rend());
+  for (size_t k = 0; k < top.size() && k < 6; ++k) logf("gpu:   count 0 %llu times: %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
+}
+
 // Copies the call's first record (up to 48 bytes) and its count into the next slot; the slot's
 // number, or -1 without a trace.
 int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64_t at, uint64_t records, std::string name) {
@@ -2005,9 +2060,13 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                                kind)) {
     return skip("no copy program");
   }
+  const char* kind_tag = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH        ? "C "
+                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
+                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? "I "
+                                                                                   : "D ";
   const int traced = trace_indirect(list, a.indirect.Get(), at, records,
-                                    host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
-                                                                                        : describe_pipeline(h.pipeline).substr(0, 60));
+                                    kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
+                                                                                                   : describe_pipeline(h.pipeline).substr(0, 60)));
   D3D12_RESOURCE_BARRIER to_args{};
   to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   to_args.Transition.pResource = a.indirect.Get();
@@ -2955,8 +3014,12 @@ FrameLog& frame_log() {
 extern std::atomic<uint64_t> g_trace_from;
 namespace {
 
-// The first traced frame (AMERICAS_TRACE_FRAMES): a world frame, described in full.
-bool traced_summary(uint64_t frame) { return frame == g_trace_from.load(std::memory_order_relaxed); }
+// A world frame described in full: the first traced frame (AMERICAS_TRACE_FRAMES), and the
+// frame two after the first with over 100 lists (the world's; loading screens have about 5).
+std::atomic<uint64_t> g_world_summary{UINT64_MAX};
+bool traced_summary(uint64_t frame) {
+  return frame == g_trace_from.load(std::memory_order_relaxed) || frame == g_world_summary.load(std::memory_order_relaxed);
+}
 bool summarized(uint64_t frame) { return frame <= 3 || frame % 300 == 0 || traced_summary(frame); }
 
 // The render targets a SetRenderTargets binds: size, format and the resource (to follow a target
@@ -2976,10 +3039,27 @@ std::string describe_targets(const Recording& r, const Command& c) {
     if (read_view(console, v) && resource_memory(reinterpret_cast<const void*>(v.resource), &d, nullptr)) {
       std::snprintf(one, sizeof one, "%s%llux%u f%u #%04llx", i ? " " : "", static_cast<unsigned long long>(d.Width), d.Height,
                     v.format ? v.format : d.Format, static_cast<unsigned long long>((static_cast<uint64_t>(v.resource) >> 4) & 0xFFFF));
+      note_frame_target(host_texture(reinterpret_cast<const void*>(v.resource), false),
+                        static_cast<DXGI_FORMAT>(v.format ? v.format : d.Format), one[0] == ' ' ? one + 1 : one);
     } else {
       std::snprintf(one, sizeof one, "%s?", i ? " " : "");
     }
     text += one;
+  }
+  // The depth target after the colour ones, when given.
+  if (c.a[3] && c.data_size >= given * 8 + 8) {
+    ViewInfo v;
+    D3D12_RESOURCE_DESC d{};
+    char one[96];
+    if (read_view(handles[given], v) && resource_memory(reinterpret_cast<const void*>(v.resource), &d, nullptr)) {
+      std::snprintf(one, sizeof one, " depth %llux%u f%u #%04llx", static_cast<unsigned long long>(d.Width), d.Height, v.format ? v.format : d.Format,
+                    static_cast<unsigned long long>((static_cast<uint64_t>(v.resource) >> 4) & 0xFFFF));
+      text += one;
+      note_frame_target(host_texture(reinterpret_cast<const void*>(v.resource), false),
+                        static_cast<DXGI_FORMAT>(v.format ? v.format : d.Format), one + 1);
+    } else {
+      text += " depth ?";
+    }
   }
   return text + ")";
 }
@@ -3388,6 +3468,14 @@ void frame_record(const Recording& rec) {
   for (const Command& c : r->commands) {
     if (c.op < kMaxSlots) ++f.counts[c.op];
     if (describe && world && c.op == kSetRenderTargets) f.pipelines += describe_targets(*r, c);
+    if (describe && world && c.op == kClearDepthStencilView) {
+      char text[64];
+      std::snprintf(text, sizeof text, " cleardepth(flags %llu, %.3g, stencil %llu)", static_cast<unsigned long long>(c.a[1]), c.f[0],
+                    static_cast<unsigned long long>(c.a[3]));
+      f.pipelines += text;
+    }
+    if (describe && world && c.op == kExecuteIndirect) f.pipelines += " indirect(" + std::to_string(c.a[1] & 0xFFFFFFFF) + ")";
+    if (describe && world && c.op == 129) f.pipelines += " mesh(" + std::to_string(c.a[0] & 0xFFFFFFFF) + ")";
     if (describe && world && c.op == kDispatch) {
       f.pipelines += " dispatch(" + std::to_string(c.a[0] & 0xFFFFFFFF) + "," + std::to_string(c.a[1] & 0xFFFFFFFF) + "," +
                      std::to_string(c.a[2] & 0xFFFFFFFF) + ")";
@@ -3585,6 +3673,7 @@ void trace_frame_event(const char* format, ...) {
 
 void frame_present() {
   g_frames_presented.fetch_add(1, std::memory_order_relaxed);
+  report_indirect();
   bindings_frame_ended();
   timing_frame();
   FrameLog& f = frame_log();
@@ -3652,9 +3741,16 @@ void frame_present() {
          static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
          static_cast<unsigned long long>(g_clears_skipped.load()));
     logf("frame %llu: skipped so far: %s", static_cast<unsigned long long>(f.frame), skip_counts().c_str());
+    if (traced_summary(f.frame)) dump_frame_targets();  // AMERICAS_DUMP_TARGETS
     if (!f.clears.empty()) logf("frame %llu: render-target clears:%s", static_cast<unsigned long long>(f.frame), f.clears.c_str());
-    if (!f.pipelines.empty()) logf("frame %llu: pipelines and draws:%s", static_cast<unsigned long long>(f.frame), f.pipelines.c_str());
+    // In pieces: a log line holds 2 KiB, a world frame's description hundreds.
+    for (size_t at = 0, part = 1; at < f.pipelines.size(); at += 1800, ++part) {
+      logf("frame %llu: pipelines and draws (%zu):%s", static_cast<unsigned long long>(f.frame), part, f.pipelines.substr(at, 1800).c_str());
+    }
   }
+  // The world's frames have 150-250 lists; the last loading screens already over 100.
+  static uint32_t busy_frames = 0;
+  if (f.lists > 100 && ++busy_frames == 30 && g_world_summary.load(std::memory_order_relaxed) == UINT64_MAX) g_world_summary = f.frame + 2;
   f.lists = f.commands = 0;
   std::memset(f.counts, 0, sizeof f.counts);
   f.clears.clear();

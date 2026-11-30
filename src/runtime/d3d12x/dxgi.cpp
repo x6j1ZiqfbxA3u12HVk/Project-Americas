@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <dxgi1_2.h>
 
+#include <cstdio>
 #include <cstring>
 
 #include "runtime/d3d12x/d3d12x.h"
@@ -224,11 +225,25 @@ bool is_dxgi_device_iid(const GUID& iid) {
 
 Object* create_dxgi_device(Object* device) {
   auto* out = make_object<Output>(output_kind());
-  DEVMODEW mode{};
-  mode.dmSize = sizeof mode;
-  if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmPelsWidth && mode.dmPelsHeight) {
-    out->width = mode.dmPelsWidth;
-    out->height = mode.dmPelsHeight;
+  // The display the title is told of, whose size it takes for its output: 1280x720 for now
+  // (smaller output targets while frames are slow and memory tight; the presenter scales to the
+  // window). AMERICAS_OUTPUT_SIZE=<w>x<h> another size, `native` the host's display mode.
+  out->width = 1280;
+  out->height = 720;
+  char text[32] = {};
+  if (GetEnvironmentVariableA("AMERICAS_OUTPUT_SIZE", text, sizeof text)) {
+    unsigned w = 0, h = 0;
+    if (std::strcmp(text, "native") == 0) {
+      DEVMODEW mode{};
+      mode.dmSize = sizeof mode;
+      if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmPelsWidth && mode.dmPelsHeight) {
+        out->width = mode.dmPelsWidth;
+        out->height = mode.dmPelsHeight;
+      }
+    } else if (sscanf_s(text, "%ux%u", &w, &h) == 2 && w >= 320 && h >= 200 && w <= 7680 && h <= 4320) {
+      out->width = w;
+      out->height = h;
+    }
   }
   auto* adapter = make_object<Adapter>(adapter_kind());
   adapter->output = out;

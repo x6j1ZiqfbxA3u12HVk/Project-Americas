@@ -132,5 +132,8 @@ constexpr uint32_t kDumpLanes = 1024;  // from here, each thread's VGPRs (vgpr_c
 // am_load, am_store over title memory, am_user root constants): for the runtime's own helper
 // shaders, which use the same root signature.
 std::string runtime_prelude();
+// After translate: the instruction that kept the program from lanes as threads (a register
+// holding a lane mask on one path and a number on another), empty when none did.
+std::string mask_conflict();
 
 }  // namespace am::shader

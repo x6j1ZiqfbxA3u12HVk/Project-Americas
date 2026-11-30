@@ -142,6 +142,10 @@ size_t submit_list_work_parts(const std::shared_ptr<ListWork>& w);
 // and go to the host GPU together at flush_part_batch (end_part_batch flushes and stops).
 // Work not done, by reason: counted and logged with the frame summaries (list.cpp).
 void note_skip(const char* what);
+// AMERICAS_DUMP_TARGETS (target_dump.cpp): a render target of the world frame being described,
+// and, once that frame is presented, all of them read back and saved.
+void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::string& label);
+void dump_frame_targets();
 std::string skip_counts();
 
 void begin_part_batch();

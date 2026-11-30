@@ -242,6 +242,26 @@ struct Texture {
   TextureLayout layout;
   ComPtr<ID3D12Resource> resource;
   bool dirty = true;
+  // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
+  // writes mark their range; everything else marks the whole. Only the subresources there are
+  // uploaded again (on the GPU path).
+  uint64_t dirty_lo = 0, dirty_hi = UINT64_MAX;
+  void mark_whole() {
+    dirty = true;
+    dirty_lo = 0;
+    dirty_hi = UINT64_MAX;
+  }
+  void mark_range(uint64_t from, uint64_t to) {  // title addresses
+    const uint64_t lo = from > address ? from - address : 0, hi = std::min(to - address, size);
+    if (!dirty) {
+      dirty_lo = lo;
+      dirty_hi = hi;
+    } else {
+      dirty_lo = std::min(dirty_lo, lo);
+      dirty_hi = std::max(dirty_hi, hi);
+    }
+    dirty = true;
+  }
   uint8_t why = 0;               // what last marked it dirty (kWhy*): the upload statistics
   uint32_t uploads_lately = 0;   // uploads since the last statistics line
   uint64_t checksum = 0;  // of its bytes in title memory when last uploaded
@@ -613,6 +633,7 @@ struct Bindings {
     std::vector<UINT64> row_bytes;
     bool hash = false;  // not watched: its checksum is taken while it is read
     bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
+    std::vector<UINT> which;  // gpu: the subresources uploaded (those over the dirty range)
   };
 
   // gpu: its footprints placed in the upkeep's staging buffer from *staging_end on (moved past
@@ -635,9 +656,22 @@ struct Bindings {
     UINT64 total = 0;
     const D3D12_RESOURCE_DESC hd = t.resource->GetDesc();
     if (gpu) {
-      const uint64_t base = align_up(*staging_end, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-      device->GetCopyableFootprints(&hd, 0, u.subs, base, u.fp.data(), u.rows.data(), u.row_bytes.data(), &total);
-      *staging_end = base + total;
+      // The subresources over the dirty range, each placed after the last in the staging buffer.
+      const uint64_t lo = t.dirty_lo, hi = std::min(t.dirty_hi, t.size);
+      uint64_t at = *staging_end;
+      for (UINT k = 0; k < u.subs; ++k) {
+        const SubresourceLayout& sl = t.layout.subresources[k];
+        const uint64_t span = sl.in_tail ? t.layout.block_bytes : std::max<uint64_t>(sl.size, 1);
+        if (!(sl.offset < hi && lo < sl.offset + span)) continue;
+        UINT64 one = 0;
+        at = align_up(at, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        device->GetCopyableFootprints(&hd, k, 1, at, &u.fp[k], &u.rows[k], &u.row_bytes[k], &one);
+        at += one;
+        u.which.push_back(k);
+      }
+      t.dirty_lo = 0;
+      t.dirty_hi = UINT64_MAX;
+      *staging_end = at;
       u.gpu = true;
       return true;
     }
@@ -741,11 +775,11 @@ struct Bindings {
     list->SetPipelineState(upload_texels_pipeline());
     std::vector<D3D12_RESOURCE_BARRIER> to_copy, back;
     for (const Upload& u : uploads) {
-      if (!u.gpu) continue;
+      if (!u.gpu || u.which.empty()) continue;
       const Texture& t = *u.t;
       const int lg = element_log2(t.layout.element_bytes);
       const bool detile = t.layout.swizzle_mode == kSw4kS && lg >= 0;
-      for (UINT k = 0; k < u.subs; ++k) {
+      for (const UINT k : u.which) {
         const SubresourceLayout& s = t.layout.subresources[k];
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = u.fp[k];
         const uint32_t eb = t.layout.element_bytes;
@@ -791,7 +825,7 @@ struct Bindings {
     list->ResourceBarrier(static_cast<UINT>(to_copy.size()), to_copy.data());
     for (const Upload& u : uploads) {
       if (!u.gpu) continue;
-      for (UINT k = 0; k < u.subs; ++k) {
+      for (const UINT k : u.which) {
         D3D12_TEXTURE_COPY_LOCATION dst{u.t->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         dst.SubresourceIndex = k;
         D3D12_TEXTURE_COPY_LOCATION src{staging, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -859,7 +893,7 @@ struct Bindings {
           Texture& t = textures[w.index];
           if (t.dirty || t.watched || t.checksum != w.checksum) continue;  // uploaded again meanwhile
           if (w.now != w.checksum) {
-            t.dirty = true;
+            t.mark_whole();
             t.why = kWhyWatcher;
             t.quiet = 0;
           }
@@ -881,7 +915,7 @@ struct Bindings {
         if (t.watched && std::any_of(t.watch_ranges.begin(), t.watch_ranges.end(),
                                      [&](const auto& r) { return r.first < end && first < r.second; })) {
           t.watched = false;
-          t.dirty = true;
+          t.mark_whole();
           t.why = kWhyWatched;
         }
       }
@@ -903,7 +937,7 @@ struct Bindings {
       if (t.dirty || t.watched || !t.resource || t.quiet >= kHotChecks || t.size > hot_budget) continue;
       hot_budget -= t.size;
       if (checksum_of(t.address, t.size) != t.checksum) {
-        t.dirty = true;
+        t.mark_whole();
         t.why = kWhyLive;
         t.quiet = 0;
       } else {
@@ -917,7 +951,7 @@ struct Bindings {
       if (t.dirty || t.watched || !t.resource || t.quiet > kLiveRounds || t.quiet < kHotChecks) continue;
       budget -= std::min(t.size, budget);
       if (checksum_of(t.address, t.size) != t.checksum) {
-        t.dirty = true;
+        t.mark_whole();
         t.why = kWhyLive;
         t.quiet = 0;
       } else {
@@ -1115,7 +1149,10 @@ struct Bindings {
       ++tex.uploads_lately;
     }
     log_upload_reasons();
+    LARGE_INTEGER u0{}, u1{};
+    if (traced) QueryPerformanceCounter(&u0);
     fill_uploads(uploads);
+    if (traced) QueryPerformanceCounter(&u1);
     if (staging_end) {
       ComPtr<ID3D12Resource> staging = staging_buffer(staging_end);
       if (staging) {
@@ -1124,7 +1161,7 @@ struct Bindings {
         retired.push_back({kPending, recording, std::move(staging), bytes});
       } else {
         for (Upload& each : uploads) {
-          if (each.gpu) each.t->dirty = true;  // tried again at the next upkeep
+          if (each.gpu) each.t->mark_whole();  // tried again at the next upkeep
         }
       }
     }
@@ -1143,9 +1180,13 @@ struct Bindings {
       LARGE_INTEGER f;
       QueryPerformanceFrequency(&f);
       const auto ms = [&](int a, int b) { return 1000.0 * static_cast<double>(t[b].QuadPart - t[a].QuadPart) / static_cast<double>(f.QuadPart); };
-      trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, misses %.3f (%zu textures made), live check %.3f, uploads %.3f (%zu, %s; %zu wait), table %.3f",
+      const auto span = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) {
+        return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart);
+      };
+      trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, misses %.3f (%zu textures made), live check %.3f, uploads %.3f (%zu, %s; %zu wait; "
+                        "begin %.3f, fill %.3f, record %.3f), table %.3f",
                         ms(0, 1), ms(1, 2), ms(2, 3), textures.size() - std::min(textures.size(), textures_before), ms(3, 4), ms(4, 5), uploaded,
-                        format_bytes(this_upkeep).c_str(), deferred, ms(5, 6));
+                        format_bytes(this_upkeep).c_str(), deferred, span(t[4], u0), span(u0, u1), span(u1, t[5]), ms(5, 6));
     }
     if (FAILED(list->Close())) {
       u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
@@ -1158,12 +1199,23 @@ struct Bindings {
 
   // The title writes noted since the last upkeep (notify_title_write): the textures there are
   // uploaded again. Textures sorted by address are searched for each write.
+  // Writes the GPU makes (live: its copies, page mappings) are noted when recorded, before the
+  // GPU has run them; uploaded at once, a texture was read before the write and again after it
+  // (3-4 uploads a texture while the world loads). They are applied at the upkeep after next,
+  // whose submission follows the one that runs them.
+  std::vector<TitleWrite> held_gpu_writes;
   void apply_title_writes() {
-    std::vector<TitleWrite> writes;
+    std::vector<TitleWrite> writes, later;
     {
       std::lock_guard g(g_title_writes_lock);
       writes.swap(g_title_writes);
     }
+    for (TitleWrite& w : writes) {
+      if (w.live) later.push_back(w);
+    }
+    std::erase_if(writes, [](const TitleWrite& w) { return w.live; });
+    writes.insert(writes.end(), held_gpu_writes.begin(), held_gpu_writes.end());
+    held_gpu_writes.swap(later);
     if (writes.empty() || textures.empty()) return;
     std::vector<std::pair<uint64_t, Texture*>> by_end;  // (end, texture), sorted by end
     by_end.reserve(textures.size());
@@ -1179,7 +1231,7 @@ struct Bindings {
         Texture& t = *it->second;
         if (it->first >= w.end + largest) break;
         if (t.address < w.end && w.address < t.address + t.size) {
-          t.dirty = true;
+          t.mark_range(w.address, w.end);
           t.why = w.live ? kWhyGpuWrite : kWhyCopy;
           if (w.live) t.quiet = 0;
         }
