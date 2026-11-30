@@ -147,7 +147,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~00:10.*
+*As of 2026-12-01 ~00:20.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world (32 GiB cap; ~17 GiB
 peak) and starts the intro cutscene; the 2D parts and the intro video draw (video confirmed by the
@@ -176,24 +176,31 @@ user). The 3D world has never drawn yet.
   5,886 found, 15 failed). **AMD's compiler now crashes on ~5 more mesh pipelines**
   (5d05/246b, e92b/cf86, 6f86/e087, 60f3/185d, 14da/b2fc; `cache\d3d12\compiler-crashes.txt`).
   Their draws are skipped. They pair with the known masks-form pixel programs (below).
-* Run `logs\run-1130-2358-mesh-guards.txt` (`AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1`)
-  was the first world run with the guards. RESULT: see below; if empty, read that log:
-  `page fault at` / `device was lost` lines, the `stats:` lines (prims > 0, `clipper ... out`,
-  `pixels`), and the `targets:` lines.
+* **Run 2358 (`logs\run-1130-2358-mesh-guards.txt`, the first with the guards): the device is
+  still lost at the same place.** At script step 22-24: `0x887a0006`, page fault at 0x6a29da7000,
+  DRED stopped at **operation 30 of a 208-operation list: the first direct `DispatchMesh` (op 42)
+  right after a `ClearRenderTargetView`**, the same spot as runs 2339 and 2342 (and 2342 had
+  `03ff7311`'s draws skipped, so it is another mesh pipeline). So the guards are right (keep them)
+  but not this fault's cause.
 
 **Next steps, in order:**
-1. Read run 2358. If the device survives into the world, check whether geometry reaches the
-   G-buffer (`stats:` pixels > 0, `targets:` non-black). If it still faults, run GPU-based
-   validation on the program DRED names (`-Set AMERICAS_D3D12_GBV=<marker prefix>`), and compare
-   with the reference's mesh export (rule 3) for anything else it guards.
-2. **Port the reference's GPU write-back for the lazy copies (own code):** it records the ranges
+1. **Name the mesh pipeline at that spot.** Our DRED report names a `Dispatch`'s program but not a
+   `DispatchMesh`'s (op 42 is printed bare): add the pipeline's description to op 42 (list.cpp,
+   where the DRED lines are made). Then one run tells which mesh/pixel programs fault. Then
+   GPU-based validation on just that pipeline (`-Set AMERICAS_D3D12_GBV=<description substring>`),
+   or skip it (`AMERICAS_SKIP_DRAWS=<substring>`) to see whether the next one faults too.
+2. Read that mesh program's HLSL (`am-shaders translate <marker> --raw <dir>`): what it loads
+   through the page table/binding table with addresses taken from the meshlet data (now real data
+   from the lazy copies). Compare with how the reference reads buffers in mesh programs (rule 3):
+   bounds, the null view, descriptor index clamps.
+3. **Port the reference's GPU write-back for the lazy copies (own code):** it records the ranges
    GPU work writes (its shadow copies' `gpu_writes`/`writing`), copies only the bytes the GPU
    changed back to title memory after the submission, and never re-uploads a GPU-written page
    from stale CPU memory. Ours keeps GPU writes only on the card.
-3. **Masks-form programs AMD's compiler crashes on** (6 old pipelines + ~5 new): translate them
+4. **Masks-form programs AMD's compiler crashes on** (6 old pipelines + ~5 new): translate them
    as lanes-as-threads (a waterfall loop over the lane's own value, no EXEC arithmetic). The old
    handoff (`docs\archive`) has the bisection.
-4. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
+5. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
 
 **Shader service:** stopped for the run. It has about 6,800 programs "from an older translation"
 left (other mesh programs, pixel programs). Restart it when not testing: `scripts\shader-service.ps1`.
