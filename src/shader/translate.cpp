@@ -1654,10 +1654,15 @@ const std::unordered_map<std::string, Handler>& table() {
         // the console's edge-flag rasterisation reads them); bit 31 culls it: all three 0, no
         // area). Read as 10-bit indices, a set edge flag put the index 512 past the group's
         // vertices and the host dropped the triangle: the world's mesh geometry drew nothing.
+        // A primitive naming a vertex no lane writes (past the declared count, or past the lanes:
+        // lane n writes vertex n alone) is culled too: the host would read a vertex nothing set,
+        // and the world's meshes (real meshlet data) faulted the GPU at random addresses so. Lanes
+        // past the declared counts write no primitive or vertex (AM_MS_*, defined with main).
         if (tgt == 20) {
           c.touch_v(src[0]);
-          c.line("if (AM_ACT != 0u) { uint x = v[" + num(src[0]) + "]; am_tris[am_flat] = select(asint(x) < 0, uint3(0u, 0u, 0u), "
-                 "uint3(x & 0x1FFu, (x >> 10) & 0x1FFu, (x >> 20) & 0x1FFu)); }");
+          c.line("if (AM_ACT != 0u && am_flat < AM_MS_PRIMS) { uint x = v[" + num(src[0]) +
+                 "]; uint3 am_i = uint3(x & 0x1FFu, (x >> 10) & 0x1FFu, (x >> 20) & 0x1FFu); "
+                 "am_tris[am_flat] = select(asint(x) < 0 || any(am_i >= AM_MS_WRITTEN), uint3(0u, 0u, 0u), am_i); }");
           return true;
         }
         if (tgt == 12) {
@@ -1669,7 +1674,7 @@ const std::unordered_map<std::string, Handler>& table() {
               if (!((c.mesh_written[o] >> k) & 1u)) zeros += " am_verts[am_flat].o" + num(static_cast<uint32_t>(o)) + "." + kChan[k] + " = 0.0f;";
             }
           }
-          if (!zeros.empty()) c.line("if (AM_ACT != 0u) {" + zeros + " }");
+          if (!zeros.empty()) c.line("if (AM_ACT != 0u && am_flat < AM_MS_VERTS) {" + zeros + " }");
         }
         else if (tgt >= 32 && tgt < 64 && tgt - 32 < c.input->outputs.size()) field = "am_verts[am_flat].o" + num(tgt - 32);
         else if (tgt == 9 || (tgt >= 13 && tgt < 16) || tgt >= 32) return true;  // null, other positions, unused params
@@ -1717,7 +1722,7 @@ const std::unordered_map<std::string, Handler>& table() {
         }
         body += " " + field + "." + kChan[k] + " = " + value + ";";
       }
-      if (!body.empty()) c.line("if (AM_ACT != 0u) {" + body + " }");
+      if (!body.empty()) c.line(std::string(stage == HwStage::Ms ? "if (AM_ACT != 0u && am_flat < AM_MS_VERTS) {" : "if (AM_ACT != 0u) {") + body + " }");
       return true;
     };
     // v_interp_p1 / p2 / mov: the host interpolates; each gives attribute ATTR's channel.
@@ -5034,6 +5039,10 @@ Translation translate(const TranslateInput& in, Binding binding) {
       max_vertices = std::min(max_vertices, tx);
       max_primitives = std::min(max_primitives, tx);
     }
+    // The declared counts, and the vertices lanes write (lane n writes vertex n): the exports keep
+    // within them (tgt 20, 12, 32+ above).
+    h += "#define AM_MS_VERTS " + num(max_vertices) + "u\n#define AM_MS_PRIMS " + num(max_primitives) + "u\n#define AM_MS_WRITTEN " +
+         num(std::min(max_vertices, tx)) + "u\n";
     h += "\n[outputtopology(\"triangle\")]\n[numthreads(" + num(tx) + ", 1, 1)]\n";
     h += "void main(uint3 am_gid : SV_GroupID, uint am_flat : SV_GroupIndex, out vertices AmMeshVert am_verts[" + num(max_vertices) +
          "], out indices uint3 am_tris[" + num(max_primitives) + "]) {\n";

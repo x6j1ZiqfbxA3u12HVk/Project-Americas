@@ -1116,6 +1116,43 @@ TEST_CASE(translate_pixel_shader_linked_to_packed_mesh_outputs) {
   if (!cp.ok) std::printf("    %s: %s\n", ours ? "ours" : "DXC", cp.messages.substr(0, 1500).c_str());
 }
 
+// A mesh program with more lanes (128) than vertices and primitives (64): lanes past the counts
+// export nothing, and a primitive naming a vertex no lane writes (past 64) is culled, as the host
+// would otherwise read a vertex nothing set (the world's meshes faulted the GPU so). Compiled by DXC.
+TEST_CASE(translate_mesh_exports_stay_within_counts) {
+  const std::vector<uint32_t> ms_code = {
+      0xf80008cf, 0x07060504,  // exp pos0, v4, v5, v6, v7 done
+      0xf8000141, 0x00000000,  // exp prim, v0 (three 9-bit vertex indices)
+      0xbf810000,              // s_endpgm
+  };
+  TranslateInput ms;
+  ms.code = ms_code;
+  ms.stage = HwStage::Ms;
+  ms.vgprs = 8;
+  ms.ms_threads = 128;
+  ms.ms_max_vertices = 64;
+  ms.ms_max_primitives = 64;
+  const bool ours = am::test::use_ours();
+  ms.goto_form = ours;
+  const Translation t = translate(ms, Binding::Test);
+  CHECK(t.ok && t.profile == "ms_6_6");
+  if (!t.ok) {
+    std::printf("    not translated: %s\n", t.failure.c_str());
+    return;
+  }
+  CHECK(t.hlsl.find("#define AM_MS_WRITTEN 64u") != std::string::npos && t.hlsl.find("am_flat < AM_MS_PRIMS") != std::string::npos &&
+        t.hlsl.find("any(am_i >= AM_MS_WRITTEN)") != std::string::npos && t.hlsl.find("am_flat < AM_MS_VERTS") != std::string::npos);
+  std::string why;
+  if (!am::host::dxc_available(&why)) {
+    std::printf("    skipped: %s\n", why.c_str());
+    return;
+  }
+  const am::host::CompileResult c =
+      ours ? am::test::compile_ours(t.hlsl, t.entry, t.profile) : am::host::compile_hlsl(t.hlsl, t.entry, t.profile);
+  CHECK(c.ok);
+  if (!c.ok) std::printf("    %s: %s\n", ours ? "ours" : "DXC", c.messages.substr(0, 1500).c_str());
+}
+
 // Half-precision compares: VOPC to VCC with an f16 inline constant, VOP3 to an SGPR pair.
 TEST_CASE(translate_f16_compares) {
   const Result r = run({
