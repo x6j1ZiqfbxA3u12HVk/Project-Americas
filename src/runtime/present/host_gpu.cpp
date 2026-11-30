@@ -89,10 +89,19 @@ std::atomic<DispatchNamer> g_dispatch_namer{nullptr};
 void set_dispatch_namer(DispatchNamer namer) { g_dispatch_namer = namer; }
 std::atomic<DispatchNamer> g_indirect_namer{nullptr};
 void set_indirect_namer(DispatchNamer namer) { g_indirect_namer = namer; }
+std::atomic<LossReporter> g_loss_reporter{nullptr};
+void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
+
+void report_dred(ID3D12Device* device);
 
 void report_device_removed(ID3D12Device* device) {
   static std::atomic<bool> told{false};
   if (told.exchange(true)) return;
+  report_dred(device);
+  if (const LossReporter more = g_loss_reporter.load()) more();
+}
+
+void report_dred(ID3D12Device* device) {
   logf("gpu: the device was lost (0x%08lx)%s", static_cast<unsigned long>(device->GetDeviceRemovedReason()),
        dred_enabled() ? "; DRED follows" : "; set AMERICAS_D3D12_DRED=1 for where");
   ComPtr<ID3D12DeviceRemovedExtendedData1> dred;

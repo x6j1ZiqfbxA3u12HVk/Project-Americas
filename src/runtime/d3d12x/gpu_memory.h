@@ -57,8 +57,12 @@ ID3D12RootSignature* translated_split_root_signature();
 D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size);
 // A shader heap index for a texture view (and its CPU handle); 0 when the heap is full.
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
-// Gives a slot back (once no submitted work reads it): the next allocation takes it.
+// Gives a slot back (once no submitted work reads it): the next allocation takes it. The slot
+// holds a null view until then: a stale read of it reads zeros, not a freed texture's memory.
 void release_view_slot(uint32_t index);
+// The heap's slots in use, a bit each (the page table, windows, the null view, views handed out
+// and not given back): 65536 bits in 2048 words. `generation` counts the changes.
+void view_slot_bits(std::vector<uint32_t>& bits, uint64_t* generation);
 // Records the page table's pending updates into `list` (before work that reads them): the
 // runtime does it in each submission's upkeep (upkeep_for_submission), tests on their lists.
 void flush_page_table(ID3D12GraphicsCommandList* list);

@@ -9,7 +9,9 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "core/text.h"
@@ -273,8 +275,24 @@ struct Bindings {
     ComPtr<ID3D12Resource> resource;
     uint32_t view = 0;
     uint64_t version = 0;  // the first table version without it (0: it was in none)
+    uint64_t address = 0;  // what it was (for a slot check's report): its title address
+    uint32_t why = 0;      // 1 overlapped by a new texture, 2 the budget, 3 its console resource gone, 4 a target's copy
   };
   std::vector<Evicted> evicted;
+  // Slots given back, by slot: what they held (AMERICAS_SLOT_CHECK's reports).
+  struct Released {
+    uint64_t address = 0, dropped = 0, released = 0;  // frames
+    uint32_t why = 0;
+  };
+  std::unordered_map<uint32_t, Released> released;
+  // AMERICAS_SLOT_CHECK=1 (diagnosis): the table carries the heap's slots in use (view_slot_bits),
+  // its header's word 7 their place; programs built with slot guards check a texture's views
+  // against them and report a freed one (miss kind 5).
+  static bool slot_check() {
+    static const bool on = GetEnvironmentVariableA("AMERICAS_SLOT_CHECK", nullptr, 0) != 0;
+    return on;
+  }
+  uint64_t slots_uploaded = UINT64_MAX;  // the slot bits' generation in the table
   // The host textures the images' views view, by the image's srv slot (textures the GPU writes;
   // bindings_forget_host).
   std::map<uint32_t, ID3D12Resource*> host_views;
@@ -351,6 +369,31 @@ struct Bindings {
       if (r[0] == 2) add_sampler(r + 4);
       else if (null_image) {
       } else if (r[0] == 1 && add_from_descriptor(r + 4)) {
+      } else if (r[0] == 3 || r[0] == 4) {
+        // A program built with lookup guards (diagnosis) found a view or sampler index past its
+        // heap in the table's entry for this T# or S# (entry: srv, alt, uav, flags).
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
+          logf("gpu: GUARD: a %s lookup gave an index past its heap: T# %08x %08x %08x %08x, entry %u %u %u flags %08x",
+               r[0] == 3 ? "texture" : "sampler", r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
+        }
+      } else if (r[0] == 5) {
+        // A program built with slot guards found the entry for this T# naming a view slot not in
+        // use (AMERICAS_SLOT_CHECK): what the slot held last.
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
+          std::string last;
+          for (const uint32_t s : {r[8], r[9], r[10]}) {
+            auto it = released.find(s);
+            if (it == released.end()) continue;
+            last += " slot " + std::to_string(s) + " held the texture at 0x" + hex(it->second.address) + " (dropped at frame " +
+                    std::to_string(it->second.dropped) + " for reason " + std::to_string(it->second.why) + ", given back at frame " +
+                    std::to_string(it->second.released) + ");";
+          }
+          logf("gpu: GUARD: a freed view slot in the entry of T# %08x %08x %08x %08x: srv %u alt %u uav %u flags %08x (frame %llu);%s",
+               r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], static_cast<unsigned long long>(frames),
+               last.empty() ? " never given back before" : last.c_str());
+        }
       } else if (r[0] == 1 && unknown_images.fetch_add(1) < 8) {
         logf("gpu: a shader used a texture we did not make (T# %08x %08x %08x %08x %08x %08x %08x %08x)", r[4], r[5], r[6], r[7],
              r[8], r[9], r[10], r[11]);
@@ -561,7 +604,10 @@ struct Bindings {
     for (auto it = evicted.begin(); it != evicted.end();) {
       if (!it->fence && version_done >= it->version && frames >= it->frame + 3 && oldest_held > it->epoch) it->fence = gpu->signal();
       if (it->fence && gpu->done(it->fence)) {
-        if (it->view) release_view_slot(it->view);
+        if (it->view) {
+          release_view_slot(it->view);
+          if (slot_check()) released[it->view] = {it->address, it->frame, frames, it->why};
+        }
         it = evicted.erase(it);
       } else {
         ++it;
@@ -688,12 +734,23 @@ struct Bindings {
     reclaim();
     recording = list;
     take_misses();
+    std::vector<uint32_t> slot_bits;
+    uint64_t slot_generation = 0;
+    if (slot_check()) {
+      view_slot_bits(slot_bits, &slot_generation);
+      if (!slot_bits.empty() && slot_generation != slots_uploaded) table_dirty = true;
+    }
     if (table && misses_capacity && readback_state == Readback::idle) read_misses(list, !table_dirty);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     if (table_dirty) {
       std::vector<uint32_t> words = shader::build_bindings(images, sampler_bindings, 256);
       if (words.empty()) return;
+      if (!slot_bits.empty()) {
+        words[7] = static_cast<uint32_t>(words.size() * 4);  // the slot bits' place (header word 7)
+        words.insert(words.end(), slot_bits.begin(), slot_bits.end());
+        slots_uploaded = slot_generation;
+      }
       const uint64_t bytes = words.size() * 4;
       if (!ensure_table(bytes)) return;
       ComPtr<ID3D12Resource> up = buffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
@@ -1175,7 +1232,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         Texture& old = b->textures[k];
         const uint32_t view_index = old.view;
         std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1});
+        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2});
       }
       ++g_drop_epoch;
       b->textures.erase(b->textures.begin(), b->textures.begin() + static_cast<std::ptrdiff_t>(drop));
@@ -1199,7 +1256,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }
     const uint32_t view_index = it->view;
     std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1});
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1, it->address, 1});
     ++g_drop_epoch;
     ++b->evictions;
     it = b->textures.erase(it);
@@ -1384,12 +1441,12 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   // The texture and its views go together, once no work recorded before now can read them.
   const uint64_t epoch = g_drop_epoch.load();
   if (!copies.empty()) {
-    for (auto& [copy, view] : copies) b.evicted.push_back({b.frames, 0, epoch, std::move(copy), view, b.table_version + 1});
+    for (auto& [copy, view] : copies) b.evicted.push_back({b.frames, 0, epoch, std::move(copy), view, b.table_version + 1, 0, 4});
     b.table_dirty = true;
   }
   const uint64_t version = slots.empty() ? 0 : b.table_version + 1;  // in the table: until a table without it has run
-  b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0], version});
-  for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k], version});
+  b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0], version, 0, 3});
+  for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k], version, 0, 3});
   ++g_drop_epoch;
   if (!slots.empty()) b.table_dirty = true;
 }

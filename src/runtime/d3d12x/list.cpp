@@ -1551,6 +1551,92 @@ bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCo
   return record_texel_copy(list, table, t);
 }
 
+// AMERICAS_INDIRECT_TRACE=1 (diagnosis): each ExecuteIndirect's first record and count as the GPU
+// runs them (after the argument copy and its caps), copied into readback memory in a ring of
+// slots; the CPU can still read them after the device is lost, and the device-lost report lists
+// the latest (DRED's markers name each call's slot). A slot the GPU never reached keeps 0xEE bytes.
+struct IndirectTrace {
+  static constexpr uint32_t kSlots = 4096, kSlotBytes = 64, kRecordBytes = 48;
+  ComPtr<ID3D12Resource> buffer;
+  uint8_t* p = nullptr;
+  std::mutex lock;
+  uint64_t next = 0;
+  std::vector<std::string> names = std::vector<std::string>(kSlots);
+};
+
+IndirectTrace* indirect_trace() {
+  static IndirectTrace* const made = []() -> IndirectTrace* {
+    if (!GetEnvironmentVariableA("AMERICAS_INDIRECT_TRACE", nullptr, 0)) return nullptr;
+    present::HostGpu* gpu = present::host_gpu();
+    if (!gpu) return nullptr;
+    auto* t = new IndirectTrace;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    b.Width = uint64_t{IndirectTrace::kSlots} * IndirectTrace::kSlotBytes;
+    b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+    b.SampleDesc.Count = 1;
+    b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(&t->buffer))) ||
+        FAILED(t->buffer->Map(0, nullptr, reinterpret_cast<void**>(&t->p)))) {
+      logf("gpu: no indirect trace buffer");
+      return nullptr;
+    }
+    t->buffer->SetName(L"indirect trace");
+    std::memset(t->p, 0xEE, static_cast<size_t>(b.Width));
+    present::set_loss_reporter([] {
+      IndirectTrace* tr = indirect_trace();
+      if (!tr) return;
+      std::lock_guard g(tr->lock);
+      const uint64_t first = tr->next > 48 ? tr->next - 48 : 0;
+      logf("gpu: indirect trace: the last %llu of %llu calls (first record x y z ..., then the count the GPU ran)",
+           static_cast<unsigned long long>(tr->next - first), static_cast<unsigned long long>(tr->next));
+      for (uint64_t n = first; n < tr->next; ++n) {
+        const uint32_t slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
+        uint32_t w[IndirectTrace::kSlotBytes / 4];
+        std::memcpy(w, tr->p + uint64_t{slot} * IndirectTrace::kSlotBytes, sizeof w);
+        const bool reached = w[0] != 0xEEEEEEEEu || w[12] != 0xEEEEEEEEu;
+        logf("gpu: indirect trace %llu (slot %u) %s: %s", static_cast<unsigned long long>(n), slot, tr->names[slot].c_str(),
+             reached ? (std::to_string(w[0]) + " " + std::to_string(w[1]) + " " + std::to_string(w[2]) + " " + std::to_string(w[3]) + " " +
+                        std::to_string(w[4]) + ", count " + std::to_string(w[12]))
+                           .c_str()
+                     : "not reached");
+      }
+    });
+    logf("gpu: indirect trace on (%u slots)", IndirectTrace::kSlots);
+    return t;
+  }();
+  return made;
+}
+
+// Copies the call's first record (up to 48 bytes) and its count into the next slot; the slot's
+// number, or -1 without a trace.
+int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64_t at, uint64_t records, std::string name) {
+  IndirectTrace* t = indirect_trace();
+  if (!t) return -1;
+  uint32_t slot;
+  uint64_t n;
+  {
+    std::lock_guard g(t->lock);
+    n = t->next++;
+    slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
+    t->names[slot] = std::move(name);
+    std::memset(t->p + uint64_t{slot} * IndirectTrace::kSlotBytes, 0xEE, IndirectTrace::kSlotBytes);
+  }
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  b.Transition = {args, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+  list->ResourceBarrier(1, &b);
+  const uint64_t base = uint64_t{slot} * IndirectTrace::kSlotBytes;
+  list->CopyBufferRegion(t->buffer.Get(), base, args, at, std::min<uint64_t>(records, IndirectTrace::kRecordBytes));
+  list->CopyBufferRegion(t->buffer.Get(), base + IndirectTrace::kRecordBytes, args, at + records, 4);
+  std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+  list->ResourceBarrier(1, &b);
+  return static_cast<int>(n);
+}
+
 void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
   const auto skip = [](const char* why) {
     ++g_indirect_skipped;
@@ -1625,6 +1711,9 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                                kind)) {
     return skip("no copy program");
   }
+  const int traced = trace_indirect(list, a.indirect.Get(), at, records,
+                                    host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
+                                                                                        : describe_pipeline(h.pipeline).substr(0, 60));
   D3D12_RESOURCE_BARRIER to_args{};
   to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   to_args.Transition.pResource = a.indirect.Get();
@@ -1645,8 +1734,8 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     uint32_t words[8] = {};
     guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
     char text[256];
-    std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u", type, describe_pipeline(h.pipeline).substr(0, 120).c_str(), words[0],
-                  words[1], words[2], words[3], words[4]);
+    std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", type, describe_pipeline(h.pipeline).substr(0, 120).c_str(),
+                  words[0], words[1], words[2], words[3], words[4], traced >= 0 ? (", trace " + std::to_string(traced)).c_str() : "");
     if (present::dred_enabled()) {
       note_indirect_name(list, text);
       // Also a marker: DRED keeps its text with the list's breadcrumbs, a released list's too

@@ -84,6 +84,13 @@ struct GpuMemory {
   UINT step = 0;
   uint32_t next_view = shader::kNullMemoryView;  // the lowest index handed out to a texture view so far (the null view above)
   std::vector<uint32_t> free_views;  // given back (release_view_slot), handed out first
+  std::vector<uint32_t> live = std::vector<uint32_t>(kHeapSize / 32, 0u);  // slots in use (view_slot_bits)
+  uint64_t live_generation = 0;
+  void set_live(uint32_t n, bool on) {
+    if (on) live[n >> 5] |= 1u << (n & 31);
+    else live[n >> 5] &= ~(1u << (n & 31));
+    ++live_generation;
+  }
   uint32_t pool_window = 0;  // the committed physical page pool's window, once opened
 
   bool start() {
@@ -122,6 +129,8 @@ struct GpuMemory {
       at.ptr += SIZE_T{shader::kNullMemoryView} * step;
       device->CreateUnorderedAccessView(nullptr, nullptr, &nv, at);
     }
+    set_live(0, true);
+    set_live(shader::kNullMemoryView, true);
 
     D3D12_ROOT_PARAMETER1 params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -273,6 +282,7 @@ struct GpuMemory {
     h.ptr += SIZE_T{n} * step;
     device->CreateUnorderedAccessView(w.buffer.Get(), nullptr, &uv, h);
     windows.push_back(std::move(w));
+    set_live(n, true);
     return n;
   }
 
@@ -322,7 +332,24 @@ struct GpuMemory {
       *handle = heap->GetCPUDescriptorHandleForHeapStart();
       handle->ptr += SIZE_T{n} * step;
     }
+    set_live(n, true);
     return n;
+  }
+
+  // A slot given back: a null view in it until it is handed out again (no submitted work reads
+  // it by then; one that still did would read zeros, not the memory of the texture it viewed).
+  void release_view(uint32_t n) {
+    if (!n || n >= kHeapSize || n == shader::kNullMemoryView || n < windows.size()) return;
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += SIZE_T{n} * step;
+    device->CreateShaderResourceView(nullptr, &v, h);
+    set_live(n, false);
+    free_views.push_back(n);
   }
 
   void flush(ID3D12GraphicsCommandList* list) {
@@ -498,7 +525,18 @@ uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
 void release_view_slot(uint32_t index) {
   if (!index) return;
   std::lock_guard g(memory().lock);
-  if (GpuMemory* m = ready()) m->free_views.push_back(index);
+  if (GpuMemory* m = ready()) m->release_view(index);
+}
+
+void view_slot_bits(std::vector<uint32_t>& bits, uint64_t* generation) {
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  if (!m) {
+    bits.clear();
+    return;
+  }
+  bits = m->live;
+  if (generation) *generation = m->live_generation;
 }
 
 namespace {

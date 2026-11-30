@@ -2945,3 +2945,55 @@ run; the PC was in use):
   compiles it should reach `786280d5…`'s list; read the `GPU-BASED VALIDATION` lines. Also a world
   refusal still seen: a 2D T# of mode 2 (`0fe0a200 c0000000 8007c007 90200fac`) not made from
   title memory.
+
+## READ THIS FIRST: 2026-11-30, ~02:15 — the world-start device loss is in 786280d5's own code
+
+**Proved:** with `786280d5…` replaced by a program that does nothing (same 8x8 groups, waves of
+32), the device survived ~5 min into the world (ExecuteIndirect #32768; the run then ended on
+the memory cap). Every run with its real code loses the device at the same place (DRED: an
+ExecuteIndirect of blocks `…: 03fe9de7032ecef0`, a page fault at an address no live or
+recently freed allocation covers).
+
+**Ruled out, one world run each (logs `logs\run-1130-*`):**
+* freed view slots: the slot check (`AMERICAS_SLOT_CHECK=1`, a guarded build reports an entry
+  naming a slot not in use) never fired, and freed slots now hold null views — still lost;
+* view and sampler indices out of range, and stale per-wave reads with no active lanes
+  (clamped after `WaveReadLaneFirst`) — still lost;
+* a runaway dispatcher loop (limit 65,536 passes instead of 16 M) — still lost;
+* textures and samplers altogether (every lookup "none") — **still lost**: so title memory
+  access, which goes only through bounds-checked windows, and no fault address is ever in a window;
+* scratch: RGA (below) compiles it for the RX 9060 XT (gfx1200) with 0 scratch, 239 VGPRs, 103
+  SGPRs, 207 KB of code; all 69 long jumps (`s_getpc`/`s_setpc`) land on instructions;
+* video memory: the slots run faulted with 6.6 GiB free;
+* the indirect trace's extra barrier (original program + trace: still lost, at trace 6661).
+
+**The lead:** the same program built by **our compiler** (goto form + DXC's 7 LLVM passes) ran
+past #32768 with no device loss (run `run-1130-0201-ours-trace-memcap.txt`, ended by the memory
+cap). Not yet confirmed without the trace. To make it:
+`set AM_SHADERS_OURS=1` and `set AM_DXIL_LLVM_PASSES=-simplifycfg -instcombine -early-cse -gvn -instcombine -simplifycfg -adce`,
+then `am-shaders translate 786280d5e79dfe03f0ce2e030f2380d5e247ff03b34bd371 --raw <dir>` (318 KB of
+DXIL), copy it over `cache\shaders\dxil\rt6\786280d5….dxil`, `americas --prebuild 786280d5…`
+(the driver's build goes into the pipeline library: no 46 s, 2.4 GB build in game), run
+`tools\game-run-world-dred.cmd`. If it holds: what differs between DXC's and ours for this
+program is the next question (RGA both and diff; a driver bug on RDNA 4 is likely), and whether
+the service should build large programs through ours. **The cache now has the original DXC
+build again** (backup `cache\shaders\bench\guarded-786280d5\`).
+
+**Next steps:**
+1. The ours run above, without the trace (one run). Then the decision for the service.
+2. The trace's device-lost list shows the last 48 calls; it should also show the calls DRED's
+   markers name (`trace N`; slot N % 4096) — a small fix in `list.cpp` (`indirect_trace`).
+3. **The memory cap** ended 4 of 9 runs during the world load: GPU local over budget (14.2 of
+   13.0 GiB), commit 20+ GiB, then the title crashes writing refused pages
+   (`game_scarlett_master.exe+0x4da6341`, once in Bink). Needs work of its own.
+4. Commit 3526114's later items stay open (AMD compiler crashes, mesh recompiles, mode-2 T#).
+
+**New in the runtime (committed):** freed view slots hold null views; `view_slot_bits`;
+`AMERICAS_SLOT_CHECK` (table header word 7 = slot bits; miss kind 5 reports); miss kinds 3/4
+logged (GUARD); `AMERICAS_INDIRECT_TRACE` (each ExecuteIndirect's args as the GPU ran them, in
+readback memory, listed after a device loss; `present::set_loss_reporter`). Tools:
+`tools\game-run-world-slots.cmd`, `tools\game-run-world-trace.cmd`.
+
+**RGA** (`tools\rga-2.15\rga.exe`): `rga -s dx12 -c gfx1200 --cs-blob <dxil> --rs-bin <rs.bin> --isa <out> -a <csv>`;
+`rs.bin` from `dxc -T rootsig_1_1 -E RS` of
+`#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=20, b0), UAV(u0, flags=DATA_VOLATILE)"`.
