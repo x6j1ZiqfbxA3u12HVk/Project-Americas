@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace am::rt::present {
 
@@ -62,5 +63,7 @@ void set_indirect_namer(DispatchNamer namer);
 // More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces).
 using LossReporter = void (*)();
 void set_loss_reporter(LossReporter reporter);
+// The indirect trace's calls DRED's markers named near where the GPU stopped ("trace N").
+std::vector<uint64_t> dred_named_traces();
 
 }  // namespace am::rt::present

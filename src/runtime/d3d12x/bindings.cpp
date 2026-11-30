@@ -601,8 +601,21 @@ struct Bindings {
       return true;
     });
     const uint64_t oldest_held = oldest_held_list_epoch();
+    uint64_t signalled = 0;
     for (auto it = evicted.begin(); it != evicted.end();) {
-      if (!it->fence && version_done >= it->version && frames >= it->frame + 3 && oldest_held > it->epoch) it->fence = gpu->signal();
+      // The title's textures (overlapped, or over the budget) are reached only through the binding
+      // table: once the GPU has run a table version without one, no work it runs later finds it
+      // (upkeeps run in submission order, so tables only move forward), and the fence covers the
+      // work in flight. Render targets and their copies are also named by lists directly (copies):
+      // those wait 3 frames and for held lists recorded before the drop as well. (Waiting 3 frames
+      // for every texture held ~12,000 dropped ones at the world load, frames seconds apart there,
+      // and ran the process into its memory cap.)
+      const bool by_table_only = it->why == 1 || it->why == 2;
+      const bool unnamed = by_table_only || (frames >= it->frame + 3 && oldest_held > it->epoch);
+      if (!it->fence && version_done >= it->version && unnamed) {
+        if (!signalled) signalled = gpu->signal();  // one fence for all that go now
+        it->fence = signalled;
+      }
       if (it->fence && gpu->done(it->fence)) {
         if (it->view) {
           release_view_slot(it->view);

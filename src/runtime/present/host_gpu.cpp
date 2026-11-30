@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
 #include <string>
 
 #include "core/text.h"
@@ -91,6 +94,12 @@ std::atomic<DispatchNamer> g_indirect_namer{nullptr};
 void set_indirect_namer(DispatchNamer namer) { g_indirect_namer = namer; }
 std::atomic<LossReporter> g_loss_reporter{nullptr};
 void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
+std::mutex g_named_traces_lock;
+std::vector<uint64_t> g_named_traces;  // filled by report_dred
+std::vector<uint64_t> dred_named_traces() {
+  std::lock_guard g(g_named_traces_lock);
+  return g_named_traces;
+}
 
 void report_dred(ID3D12Device* device);
 
@@ -138,6 +147,12 @@ void report_dred(ID3D12Device* device) {
         }
         logf("gpu: DRED:   %s%u %s%s%s", i == done ? "-> " : "   ", i, name ? name : ("op " + std::to_string(n->pCommandHistory[i])).c_str(),
              context.empty() ? "" : ": ", context.c_str());
+        // The indirect trace's calls these markers name ("trace N"): the loss reporter lists them.
+        if (const size_t at = context.find("trace "); at != std::string::npos) {
+          const unsigned long long traced = std::strtoull(context.c_str() + at + 6, nullptr, 10);
+          std::lock_guard g(g_named_traces_lock);
+          g_named_traces.push_back(traced);
+        }
       }
     }
     logf("gpu: DRED: %d lists looked at, %d unfinished shown", lists, stopped);

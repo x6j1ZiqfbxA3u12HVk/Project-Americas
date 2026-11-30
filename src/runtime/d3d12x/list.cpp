@@ -1593,7 +1593,15 @@ IndirectTrace* indirect_trace() {
       const uint64_t first = tr->next > 48 ? tr->next - 48 : 0;
       logf("gpu: indirect trace: the last %llu of %llu calls (first record x y z ..., then the count the GPU ran)",
            static_cast<unsigned long long>(tr->next - first), static_cast<unsigned long long>(tr->next));
-      for (uint64_t n = first; n < tr->next; ++n) {
+      // The calls DRED's markers named where the GPU stopped first, if the ring still holds them
+      // (the stopped call is often older than the last 48).
+      std::vector<uint64_t> calls = present::dred_named_traces();
+      std::sort(calls.begin(), calls.end());
+      calls.erase(std::unique(calls.begin(), calls.end()), calls.end());
+      std::erase_if(calls, [&](uint64_t n) { return n >= first || n >= tr->next || tr->next - n > IndirectTrace::kSlots; });
+      if (!calls.empty()) logf("gpu: indirect trace: %zu calls DRED's markers name", calls.size());
+      for (uint64_t n = first; n < tr->next; ++n) calls.push_back(n);
+      for (const uint64_t n : calls) {
         const uint32_t slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
         uint32_t w[IndirectTrace::kSlotBytes / 4];
         std::memcpy(w, tr->p + uint64_t{slot} * IndirectTrace::kSlotBytes, sizeof w);
