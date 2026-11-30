@@ -130,8 +130,17 @@ std::vector<uint8_t> zlib_stored(const std::vector<uint8_t>& data) {
 }  // namespace
 
 TEST_CASE(console_program_blobs) {
-  // FSSM payload: slot table, one compute record at 0x100, two dwords of code at 0x200.
+  // FSSM payload: slot table, one compute record at 0x100, two dwords of code at 0x200, its root
+  // layout at 0x1C0 (two entries: parameter 0 a 64-bit address at s0..1, parameter 2 a table at s2).
   std::vector<uint8_t> payload(0x208, 0);
+  put64(payload, 0x128, 0x1C0);
+  put32(payload, 0x138, 2);
+  put32(payload, 0x1C0, 1);
+  put32(payload, 0x1C8, 2);
+  payload[0x1D0] = 0, payload[0x1D1] = 0;
+  put32(payload, 0x1D4, 3);
+  put32(payload, 0x1DC, 1);
+  payload[0x1E4] = 2, payload[0x1E5] = 2;
   put64(payload, 0, 6);
   for (size_t at = 0x08; at <= 0x60; at += 8) put64(payload, at, 0xDEADBEEFDEADBEEFull);
   put64(payload, 0x60, 0x100);
@@ -172,6 +181,12 @@ TEST_CASE(console_program_blobs) {
   const am::shader::NativeProgram& p = blob.programs[0];
   CHECK(p.stage == am::shader::HwStage::Cs && p.wave32 && p.vgprs == 24 && p.sgprs == 10 && p.lds_bytes == 4096);
   CHECK(blob.code(p).size() == 8);
+  // Where its root parameters arrive.
+  CHECK(p.root_layout.size() == 2);
+  if (p.root_layout.size() == 2) {
+    CHECK(p.root_layout[0].root == 1 && p.root_layout[0].user == 0 && p.root_layout[0].slot == 0 && p.root_layout[0].sgprs == 2);
+    CHECK(p.root_layout[1].root == 3 && p.root_layout[1].user == 2 && p.root_layout[1].slot == 2 && p.root_layout[1].sgprs == 1);
+  }
   // A wrong version is refused.
   std::vector<uint8_t> bad = part;
   put32(bad, 0x30 + 4, 4);

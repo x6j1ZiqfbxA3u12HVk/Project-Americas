@@ -33,8 +33,17 @@ namespace am::shader {
 enum class HwStage : uint8_t { Ls, Hs, Es, Gs, Vs, Ps, Ms, Cs };
 const char* hw_stage_name(HwStage s);
 
+// One root parameter as a program receives it: its root type (0 constants, 1 a 64-bit address,
+// 3 a table, 4 a static sampler, 5 / 6 the resource / sampler heap), the first user-data dword
+// (sN for compute, pixel and vertex programs; s(N + 8) for merged stages and mesh), the root
+// parameter, and its user SGPRs.
+struct RootArrival {
+  uint8_t root = 0, user = 0, slot = 0, sgprs = 0;
+};
+
 struct NativeProgram {
   HwStage stage = HwStage::Vs;
+  std::vector<RootArrival> root_layout;
   uint64_t record_offset = 0;  // in the payload
   uint64_t code_offset = 0;
   uint64_t code_size = 0;

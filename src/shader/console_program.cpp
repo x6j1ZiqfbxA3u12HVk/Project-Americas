@@ -113,6 +113,25 @@ bool read_blob(std::span<const uint8_t> blob, NativeBlob& out, std::string& erro
       prog.ms_user_sgprs = static_cast<uint32_t>((info >> 48) & 0xFF);
       prog.ms_topology = static_cast<uint32_t>((info >> 56) & 0xFF);
     }
+    // Where the root signature's parameters arrive: record + 0x28 the table (payload-relative),
+    // + 0x38 its count; 20-byte entries: u32 root type (0 constants, 1 a 64-bit address, 3 a
+    // table, 4 a static sampler, 5 / 6 the resource / sampler heap), u32 table offset, u32 user
+    // SGPRs, u32 base register, u8 first user-data dword, u8 root parameter. Left empty when the
+    // table does not fit (the program still loads).
+    {
+      uint64_t table = 0;
+      uint32_t count = 0;
+      if (read(p, record + 0x28, table) && read(p, record + 0x38, count) && count <= 64 && table <= p.size() &&
+          p.size() - table >= uint64_t{count} * 20) {
+        for (uint32_t k = 0; k < count; ++k) {
+          const uint64_t at = table + uint64_t{k} * 20;
+          uint32_t type = 0, sgprs = 0;
+          read(p, at, type);
+          read(p, at + 8, sgprs);
+          prog.root_layout.push_back({static_cast<uint8_t>(type), p[at + 16], p[at + 17], static_cast<uint8_t>(sgprs)});
+        }
+      }
+    }
     prog.wave32 = (prog.flags >> 5) & 1;
     prog.vgprs = regs & 0x3FF;
     prog.sgprs = (regs >> 20) & 0xFF;

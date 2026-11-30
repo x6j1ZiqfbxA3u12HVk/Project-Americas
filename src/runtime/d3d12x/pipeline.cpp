@@ -36,6 +36,7 @@
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
+#include "shader/console_program.h"
 #include "shader/container.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/d3d12x/pipeline_cache.h"
@@ -717,6 +718,24 @@ HRESULT create_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, u
   p->extra[0] = extra0;
   p->extra[1] = extra1;
   p->compute = true;
+  // Where its root parameters arrive, from its program's record (as DeserializeComputePipelineStateX
+  // pipelines have it from their metadata). Without it they went from s8 on as for merged stages, and a
+  // program reading its constants' address from s[0..1] read zeros: a copy loop with a step of 0
+  // spun 2 s on every call, 92 % of the GPU's time in the world.
+  {
+    std::string error;
+    const auto c = shader::parse_container(p->shaders[0].bytecode, error);
+    const shader::Part* part = c ? c->find("DXIL") : nullptr;
+    const auto console = part ? shader::read_console_shader(part->data, error) : std::nullopt;
+    if (console) {
+      for (const shader::NativeBlob& b : console->blobs) {
+        for (const shader::NativeProgram& prog : b.programs) {
+          if (prog.stage != shader::HwStage::Cs || !p->compute_layout.empty()) continue;
+          for (const shader::RootArrival& r : prog.root_layout) p->compute_layout.push_back(UserSlot{r.root, r.user, r.slot, r.sgprs});
+        }
+      }
+    }
+  }
   start_host_compute(p, program_marker(p->shaders[0].bytecode, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS));
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
