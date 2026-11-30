@@ -585,6 +585,19 @@ TEST_CASE(d3d12x_user_data_placement) {
   CHECK(ms[21] == 1 && ms[24] == 4 && ms[25] == 0);
   user_data_sgprs(d, D3D12_SHADER_VISIBILITY_PIXEL, args, constants, ps, 20);
   CHECK(ps[7] == 0 && ps[8] == 0x11111110 && ps[11] == 0x44445550 && ps[12] == 0xD && ps[13] == 1 && ps[17] == 9);
+
+  // Constants set past the declared count reach the SGPRs after them (the console writes them
+  // there); the next parameter still starts after the declared ones.
+  RootSignatureDesc e;
+  RootParameter two = consts;
+  two.constants = 2;
+  e.parameters = {two, table};
+  const uint64_t eargs[2] = {0, 0x55555550};
+  std::vector<uint32_t> econst[2];
+  econst[0] = {7, 8, 9, 10};
+  uint32_t es[32] = {};
+  user_data_sgprs(e, D3D12_SHADER_VISIBILITY_MESH, eargs, econst, es, 32, kMeshUserDataFirst);
+  CHECK(es[16] == 7 && es[17] == 8 && es[18] == 0x55555550 && es[19] == 10);
 }
 
 TEST_CASE(d3d12x_root_signature_round_trip) {

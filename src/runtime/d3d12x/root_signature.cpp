@@ -340,11 +340,16 @@ void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const u
       case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
         sgprs[at++] = static_cast<uint32_t>(args[k]);
         break;
-      case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
-        for (uint32_t c = 0; c < p.constants && at < count; ++c) {
-          sgprs[at++] = c < constants[k].size() ? constants[k][c] : 0u;
-        }
+      case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
+        // Every value the title set, from the parameter's first SGPR on: the console writes
+        // SetGraphicsRoot32BitConstants' values into consecutive user SGPRs, the declared count
+        // or not (the world's mesh programs declare 2 constants, have 4 SGPRs for them in their
+        // metadata, and read the third). The next parameter still starts after the declared ones.
+        const size_t set = std::max<size_t>(p.constants, constants[k].size());
+        for (size_t c = 0; c < set && at + c < count; ++c) sgprs[at + c] = c < constants[k].size() ? constants[k][c] : 0u;
+        at += p.constants;
         break;
+      }
       default:  // root CBV / SRV / UAV
         sgprs[at++] = static_cast<uint32_t>(args[k]);
         if (at < count) sgprs[at++] = static_cast<uint32_t>(args[k] >> 32);

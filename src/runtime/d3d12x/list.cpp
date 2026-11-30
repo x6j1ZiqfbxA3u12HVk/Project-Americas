@@ -1411,9 +1411,13 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
       const std::string what = describe_pipeline(h.pipeline);
       if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 12) {
         std::string params, regs;
-        for (const RootParameter& p : rs->parameters) {
+        for (size_t k = 0; k < rs->parameters.size(); ++k) {
+          const RootParameter& p = rs->parameters[k];
           params += " [type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility) +
-                    (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? " n " + std::to_string(p.constants) : std::string()) + "]";
+                    (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+                         ? " n " + std::to_string(p.constants) + " set " + std::to_string(k < HostList::kParams ? h.constants[k].size() : 0)
+                         : std::string()) +
+                    "]";
         }
         for (uint32_t k = 16; k < kMeshUserDataConstants; ++k) {
           char t[16];
