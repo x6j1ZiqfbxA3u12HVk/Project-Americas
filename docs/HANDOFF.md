@@ -3084,3 +3084,38 @@ near where the GPU stopped (`trace N`), not only the last 48 (`present::dred_nam
   `grep "gpu timing" logs\run.log`. That answers next step 1 above.
 * `prebuild-americas.ps1 -What wanted` was started at 02:48 (1,082 dispatched programs; most are
   built already) so the timing run is not skewed by in-game driver builds.
+
+## READ THIS FIRST: 2026-11-30, ~03:00 — the world's slow frames are one program spinning
+
+**GPU timing run** (`tools\game-run-world-timing.cmd`, log `logs\run-1130-0249-gpu-timing.txt`;
+compute prebuild of the dispatched programs done first, 0 failed): through the menus and the
+load as before (no memory trouble at 32 GiB), then the slow world frames. The timing names them:
+
+    gpu timing: 15620 ms of GPU time in 21449 calls over the last 46.5 s; the longest:
+    gpu timing:    14417.6 ms in     7 calls (longest 2076.9 ms): CS 128f80d52805fe03
+    gpu timing:      106.9 ms in     3 calls: CS 24ea80d5f1a7ff03 (in parts)
+    gpu timing:       93.6 ms in     2 calls: CS 786280d5e79dfe03 (indirect)   (our compiler's build)
+    ... everything else under 85 ms in total
+
+**One compute program, `128f80d52805fe03e5ef6589465080d56ee9fe03f121d2aa`, takes ~2.05 s every
+call: 92 % of the GPU's time.** Its translation (`am-shaders translate <marker> --raw <dir>`; a copy
+is in `cache\shaders\bench\slow-128f\`) is a small copy loop (21 KiB of HLSL): each lane copies 16
+bytes from one buffer to another at `v[1]`, then steps `v[1] += s[7]`, until `v[1] >= s[5]`; the
+step is `s[7] = s[8] << 4`, and `s[8]` is a dword loaded from title memory at the address in user
+data `s[0..1]`, +16 (`am_sload4(p + 0)` right after the start). **When that dword is 0 the step is
+0, no lane finishes, and the loop runs to `AM_SPIN_LIMIT` (4,194,304 passes, ~2 s) every call.**
+The frame waits for it, list waits time out (2 s each) behind it: the one-frame-per-30-s crawl.
+
+**Next steps, in order:**
+1. Find why that dword is 0 here and not on the console: log, for this program's dispatches (CPU
+   side, `guarded_copy` of title memory at the user-data address in `dispatch()`, list.cpp), the
+   address and the dwords at +0..+31, and which root argument it came from
+   (`compute_user_layout`). Likely candidates: the constant data is written by GPU work that has
+   not run yet (a list held behind a wait, or a copy not done: "a copy not done" / "copy from a
+   texture the GPU writes not planned" lines appear at the world start), or the user-data slot
+   maps to the wrong root argument for this program.
+2. Do **not** lower `AM_SPIN_LIMIT`/`AM_DISPATCH_LIMIT` in the translator to hide it: every
+   program's text changes, and the shader service recompiles all ~18,700 programs. If a stopgap is
+   needed, make the limit a root constant instead (one rebuild, then tunable).
+3. Then rerun the timing run: with that program fixed, the next-longest work is under 110 ms per
+   5 s, so frames should come at a playable rate and the world image can be looked at.
