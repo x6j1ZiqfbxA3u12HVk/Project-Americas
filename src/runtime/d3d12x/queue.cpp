@@ -186,7 +186,7 @@ bool run_held_lists(QueueOp& op, uint64_t now) {
       return false;
     }
     op.open_since = 0;
-    const size_t sent = submit_list_work_parts(w);
+    const size_t sent = submit_list_work_parts(op.works.front());
     if (sent) trace_frame_event("queue %p: %zu held parts sent; now %s", static_cast<const void*>(t_locked_queue), sent, describe_list_work(w).c_str());
     if (list_work_done(w)) {
       op.works.erase(op.works.begin());
@@ -215,6 +215,7 @@ bool run_op(QueueOp& op) {
   const uint64_t now = GetTickCount64();
   switch (op.kind) {
     case QueueOp::kSignal:
+      flush_part_batch();  // after the work gathered before it
       op.fence->issue(op.value);
       add_ref(op.fence);  // until it reaches the value
       after_submitted_work(&fence_reach, op.fence, op.value);
@@ -308,10 +309,12 @@ void run_held_queues() {
       {
         std::lock_guard g(q->lock);
         t_locked_queue = q;
+        begin_part_batch();
         while (!q->held.empty() && run_op(q->held.front())) {
           release_op(q->held.front(), true);
           q->held.pop_front();
         }
+        end_part_batch();  // before the lock goes: the queue's later work comes after it
         t_locked_queue = nullptr;
         empty = q->held.empty();
       }
@@ -359,11 +362,13 @@ bool run_held_once(const std::vector<Queue*>& queues) {
     for (Queue* q : queues) {
       std::lock_guard g(q->lock);
       t_locked_queue = q;
+      begin_part_batch();
       while (!q->held.empty() && run_op(q->held.front())) {
         release_op(q->held.front(), true);
         q->held.pop_front();
         moved = true;
       }
+      end_part_batch();
       t_locked_queue = nullptr;
       empty = empty && q->held.empty();
     }
@@ -404,6 +409,7 @@ void run_held_queues_for_present() {
     if (!any) break;  // only open lists left: their queues wait for the Close
   }
   if (forced) {
+    start_frame_trace_soon();  // AMERICAS_TRACE_FRAMES=auto
     const uint64_t total = forced_count.fetch_add(forced, std::memory_order_relaxed) + forced;
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 8) {

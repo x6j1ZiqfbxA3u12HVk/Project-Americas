@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/text.h"
+#include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
@@ -466,7 +467,21 @@ struct Bindings {
     return images.size() > before;
   }
 
-  void upload_texture(ID3D12GraphicsCommandList* list, Texture& t) {
+  // A texture's upload in three steps: begin_upload (under the lock: watched, its upload buffer
+  // mapped), fill_upload (its bytes read and detiled into that buffer: no shared state, so the
+  // textures of an upkeep are filled in parallel), end_upload (under the lock: the copies recorded).
+  struct Upload {
+    Texture* t = nullptr;
+    ComPtr<ID3D12Resource> up;
+    uint8_t* p = nullptr;
+    UINT subs = 0;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
+    std::vector<UINT> rows;
+    std::vector<UINT64> row_bytes;
+    bool hash = false;  // not watched: its checksum is taken while it is read
+  };
+
+  bool begin_upload(Texture& t, Upload& u) {
     t.dirty = false;
     // Watched before it is read: a write from here on is seen.
     static const bool watch = GetEnvironmentVariableA("AMERICAS_NO_WRITE_WATCH", nullptr, 0) == 0;
@@ -474,21 +489,35 @@ struct Bindings {
     t.watched = watch && gpu_write_ranges(t.address, t.size, t.watch_ranges) &&
                 std::all_of(t.watch_ranges.begin(), t.watch_ranges.end(),
                             [](const auto& r) { return mem::watch_writes(r.first, r.second - r.first); });
-    t.checksum = t.watched ? 0 : checksum_of(t.address, t.size);
-    const UINT subs = static_cast<UINT>(t.layout.subresources.size());
-    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(subs);
-    std::vector<UINT> rows(subs);
-    std::vector<UINT64> row_bytes(subs);
+    t.checksum = 0;
+    u.hash = !t.watched;
+    u.t = &t;
+    u.subs = static_cast<UINT>(t.layout.subresources.size());
+    u.fp.resize(u.subs);
+    u.rows.resize(u.subs);
+    u.row_bytes.resize(u.subs);
     UINT64 total = 0;
     const D3D12_RESOURCE_DESC hd = t.resource->GetDesc();
-    device->GetCopyableFootprints(&hd, 0, subs, 0, fp.data(), rows.data(), row_bytes.data(), &total);
-    ComPtr<ID3D12Resource> up = upload_buffer(total);
-    uint8_t* p = nullptr;
-    if (!up || FAILED(up->Map(0, nullptr, reinterpret_cast<void**>(&p)))) return;
+    device->GetCopyableFootprints(&hd, 0, u.subs, 0, u.fp.data(), u.rows.data(), u.row_bytes.data(), &total);
+    u.up = upload_buffer(total);
+    if (!u.up || FAILED(u.up->Map(0, nullptr, reinterpret_cast<void**>(&u.p)))) {
+      u.up.Reset();
+      return false;
+    }
+    return true;
+  }
+
+  static void fill_upload(Upload& u) {
+    const Texture& t = *u.t;
+    if (u.hash) u.t->checksum = checksum_of(t.address, t.size);
+    uint8_t* const p = u.p;
+    const auto& fp = u.fp;
+    const auto& rows = u.rows;
+    const auto& row_bytes = u.row_bytes;
     const int log2_bytes = element_log2(t.layout.element_bytes);
     const bool detile = t.layout.swizzle_mode == kSw4kS && log2_bytes >= 0;
     std::vector<uint8_t> tiled;
-    for (UINT k = 0; k < subs; ++k) {
+    for (UINT k = 0; k < u.subs; ++k) {
       const SubresourceLayout& s = t.layout.subresources[k];
       const uint64_t bytes = std::min<uint64_t>(row_bytes[k], s.row_pitch);
       if (s.in_tail && fp[k].Footprint.Depth == 1) {
@@ -530,22 +559,46 @@ struct Bindings {
         }
       }
     }
-    up->Unmap(0, nullptr);
+  }
+
+  void end_upload(ID3D12GraphicsCommandList* list, Upload& u) {
+    if (!u.up) return;
+    u.up->Unmap(0, nullptr);
+    Texture& t = *u.t;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition = {t.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
     list->ResourceBarrier(1, &b);
-    for (UINT k = 0; k < subs; ++k) {
+    for (UINT k = 0; k < u.subs; ++k) {
       D3D12_TEXTURE_COPY_LOCATION dst{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
       dst.SubresourceIndex = k;
-      D3D12_TEXTURE_COPY_LOCATION src{up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-      src.PlacedFootprint = fp[k];
+      D3D12_TEXTURE_COPY_LOCATION src{u.up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+      src.PlacedFootprint = u.fp[k];
       list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     }
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     list->ResourceBarrier(1, &b);
-    const uint64_t up_bytes = up->GetDesc().Width;
-    retired.push_back({kPending, recording, std::move(up), up_bytes});
+    const uint64_t up_bytes = u.up->GetDesc().Width;
+    retired.push_back({kPending, recording, std::move(u.up), up_bytes});
+  }
+
+  // Fills the uploads, several threads at once (the CPU's other cores were idle while one thread
+  // detiled up to 64 MiB a submission, 100-230 ms in the world).
+  static void fill_uploads(std::vector<Upload>& uploads) {
+    const size_t n = uploads.size();
+    if (n <= 1) {
+      for (Upload& u : uploads) fill_upload(u);
+      return;
+    }
+    const size_t workers = std::min<size_t>(n, std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, 8));
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+      for (size_t i; (i = next.fetch_add(1)) < n;) fill_upload(uploads[i]);
+    };
+    std::vector<std::thread> others;
+    for (size_t k = 1; k < workers; ++k) others.emplace_back(work);
+    work();
+    for (std::thread& t : others) t.join();
   }
 
   // Textures whose memory changed since their upload are uploaded again. Live ones (new, or
@@ -730,10 +783,18 @@ struct Bindings {
       if (c.list.Get() == list) u = &c;
     }
     if (!u) return nullptr;
+    const bool traced = frame_traced();
+    LARGE_INTEGER t[8] = {};
+    if (traced) QueryPerformanceCounter(&t[0]);
     reclaim();
+    if (traced) QueryPerformanceCounter(&t[1]);
     apply_title_writes();
+    if (traced) QueryPerformanceCounter(&t[2]);
+    const size_t textures_before = textures.size();
     take_misses();  // textures they add are uploaded below, and in the table
+    if (traced) QueryPerformanceCounter(&t[3]);
     check_live();
+    if (traced) QueryPerformanceCounter(&t[4]);
     recording = list;
     // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
     // kUploadBudget the remaining textures stay dirty for a later submission. Unbounded, it
@@ -750,17 +811,26 @@ struct Bindings {
     // And at most kUploadPerSubmission of them in one upkeep: each is read and detiled on the CPU
     // under the lock, and the submission waits for it.
     uint64_t this_upkeep = 0;
-    for (Texture& t : textures) {
-      if (!t.dirty || !t.resource) continue;
+    size_t uploaded = 0;
+    std::vector<Upload> uploads;
+    for (Texture& tex : textures) {
+      if (!tex.dirty || !tex.resource) continue;
       if (in_flight >= budget || this_upkeep >= kUploadPerSubmission) {
         ++deferred;
         continue;
       }
-      const size_t before = retired.size();
-      upload_texture(list, t);
-      this_upkeep += t.size;
-      for (size_t k = before; k < retired.size(); ++k) in_flight += retired[k].bytes;
+      Upload& up = uploads.emplace_back();
+      if (!begin_upload(tex, up)) {
+        uploads.pop_back();
+        continue;
+      }
+      this_upkeep += tex.size;
+      in_flight += up.up->GetDesc().Width;
+      ++uploaded;
     }
+    fill_uploads(uploads);
+    for (Upload& each : uploads) end_upload(list, each);
+    if (traced) QueryPerformanceCounter(&t[5]);
     if (deferred) {
       ++uploads_deferred;
       static std::atomic<int> told{0};
@@ -769,6 +839,15 @@ struct Bindings {
       }
     }
     flush(list);  // the table after the textures it views, or the misses' readback
+    if (traced) {
+      QueryPerformanceCounter(&t[6]);
+      LARGE_INTEGER f;
+      QueryPerformanceFrequency(&f);
+      const auto ms = [&](int a, int b) { return 1000.0 * static_cast<double>(t[b].QuadPart - t[a].QuadPart) / static_cast<double>(f.QuadPart); };
+      trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, misses %.3f (%zu textures made), live check %.3f, uploads %.3f (%zu, %s; %zu wait), table %.3f",
+                        ms(0, 1), ms(1, 2), ms(2, 3), textures.size() - std::min(textures.size(), textures_before), ms(3, 4), ms(4, 5), uploaded,
+                        format_bytes(this_upkeep).c_str(), deferred, ms(5, 6));
+    }
     if (FAILED(list->Close())) {
       u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
       table_dirty = true;
@@ -1508,7 +1587,16 @@ ID3D12CommandList* upkeep_for_submission() {
     Bindings* b = ready();
     if (!b || !(list = b->begin_upkeep())) return nullptr;
   }
+  LARGE_INTEGER t0{}, t1{};
+  const bool traced = frame_traced();
+  if (traced) QueryPerformanceCounter(&t0);
   flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
+  if (traced) {
+    QueryPerformanceCounter(&t1);
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    trace_frame_event("upkeep: page table %.3f ms", 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart));
+  }
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
   return b ? b->end_upkeep(list) : nullptr;

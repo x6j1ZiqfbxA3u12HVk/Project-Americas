@@ -3164,19 +3164,77 @@ Overnight (user asleep, heavy runs OK), commits b9e6880, c5974f6:
 
 ### A reference that runs the game on this PC's GPU with 16 GB (user, 2026-11-30 ~04:40)
 
-* `ref\RAZDA4A-XEN-main` (the user's): a prebuilt release (exe + docs; do not run its executables)
-  of a fork of the same lineage as the other references. Its README claims 13-20 fps native on a
-  Ryzen 5 5600 + **RX 9060 XT 16 GB, 16 GB RAM** (this PC's GPU). Its **full source** (Rust, branch
-  `release/stage38-main`) is downloaded to `ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main`
-  (`ref/` is excluded from git; read to understand, never copy, never name it in what we produce).
-* Already confirmed there: the ray-tracing structure builder is **off** by default
-  (`pipeline::builder_runs`, `VICTORY_BVH_BUILDER=1` turns it on) with an **ambient-light stand-in**
-  (`crates\victory-gpu\src\ambient.rs`) for what it would light. Lists are cut at memory-value waits
-  as ours are (`list.rs` `cut`, `ValueWait`); a wait's value is read without asking Windows first
-  (VirtualQuery over the 1.1 GB allocation at 0xd00000000 cost ~8 ms a question, seconds a frame).
-* **Next session, first:** compare how it orders the queues' value writes against the waits
-  (`list.rs` around `ValueWait::met` and the submission of cut parts, `host.rs` ~7480 "a value written
-  at the bottom of the pipe"), against our `queue.cpp` held queues and `ValueWriter`: our world frames
-  stall on waits for values one frame ahead (see the section above). Also its docs\en\changelog.md
-  (per-wave fixes: upload pool recycling, descriptor caching, page scatter batching, cold-PSO caps)
-  and performance.md for what got it to playable rates.
+* The user put a working reference in `ref/` (a prebuilt release with docs, and its full Rust
+  source; `ref/` is excluded from git; read to understand, never copy, never name it in what we
+  produce, never run its executables). Its docs claim 13-20 fps native on this PC's GPU (RX 9060 XT
+  16 GB) with 16 GB RAM, at 1080p as a Series S, ray tracing off.
+* What it does that we now do too (2026-11-30 night): the ray-tracing structure builder off by
+  default (an ambient-light stand-in exists there, off by default); lists cut at memory-value waits;
+  **a present runs whatever the queues still hold** (a wait is not kept across frames); wait values
+  read without asking Windows first (VirtualQuery over the 1.1 GB allocation cost milliseconds a
+  question); upload buffers recycled from a pool.
+
+## READ THIS FIRST: 2026-11-30, ~08:30 — world frames: what made them slow, what is fixed, what is next
+
+Night session (user asleep). Commits on main: 90988f4 and the batch after it. Logs of every run are
+in `C:\Project Americas\logs\run-1130-*.txt` (the names say what each run tested); frame traces in
+`logs\trace-*.txt`.
+
+**Where it stands:** the world (the intro cutscene, after the load) went from ~0.3 frames a second
+to ~1 a second, with no device losses and no crashes. The capture after the load shows the intro's
+credits overlay drawn (pink names; some script-font glyphs missing), **the 3D scene behind it is
+still black** (`logs\run-1130-0608-script-18.bmp`).
+
+**What held the frames, in the order found (all fixed):**
+1. Queues held behind memory-value waits for this frame's values; the title's CPU itself waited
+   (in its own lock primitive) on work behind them, so it recorded the writers only after the 2 s
+   let-go. A present now runs whatever the queues hold (queue.cpp `run_held_queues_for_present`;
+   the reference does the same; `AMERICAS_WAIT_FORCE=0` turns it off).
+2. Recording threads waited for the bindings lock (`bindings_table`, heaps, `target_has_copies`)
+   that the upkeep holds while it uploads; storage threads waited for it to mark textures (now a
+   queue applied by the upkeep).
+3. `watch_writes` asked `VirtualQuery` first: on the title's 1.1 GB allocation that walks page
+   tables for milliseconds. Now it protects directly.
+4. Texture churn: the budget dropped textures whenever all GPU memory passed 60 % (title memory and
+   targets alone are over that), and overlapping textures replaced each other (70,000 drops in
+   minutes). Now the budget counts texture bytes (a quarter of local memory) and an overlapped
+   texture is dropped only if its memory changed since its upload.
+5. AMD's compiler crashed in-game on new mesh pipelines (ended the run). Now caught: that pipeline
+   fails, is written to `cache\d3d12\compiler-crashes.txt`, never tried again.
+6. **The present's forced run submitted held work one list part per GPU submission (~100 a frame),
+   each with a full upkeep.** Ready parts of a queue now go together (`begin_part_batch` /
+   `flush_part_batch`, list.cpp); a part's writes meet later parts' waits in the batch.
+7. **The upkeep's texture uploads** (up to 64 MiB detiled on one CPU thread a submission, 80-230 ms;
+   hundreds of textures waiting after the load). Now filled on several threads
+   (`fill_uploads`, bindings.cpp). Result of that run: see the end of this section.
+
+**Diagnosis tools added (all off by default):**
+* `AMERICAS_SAMPLE=10`: every thread sampled every 4 ms, top places per thread logged every 10 s
+  (`sample:` lines; `python -I scripts\symbolize.py <build>\bin\americas_rt.map logs\run.log` names
+  every runtime address on a line).
+* `AMERICAS_TRACE_FRAMES=auto` (or a frame number): a millisecond timeline of 3 frames (`trace:`
+  lines): executes, held parts sent, submissions with their upkeep breakdown, value writes landing,
+  fences, presents. `auto` starts 20 frames after the first forced present.
+* An unmet wait's log names where its writes were recorded and what became of their lists; a 2 s
+  let-go logs every held queue.
+* To pass these to a game run: set them in the PowerShell that runs
+  `cmd /c start "" "C:\Project Americas\tools\game-run-world-timing.cmd"` (the new console inherits).
+
+**Next steps, in order:**
+1. Read the newest trace (`logs\trace-0823.txt` if it was taken): if the upkeep's uploads still
+   dominate, move texture filling off the submission path entirely (a worker fills dirty textures
+   into pooled upload buffers; the upkeep only records copies of finished ones), and look at why
+   hundreds of textures are dirty every frame (storage writes marking overlapping textures, write
+   watches released per range).
+2. The black 3D scene: find what the final composite reads. Summarize one world frame (the frame
+   summary runs at frames divisible by 300) and follow the render targets of the last passes;
+   check the draws skipped (15 pipelines on the prebuild skip list + the in-game compiler crashes).
+3. The title thread's own waits (`game+0x56a0d` < `game+0x4e7f358` < `game+0x6259`: its lock
+   primitive) are 10-40 % of its time; with the trace, find which fence/value it waits for.
+
+**Result of the last run (08:23, `logs\run-1130-0823-parallel.txt`, trace `logs\trace-0823.txt`):**
+~1 frame a second steady in the intro (30 frames per 30 s), no crash, no let-go. A traced frame:
+the present's forced run takes 350-470 ms; most upkeeps' uploads of 64 MiB now take 37-72 ms, a
+few still 100-170 ms (and one table upload 118 ms). Capture `logs\run-1130-0823-script-9.bmp`:
+credits over black. GPU time is ~10 % of wall time: the remaining cost is CPU work on the
+submission path (uploads, page faults reading title memory) and the queues' serial waits.

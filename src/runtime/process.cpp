@@ -954,6 +954,31 @@ long TitleProcess::crash_filter(EXCEPTION_POINTERS* info) {
 
 namespace {
 
+// A stopped thread's frames from `ctx` (at most `max`), unwound with faults caught: a thread
+// stopped in a transition (a system call's entry, a new thread) can give a context whose stack
+// cannot be walked. Nothing here has a destructor.
+int unwind_frames(CONTEXT ctx, uint64_t* frames, int max) {
+  int count = 0;
+  __try {
+    for (; count < max && ctx.Rip; ++count) {
+      frames[count] = ctx.Rip;
+      DWORD64 image_base = 0;
+      PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+      if (!fn) {
+        if (count) break;
+        ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
+        ctx.Rsp += 8;
+        continue;
+      }
+      void* handler_data = nullptr;
+      DWORD64 establisher = 0;
+      RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+  return count;
+}
+
 bool system_module(const std::string& where) {
   static const char* const kSystem[] = {"ntdll", "KERNELBASE", "kernel32", "KERNEL32", "win32u", "ucrtbase", "msvcp", "MSVCP", "VCRUNTIME", "vcruntime"};
   for (const char* m : kSystem) {
@@ -1013,22 +1038,7 @@ void TitleProcess::start_sampler(unsigned seconds) {
         if (SuspendThread(t) == static_cast<DWORD>(-1)) continue;
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (GetThreadContext(t, &ctx)) {
-          for (; count < 16 && ctx.Rip; ++count) {
-            frames[count] = ctx.Rip;
-            DWORD64 image_base = 0;
-            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
-            if (!fn) {
-              if (count) break;
-              ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
-              ctx.Rsp += 8;
-              continue;
-            }
-            void* handler_data = nullptr;
-            DWORD64 establisher = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
-          }
-        }
+        if (GetThreadContext(t, &ctx)) count = unwind_frames(ctx, frames, 16);
         ResumeThread(t);
         if (!count) continue;
         // The leaf's module if it is the system's (a wait), then the first two frames outside it.

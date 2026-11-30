@@ -2792,12 +2792,34 @@ bool value_met(uint32_t comparison, uint64_t value, uint64_t reference) {
 // queue runs this list after that work): ready. Else its console queue holds it (queue.cpp) until
 // a value changes; a wait not met in 2 s is let go, logged and counted in the frame log.
 std::atomic<uint64_t> g_waits_let_go{0};
+
+// A held queue's parts that are ready are gathered (begin_part_batch) and go to the host GPU in
+// one submission (flush_part_batch): one a part, with an upkeep each, a world frame's ~100 parts
+// took most of a second. The writes of parts gathered so far meet the waits of later ones (the host
+// queue runs them in order).
+struct BatchedPart {
+  std::shared_ptr<ListWork> work;
+  size_t part;
+  bool counted;  // the list's first piece: in the frame's summary
+};
+thread_local std::vector<BatchedPart>* t_part_batch = nullptr;
+thread_local std::vector<ValueWrite> t_batch_writes;
+
+bool batch_meets(uint64_t address, uint32_t bytes, uint32_t comparison, uint64_t reference) {
+  for (const ValueWrite& w : t_batch_writes) {
+    if (w.reach || w.address != address || (w.flags & 3)) continue;
+    if (value_met(comparison, bytes == 4 ? (w.value & 0xFFFFFFFFu) : w.value, reference)) return true;
+  }
+  return false;
+}
+
 bool wait_ready(const Command& c) {
   const uint32_t bytes = c.op == kWaitValue32 ? 4 : 8;
   const uint64_t address = c.a[0], reference = bytes == 4 ? (c.a[2] & 0xFFFFFFFFu) : c.a[2];
   const uint32_t comparison = static_cast<uint32_t>(c.a[1]);
   if (address < 0x10000) return true;
-  return value_met(comparison, read_value(address, bytes), reference) || value_writer().pending_meets(address, bytes, comparison, reference);
+  return value_met(comparison, read_value(address, bytes), reference) || batch_meets(address, bytes, comparison, reference) ||
+         value_writer().pending_meets(address, bytes, comparison, reference);
 }
 
 void log_unmet_wait(const Command& c);
@@ -3176,12 +3198,58 @@ std::shared_ptr<ListWork> take_list_work(void* list) {
 
 bool list_work_closed(const ListWork& w) { return w.closed.load(std::memory_order_acquire); }
 
-size_t submit_list_work_parts(ListWork& w) {
+void begin_part_batch() {
+  static thread_local std::vector<BatchedPart> batch;
+  t_part_batch = &batch;
+}
+
+void flush_part_batch() {
+  if (!t_part_batch || t_part_batch->empty()) return;
+  std::vector<Piece> pieces;
+  pieces.reserve(t_part_batch->size());
+  for (const BatchedPart& b : *t_part_batch) pieces.push_back(piece_of(b.work->rec, b.work->parts[b.part], b.counted));
+  submit_pieces(pieces);
+  const uint64_t now = GetTickCount64();
+  for (BatchedPart& b : *t_part_batch) {
+    ListWork& w = *b.work;
+    Part& part = w.parts[b.part];
+    if (w.list) {
+      std::lock_guard n(g_notes_lock);
+      ListNote& note = g_list_notes[w.list];
+      note.submitted = now;
+      ++note.parts_sent;
+    }
+    if (part.host) {
+      release_epoch(part.epoch);
+      std::lock_guard g(g_spare_lock);  // executed: the list may record into it again
+      if (w.list) w.list->host.spare.push_back(std::move(part.host));
+    }
+  }
+  t_part_batch->clear();  // the works it kept alive may go now
+  t_batch_writes.clear();
+}
+
+void end_part_batch() {
+  flush_part_batch();
+  t_part_batch = nullptr;
+}
+
+size_t submit_list_work_parts(const std::shared_ptr<ListWork>& work) {
+  ListWork& w = *work;
   size_t sent = 0;
   while (w.next < w.parts.size()) {
     Part& part = w.parts[w.next];
     const bool gated = part.gate != UINT32_MAX && part.gate < w.rec.commands.size() && w.let_go != w.next;
     if (gated && !wait_ready(w.rec.commands[part.gate])) break;
+    if (t_part_batch) {
+      // Gathered: submitted with the others at flush_part_batch.
+      t_part_batch->push_back({work, w.next, !w.counted});
+      collect_writes(w.rec, t_batch_writes, part.from, part.to);
+      w.counted = true;
+      ++w.next;
+      ++sent;
+      continue;
+    }
     // One part at a time: the next one's wait may be met by this one's writes.
     submit_pieces({piece_of(w.rec, part, !w.counted)});
     w.counted = true;
@@ -3392,6 +3460,7 @@ uint64_t frames_presented() { return g_frames_presented.load(std::memory_order_r
 std::atomic<uint64_t> g_trace_from{UINT64_MAX};
 
 void start_frame_trace_soon() {
+  frame_traced();  // reads the setting
   uint64_t expected = UINT64_MAX - 1;
   g_trace_from.compare_exchange_strong(expected, g_frames_presented.load() + 20);
 }

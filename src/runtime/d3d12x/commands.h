@@ -137,7 +137,12 @@ bool list_work_closed(const ListWork& w);
 // part by part. submit_list_work_parts submits, in order, the parts whose waits are met (or let
 // go) and says how many; list_work_done once all are. let_go_list_work_wait lets the wait before
 // the next part go (logged and counted).
-size_t submit_list_work_parts(ListWork& w);
+size_t submit_list_work_parts(const std::shared_ptr<ListWork>& w);
+// Parts submit_list_work_parts finds ready on this thread are gathered from begin_part_batch on
+// and go to the host GPU together at flush_part_batch (end_part_batch flushes and stops).
+void begin_part_batch();
+void flush_part_batch();
+void end_part_batch();
 bool list_work_done(const ListWork& w);
 void let_go_list_work_wait(ListWork& w);
 // For the log: the list, its next part and what that part waits for.
