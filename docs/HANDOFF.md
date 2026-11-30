@@ -3605,3 +3605,24 @@ page the CPU later rewrites are overwritten by the upload.
    too: probably the same unmapped memory).
 3. Memory: the dropped-texture release backlog and the shared-memory windows over title
    allocations (2.1 + 1.1 GiB) belong in video memory the same way.
+
+### 2026-11-30 ~22:15: the first run with the video-memory copies HUNG (start here)
+
+* Run 2209 (`logs\run-1130-2209-vram-copies-hung.txt`): loading went normally (frame 1673 at the
+  first capture, GPU local 6.1 of 15.1 GiB, shared 4.6 of 7.3 GiB, 16 lazy chunks copied), then
+  **the log stopped at 22:11 and the game froze** (stopped by hand at 22:14). Most likely a
+  deadlock in commit edbfc91's new paths. Suspects, in order:
+  1. `lazy_pool_range_written` (called from `notify_title_write` on every non-GPU write: storage
+     threads, copies) takes the GPU memory lock, then title memory's lock (`gpu_pages_at`), then
+     the GPU memory lock again. Check every caller of `notify_title_write` for locks held around it
+     (bindings' lock, the title-writes lock, queue locks), and the opposite order elsewhere
+     (`on_view` runs under title memory's lock and takes the GPU memory lock).
+  2. `upload_lazy` runs inside `flush` under the GPU memory lock and the pending lock, copying up
+     to 96 MiB from the section's mirror views (page faults while holding both locks).
+  3. `TitleMemory::write_pages` calls `pages_written_` (takes the GPU memory lock) from storage
+     threads.
+  Get stacks of the hung process first (`AMERICAS_SAMPLE=10`, or a dump), not guesses.
+* To go back to the last state that ran: `git revert edbfc91` (then lazy pages have no GPU view
+  at all, as before tonight; the world stays black but the game runs).
+* The meshlet probe variant of `235180d5…` is still installed in `cache\shaders\dxil\rt6`
+  (original in `235180d5…orig.dxil`).
