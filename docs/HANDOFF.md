@@ -3485,3 +3485,30 @@ Runs today 19:24-20:40 (`logs\run-1130-19*`, `run-1130-20*`), each one question:
   Variant scripts: session scratchpad (`mesh_variant*.py`).
 * New: `tools\prebuild-graphics.cmd` (graphics prebuild in its own console, progress and time
   left every 5 s), `tools\game-run-world-stats.cmd`, `-skiptex.cmd`, `-watchmesh.cmd`.
+
+## READ THIS FIRST: 2026-11-30, ~20:55 — end of session
+
+**State:** the world is still black. Today's real fix: mesh programs take their root parameters
+from s16 (656737f). Proven since: the G-buffer's raster path works (forced test triangles reach
+the depth and G-buffer targets); the main G-buffer mesh programs (`235180d5…`, `200180d5…`) never
+reach their primitive export: their vertex or primitive count comes out 0 or above 128 before
+`s_sendmsg 9`, so they take the "invalid" path (see the ~20:45 section for the evidence and the
+disassembly offsets).
+
+**Checked last (run 2050, `logs\run-1130-2050-constants.txt`):** the title sets only the 2 declared
+constants on that parameter (`AMERICAS_WATCH_MESH` now prints `n 2 set 2`), so s23-s24 (which the
+metadata reserves as 4 dwords for it, and which the program reads first) are not the title's
+constants. Commit ac8e2e6 passes constants set past the declared count anyway (as the console's
+SGPR writes would; a no-op for these draws).
+
+**Next session, in order:**
+1. What the console puts in a mesh program's s23-s24 (the metadata's 4 dwords for a 2-constant
+   parameter): the SDK docs on root constants, `D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH_X`
+   and mesh dispatch user data; the metadata's tag-0x42 records (per-resource entries after the
+   0x41 ones) may name it. Then trace in `235180d5…`'s disassembly how s49 / s62 (vertex and
+   primitive counts) are computed from s21-s24 and the buffers its tables point to (the path splits
+   on s21 >> 29 and bits 27/28 of s21; s21 is the title's first constant).
+2. When those counts come out right, the same statistics run (`tools\game-run-world-stats.cmd`)
+   shows it: the G-buffer lists' clipper output and the depth / G-buffer target dumps.
+3. Restart the shader service when not testing (`tools\start-shader-service.ps1`); it had a backlog
+   of several thousand programs (mostly pixel programs from the lanes-form change).
