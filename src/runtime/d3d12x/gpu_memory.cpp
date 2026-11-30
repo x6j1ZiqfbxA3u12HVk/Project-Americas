@@ -197,9 +197,10 @@ struct GpuMemory {
     c.dirty.assign(c.pages, 0);
     for (uint64_t k = 0; k < c.pages; ++k) mark_lazy(c, chunk, k);
     static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 16 || lazy_chunks.size() % 16 == 0) {
-      logf("gpu memory: window %u over lazy pool chunk %llu, in video memory (%llu chunks)", c.window, static_cast<unsigned long long>(chunk),
-           static_cast<unsigned long long>(lazy_chunks.size()));
+    if (told.fetch_add(1, std::memory_order_relaxed) < 256) {
+      logf("gpu memory: window %u over lazy pool chunk %llu, in video memory (%llu chunks): GPU 0x%llx, view 0x%llx", c.window,
+           static_cast<unsigned long long>(chunk), static_cast<unsigned long long>(lazy_chunks.size()),
+           static_cast<unsigned long long>(c.vram->GetGPUVirtualAddress()), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.mirror)));
     }
     return c.window;
   }

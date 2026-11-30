@@ -148,48 +148,40 @@ never name in what we produce, never run its executables.
 *As of 2026-11-30 ~23:00.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world (32 GiB cap; ~17 GiB
-peak), and plays the intro cutscene at ~1-3 frames a second with no device losses. The 2D parts
-draw (credits, illustrated art). **The 3D world is black.**
+peak) and starts the intro cutscene; the 2D parts draw. The 3D world was black because the world's
+mesh programs read their meshlet data through the game's own GPU page mappings onto the *lazy* part
+of the physical page pool (7.6 GiB, committed on touch), which our GPU page table did not map.
 
-**Why the world is black (found 2026-11-30):** the world's mesh programs read their meshlet data
-through the game's own GPU page mappings (CopyPageMappingsBatchX) onto the *lazy* part of the
-physical page pool (7.6 GiB, committed on touch). Our GPU page table had no entries there (only the
-1 GiB committed part has a GPU window), so the loads read 0 and every meshlet came out empty.
-Fixed on the way to finding it: mesh root parameters start at s16 (656737f); the descriptor heaps'
-addresses in s23/s24 (ca65aac); 9-bit primitive indices.
+**Since bde0b30 the lazy-pool pages the GPU maps have copies in video memory** (gpu_memory.cpp:
+`lazy_window`, `take_lazy` + `record_lazy_copies` at each page-table flush, the lock released while
+copying; as many as the card has room for, DXGI's budget less a 512 MiB reserve). Runs no longer
+freeze (both freezes tonight were lock cycles, found with `scripts\stacks.py`). With the copies,
+**the world's mesh programs now get real meshlet data and the device is lost at the world's first
+frames**: a page fault inside a `DispatchMesh` of a G-buffer list (run 2246,
+`logs\run-1130-2246-workers-stats.txt`: fault at GPU 0x7fbf01000, GPU local 13.6 of 14.4 GiB).
 
-**The attempted fix hung (edbfc91, on main):** lazy-pool chunks the GPU maps get a copy in video
-memory (64 MiB default-heap buffers, filled from the CPU side at the upkeep's page-table flush,
-`upload_lazy` in gpu_memory.cpp), capped at 40 % of the card's budget. Its first run
-(`logs\run-1130-2209-vram-copies-hung.txt`) loaded normally, then froze: most likely a lock-order
-deadlock between the GPU-memory lock and title memory's lock in the new paths
-(`lazy_pool_range_written` from `notify_title_write`; `upload_lazy` copying under two locks;
-`TitleMemory::write_pages` calling `pages_written_`). `git revert edbfc91` gives the last state that
-ran (black world).
-
-**Installed diagnostic variant:** the meshlet probe of `235180d5888dfe03e5b18e9be7d380d5b391fe038f1dc5e3`
-is in `rt6` (writes to `AMERICAS_DEBUG_BUFFER`); the original is
-`rt6\235180d5888dfe03e5b18e9be7d380d5b391fe038f1dc5e3.orig.dxil`: copy it back over the `.dxil` when
-done with the probe.
+**Video:** the intro video came out green in run 2226 (texture uploads read the lazy copies, which
+the game's own CPU writes never reach). Fixed in bde0b30 (such textures are uploaded from title
+memory itself): confirmed by the user (the video plays normally).
 
 **Next steps, in order:**
-1. **The hang:** reproduce with a short run (`-Name lazy-copies`), take stacks of the frozen process
-   with `scripts\stacks.py`, fix the lock order. Read how the reference makes the game's page
-   mappings visible to the GPU first (rule 3): it runs this on the same 16 GB PC.
-2. **Drop the 40 % cap** (rule 4): give the copies whatever DXGI reports free (budget minus current
-   usage, a small reserve), make it a setting.
-3. A run with `-Set AMERICAS_DEBUG_BUFFER=1,AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1`: the
-   `debug:` lines should show real meshlet headers, `stats:` primitives out of the clipper for the
-   G-buffer lists, `target-*.bmp` pixels. Then restore the probe variant.
-4. The gaps of the copies: the game's own CPU writes into views of lazy pages are not seen (write
-   watches on those views); the vertex-shader world lists that clipped everything (likely the same
-   unmapped memory).
-5. Then speed (1-3 fps): `AMERICAS_GPU_TIMING` and `AMERICAS_SAMPLE` name the costs.
+1. **The mesh page fault.** Place 0x7fbf01000: the lazy chunks' GPU addresses are now logged
+   ("window N over lazy pool chunk C, in video memory ... GPU 0x... view 0x..."). Then: is it inside
+   or just past a chunk (a root view or a raw address used past a view's end), or memory freed or
+   evicted under pressure (VRAM was at its budget: check how the reference handles residency, its
+   `*-gpu` crate's residency and pool code)? A run with `-Set AMERICAS_PIPELINE_STATS=1` and DRED.
+2. When the world draws: `-Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1` shows primitives
+   and pixels in the G-buffer; then the gaps of the copies (the game's own CPU writes into lazy views
+   that are not texture memory are not seen: the reference guards physical-page views read-only).
+3. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
+
+**Installed diagnostic variants:** none (the meshlet probe of `235180d5…` was restored to the
+original; the probe is kept in `cache\shaders\bench\235180d5…probe.dxil`).
 
 **Other open items:** 6 mask-form mesh pipelines AMD's compiler crashes on (translate them as lanes
-as threads; listed in `cache\d3d12\prebuild-skip.txt`); the shader service's backlog (thousands of
-pixel programs "from an older translation": run it when not testing); dropped-texture release
-backlog past the VRAM budget; the console's ray-tracing structure builder (off).
+as threads; `cache\d3d12\prebuild-skip.txt`); the shader service's backlog (thousands of pixel
+programs "from an older translation": run it when not testing); dropped textures past the VRAM
+budget wait for the GPU; the console's ray-tracing structure builder (off).
 
 ## 5. Lessons (durable)
 

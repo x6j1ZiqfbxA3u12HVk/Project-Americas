@@ -1460,6 +1460,22 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
                    : "mesh draw: no root signature or not a mesh pipeline");
     return;
   }
+  // AMERICAS_D3D12_GBV=<text>,...: a list drawing a mesh pipeline whose description (its blocks
+  // name, its programs' containers) holds one of them is validated on the GPU.
+  if (const std::string& wanted = present::gbv_programs(); !wanted.empty() && wanted != "all") {
+    const std::string described = describe_pipeline(h.pipeline);
+    for (size_t at = 0; at < wanted.size();) {
+      size_t end = wanted.find(',', at);
+      if (end == std::string::npos) end = wanted.size();
+      if (end > at && described.find(wanted.substr(at, end - at)) != std::string::npos) {
+        present::gbv_validate_list(list);
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: GPU-based validation for a list drawing %s", described.c_str());
+        break;
+      }
+      at = end + 1;
+    }
+  }
   if (!h.bound || !h.mesh_bound) {
     const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
     if (!table) {
