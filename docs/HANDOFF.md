@@ -3399,3 +3399,32 @@ User away (heavy runs OK). Commit 656737f.
    which program and read its position math as above.
 3. The masks-form mesh programs AMD's compiler crashes on (085a, cf1d, 066e: `masks because of
    s_and_b32` reading s3 near byte 0x1b70; the mask comes in on another path).
+
+### 2026-11-30 ~19:00: after the mesh fix, the G-buffer mesh lists still clip everything
+
+* Run 1844 (`logs\run-1130-1844-stats-targets.txt`; `stats:` lines now name the targets each list
+  bound, commit 2c2ba2c): the G-buffer lists (`[f29 f28 f28 f28 f34 f28 depth f20]`) send 212,608
+  mesh primitives to the clipper and get **0 out**; the shadow-map lists (`[depth f55]`) too.
+  (Run 1831's 103,544 came from other lists.) Vertex-shader lists do produce output.
+* The G-buffer pipeline (blocks `c56c5f57da3bf1d5`, MS `57b080d5…`, PS `3c6080d5…`): depth on,
+  write on, GREATER_EQUAL (right for reversed Z cleared to 0), stencil ALWAYS, target mask covers
+  its six targets. Its mesh program now reads correct inputs: s17 table, s19-s20 root view,
+  v5 = group x 128 (it divides by 128), s3 wave index. It reads a count from a buffer, turns off
+  every lane at or past it (`v_cmpx_gt_u32`) and skips its whole body when none is left
+  (`s_cbranch_execz`). **So the likely cause now is the game's GPU culling handing every meshlet
+  group a count of 0** (the indirect trace already showed ~90 % of indirect mesh calls with an
+  empty first record). Next: follow that count back to the compute program that writes it.
+* The reference names the title's culling programs (tree, tree_imposter, grass, prop,
+  prop_nocull, simple, slod, meshlet_args, depth_pyramid_cpu_occlusion) by the **first 16 hex
+  digits of the BLAKE3 hash of the program's container bytes**: 55679a0547649d0b,
+  89d08e561897d4e5, 9209777e8face9dd, 17af15c4015cb4b6, fdd56d97a806bcca, 42f717f1b4d18e94,
+  1c4b3c0547e3e6fa, 9146291b38ea9ce1 (meshlet_args), 42683eebec081520 (depth pyramid / CPU
+  occlusion). Hash our saved containers (`cache\shaders\runtime\*.dxbc`) with BLAKE3 to find
+  them (pip `blake3` into `tools\pylib`), then check in a run that they are dispatched, with
+  what, and what they write (a depth pyramid built from our depth: reversed Z, cleared to 0).
+* Checked: occlusion queries are answered "a million samples passed" (as the reference does);
+  wave sizes: AMD runs mesh and pixel shaders as **wave64** on this GPU (RGA: `W64_BIT`), and
+  `[WaveSize]` is not allowed on mesh shaders. The G-buffer programs are wave64 on the console
+  too, so they match; console **wave32** mesh or pixel programs in the masks form would not
+  (their lanes 32-63 read the low half of each ballot): a translator fix to make (take the
+  console wave's half of each ballot and offset lane reads by it) if any exist.
