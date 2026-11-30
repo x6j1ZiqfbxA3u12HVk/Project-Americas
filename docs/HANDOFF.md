@@ -201,18 +201,27 @@ reset) with no list of ours in flight and no debug-layer error at all**: the GPU
 outside our work (another program's GPU work timing out: a browser video was playing; our video
 memory use, 11-14 GiB, crowds the card). Runs ended `0x887a0006` (page faults) before the fix.
 
+**With the GPU to itself (runs 2339, 2342):** `0x887a0006` page faults at random addresses
+(0x9fb666ea9000, 0xe748bfe80000), DRED stopping at the same place every time: operation 32-33 of a
+226-operation list, a direct `DispatchMesh`. **Cause found by reading the reference (997a20a):** our
+mesh translation wrote each primitive's three vertex indices as they came; a primitive naming a
+vertex past the declared count, or one no lane writes, has the host read a vertex nothing set. The
+reference culls those. Now ours does too (`AM_MS_WRITTEN`), and lanes past the declared counts export
+nothing (`AM_MS_PRIMS`, `AM_MS_VERTS`); test `translate_mesh_exports_stay_within_counts`. With zeros
+in the meshlets (before the lazy copies) every index was 0, which is why it never showed.
+
 **Next steps, in order:**
-1. **Run again with nothing else using the GPU** (no browser video): `-Set
-   AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1`. If the device survives into the world, read
-   the `stats:` lines and `target-*.bmp`. If it is lost with a page fault (`0x887a0006`), GPU-based
-   validation on the program DRED names (compute: `-Set AMERICAS_D3D12_GBV=<marker prefix>`).
-2. **What the reference does that we do not (rule 3), for the lazy copies:** it records which pages
+1. **Recompile the mesh programs** (every mesh program's text changed): first the 627 the runs used
+   (the 48-digit markers in `cache\d3d12\graphics-recipes.bin` whose DXIL is a mesh program), then the
+   rest when idle (the service finds them "from an older translation" by itself). Then
+   `scripts\prebuild.ps1 -What graphics` (their pipelines change). Heavy: ask the user or do it
+   while they are away.
+2. Then a world run, `-Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1`: `stats:` lines and
+   `target-*.bmp` show whether geometry reaches the G-buffer.
+3. **What the reference does that we do not (rule 3), for the lazy copies:** it records which pages
    GPU work wrote, copies those writes back to title memory after the submission (its shadow copies'
    `gpu_writes`), and never re-uploads a GPU-written page from stale CPU memory. Our copies keep GPU
-   writes only on the card: the CPU (and a page re-uploaded because the CPU wrote part of it) sees
-   old bytes. Port that idea (own code) once the world draws.
-3. Video memory: the copies take all the card has free; with the game's own targets and textures it
-   reaches 13-14 of 14.5 GiB. If resets from outside keep happening, leave more room (a setting).
+   writes only on the card. Port that idea (own code) once the world draws.
 4. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
 
 **Installed diagnostic variants:** none (the meshlet probe of `235180d5…` was restored to the
