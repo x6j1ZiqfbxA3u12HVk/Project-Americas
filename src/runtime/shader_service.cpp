@@ -77,7 +77,10 @@ bool launch(const fs::path& exe, const fs::path& work_dir, unsigned jobs, std::s
   si.cb = sizeof si;
   si.dwFlags = STARTF_USESHOWWINDOW;
   si.wShowWindow = SW_SHOWNOACTIVATE;
-  std::wstring command = L"\"" + exe.wstring() + L"\" serve " + std::to_wstring(jobs) + L" --log \"" + (g_logs / L"serve.txt").wstring() + L"\"";
+  // `demand`: a game run's service compiles only what the game asks for. The rest (the game's
+  // other pipelines' programs, those from an older translation) is compiled by a service started
+  // by hand between test runs (tools\start-shader-service.ps1), not next to a run being measured.
+  std::wstring command = L"\"" + exe.wstring() + L"\" serve " + std::to_wstring(jobs) + L" demand --log \"" + (g_logs / L"serve.txt").wstring() + L"\"";
   PROCESS_INFORMATION pi{};
   const DWORD flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS;
   // Outside the run's job first, so the service outlives whatever started the game.

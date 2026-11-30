@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/text.h"
+#include "host/dxc_compile.h"
 #include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
@@ -24,6 +25,7 @@
 #include "runtime/memory/write_watch.h"
 #include "runtime/present/host_gpu.h"
 #include "shader/image_bindings.h"
+#include "shader/translate.h"
 
 namespace am::rt::d3d12x {
 
@@ -122,10 +124,117 @@ uint64_t offset_4k_s(int log2_bytes, uint32_t x, uint32_t y, uint32_t pitch) {
   return ((uint64_t{y / tile_h} * tiles_per_row + x / tile_w) << 12) + in_tile;
 }
 
+// Texture uploads on the GPU: a compute program reads a subresource from title memory (through
+// the page table, as translated programs do) and writes it in the host's row order into a staging
+// buffer, which is then copied into the texture. The CPU neither reads nor detiles the bytes, and
+// the GPU reads them when the upload runs, after the work submitted before it.
+// am_user[0]: source (lo, hi), destination offset, destination row pitch; am_user[1]: width,
+// rows, element bytes | log2 of them << 8 | mode << 16, source pitch; am_user[2]: the corner in
+// the source (x | y << 16), source slice pitch, destination slice pitch, dwords a row. Modes: 0
+// rows of bytes (width and pitch in bytes; slices by z), 1 SW_4KB_S (pitch in elements), 2 rows
+// of elements (pitch in elements: a mip tail kept linear).
+std::string upload_texels_hlsl() {
+  std::string pat = "static const uint am_pat[60] = {", tw = "static const uint am_tw[5] = {", th = "static const uint am_th[5] = {";
+  for (int lg = 0; lg < 5; ++lg) {
+    uint32_t xbits = 0, ybits = 0;
+    for (int bit = 0; bit < 12; ++bit) {
+      const char axis = kPattern4kS[lg][2 * bit];
+      const uint32_t n = static_cast<uint32_t>(kPattern4kS[lg][2 * bit + 1] - '0');
+      const uint32_t code = axis == 'x' ? (16u | n) : axis == 'y' ? (32u | n) : 0u;
+      if (axis == 'x') xbits = std::max(xbits, n + 1);
+      if (axis == 'y') ybits = std::max(ybits, n + 1);
+      pat += std::to_string(code) + "u,";
+    }
+    tw += std::to_string(1u << xbits) + "u,";
+    th += std::to_string(1u << ybits) + "u,";
+  }
+  pat.back() = '}';
+  tw.back() = '}';
+  th.back() = '}';
+  return shader::runtime_prelude() + pat + ";\n" + tw + ";\n" + th + ";\n" + R"(
+RWByteAddressBuffer am_dst : register(u3);
+uint64_t am_tiled(uint lg, uint x, uint y, uint pitch) {
+  uint in_tile = 0u;
+  for (uint b = 0u; b < 12u; ++b) {
+    const uint c = am_pat[lg * 12u + b];
+    const uint v = (c & 16u) != 0u ? x : y;
+    if ((c & 48u) != 0u) in_tile |= ((v >> (c & 15u)) & 1u) << b;
+  }
+  const uint tw = am_tw[lg], th = am_th[lg];
+  return ((uint64_t(y / th) * ((pitch + tw - 1u) / tw) + x / tw) << 12) + in_tile;
+}
+uint64_t am_texel_at(uint mode, uint lg, uint x, uint y, uint pitch, uint eb) {
+  if (mode == 0u) return uint64_t(y) * pitch + x;
+  if (mode == 1u) return am_tiled(lg, x, y, pitch);
+  return (uint64_t(y) * pitch + x) * eb;
+}
+[numthreads(64, 1, 1)]
+void am_upload_texels(uint3 id : SV_DispatchThreadID) {
+  const uint width = am_user[1].x, rows = am_user[1].y, f = am_user[1].z, pitch = am_user[1].w;
+  if (id.x >= am_user[2].w || id.y >= rows) return;
+  const uint eb = f & 0xFFu, lg = (f >> 8) & 0xFFu, mode = f >> 16;
+  const uint tx = am_user[2].x & 0xFFFFu, ty = am_user[2].x >> 16;
+  const uint64_t src = am_u64(am_user[0].x, am_user[0].y) + uint64_t(id.z) * am_user[2].y;
+  const uint bx = id.x * 4u;
+  uint v = 0u;
+  if (eb >= 4u) {
+    const uint x = bx / eb;
+    v = am_load(src + am_texel_at(mode, lg, x + tx, id.y + ty, pitch, eb) + (bx - x * eb));
+  } else {
+    const uint64_t first = src + am_texel_at(mode, lg, bx + tx, id.y + ty, pitch, eb);
+    if (mode == 0u && bx + 4u <= width && (first & 3u) == 0u) {
+      v = am_load(first);
+    } else {
+      for (uint b = 0u; b < 4u; ++b) {
+        const uint x = (bx + b) / eb;
+        if (x >= width) break;
+        const uint64_t at = src + am_texel_at(mode, lg, x + tx, id.y + ty, pitch, eb) + ((bx + b) - x * eb);
+        v |= ((am_load(at & ~uint64_t(3)) >> (uint(at & 3u) * 8u)) & 0xFFu) << (b * 8u);
+      }
+    }
+  }
+  am_dst.Store(am_user[0].z + id.z * am_user[2].z + id.y * am_user[0].w + bx, v);
+}
+)";
+}
+
+ID3D12PipelineState* upload_texels_pipeline() {
+  static ID3D12PipelineState* const made = []() -> ID3D12PipelineState* {
+    present::HostGpu* gpu = present::host_gpu();
+    ID3D12RootSignature* root = translated_split_root_signature();
+    if (!gpu || !root) return nullptr;
+    const host::CompileResult r = host::compile_hlsl(upload_texels_hlsl(), "am_upload_texels", "cs_6_6");
+    if (!r.ok) {
+      logf("gpu: the texture upload program does not compile: %s", r.messages.substr(0, 300).c_str());
+      return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = root;
+    d.CS = {r.dxil.data(), r.dxil.size()};
+    ID3D12PipelineState* pso = nullptr;
+    if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
+    logf("gpu: textures are uploaded on the GPU");
+    return pso;
+  }();
+  return made;
+}
+
+// AMERICAS_CPU_UPLOADS=1 (diagnosis): textures read and detiled on the CPU, as before.
+bool gpu_uploads_on() {
+  static const bool on = GetEnvironmentVariableA("AMERICAS_CPU_UPLOADS", nullptr, 0) == 0;
+  return on && upload_texels_pipeline();
+}
+
 // The texture watcher's rounds (see Bindings::watch): a texture that changed is checked every
 // round for kLiveRounds rounds after; a new one for kNewRounds (the title often fills it after
 // making its view, which is when it was first uploaded).
 constexpr uint32_t kLiveRounds = 600, kNewRounds = 200;
+
+// What marked a texture for upload: made, a copy or load into its memory on the CPU (title writes
+// we see), a GPU write or page mapping there, a CPU write to its watched memory, a changed checksum
+// at a submission (live), the watcher's changed checksum.
+enum : uint8_t { kWhyMade, kWhyCopy, kWhyGpuWrite, kWhyWatched, kWhyLive, kWhyWatcher, kWhyCount };
+constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load", "GPU write/map", "watched write", "live check", "watcher"};
 
 struct Texture {
   uint64_t address = 0, size = 0;
@@ -133,6 +242,8 @@ struct Texture {
   TextureLayout layout;
   ComPtr<ID3D12Resource> resource;
   bool dirty = true;
+  uint8_t why = 0;               // what last marked it dirty (kWhy*): the upload statistics
+  uint32_t uploads_lately = 0;   // uploads since the last statistics line
   uint64_t checksum = 0;  // of its bytes in title memory when last uploaded
   // Rounds in a row that found it unchanged since it last changed; kLiveRounds and under: live,
   // checked every round.
@@ -277,13 +388,35 @@ struct Bindings {
     return buffer(rounded, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
   }
 
+  // The GPU uploads' staging buffers (video memory the upload program writes), pooled the same way.
+  std::multimap<uint64_t, ComPtr<ID3D12Resource>> staging_pool;
+  uint64_t staging_pool_bytes = 0;
+  ComPtr<ID3D12Resource> staging_buffer(uint64_t size) {
+    uint64_t rounded = uint64_t{64} << 10;
+    while (rounded < size) rounded <<= 1;
+    if (auto it = staging_pool.find(rounded); it != staging_pool.end()) {
+      ComPtr<ID3D12Resource> r = std::move(it->second);
+      staging_pool.erase(it);
+      staging_pool_bytes -= rounded;
+      return r;
+    }
+    return buffer(rounded, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  }
+
   // A retired buffer the GPU is done with: kept for upload_buffer if it is a pooled upload buffer.
   void recycle(ComPtr<ID3D12Resource>& r) {
     if (!r) return;
     const D3D12_RESOURCE_DESC d = r->GetDesc();
     D3D12_HEAP_PROPERTIES hp{};
-    if (FAILED(r->GetHeapProperties(&hp, nullptr)) || hp.Type != D3D12_HEAP_TYPE_UPLOAD) return;
+    if (FAILED(r->GetHeapProperties(&hp, nullptr))) return;
     const uint64_t w = d.Width;
+    if (hp.Type == D3D12_HEAP_TYPE_DEFAULT && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+      if (w < (uint64_t{64} << 10) || (w & (w - 1)) || staging_pool_bytes + w > kUploadPoolBytes) return;
+      staging_pool.emplace(w, std::move(r));
+      staging_pool_bytes += w;
+      return;
+    }
+    if (hp.Type != D3D12_HEAP_TYPE_UPLOAD) return;
     if (w < (uint64_t{64} << 10) || (w & (w - 1)) || upload_pool_bytes + w > kUploadPoolBytes) return;
     upload_pool.emplace(w, std::move(r));
     upload_pool_bytes += w;
@@ -479,9 +612,12 @@ struct Bindings {
     std::vector<UINT> rows;
     std::vector<UINT64> row_bytes;
     bool hash = false;  // not watched: its checksum is taken while it is read
+    bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
   };
 
-  bool begin_upload(Texture& t, Upload& u) {
+  // gpu: its footprints placed in the upkeep's staging buffer from *staging_end on (moved past
+  // them), no upload buffer of its own.
+  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr) {
     t.dirty = false;
     // Watched before it is read: a write from here on is seen.
     static const bool watch = GetEnvironmentVariableA("AMERICAS_NO_WRITE_WATCH", nullptr, 0) == 0;
@@ -498,6 +634,13 @@ struct Bindings {
     u.row_bytes.resize(u.subs);
     UINT64 total = 0;
     const D3D12_RESOURCE_DESC hd = t.resource->GetDesc();
+    if (gpu) {
+      const uint64_t base = align_up(*staging_end, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+      device->GetCopyableFootprints(&hd, 0, u.subs, base, u.fp.data(), u.rows.data(), u.row_bytes.data(), &total);
+      *staging_end = base + total;
+      u.gpu = true;
+      return true;
+    }
     device->GetCopyableFootprints(&hd, 0, u.subs, 0, u.fp.data(), u.rows.data(), u.row_bytes.data(), &total);
     u.up = upload_buffer(total);
     if (!u.up || FAILED(u.up->Map(0, nullptr, reinterpret_cast<void**>(&u.p)))) {
@@ -510,6 +653,7 @@ struct Bindings {
   static void fill_upload(Upload& u) {
     const Texture& t = *u.t;
     if (u.hash) u.t->checksum = checksum_of(t.address, t.size);
+    if (u.gpu) return;
     uint8_t* const p = u.p;
     const auto& fp = u.fp;
     const auto& rows = u.rows;
@@ -582,6 +726,82 @@ struct Bindings {
     retired.push_back({kPending, recording, std::move(u.up), up_bytes});
   }
 
+  // The uploads read on the GPU (Upload::gpu), recorded into the upkeep list: each subresource
+  // detiled into `staging` by the upload program, then the staging buffer copied into the textures.
+  void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging) {
+    ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+    list->SetDescriptorHeaps(2, heaps);
+    D3D12_RESOURCE_BARRIER sb{};
+    sb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    sb.Transition = {staging, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    list->ResourceBarrier(1, &sb);
+    list->SetComputeRootSignature(translated_split_root_signature());
+    list->SetComputeRootUnorderedAccessView(1, table->GetGPUVirtualAddress());
+    list->SetComputeRootUnorderedAccessView(2, staging->GetGPUVirtualAddress());
+    list->SetPipelineState(upload_texels_pipeline());
+    std::vector<D3D12_RESOURCE_BARRIER> to_copy, back;
+    for (const Upload& u : uploads) {
+      if (!u.gpu) continue;
+      const Texture& t = *u.t;
+      const int lg = element_log2(t.layout.element_bytes);
+      const bool detile = t.layout.swizzle_mode == kSw4kS && lg >= 0;
+      for (UINT k = 0; k < u.subs; ++k) {
+        const SubresourceLayout& s = t.layout.subresources[k];
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = u.fp[k];
+        const uint32_t eb = t.layout.element_bytes;
+        uint32_t mode = 0, width = 0, pitch = 0, corner = 0, depth = 1;
+        const uint32_t rows = std::min<uint32_t>(u.rows[k], s.rows);
+        uint32_t element = 1;
+        if (s.in_tail && fp.Footprint.Depth == 1) {
+          mode = detile ? 1 : 2;
+          element = eb;
+          width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
+          pitch = t.layout.block_width;
+          corner = (s.tail_x & 0xFFFF) | (s.tail_y << 16);
+        } else if (detile && fp.Footprint.Depth == 1) {
+          mode = 1;
+          element = eb;
+          width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
+          pitch = s.row_pitch / eb;
+        } else {
+          width = static_cast<uint32_t>(std::min<uint64_t>(u.row_bytes[k], s.row_pitch));
+          pitch = s.row_pitch;
+          depth = fp.Footprint.Depth;
+        }
+        if (!width || !rows) continue;
+        const uint32_t row_dwords = static_cast<uint32_t>((uint64_t{width} * element + 3) / 4);
+        const uint64_t src = t.address + s.offset;
+        const uint32_t user[12] = {static_cast<uint32_t>(src), static_cast<uint32_t>(src >> 32), static_cast<uint32_t>(fp.Offset),
+                                   fp.Footprint.RowPitch, width, rows, element | (static_cast<uint32_t>(std::max(lg, 0)) << 8) | (mode << 16), pitch,
+                                   corner, static_cast<uint32_t>(uint64_t{s.row_pitch} * s.padded_rows),
+                                   u.rows[k] * fp.Footprint.RowPitch, row_dwords};
+        list->SetComputeRoot32BitConstants(0, 12, user, 0);
+        list->Dispatch((row_dwords + 63) / 64, rows, depth);
+      }
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition = {t.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+      to_copy.push_back(b);
+      std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+      back.push_back(b);
+    }
+    sb.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    sb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    to_copy.push_back(sb);
+    list->ResourceBarrier(static_cast<UINT>(to_copy.size()), to_copy.data());
+    for (const Upload& u : uploads) {
+      if (!u.gpu) continue;
+      for (UINT k = 0; k < u.subs; ++k) {
+        D3D12_TEXTURE_COPY_LOCATION dst{u.t->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.SubresourceIndex = k;
+        D3D12_TEXTURE_COPY_LOCATION src{staging, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        src.PlacedFootprint = u.fp[k];
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      }
+    }
+    if (!back.empty()) list->ResourceBarrier(static_cast<UINT>(back.size()), back.data());
+  }
+
   // Fills the uploads, several threads at once (the CPU's other cores were idle while one thread
   // detiled up to 64 MiB a submission, 100-230 ms in the world).
   static void fill_uploads(std::vector<Upload>& uploads) {
@@ -640,6 +860,7 @@ struct Bindings {
           if (t.dirty || t.watched || t.checksum != w.checksum) continue;  // uploaded again meanwhile
           if (w.now != w.checksum) {
             t.dirty = true;
+            t.why = kWhyWatcher;
             t.quiet = 0;
           }
         }
@@ -661,6 +882,7 @@ struct Bindings {
                                      [&](const auto& r) { return r.first < end && first < r.second; })) {
           t.watched = false;
           t.dirty = true;
+          t.why = kWhyWatched;
         }
       }
     }
@@ -668,15 +890,35 @@ struct Bindings {
     // are new (live) at once, and hashing them all at every submission, under the lock, held each
     // submission (and the storage threads' writes, which wait for the lock) for seconds: a frame
     // every 4-6 s with the GPU idle.
+    //
+    // First the hot ones: changed at one of their last kHotChecks checks (a video's planes, a
+    // glyph atlas being filled), every one of them at every submission, up to kHotBytes. Taken
+    // in turn with the rest, a video's frame buffers (9 planes, 36 MiB, in turn with hundreds of
+    // new textures while the world loads) were often seen changed only after the frame drew
+    // them: a buffer showed the frame it held three frames before, the picture stepping back and
+    // forth.
     const size_t n = textures.size();
+    uint64_t hot_budget = kHotBytes;
+    for (Texture& t : textures) {
+      if (t.dirty || t.watched || !t.resource || t.quiet >= kHotChecks || t.size > hot_budget) continue;
+      hot_budget -= t.size;
+      if (checksum_of(t.address, t.size) != t.checksum) {
+        t.dirty = true;
+        t.why = kWhyLive;
+        t.quiet = 0;
+      } else {
+        ++t.quiet;
+      }
+    }
     uint64_t budget = kLiveBytes;
     size_t visited = 0;
     for (; visited < n && budget; ++visited) {
       Texture& t = textures[(live_next + visited) % n];
-      if (t.dirty || t.watched || !t.resource || t.quiet > kLiveRounds) continue;
+      if (t.dirty || t.watched || !t.resource || t.quiet > kLiveRounds || t.quiet < kHotChecks) continue;
       budget -= std::min(t.size, budget);
       if (checksum_of(t.address, t.size) != t.checksum) {
         t.dirty = true;
+        t.why = kWhyLive;
         t.quiet = 0;
       } else {
         ++t.quiet;
@@ -684,8 +926,45 @@ struct Bindings {
     }
     live_next = n ? (live_next + visited) % n : 0;
   }
+  // Uploads by what marked them (kWhy*), logged every 5 s with the textures uploaded most.
+  uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
+  uint64_t why_logged_at = 0;
+  int why_lines = 0;
+  void log_upload_reasons() {
+    const uint64_t now = GetTickCount64();
+    if (!why_logged_at) why_logged_at = now;
+    if (now - why_logged_at < 5000) return;
+    why_logged_at = now;
+    uint64_t total = 0;
+    for (uint64_t n : why_uploads) total += n;
+    if (total && why_lines++ < 40) {
+      std::string line;
+      for (int k = 0; k < kWhyCount; ++k) {
+        if (why_uploads[k]) line += std::string(line.empty() ? "" : ", ") + kWhyNames[k] + " " + std::to_string(why_uploads[k]) + " (" + format_bytes(why_bytes[k]) + ")";
+      }
+      logf("bindings: uploads in 5 s by what marked them: %s; %zu textures", line.c_str(), textures.size());
+      std::vector<const Texture*> most;
+      for (const Texture& t : textures) {
+        if (t.uploads_lately >= 3) most.push_back(&t);
+      }
+      std::sort(most.begin(), most.end(), [](const Texture* a, const Texture* b) { return a->uploads_lately * a->size > b->uploads_lately * b->size; });
+      for (size_t k = 0; k < most.size() && k < 10; ++k) {
+        const Texture& t = *most[k];
+        logf("bindings:   0x%llx %s %llux%llu fmt %u mips %u: %u uploads, last by %s%s", static_cast<unsigned long long>(t.address),
+             format_bytes(t.size).c_str(), static_cast<unsigned long long>(t.desc.Width), static_cast<unsigned long long>(t.desc.Height),
+             static_cast<unsigned>(t.desc.Format), static_cast<unsigned>(t.desc.MipLevels), t.uploads_lately, kWhyNames[t.why],
+             t.watched ? ", watched" : "");
+      }
+    }
+    for (Texture& t : textures) t.uploads_lately = 0;
+    std::fill(std::begin(why_uploads), std::end(why_uploads), 0);
+    std::fill(std::begin(why_bytes), std::end(why_bytes), 0);
+  }
   static constexpr uint64_t kLiveBytes = uint64_t{32} << 20;
+  static constexpr uint32_t kHotChecks = 8;
+  static constexpr uint64_t kHotBytes = uint64_t{128} << 20;
   static constexpr uint64_t kUploadPerSubmission = uint64_t{64} << 20;
+  static constexpr uint64_t kGpuUploadPerSubmission = uint64_t{256} << 20;
   size_t live_next = 0;
 
   // The uploads' own lists, run ahead of the title's in the same submission; each reused once
@@ -810,25 +1089,45 @@ struct Bindings {
     size_t deferred = 0;
     // And at most kUploadPerSubmission of them in one upkeep: each is read and detiled on the CPU
     // under the lock, and the submission waits for it.
-    uint64_t this_upkeep = 0;
+    // On the GPU (gpu_uploads_on) the CPU only takes checksums: kGpuUploadPerSubmission.
+    uint64_t this_upkeep = 0, staging_end = 0;
     size_t uploaded = 0;
     std::vector<Upload> uploads;
+    const bool on_gpu = gpu_uploads_on() && table;
+    const uint64_t per_upkeep = on_gpu ? kGpuUploadPerSubmission : kUploadPerSubmission;
     for (Texture& tex : textures) {
       if (!tex.dirty || !tex.resource) continue;
-      if (in_flight >= budget || this_upkeep >= kUploadPerSubmission) {
+      if (in_flight >= budget || this_upkeep >= per_upkeep) {
         ++deferred;
         continue;
       }
       Upload& up = uploads.emplace_back();
-      if (!begin_upload(tex, up)) {
+      const uint64_t staging_before = staging_end;
+      if (!begin_upload(tex, up, on_gpu && gpu_sees(tex.address, tex.size), &staging_end)) {
         uploads.pop_back();
         continue;
       }
       this_upkeep += tex.size;
-      in_flight += up.up->GetDesc().Width;
+      in_flight += up.gpu ? staging_end - staging_before : up.up->GetDesc().Width;
       ++uploaded;
+      why_uploads[tex.why] += 1;
+      why_bytes[tex.why] += tex.size;
+      ++tex.uploads_lately;
     }
+    log_upload_reasons();
     fill_uploads(uploads);
+    if (staging_end) {
+      ComPtr<ID3D12Resource> staging = staging_buffer(staging_end);
+      if (staging) {
+        record_gpu_uploads(list, uploads, staging.Get());
+        const uint64_t bytes = staging->GetDesc().Width;
+        retired.push_back({kPending, recording, std::move(staging), bytes});
+      } else {
+        for (Upload& each : uploads) {
+          if (each.gpu) each.t->dirty = true;  // tried again at the next upkeep
+        }
+      }
+    }
     for (Upload& each : uploads) end_upload(list, each);
     if (traced) QueryPerformanceCounter(&t[5]);
     if (deferred) {
@@ -881,6 +1180,7 @@ struct Bindings {
         if (it->first >= w.end + largest) break;
         if (t.address < w.end && w.address < t.address + t.size) {
           t.dirty = true;
+          t.why = w.live ? kWhyGpuWrite : kWhyCopy;
           if (w.live) t.quiet = 0;
         }
       }

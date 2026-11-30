@@ -140,6 +140,10 @@ bool list_work_closed(const ListWork& w);
 size_t submit_list_work_parts(const std::shared_ptr<ListWork>& w);
 // Parts submit_list_work_parts finds ready on this thread are gathered from begin_part_batch on
 // and go to the host GPU together at flush_part_batch (end_part_batch flushes and stops).
+// Work not done, by reason: counted and logged with the frame summaries (list.cpp).
+void note_skip(const char* what);
+std::string skip_counts();
+
 void begin_part_batch();
 void flush_part_batch();
 void end_part_batch();

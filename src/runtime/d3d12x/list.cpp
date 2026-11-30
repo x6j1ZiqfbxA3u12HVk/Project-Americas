@@ -483,6 +483,30 @@ bool track(HostList& h, const Recording& r, const Command& c) {
 }
 
 std::atomic<uint64_t> g_draws_run{0}, g_draws_skipped{0}, g_dispatches_run{0}, g_dispatches_skipped{0};
+
+}  // namespace
+
+// Work not done, by reason (note_skip): logged with each frame summary, so a run says what it
+// skipped and how often (what to fix next).
+std::mutex g_skips_lock;
+std::map<std::string, uint64_t> g_skips;
+
+void note_skip(const char* what) {
+  std::lock_guard g(g_skips_lock);
+  ++g_skips[what];
+}
+
+std::string skip_counts() {
+  std::lock_guard g(g_skips_lock);
+  std::vector<std::pair<uint64_t, std::string>> by_count;
+  for (const auto& [what, n] : g_skips) by_count.emplace_back(n, what);
+  std::sort(by_count.rbegin(), by_count.rend());
+  std::string text;
+  for (const auto& [n, what] : by_count) text += (text.empty() ? "" : "; ") + what + " " + std::to_string(n);
+  return text.empty() ? "none" : text;
+}
+
+namespace {
 constexpr uint64_t kRectListTopology = 17;
 
 void note_unreachable_buffer() {
@@ -709,6 +733,7 @@ void split_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const HostSpli
   }
   if (!scratch || !root) {
     ++g_dispatches_skipped;
+    note_skip(bytes > cap ? "dispatch: split program's scratch over the cap" : "dispatch: split program without scratch");
     return;
   }
   // Its readback slot (above): earlier slots read, this one's start timestamp.
@@ -823,6 +848,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
   if (no_compute) {
     ++g_dispatches_skipped;
+    note_skip("dispatch: AMERICAS_NO_COMPUTE");
     return;
   }
   // AMERICAS_SKIP_PROGRAMS=<marker prefix>,... (diagnosis): dispatches of those programs are
@@ -845,6 +871,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     for (const std::string& s : skip_programs) {
       if (marker.compare(0, s.size(), s) != 0) continue;
       ++g_dispatches_skipped;
+      note_skip("dispatch: AMERICAS_SKIP_PROGRAMS");
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: a dispatch of %s skipped (AMERICAS_SKIP_PROGRAMS)", marker.c_str());
       return;
@@ -869,6 +896,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   const RootSignatureDesc* rs = root_signature_desc(h.compute_root_signature ? h.compute_root_signature : rs_object);
   if (!pso || !rs) {
     ++g_dispatches_skipped;
+    note_skip(!pso ? "dispatch: no host pipeline (not made yet, or failed)" : "dispatch: no root signature");
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 12) {
       logf("gpu: a dispatch waits: %s (%s)", describe_pipeline(h.pipeline).c_str(),
@@ -879,6 +907,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
   if (!table) {
     ++g_dispatches_skipped;
+    note_skip("dispatch: no binding table");
     return;
   }
   if (h.dispatched.size() < 64) {
@@ -926,6 +955,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       static const bool builder = GetEnvironmentVariableA("AMERICAS_BVH_BUILDER", nullptr, 0) != 0;
       if (!builder) {
         ++g_dispatches_skipped;
+        note_skip("dispatch: ray-tracing structure builder (off)");
         static std::atomic<int> told{0};
         if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
           logf("gpu: a dispatch of the structure builder's %s skipped (AMERICAS_BVH_BUILDER=1 runs it)",
@@ -1002,6 +1032,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   if (indirect) {
     if (split) {
       ++g_dispatches_skipped;
+      note_skip("dispatch: indirect dispatch of a program run in parts");
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: an indirect dispatch of a program run in parts: skipped");
       return;
@@ -1044,6 +1075,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     }
     if (too_large) {
       ++g_dispatches_skipped;
+      note_skip("dispatch: over 65,535 groups a dimension");
       return;
     }
   }
@@ -1168,12 +1200,14 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object);
   if (!pso || !rs) {
     ++g_draws_skipped;
+    note_skip(!pso ? "draw: no host pipeline (not made yet, failed, or the compiler crashed on it)" : "draw: no root signature");
     return;
   }
   if (!h.bound || h.mesh_bound) {
     const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
     if (!table) {
       ++g_draws_skipped;
+      note_skip("draw: no binding table");
       return;
     }
     list->SetGraphicsRootSignature(translated_graphics_root_signature());
@@ -1221,12 +1255,15 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   ID3D12RootSignature* root = translated_mesh_root_signature();
   if (!pso || !rs || !root || !pipeline_is_mesh(h.pipeline) || FAILED(list->QueryInterface(IID_PPV_ARGS(&list6)))) {
     ++g_draws_skipped;
+    note_skip(!pso ? "mesh draw: no host pipeline (not made yet, failed, or the compiler crashed on it)"
+                   : "mesh draw: no root signature or not a mesh pipeline");
     return;
   }
   if (!h.bound || !h.mesh_bound) {
     const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
     if (!table) {
       ++g_draws_skipped;
+      note_skip("draw: no binding table");
       return;
     }
     list->SetGraphicsRootSignature(root);
@@ -1256,6 +1293,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   const uint64_t groups = std::max<uint64_t>(c.a[0], 1) * std::max<uint64_t>(c.a[1], 1) * std::max<uint64_t>(c.a[2], 1);
   if (c.a[0] == 0 || groups > 65535) {  // nothing to draw, or past the host's limit for one dimension
     ++g_draws_skipped;
+    if (c.a[0]) note_skip("mesh draw: over 65,535 groups");
     return;
   }
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
@@ -1621,7 +1659,16 @@ bool texel_copy_ok(const TexelCopy& t, uint64_t* bytes) {
   if (t.element_bytes != 4 && t.element_bytes != 8 && t.element_bytes != 16) return false;
   if (!t.source || !t.width || !t.rows || !t.depth || t.row_pitch > UINT32_MAX || t.slice_pitch > UINT32_MAX) return false;
   *bytes = (uint64_t{t.depth} - 1) * t.slice_pitch + (uint64_t{t.rows} - 1) * t.row_pitch + uint64_t{t.width} * t.element_bytes;
-  if (!gpu_reaches(t.to, *bytes)) return copy_left("the GPU does not see the texture it copies into", t.to), false;
+  // Into pages the GPU does not see (a tiled texture's unmapped tiles), the copy's writes are
+  // dropped, as the console drops writes to unmapped tiles; the CPU cannot do it instead (its
+  // source is a texture the GPU writes). Before, the whole copy was left undone.
+  if (!gpu_reaches(t.to, *bytes)) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: a texel copy into a texture the GPU sees only in part (0x%llx, %llu bytes): its writes there are dropped",
+           static_cast<unsigned long long>(t.to), static_cast<unsigned long long>(*bytes));
+    }
+  }
   return copy_texels_pipeline() && translated_split_root_signature();
 }
 
@@ -1886,6 +1933,7 @@ int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64
 void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
   const auto skip = [](const char* why) {
     ++g_indirect_skipped;
+    note_skip("ExecuteIndirect not run (see its log line)");
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 16) logf("gpu: an ExecuteIndirect not run: %s", why);
   };
@@ -2002,7 +2050,7 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   std::swap(to_args.Transition.StateBefore, to_args.Transition.StateAfter);
   list->ResourceBarrier(1, &to_args);
   if (g_draws_run.load() + g_dispatches_run.load() != before) ++g_indirect_run;
-  else ++g_indirect_skipped;  // its pipeline is not there yet (counted with the draws)
+  else ++g_indirect_skipped;  // its pipeline is not there yet (counted with the draws and dispatches)
 }
 
 // The host call for a command, made as the title makes the console one.
@@ -2903,7 +2951,38 @@ FrameLog& frame_log() {
   return *f;
 }
 
-bool summarized(uint64_t frame) { return frame <= 3 || frame % 300 == 0; }
+}  // namespace
+extern std::atomic<uint64_t> g_trace_from;
+namespace {
+
+// The first traced frame (AMERICAS_TRACE_FRAMES): a world frame, described in full.
+bool traced_summary(uint64_t frame) { return frame == g_trace_from.load(std::memory_order_relaxed); }
+bool summarized(uint64_t frame) { return frame <= 3 || frame % 300 == 0 || traced_summary(frame); }
+
+// The render targets a SetRenderTargets binds: size, format and the resource (to follow a target
+// from the pass that draws it to the ones that read it).
+std::string describe_targets(const Recording& r, const Command& c) {
+  const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(c.a[0]), 8);
+  const bool range = (c.a[2] & 0xFF) != 0;
+  const size_t given = range ? (count ? 1 : 0) : count;
+  if (given * 8 > c.data_size) return " targets(?)";
+  const uint64_t* handles = reinterpret_cast<const uint64_t*>(r.data.data() + c.data_at);
+  std::string text = " targets(";
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t console = range ? handles[0] + uint64_t{i} * descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) : handles[i];
+    ViewInfo v;
+    D3D12_RESOURCE_DESC d{};
+    char one[96];
+    if (read_view(console, v) && resource_memory(reinterpret_cast<const void*>(v.resource), &d, nullptr)) {
+      std::snprintf(one, sizeof one, "%s%llux%u f%u #%04llx", i ? " " : "", static_cast<unsigned long long>(d.Width), d.Height,
+                    v.format ? v.format : d.Format, static_cast<unsigned long long>((static_cast<uint64_t>(v.resource) >> 4) & 0xFFFF));
+    } else {
+      std::snprintf(one, sizeof one, "%s?", i ? " " : "");
+    }
+    text += one;
+  }
+  return text + ")";
+}
 
 std::string describe_clear(const Recording& r, const Command& c) {
   float color[4] = {};
@@ -3303,9 +3382,16 @@ void frame_record(const Recording& rec) {
   std::lock_guard g(f.lock);
   ++f.lists;
   f.commands += static_cast<uint32_t>(r->commands.size());
-  const bool describe = summarized(f.frame + 1) && f.clears.size() + f.pipelines.size() < 4000;
+  const bool world = traced_summary(f.frame + 1);
+  const bool describe = summarized(f.frame + 1) && f.clears.size() + f.pipelines.size() < (world ? 200000u : 4000u);
+  if (describe && world) f.pipelines += " | list";
   for (const Command& c : r->commands) {
     if (c.op < kMaxSlots) ++f.counts[c.op];
+    if (describe && world && c.op == kSetRenderTargets) f.pipelines += describe_targets(*r, c);
+    if (describe && world && c.op == kDispatch) {
+      f.pipelines += " dispatch(" + std::to_string(c.a[0] & 0xFFFFFFFF) + "," + std::to_string(c.a[1] & 0xFFFFFFFF) + "," +
+                     std::to_string(c.a[2] & 0xFFFFFFFF) + ")";
+    }
     if (describe && c.op == kClearRenderTargetView) f.clears += describe_clear(*r, c);
     if (describe && c.op == kSetPipelineState) f.pipelines += " [" + describe_pipeline(reinterpret_cast<const void*>(c.a[0])) + "]";
     if (describe && (c.op == kDrawInstanced || c.op == kDrawIndexedInstanced)) {
@@ -3565,6 +3651,7 @@ void frame_present() {
          static_cast<unsigned long long>(g_gpu_copies.load() + g_texel_copies.load()),
          static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
          static_cast<unsigned long long>(g_clears_skipped.load()));
+    logf("frame %llu: skipped so far: %s", static_cast<unsigned long long>(f.frame), skip_counts().c_str());
     if (!f.clears.empty()) logf("frame %llu: render-target clears:%s", static_cast<unsigned long long>(f.frame), f.clears.c_str());
     if (!f.pipelines.empty()) logf("frame %llu: pipelines and draws:%s", static_cast<unsigned long long>(f.frame), f.pipelines.c_str());
   }

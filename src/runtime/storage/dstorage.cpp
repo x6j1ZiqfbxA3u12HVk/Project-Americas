@@ -365,11 +365,12 @@ HRESULT execute(const Request& r) {
     if (!guarded_copy(numbers.data(), r.destination, pages * sizeof(uint64_t))) return E_INVALIDARG;
     // A page list still holding 0 (no page) is filled later by the title, possibly by GPU work
     // behind us (octa_imposters.ttpf's page lists sit in GPU-visible memory): read it again for
-    // up to 2 s before giving up.
+    // up to 20 s before giving up. (2 s was too short while the world loads at a frame or two a
+    // second: props' page lists were filled after the requests had failed.)
     if (std::find(numbers.begin(), numbers.end(), uint64_t{0}) != numbers.end()) {
       const ULONGLONG start = GetTickCount64();
       bool filled = false;
-      while (!filled && GetTickCount64() - start < 2000) {
+      while (!filled && GetTickCount64() - start < 20000) {
         Sleep(5);
         if (!guarded_copy(numbers.data(), r.destination, pages * sizeof(uint64_t))) return E_INVALIDARG;
         filled = std::find(numbers.begin(), numbers.end(), uint64_t{0}) == numbers.end();

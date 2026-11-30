@@ -3238,3 +3238,61 @@ the present's forced run takes 350-470 ms; most upkeeps' uploads of 64 MiB now t
 few still 100-170 ms (and one table upload 118 ms). Capture `logs\run-1130-0823-script-9.bmp`:
 credits over black. GPU time is ~10 % of wall time: the remaining cost is CPU work on the
 submission path (uploads, page faults reading title memory) and the queues' serial waits.
+
+## 2026-11-30 afternoon: texture uploads on the GPU, skips counted, compiler crashes bisected
+
+The user was at the PC (runs started with their OK). New standing rule: **between runs, fix what
+the last run skipped or failed** (pipelines not made, draws/dispatches/copies/indirect calls
+skipped, storage requests failed); a guard that keeps the run alive is not the fix.
+
+**Done (commits after this section):**
+* **Texture uploads run on the GPU** (bindings.cpp `upload_texels_pipeline`, `record_gpu_uploads`):
+  a compute program reads each subresource from title memory through the page table, detiles
+  SW_4KB_S / mip-tail blocks / linear rows into a staging buffer (video memory, pooled), which is
+  copied into the texture. The CPU only takes checksums. Up to 256 MiB a submission (was 64 MiB
+  on the CPU path, 40-170 ms each). `AMERICAS_CPU_UPLOADS=1` keeps the old path.
+* **Why textures are uploaded again** is logged every 5 s (`bindings: uploads in 5 s by what
+  marked them`, with the textures uploaded most). Run 1555: in the loading screen the 9 planes
+  of the loading video (R8, 3840x2160 and 1920x1080 at 0xbcc490000-0xbcf090000) are ~all of it
+  (live check, ~5 uploads/s each); while the world loads, page mappings (GPU write/map) dominate,
+  0.5-1.3 GiB per 5 s.
+* Result of run 1555 (`logs\run-1130-1555-gpu-uploads.txt`, captures script-13/14): the world
+  ran at **~0.8-3 frames a second** (was ~1), and the captures show the intro's illustrated art
+  (a car, a watchtower) with the credits: no longer black. The text has faults: pink streaks
+  through the names, script-font headings missing letters (likely the glyph copies below).
+* **Skips counted by reason** (`note_skip`, list.cpp; `frame N: skipped so far:` with each frame
+  summary). Run 1555's totals before the counters: dispatches skipped 122,032 of ~580,000
+  (probably mostly the ray-tracing structure builder, off), draws waiting for shaders 3,308,
+  ExecuteIndirect not run 1,826, copies not done 1,432.
+* The first traced world frame (`AMERICAS_TRACE_FRAMES=auto`) is now summarized in full: each
+  list's render targets (size, format, resource), draws and dispatches, for the black-scene work.
+* Storage requests whose page list still holds page 0 wait up to 20 s (was 2 s; four props
+  requests failed after 2 s while others were filled after ~160 ms).
+* Texel copies (a texture the GPU writes into title memory) into a texture the GPU sees only in
+  part now run (writes to unmapped pages dropped, as the console does) instead of being left
+  undone (7 such copies into BC3 textures at 0xc6309xxxx: likely the credits' glyphs).
+
+**AMD's compiler crashes (prebuild-skip.txt), bisected** (scratchpad tools: `crashtest.ps1`
+rebuilds one pipeline in `americas --prebuild graphics` with one program's DXIL replaced;
+`bisect.py` cuts the program's body):
+* **Lanes-as-threads pixel programs:** `IsHelperLane()` (the initial EXEC) together with
+  WaveReadLaneAt crashes amdxc64. Fixed in the translator: a pixel program's helper lanes are
+  told by `SV_Coverage == 0` instead (translate.cpp `initial_exec`). Fixes graphics 8789/7e86,
+  mesh 6f86/9299, mesh c031/9299 (removed from the skip list; their pixel programs' DXIL removed
+  so the service compiles them again first). The shader service sees every other lanes-form
+  pixel program as "from an older translation" and compiles it again when idle.
+* **Wave's-masks pixel programs** (6343, 2f9d, 8e87, c69b, e087; with mesh programs 085a, cf1d,
+  066e, c031; 6 pipelines still on the skip list): they crash with every wave operation, the
+  derivatives, `discard` and the loops' attributes taken out, so no single construct of those
+  is the trigger. The bisection ends inside the scalarization loops (readfirstlane, then the
+  lanes holding that value, a descriptor loaded and sampled, those lanes dropped from EXEC,
+  again), nested up to ~15 deep in these programs. The translator takes the masks form when a
+  register holds a lane mask on one path and a number on another (translate.cpp `mask_kinds`,
+  `MaskStep::conflict`): those loops are where that happens. **The fix to make:** lanes as threads
+  for such programs (a waterfall loop is a loop over the lane's own value, no EXEC arithmetic),
+  which removes the masks form these crash in. Until then they stay skipped.
+* **Shader service during tests:** a game run now starts the service in `demand` mode (only what
+  the game asks for). The rest (the game's other programs, and the lanes-form pixel programs
+  the coverage change made "from an older translation", ~5,300) is compiled by a service started
+  by hand between test runs: `tools\start-shader-service.ps1` (user's wish: no bulk recompiles
+  next to a run being tested).

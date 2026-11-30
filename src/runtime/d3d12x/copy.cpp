@@ -75,8 +75,9 @@ bool move_bytes(uint64_t to, uint64_t from, uint64_t size) {
   return done == size;
 }
 
-void skipped(const char* why) {
+void skipped(const char* why, const char* kind = nullptr) {
   ++g_copies_skipped;
+  note_skip(kind ? kind : why);
   static std::atomic<int> told{0};
   if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
     if (g_last_failed_from || g_last_failed_to) {
@@ -230,7 +231,8 @@ void copy_texture_region(const Command& c, const Recording& r) {
                   static_cast<unsigned long long>(sdesc.Width), sdesc.Height, sdesc.Format, src.SubresourceIndex, w * et, h * et, x0 * et,
                   y0 * et, !dst_texture ? "a footprint" : gpu_written(sd.base) ? "a texture the GPU writes" : "a texture",
                   static_cast<unsigned long long>(dst_desc ? ddesc.Width : 0), dst_desc ? ddesc.Height : 0, dst_desc ? ddesc.Format : 0);
-    return skipped(what);
+    return skipped(what, !dst_texture ? "copy: texture the GPU writes to a footprint, on the CPU"
+                                      : "copy: texture the GPU writes to a texture, on the CPU");
   }
   for (uint32_t z = 0; z < d; ++z) {
     for (uint32_t y = 0; y < h; ++y) {
@@ -293,7 +295,18 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   const bool dst_texture = dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   if (dst_texture) {
     if (!texture_surface(dst.pResource, dst.SubresourceIndex, sd, ld)) return no("its destination cannot be laid out");
-    if (ld.element_bytes != ls.element_bytes) return no("elements of different sizes");
+    if (ld.element_bytes != ls.element_bytes) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        D3D12_RESOURCE_DESC a{}, b{};
+        resource_memory(src.pResource, &a, nullptr);
+        resource_memory(dst.pResource, &b, nullptr);
+        logf("gpu: a texel copy between element sizes: %llux%u format %u (%u bytes, %u texels a side) to %llux%u format %u (%u bytes, %u)",
+             static_cast<unsigned long long>(a.Width), a.Height, a.Format, ls.element_bytes, ls.element_texels,
+             static_cast<unsigned long long>(b.Width), b.Height, b.Format, ld.element_bytes, ld.element_texels);
+      }
+      return no("elements of different sizes");
+    }
     D3D12_RESOURCE_DESC ddesc{};
     uint64_t daddress = 0;
     if (!resource_memory(dst.pResource, &ddesc, &daddress) || gpu_written(daddress)) return no("into a texture the GPU writes");

@@ -3708,10 +3708,13 @@ std::string lane_macros(bool wave64, bool lane) {
 }
 
 // EXEC when the program starts: every lane the host runs (its threads are the console's lanes);
-// a pixel shader's helper lanes start off, as the console's do (s_wqm turns them on).
+// a pixel shader's helper lanes start off, as the console's do (s_wqm turns them on). A helper
+// lane is told by its coverage (0 for helpers: SV_Coverage in AmIn), not by IsHelperLane:
+// IsHelperLane next to WaveReadLaneAt crashed AMD's compiler (amdxc64) on whole pipelines
+// (graphics 8789/7e86, mesh 6f86/9299 and c031/9299; bisected: the coverage form builds).
 std::string initial_exec(bool wave64, bool lane, bool ps) {
   if (lane) {
-    const std::string x = ps ? "0u - uint(!IsHelperLane())" : "0xFFFFFFFFu";
+    const std::string x = ps ? "0u - uint(am_in.am_cov != 0u)" : "0xFFFFFFFFu";
     return "  s[126] = " + x + ";" + (wave64 ? " s[127] = s[126];" : "") + "\n";
   }
   return std::string("  { uint4 b = WaveActiveBallot(true); s[126] = b.x; s[127] = ") + (wave64 ? "b.y" : "0u") + "; }\n";
@@ -4084,6 +4087,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   }
   // Last, so the attributes keep their registers.
   if (!vs && !c.per_vertex_attrs.empty()) h += "  float3 am_bary_in : SV_Barycentrics;\n";
+  if (!vs && c.lane) h += "  uint am_cov : SV_Coverage;\n";  // initial_exec: helper lanes have none
   h += "};\n";
   if (!vs && narrow_inputs) {
     // Narrow inputs as float4s (the rest 0).
