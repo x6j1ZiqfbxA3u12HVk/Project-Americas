@@ -3355,3 +3355,47 @@ Per the user's rule, stop it during measured runs and restart it when not testin
 (world-frame descriptions), `run-1130-1733-indirect.txt`, `run-1130-1739-targets.txt`,
 `run-1130-1744-depth.txt` (G-buffer and depth empty; shadow maps nearly empty). Commits today:
 54a4527, 7eb0094, 8103d6a and the one with this section.
+
+## READ THIS FIRST: 2026-11-30, ~18:50 — mesh programs had their root parameters 8 SGPRs too low
+
+User away (heavy runs OK). Commit 656737f.
+
+* **Measured where the world's geometry goes** (`tools\game-run-world-stats.cmd`:
+  `AMERICAS_PIPELINE_STATS=1` + target dumps + indirect trace + frame trace; `stats:` lines in
+  run.log per host list of the summarized world frame). Run 1818 (before the fix): every mesh list
+  sent all its primitives to the clipper and **none came out** (e.g. 204,544 in, 0 out); the
+  vertex-shader lists too (441,706 in, 0 out). Only full-screen passes shaded pixels.
+* **Cause found for the mesh lists:** a mesh program is a merged stage: eight system SGPRs, then
+  the console's own eight user SGPRs, then the root parameters. Its graphics metadata (per stage,
+  32-byte records from +0x10, tag 0x41: byte 5 root type, 20 dwords, 21 user dword, 22 root
+  parameter) names user dwords 9, 11, 13 for the world's mesh programs, and their code reads
+  s17 (table), s19-s20 (root view), s21-s24 (constants): **s(N + 8)**. `user_data_sgprs` placed
+  mesh parameters from s8. Now from s16 (`kMeshUserDataFirst`; test `d3d12x_user_data_placement`).
+  Vertex and pixel programs were checked the same way (three pipelines): their parameters are at
+  s8 on, as before. Pipelines' saved bundles (`cache\shaders\runtime\<blocks hash>.cpipe`) hold
+  that metadata; a parser is easy (16-byte block headers: address, size, kind 1 = program).
+* **Result (run 1831, `logs\run-1130-1831-mesh-userdata.txt`):** mesh lists now pass primitives
+  (9.7 M in, 103,544 out; "in" counts the unused slots of SetMeshOutputCounts(maxima)), 9 mesh
+  lists shade 3.46 M pixels. **The main depth (2560x1440 D32S8) and the G-buffer targets are
+  still empty.** Vertex lists: 8.9 M in, 1.17 M out, 467 M pixels (not into the G-buffer either).
+* Checked and ruled out on the way: per-primitive mesh outputs (none in a sample of 11 mesh
+  programs), the primitive export (9-bit indices, bit 31 culls: as the reference does), v5 and
+  s3 (same as the reference), vertex programs' s_swappc return address (not used for data; their
+  V# comes from s[8:9] with a zero high half; the game's shader-visible heap is at 0x380f0000,
+  below 4 GiB, as the programs need).
+* **The shader service was stopped at 18:18** for the runs (it had ~7,700 programs to go in
+  everything mode). Restart it when not testing: `tools\start-shader-service.ps1`. A graphics
+  prebuild on 2 threads was run (5,042 pipelines built or found; 5 new mesh compiler crashes,
+  listed in `cache\d3d12\compiler-crashes.txt`).
+
+**Next steps:**
+1. Why the mesh lists' pixels (and the vertex lists') do not reach the depth / G-buffer targets:
+   depth state (reversed Z: cleared to 0, so the test must be GREATER; check our depth func,
+   depth bounds (`OMSetDepthBoundsX`, 105 a frame), the stencil), render-target write masks,
+   and whether the targets we dump are the ones those lists bind (the frame summary lists each
+   list's targets; match the `stats:` list pointers to them). Pipeline statistics can also count
+   per draw if needed.
+2. The vertex lists that still clip everything (run 1818 list 39: 476 K vertices, 0 out): find
+   which program and read its position math as above.
+3. The masks-form mesh programs AMD's compiler crashes on (085a, cf1d, 066e: `masks because of
+   s_and_b32` reading s3 near byte 0x1b70; the mask comes in on another path).
