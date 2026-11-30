@@ -190,7 +190,7 @@ memory/driver resources once the world's mesh work starts.
 program `18af80d536edfe03` (265x1x1). So it is not the mesh programs alone: since the lazy-pool data
 became visible to the GPU, world work of several kinds faults at addresses no buffer of ours covers.
 
-**Found after that (b16 commit, gpu_memory.cpp `gpu_maps`):** the video fix (bde0b30) made
+**Found after that (gpu_memory.cpp `gpu_maps`):** the video fix (bde0b30) made
 `gpu_sees()` answer no for lazy-pool copies, and the copy path (`gpu_reaches`, list.cpp) used it too:
 console copies out of lazy pages then ran **on the CPU from stale title memory**, putting old bytes
 over what GPU work had written (culling counts, indirect arguments: the kind of garbage that sends
