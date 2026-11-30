@@ -2,8 +2,16 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstdarg>
 #include <cstdio>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
 
 #include "runtime/script.h"
 
@@ -12,6 +20,66 @@ namespace {
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 HANDLE g_file = INVALID_HANDLE_VALUE;
+
+// The console gets the lines from a thread of its own: a console that stops taking output (a
+// window paused or busy) blocked the writer while it held the log's lock, and with it every
+// thread that logs, the title's included: a game run froze in the menus so, its watchdog too.
+// Lines wait in a queue of at most kConsoleBacklog; past it the oldest are dropped (counted).
+// The log file is written in order as before.
+constexpr size_t kConsoleBacklog = 20000;
+struct ConsoleOut {
+  std::mutex lock;
+  std::condition_variable ready;
+  std::deque<std::string> lines;
+  uint64_t dropped = 0;
+  uint64_t unwritten = 0;  // queued or being written
+};
+
+uint64_t lines_in(const std::string& text) {
+  uint64_t n = 0;
+  for (const char c : text) n += c == '\n';
+  return n;
+}
+
+ConsoleOut& console_out() {
+  static ConsoleOut* const c = [] {
+    auto* out = new ConsoleOut;
+    std::thread([out] {
+      for (;;) {
+        std::string text;
+        uint64_t dropped = 0;
+        {
+          std::unique_lock g(out->lock);
+          out->ready.wait(g, [out] { return !out->lines.empty(); });
+          // (the exit wait shares the condition: notify_all wakes it)
+          while (!out->lines.empty() && text.size() < (64u << 10)) {
+            text += out->lines.front();
+            out->lines.pop_front();
+          }
+          dropped = out->dropped;
+          out->dropped = 0;
+        }
+        if (dropped) {
+          const std::string note = "(log: " + std::to_string(dropped) + " lines not shown here: the console fell behind; the log file has them)\n";
+          std::fwrite(note.data(), 1, note.size(), stderr);
+        }
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        std::fflush(stderr);
+        std::lock_guard g(out->lock);
+        out->unwritten -= std::min(out->unwritten, lines_in(text));
+        out->ready.notify_all();
+      }
+    }).detach();
+    // At exit the last lines still reach the console (a second at most: it may be stuck).
+    std::atexit([] {
+      ConsoleOut& o = console_out();
+      std::unique_lock g(o.lock);
+      o.ready.wait_for(g, std::chrono::seconds(1), [&o] { return o.unwritten == 0; });
+    });
+    return out;
+  }();
+  return *c;
+}
 
 }  // namespace
 
@@ -29,11 +97,21 @@ void log_line(const std::string& line) {
   script_on_log(line);  // a scripted step may wait for it
   const std::string text = line + "\n";
   AcquireSRWLockExclusive(&g_lock);
-  std::fwrite(text.data(), 1, text.size(), stderr);
-  std::fflush(stderr);
   if (g_file != INVALID_HANDLE_VALUE) {
     DWORD written = 0;
     WriteFile(g_file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+  }
+  {
+    ConsoleOut& out = console_out();
+    std::lock_guard g(out.lock);
+    out.lines.push_back(text);
+    ++out.unwritten;
+    if (out.lines.size() > kConsoleBacklog) {
+      out.lines.pop_front();
+      ++out.dropped;
+      --out.unwritten;
+    }
+    out.ready.notify_all();
   }
   ReleaseSRWLockExclusive(&g_lock);
 }
