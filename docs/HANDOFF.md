@@ -190,21 +190,30 @@ memory/driver resources once the world's mesh work starts.
 program `18af80d536edfe03` (265x1x1). So it is not the mesh programs alone: since the lazy-pool data
 became visible to the GPU, world work of several kinds faults at addresses no buffer of ours covers.
 
+**Found after that (b16 commit, gpu_memory.cpp `gpu_maps`):** the video fix (bde0b30) made
+`gpu_sees()` answer no for lazy-pool copies, and the copy path (`gpu_reaches`, list.cpp) used it too:
+console copies out of lazy pages then ran **on the CPU from stale title memory**, putting old bytes
+over what GPU work had written (culling counts, indirect arguments: the kind of garbage that sends
+programs to random addresses). Copies now ask `gpu_maps()` (lazy copies count) and run on the GPU;
+texture uploads still ask `gpu_sees()`. Runs 2330 and 2333 after it (`logs\run-1130-2330-*`,
+`-2333-reset-debug-layer.txt`) still lost the device during the load, but as **`0x887a0007` (device
+reset) with no list of ours in flight and no debug-layer error at all**: the GPU was reset from
+outside our work (another program's GPU work timing out: a browser video was playing; our video
+memory use, 11-14 GiB, crowds the card). Runs ended `0x887a0006` (page faults) before the fix.
+
 **Next steps, in order:**
-1. **Find what makes the GPU leave valid memory now that the lazy data is visible.** Candidates:
-   (a) the copies hold wrong data (a page uploaded into the wrong place, or stale: the game's own CPU
-   writes to those pages are not seen), so programs read garbage indices or addresses; (b) programs
-   that take descriptor indices from that data and index `ResourceDescriptorHeap` with them (a heap
-   index past the heap reads a garbage descriptor: a fault at a random address). Steps: GPU-based
-   validation on the compute program (`-Set AMERICAS_D3D12_GBV=18af80d536edfe03`: compute is matched
-   by marker prefix and works at speed); read its translation (`am-shaders translate <marker>`) for
-   heap indexing; compare a few lazy pages' copy with title memory (a check pass on the CPU: read
-   back one chunk's copy and compare with its mirror view). Rule 3: the reference keeps its copies
-   current by guarding physical-page views read-only; we do not yet.
-2. When the world draws: `-Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1` shows primitives
-   and pixels in the G-buffer; then the gaps of the copies (the game's own CPU writes into lazy views
-   that are not texture memory are not seen: the reference guards physical-page views read-only).
-3. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
+1. **Run again with nothing else using the GPU** (no browser video): `-Set
+   AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1`. If the device survives into the world, read
+   the `stats:` lines and `target-*.bmp`. If it is lost with a page fault (`0x887a0006`), GPU-based
+   validation on the program DRED names (compute: `-Set AMERICAS_D3D12_GBV=<marker prefix>`).
+2. **What the reference does that we do not (rule 3), for the lazy copies:** it records which pages
+   GPU work wrote, copies those writes back to title memory after the submission (its shadow copies'
+   `gpu_writes`), and never re-uploads a GPU-written page from stale CPU memory. Our copies keep GPU
+   writes only on the card: the CPU (and a page re-uploaded because the CPU wrote part of it) sees
+   old bytes. Port that idea (own code) once the world draws.
+3. Video memory: the copies take all the card has free; with the game's own targets and textures it
+   reaches 13-14 of 14.5 GiB. If resets from outside keep happening, leave more room (a setting).
+4. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
 
 **Installed diagnostic variants:** none (the meshlet probe of `235180d5…` was restored to the
 original; the probe is kept in `cache\shaders\bench\235180d5…probe.dxil`).

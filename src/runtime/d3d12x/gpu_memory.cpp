@@ -853,20 +853,33 @@ void lazy_pool_range_written(uint64_t address, uint64_t size) {
   lazy_pool_pages_written(codes.data(), codes.size());
 }
 
-bool gpu_sees(uint64_t address, uint64_t size) {
+namespace {
+
+// Whether the page table maps [address, address + size); with `lazy_too` false, pages mapped to a
+// lazy-pool copy count as not mapped.
+bool page_table_maps(uint64_t address, uint64_t size, bool lazy_too) {
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   GpuMemory& m = memory();
   std::lock_guard p(m.pending_lock);
   for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
     auto it = m.known.find(page >> 10);
     if (it == m.known.end() || !it->second || !it->second[page & 1023]) return false;
-    // A lazy-pool copy: not taken as the GPU's view of the memory by those who read title memory
-    // through the page table (texture uploads): the game's CPU may have written it since (the
-    // loading video's planes came out green so). They read title memory itself instead.
-    if (m.lazy_ids[(it->second[page & 1023] >> 16) & 0xFFFF].load(std::memory_order_relaxed)) return false;
+    if (!lazy_too && m.lazy_ids[(it->second[page & 1023] >> 16) & 0xFFFF].load(std::memory_order_relaxed)) return false;
   }
   return true;
 }
+
+}  // namespace
+
+// A lazy-pool copy is not the current view for those who read title memory through the page table
+// to copy it elsewhere on the CPU's behalf (texture uploads): the game's CPU may have written it
+// since (the loading video's planes came out green so); they read title memory itself instead.
+bool gpu_sees(uint64_t address, uint64_t size) { return page_table_maps(address, size, false); }
+
+// The GPU's own work (copies of title memory recorded in lists) reads and writes the copy, which
+// holds what earlier GPU work wrote there and title memory does not: a copy made on the CPU from
+// title memory instead put stale bytes over the GPU's results.
+bool gpu_maps(uint64_t address, uint64_t size) { return page_table_maps(address, size, true); }
 
 void page_table_submitted(uint64_t fence_value, const void* list) {
   std::lock_guard g(memory().lock);

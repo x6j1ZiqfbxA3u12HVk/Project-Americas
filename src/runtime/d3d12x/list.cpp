@@ -1783,10 +1783,10 @@ bool memory_copy_of(const Command& c, uint64_t& to, uint64_t& from, uint64_t& by
 // Whether the GPU sees [address, address + size), opening the allocations there for it first
 // (as vertex and index buffers are) when it does not yet.
 bool gpu_reaches(uint64_t address, uint64_t size) {
-  if (gpu_sees(address, size)) return true;
+  if (gpu_maps(address, size)) return true;  // lazy-pool copies too: they hold the GPU's own writes
   open_gpu_window(address);
   if (size > 1) open_gpu_window(address + size - 1);
-  return gpu_sees(address, size);
+  return gpu_maps(address, size);
 }
 
 // Why a copy stays in title memory (the first few, logged).

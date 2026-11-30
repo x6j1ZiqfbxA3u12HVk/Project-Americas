@@ -90,5 +90,8 @@ bool gpu_sees(uint64_t address, uint64_t size);
 // at the next page-table flush.
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count);
 void lazy_pool_range_written(uint64_t address, uint64_t size);
+// Whether the page table maps [address, address + size) for the GPU's own work, lazy-pool copies
+// included (gpu_sees leaves them out: their CPU side may be newer).
+bool gpu_maps(uint64_t address, uint64_t size);
 
 }  // namespace am::rt::d3d12x
