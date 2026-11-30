@@ -3451,3 +3451,37 @@ User away (heavy runs OK). Commit 656737f.
   compute program's user data and the memory at s[0..1] at its first dispatches. Prop's culling
   with `prop_nocull` beside it suggests a per-instance test; compare its inputs on the console's
   terms (reversed Z: depth 0 is far).
+
+## READ THIS FIRST: 2026-11-30, ~20:45 — the G-buffer mesh programs never reach their export
+
+Runs today 19:24-20:40 (`logs\run-1130-19*`, `run-1130-20*`), each one question:
+* **Not the occlusion pyramids:** the culling reads CPU-made depth pyramids (128x72 R32F, 7 mips,
+  linear, uploaded by the title with XG CopyIntoSubresource; values 1.0 where nothing occludes, up
+  to ~272; `AMERICAS_PROBE_R32=1` logs them). With them unbound
+  (`AMERICAS_SKIP_TEXTURE=128x72f41`) the G-buffer mesh lists still pass 0 primitives.
+* **Everything after the mesh shader works:** with the two main G-buffer mesh programs
+  (`235180d5…` in blocks `38c6b81ca6576d0d`, `200180d5…` in `496d2a87a4b1c985`; most of the
+  G-buffer's indirect mesh calls) replaced by variants that write tiny triangles of their own, the
+  G-buffer list passed 73,578 primitives and the main depth and G-buffer targets got pixels for the
+  first time. (Full-screen test triangles hang the GPU: 50,000 of them with the G-buffer pixel
+  shader pass the 2 s watchdog.)
+* **Variant B** (their primitive exports kept, positions forced into a tiny box): nothing.
+  **Variant C** (our triangles first, their primitive exports kept): our triangles survive
+  (149,457 out). So **these mesh programs never reach their primitive export**: before
+  `s_sendmsg 9` they compute a vertex count (s49) and a primitive count (s62); if either is 0 or
+  above 128 they take the "invalid" path (lane 0 exports one culled null primitive, nobody else
+  exports). Disassembly: `am-shaders disasm 235180d5888dfe03…`, around bytes 0xdf4-0xf20.
+* **Their inputs** (`AMERICAS_WATCH_MESH=9b8eb1e5`, run 2040): root signature = 3 tables, a root
+  SRV, 2 constants; we place them at s16, s17, s18, s19-s20, s21-s22 (as the metadata says: user
+  dwords 8, 9, 10, 11, 13). The metadata gives the constants **4 dwords (s21-s24)** though the root
+  signature has 2; the program's first instruction copies **s23**, which we leave 0. On the
+  console the command processor may put per-call values there for an indirect mesh dispatch (a
+  draw index, the indirect record's extra dwords). **Next:** find what s23/s24 hold on the console
+  (the SDK docs on ExecuteIndirect for mesh, the command signature's stride and the records' dwords
+  past the three counts: the indirect trace stores 48 bytes of each record), and trace how s49/s62
+  are computed from s21-s24 and the meshlet buffers (the path splits on s21 >> 29, bits 27/28).
+* The diagnostic variants are removed: the two programs' original DXIL is back in `dxil\rt6`
+  (backups in `cache\shaders\bench\early-gbuffer`); `57b080d5…` too (`bench\fixedpos-57b0`).
+  Variant scripts: session scratchpad (`mesh_variant*.py`).
+* New: `tools\prebuild-graphics.cmd` (graphics prebuild in its own console, progress and time
+  left every 5 s), `tools\game-run-world-stats.cmd`, `-skiptex.cmd`, `-watchmesh.cmd`.
