@@ -3428,3 +3428,26 @@ User away (heavy runs OK). Commit 656737f.
   too, so they match; console **wave32** mesh or pixel programs in the masks form would not
   (their lanes 32-63 read the low half of each ballot): a translator fix to make (take the
   console wave's half of each ballot and offset lane reads by it) if any exist.
+* **The culling programs, found and running (19:15).** BLAKE3 over the shader pack's containers
+  (`cache\shaders\pack\*.dxbc`, `tools\pylib\blake3`) finds all nine; each is one wave64 compute
+  program, and every one is dispatched in our world frame (run 1844), so the culling runs but
+  hands the G-buffer meshlets nothing:
+
+  | role | pack container | short marker in our logs | a dispatch in run 1844 |
+  |---|---|---|---|
+  | meshlet_args | 3be4277983981cfd | 03fefd64f6d2f99b | (16,1,1), 31 mentions |
+  | prop | 603107877d4cd4db | 03ffb75acdc53c76 | (122,1,1) |
+  | prop_nocull | eaef57ca8bb653c6 | 03ff8fd8fc567a4a | (49,1,1) |
+  | simple | 2bcf6752bff0879d | 03ff359deebe56c5 | (294,1,1) |
+  | slod | c7b62983a7d5231e | 03ff3f2580540a5a | (665,1,1) |
+  | tree | 9dfb61227f1a1723 | 03feef419c0c75f5 | (13,1,1) |
+  | tree_imposter | cacd38e2998449ad | 03fe0bc2db941504 | (7,1,1) |
+  | grass | 5bf01f0603d1339d | 03fea3dc1786adc3 | (847,1,1) |
+  | depth_pyramid_cpu_occlusion | c34d53d00a11c6dd | 03ff8be784be21b9 | (128,64,1) |
+
+  **Next:** disassemble meshlet_args and prop (`am-shaders disasm <container prefix>`), see
+  what they test (frustum planes, camera and LOD constants, the depth pyramid) and where they
+  write the counts the mesh programs read; `AMERICAS_WATCH_PROGRAM=<short marker>` logs a
+  compute program's user data and the memory at s[0..1] at its first dispatches. Prop's culling
+  with `prop_nocull` beside it suggests a per-instance test; compare its inputs on the console's
+  terms (reversed Z: depth 0 is far).
