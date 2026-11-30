@@ -556,6 +556,37 @@ TEST_CASE(d3d12x_committed_resource_memory) {
   CHECK(((resource_attributes(4096, 4096) >> 14) & 3) == 0);
 }
 
+// Root parameters land in user SGPRs in order, those the stage sees: vertex and pixel programs
+// from s8, mesh programs from s16 (as the world's mesh programs read their table from s17 for
+// the second one-dword parameter).
+TEST_CASE(d3d12x_user_data_placement) {
+  RootSignatureDesc d;
+  RootParameter table;
+  table.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  table.visibility = D3D12_SHADER_VISIBILITY_ALL;
+  RootParameter cbv;
+  cbv.type = D3D12_ROOT_PARAMETER_TYPE_CBV;
+  cbv.visibility = D3D12_SHADER_VISIBILITY_ALL;
+  RootParameter consts;
+  consts.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  consts.visibility = D3D12_SHADER_VISIBILITY_ALL;
+  consts.constants = 4;
+  RootParameter pixel_only = consts;
+  pixel_only.visibility = D3D12_SHADER_VISIBILITY_PIXEL;
+  d.parameters = {table, table, table, cbv, consts, pixel_only};
+  const uint64_t args[6] = {0x11111110, 0x22222220, 0x33333330, 0x0000000D44445550, 0, 0};
+  std::vector<uint32_t> constants[6];
+  constants[4] = {1, 2, 3, 4};
+  constants[5] = {9, 9, 9, 9};
+  uint32_t ms[32] = {}, ps[20] = {};
+  user_data_sgprs(d, D3D12_SHADER_VISIBILITY_MESH, args, constants, ms, 32, kMeshUserDataFirst);
+  CHECK(ms[15] == 0 && ms[16] == 0x11111110 && ms[17] == 0x22222220 && ms[18] == 0x33333330);
+  CHECK(ms[19] == 0x44445550 && ms[20] == 0xD);
+  CHECK(ms[21] == 1 && ms[24] == 4 && ms[25] == 0);
+  user_data_sgprs(d, D3D12_SHADER_VISIBILITY_PIXEL, args, constants, ps, 20);
+  CHECK(ps[7] == 0 && ps[8] == 0x11111110 && ps[11] == 0x44445550 && ps[12] == 0xD && ps[13] == 1 && ps[17] == 9);
+}
+
 TEST_CASE(d3d12x_root_signature_round_trip) {
   // A 1.1 root signature: a table of two ranges, root constants, a root UAV, a static sampler,
   // and a console flag bit, which must pass through.

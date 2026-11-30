@@ -64,13 +64,17 @@ HRESULT WINAPI serialize_versioned_root_signature(const void* desc, void** blob,
 const RootSignatureDesc* root_signature_desc(const void* object);
 
 // The console's user data layout: each stage's root parameters (those visible to it, in order)
-// fill its user data SGPRs from 8 on: a descriptor table 1 (the low half of its GPU address),
-// a root CBV / SRV / UAV 2 (its address), root constants one each. Learned from the game's
-// shaders: their descriptor tables and root views are read from s8 (and s9), and a pixel
-// shader's primitive mask follows its last one. `visibility` is a D3D12_SHADER_VISIBILITY.
-// `args` holds each parameter's address, `constants` each parameter's 32-bit values.
+// fill its user data SGPRs from `first` on: a descriptor table 1 (the low half of its GPU
+// address), a root CBV / SRV / UAV 2 (its address), root constants one each. Learned from the
+// game's shaders: vertex and pixel programs read their descriptor tables and root views from s8
+// (and s9), and a pixel shader's primitive mask follows its last one. Mesh programs (a merged
+// stage: eight system SGPRs, then the console's own eight user SGPRs) read theirs from s16: their
+// metadata names user dword N, and the code reads s(N + 8) (the world's mesh programs read their
+// table from s17 for dword 9). `visibility` is a D3D12_SHADER_VISIBILITY. `args` holds each
+// parameter's address, `constants` each parameter's 32-bit values.
+constexpr uint32_t kUserDataFirst = 8, kMeshUserDataFirst = 16;
 void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const uint64_t* args,
-                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count);
+                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count, uint32_t first = kUserDataFirst);
 
 // Device slot 16, CreateRootSignature(node mask, blob, size, riid, out).
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* riid, void** out);

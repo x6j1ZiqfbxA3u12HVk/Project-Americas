@@ -331,8 +331,8 @@ const RootSignatureDesc* root_signature_desc(const void* object) {
 }
 
 void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const uint64_t* args,
-                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count) {
-  uint32_t at = 8;
+                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count, uint32_t first) {
+  uint32_t at = first;
   for (size_t k = 0; k < desc.parameters.size() && at < count; ++k) {
     const RootParameter& p = desc.parameters[k];
     if (p.visibility != D3D12_SHADER_VISIBILITY_ALL && p.visibility != visibility) continue;
