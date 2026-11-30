@@ -3127,3 +3127,37 @@ world start (slowed by in-game pipeline builds of programs dispatched for the fi
 usage ran out; it ends itself at ~03:18. **First thing next session:** copy `logs\run.log` to
 `logs\run-1130-0257-watch.txt` before any other run, then `grep "gpu: watched" ` it: the dword at
 +16 is the loop's step (0 = the spin). If there are no such lines, run the script again.
+
+## READ THIS FIRST: 2026-11-30, ~04:40 — the world runs without device losses; frames wait on value waits
+
+Overnight (user asleep, heavy runs OK), commits b9e6880, c5974f6:
+
+* **Why 128f80d5 spun (all-zero user data):** container compute programs (CreateComputePipelineStateX)
+  had no root layout; now read from the program record (record + 0x28 table, + 0x38 count; 20-byte
+  entries: root type, table offset, user SGPRs, base register, u8 first user-data dword, u8 root
+  parameter). Its layout places parameters at user dwords 16/18/20: **spilled user data**. A compute
+  program has at most 16 user SGPRs; dwords from 16 on live in a table in memory whose 40-bit address
+  arrives in s0 / s1 (bits 32-39), dword N at byte 4 * (N - 16). The runtime now writes that table per
+  dispatch (`spill_table`, list.cpp: a 16 MiB ring in title memory with a GPU window).
+* **Only the console's ray-tracing structure builder (XboxBvhBuilder.dll) spills.** With real
+  arguments its stages hung the GPU (TDR in 24ea's split rounds; `logs\run-1130-spill-hung-24ea.txt`).
+  Its dispatches are now **skipped unless `AMERICAS_BVH_BUILDER=1`** (the other projects keep it off
+  too: its stages only work all together). With it off, a 20-minute world run had **no device loss
+  for the first time** (`logs\run-1130-builder-off.txt`), GPU time small. The 786280d5 losses (which
+  read the structures) did not come back.
+* **Frames then came every 4-6 s with the GPU idle**: `hang.txt` showed the per-submission upkeep in
+  `check_live` hashing every live texture under the bindings lock, the title's submits and the storage
+  threads waiting for it. Now at most 32 MiB hashed and 64 MiB uploaded per submission (textures in
+  turn). 138 tests pass.
+* **Still slow after that (run started ~04:25, `logs\run.log` then):** ~10 frames a minute in the
+  world; `gpu: a list waits for the value at 0xd8437fe58 (comparison 7 [>=], reference N, now N-1;
+  last written N-1): not met, let go` and `a list's wait held its queue ~2000 ms: let go` about every
+  frame. A list waits for this frame's value before this frame's writer has written it. **Next:** find
+  which console queue/list writes those addresses (`0xd8437fe00..ff88`, one per queue or pass) and why
+  it lands after the waiter: log, when a wait is held, the writer commands recorded for that address
+  and the queue/hold state of their lists (queue.cpp `run_held_queues`). Possibly the writer is in a
+  list that is itself held, or it is in work we skip. Then capture `logs\script-N.bmp` in the world:
+  the captures so far are black.
+* Screenshots: `script-N.bmp` are 3840x2160 BMPs; shrink with System.Drawing to look at them.
+* The prebuild skip list (`cache\d3d12\prebuild-skip.txt`) has 15 graphics/mesh pipelines AMD's
+  compiler crashes on; game runs refuse those (their draws skipped).
