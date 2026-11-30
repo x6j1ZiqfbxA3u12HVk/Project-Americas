@@ -63,6 +63,8 @@ using DispatchNamer = std::string (*)(const void* list, uint32_t nth);
 void set_dispatch_namer(DispatchNamer namer);
 // The same for a list's ExecuteIndirect operations (the nth of the list's).
 void set_indirect_namer(DispatchNamer namer);
+// The same for a list's DispatchMesh operations (the nth of the list's).
+void set_mesh_namer(DispatchNamer namer);
 // More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces).
 using LossReporter = void (*)();
 void set_loss_reporter(LossReporter reporter);

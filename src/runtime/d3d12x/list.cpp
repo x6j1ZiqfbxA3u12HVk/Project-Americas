@@ -303,6 +303,8 @@ void capture(Recording& r, Command& c) {
 void forget_dispatch_names(const void* list);
 std::string dispatch_name(const void* list, uint32_t nth);
 std::string indirect_name(const void* list, uint32_t nth);
+std::string mesh_name(const void* list, uint32_t nth);
+void note_mesh_name(const void* list, std::string name);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
 // summary describes is recorded counts its GPU work (pipeline statistics: mesh threads and the
@@ -518,6 +520,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
     std::call_once(once, [] {
       present::set_dispatch_namer(&dispatch_name);
       present::set_indirect_namer(&indirect_name);
+      present::set_mesh_namer(&mesh_name);
     });
   }
   h.ready = false;
@@ -731,10 +734,25 @@ std::string indirect_name(const void* list, uint32_t nth) {
   return it == g_indirect_names.end() || nth >= it->second.size() ? std::string() : it->second[nth];
 }
 
+std::map<const void*, std::vector<std::string>> g_mesh_names;  // the same for DispatchMesh
+
+void note_mesh_name(const void* list, std::string name) {
+  std::lock_guard g(g_dispatch_names_lock);
+  auto& v = g_mesh_names[list];
+  if (v.size() < 16384) v.push_back(std::move(name));
+}
+
+std::string mesh_name(const void* list, uint32_t nth) {
+  std::lock_guard g(g_dispatch_names_lock);
+  auto it = g_mesh_names.find(list);
+  return it == g_mesh_names.end() || nth >= it->second.size() ? std::string() : it->second[nth];
+}
+
 void forget_dispatch_names(const void* list) {
   std::lock_guard g(g_dispatch_names_lock);
   g_dispatch_names.erase(list);
   g_indirect_names.erase(list);
+  g_mesh_names.erase(list);
 }
 
 std::string dispatch_name(const void* list, uint32_t nth) {
@@ -1564,6 +1582,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     if (c.a[0]) note_skip("mesh draw: over 65,535 groups");
     return;
   }
+  if (present::dred_enabled()) note_mesh_name(list, describe_pipeline(h.pipeline).substr(0, 120) + ", " + std::to_string(groups) + " groups");
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
   timing_end(list, timed);

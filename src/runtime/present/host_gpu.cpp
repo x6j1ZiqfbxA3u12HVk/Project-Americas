@@ -75,6 +75,7 @@ const char* breadcrumb_name(D3D12_AUTO_BREADCRUMB_OP op) {
     case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
     case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
     case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DispatchMesh";
     case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
     case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
     case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
@@ -92,6 +93,8 @@ std::atomic<DispatchNamer> g_dispatch_namer{nullptr};
 void set_dispatch_namer(DispatchNamer namer) { g_dispatch_namer = namer; }
 std::atomic<DispatchNamer> g_indirect_namer{nullptr};
 void set_indirect_namer(DispatchNamer namer) { g_indirect_namer = namer; }
+std::atomic<DispatchNamer> g_mesh_namer{nullptr};
+void set_mesh_namer(DispatchNamer namer) { g_mesh_namer = namer; }
 std::atomic<LossReporter> g_loss_reporter{nullptr};
 void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
 std::mutex g_named_traces_lock;
@@ -139,6 +142,11 @@ void report_dred(ID3D12Device* device) {
           uint32_t nth = 0;
           for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
           if (const DispatchNamer namer = g_dispatch_namer.load()) context = namer(n->pCommandList, nth);
+        }
+        if (n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH && context.empty()) {
+          uint32_t nth = 0;
+          for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
+          if (const DispatchNamer namer = g_mesh_namer.load()) context = namer(n->pCommandList, nth);
         }
         if (n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT && context.empty()) {
           uint32_t nth = 0;
