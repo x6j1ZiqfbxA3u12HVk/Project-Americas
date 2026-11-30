@@ -365,6 +365,16 @@ HANDLE TitleMemory::gpu_pool_section() const {
   return capacity_ > lazy_pages_ ? gpu_section_ : nullptr;
 }
 
+int64_t TitleMemory::pool_page_code(uint64_t index) const {
+  return index >= lazy_pages_ ? static_cast<int64_t>(index - lazy_pages_) : -2 - static_cast<int64_t>(index);
+}
+
+HANDLE TitleMemory::lazy_pool_section(uint64_t* pages) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (pages) *pages = lazy_pages_;
+  return section_;
+}
+
 uint64_t TitleMemory::gpu_pool_pages() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return capacity_ - lazy_pages_;
@@ -375,7 +385,7 @@ void TitleMemory::set_view_listener(ViewListener listener) {
   listener_ = listener;
   if (!listener) return;
   for (const auto& [at, v] : views_) {
-    listener(at, v.size / kPage, v.first >= lazy_pages_ ? static_cast<int64_t>(v.first - lazy_pages_) : -1);
+    listener(at, v.size / kPage, pool_page_code(v.first));
   }
 }
 
@@ -499,7 +509,7 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first) {
     return false;
   }
   views_[at] = View{len, first};
-  if (listener_) listener_(at, pages, first >= lazy_pages_ ? static_cast<int64_t>(first - lazy_pages_) : -1);
+  if (listener_) listener_(at, pages, pool_page_code(first));
   uint64_t low = views_low_.load(), high = views_high_.load();
   while (at < low && !views_low_.compare_exchange_weak(low, at)) {
   }
@@ -676,7 +686,7 @@ void TitleMemory::gpu_pages_at(uint64_t address, uint64_t count, int64_t* out) c
     const uint64_t a = address + k * kPage;
     const View* v = view_at(a, &at);
     const uint64_t index = v ? v->first + (a - at) / kPage : 0;
-    out[k] = v && index >= lazy_pages_ ? static_cast<int64_t>(index - lazy_pages_) : -1;
+    out[k] = v ? pool_page_code(index) : -1;
   }
 }
 
@@ -747,6 +757,14 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
     done += n;
     within = 0;
     k += run;
+  }
+  if (pages_written_) {
+    std::vector<int64_t> codes(index.size());
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (size_t k = 0; k < index.size(); ++k) codes[k] = pool_page_code(index[k]);
+    }
+    pages_written_(codes.data(), codes.size());
   }
   return true;
 }

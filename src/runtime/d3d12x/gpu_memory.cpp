@@ -1,5 +1,6 @@
 #include "runtime/d3d12x/gpu_memory.h"
 
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -92,6 +93,164 @@ struct GpuMemory {
     ++live_generation;
   }
   uint32_t pool_window = 0;  // the committed physical page pool's window, once opened
+  // The lazy pool (title memory's pages [0, lazy_pages)): the game streams its meshes and
+  // textures into it (its 6.1 GiB allocation). Windows over it pinned in system memory took the
+  // GPU's shared budget (7.3 GiB here) past its end, and the run out of memory. So the chunks
+  // (kLazyChunkPages each) the GPU maps get a copy in video memory instead, made when first mapped
+  // and kept up to date from the CPU's side: every page at first, then the pages written since
+  // (storage requests' page writes, the copies and loads we make into views of them:
+  // lazy_pages_written), up to kLazyUploadBytes at each page-table flush, before the submission's
+  // work. Writes the GPU makes stay in the copy.
+  static constexpr uint64_t kLazyChunkPages = 1024;  // 64 MiB
+  static constexpr uint64_t kLazyUploadBytes = uint64_t{96} << 20;
+  HANDLE lazy_section = nullptr;
+  uint64_t lazy_pages = 0;
+  struct LazyChunk {
+    uint32_t window = UINT32_MAX;  // UINT32_MAX: refused
+    ComPtr<ID3D12Resource> vram;
+    const uint8_t* mirror = nullptr;  // the chunk's pages as the CPU sees them (a read-only view)
+    uint64_t pages = 0;
+    std::vector<uint8_t> dirty;
+    uint64_t dirty_count = 0;
+  };
+  std::unordered_map<uint64_t, LazyChunk> lazy_chunks;
+  std::vector<uint64_t> dirty_chunks;  // chunks with pages to upload, in the order they got them
+  uint64_t lazy_uploaded = 0;
+  // The copies' budget: at most 40 % of the adapter's local memory budget (as DXGI tells it, which
+  // Windows sizes to the card): past it a chunk gets no copy (logged; its pages read zeros), so
+  // the copies never take the card's memory from the render targets and textures.
+  uint64_t lazy_bytes = 0;
+  uint64_t lazy_budget() {
+    static uint64_t budget = 0;
+    if (!budget) {
+      budget = uint64_t{2} << 30;
+      if (present::HostGpu* gpu = present::host_gpu()) {
+        ComPtr<IDXGIAdapter3> a3;
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+        if (gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+            local.Budget) {
+          budget = local.Budget / 10 * 4;
+        }
+      }
+      logf("gpu memory: lazy pool copies in video memory: at most %s", format_bytes(budget).c_str());
+    }
+    return budget;
+  }
+  void mark_lazy(LazyChunk& c, uint64_t chunk, uint64_t page) {
+    if (page >= c.pages || c.dirty[page]) return;
+    c.dirty[page] = 1;
+    if (c.dirty_count++ == 0) dirty_chunks.push_back(chunk);
+  }
+  uint32_t lazy_window(uint64_t chunk) {
+    if (auto it = lazy_chunks.find(chunk); it != lazy_chunks.end()) return it->second.window;
+    LazyChunk& c = lazy_chunks[chunk];
+    const uint64_t first = chunk * kLazyChunkPages;
+    if (!lazy_section || first >= lazy_pages || windows.size() + 2 >= next_view) return c.window;
+    c.pages = std::min(kLazyChunkPages, lazy_pages - first);
+    const uint64_t bytes = c.pages * kPage, offset = first * kPage;
+    if (lazy_bytes + bytes > lazy_budget()) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+        logf("gpu memory: lazy pool chunk %llu has no video memory copy: the copies' budget (%s) is taken",
+             static_cast<unsigned long long>(chunk), format_bytes(lazy_budget()).c_str());
+      }
+      return c.window;
+    }
+    c.mirror = static_cast<const uint8_t*>(
+        MapViewOfFile(lazy_section, FILE_MAP_READ, static_cast<DWORD>(offset >> 32), static_cast<DWORD>(offset), bytes));
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    if (!c.mirror || FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                            IID_PPV_ARGS(&c.vram)))) {
+      if (c.mirror) UnmapViewOfFile(const_cast<uint8_t*>(c.mirror));
+      c.mirror = nullptr;
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu memory: no video memory copy of lazy pool chunk %llu", static_cast<unsigned long long>(chunk));
+      return c.window;
+    }
+    c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk)).c_str());
+    lazy_bytes += bytes;
+    Window w;
+    w.base = reinterpret_cast<uint64_t>(c.mirror);  // not a title address
+    w.size = bytes;
+    w.buffer = c.vram;
+    c.window = add_window(std::move(w));
+    c.dirty.assign(c.pages, 0);
+    for (uint64_t k = 0; k < c.pages; ++k) mark_lazy(c, chunk, k);
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16 || lazy_chunks.size() % 16 == 0) {
+      logf("gpu memory: window %u over lazy pool chunk %llu, in video memory (%llu chunks)", c.window, static_cast<unsigned long long>(chunk),
+           static_cast<unsigned long long>(lazy_chunks.size()));
+    }
+    return c.window;
+  }
+  // Lazy pool pages the CPU's side wrote: uploaded again where the GPU has a copy. Under lock.
+  void lazy_written(uint64_t index) {
+    const auto it = lazy_chunks.find(index / kLazyChunkPages);
+    if (it == lazy_chunks.end() || it->second.window == UINT32_MAX) return;
+    mark_lazy(it->second, it->first, index % kLazyChunkPages);
+  }
+  // Up to kLazyUploadBytes of dirty pages into their copies, in `list` (the upkeep's, ahead of the
+  // submission's work). Under lock.
+  void upload_lazy(ID3D12GraphicsCommandList* list) {
+    if (dirty_chunks.empty()) return;
+    uint64_t want = 0;
+    for (uint64_t chunk : dirty_chunks) want += lazy_chunks[chunk].dirty_count * kPage;
+    const uint64_t bytes = std::min(want, kLazyUploadBytes);
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> upload;
+    uint8_t* p = nullptr;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))) ||
+        FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p)))) {
+      return;
+    }
+    upload->SetName(L"lazy pool pages");
+    uint64_t at = 0;
+    while (!dirty_chunks.empty() && at + kPage <= bytes) {
+      const uint64_t chunk = dirty_chunks.front();
+      LazyChunk& c = lazy_chunks[chunk];
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition = {c.vram.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+      list->ResourceBarrier(1, &b);
+      for (uint64_t k = 0; k < c.pages && at + kPage <= bytes; ++k) {
+        if (!c.dirty[k]) continue;
+        // Pages the title has not touched are not committed in the section: they read as zeros.
+        if (!copy_guarded(p + at, c.mirror + k * kPage, kPage)) std::memset(p + at, 0, kPage);
+        list->CopyBufferRegion(c.vram.Get(), k * kPage, upload.Get(), at, kPage);
+        at += kPage;
+        c.dirty[k] = 0;
+        --c.dirty_count;
+      }
+      std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+      list->ResourceBarrier(1, &b);
+      if (!c.dirty_count) dirty_chunks.erase(dirty_chunks.begin());
+    }
+    upload->Unmap(0, nullptr);
+    lazy_uploaded += at;
+    uploads.push_back({kPending, list, std::move(upload)});
+  }
+  static bool copy_guarded(void* to, const void* from, size_t size) {
+    __try {
+      std::memcpy(to, from, size);
+      return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+    }
+  }
+  // A page-table entry for a pool page code (TitleMemory::pool_page_code); 0 for none. Under lock.
+  uint32_t pool_entry(int64_t code) {
+    if (code >= 0) return pool_window && pool_window != UINT32_MAX ? (pool_window << 16) | static_cast<uint32_t>(code) : 0u;
+    if (code == -1) return 0u;
+    const uint64_t index = static_cast<uint64_t>(-2 - code);
+    const uint32_t w = lazy_window(index / kLazyChunkPages);
+    return w == UINT32_MAX ? 0u : (w << 16) | static_cast<uint32_t>(index % kLazyChunkPages);
+  }
 
   bool start() {
     started = true;
@@ -357,6 +516,7 @@ struct GpuMemory {
     if (present::HostGpu* gpu = present::host_gpu()) {
       std::erase_if(uploads, [gpu](const Upload& u) { return u.fence != kPending && gpu->done(u.fence); });
     }
+    upload_lazy(list);
     if (pending.empty()) return;
     size_t bytes = 0;
     for (const auto& [first, entries] : pending) bytes += entries.size() * 4;
@@ -407,12 +567,17 @@ void on_view(uint64_t address, uint64_t pages, int64_t pool_page) {
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits)) return;
   std::vector<uint32_t> entries(pages, 0u);
   if (pool_page >= 0) {
-    for (uint64_t k = 0; k < pages; ++k) entries[k] = (m.pool_window << 16) | static_cast<uint32_t>(pool_page + k);
+    // The committed pool's views only: the title maps views of its whole 6.1 GiB allocation (the
+    // lazy pool) at its start, and windows over all of it (96 chunks) filled the GPU's shared
+    // memory budget and paged the run to a crawl. Lazy pages get windows where the title maps
+    // them for the GPU itself (map_gpu_pages).
+    std::lock_guard g(m.lock);
+    for (uint64_t k = 0; k < pages; ++k) entries[k] = m.pool_entry(pool_page + static_cast<int64_t>(k));
   }
   std::lock_guard p(m.pending_lock);
   const uint64_t first = address / kPage;
   m.pool_views.erase(m.pool_views.lower_bound(first), m.pool_views.lower_bound(first + pages));
-  if (pool_page >= 0) m.pool_views[first] = {pages, static_cast<uint64_t>(pool_page)};
+  if (pool_page >= 0) m.pool_views[first] = {pages, static_cast<uint64_t>(pool_page)};  // (the committed pool's: host addresses)
   m.add_pending(first, std::move(entries));
 }
 
@@ -442,15 +607,20 @@ void open_pool_if_ready() {
   mem::TitleMemory& tm = mem::title_memory();
   HANDLE section = tm.gpu_pool_section();
   const uint64_t pages = tm.gpu_pool_pages();
+  uint64_t lazy_pages = 0;
+  HANDLE lazy = tm.lazy_pool_section(&lazy_pages);
   if (!section) return;
   {
     std::lock_guard g(m.lock);
     GpuMemory* r = ready();
     if (!r || r->pool_window) return;
+    r->lazy_section = lazy;
+    r->lazy_pages = lazy_pages;
     r->open_pool(section, pages);
     if (!r->pool_window || r->pool_window == UINT32_MAX) return;
   }
   tm.set_view_listener(&on_view);  // tells the views there are now, then every change
+  tm.set_pages_written(&lazy_pool_pages_written);
 }
 
 }  // namespace
@@ -649,11 +819,35 @@ void map_gpu_pages(uint64_t address, const int64_t* pages, uint64_t count, uint6
   if (!(address >> kAddressBits) && address % kPage == 0) record_gpu_runs(m, address, pages, count, source, source_step);
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits) || address % kPage) return;
   std::vector<uint32_t> entries(count, 0u);
-  for (uint64_t k = 0; k < count; ++k) {
-    if (pages[k] >= 0) entries[k] = (m.pool_window << 16) | static_cast<uint32_t>(pages[k]);
+  {
+    std::lock_guard g(m.lock);
+    for (uint64_t k = 0; k < count; ++k) entries[k] = m.pool_entry(pages[k]);
   }
   std::lock_guard p(m.pending_lock);
   m.add_pending(address / kPage, std::move(entries));
+}
+
+void lazy_pool_pages_written(const int64_t* codes, uint64_t count) {
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  if (m.lazy_chunks.empty()) return;
+  for (uint64_t k = 0; k < count; ++k) {
+    if (codes[k] <= -2) m.lazy_written(static_cast<uint64_t>(-2 - codes[k]));
+  }
+}
+
+void lazy_pool_range_written(uint64_t address, uint64_t size) {
+  if (!size || (address >> kAddressBits)) return;
+  {
+    GpuMemory& m = memory();
+    std::lock_guard g(m.lock);
+    if (m.lazy_chunks.empty()) return;
+  }
+  const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
+  if (last - first > 4096) return;  // not a view of the pool (64 KiB pages: 256 MiB)
+  std::vector<int64_t> codes(last - first + 1);
+  mem::title_memory().gpu_pages_at(first * kPage, codes.size(), codes.data());
+  lazy_pool_pages_written(codes.data(), codes.size());
 }
 
 bool gpu_sees(uint64_t address, uint64_t size) {

@@ -102,8 +102,18 @@ class TitleMemory {
   // runs under the title memory's lock and must not call back into it.
   using ViewListener = void (*)(uint64_t address, uint64_t pages, int64_t pool_page);
   HANDLE gpu_pool_section() const;
+  // The lazy pool's section and its pages. Pool pages are reported to the GPU side (the view
+  // listener, gpu_pages_at) as codes: N >= 0 the committed pool's page N, -1 none, and -2 - N
+  // the lazy pool's page N (the GPU side opens windows over the lazy pool where pages there are
+  // mapped for it: the game streams its meshes and textures into its 6.1 GiB allocation, which
+  // lies in the lazy pool).
+  HANDLE lazy_pool_section(uint64_t* pages) const;
+  int64_t pool_page_code(uint64_t index) const;  // under the lock
   uint64_t gpu_pool_pages() const;
   void set_view_listener(ViewListener listener);  // also called now for the views there are
+  // Pool pages written by write_pages (their codes, as pool_page_code gives them).
+  using PagesWritten = void (*)(const int64_t* codes, uint64_t count);
+  void set_pages_written(PagesWritten listener) { pages_written_ = listener; }
 
  private:
   struct Region {
@@ -143,6 +153,7 @@ class TitleMemory {
   uint64_t lazy_pages_ = 0;
   uint64_t hint_gpu_ = 0;
   ViewListener listener_ = nullptr;
+  PagesWritten pages_written_ = nullptr;
   // The section holding pool page `index`, and its offset there.
   HANDLE section_of(uint64_t index, uint64_t* offset) const;
   uint64_t capacity_ = 0;  // pages

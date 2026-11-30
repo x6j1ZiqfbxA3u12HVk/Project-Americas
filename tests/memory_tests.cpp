@@ -281,7 +281,8 @@ TEST_CASE(memory_gpu_pool_pages_are_committed_and_reported) {
   // The streaming kind (0x100) still commits on touch.
   uint64_t lazy = 0;
   CHECK(memory.allocate_pages(0x380, 1, &lazy) && memory.map_pages(a, 1, &lazy) == a);
-  CHECK(state(a) == MEM_RESERVE && g_heard_pool_page == -1);
+  // Reported as a lazy pool page (-2 - its index): the GPU side opens a window over its chunk.
+  CHECK(state(a) == MEM_RESERVE && g_heard_pool_page <= -2);
   memory.set_view_listener(nullptr);
   CHECK(memory.free(a, 0, MEM_RELEASE));
 }

@@ -1934,6 +1934,7 @@ std::mutex g_title_writes_lock;
 std::vector<TitleWrite> g_title_writes;
 
 void notify_title_write(uint64_t address, uint64_t size, bool live) {
+  if (!live) lazy_pool_range_written(address, size);  // their video memory copies (gpu_memory.cpp)
   std::lock_guard g(g_title_writes_lock);
   if (!g_title_writes.empty()) {
     TitleWrite& last = g_title_writes.back();

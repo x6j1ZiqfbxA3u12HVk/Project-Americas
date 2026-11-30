@@ -184,6 +184,15 @@ void report_dred(ID3D12Device* device) {
   }
 }
 
+bool HostGpu::wait_for(uint64_t value, unsigned ms) {
+  if (done(value)) return true;
+  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  fence->SetEventOnCompletion(value, event);
+  const bool ok = WaitForSingleObject(event, ms) == WAIT_OBJECT_0;
+  CloseHandle(event);
+  return ok || done(value);
+}
+
 void HostGpu::wait(uint64_t value) {
   if (done(value)) return;
   HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);

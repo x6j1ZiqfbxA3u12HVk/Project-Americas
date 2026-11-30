@@ -3512,3 +3512,96 @@ SGPR writes would; a no-op for these draws).
    shows it: the G-buffer lists' clipper output and the depth / G-buffer target dumps.
 3. Restart the shader service when not testing (`tools\start-shader-service.ps1`); it had a backlog
    of several thousand programs (mostly pixel programs from the lanes-form change).
+
+## READ THIS FIRST: 2026-11-30, ~21:20 — s23 was the descriptor heap's address
+
+User away (all-night work). Commits after 3eaea7e.
+
+* **What s23/s24 are:** the program's own register table (FSSM record +0x28, count at +0x38; 20-byte
+  entries) has **226 entries** for the G-buffer mesh program `235180d5…`; our parser stopped at 64
+  and kept none. Among them: **root type 5 (the CBV/SRV/UAV heap) at user dword 15 = s23** and
+  **type 6 (the sampler heap) at user dword 16 = s24** (mesh: s(N + 8)). The program loads 32-byte
+  descriptors from `s23 + index * 32`. Left 0, it read address 0. (The pipeline metadata's 0x41
+  records never name the heaps; the s21-s24 "4 dwords" there are the constants' CBV size.)
+* **Fix (runtime only, no recompile):** a list's SetDescriptorHeaps is noted before `forward`'s
+  host-op filter (it was dropped there) as the heaps' addresses (`HostList::heap_address`);
+  `user_data_sgprs` places the resource heap's 32-bit address, then the sampler heap's, after the
+  stage's parameters when the root signature has CBV_SRV_UAV / SAMPLER_HEAP_DIRECTLY_INDEXED (test
+  `d3d12x_user_data_placement`); compute programs get them where their register table names them
+  (root types 5/6, now parsed up to 1,024 entries), else after their last parameter. Confirmed in a
+  run: the watched mesh draws now get s23 = 0x1b4e0000 (the title's heap).
+* **Not enough alone:** run 2110 (`logs\run-1130-2110-heaps2.txt`): the G-buffer lists still pass 0
+  primitives. The disassembly (`scratchpad ms2351\disasm.txt` style: `am-shaders disasm <48-digit
+  marker> --raw <dir>`, operands printed as raw fields: SMEM sbase is the field, so `22` = s[44:45])
+  shows the "invalid" test at 0xe00: vertex count s49 or primitive count s62 equal to 0 or above 128.
+  On the meshlet path (s21 >> 29 == 0, the watched draws) the counts are `(header & 0x7F) + 1`, read
+  with v_readfirstlane: always valid **unless the first active lane never computed them**.
+* **Measuring it:** `AMERICAS_DEBUG_BUFFER=1` gives 4 MiB of title memory at 0xFF00000000 that the GPU
+  sees; `debug: slot N:` lines list it when the world frame is described. A variant of the
+  program (scratchpad `dbgvariant.py <marker> <hlsl>`: stores s49, s62, s21, s6, lane 0's v20/v3,
+  s30, s7, the first active lane, active lanes, group, s106, v1, s23, s51 per wave; `restore`
+  puts the original DXIL back from `<marker>.orig.dxil`) is installed for `235180d5…`.
+* Also: the sampler heap is ours when the title passes no memory, and was at 0x1e4ea5a0000 (its
+  SGPR truncated). Shader-visible heaps of ours now go below 4 GiB (VirtualAlloc2 with an address
+  limit) and get a GPU window.
+
+## READ THIS FIRST: 2026-11-30, ~22:20 — the world's meshes are in memory the GPU could not see
+
+**State:** the world is still black, but the cause is found and a fix is built (unit tests pass;
+the game run with it is the next thing to look at). Commits: ca65aac (descriptor heaps), and the
+batch with this section.
+
+**What the debug buffer showed** (`AMERICAS_DEBUG_BUFFER=1`, the meshlet probe variant of
+`235180d5…`, run 2122 `logs\run-1130-2122-debug-meshlet.txt`): with s23 right, the G-buffer mesh
+programs read their meshlet headers through descriptors from the game's heap at addresses like
+0x7d714decc. Our page table had **no entry** there, so the loads read 0, each group made one vertex
+and one triangle (counts `(header & 0x7F) + 1` = 1), and nothing drew. The GPU's own mappings
+(`gpu_bytes_at`) do show the data there (headers like 0x35243ff1).
+
+**Why:** those addresses are the game's GPU page mappings (CopyPageMappingsBatchX) onto pages of
+the physical page pool. The pool is two parts: a **lazy part** (7.6 GiB, the console's budget,
+committed on touch) and a **committed part** (1 GiB) that has the only GPU window. Pages of the lazy
+part got page-table entry 0. The game puts its streamed meshes and textures in its 6.1 GiB
+allocation, which lies in the lazy part.
+
+**Tried and dropped tonight:** windows over the lazy part pinned in system memory (64 MiB chunks,
+OpenExistingHeapFromAddress, as the committed part has). For every view (the game maps views of
+the whole 6.1 GiB at its start): 96 chunks at frame 1, the GPU's shared budget (7.3 GiB here) full,
+loading at 0.7 frames a second (run 2131). For the GPU's page mappings only: 48 chunks (3 GiB),
+shared memory past its budget, command lists refused at Close with E_OUTOFMEMORY, then AMD's
+compiler crashed (run 2205). Pinning the game's memory for the GPU does not scale on a 16 GB PC.
+
+**The fix (built, gpu_memory.cpp):** a lazy-pool chunk the GPU maps (map_gpu_pages) gets a
+**copy in video memory** (a 64 MiB default-heap buffer per chunk, its window in the page table),
+filled from the CPU's side at the upkeep's page-table flush (`upload_lazy`, at most 96 MiB a
+flush): every page when the chunk is first mapped, then the pages written since
+(`lazy_pool_pages_written` from TitleMemory::write_pages, the storage requests' page writes;
+`lazy_pool_range_written` from `notify_title_write`, our copies and loads into views; not the GPU's
+own writes, which stay in the copy). **Budget:** the copies take at most 40 % of the adapter's
+local memory budget as DXGI reports it; past it a chunk gets no copy (logged), so this can never
+take the card's memory from targets and textures. Pool page codes: TitleMemory now reports lazy
+pages as `-2 - index` (title_memory.h), -1 still none.
+
+**Known gaps of the fix:** CPU writes the game makes itself into views of lazy pages (not through
+our copies or storage) are not seen yet (would need write watches on those views); GPU writes to a
+page the CPU later rewrites are overwritten by the upload.
+
+**Also tonight:**
+* Diagnostics that wait for the GPU on the present thread now give up after 5 s
+  (`HostGpu::wait_for`): the target dump waited forever in run 2153 (the GPU waited for work only
+  that thread would submit).
+* Memory to watch: run 2153 had 21,802 dropped textures not yet released (VRAM over budget); the
+  release waits on the GPU.
+* `AMERICAS_OUTPUT_SIZE` (DXGI 1280x720 default) does not change the game's own 4K output.
+
+**Next:**
+1. Run `tools\game-run-world-stats.cmd` with `AMERICAS_DEBUG_BUFFER=1` (the meshlet probe variant of
+   `235180d5…` is still installed in `cache\shaders\dxil\rt6`; restore it with the scratchpad's
+   `dbgvariant.py <marker> - restore`, original in `<marker>.orig.dxil`): the `debug:` lines should
+   now show "page table maps it" and real headers, the G-buffer lists primitives out of the
+   clipper and pixels in `target-*.bmp`.
+2. If the world draws: make the game's own CPU writes to lazy pages seen (write watches on its
+   views of them), and give the vertex-shader world lists the same check (they clipped everything
+   too: probably the same unmapped memory).
+3. Memory: the dropped-texture release backlog and the shared-memory windows over title
+   allocations (2.1 + 1.1 GiB) belong in video memory the same way.

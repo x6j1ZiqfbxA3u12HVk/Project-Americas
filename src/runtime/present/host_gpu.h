@@ -35,6 +35,9 @@ struct HostGpu {
   bool done(uint64_t value) const { return fence->GetCompletedValue() >= value; }
   void wait(uint64_t value);
   void wait_idle() { wait(signal()); }
+  // At most `ms`: false when the GPU has not reached `value` by then (diagnostics that run on the
+  // present thread must not stall the run: what the GPU waits for may come from that thread).
+  bool wait_for(uint64_t value, unsigned ms);
 
   std::mutex submit_lock;  // queue submissions and their fence values stay in order
 

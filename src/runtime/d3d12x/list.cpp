@@ -403,7 +403,8 @@ bool debug_buffer_ready() {
 
 void report_debug_buffer() {
   if (!debug_buffer_ready()) return;
-  present::host_gpu()->wait_idle();
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu->wait_for(gpu->signal(), 5000)) logf("debug: the GPU has not finished in 5 s: read as it is");
   const auto* w = reinterpret_cast<const uint32_t*>(kDebugBuffer);
   int shown = 0;
   for (uint64_t slot = 0; slot < kDebugBytes / 64 && shown < 96; ++slot) {
@@ -417,11 +418,11 @@ void report_debug_buffer() {
       // A load's address (words 6-7): what the CPU sees there, what the GPU's page mappings show,
       // and whether the page table maps it.
       const uint64_t at = q[6] | (uint64_t{q[7]} << 32);
-      uint32_t cpu[2] = {0xBAADF00Du, 0xBAADF00Du}, gpu[2] = {0xBAADF00Du, 0xBAADF00Du};
+      uint32_t cpu[2] = {0xBAADF00Du, 0xBAADF00Du}, seen[2] = {0xBAADF00Du, 0xBAADF00Du};
       guarded_copy(cpu, reinterpret_cast<const void*>(at), sizeof cpu);
       uint64_t run = 0;
-      if (const void* g = gpu_bytes_at(at, &run)) guarded_copy(gpu, g, sizeof gpu);
-      logf("debug:   0x%llx: CPU %08x %08x, GPU view %08x %08x, page table %s", static_cast<unsigned long long>(at), cpu[0], cpu[1], gpu[0], gpu[1],
+      if (const void* g = gpu_bytes_at(at, &run)) guarded_copy(seen, g, sizeof seen);
+      logf("debug:   0x%llx: CPU %08x %08x, GPU view %08x %08x, page table %s", static_cast<unsigned long long>(at), cpu[0], cpu[1], seen[0], seen[1],
            gpu_sees(at, 8) ? "maps it" : "does not map it");
     }
   }
@@ -439,7 +440,10 @@ void report_pipeline_stats() {
   }
   if (!n) return;
   present::HostGpu* gpu = present::host_gpu();
-  gpu->wait_idle();
+  if (!gpu->wait_for(gpu->signal(), 5000)) {
+    logf("stats: the GPU has not finished the world frame in 5 s: not read");
+    return;
+  }
   const uint8_t* data = nullptr;
   if (FAILED(p->back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&data))))) return;
   const UINT64 size = p->mesh ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1) : sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);

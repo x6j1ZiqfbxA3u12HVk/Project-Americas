@@ -220,7 +220,16 @@ void dump_frame_targets() {
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);  // from COMMON (the lists leave targets so), promoted
     if (FAILED(list->Close())) continue;
     ID3D12CommandList* lists[] = {list.Get()};
-    gpu->wait(gpu->submit(1, lists));
+    if (!gpu->wait_for(gpu->submit(1, lists), 5000)) {
+      // Kept until the GPU is done with them, whenever that is.
+      static std::vector<ComPtr<ID3D12Resource>> kept_back;
+      static std::vector<ComPtr<ID3D12GraphicsCommandList>> kept_lists;
+      kept_back.push_back(back);
+      kept_lists.push_back(list);
+      logf("targets: the GPU has not reached the readback in 5 s: the rest are not read");
+      allocator.Detach();  // still in use by the GPU: not released
+      return;
+    }
     const uint8_t* p = nullptr;
     if (FAILED(back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p))))) continue;
     const uint32_t w = static_cast<uint32_t>(d.Width), h = d.Height;

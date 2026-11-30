@@ -85,5 +85,10 @@ bool gpu_write_ranges(uint64_t address, uint64_t size, std::vector<std::pair<uin
 // Whether the page table maps every 64 KiB page of [address, address + size): the GPU sees
 // memory there (once the upkeep ahead of the list's submission has run).
 bool gpu_sees(uint64_t address, uint64_t size);
+// Lazy pool pages the CPU's side wrote (as TitleMemory::pool_page_code codes, or title addresses
+// in views of them): their video memory copies, where the GPU has them, are brought up to date
+// at the next page-table flush.
+void lazy_pool_pages_written(const int64_t* codes, uint64_t count);
+void lazy_pool_range_written(uint64_t address, uint64_t size);
 
 }  // namespace am::rt::d3d12x
