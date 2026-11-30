@@ -157,6 +157,7 @@ struct HostList {
   std::vector<uint32_t> compute_constants[kParams];
   uint64_t epoch = 0;  // the bindings' drop epoch when it began (bindings_drop_epoch)
   int stats_index = -1;  // AMERICAS_PIPELINE_STATS: its query in the world frame's statistics
+  std::string stats_targets;  // and the targets it bound meanwhile
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
   uint32_t target_count = 0;
@@ -352,6 +353,7 @@ PipelineStats* pipeline_stats() {
 
 void stats_begin(HostList& h, const std::string& name) {
   h.stats_index = -1;
+  h.stats_targets.clear();
   PipelineStats* p = pipeline_stats();
   if (!p || !world_frame_recording()) return;
   std::lock_guard g(p->lock);
@@ -369,6 +371,9 @@ void stats_end(HostList& h) {
   h.list->EndQuery(p->heap.Get(), p->type, i);
   h.list->ResolveQueryData(p->heap.Get(), p->type, i, 1, p->back.Get(), i * size);
   h.stats_index = -1;
+  std::lock_guard g(p->lock);
+  p->names[i] += h.stats_targets;
+  h.stats_targets.clear();
 }
 
 }  // namespace
@@ -2485,6 +2490,12 @@ void forward(CommandList* l, Command& c) {
       }
       list->OMSetRenderTargets(count, count ? views : nullptr, FALSE, depth.ptr ? &depth : nullptr);
       h.has_depth = depth.ptr != 0;
+      if (h.stats_index >= 0 && h.stats_targets.size() < 400) {  // AMERICAS_PIPELINE_STATS: what the list draws into
+        h.stats_targets += " [";
+        for (UINT i = 0; i < count; ++i) h.stats_targets += (i ? " f" : "f") + std::to_string(h.targets[i]);
+        if (depth.ptr) h.stats_targets += (count ? " depth f" : "depth f") + std::to_string(h.depth_format);
+        h.stats_targets += "]";
+      }
       return;
     }
     case kSetViewports:
