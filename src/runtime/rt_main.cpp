@@ -20,6 +20,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "core/config.h"
@@ -192,6 +193,9 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
     return 1;
   }
   *info->thread_hook = &thread_hook;
+  if (char text[16] = {}; GetEnvironmentVariableA("AMERICAS_SAMPLE", text, sizeof text)) {
+    g_title->start_sampler(static_cast<unsigned>(std::strtoul(text, nullptr, 10)));
+  }
   const int code = g_title->run();
   rt::logf("%s returned %d", g_title->executable()->name.c_str(), code);
   g_title->write_report();

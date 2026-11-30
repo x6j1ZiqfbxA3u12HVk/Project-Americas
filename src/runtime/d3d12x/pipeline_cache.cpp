@@ -18,6 +18,7 @@
 #include <iterator>
 #include <mutex>
 #include <semaphore>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -133,6 +134,7 @@ std::span<const uint8_t> code_of(const D3D12_SHADER_BYTECODE& b) {
 // Driver compiles at most two at a time in game runs (each can take gigabytes while it runs);
 // a prebuild, with no game beside it, allows more (set_compile_slots).
 constexpr int kMaxCompileSlots = 16;
+thread_local bool g_compiler_crashed = false;  // the last compile on this thread crashed the driver's compiler
 std::atomic<int> g_compile_slots{2};
 std::counting_semaphore<kMaxCompileSlots>& compiles() {
   static std::counting_semaphore<kMaxCompileSlots> s(2);
@@ -144,6 +146,79 @@ uint64_t commit_now() {
   pm.cb = sizeof pm;
   GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm);
   return pm.PrivateUsage;
+}
+
+// A fault in another module than ours while the driver compiles: its compiler crashed (AMD's
+// does on a few of the title's programs, an access violation inside amdxc64.dll). Title images
+// are not modules Windows knows, so a fault in title code is not taken for one.
+int driver_fault(const EXCEPTION_POINTERS* e) {
+  const DWORD code = e->ExceptionRecord->ExceptionCode;
+  if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
+      code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_ARRAY_BOUNDS_EXCEEDED) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  HMODULE at = nullptr, ours = nullptr;
+  const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+  if (!GetModuleHandleExW(flags, static_cast<LPCWSTR>(e->ExceptionRecord->ExceptionAddress), &at) ||
+      !GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(&driver_fault), &ours) || at == ours) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// make() with the driver's crashes caught: null and `*crashed` then. Nothing here has a destructor
+// (no unwinding past the driver's frames is needed for this frame).
+template <typename Make>
+ID3D12PipelineState* guarded_make(Make& make, bool* crashed) {
+  __try {
+    return make();
+  } __except (driver_fault(GetExceptionInformation())) {
+    *crashed = true;
+    return nullptr;
+  }
+}
+
+// Pipelines the driver's compiler crashed on (cache\d3d12\compiler-crashes.txt, by their library
+// names): never handed to it again, in this run or later ones.
+struct Crashes {
+  std::mutex lock;
+  bool read = false;
+  std::set<std::wstring> names;
+};
+Crashes& crashes() {
+  static Crashes* const c = new Crashes;
+  return *c;
+}
+
+fs::path compiler_crashes_file() {
+  TitleProcess* p = process();
+  const fs::path cache_dir = !cache_dir_override().empty() ? cache_dir_override() : p ? p->cache_dir() : fs::path();
+  return cache_dir.empty() ? fs::path() : cache_dir / L"d3d12" / L"compiler-crashes.txt";
+}
+
+bool compiler_crashed_on(const std::wstring& name) {
+  if (name.empty()) return false;
+  Crashes& c = crashes();
+  std::lock_guard g(c.lock);
+  if (!c.read) {
+    c.read = true;
+    std::wifstream in(compiler_crashes_file());
+    for (std::wstring l; std::getline(in, l);) {
+      while (!l.empty() && (l.back() == L'\r' || l.back() == L' ')) l.pop_back();
+      if (!l.empty()) c.names.insert(l);
+    }
+  }
+  return c.names.count(name) != 0;
+}
+
+void note_compiler_crash(const char* what, const std::wstring& name) {
+  logf("gpu: the driver's compiler crashed on a %s pipeline (%s): not made, its draws skipped; not tried again", what,
+       narrow(name).substr(0, 16).c_str());
+  if (name.empty()) return;
+  Crashes& c = crashes();
+  std::lock_guard g(c.lock);
+  if (!c.names.insert(name).second) return;
+  if (const fs::path f = compiler_crashes_file(); !f.empty()) std::wofstream(f, std::ios::app) << name << L"\n";
 }
 
 template <typename Make>
@@ -161,7 +236,9 @@ ID3D12PipelineState* compile(const char* what, uint64_t code_bytes, Make make) {
   }
   const uint64_t before = commit_now();
   const ULONGLONG start = GetTickCount64();
-  ID3D12PipelineState* pso = make();
+  bool crashed = false;
+  ID3D12PipelineState* pso = guarded_make(make, &crashed);
+  g_compiler_crashed = crashed;
   const ULONGLONG took = GetTickCount64() - start;
   const int64_t added = static_cast<int64_t>(commit_now()) - static_cast<int64_t>(before);
   compiles().release(alone ? slots : 1);
@@ -253,10 +330,12 @@ ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_
       return pso;
     }
   }
+  if (compiler_crashed_on(name)) return nullptr;
   ID3D12PipelineState* pso = compile("compute", desc.CS.BytecodeLength, [&] {
     ID3D12PipelineState* p = nullptr;
     return SUCCEEDED(gpu->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&p))) ? p : nullptr;
   });
+  if (g_compiler_crashed) note_compiler_crash("compute", name);
   if (pso) {
     ++c.made;
     store(name, pso);
@@ -315,11 +394,13 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
     }
   }
   HRESULT hr = E_FAIL;
+  if (compiler_crashed_on(name)) return nullptr;
   ID3D12PipelineState* pso = compile("graphics", desc.VS.BytecodeLength + desc.PS.BytecodeLength + desc.GS.BytecodeLength, [&] {
     ID3D12PipelineState* p = nullptr;
     hr = gpu->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&p));
     return SUCCEEDED(hr) ? p : nullptr;
   });
+  if (g_compiler_crashed) note_compiler_crash("graphics", name);
   if (result) *result = hr;
   if (pso) {
     ++c.made;
@@ -353,11 +434,13 @@ ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELI
     }
   }
   HRESULT hr = E_FAIL;
+  if (compiler_crashed_on(name)) return nullptr;
   ID3D12PipelineState* pso = compile(kind, code_bytes, [&] {
     ID3D12PipelineState* p = nullptr;
     hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(&p));
     return SUCCEEDED(hr) ? p : nullptr;
   });
+  if (g_compiler_crashed) note_compiler_crash(kind, name);
   if (result) *result = hr;
   if (pso) {
     ++c.made;

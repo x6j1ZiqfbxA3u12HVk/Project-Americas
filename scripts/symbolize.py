@@ -19,10 +19,12 @@ syms.sort()
 rvas = [r for r, _ in syms]
 for line in open(report, encoding='utf-8', errors='replace'):
     line = line.rstrip('\n')
-    m = re.search(r'americas_rt\.dll\+0x([0-9a-f]+)', line)
-    if m:
+    names = []
+    for m in re.finditer(r'americas_rt\.dll\+0x([0-9a-f]+)', line):
         rva = int(m.group(1), 16)
         i = bisect.bisect_right(rvas, rva) - 1
         if i >= 0:
-            line += '   ' + syms[i][1] + '+0x%x' % (rva - syms[i][0])
+            names.append(syms[i][1] + '+0x%x' % (rva - syms[i][0]))
+    if names:
+        line += '   ' + ' | '.join(names)
     print(line)

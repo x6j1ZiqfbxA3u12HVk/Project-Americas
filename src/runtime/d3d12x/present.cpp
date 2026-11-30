@@ -135,6 +135,9 @@ void count_frame(bool shown) {
 HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* planes_in, const void* /*parameters*/) {
   const auto* planes = static_cast<const PlaneParameters*>(planes_in);
   trace(self, 32, "PresentX", plane_count, reinterpret_cast<uint64_t>(planes_in), 0);
+  trace_frame_event("present %llu begins", static_cast<unsigned long long>(frames_presented() + 1));
+  run_held_queues_for_present();  // the image is drawn by what the queues still hold
+  trace_frame_event("present: what the queues held is submitted");
   bool shown = false;
   if (plane_count && planes && planes[0].resource_count && planes[0].resources) {
     const PlaneParameters& plane = planes[0];

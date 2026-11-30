@@ -19,6 +19,8 @@
 #include <bit>
 #include <atomic>
 #include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -2075,10 +2077,62 @@ void cut_at_wait(CommandList* l) {
   if (cuts.fetch_add(1, std::memory_order_relaxed) < 4) logf("d3d12x: a list is cut at a memory-value wait (%zu parts so far)", h.parts.size() + 1);
 }
 
+// Diagnosis for memory-value waits not met: where the writes of each address were recorded, and
+// what became of their lists (closed, executed, held by their queue, submitted), by tick. Logged
+// with a wait that is let go (log_unmet_wait).
+struct WriterNote {
+  uint64_t value;
+  const void* list;
+  uint64_t generation;  // the list's recording (Reset to Reset)
+  uint64_t recorded;
+};
+struct ListNote {
+  uint64_t generation = 0, closed = 0, executed = 0, held = 0, submitted = 0;
+  uint32_t parts_sent = 0;
+};
+std::mutex g_notes_lock;
+std::unordered_map<uint64_t, std::deque<WriterNote>> g_writer_notes;
+std::unordered_map<const void*, ListNote> g_list_notes;
+
+void note_list(const void* list, uint64_t ListNote::*field) {
+  std::lock_guard g(g_notes_lock);
+  g_list_notes[list].*field = GetTickCount64();
+}
+
+void note_recorded_write(const void* list, uint64_t address, uint64_t value) {
+  std::lock_guard g(g_notes_lock);
+  auto& d = g_writer_notes[address];
+  d.push_back({value, list, g_list_notes[list].generation, GetTickCount64()});
+  while (d.size() > 4) d.pop_front();
+}
+
+std::string describe_writers(uint64_t address) {
+  std::lock_guard g(g_notes_lock);
+  auto it = g_writer_notes.find(address);
+  if (it == g_writer_notes.end()) return "; no list recorded a write there";
+  const uint64_t now = GetTickCount64();
+  std::string text;
+  const auto ago = [now](uint64_t t) { return t ? std::to_string(now - t) + " ms ago" : std::string("never"); };
+  for (const WriterNote& w : it->second) {
+    const ListNote& n = g_list_notes[w.list];
+    text += "; value " + std::to_string(w.value) + " recorded " + ago(w.recorded) + " in list " + hex(reinterpret_cast<uint64_t>(w.list));
+    if (n.generation != w.generation) {
+      text += " (reset since)";
+      continue;
+    }
+    text += ": closed " + ago(n.closed) + ", executed " + ago(n.executed) + (n.held ? " (held, " + ago(n.held) + ")" : "") + ", submitted " +
+            ago(n.submitted) + " (" + std::to_string(n.parts_sent) + " parts)";
+  }
+  return text;
+}
+
 void forward(CommandList* l, Command& c) {
   if (c.op == kWaitValue32 || c.op == kWaitValue64) {
     cut_at_wait(l);
     return;
+  }
+  if ((c.op == kWriteValue32 || c.op == kWriteValue64) && c.a[0] >= 0x10000) {
+    note_recorded_write(l, c.a[0], c.op == kWriteValue32 ? (c.a[1] & 0xFFFFFFFFu) : c.a[1]);
   }
   note_state(l->host, c, static_cast<uint32_t>(&c - l->rec.commands.data()));
   if (track(l->host, l->rec, c)) return;
@@ -2392,6 +2446,7 @@ HRESULT WINAPI list_close(CommandList* self) {
   {
     std::lock_guard g(self->work_lock);
     self->rec.closed = true;
+    note_list(self, &ListNote::closed);
     host_close(self->host);
     waiting.swap(self->awaiting);
     for (const auto& w : waiting) take_closed(self, *w);
@@ -2450,6 +2505,11 @@ HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeli
   self->rec.commands.clear();
   self->rec.data.clear();
   self->rec.closed = false;
+  {
+    std::lock_guard n(g_notes_lock);
+    ListNote& note = g_list_notes[self];
+    note = ListNote{note.generation + 1};
+  }
   // A host list never submitted gives its allocator back, its parts' too.
   HostList& h = self->host;
   if (h.open) host_close(h);
@@ -2616,8 +2676,12 @@ class ValueWriter {
         next = std::move(queue_.front());
         queue_.pop_front();
         busy_ = true;
+        current_ = next.second;  // still to land: pending_meets counts it
       }
       present::HostGpu* gpu = present::host_gpu();
+      const bool traced = frame_traced();
+      LARGE_INTEGER waited_from{};
+      if (traced) QueryPerformanceCounter(&waited_from);
       if (next.first && gpu && !gpu->done(next.first) && event) {
         gpu->fence->SetEventOnCompletion(next.first, event);
         if (WaitForSingleObject(event, 2000) == WAIT_TIMEOUT) {
@@ -2632,9 +2696,27 @@ class ValueWriter {
         }
       }
       for (const ValueWrite& w : next.second) write_value(w);
+      if (traced) {
+        LARGE_INTEGER now, frequency;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&frequency);
+        std::string what;
+        size_t n = 0;
+        for (const ValueWrite& w : next.second) {
+          if (w.reach) {
+            what += " [a signal: " + std::to_string(w.value) + "]";
+          } else if (n++ < 6) {
+            what += " 0x" + hex(w.address) + "=" + std::to_string(w.value);
+          }
+        }
+        trace_frame_event("values landed after %.3f ms waiting for host fence %llu:%s%s",
+                          1000.0 * static_cast<double>(now.QuadPart - waited_from.QuadPart) / static_cast<double>(frequency.QuadPart),
+                          static_cast<unsigned long long>(next.first), what.c_str(), n > 6 ? " ..." : "");
+      }
       {
         std::lock_guard g(lock_);
         busy_ = false;
+        current_.clear();
       }
       queue_values_changed();
     }
@@ -2656,18 +2738,24 @@ class ValueWriter {
   std::deque<std::pair<uint64_t, std::vector<ValueWrite>>> queue_;
   bool started_ = false;
   bool busy_ = false;  // writing an entry taken off the queue
+  std::vector<ValueWrite> current_;  // that entry's writes, until they land
 };
 
 bool value_met(uint32_t comparison, uint64_t value, uint64_t reference);
 
 bool ValueWriter::pending_meets(uint64_t address, uint32_t bytes, uint32_t comparison, uint64_t reference) {
   std::lock_guard g(lock_);
-  for (const auto& [fence, writes] : queue_) {
+  const auto meets = [&](const std::vector<ValueWrite>& writes) {
     for (const ValueWrite& w : writes) {
       if (w.reach || w.address != address || (w.flags & 3)) continue;
       const uint64_t v = bytes == 4 ? (w.value & 0xFFFFFFFFu) : w.value;
       if (value_met(comparison, v, reference)) return true;
     }
+    return false;
+  };
+  if (meets(current_)) return true;
+  for (const auto& [fence, writes] : queue_) {
+    if (meets(writes)) return true;
   }
   return false;
 }
@@ -2723,7 +2811,7 @@ void log_unmet_wait(const Command& c) {
     {
       ++g_waits_let_go;
       static std::atomic<int> logged{0};
-      if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+      if (logged.fetch_add(1, std::memory_order_relaxed) < 24) {
         std::string last = "never written by a list of ours";
         {
           std::lock_guard g(g_written_lock);
@@ -2732,9 +2820,9 @@ void log_unmet_wait(const Command& c) {
           for (const auto& [a, v] : g_written) close_by += a - (address & ~0xFFFull) < 0x2000;
           last += ", " + std::to_string(close_by) + " written addresses within its 8 KiB";
         }
-        logf("gpu: a list waits for the value at 0x%s (comparison %u, reference %llu, now %llu; %s): not met, let go",
+        logf("gpu: a list waits for the value at 0x%s (comparison %u, reference %llu, now %llu; %s): not met, let go%s",
              hex(address).c_str(), comparison, static_cast<unsigned long long>(reference),
-             static_cast<unsigned long long>(read_value(address, bytes)), last.c_str());
+             static_cast<unsigned long long>(read_value(address, bytes)), last.c_str(), describe_writers(address).c_str());
       }
     }
   }
@@ -2964,10 +3052,28 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   // lock, so the GPU runs upkeeps in the order they were made and its tables only move forward
   // (several threads submit: the title's queues, held queues' thread).
   static std::mutex order;
+  const bool traced = frame_traced();
+  LARGE_INTEGER t0{}, t1{}, t2{}, t3{};
+  if (traced) QueryPerformanceCounter(&t0);
   std::unique_lock in_order(order);
+  if (traced) QueryPerformanceCounter(&t1);
   ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
+  if (traced) QueryPerformanceCounter(&t2);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
+  if (traced) {
+    QueryPerformanceCounter(&t3);
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    const auto ms = [&](LARGE_INTEGER a, LARGE_INTEGER b) { return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart); };
+    std::string w;
+    size_t n = 0;
+    for (const ValueWrite& v : writes) {
+      if (!v.reach && n++ < 4) w += " 0x" + hex(v.address) + "=" + std::to_string(v.value);
+    }
+    trace_frame_event("submission %llu: %zu host lists; waited %.3f ms for the order lock, upkeep %.3f ms, submit %.3f ms; writes%s%s",
+                      static_cast<unsigned long long>(done), host_lists.size(), ms(t0, t1), ms(t1, t2), ms(t2, t3), w.c_str(), n > 4 ? " ..." : "");
+  }
   if (uploads) {
     page_table_submitted(done, uploads);
     bindings_submitted(done, uploads);
@@ -3002,6 +3108,8 @@ void submit_lists(UINT count, void* const* lists) {
     Object* o = object_of_kind(lists[i], list_kind());
     if (!o) continue;
     CommandList* l = static_cast<CommandList*>(o);
+    note_list(l, &ListNote::executed);
+    note_list(l, &ListNote::submitted);
     HostList& h = l->host;
     if (gpu && h.open) host_close(h);  // the title submits only closed lists; be safe
     // Its parts before its waits (all met: queue.cpp holds a list whose waits are not), in order.
@@ -3052,6 +3160,8 @@ std::shared_ptr<ListWork> take_list_work(void* list) {
   CommandList* l = static_cast<CommandList*>(o);
   add_ref(l);
   w->list = l;
+  note_list(l, &ListNote::executed);
+  note_list(l, &ListNote::held);
   ++g_works_taken;
   std::lock_guard g(l->work_lock);
   if (l->rec.closed) {
@@ -3075,6 +3185,12 @@ size_t submit_list_work_parts(ListWork& w) {
     // One part at a time: the next one's wait may be met by this one's writes.
     submit_pieces({piece_of(w.rec, part, !w.counted)});
     w.counted = true;
+    if (w.list) {
+      std::lock_guard n(g_notes_lock);
+      ListNote& note = g_list_notes[w.list];
+      note.submitted = GetTickCount64();
+      ++note.parts_sent;
+    }
     if (part.host) {
       release_epoch(part.epoch);
       std::lock_guard g(g_spare_lock);  // executed: the list may record into it again
@@ -3087,6 +3203,21 @@ size_t submit_list_work_parts(ListWork& w) {
 }
 
 bool list_work_done(const ListWork& w) { return w.next >= w.parts.size(); }
+
+std::string describe_list_work(const ListWork& w) {
+  std::string text = "list " + hex(reinterpret_cast<uint64_t>(w.list)) + (w.closed.load() ? "" : " (open)") + " part " +
+                     std::to_string(w.next) + " of " + std::to_string(w.parts.size());
+  if (w.next < w.parts.size()) {
+    const uint32_t gate = w.parts[w.next].gate;
+    if (gate < w.rec.commands.size()) {
+      const Command& c = w.rec.commands[gate];
+      const uint32_t bytes = c.op == kWaitValue32 ? 4 : 8;
+      text += " waits at 0x" + hex(c.a[0]) + " (comparison " + std::to_string(c.a[1]) + ", reference " +
+              std::to_string(bytes == 4 ? (c.a[2] & 0xFFFFFFFFu) : c.a[2]) + ", now " + std::to_string(read_value(c.a[0], bytes)) + ")";
+    }
+  }
+  return text;
+}
 
 void let_go_list_work_wait(ListWork& w) {
   if (w.next >= w.parts.size()) return;
@@ -3253,7 +3384,52 @@ void log_commit_growth() {
   last = std::move(now);
 }
 
+std::atomic<uint64_t> g_frames_presented{0};
+
+uint64_t frames_presented() { return g_frames_presented.load(std::memory_order_relaxed); }
+
+// "auto": from 20 frames after the first wait let go (the world's frames).
+std::atomic<uint64_t> g_trace_from{UINT64_MAX};
+
+void start_frame_trace_soon() {
+  uint64_t expected = UINT64_MAX - 1;
+  g_trace_from.compare_exchange_strong(expected, g_frames_presented.load() + 20);
+}
+
+bool frame_traced() {
+  static const bool asked = [] {
+    char text[24] = {};
+    if (!GetEnvironmentVariableA("AMERICAS_TRACE_FRAMES", text, sizeof text)) return false;
+    g_trace_from = std::strcmp(text, "auto") == 0 ? UINT64_MAX - 1 : std::strtoull(text, nullptr, 10);
+    return true;
+  }();
+  if (!asked) return false;
+  const uint64_t from = g_trace_from.load(std::memory_order_relaxed);
+  const uint64_t f = g_frames_presented.load(std::memory_order_relaxed);
+  return from < UINT64_MAX - 1 && f >= from && f < from + 3;
+}
+
+void trace_frame_event(const char* format, ...) {
+  if (!frame_traced()) return;
+  static LARGE_INTEGER frequency{}, start{};
+  static std::once_flag once;
+  std::call_once(once, [] {
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+  });
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  char text[1024];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(text, sizeof text, format, args);
+  va_end(args);
+  logf("trace: %9.3f [%5lu] %s", 1000.0 * static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(frequency.QuadPart),
+       GetCurrentThreadId(), text);
+}
+
 void frame_present() {
+  g_frames_presented.fetch_add(1, std::memory_order_relaxed);
   bindings_frame_ended();
   timing_frame();
   FrameLog& f = frame_log();

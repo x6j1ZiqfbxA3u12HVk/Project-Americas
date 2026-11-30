@@ -82,6 +82,10 @@ class TitleProcess {
   void write_report() const;
   // logs\hang.txt: every other thread's name and unwound stack (when a run times out).
   void dump_threads();
+  // AMERICAS_SAMPLE=<seconds> (diagnosis): every 4 ms each thread is stopped and where it is
+  // noted (its first frames outside the system's modules); every <seconds> the most frequent
+  // places, by thread, are logged ("sample:" lines; names with scripts/symbolize.py).
+  void start_sampler(unsigned seconds);
 
  private:
   MappedImage* require_module(std::string_view name, std::string& error);  // map + bind

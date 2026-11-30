@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -949,6 +950,133 @@ long TitleProcess::crash_filter(EXCEPTION_POINTERS* info) {
   }
   if (title_filter_) return title_filter_(info);
   return EXCEPTION_EXECUTE_HANDLER;
+}
+
+namespace {
+
+bool system_module(const std::string& where) {
+  static const char* const kSystem[] = {"ntdll", "KERNELBASE", "kernel32", "KERNEL32", "win32u", "ucrtbase", "msvcp", "MSVCP", "VCRUNTIME", "vcruntime"};
+  for (const char* m : kSystem) {
+    if (where.compare(0, std::strlen(m), m) == 0) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void TitleProcess::start_sampler(unsigned seconds) {
+  if (!seconds) return;
+  std::thread([this, seconds] {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    struct Seen {
+      std::string label;
+      uint64_t samples = 0;
+      std::map<std::string, uint64_t> places;
+    };
+    std::map<DWORD, Seen> seen;
+    std::vector<std::pair<DWORD, HANDLE>> threads;
+    uint64_t last_list = 0, last_log = GetTickCount64();
+    const DWORD self = GetCurrentThreadId();
+    for (;;) {
+      Sleep(4);
+      const uint64_t now = GetTickCount64();
+      if (now - last_list >= 1000) {  // the thread list, once a second
+        last_list = now;
+        for (auto& [id, h] : threads) CloseHandle(h);
+        threads.clear();
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+          THREADENTRY32 te{};
+          te.dwSize = sizeof te;
+          for (BOOL ok = Thread32First(snapshot, &te); ok; ok = Thread32Next(snapshot, &te)) {
+            if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == self) continue;
+            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+            if (!t) continue;
+            threads.emplace_back(te.th32ThreadID, t);
+            Seen& s = seen[te.th32ThreadID];
+            if (s.label.empty()) {
+              PWSTR name = nullptr;
+              if (SUCCEEDED(GetThreadDescription(t, &name)) && name) {
+                s.label = narrow(name);
+                LocalFree(name);
+              }
+              if (s.label.empty()) s.label = "thread " + std::to_string(te.th32ThreadID);
+            }
+          }
+          CloseHandle(snapshot);
+        }
+      }
+      for (auto& [id, t] : threads) {
+        uint64_t frames[16];
+        int count = 0;
+        // Nothing that allocates while the thread is stopped: it may hold the heap's lock.
+        if (SuspendThread(t) == static_cast<DWORD>(-1)) continue;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(t, &ctx)) {
+          for (; count < 16 && ctx.Rip; ++count) {
+            frames[count] = ctx.Rip;
+            DWORD64 image_base = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+            if (!fn) {
+              if (count) break;
+              ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
+              ctx.Rsp += 8;
+              continue;
+            }
+            void* handler_data = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
+          }
+        }
+        ResumeThread(t);
+        if (!count) continue;
+        // The leaf's module if it is the system's (a wait), then the first two frames outside it.
+        std::string place;
+        int outside = 0;
+        for (int k = 0; k < count && outside < 4; ++k) {
+          std::string where = describe_address(frames[k]);
+          if (system_module(where)) {
+            if (k == 0) place = where.substr(0, where.find('+')) + " ";
+            continue;
+          }
+          place += (outside ? " < " : "") + where;
+          ++outside;
+        }
+        Seen& s = seen[id];
+        ++s.samples;
+        ++s.places[place];
+      }
+      if (now - last_log < uint64_t{seconds} * 1000) continue;
+      last_log = now;
+      // The threads with the most samples outside a wait first; per thread its top places.
+      std::vector<std::pair<uint64_t, DWORD>> busy;
+      for (auto& [id, s] : seen) {
+        uint64_t running = 0;
+        for (auto& [place, n] : s.places) {
+          if (place.compare(0, 10, "ntdll.dll ") && place.compare(0, 11, "win32u.dll ")) running += n;
+        }
+        if (s.samples) busy.emplace_back(running, id);
+      }
+      std::sort(busy.rbegin(), busy.rend());
+      logf("sample: the last %u s, threads by samples not in a system call:", seconds);
+      for (size_t i = 0; i < busy.size() && i < 48; ++i) {
+        Seen& s = seen[busy[i].second];
+        logf("sample: %s: %llu of %llu running", s.label.c_str(), static_cast<unsigned long long>(busy[i].first),
+             static_cast<unsigned long long>(s.samples));
+        std::vector<std::pair<uint64_t, std::string>> top;
+        for (auto& [place, n] : s.places) top.emplace_back(n, place);
+        std::sort(top.rbegin(), top.rend());
+        for (size_t k = 0; k < top.size() && k < 4 && top[k].first * 50 >= s.samples; ++k) {
+          logf("sample:     %5.1f%% %s", 100.0 * static_cast<double>(top[k].first) / static_cast<double>(s.samples), top[k].second.c_str());
+        }
+      }
+      for (auto& [id, s] : seen) {
+        s.samples = 0;
+        s.places.clear();
+      }
+    }
+  }).detach();
 }
 
 void TitleProcess::dump_threads() {

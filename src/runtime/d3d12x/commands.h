@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace am::rt::d3d12x {
@@ -139,12 +140,23 @@ bool list_work_closed(const ListWork& w);
 size_t submit_list_work_parts(ListWork& w);
 bool list_work_done(const ListWork& w);
 void let_go_list_work_wait(ListWork& w);
+// For the log: the list, its next part and what that part waits for.
+std::string describe_list_work(const ListWork& w);
 // `reach(object, value)` once the host GPU has run the work submitted so far (in order with
 // that work's memory-value writes): a console queue's Signal. The object is the caller's to keep
 // alive until then.
 void after_submitted_work(void (*reach)(void* object, uint64_t value), void* object, uint64_t value);
 // queue.cpp: memory values or fences changed (a held queue may go on).
 void queue_values_changed();
+// queue.cpp: at a present, everything the queues hold runs now (waits not met are passed).
+void run_held_queues_for_present();
+// AMERICAS_TRACE_FRAMES=<frame> (diagnosis): from that frame on, for 3 frames, what the queues,
+// the value writes, the fences and the presents do, each line with the milliseconds since the
+// trace began ("trace:" lines). frame_traced says whether a frame is being traced now.
+bool frame_traced();
+void trace_frame_event(_Printf_format_string_ const char* format, ...);
+uint64_t frames_presented();
+void start_frame_trace_soon();  // AMERICAS_TRACE_FRAMES=auto: 20 frames from now (once)
 // ExecuteIndirect's argument copy (list.cpp): `dwords` dwords from title memory at `source`, records
 // of `stride` bytes, then the count (the dword at `count_source`, or `max` without one; at most
 // `max`), into `to` (a UAV buffer) at `at`, on the GPU in `list`'s order. `kind` (1 draw, 2 indexed

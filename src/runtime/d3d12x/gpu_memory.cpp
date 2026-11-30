@@ -462,9 +462,13 @@ bool open_gpu_window(uint64_t address) {
 }
 
 ID3D12DescriptorHeap* translated_shader_heap() {
+  static std::atomic<ID3D12DescriptorHeap*> made{nullptr};  // made once, never replaced
+  if (ID3D12DescriptorHeap* h = made.load(std::memory_order_acquire)) return h;
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
-  return m ? m->heap.Get() : nullptr;
+  ID3D12DescriptorHeap* h = m ? m->heap.Get() : nullptr;
+  if (h) made.store(h, std::memory_order_release);
+  return h;
 }
 
 ID3D12RootSignature* translated_root_signature() {

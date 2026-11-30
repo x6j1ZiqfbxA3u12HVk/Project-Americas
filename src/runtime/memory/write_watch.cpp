@@ -1,9 +1,12 @@
 #include "runtime/memory/write_watch.h"
 
+#include "runtime/memory/title_memory.h"
+
 #include <windows.h>
 
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace am::rt::mem {
 namespace {
@@ -37,21 +40,6 @@ void release(Watches& w, std::map<uint64_t, uint64_t>::iterator it) {
   w.ranges.erase(it);
 }
 
-// Whether [first, end) is all committed private memory that is read-write, or read-only from a
-// watch of ours. Not views of physical pages: the title may write them through another view.
-bool watchable(Watches& w, uint64_t first, uint64_t end) {
-  for (uint64_t at = first; at < end;) {
-    MEMORY_BASIC_INFORMATION m;
-    if (VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || m.Type != MEM_PRIVATE) {
-      return false;
-    }
-    const bool ours = m.Protect == PAGE_READONLY && range_at(w, at) != w.ranges.end();
-    if (m.Protect != PAGE_READWRITE && !ours) return false;
-    at = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
-  }
-  return true;
-}
-
 // The title's first write to a watched range: let through.
 LONG CALLBACK on_write(EXCEPTION_POINTERS* info) {
   const EXCEPTION_RECORD* e = info->ExceptionRecord;
@@ -72,22 +60,41 @@ bool watch_writes(uint64_t address, uint64_t size) {
   if (!size) return false;
   static std::once_flag once;
   std::call_once(once, [] { AddVectoredExceptionHandler(1, &on_write); });
-  uint64_t first = address / kPage * kPage, end = (address + size + kPage - 1) / kPage * kPage;
+  const uint64_t asked_first = address / kPage * kPage, asked_end = (address + size + kPage - 1) / kPage * kPage;
+  uint64_t first = asked_first, end = asked_end;
+  // Not views of physical pages (the title may write them through another view): title memory's
+  // own map says, before the lock (title memory calls in here under its own lock).
+  const TitleMemory& memory = title_memory();
+  if (memory.in_physical_view(reinterpret_cast<const void*>(first)) || memory.in_physical_view(reinterpret_cast<const void*>(end - 1))) {
+    return false;
+  }
   Watches& w = watches();
   std::lock_guard g(w.lock);
-  if (!watchable(w, first, end)) return false;
+  const bool first_ours = range_at(w, first) != w.ranges.end();
   // Merged with the watches it overlaps.
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
   for (auto it = range_at(w, first) != w.ranges.end() ? range_at(w, first) : w.ranges.lower_bound(first);
        it != w.ranges.end() && it->first < end;) {
+    merged.emplace_back(it->first, it->second);
     first = std::min(first, it->first);
     end = std::max(end, it->second);
     it = w.ranges.erase(it);
   }
+  // Only the pages asked for change: the merged watches' are read-only already. Protected
+  // directly, without asking Windows first what the memory is (VirtualQuery walks the page
+  // tables to the end of the allocation: on the title's 1.1 GB one, milliseconds a texture,
+  // most of the submitting thread's time in the world). Uncommitted pages fail the protect.
   DWORD old = 0;
-  if (!VirtualProtect(reinterpret_cast<void*>(first), end - first, PAGE_READONLY, &old)) {
+  const bool done = VirtualProtect(reinterpret_cast<void*>(asked_first), asked_end - asked_first, PAGE_READONLY, &old) != 0;
+  const bool writable_before = old == PAGE_READWRITE || (old == PAGE_READONLY && first_ours);
+  if (!done || !writable_before) {
     // Nothing is watched; pages a merged watch had protected are writable again (as written).
-    VirtualProtect(reinterpret_cast<void*>(first), end - first, PAGE_READWRITE, &old);
-    w.written.emplace_back(first, end);
+    // Memory that was neither read-write nor ours keeps what it had.
+    if (done && !writable_before) VirtualProtect(reinterpret_cast<void*>(asked_first), asked_end - asked_first, old, &old);
+    for (const auto& [from, to] : merged) {
+      VirtualProtect(reinterpret_cast<void*>(from), to - from, PAGE_READWRITE, &old);
+      w.written.emplace_back(from, to);
+    }
     return false;
   }
   w.ranges[first] = end;

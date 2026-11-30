@@ -25,6 +25,16 @@
 #include "shader/image_bindings.h"
 
 namespace am::rt::d3d12x {
+
+extern std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> g_table_address;
+struct TitleWrite {
+  uint64_t address, end;
+  bool live;
+};
+extern std::mutex g_title_writes_lock;
+extern std::vector<TitleWrite> g_title_writes;
+extern std::mutex g_copied_targets_lock;
+extern std::vector<ID3D12Resource*> g_copied_targets;
 namespace {
 
 std::atomic<uint64_t> g_drop_epoch{0};  // bindings_drop_epoch
@@ -247,6 +257,36 @@ struct Bindings {
   static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
   uint64_t uploads_deferred = 0;
   std::vector<Retired> retired;
+  // Upload buffers the GPU is done with, by size (powers of two from 64 KiB), to be used again:
+  // making one per texture upload (a committed resource each) cost more than the upload itself.
+  // At most kUploadPoolBytes kept.
+  static constexpr uint64_t kUploadPoolBytes = uint64_t{256} << 20;
+  std::multimap<uint64_t, ComPtr<ID3D12Resource>> upload_pool;
+  uint64_t upload_pool_bytes = 0;
+
+  ComPtr<ID3D12Resource> upload_buffer(uint64_t size) {
+    uint64_t rounded = uint64_t{64} << 10;
+    while (rounded < size) rounded <<= 1;
+    if (auto it = upload_pool.find(rounded); it != upload_pool.end()) {
+      ComPtr<ID3D12Resource> r = std::move(it->second);
+      upload_pool.erase(it);
+      upload_pool_bytes -= rounded;
+      return r;
+    }
+    return buffer(rounded, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+  }
+
+  // A retired buffer the GPU is done with: kept for upload_buffer if it is a pooled upload buffer.
+  void recycle(ComPtr<ID3D12Resource>& r) {
+    if (!r) return;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    D3D12_HEAP_PROPERTIES hp{};
+    if (FAILED(r->GetHeapProperties(&hp, nullptr)) || hp.Type != D3D12_HEAP_TYPE_UPLOAD) return;
+    const uint64_t w = d.Width;
+    if (w < (uint64_t{64} << 10) || (w & (w - 1)) || upload_pool_bytes + w > kUploadPoolBytes) return;
+    upload_pool.emplace(w, std::move(r));
+    upload_pool_bytes += w;
+  }
   // The table's versions. Each upload of it is one, made by the upkeep ahead of a submission
   // (upkeep_for_submission), so the GPU runs them in order and its table only moves forward.
   // (Uploaded inside the title's lists instead, a list recorded earlier and submitted later put
@@ -442,7 +482,7 @@ struct Bindings {
     UINT64 total = 0;
     const D3D12_RESOURCE_DESC hd = t.resource->GetDesc();
     device->GetCopyableFootprints(&hd, 0, subs, 0, fp.data(), rows.data(), row_bytes.data(), &total);
-    ComPtr<ID3D12Resource> up = buffer(total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+    ComPtr<ID3D12Resource> up = upload_buffer(total);
     uint8_t* p = nullptr;
     if (!up || FAILED(up->Map(0, nullptr, reinterpret_cast<void**>(&p)))) return;
     const int log2_bytes = element_log2(t.layout.element_bytes);
@@ -607,7 +647,11 @@ struct Bindings {
   // Lets go of the buffers the GPU is done with; logs the ones waiting as they grow.
   void reclaim() {
     present::HostGpu* gpu = present::host_gpu();
-    std::erase_if(retired, [gpu](const Retired& r) { return r.fence != kPending && gpu->done(r.fence); });
+    std::erase_if(retired, [this, gpu](Retired& r) {
+      if (r.fence == kPending || !gpu->done(r.fence)) return false;
+      recycle(r.resource);
+      return true;
+    });
     std::erase_if(version_uploads, [this, gpu](const VersionUpload& v) {
       if (v.fence == kPending || !gpu->done(v.fence)) return false;
       version_done = std::max(version_done, v.version);
@@ -687,6 +731,7 @@ struct Bindings {
     }
     if (!u) return nullptr;
     reclaim();
+    apply_title_writes();
     take_misses();  // textures they add are uploaded below, and in the table
     check_live();
     recording = list;
@@ -733,6 +778,36 @@ struct Bindings {
     return list;
   }
 
+  // The title writes noted since the last upkeep (notify_title_write): the textures there are
+  // uploaded again. Textures sorted by address are searched for each write.
+  void apply_title_writes() {
+    std::vector<TitleWrite> writes;
+    {
+      std::lock_guard g(g_title_writes_lock);
+      writes.swap(g_title_writes);
+    }
+    if (writes.empty() || textures.empty()) return;
+    std::vector<std::pair<uint64_t, Texture*>> by_end;  // (end, texture), sorted by end
+    by_end.reserve(textures.size());
+    for (Texture& t : textures) by_end.emplace_back(t.address + t.size, &t);
+    std::sort(by_end.begin(), by_end.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    uint64_t largest = 0;
+    for (const Texture& t : textures) largest = std::max(largest, t.size);
+    for (const TitleWrite& w : writes) {
+      // Textures ending after the write starts, and starting before it ends (none starts more than
+      // `largest` before its end).
+      auto it = std::upper_bound(by_end.begin(), by_end.end(), w.address, [](uint64_t a, const auto& e) { return a < e.first; });
+      for (; it != by_end.end(); ++it) {
+        Texture& t = *it->second;
+        if (it->first >= w.end + largest) break;
+        if (t.address < w.end && w.address < t.address + t.size) {
+          t.dirty = true;
+          if (w.live) t.quiet = 0;
+        }
+      }
+    }
+  }
+
   // The table, made or grown to hold `bytes` (lists bind it as they record, so it exists from
   // the first). An outgrown one is kept and emptied (flush).
   bool ensure_table(uint64_t bytes) {
@@ -750,6 +825,7 @@ struct Bindings {
     }
     table = std::move(grown);  // committed: zeroed, every lookup misses until the first upload
     table_bytes = size;
+    g_table_address.store(table->GetGPUVirtualAddress(), std::memory_order_release);
     return true;
   }
 
@@ -783,7 +859,7 @@ struct Bindings {
       }
       const uint64_t bytes = words.size() * 4;
       if (!ensure_table(bytes)) return;
-      ComPtr<ID3D12Resource> up = buffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+      ComPtr<ID3D12Resource> up = upload_buffer(bytes);
       void* p = nullptr;
       if (!up || FAILED(up->Map(0, nullptr, &p))) return;
       std::memcpy(p, words.data(), bytes);
@@ -1240,6 +1316,10 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       ib.flags = image_flags;
       b->images.push_back(ib);
       b->target_copies.push_back({target, std::move(copy), index});
+      {
+        std::lock_guard copied(g_copied_targets_lock);
+        g_copied_targets.push_back(target);
+      }
       b->table_dirty = true;
       logf("gpu: texture %ux%u, format %u, at 0x%s: a copy of the render target there (format %u): view %u", width, height,
            resource.Format, hex(address).c_str(), td.Format, index);
@@ -1248,15 +1328,35 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   }
   // A budget for our copies of the title's textures: they are a second copy of title memory,
   // and on a 16 GB PC the title's own pages and unbounded copies did not fit (video memory
-  // counts toward the process's commit). Past 60 % of the GPU's local budget, the oldest tenth of
-  // the textures is dropped (as below); a shader that still uses one asks for it again.
+  // counts toward the process's commit). The textures' own bytes are what is budgeted: a quarter
+  // of the GPU's local budget (AMERICAS_TEXTURE_BUDGET_MB another), or, at most once a second,
+  // when the GPU's local memory is 95 % used. Then the oldest tenth of the textures is dropped
+  // (as below); a shader that still uses one asks for it again. (Budgeting all the GPU's memory
+  // at 60 %, title memory and targets alone were over it in the world: the textures in use were
+  // dropped and made again without end, 100,000 of them in a few minutes.)
   if (++b->made_since_check >= 32) {
     b->made_since_check = 0;
     present::HostGpu* gpu = present::host_gpu();
     Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
     DXGI_QUERY_VIDEO_MEMORY_INFO local{};
-    if (gpu && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
-        local.CurrentUsage > local.Budget / 10 * 6 && b->textures.size() > 64) {
+    static const uint64_t asked = [] {
+      char text[16] = {};
+      return GetEnvironmentVariableA("AMERICAS_TEXTURE_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) << 20 : 0ull;
+    }();
+    static uint64_t last_full_drop = 0;
+    uint64_t texture_bytes = 0;
+    for (const Texture& t : b->textures) texture_bytes += t.size;
+    const uint64_t now = GetTickCount64();
+    bool over = false;
+    if (gpu && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
+      const uint64_t cap = asked ? asked : local.Budget / 4;
+      over = texture_bytes > cap;
+      if (!over && local.CurrentUsage > local.Budget / 20 * 19 && now - last_full_drop >= 1000) {
+        over = true;
+        last_full_drop = now;
+      }
+    }
+    if (over && b->textures.size() > 64) {
       const size_t drop = b->textures.size() / 10;
       for (size_t k = 0; k < drop; ++k) {
         Texture& old = b->textures[k];
@@ -1277,10 +1377,21 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   }
   // Textures the new one's memory overlaps, unless they start where it starts (the same
   // texture viewed with another mip count or format: dropping those made them replace each other
-  // over and over): the title has put something else there, they are dropped.
+  // over and over), and only when their memory was written since their upload (dirty): the title
+  // has put something else there, they are dropped. Overlapping textures whose memory did not
+  // change are both the title's (views of one image at other places, aliased resources): dropping
+  // those too, they replaced each other without end in the world (70,000 drops in minutes, each
+  // made and uploaded again). The budget above bounds what is kept.
+  static std::atomic<int> told_overlap{0};
   for (auto it = b->textures.begin(); it != b->textures.end();) {
     const bool overlaps = address < it->address + it->size && it->address < address + layout.size;
-    if (!overlaps || it->address == address) {
+    if (!overlaps || it->address == address || !it->dirty) {
+      if (overlaps && it->address != address && told_overlap.fetch_add(1, std::memory_order_relaxed) < 12) {
+        logf("bindings: texture %ux%u format %u at 0x%s (%s) overlaps one %llux%u format %u at 0x%s (%s), unchanged: both kept", width,
+             height, resource.Format, hex(address).c_str(), format_bytes(layout.size).c_str(),
+             static_cast<unsigned long long>(it->desc.Width), it->desc.Height, it->desc.Format, hex(it->address).c_str(),
+             format_bytes(it->size).c_str());
+      }
       ++it;
       continue;
     }
@@ -1340,22 +1451,33 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
 
 }  // namespace
 
+// Title writes are noted here and applied by the next upkeep (apply_title_writes, under the
+// bindings' lock): the storage threads write thousands of times a second, and each waited for
+// that lock (which the upkeep holds while it uploads) to look through every texture.
+std::mutex g_title_writes_lock;
+std::vector<TitleWrite> g_title_writes;
+
 void notify_title_write(uint64_t address, uint64_t size, bool live) {
-  std::lock_guard g(bindings().lock);
-  for (Texture& t : bindings().textures) {
-    if (address < t.address + t.size && t.address < address + size) {
-      t.dirty = true;
-      if (live) t.quiet = 0;
+  std::lock_guard g(g_title_writes_lock);
+  if (!g_title_writes.empty()) {
+    TitleWrite& last = g_title_writes.back();
+    if (last.live == live && address <= last.end && last.address <= address + size) {  // touches the last one: merged
+      last.address = std::min(last.address, address);
+      last.end = std::max(last.end, address + size);
+      return;
     }
   }
+  g_title_writes.push_back({address, address + size, live});
 }
 
+// The targets that have copies, apart from the bindings' lock: lists ask at every change of
+// targets, and the upkeep holds that lock while it uploads textures. Copies are never removed.
+std::mutex g_copied_targets_lock;
+std::vector<ID3D12Resource*> g_copied_targets;
+
 bool target_has_copies(ID3D12Resource* target) {
-  std::lock_guard g(bindings().lock);
-  for (const auto& c : bindings().target_copies) {
-    if (c.target.Get() == target) return true;
-  }
-  return false;
+  std::lock_guard g(g_copied_targets_lock);
+  return std::find(g_copied_targets.begin(), g_copied_targets.end(), target) != g_copied_targets.end();
 }
 
 void copy_target(ID3D12GraphicsCommandList* list, ID3D12Resource* target) {
@@ -1410,7 +1532,13 @@ void bindings_submitted(uint64_t fence_value, const void* list) {
   }
 }
 
+// The table's address, kept apart from the lock: every draw and dispatch a list records asks for
+// it, and the upkeep holds the lock while it uploads textures (the recording threads waited for it
+// most of a world frame). The table only changes when it grows (ensure_table), rarely.
+std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> g_table_address{0};
+
 D3D12_GPU_VIRTUAL_ADDRESS bindings_table() {
+  if (const D3D12_GPU_VIRTUAL_ADDRESS at = g_table_address.load(std::memory_order_acquire)) return at;
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
   return b && b->ensure_table(0) ? b->table->GetGPUVirtualAddress() : 0;
@@ -1422,9 +1550,13 @@ size_t bindings_sampler_count() {
 }
 
 ID3D12DescriptorHeap* sampler_heap() {
+  static std::atomic<ID3D12DescriptorHeap*> made{nullptr};  // made once, never replaced
+  if (ID3D12DescriptorHeap* h = made.load(std::memory_order_acquire)) return h;
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
-  return b ? b->samplers.Get() : nullptr;
+  ID3D12DescriptorHeap* h = b ? b->samplers.Get() : nullptr;
+  if (h) made.store(h, std::memory_order_release);
+  return h;
 }
 
 namespace {
