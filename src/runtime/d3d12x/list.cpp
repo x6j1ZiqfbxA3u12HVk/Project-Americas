@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -790,6 +791,10 @@ struct Indirect {
   uint64_t count_offset = 0;
 };
 
+// AMERICAS_GPU_TIMING (below): a timed call's start and end in a list; -1 without timing.
+int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name);
+void timing_end(ID3D12GraphicsCommandList* list, int64_t n);
+
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
@@ -902,10 +907,12 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     }
     list->SetPipelineState(pso);
     list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
+    const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (indirect)"; });
     list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     list->ResourceBarrier(1, &b);
+    timing_end(list, timed);
     ++g_dispatches_run;
     return;
   }
@@ -951,15 +958,19 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
   }
   if (split) {
+    const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (in parts)"; });
     split_dispatch(h, list, *split, cs, table, gx, gy, gz);
+    timing_end(list, timed);
     return;
   }
   list->SetPipelineState(pso);
   list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
+  const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16); });
   list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   list->ResourceBarrier(1, &b);
+  timing_end(list, timed);
   ++g_dispatches_run;
 }
 
@@ -1080,8 +1091,10 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     const std::wstring w(d.begin(), d.end());
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
   }
+  const int64_t timed = timing_begin(list, [&] { return std::string(indirect ? "draw (indirect) " : "draw ") + describe_pipeline(h.pipeline).substr(0, 100); });
   if (indirect) {
     list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    timing_end(list, timed);
     ++g_draws_run;
     return;
   }
@@ -1092,6 +1105,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   } else {
     list->DrawInstanced(static_cast<UINT>(c.a[0]), static_cast<UINT>(c.a[1]), static_cast<UINT>(c.a[2]), static_cast<UINT>(c.a[3]));
   }
+  timing_end(list, timed);
   ++g_draws_run;
 }
 
@@ -1127,7 +1141,9 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   list->SetGraphicsRoot32BitConstants(1, kMeshUserDataConstants - kUserDataConstants, ms + kUserDataConstants, 0);
   list->SetGraphicsRoot32BitConstants(2, kUserDataConstants, ps, 0);
   if (indirect) {
+    const int64_t timed = timing_begin(list, [&] { return "mesh (indirect) " + describe_pipeline(h.pipeline).substr(0, 100); });
     list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    timing_end(list, timed);
     ++g_draws_run;
     return;
   }
@@ -1141,7 +1157,9 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     ++g_draws_skipped;
     return;
   }
+  const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
+  timing_end(list, timed);
   ++g_draws_run;
 }
 
@@ -1549,6 +1567,125 @@ bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCo
   }
   h.compute_bound = false;  // the copy binds the split root signature; the next dispatch binds its own
   return record_texel_copy(list, table, t);
+}
+
+// AMERICAS_GPU_TIMING=1 (diagnosis): GPU timestamps around each dispatch, indirect call and draw,
+// resolved into readback memory (a ring of kPairs calls). At each frame's end the calls the GPU
+// has run are totalled by program; every 5 s the ones that took the GPU longest are logged, and
+// any one call over 250 ms at once. For "the frame's GPU work takes seconds: whose is it".
+struct GpuTiming {
+  static constexpr uint32_t kPairs = 32768;
+  ComPtr<ID3D12QueryHeap> heap;
+  ComPtr<ID3D12Resource> readback;
+  volatile uint64_t* p = nullptr;
+  double ticks_per_ms = 1;
+  std::mutex lock;
+  uint64_t next = 0, lost = 0;
+  std::vector<std::string> names = std::vector<std::string>(kPairs);
+  std::vector<uint8_t> used = std::vector<uint8_t>(kPairs);
+  struct Total {
+    double ms = 0, max = 0;
+    uint64_t calls = 0;
+  };
+  std::map<std::string, Total> totals;
+  uint64_t since = 0;
+};
+
+GpuTiming* gpu_timing() {
+  static GpuTiming* const made = []() -> GpuTiming* {
+    if (!GetEnvironmentVariableA("AMERICAS_GPU_TIMING", nullptr, 0)) return nullptr;
+    present::HostGpu* gpu = present::host_gpu();
+    if (!gpu) return nullptr;
+    auto* t = new GpuTiming;
+    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, GpuTiming::kPairs * 2, 0};
+    UINT64 freq = 0;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    b.Width = uint64_t{GpuTiming::kPairs} * 16;
+    b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+    b.SampleDesc.Count = 1;
+    b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* mapped = nullptr;
+    if (FAILED(gpu->device->CreateQueryHeap(&qd, IID_PPV_ARGS(&t->heap))) || FAILED(gpu->queue->GetTimestampFrequency(&freq)) || !freq ||
+        FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(&t->readback))) ||
+        FAILED(t->readback->Map(0, nullptr, &mapped))) {
+      logf("gpu: no GPU timing (no query heap or readback buffer)");
+      return nullptr;
+    }
+    t->p = static_cast<volatile uint64_t*>(mapped);
+    for (uint64_t k = 0; k < uint64_t{GpuTiming::kPairs} * 2; ++k) t->p[k] = 0;
+    t->ticks_per_ms = static_cast<double>(freq) / 1000.0;
+    t->since = GetTickCount64();
+    logf("gpu: GPU timing on (%u calls in flight at most; a report every 5 s)", GpuTiming::kPairs);
+    return t;
+  }();
+  return made;
+}
+
+// Opens a timed call in `list` (its name made only when timing is on); -1 without timing.
+int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name) {
+  GpuTiming* t = gpu_timing();
+  if (!t) return -1;
+  uint32_t n;
+  {
+    std::lock_guard g(t->lock);
+    n = static_cast<uint32_t>(t->next++ % GpuTiming::kPairs);
+    if (t->used[n]) ++t->lost;
+    t->names[n] = name();
+    t->used[n] = 1;
+    t->p[2 * n] = t->p[2 * n + 1] = 0;
+  }
+  list->EndQuery(t->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * n);
+  return n;
+}
+
+void timing_end(ID3D12GraphicsCommandList* list, int64_t n) {
+  GpuTiming* t = n < 0 ? nullptr : gpu_timing();
+  if (!t) return;
+  const UINT at = static_cast<UINT>(n);
+  list->EndQuery(t->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * at + 1);
+  list->ResolveQueryData(t->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * at, 2, t->readback.Get(), uint64_t{at} * 16);
+}
+
+// At a frame's end: the calls the GPU has run since, totalled by name; the report every 5 s.
+void timing_frame() {
+  GpuTiming* t = gpu_timing();
+  if (!t) return;
+  std::lock_guard g(t->lock);
+  for (uint32_t k = 0; k < GpuTiming::kPairs; ++k) {
+    if (!t->used[k]) continue;
+    const uint64_t a = t->p[2 * k], b = t->p[2 * k + 1];
+    if (!a || !b) continue;  // not run yet (or never submitted: overwritten later)
+    const double ms = b >= a ? static_cast<double>(b - a) / t->ticks_per_ms : 0;
+    GpuTiming::Total& total = t->totals[t->names[k]];
+    total.ms += ms;
+    total.max = std::max(total.max, ms);
+    ++total.calls;
+    if (ms > 250) logf("gpu timing: %s took %.0f ms on the GPU", t->names[k].c_str(), ms);
+    t->used[k] = 0;
+  }
+  const uint64_t now = GetTickCount64();
+  if (now - t->since < 5000 || t->totals.empty()) return;
+  std::vector<std::pair<std::string, GpuTiming::Total>> top(t->totals.begin(), t->totals.end());
+  std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.second.ms > y.second.ms; });
+  double all = 0;
+  uint64_t calls = 0;
+  for (const auto& [name, total] : top) {
+    all += total.ms;
+    calls += total.calls;
+  }
+  logf("gpu timing: %.0f ms of GPU time in %llu calls over the last %.1f s (%llu not timed: ring full); the longest:", all,
+       static_cast<unsigned long long>(calls), static_cast<double>(now - t->since) / 1000.0, static_cast<unsigned long long>(t->lost));
+  for (size_t k = 0; k < top.size() && k < 12; ++k) {
+    logf("gpu timing:   %8.1f ms in %5llu calls (longest %.1f ms): %s", top[k].second.ms, static_cast<unsigned long long>(top[k].second.calls),
+         top[k].second.max, top[k].first.c_str());
+  }
+  t->totals.clear();
+  t->lost = 0;
+  t->since = now;
 }
 
 // AMERICAS_INDIRECT_TRACE=1 (diagnosis): each ExecuteIndirect's first record and count as the GPU
@@ -3019,6 +3156,7 @@ void log_commit_growth() {
 
 void frame_present() {
   bindings_frame_ended();
+  timing_frame();
   FrameLog& f = frame_log();
   {
     // The memory line also from a thread of its own, every 2 s while commit grows by 1 GiB or
