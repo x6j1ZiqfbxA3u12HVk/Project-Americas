@@ -3319,3 +3319,39 @@ rebuilds one pipeline in `americas --prebuild graphics` with one program's DXIL 
 * Runs: short and targeted from now on (the user's wish): stop as soon as the run answers its
   question; `AMERICAS_OUTPUT_SIZE` (DXGI output) is 1280x720 by default; the game still renders
   its own 3840x2160 output and 2560x1440 scene (its choice, not the display's).
+
+## READ THIS FIRST: 2026-11-30, ~18:30 — state at the end of the session
+
+**Where it stands:** the world is still black. The mesh primitive fix (9-bit indices) is in, and
+all mesh programs were moved aside and are being compiled again. The last run (17:59) had
+47,156 mesh draws skipped for want of their pipelines: the service compiles each mesh program
+in ~10 s, then AMD's driver builds each pipeline in 4-30 s, two at a time
+(`graphics_pipeline_maker`, 2 threads). So that run could not show whether the fix works. The
+shader service was left compiling in everything mode, with ~8,100 programs to go, about 2.5 h.
+Per the user's rule, stop it during measured runs and restart it when not testing.
+
+**Next steps, in order:**
+1. Let the service finish the mesh programs (`logs\serve.txt`). Then build the mesh pipelines
+   into the driver cache before testing: `tools\step3\prebuild-americas.ps1 -What graphics`
+   (heavy; run it while nobody is testing). Or raise the pipeline maker's threads (memory:
+   +300-500 MiB commit per compile).
+2. Run with `AMERICAS_DUMP_TARGETS=1 AMERICAS_INDIRECT_TRACE=1 AMERICAS_TRACE_FRAMES=auto` and
+   stop as soon as `targets:` lines appear. If the G-buffer targets are still empty, apply the
+   pipeline-statistics probe that is ready: `python -I scripts\wip-pipeline-stats.py` patches
+   list.cpp (`AMERICAS_PIPELINE_STATS=1`: per host list of the world frame, mesh threads and
+   primitives, clipper in/out, pixels shaded). It is written but not built or tested yet. Its
+   numbers say which stage loses the geometry: mesh output, clipping, depth, or pixels.
+3. The user's direction: the reference runs this game in-game with the world drawing, so where
+   we differ on a rendering path, theirs is the guide. Before any translator change, audit the
+   related format decodes against it (exports, descriptors, samplers, interpolation, depth and
+   stencil) and batch the fixes into one recompile.
+4. Then the rest of the skips (`frame N: skipped so far:`): the 6 mask-form mesh pipelines AMD's
+   compiler crashes on (`am-shaders translate <marker>` now prints `masks because of <insn>`),
+   the copies of textures the GPU writes to footprints, CopyTextureRegion between element sizes,
+   and CPU texture hashing slowed by paging (process commit ~21 GiB on 16 GB RAM).
+
+**Runs today:** `logs\run-1130-1555-gpu-uploads.txt` (GPU uploads: the world reached, 1-3 fps),
+`run-1130-1634-skips-fixes.txt`, `run-1130-1649-partial-uploads.txt`, `run-1130-1703/1727`
+(world-frame descriptions), `run-1130-1733-indirect.txt`, `run-1130-1739-targets.txt`,
+`run-1130-1744-depth.txt` (G-buffer and depth empty; shadow maps nearly empty). Commits today:
+54a4527, 7eb0094, 8103d6a and the one with this section.
