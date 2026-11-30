@@ -1,0 +1,44 @@
+# The one way to start a test run of the game (HANDOFF.md, "Standard procedures").
+# Opens a console window of its own (the user watches it), runs the world script to the world (or,
+# with -Menus, no script), DRED on, the memory cap, and any AMERICAS_* switches. When the run ends
+# (its timeout, the window closed, or the game stopped with `Stop-Process -Name americas`) its log is
+# kept as logs\run-<MMdd-HHmm>-<Name>.txt. Refuses to start while a game runs.
+#
+#   powershell -NoProfile -File scripts\run-game.ps1 -Name stats -Minutes 20 -Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1
+param(
+  [Parameter(Mandatory = $true)][string]$Name,  # what the run tests, a few words: names its log
+  [int]$Minutes = 15,                           # it ends itself after this (thread stacks in logs\hang.txt)
+  [int]$MemoryMiB = 32768,                      # the commit cap (the PC's commit limit is 64 GiB)
+  [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too)
+  [switch]$Menus,                               # no menu script: the game waits in its menus
+  [switch]$NoDred                               # DRED off (it is on by default: a lost device names its work)
+)
+$ErrorActionPreference = 'Stop'
+if (Get-Process americas -ErrorAction SilentlyContinue) {
+  throw 'a game run is still going: end it first (Stop-Process -Name americas); one run at a time'
+}
+$root = 'C:\Project Americas'
+$stamp = Get-Date -Format 'MMdd-HHmm'
+$safe = ($Name -replace '[^A-Za-z0-9_-]', '-')
+$keep = "$root\logs\run-$stamp-$safe.txt"
+$lines = @('@echo off', "title Project Americas: $safe", "cd /d `"$root`"")
+if (-not $Menus) { $lines += "set AMERICAS_SCRIPT=@$root\scripts-run\to-world.txt" }
+if (-not $NoDred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
+foreach ($item in $Set) {
+  foreach ($s in ($item -split ',')) {
+    $s = $s.Trim()
+    if (-not $s) { continue }
+    if ($s -notmatch '^AMERICAS_[A-Z0-9_]+=') { throw "not an AMERICAS_* switch: $s" }
+    $lines += "set $s"
+  }
+}
+$lines += "`"$root\build\release\bin\americas.exe`" --timeout $($Minutes * 60) --memory-limit $MemoryMiB"
+$lines += 'set CODE=%ERRORLEVEL%'
+$lines += "copy /y `"$root\logs\run.log`" `"$keep`" >nul"
+$lines += 'echo.'
+$lines += "echo Run ended (code %CODE%); its log is kept as $keep"
+New-Item -ItemType Directory -Force "$root\tools\runs" | Out-Null
+$cmd = "$root\tools\runs\run-$stamp-$safe.cmd"
+Set-Content -Path $cmd -Value $lines -Encoding ASCII
+Start-Process -FilePath cmd.exe -ArgumentList '/c', "start `"`" `"$cmd`"" -WorkingDirectory $root
+"started $stamp '$safe' ($Minutes min, $MemoryMiB MiB, switches: $($Set -join ',')); log kept as $keep when it ends"
