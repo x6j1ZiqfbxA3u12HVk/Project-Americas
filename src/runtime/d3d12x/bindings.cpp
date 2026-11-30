@@ -571,8 +571,17 @@ struct Bindings {
         }
       }
     }
-    for (Texture& t : textures) {
+    // At most kLiveBytes hashed a submission, the textures taken in turn: in the world thousands
+    // are new (live) at once, and hashing them all at every submission, under the lock, held each
+    // submission (and the storage threads' writes, which wait for the lock) for seconds: a frame
+    // every 4-6 s with the GPU idle.
+    const size_t n = textures.size();
+    uint64_t budget = kLiveBytes;
+    size_t visited = 0;
+    for (; visited < n && budget; ++visited) {
+      Texture& t = textures[(live_next + visited) % n];
       if (t.dirty || t.watched || !t.resource || t.quiet > kLiveRounds) continue;
+      budget -= std::min(t.size, budget);
       if (checksum_of(t.address, t.size) != t.checksum) {
         t.dirty = true;
         t.quiet = 0;
@@ -580,7 +589,11 @@ struct Bindings {
         ++t.quiet;
       }
     }
+    live_next = n ? (live_next + visited) % n : 0;
   }
+  static constexpr uint64_t kLiveBytes = uint64_t{32} << 20;
+  static constexpr uint64_t kUploadPerSubmission = uint64_t{64} << 20;
+  size_t live_next = 0;
 
   // The uploads' own lists, run ahead of the title's in the same submission; each reused once
   // the GPU is past it.
@@ -689,14 +702,18 @@ struct Bindings {
     uint64_t in_flight = 0;
     for (const Retired& r : retired) in_flight += r.bytes;
     size_t deferred = 0;
+    // And at most kUploadPerSubmission of them in one upkeep: each is read and detiled on the CPU
+    // under the lock, and the submission waits for it.
+    uint64_t this_upkeep = 0;
     for (Texture& t : textures) {
       if (!t.dirty || !t.resource) continue;
-      if (in_flight >= budget) {
+      if (in_flight >= budget || this_upkeep >= kUploadPerSubmission) {
         ++deferred;
         continue;
       }
       const size_t before = retired.size();
       upload_texture(list, t);
+      this_upkeep += t.size;
       for (size_t k = before; k < retired.size(); ++k) in_flight += retired[k].bytes;
     }
     if (deferred) {

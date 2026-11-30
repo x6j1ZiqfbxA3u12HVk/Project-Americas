@@ -795,6 +795,27 @@ struct Indirect {
 int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name);
 void timing_end(ID3D12GraphicsCommandList* list, int64_t n);
 
+// A spilled user-data table (dispatch): `dwords` written at a slot of a ring in title memory the
+// GPU sees (16 MiB, 256 bytes a table: 65,536 dispatches before a slot is used again, far more than
+// the GPU is ever behind). Returns its address, 0 when there is none.
+uint64_t spill_table(const uint32_t* dwords, uint32_t count) {
+  static constexpr uint64_t kRing = uint64_t{16} << 20, kSlot = 256;
+  static uint8_t* const ring = [] {
+    auto* r = static_cast<uint8_t*>(mem::allocate_title_range(kRing, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (r && !open_gpu_window(reinterpret_cast<uint64_t>(r))) {
+      logf("gpu: no GPU window over the spilled user-data tables");
+      return static_cast<uint8_t*>(nullptr);
+    }
+    if (r) logf("gpu: spilled user-data tables at 0x%s", hex(reinterpret_cast<uint64_t>(r)).c_str());
+    return r;
+  }();
+  static std::atomic<uint64_t> next{0};
+  if (!ring || !count) return 0;
+  uint8_t* at = ring + (next.fetch_add(1, std::memory_order_relaxed) % (kRing / kSlot)) * kSlot;
+  std::memcpy(at, dwords, std::min<uint64_t>(uint64_t{count} * 4, kSlot));
+  return reinterpret_cast<uint64_t>(at);
+}
+
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
@@ -870,9 +891,54 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   }
   uint32_t cs[kUserDataConstants] = {};
   if (const std::vector<UserSlot>* layout = compute_user_layout(h.pipeline)) {
+    // Spilled user data: a compute program has at most 16 user SGPRs; a layout that places
+    // parameters at user-data dword 16 or above keeps them in a table in memory instead, whose
+    // 40-bit address arrives in s0 and s1 (bits 32-39), dword N at byte 4 * (N - 16). The console
+    // writes that table at the dispatch; so do we, in title memory the GPU sees through the page
+    // table (a ring of tables, each used once). Unwritten, the structure builder's copy programs
+    // read a step of 0 and spun 2 s on every call.
+    uint32_t spill[48] = {};
+    uint32_t spill_dwords = 0;
+    for (const UserSlot& u : *layout) {
+      if (u.slot >= HostList::kParams || u.user < 16) continue;
+      const uint32_t at = u.user - 16u;
+      if (u.root == 3 && at < 48) {
+        spill[at] = static_cast<uint32_t>(h.compute_args[u.slot]);
+        spill_dwords = std::max(spill_dwords, at + 1);
+      } else if (u.root == 1 && at + 1 < 48) {
+        spill[at] = static_cast<uint32_t>(h.compute_args[u.slot]);
+        spill[at + 1] = static_cast<uint32_t>(h.compute_args[u.slot] >> 32);
+        spill_dwords = std::max(spill_dwords, at + 2);
+      } else if (u.root == 0) {
+        const std::vector<uint32_t>& values = h.compute_constants[u.slot];
+        for (uint32_t k = 0; k < values.size() && at + k < 48; ++k) spill[at + k] = values[k];
+        spill_dwords = std::max<uint32_t>(spill_dwords, std::min<uint32_t>(48, at + static_cast<uint32_t>(values.size())));
+      }
+    }
+    if (spill_dwords) {
+      // Only the console's ray-tracing structure builder (XboxBvhBuilder.dll) spills its user data.
+      // Its stages feed each other through memory and only work all together; given real
+      // arguments, they hung the GPU at the world's start (2 s TDR in the giant 24ea's rounds). Off
+      // until ray tracing is done (AMERICAS_BVH_BUILDER=1 runs it): the world renders without its
+      // structures.
+      static const bool builder = GetEnvironmentVariableA("AMERICAS_BVH_BUILDER", nullptr, 0) != 0;
+      if (!builder) {
+        ++g_dispatches_skipped;
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+          logf("gpu: a dispatch of the structure builder's %s skipped (AMERICAS_BVH_BUILDER=1 runs it)",
+               compute_marker_of(h.pipeline).substr(0, 16).c_str());
+        }
+        return;
+      }
+      if (const uint64_t spilled = spill_table(spill, spill_dwords)) {
+        cs[0] = static_cast<uint32_t>(spilled);
+        cs[1] = static_cast<uint32_t>(spilled >> 32) & 0xFFu;
+      }
+    }
     // The program's own placement: each root parameter at the user-data dword its metadata names.
     for (const UserSlot& u : *layout) {
-      if (u.slot >= HostList::kParams || u.user >= kUserDataConstants) continue;
+      if (u.slot >= HostList::kParams || u.user >= kUserDataConstants || u.user >= 16) continue;
       if (u.root == 3) {
         cs[u.user] = static_cast<uint32_t>(h.compute_args[u.slot]);
       } else if (u.root == 1) {
@@ -903,6 +969,20 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       for (const uint32_t w : words) text += " " + hex(w);
       logf("gpu: watched %s%s: user data %s %s %s %s; at 0x%s:%s", watched.c_str(), indirect ? " (indirect)" : "", hex(cs[0]).c_str(),
            hex(cs[1]).c_str(), hex(cs[2]).c_str(), hex(cs[3]).c_str(), hex(at).c_str(), text.c_str());
+      // Where they came from: the program's layout (root type, user dword, parameter), the root
+      // signature's parameters (type) and the arguments the list holds.
+      std::string why;
+      if (const std::vector<UserSlot>* layout = compute_user_layout(h.pipeline)) {
+        for (const UserSlot& u : *layout) why += " [root " + std::to_string(u.root) + " s" + std::to_string(u.user) + " param " + std::to_string(u.slot) + "]";
+      } else {
+        why = " no layout (arguments from s8)";
+      }
+      why += "; root signature " + hex(reinterpret_cast<uint64_t>(h.compute_root_signature)) + ":";
+      for (size_t k = 0; k < rs->parameters.size() && k < 8; ++k) {
+        why += " p" + std::to_string(k) + " type " + std::to_string(rs->parameters[k].type) + " = " + hex(h.compute_args[k]) + "/" +
+               std::to_string(h.compute_constants[k].size()) + "c";
+      }
+      logf("gpu: watched %s: layout%s", watched.c_str(), why.c_str());
     }
   }
   {
