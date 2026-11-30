@@ -27,13 +27,17 @@ agent's preference.
    the shader service or prebuild. If a new procedure is needed, add it as a script in `scripts\`
    (versioned), list it in section 2, and use only that from then on. No new one-off `.cmd` files
    in `C:\Project Americas\tools` (the old ones are in `tools\retired`).
-3. **Check the reference before guessing.** `ref\` (git-ignored) holds working references for this
-   same game (section 3 says where things are). **Whenever a cause is not clear after one look, a
-   fix did not work, or before any change to how the console's GPU, memory, queues or shaders are
-   modelled: read how the furthest reference does it, first.** Write in the notes what it does
-   and whether we match. A smart method there: implement it ourselves, our own code. Never copy
-   code, never run its executables, never name the references in anything we produce (code,
-   comments, commits, this file): say "the reference".
+3. **Check the console SDK docs and the reference before guessing.** **Whenever a cause is not
+   clear after one look, a fix did not work, or before any change to how the console's GPU,
+   memory, queues, shaders or an API is modelled: first read the SDK docs' page on that feature
+   (`tools\gdkx-docs`, `grep -rli "<feature>"`; e.g. mesh shaders are in
+   `features\graphics\newfeatures\ms\`), then how the furthest reference does it** (`ref\`,
+   git-ignored; section 3 says where). The SDK says what the console does; the reference shows
+   one working way to do it on PC; neither is always right, so judge both. Write in the notes
+   what each says and whether we match. A smart method: implement it ourselves, our own code.
+   Never copy code or text, never run either's executables, never name the references or the
+   SDK in anything we produce (code, comments, commits, this file): say "the reference", "the
+   SDK docs".
 4. **Use the hardware fully; no invented caps.** Do not add fixed fractions or limits on memory,
    video memory, threads or time (like "40 % of the card") on your own. Size by what the system
    reports (DXGI's budget minus what is in use, the PC's commit limit, the core count) with only a
@@ -220,7 +224,11 @@ ray-tracing structure builder (off); 2D T# of mode 2 not made from title memory.
   never poll with no-op calls.
 * **Console GPU programs:** each starts with a 24-byte marker (`am-shaders` finds programs by it);
   decode by control flow, not linearly. Mesh programs are merged stages: 8 system SGPRs, the
-  console's 8, then root parameters from s16; vertex/pixel from s8. Compute programs over 16 user
+  console's 8, then root parameters from s16; vertex/pixel from s8. The SDK docs' mesh pages say:
+  thread n exports output slot n; the console compiler grows the group to the largest output
+  array and moves other writes through groupshared memory; DispatchMesh's Y and Z are 1 and X may
+  pass 65,535; an amplification shader is a compute pass whose payload address is patched into a
+  mesh-shader register. Compute programs over 16 user
   dwords spill to a table at s0/s1. Register tables (FSSM record +0x28, count +0x38, 20-byte entries)
   name heaps (types 5/6) and parameters.
 * **D3D12 traps that removed the device:** views of depth textures in color formats (stencil is

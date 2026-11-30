@@ -7,8 +7,9 @@ way to build, test, run the game, run the shader service and prebuild; section 4
 The essentials, so they are never missed:
 - Use the procedures in HANDOFF section 2 (scripts in `scripts\`); do not invent new ways or new
   one-off run scripts.
-- When a cause is unclear or a fix did not work, check how the reference in `ref\` does it before
-  guessing (HANDOFF section 3 says where). Never copy its code or name it in what we produce.
+- When a cause is unclear, a fix did not work, or before modelling a console feature: read the
+  console SDK docs' page on it (`C:\Project Americas\tools\gdkx-docs`) and how the reference in
+  `ref\` does it, before guessing (HANDOFF rule 3). Never copy either or name them in what we produce.
 - No invented caps on memory, video memory, threads or time: use what the system reports.
 - Do not move, delete or mass-invalidate the shader cache (`C:\Project Americas\cache\shaders\dxil\rt6`).
 - At the end of a session: stop runs, restore diagnostic shader variants, replace HANDOFF section 4
