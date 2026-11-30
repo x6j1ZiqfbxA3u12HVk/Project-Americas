@@ -106,6 +106,8 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_WATCH_MESH=<blocks prefix>` | a mesh pipeline's root arguments and SGPRs |
 | `AMERICAS_DEBUG_BUFFER=1` | 4 MiB at 0xFF00000000 the GPU sees; `debug: slot N:` lines (for probe variants) |
 | `AMERICAS_SLOT_CHECK=1` | reports table entries naming freed view slots |
+| `AMERICAS_SKIP_DRAWS=<text>,...` | mesh draws of pipelines whose description holds a text are skipped |
+| `AMERICAS_LAZY_COPY_MB=<MiB>` | a ceiling for the lazy-pool copies in video memory (default: none) |
 | `AMERICAS_BVH_BUILDER=1` | runs the console's ray-tracing structure builder (off: it hangs the GPU) |
 | `AMERICAS_LIST_WAIT_MS`, `AMERICAS_WAIT_FORCE=0` | list-wait let-go time; the present's forced run of held work off |
 | `AMERICAS_OUTPUT_SIZE=WxH` | the window's swap chain size (default 1280x720; the game still renders 4K) |
@@ -182,15 +184,23 @@ breadcrumbs. Right before it the driver itself was failing: compute pipelines re
 apart: (a) the mesh programs' real path (bad descriptor indices), (b) the system running out of
 memory/driver resources once the world's mesh work starts.
 
+**Run 2321 (`logs\run-1130-2321-skip-mesh-draws.txt`, every console mesh draw skipped with the new
+`AMERICAS_SKIP_DRAWS=GraphicsPipelineStateX`):** the device was still lost, later (ExecuteIndirect
+#262,144, frame ~2537): a hang with a page fault at GPU 0x366ab10000 in a **compute** dispatch,
+program `18af80d536edfe03` (265x1x1). So it is not the mesh programs alone: since the lazy-pool data
+became visible to the GPU, world work of several kinds faults at addresses no buffer of ours covers.
+
 **Next steps, in order:**
-1. **Tell (a) from (b):** the same run with the G-buffer/world mesh draws skipped but the copies on
-   (a switch to skip draws of pipelines by description is needed; `AMERICAS_SKIP_PROGRAMS` covers
-   compute only): if the device survives, it is the mesh programs; then read `03ff7311…` and
-   `235180d5…` (`am-shaders disasm`/`translate`) for how they index the game's heap (s23 + index *
-   32), and compare with how the reference handles heap-indexed descriptors (rule 3: it mirrors the
-   game's heap into a host heap one for one and indexes that). If it still dies, it is memory: look
-   at the process commit / working set before the loss and what grows (`AMERICAS_SAMPLE`, the frame
-   lines' `memory:` breakdown).
+1. **Find what makes the GPU leave valid memory now that the lazy data is visible.** Candidates:
+   (a) the copies hold wrong data (a page uploaded into the wrong place, or stale: the game's own CPU
+   writes to those pages are not seen), so programs read garbage indices or addresses; (b) programs
+   that take descriptor indices from that data and index `ResourceDescriptorHeap` with them (a heap
+   index past the heap reads a garbage descriptor: a fault at a random address). Steps: GPU-based
+   validation on the compute program (`-Set AMERICAS_D3D12_GBV=18af80d536edfe03`: compute is matched
+   by marker prefix and works at speed); read its translation (`am-shaders translate <marker>`) for
+   heap indexing; compare a few lazy pages' copy with title memory (a check pass on the CPU: read
+   back one chunk's copy and compare with its mirror view). Rule 3: the reference keeps its copies
+   current by guarding physical-page views read-only; we do not yet.
 2. When the world draws: `-Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1` shows primitives
    and pixels in the G-buffer; then the gaps of the copies (the game's own CPU writes into lazy views
    that are not texture memory are not seen: the reference guards physical-page views read-only).

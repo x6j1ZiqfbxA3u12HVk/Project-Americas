@@ -1460,6 +1460,26 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
                    : "mesh draw: no root signature or not a mesh pipeline");
     return;
   }
+  // AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): mesh draws of pipelines whose description holds one
+  // of them are skipped (counted), to tell a fault in their programs from one elsewhere.
+  static const std::string skip_draws = [] {
+    char text[1024] = {};
+    const DWORD n = GetEnvironmentVariableA("AMERICAS_SKIP_DRAWS", text, sizeof text);
+    return n && n < sizeof text ? std::string(text, n) : std::string();
+  }();
+  if (!skip_draws.empty()) {
+    const std::string described = describe_pipeline(h.pipeline);
+    for (size_t at = 0; at < skip_draws.size();) {
+      size_t end = skip_draws.find(',', at);
+      if (end == std::string::npos) end = skip_draws.size();
+      if (end > at && described.find(skip_draws.substr(at, end - at)) != std::string::npos) {
+        ++g_draws_skipped;
+        note_skip("mesh draw: skipped by AMERICAS_SKIP_DRAWS");
+        return;
+      }
+      at = end + 1;
+    }
+  }
   // AMERICAS_D3D12_GBV=<text>,...: a list drawing a mesh pipeline whose description (its blocks
   // name, its programs' containers) holds one of them is validated on the GPU.
   if (const std::string& wanted = present::gbv_programs(); !wanted.empty() && wanted != "all") {
