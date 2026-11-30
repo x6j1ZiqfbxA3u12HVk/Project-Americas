@@ -161,6 +161,7 @@ struct HostList {
   uint64_t epoch = 0;  // the bindings' drop epoch when it began (bindings_drop_epoch)
   int stats_index = -1;  // AMERICAS_PIPELINE_STATS: its query in the world frame's statistics
   std::string stats_targets;  // and the targets it bound meanwhile
+  std::string dred_name;      // with DRED: this recording's debug name (mesh_name)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
   uint32_t target_count = 0;
@@ -303,8 +304,8 @@ void capture(Recording& r, Command& c) {
 void forget_dispatch_names(const void* list);
 std::string dispatch_name(const void* list, uint32_t nth);
 std::string indirect_name(const void* list, uint32_t nth);
-std::string mesh_name(const void* list, uint32_t nth);
-void note_mesh_name(const void* list, std::string name);
+std::string mesh_name(const std::string& list, uint32_t nth);
+void note_mesh_name(const std::string& list, std::string name);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
 // summary describes is recorded counts its GPU work (pipeline statistics: mesh threads and the
@@ -516,6 +517,12 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.epoch = bindings_drop_epoch();
   if (present::dred_enabled()) {
     forget_dispatch_names(h.list.Get());
+    // A name of its own for each recording: DRED reports a reset list's address as 0 but keeps
+    // its debug name, by which the mesh dispatches' names are found.
+    static std::atomic<uint64_t> recordings{0};
+    h.dred_name = "am list " + std::to_string(recordings.fetch_add(1, std::memory_order_relaxed));
+    const std::wstring wn(h.dred_name.begin(), h.dred_name.end());
+    h.list->SetName(wn.c_str());
     static std::once_flag once;
     std::call_once(once, [] {
       present::set_dispatch_namer(&dispatch_name);
@@ -734,15 +741,25 @@ std::string indirect_name(const void* list, uint32_t nth) {
   return it == g_indirect_names.end() || nth >= it->second.size() ? std::string() : it->second[nth];
 }
 
-std::map<const void*, std::vector<std::string>> g_mesh_names;  // the same for DispatchMesh
+// DispatchMesh names by the recording's debug name (HostList::dred_name); the latest 4096
+// recordings are kept.
+std::map<std::string, std::vector<std::string>> g_mesh_names;
+std::deque<std::string> g_mesh_name_order;
 
-void note_mesh_name(const void* list, std::string name) {
+void note_mesh_name(const std::string& list, std::string name) {
   std::lock_guard g(g_dispatch_names_lock);
-  auto& v = g_mesh_names[list];
-  if (v.size() < 16384) v.push_back(std::move(name));
+  auto [it, added] = g_mesh_names.try_emplace(list);
+  if (added) {
+    g_mesh_name_order.push_back(list);
+    if (g_mesh_name_order.size() > 4096) {
+      g_mesh_names.erase(g_mesh_name_order.front());
+      g_mesh_name_order.pop_front();
+    }
+  }
+  if (it->second.size() < 16384) it->second.push_back(std::move(name));
 }
 
-std::string mesh_name(const void* list, uint32_t nth) {
+std::string mesh_name(const std::string& list, uint32_t nth) {
   std::lock_guard g(g_dispatch_names_lock);
   auto it = g_mesh_names.find(list);
   return it == g_mesh_names.end() || nth >= it->second.size() ? std::string() : it->second[nth];
@@ -752,7 +769,6 @@ void forget_dispatch_names(const void* list) {
   std::lock_guard g(g_dispatch_names_lock);
   g_dispatch_names.erase(list);
   g_indirect_names.erase(list);
-  g_mesh_names.erase(list);
 }
 
 std::string dispatch_name(const void* list, uint32_t nth) {
@@ -1582,7 +1598,14 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     if (c.a[0]) note_skip("mesh draw: over 65,535 groups");
     return;
   }
-  if (present::dred_enabled()) note_mesh_name(list, describe_pipeline(h.pipeline).substr(0, 120) + ", " + std::to_string(groups) + " groups");
+  if (present::dred_enabled()) {
+    const std::string name = describe_pipeline(h.pipeline).substr(0, 120) + ", " + std::to_string(groups) + " groups";
+    note_mesh_name(h.dred_name, name);
+    // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
+    const std::string marker = "DispatchMesh " + name;
+    const std::wstring w(marker.begin(), marker.end());
+    list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
+  }
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
   timing_end(list, timed);

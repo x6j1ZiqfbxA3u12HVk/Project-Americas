@@ -63,8 +63,10 @@ using DispatchNamer = std::string (*)(const void* list, uint32_t nth);
 void set_dispatch_namer(DispatchNamer namer);
 // The same for a list's ExecuteIndirect operations (the nth of the list's).
 void set_indirect_namer(DispatchNamer namer);
-// The same for a list's DispatchMesh operations (the nth of the list's).
-void set_mesh_namer(DispatchNamer namer);
+// The same for a list's DispatchMesh operations, found by the list's debug name (DRED reports a
+// reset list's address as 0).
+using NameNamer = std::string (*)(const std::string& list_name, uint32_t nth);
+void set_mesh_namer(NameNamer namer);
 // More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces).
 using LossReporter = void (*)();
 void set_loss_reporter(LossReporter reporter);

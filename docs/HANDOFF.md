@@ -151,68 +151,46 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~00:20.*
+*As of 2026-12-01 ~01:05.*
 
-**Where the game is:** it boots, runs the menus by script, loads the world (32 GiB cap; ~17 GiB
-peak) and starts the intro cutscene; the 2D parts and the intro video draw (video confirmed by the
-user). The 3D world has never drawn yet.
+**Where the game is:** it boots, runs the menus by script, loads the world and starts the intro;
+2D and the intro video draw. The 3D world has never drawn yet.
 
-**What changed this session (all committed):**
-* Lazy physical pool: the GPU now sees it. The game's streamed meshes/textures live in the lazy
-  part of the physical page pool (7.6 GiB, committed on touch), which our page table did not map
-  (the world was black). Since bde0b30, every lazy-pool page the GPU maps has a copy in video
-  memory (gpu_memory.cpp `lazy_window`, `take_lazy` + `record_lazy_copies` at each page-table
-  flush, with the lock released). The copies use as much video memory as DXGI's budget allows,
-  less a 512 MiB reserve; there is no fixed cap.
-* Two freezes fixed (lock cycles, found with `scripts\stacks.py`): the GPU-memory lock vs. title
-  memory's lock, and threads created under the bindings lock (now a persistent upload pool).
-* Green video fixed: texture uploads ask `gpu_sees()`, which does not count lazy copies, because
-  the CPU side may be newer. Console copies ask `gpu_maps()`, which does count them, because they
-  hold the GPU's writes (eaee191).
-* **Mesh fault cause (997a20a, found by reading the reference):** our mesh translation exported
-  primitive indices as they came, so a primitive naming a vertex no lane writes had the host read
-  garbage. That caused the page faults at random addresses at the first world frames (runs 2339,
-  2342: DRED at a direct `DispatchMesh`). Such primitives are now culled (`AM_MS_WRITTEN`), and
-  lanes past the declared counts export nothing (`AM_MS_PRIMS`, `AM_MS_VERTS`). Test
-  `translate_mesh_exports_stay_within_counts`.
-* The 627 mesh programs the runs use were recompiled with it (the old DXIL kept in
-  `cache\shaders\bench\mesh-before-guards\`), and `prebuild.ps1 -What graphics` was run (94 built,
-  5,886 found, 15 failed). **AMD's compiler now crashes on ~5 more mesh pipelines**
-  (5d05/246b, e92b/cf86, 6f86/e087, 60f3/185d, 14da/b2fc; `cache\d3d12\compiler-crashes.txt`).
-  Their draws are skipped. They pair with the known masks-form pixel programs (below).
-* **Run 2358 (`logs\run-1130-2358-mesh-guards.txt`, the first with the guards): the device is
-  still lost at the same place.** At script step 22-24: `0x887a0006`, page fault at 0x6a29da7000,
-  DRED stopped at **operation 30 of a 208-operation list: the first direct `DispatchMesh` (op 42)
-  right after a `ClearRenderTargetView`**, the same spot as runs 2339 and 2342 (and 2342 had
-  `03ff7311`'s draws skipped, so it is another mesh pipeline). So the guards are right (keep them)
-  but not this fault's cause.
+**Done this session (committed):**
+* Rule 3 and CLAUDE.md: read the SDK docs' page on a feature first, then the reference. The SDK's
+  mesh-shader facts are in section 5.
+* Cleanup (~12.9 GB): old translator versions (`dxil\rt4`, `rt5`, `rt`), old-format and
+  pre-fix mesh DXIL, `cache\shaders\hlsl`, `bench`, the LLVM sources and archives, screenshots,
+  old executables. Kept: `rt6`, `by-source` (the service reuses it), `pack`, `runtime`.
+* **DRED names a direct `DispatchMesh`:** each host list recording gets a debug name
+  (`am list N`); DRED keeps it when it reports a reset list's address as 0, and the mesh names are
+  looked up by it (marker texts never reached DRED's report on this PC).
+* **The repeated world-start loss is pipeline `41b870cd57471866`** (mesh program
+  `f40880d5f64bff035ba146ee817f80d55d21fe037047f1ad`, pixel `041980d52fa1fe03…`; a direct
+  DispatchMesh of 1 group, run 0046: `0x887a0006`, DRED op 37). With its draws skipped
+  (`-Set AMERICAS_SKIP_DRAWS=41b870cd`, run 0052) the world got past every earlier loss point to
+  script step 29, where the device was **reset** (`0x887a0007`) with no unfinished list in DRED:
+  a different, new failure.
 
 **Next steps, in order:**
-1. **Name the mesh pipeline at that spot.** Our DRED report names a `Dispatch`'s program but not a
-   `DispatchMesh`'s (op 42 is printed bare): add the pipeline's description to op 42 (list.cpp,
-   where the DRED lines are made). Then one run tells which mesh/pixel programs fault. Then
-   GPU-based validation on just that pipeline (`-Set AMERICAS_D3D12_GBV=<description substring>`),
-   or skip it (`AMERICAS_SKIP_DRAWS=<substring>`) to see whether the next one faults too.
-2. Read that mesh program's HLSL (`am-shaders translate <marker> --raw <dir>`): what it loads
-   through the page table/binding table with addresses taken from the meshlet data (now real data
-   from the lazy copies). Compare with how the reference reads buffers in mesh programs (rule 3):
-   bounds, the null view, descriptor index clamps.
-3. **Port the reference's GPU write-back for the lazy copies (own code):** it records the ranges
-   GPU work writes (its shadow copies' `gpu_writes`/`writing`), copies only the bytes the GPU
-   changed back to title memory after the submission, and never re-uploads a GPU-written page
-   from stale CPU memory. Ours keeps GPU writes only on the card.
-4. **Masks-form programs AMD's compiler crashes on** (6 old pipelines + ~5 new): translate them
-   as lanes-as-threads (a waterfall loop over the lane's own value, no EXEC arithmetic). The old
-   handoff (`docs\archive`) has the bisection.
-5. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
+1. **Why `f40880d5…` hangs the GPU** (848 dwords, wave64, lanes as threads; it reads meshlet data
+   through `s_buffer_load`, typed buffer loads `tbuffer_load_format_*`, `image_load`,
+   `image_sample_lz`). Rule 3 first: the SDK docs' mesh pages, then how the reference translates
+   typed buffer loads and image reads in mesh programs. Then its HLSL
+   (`am-shaders translate f40880d5… --raw <dir>`): loops with a count from memory, the typed loads'
+   format decoding, the image helpers.
+2. The device reset at step 29 with 41b8 skipped: `0x887a0007` with no unfinished list may be a
+   driver timeout of other work or memory pressure; look at the log's memory lines before it and
+   at `logs\hang.txt`.
+3. Mesh dispatches over 65,535 groups: the console runs them (SDK docs); we skip them, the
+   reference clamps. Split them into several dispatches with a group offset.
+4. As before: the reference's GPU write-back for the lazy copies; the masks-form programs AMD's
+   compiler crashes on (`cache\d3d12\compiler-crashes.txt`); speed.
 
-**Shader service:** stopped for the run. It has about 6,800 programs "from an older translation"
-left (other mesh programs, pixel programs). Restart it when not testing: `scripts\shader-service.ps1`.
+**Shader service:** off; ~6,800 programs from older translations left. Restart when not testing:
+`scripts\shader-service.ps1`.
 
 **Installed diagnostic variants:** none.
-
-**Other open items:** dropped textures past the video memory budget wait for the GPU; the console's
-ray-tracing structure builder (off); 2D T# of mode 2 not made from title memory.
 
 ## 5. Lessons (durable)
 
