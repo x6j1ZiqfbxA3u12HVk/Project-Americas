@@ -3296,3 +3296,26 @@ rebuilds one pipeline in `americas --prebuild graphics` with one program's DXIL 
   the coverage change made "from an older translation", ~5,300) is compiled by a service started
   by hand between test runs: `tools\start-shader-service.ps1` (user's wish: no bulk recompiles
   next to a run being tested).
+
+### 2026-11-30 evening: why the world is black (found), the mesh primitive fix
+
+* **Where the image is lost** (run 1739/1744, `AMERICAS_DUMP_TARGETS=1`, `logs\target-*.bmp`): in
+  the world frame every G-buffer target (six 2560x1440: f29, f28 x4, f34) and the main depth
+  (2560x1440 D32S8, cleared to 0: reversed Z) stay untouched; only full-screen passes write (a
+  screen-position target, one cleared to 0.5 grey). The shadow maps (D16, cleared to 1) are
+  nearly untouched too. The G-buffer passes do issue ~600 indirect draws/mesh calls a frame
+  (`frame N: pipelines and draws (k)` pieces list them per command list).
+* `AMERICAS_INDIRECT_TRACE=1` (`gpu: indirect calls in 5 s`): ~90% of indirect mesh calls and of
+  indirect draws arrive with an empty first record (0 groups / 0 vertices) from the game's GPU
+  culling; the rest still drew nothing.
+* **Cause found for the rest:** our translation of the mesh programs' primitive export read the
+  three vertex indices as 10 bits; they are 9 bits with an edge flag above each (bits 9, 19, 29).
+  With edge flags set every index pointed 512 past the group's vertices and the host dropped the
+  triangle. Fixed in translate.cpp (`exp` target 20). All 6,325 compiled mesh programs were moved
+  to `cache\shaders\dxil\rt6-mesh-before-prim-fix` and are being compiled again by the service.
+* Still to check after that: whether the culling's empty records are right (they may be, once
+  geometry draws: depth for occlusion was empty), the 6 mesh pipelines AMD's compiler crashes on
+  (masks form), the CPU's hashing of textures (paging: process commit 21 GiB on 16 GB RAM).
+* Runs: short and targeted from now on (the user's wish): stop as soon as the run answers its
+  question; `AMERICAS_OUTPUT_SIZE` (DXGI output) is 1280x720 by default; the game still renders
+  its own 3840x2160 output and 2560x1440 scene (its choice, not the display's).
