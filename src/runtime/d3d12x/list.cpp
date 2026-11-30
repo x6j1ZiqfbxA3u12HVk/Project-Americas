@@ -886,6 +886,25 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   } else {
     user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_ALL, h.compute_args, h.compute_constants, cs, kUserDataConstants);
   }
+  // AMERICAS_WATCH_PROGRAM=<marker prefix> (diagnosis): that program's user data and the first 64
+  // bytes at the address in its first two (s[0..1], as its loads take it), as the CPU sees them at
+  // recording, for its first 16 dispatches.
+  static const std::string watched = [] {
+    char text[64] = {};
+    return GetEnvironmentVariableA("AMERICAS_WATCH_PROGRAM", text, sizeof text) ? std::string(text) : std::string();
+  }();
+  if (!watched.empty() && compute_marker_of(h.pipeline).rfind(watched, 0) == 0) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      const uint64_t at = cs[0] | (uint64_t{cs[1] & 0xFFFFu} << 32);
+      uint32_t words[16] = {};
+      guarded_copy(words, reinterpret_cast<const void*>(at), sizeof words);
+      std::string text;
+      for (const uint32_t w : words) text += " " + hex(w);
+      logf("gpu: watched %s%s: user data %s %s %s %s; at 0x%s:%s", watched.c_str(), indirect ? " (indirect)" : "", hex(cs[0]).c_str(),
+           hex(cs[1]).c_str(), hex(cs[2]).c_str(), hex(cs[3]).c_str(), hex(at).c_str(), text.c_str());
+    }
+  }
   {
     static std::mutex told_lock;
     static std::set<const void*> told;

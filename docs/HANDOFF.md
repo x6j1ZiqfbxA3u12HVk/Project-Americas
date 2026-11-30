@@ -3119,3 +3119,11 @@ The frame waits for it, list waits time out (2 s each) behind it: the one-frame-
    needed, make the limit a root constant instead (one rebuild, then tunable).
 3. Then rerun the timing run: with that program fixed, the next-longest work is under 110 ms per
    5 s, so frames should come at a playable rate and the world image can be looked at.
+
+**Step 1's diagnostic is built (AMERICAS_WATCH_PROGRAM=<marker prefix>: that program's user data and
+the 64 bytes at the address in its s[0..1], logged at its first 16 dispatches).** A run with it
+(`tools\game-run-world-watch.cmd 128f80d52805fe03`) was started at 02:57 and was still at the
+world start (slowed by in-game pipeline builds of programs dispatched for the first time) when the
+usage ran out; it ends itself at ~03:18. **First thing next session:** copy `logs\run.log` to
+`logs\run-1130-0257-watch.txt` before any other run, then `grep "gpu: watched" ` it: the dword at
++16 is the loop's step (0 = the spin). If there are no such lines, run the script again.
