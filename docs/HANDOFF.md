@@ -3161,3 +3161,22 @@ Overnight (user asleep, heavy runs OK), commits b9e6880, c5974f6:
 * Screenshots: `script-N.bmp` are 3840x2160 BMPs; shrink with System.Drawing to look at them.
 * The prebuild skip list (`cache\d3d12\prebuild-skip.txt`) has 15 graphics/mesh pipelines AMD's
   compiler crashes on; game runs refuse those (their draws skipped).
+
+### A reference that runs the game on this PC's GPU with 16 GB (user, 2026-11-30 ~04:40)
+
+* `ref\RAZDA4A-XEN-main` (the user's): a prebuilt release (exe + docs; do not run its executables)
+  of a fork of the same lineage as the other references. Its README claims 13-20 fps native on a
+  Ryzen 5 5600 + **RX 9060 XT 16 GB, 16 GB RAM** (this PC's GPU). Its **full source** (Rust, branch
+  `release/stage38-main`) is downloaded to `ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main`
+  (`ref/` is excluded from git; read to understand, never copy, never name it in what we produce).
+* Already confirmed there: the ray-tracing structure builder is **off** by default
+  (`pipeline::builder_runs`, `VICTORY_BVH_BUILDER=1` turns it on) with an **ambient-light stand-in**
+  (`crates\victory-gpu\src\ambient.rs`) for what it would light. Lists are cut at memory-value waits
+  as ours are (`list.rs` `cut`, `ValueWait`); a wait's value is read without asking Windows first
+  (VirtualQuery over the 1.1 GB allocation at 0xd00000000 cost ~8 ms a question, seconds a frame).
+* **Next session, first:** compare how it orders the queues' value writes against the waits
+  (`list.rs` around `ValueWait::met` and the submission of cut parts, `host.rs` ~7480 "a value written
+  at the bottom of the pipe"), against our `queue.cpp` held queues and `ValueWriter`: our world frames
+  stall on waits for values one frame ahead (see the section above). Also its docs\en\changelog.md
+  (per-wave fixes: upload pool recycling, descriptor caching, page scatter batching, cold-PSO caps)
+  and performance.md for what got it to playable rates.
