@@ -1398,6 +1398,33 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   uint32_t ms[kMeshUserDataConstants] = {}, ps[kUserDataConstants] = {};
   user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_MESH, h.args, h.constants, ms, kMeshUserDataConstants, kMeshUserDataFirst);
   user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants);
+  {
+    // AMERICAS_WATCH_MESH=<text in the pipeline's description, e.g. a program's short marker>
+    // (diagnosis): the mesh program's user SGPRs s16-s31 at its first draws, and the root
+    // signature's parameters (type, visibility, dwords) they come from.
+    static const std::string watch = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_WATCH_MESH", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    static std::atomic<int> watched{0};
+    if (!watch.empty() && watched.load(std::memory_order_relaxed) < 12) {
+      const std::string what = describe_pipeline(h.pipeline);
+      if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 12) {
+        std::string params, regs;
+        for (const RootParameter& p : rs->parameters) {
+          params += " [type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility) +
+                    (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? " n " + std::to_string(p.constants) : std::string()) + "]";
+        }
+        for (uint32_t k = 16; k < kMeshUserDataConstants; ++k) {
+          char t[16];
+          std::snprintf(t, sizeof t, " %08x", ms[k]);
+          regs += t;
+        }
+        logf("gpu: watched mesh draw (%s)%s: s16-s31%s; root parameters%s", what.substr(0, 90).c_str(), indirect ? " (indirect)" : "",
+             regs.c_str(), params.c_str());
+      }
+    }
+  }
   list->SetPipelineState(pso);
   list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, ms, 0);
   list->SetGraphicsRoot32BitConstants(1, kMeshUserDataConstants - kUserDataConstants, ms + kUserDataConstants, 0);
@@ -3153,7 +3180,8 @@ bool traced_summary(uint64_t frame) {
 bool summarized(uint64_t frame) { return frame <= 3 || frame % 300 == 0 || traced_summary(frame); }
 // Whether the frame being recorded now is the world frame the summary describes (the frame after
 // the last one presented; read without the summary's lock, from recording threads).
-bool world_frame_recording() { return traced_summary(frames_presented() + 1); }
+std::atomic<uint64_t> g_summary_frame{0};  // FrameLog::frame, readable without its lock
+bool world_frame_recording() { return traced_summary(g_summary_frame.load(std::memory_order_relaxed) + 1); }
 
 // The render targets a SetRenderTargets binds: size, format and the resource (to follow a target
 // from the pass that draws it to the ones that read it).
@@ -3835,6 +3863,7 @@ void frame_present() {
   }
   std::lock_guard g(f.lock);
   ++f.frame;
+  g_summary_frame.store(f.frame, std::memory_order_relaxed);
   {
     // Commit can jump within seconds (one run went from 15 to 25 GB between two summaries): the
     // memory line also goes out at every 2 GiB more than when it last did.

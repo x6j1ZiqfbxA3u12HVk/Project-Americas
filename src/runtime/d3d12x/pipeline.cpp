@@ -1813,7 +1813,8 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   std::atomic<uint64_t> compile_ms{0};
   std::mutex report_lock;
   ULONGLONG last_report = started;
-  const size_t total = only_listed ? only.size() : recipes.size();
+  size_t total = recipes.size();
+  if (only_listed) total = static_cast<size_t>(std::count_if(recipes.begin(), recipes.end(), [&](const GraphicsRecipe& r) { return only.count(recipe_name(r)) != 0; }));
   const auto progress = [&](bool force) {
     const ULONGLONG now = GetTickCount64();
     std::lock_guard g(report_lock);
