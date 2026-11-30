@@ -3074,3 +3074,13 @@ tab stops reading, cause not looked into), and the game now runs on; the log fil
 
 **Also (9f731d4):** after a device loss, the indirect trace lists the calls DRED's markers name
 near where the GPU stopped (`trace N`), not only the last 48 (`present::dred_named_traces`).
+
+### Later (~02:50): GPU timing by program, to name the slow frame work (c47750f)
+
+* `AMERICAS_GPU_TIMING=1`: GPU timestamps around every dispatch (direct, indirect, in parts),
+  indirect call and draw (mesh too); totals by program logged every 5 s (`gpu timing:` lines, the
+  dozen longest), and any single call over 250 ms at once. Run it with
+  `tools\game-run-world-timing.cmd` (32 GiB, DRED, timing, 20 min), then
+  `grep "gpu timing" logs\run.log`. That answers next step 1 above.
+* `prebuild-americas.ps1 -What wanted` was started at 02:48 (1,082 dispatched programs; most are
+  built already) so the timing run is not skewed by in-game driver builds.
