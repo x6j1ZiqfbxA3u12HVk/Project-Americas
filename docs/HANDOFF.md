@@ -157,19 +157,33 @@ of the physical page pool (7.6 GiB, committed on touch), which our GPU page tabl
 copying; as many as the card has room for, DXGI's budget less a 512 MiB reserve). Runs no longer
 freeze (both freezes tonight were lock cycles, found with `scripts\stacks.py`). With the copies,
 **the world's mesh programs now get real meshlet data and the device is lost at the world's first
-frames**: a page fault inside a `DispatchMesh` of a G-buffer list (run 2246,
-`logs\run-1130-2246-workers-stats.txt`: fault at GPU 0x7fbf01000, GPU local 13.6 of 14.4 GiB).
+frames**, in the world's first mesh lists (DRED: the GPU stopped at a direct `DispatchMesh`, op 42,
+in lists of many in a row; the pipelines there have mesh program `03ff73111a9829d6`, pixel
+`03fe193912de6ae1`, DispatchMesh(52,1,1)). Four runs tonight, each lost the device there:
+* 2232: TDR in a DispatchMesh (with the old meshlet probe variant; restored since);
+* 2246, 2252: page faults at **different addresses each run** (0x7fbf01000, 0xf86ff0e8000), far from
+  every lazy-pool copy and every logged window: an address computed by the GPU, not a buffer of ours;
+* 2308 (copies capped at 3 GiB, video memory not full): `0x887a0007` device reset, no breadcrumbs.
+So it is **not video memory pressure**. Mesh programs reach memory only through bounds-checked views
+(the page table's windows, the null view for unmapped pages) and the binding table (bounded
+lookups), so a fault at a random address points at a descriptor taken from outside the valid range
+(an image/buffer index that is garbage now that these programs run their real path), or a driver
+fault on our DXIL.
 
 **Video:** the intro video came out green in run 2226 (texture uploads read the lazy copies, which
 the game's own CPU writes never reach). Fixed in bde0b30 (such textures are uploaded from title
 memory itself): confirmed by the user (the video plays normally).
 
 **Next steps, in order:**
-1. **The mesh page fault.** Place 0x7fbf01000: the lazy chunks' GPU addresses are now logged
-   ("window N over lazy pool chunk C, in video memory ... GPU 0x... view 0x..."). Then: is it inside
-   or just past a chunk (a root view or a raw address used past a view's end), or memory freed or
-   evicted under pressure (VRAM was at its budget: check how the reference handles residency, its
-   `*-gpu` crate's residency and pool code)? A run with `-Set AMERICAS_PIPELINE_STATS=1` and DRED.
+1. **The world's mesh device loss.** GPU-based validation narrowed to those pipelines:
+   `-Set AMERICAS_D3D12_GBV=03ff73111a9829d6` (mesh draws are matched by their pipeline's
+   description since f2e676d; validating every mesh pipeline made the recording threads build
+   instrumented shaders in AMD's compiler for minutes: too slow to reach the world). A run with it
+   was started at 23:11 (`logs\run-1130-2311-gbv-03ff7311.txt`): read its `d3d12 debug (error` and
+   `GPU-BASED VALIDATION` lines. Then read that mesh program (`am-shaders disasm` / `translate`):
+   which descriptors it takes from the game's heap (s23 + index * 32) and how our translation
+   indexes ResourceDescriptorHeap with them. **Check how the reference translates the same mesh
+   program's descriptor and meshlet reads first** (rule 3: its `*-shader` crate).
 2. When the world draws: `-Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1` shows primitives
    and pixels in the G-buffer; then the gaps of the copies (the game's own CPU writes into lazy views
    that are not texture memory are not seen: the reference guards physical-page views read-only).
