@@ -147,90 +147,61 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-11-30 ~23:00.*
+*As of 2026-12-01 ~00:10.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world (32 GiB cap; ~17 GiB
-peak) and starts the intro cutscene; the 2D parts draw. The 3D world was black because the world's
-mesh programs read their meshlet data through the game's own GPU page mappings onto the *lazy* part
-of the physical page pool (7.6 GiB, committed on touch), which our GPU page table did not map.
+peak) and starts the intro cutscene; the 2D parts and the intro video draw (video confirmed by the
+user). The 3D world has never drawn yet.
 
-**Since bde0b30 the lazy-pool pages the GPU maps have copies in video memory** (gpu_memory.cpp:
-`lazy_window`, `take_lazy` + `record_lazy_copies` at each page-table flush, the lock released while
-copying; as many as the card has room for, DXGI's budget less a 512 MiB reserve). Runs no longer
-freeze (both freezes tonight were lock cycles, found with `scripts\stacks.py`). With the copies,
-**the world's mesh programs now get real meshlet data and the device is lost at the world's first
-frames**, in the world's first mesh lists (DRED: the GPU stopped at a direct `DispatchMesh`, op 42,
-in lists of many in a row; the pipelines there have mesh program `03ff73111a9829d6`, pixel
-`03fe193912de6ae1`, DispatchMesh(52,1,1)). Four runs tonight, each lost the device there:
-* 2232: TDR in a DispatchMesh (with the old meshlet probe variant; restored since);
-* 2246, 2252: page faults at **different addresses each run** (0x7fbf01000, 0xf86ff0e8000), far from
-  every lazy-pool copy and every logged window: an address computed by the GPU, not a buffer of ours;
-* 2308 (copies capped at 3 GiB, video memory not full): `0x887a0007` device reset, no breadcrumbs.
-So it is **not video memory pressure**. Mesh programs reach memory only through bounds-checked views
-(the page table's windows, the null view for unmapped pages) and the binding table (bounded
-lookups), so a fault at a random address points at a descriptor taken from outside the valid range
-(an image/buffer index that is garbage now that these programs run their real path), or a driver
-fault on our DXIL.
-
-**Video:** the intro video came out green in run 2226 (texture uploads read the lazy copies, which
-the game's own CPU writes never reach). Fixed in bde0b30 (such textures are uploaded from title
-memory itself): confirmed by the user (the video plays normally).
-
-**Run 2311 (narrowed GPU validation of `03ff73111a9829d6`'s pipelines,
-`logs\run-1130-2311-gbv-03ff7311.txt`):** no validation error at all, then `0x887a0007` with no
-breadcrumbs. Right before it the driver itself was failing: compute pipelines refused with E_FAIL in
-0 ms, `cannot open the allocation ... for the GPU` (OpenExistingHeapFromAddress), process commit
-19 GiB with a 1.5 GiB working set (heavy paging on 16 GB). So two suspects remain, not yet told
-apart: (a) the mesh programs' real path (bad descriptor indices), (b) the system running out of
-memory/driver resources once the world's mesh work starts.
-
-**Run 2321 (`logs\run-1130-2321-skip-mesh-draws.txt`, every console mesh draw skipped with the new
-`AMERICAS_SKIP_DRAWS=GraphicsPipelineStateX`):** the device was still lost, later (ExecuteIndirect
-#262,144, frame ~2537): a hang with a page fault at GPU 0x366ab10000 in a **compute** dispatch,
-program `18af80d536edfe03` (265x1x1). So it is not the mesh programs alone: since the lazy-pool data
-became visible to the GPU, world work of several kinds faults at addresses no buffer of ours covers.
-
-**Found after that (gpu_memory.cpp `gpu_maps`):** the video fix (bde0b30) made
-`gpu_sees()` answer no for lazy-pool copies, and the copy path (`gpu_reaches`, list.cpp) used it too:
-console copies out of lazy pages then ran **on the CPU from stale title memory**, putting old bytes
-over what GPU work had written (culling counts, indirect arguments: the kind of garbage that sends
-programs to random addresses). Copies now ask `gpu_maps()` (lazy copies count) and run on the GPU;
-texture uploads still ask `gpu_sees()`. Runs 2330 and 2333 after it (`logs\run-1130-2330-*`,
-`-2333-reset-debug-layer.txt`) still lost the device during the load, but as **`0x887a0007` (device
-reset) with no list of ours in flight and no debug-layer error at all**: the GPU was reset from
-outside our work (another program's GPU work timing out: a browser video was playing; our video
-memory use, 11-14 GiB, crowds the card). Runs ended `0x887a0006` (page faults) before the fix.
-
-**With the GPU to itself (runs 2339, 2342):** `0x887a0006` page faults at random addresses
-(0x9fb666ea9000, 0xe748bfe80000), DRED stopping at the same place every time: operation 32-33 of a
-226-operation list, a direct `DispatchMesh`. **Cause found by reading the reference (997a20a):** our
-mesh translation wrote each primitive's three vertex indices as they came; a primitive naming a
-vertex past the declared count, or one no lane writes, has the host read a vertex nothing set. The
-reference culls those. Now ours does too (`AM_MS_WRITTEN`), and lanes past the declared counts export
-nothing (`AM_MS_PRIMS`, `AM_MS_VERTS`); test `translate_mesh_exports_stay_within_counts`. With zeros
-in the meshlets (before the lazy copies) every index was 0, which is why it never showed.
+**What changed this session (all committed):**
+* Lazy physical pool: the GPU now sees it. The game's streamed meshes/textures live in the lazy
+  part of the physical page pool (7.6 GiB, committed on touch), which our page table did not map
+  (the world was black). Since bde0b30, every lazy-pool page the GPU maps has a copy in video
+  memory (gpu_memory.cpp `lazy_window`, `take_lazy` + `record_lazy_copies` at each page-table
+  flush, with the lock released). The copies use as much video memory as DXGI's budget allows,
+  less a 512 MiB reserve; there is no fixed cap.
+* Two freezes fixed (lock cycles, found with `scripts\stacks.py`): the GPU-memory lock vs. title
+  memory's lock, and threads created under the bindings lock (now a persistent upload pool).
+* Green video fixed: texture uploads ask `gpu_sees()`, which does not count lazy copies, because
+  the CPU side may be newer. Console copies ask `gpu_maps()`, which does count them, because they
+  hold the GPU's writes (eaee191).
+* **Mesh fault cause (997a20a, found by reading the reference):** our mesh translation exported
+  primitive indices as they came, so a primitive naming a vertex no lane writes had the host read
+  garbage. That caused the page faults at random addresses at the first world frames (runs 2339,
+  2342: DRED at a direct `DispatchMesh`). Such primitives are now culled (`AM_MS_WRITTEN`), and
+  lanes past the declared counts export nothing (`AM_MS_PRIMS`, `AM_MS_VERTS`). Test
+  `translate_mesh_exports_stay_within_counts`.
+* The 627 mesh programs the runs use were recompiled with it (the old DXIL kept in
+  `cache\shaders\bench\mesh-before-guards\`), and `prebuild.ps1 -What graphics` was run (94 built,
+  5,886 found, 15 failed). **AMD's compiler now crashes on ~5 more mesh pipelines**
+  (5d05/246b, e92b/cf86, 6f86/e087, 60f3/185d, 14da/b2fc; `cache\d3d12\compiler-crashes.txt`).
+  Their draws are skipped. They pair with the known masks-form pixel programs (below).
+* Run `logs\run-1130-2358-mesh-guards.txt` (`AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1`)
+  was the first world run with the guards. RESULT: see below; if empty, read that log:
+  `page fault at` / `device was lost` lines, the `stats:` lines (prims > 0, `clipper ... out`,
+  `pixels`), and the `targets:` lines.
 
 **Next steps, in order:**
-1. **Recompile the mesh programs** (every mesh program's text changed): first the 627 the runs used
-   (the 48-digit markers in `cache\d3d12\graphics-recipes.bin` whose DXIL is a mesh program), then the
-   rest when idle (the service finds them "from an older translation" by itself). Then
-   `scripts\prebuild.ps1 -What graphics` (their pipelines change). Heavy: ask the user or do it
-   while they are away.
-2. Then a world run, `-Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1`: `stats:` lines and
-   `target-*.bmp` show whether geometry reaches the G-buffer.
-3. **What the reference does that we do not (rule 3), for the lazy copies:** it records which pages
-   GPU work wrote, copies those writes back to title memory after the submission (its shadow copies'
-   `gpu_writes`), and never re-uploads a GPU-written page from stale CPU memory. Our copies keep GPU
-   writes only on the card. Port that idea (own code) once the world draws.
+1. Read run 2358. If the device survives into the world, check whether geometry reaches the
+   G-buffer (`stats:` pixels > 0, `targets:` non-black). If it still faults, run GPU-based
+   validation on the program DRED names (`-Set AMERICAS_D3D12_GBV=<marker prefix>`), and compare
+   with the reference's mesh export (rule 3) for anything else it guards.
+2. **Port the reference's GPU write-back for the lazy copies (own code):** it records the ranges
+   GPU work writes (its shadow copies' `gpu_writes`/`writing`), copies only the bytes the GPU
+   changed back to title memory after the submission, and never re-uploads a GPU-written page
+   from stale CPU memory. Ours keeps GPU writes only on the card.
+3. **Masks-form programs AMD's compiler crashes on** (6 old pipelines + ~5 new): translate them
+   as lanes-as-threads (a waterfall loop over the lane's own value, no EXEC arithmetic). The old
+   handoff (`docs\archive`) has the bisection.
 4. Then speed (1-3 fps): `AMERICAS_GPU_TIMING`, `AMERICAS_SAMPLE`.
 
-**Installed diagnostic variants:** none (the meshlet probe of `235180d5…` was restored to the
-original; the probe is kept in `cache\shaders\bench\235180d5…probe.dxil`).
+**Shader service:** stopped for the run. It has about 6,800 programs "from an older translation"
+left (other mesh programs, pixel programs). Restart it when not testing: `scripts\shader-service.ps1`.
 
-**Other open items:** 6 mask-form mesh pipelines AMD's compiler crashes on (translate them as lanes
-as threads; `cache\d3d12\prebuild-skip.txt`); the shader service's backlog (thousands of pixel
-programs "from an older translation": run it when not testing); dropped textures past the VRAM
-budget wait for the GPU; the console's ray-tracing structure builder (off).
+**Installed diagnostic variants:** none.
+
+**Other open items:** dropped textures past the video memory budget wait for the GPU; the console's
+ray-tracing structure builder (off); 2D T# of mode 2 not made from title memory.
 
 ## 5. Lessons (durable)
 
