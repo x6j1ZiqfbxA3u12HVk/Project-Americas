@@ -2997,3 +2997,80 @@ readback memory, listed after a device loss; `present::set_loss_reporter`). Tool
 **RGA** (`tools\rga-2.15\rga.exe`): `rga -s dx12 -c gfx1200 --cs-blob <dxil> --rs-bin <rs.bin> --isa <out> -a <csv>`;
 `rs.bin` from `dxc -T rootsig_1_1 -E RS` of
 `#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=20, b0), UAV(u0, flags=DATA_VOLATILE)"`.
+
+## READ THIS FIRST: 2026-11-30, ~02:45 — with more memory the world starts; then it crawls
+
+**The memory cap (the user asked to try 32 GB or more).** The PC has 16 GB of RAM and a 48 GB
+page file (commit limit 64 GiB), so caps up to ~56 GiB are possible. New run script:
+`tools\game-run-world-mem.cmd [MiB]` (default 32768; DRED on; 20 min; start it with
+`cmd /c start "" "C:\Project Americas\tools\game-run-world-mem.cmd" 32768`).
+**Every run script in `C:\Project Americas\tools` now caps at 32 GiB (32768)**, as the user asked
+(they were 24576); `game-run-world-mem.cmd <MiB>` takes any other.
+
+* **32 GiB, our compiler's build of `786280d5` (log `logs\run-1130-0216-ours-32g.txt`):** through
+  the world-load spike with nothing refused, **no device loss**, ExecuteIndirect #65,536 (the
+  furthest any run has got; #32,768 before), frames 3000 to 3101. Peak process commit 20.4 GiB
+  (`PeakPagefileUsage`); the cap check (`title_memory.cpp`, `commit_cap`) also counts the title's
+  7 GiB physical page pool, so the real peak was ~27.4 GiB: that is why 24 GiB failed in 4 of 9
+  runs. Captures: the loading spinner, then black, then a flat grey (0x2f3139): no world image yet.
+  This also settles handoff step 1 (our build, no trace): no device loss, again.
+* **Why the spike:** at the world load the game makes ~48,000 texture views; ours drop the oldest
+  (budget, overlaps) and each dropped texture waited 3 *frames* before release. Frames come seconds
+  apart there: 14,281 dropped textures were waiting at once (GPU local 14.0 of 13.0 GiB).
+  **Fixed (9f731d4, bindings.cpp `reclaim`):** the title's textures (dropped for overlap or the
+  budget) are reached only through the binding table, so they go once the GPU has run a table
+  version without them (tables only move forward since the per-submission upkeep) plus a fence;
+  render targets and their copies (named by lists directly) keep the 3 frames and the held-list
+  rule. One fence for all that go in a pass.
+* **24 GiB with that fix:** through the load with nothing refused (log
+  `logs\run-1130-0235-24g-release-fix.txt`): peak process commit **17.0 GiB** (20.4 before),
+  at most ~8,900 dropped textures waiting at once (the GPU is seconds behind there) and 0 by frame
+  3000, commit back at 12.4 GiB. So 24 GiB is enough again, with ~3 GiB to spare (the cap check adds
+  the pool's touched pages, 4.4 GiB there); 32 GiB costs nothing on this PC and leaves room. Two
+  earlier tries of this run froze in the menus: that was the console (below), not this change.
+  Past frame 3000 this run met compute programs no run had asked for before (`fb63f619…`,
+  `199072cf…` and more): their DXIL was there (the service sat idle), but the driver built their
+  pipelines in game, and their dispatches were skipped after 5 s each (dozens), so it reached the
+  world later than the 32 GiB run. **Before the next world run:** `tools\step3\prebuild-americas.ps1
+  -What wanted` (builds what runs dispatched, `dispatched.txt`, into the pipeline library).
+
+**What stops the world now: it crawls (one frame every ~30 s).** Every frame a list waits for a
+memory value whose reference is the frame number (`0xd8437fe00..ff88`, comparison 7, "now" one
+behind), and it is let go after 2 s (`AMERICAS_LIST_WAIT_MS`), several times a frame; meanwhile
+"lists still running after 2 s (host fence at 59079 of 59082)": the GPU spends seconds on a
+submission (TdrDelay is 8 s on this PC, so no TDR). So the frame's GPU work is far too slow, or
+waits on work queued behind it. **Next steps, in order:**
+0. `tools\step3\prebuild-americas.ps1 -What wanted` when the PC is free (driver builds of the
+   compute programs the world runs dispatched, so dispatches are not skipped while it builds).
+1. Name the slow GPU work: there is no per-dispatch GPU timing yet. Add timestamp queries around
+   each dispatch and indirect call (a readback ring like `AMERICAS_INDIRECT_TRACE`'s), report the
+   slowest programs per frame. Suspects: our build of `786280d5` (dispatcher form, lanes as
+   threads; it has 239/231 VGPRs either way), the programs listed in the slow lists
+   (`dbec80d5…`, `1b4880d5…`, `a02280d5…`, `edc980d5…`, ...); the 24ea split takes 9 ms (fine).
+2. Then the waits: if the writer of the awaited value is behind the waiter in another held queue,
+   it is the cross-queue form of last night's deadlock (each let-go costs 2 s).
+3. Make our compiler's build of `786280d5` permanent: the cache now has it in
+   `cache\shaders\dxil\rt6\` (DXC's is in `cache\shaders\bench\guarded-786280d5\`); the
+   service keeps it while the `.src` key matches, but a translator change would rebuild it with
+   DXC. Give the service a list of markers it builds through ours (or build every large compute
+   program through ours).
+
+**DXC's build against ours, in AMD's compiler (RGA, gfx1200; ISA in the previous session's
+scratch):** the memory instructions are the same in kind and number (1,254 buffer loads, 282
+stores, 94 atomics, 128 image loads, 54 image stores, 80 gathers, 64 samples, one `global_load`
+from the shader's own constant data with a clamped index); VGPRs 239 (DXC) and 231 (ours), no
+scratch in either. So DXC's build does not reach other memory; the fault is in how it runs
+(likely a driver problem with that code's shape on RDNA 4), not found yet.
+
+**A frozen console froze the game (fixed, df13e5b).** Two runs stopped dead in the menus at the
+same point, with no thread dump at the timeout. Stacks sampled from outside (`tools\stacks.py <pid>
+<americas_rt.map>`: suspends each thread, maps the return addresses on its stack with the linker
+map; no debugger needed) showed a thread inside the console write holding the log's lock and every
+other logging thread, the watchdog's too, waiting behind it. The console window had stopped taking
+output. The log file is still written in order; the console now gets its lines from a queue and a
+thread of its own (at most 20,000 waiting; the oldest dropped past that, counted). It happens
+again in later runs (the console thread sits in the write after a few minutes; the Windows Terminal
+tab stops reading, cause not looked into), and the game now runs on; the log file is complete.
+
+**Also (9f731d4):** after a device loss, the indirect trace lists the calls DRED's markers name
+near where the GPU stopped (`trace N`), not only the last 48 (`present::dred_named_traces`).
