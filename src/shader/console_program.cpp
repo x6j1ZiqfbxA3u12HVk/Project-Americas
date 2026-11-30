@@ -121,7 +121,7 @@ bool read_blob(std::span<const uint8_t> blob, NativeBlob& out, std::string& erro
     {
       uint64_t table = 0;
       uint32_t count = 0;
-      if (read(p, record + 0x28, table) && read(p, record + 0x38, count) && count <= 64 && table <= p.size() &&
+      if (read(p, record + 0x28, table) && read(p, record + 0x38, count) && count <= 1024 && table <= p.size() &&
           p.size() - table >= uint64_t{count} * 20) {
         for (uint32_t k = 0; k < count; ++k) {
           const uint64_t at = table + uint64_t{k} * 20;

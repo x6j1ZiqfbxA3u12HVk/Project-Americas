@@ -598,6 +598,24 @@ TEST_CASE(d3d12x_user_data_placement) {
   uint32_t es[32] = {};
   user_data_sgprs(e, D3D12_SHADER_VISIBILITY_MESH, eargs, econst, es, 32, kMeshUserDataFirst);
   CHECK(es[16] == 7 && es[17] == 8 && es[18] == 0x55555550 && es[19] == 10);
+
+  // Heaps indexed directly: their addresses after the parameters, the resource heap's first (the
+  // world's G-buffer mesh programs: 3 tables s16-s18, a root view s19-s20, 2 constants s21-s22,
+  // the resource heap s23, the sampler heap s24).
+  RootSignatureDesc g;
+  g.flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+  g.parameters = {table, table, table, cbv, two};
+  const uint64_t gargs[5] = {0x35841900, 0x371ffe80, 0x371ffa00, 0x0000000D10B34000, 0};
+  std::vector<uint32_t> gconst[5];
+  gconst[4] = {0x18a8eecc, 0x03078950};
+  const uint64_t heaps[2] = {0x380f0000, 0x390f0000};
+  uint32_t gs[32] = {};
+  user_data_sgprs(g, D3D12_SHADER_VISIBILITY_MESH, gargs, gconst, gs, 32, kMeshUserDataFirst, heaps);
+  CHECK(gs[19] == 0x10B34000 && gs[20] == 0xD && gs[21] == 0x18a8eecc && gs[22] == 0x03078950);
+  CHECK(gs[23] == 0x380f0000 && gs[24] == 0x390f0000 && gs[25] == 0);
+  uint32_t none[32] = {};
+  user_data_sgprs(g, D3D12_SHADER_VISIBILITY_MESH, gargs, gconst, none, 32, kMeshUserDataFirst);
+  CHECK(none[23] == 0);  // without the list's heaps, nothing is placed
 }
 
 TEST_CASE(d3d12x_root_signature_round_trip) {

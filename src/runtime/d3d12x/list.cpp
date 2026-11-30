@@ -150,6 +150,9 @@ struct HostList {
   bool bound = false;  // the translated root signature and heap are set in the host list
   bool mesh_bound = false;  // that root signature is the mesh pipelines' (else the graphics one)
   bool heaps_set = false;  // the shader and sampler heaps are set
+  // The console heaps the title's SetDescriptorHeaps bound (CBV/SRV/UAV, sampler): their GPU
+  // addresses, which programs that index the heaps directly read from their user SGPRs.
+  uint64_t heap_address[2] = {0, 0};
   bool compute_bound = false;  // the translated compute root signature and table are set
   // Compute state, kept apart from graphics as D3D12 does.
   const void* compute_root_signature = nullptr;
@@ -377,6 +380,53 @@ void stats_end(HostList& h) {
 }
 
 }  // namespace
+
+// AMERICAS_DEBUG_BUFFER=1 (diagnosis): 4 MiB of title memory at the fixed address 0xFF00000000,
+// zeroed and opened for the GPU at the first present, for variants of the title's programs that
+// write what they computed there (am_store to that address); 64-byte slots, logged when the world
+// frame is described (every slot whose first dword is not 0, the first 96).
+constexpr uint64_t kDebugBuffer = 0xFF00000000ull, kDebugBytes = uint64_t{4} << 20;
+bool debug_buffer_ready() {
+  static const bool ready = [] {
+    if (!GetEnvironmentVariableA("AMERICAS_DEBUG_BUFFER", nullptr, 0)) return false;
+    void* at = VirtualAlloc(reinterpret_cast<void*>(kDebugBuffer), kDebugBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (at != reinterpret_cast<void*>(kDebugBuffer)) {
+      logf("gpu: no debug buffer at 0x%llx", static_cast<unsigned long long>(kDebugBuffer));
+      return false;
+    }
+    const bool open = open_gpu_window(kDebugBuffer);
+    logf("gpu: debug buffer at 0x%llx (%s)", static_cast<unsigned long long>(kDebugBuffer), open ? "the GPU sees it" : "no GPU window");
+    return open;
+  }();
+  return ready;
+}
+
+void report_debug_buffer() {
+  if (!debug_buffer_ready()) return;
+  present::host_gpu()->wait_idle();
+  const auto* w = reinterpret_cast<const uint32_t*>(kDebugBuffer);
+  int shown = 0;
+  for (uint64_t slot = 0; slot < kDebugBytes / 64 && shown < 96; ++slot) {
+    const uint32_t* q = w + slot * 16;
+    if (!q[0]) continue;
+    ++shown;
+    logf("debug: slot %llu: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+         static_cast<unsigned long long>(slot), q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13],
+         q[14], q[15]);
+    if ((q[0] >> 24) == 0xD1) {
+      // A load's address (words 6-7): what the CPU sees there, what the GPU's page mappings show,
+      // and whether the page table maps it.
+      const uint64_t at = q[6] | (uint64_t{q[7]} << 32);
+      uint32_t cpu[2] = {0xBAADF00Du, 0xBAADF00Du}, gpu[2] = {0xBAADF00Du, 0xBAADF00Du};
+      guarded_copy(cpu, reinterpret_cast<const void*>(at), sizeof cpu);
+      uint64_t run = 0;
+      if (const void* g = gpu_bytes_at(at, &run)) guarded_copy(gpu, g, sizeof gpu);
+      logf("debug:   0x%llx: CPU %08x %08x, GPU view %08x %08x, page table %s", static_cast<unsigned long long>(at), cpu[0], cpu[1], gpu[0], gpu[1],
+           gpu_sees(at, 8) ? "maps it" : "does not map it");
+    }
+  }
+  logf("debug: %d slots written", shown);
+}
 
 // Once the world frame is presented (list.cpp's summary): the GPU waited for, the statistics read.
 void report_pipeline_stats() {
@@ -1092,6 +1142,29 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
         cs[1] = static_cast<uint32_t>(spilled >> 32) & 0xFFu;
       }
     }
+    // The descriptor heaps' addresses (root types 5 and 6) where the program's register table
+    // names them; a layout from the pipeline's metadata does not name them: after the last
+    // parameter there, as user_data_sgprs places them.
+    {
+      bool named = false;
+      uint32_t end = 0;
+      for (const UserSlot& u : *layout) {
+        if (u.root == 5 || u.root == 6) {
+          named = true;
+          if (u.user < kUserDataConstants) cs[u.user] = static_cast<uint32_t>(h.heap_address[u.root - 5]);
+        }
+        const uint32_t size = u.root == 3 ? 1u : u.root == 1 ? 2u : u.root == 0 && u.slot < rs->parameters.size() ? rs->parameters[u.slot].constants : 0u;
+        if (u.root <= 3) end = std::max<uint32_t>(end, u.user + size);
+      }
+      if (!named && end) {
+        if ((rs->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) && end < kUserDataConstants) {
+          cs[end++] = static_cast<uint32_t>(h.heap_address[0]);
+        }
+        if ((rs->flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) && end < kUserDataConstants) {
+          cs[end++] = static_cast<uint32_t>(h.heap_address[1]);
+        }
+      }
+    }
     // The program's own placement: each root parameter at the user-data dword its metadata names.
     for (const UserSlot& u : *layout) {
       if (u.slot >= HostList::kParams || u.user >= kUserDataConstants || u.user >= 16) continue;
@@ -1106,7 +1179,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       }
     }
   } else {
-    user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_ALL, h.compute_args, h.compute_constants, cs, kUserDataConstants);
+    user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_ALL, h.compute_args, h.compute_constants, cs, kUserDataConstants, 0, h.heap_address);
   }
   // AMERICAS_WATCH_PROGRAM=<marker prefix> (diagnosis): that program's user data and the first 64
   // bytes at the address in its first two (s[0..1], as its loads take it), as the CPU sees them at
@@ -1340,8 +1413,8 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     h.mesh_bound = false;
   }
   uint32_t vs[kUserDataConstants] = {}, ps[kUserDataConstants] = {};
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_VERTEX, h.args, h.constants, vs, kUserDataConstants);
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants);
+  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_VERTEX, h.args, h.constants, vs, kUserDataConstants, kUserDataFirst, h.heap_address);
+  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
   list->SetPipelineState(pso);
   list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, vs, 0);
   list->SetGraphicsRoot32BitConstants(1, kUserDataConstants, ps, 0);
@@ -1396,8 +1469,8 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     h.mesh_bound = true;
   }
   uint32_t ms[kMeshUserDataConstants] = {}, ps[kUserDataConstants] = {};
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_MESH, h.args, h.constants, ms, kMeshUserDataConstants, kMeshUserDataFirst);
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants);
+  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_MESH, h.args, h.constants, ms, kMeshUserDataConstants, kMeshUserDataFirst, h.heap_address);
+  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
   {
     // AMERICAS_WATCH_MESH=<text in the pipeline's description, e.g. a program's short marker>
     // (diagnosis): the mesh program's user SGPRs s16-s31 at its first draws, and the root
@@ -2397,6 +2470,25 @@ void forward(CommandList* l, Command& c) {
     note_recorded_write(l, c.a[0], c.op == kWriteValue32 ? (c.a[1] & 0xFFFFFFFFu) : c.a[1]);
   }
   note_state(l->host, c, static_cast<uint32_t>(&c - l->rec.commands.data()));
+  if (c.op == kSetDescriptorHeaps) {
+    // The heaps' addresses, for programs that index them directly (user_data_sgprs); the host
+    // list binds its own heaps (set_heaps).
+    const uint8_t* data = data_of(l->rec, c);
+    const uint64_t n = std::min<uint64_t>(c.a[0], 4);
+    if (data && c.data_size >= n * sizeof(void*)) {
+      for (uint64_t k = 0; k < n; ++k) {
+        const void* heap = reinterpret_cast<const void* const*>(data)[k];
+        uint32_t type = 0;
+        uint64_t address = 0;
+        if (descriptor_heap_address(heap, &type, &address) && type < 2) l->host.heap_address[type] = address;
+      }
+    }
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+      logf("d3d12x: SetDescriptorHeaps: resource heap at 0x%llx, sampler heap at 0x%llx",
+           static_cast<unsigned long long>(l->host.heap_address[0]), static_cast<unsigned long long>(l->host.heap_address[1]));
+    }
+  }
   if (track(l->host, l->rec, c)) return;
   switch (c.op) {
     case kCopyBufferRegion:
@@ -3838,6 +3930,7 @@ void trace_frame_event(const char* format, ...) {
 
 void frame_present() {
   g_frames_presented.fetch_add(1, std::memory_order_relaxed);
+  debug_buffer_ready();  // AMERICAS_DEBUG_BUFFER: made at the first present
   report_indirect();
   bindings_frame_ended();
   timing_frame();
@@ -3909,6 +4002,7 @@ void frame_present() {
     logf("frame %llu: skipped so far: %s", static_cast<unsigned long long>(f.frame), skip_counts().c_str());
     if (traced_summary(f.frame)) {
       report_pipeline_stats();  // AMERICAS_PIPELINE_STATS
+      report_debug_buffer();    // AMERICAS_DEBUG_BUFFER
       dump_frame_targets();     // AMERICAS_DUMP_TARGETS
     }
     if (!f.clears.empty()) logf("frame %llu: render-target clears:%s", static_cast<unsigned long long>(f.frame), f.clears.c_str());

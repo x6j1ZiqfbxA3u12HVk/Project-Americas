@@ -331,7 +331,8 @@ const RootSignatureDesc* root_signature_desc(const void* object) {
 }
 
 void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const uint64_t* args,
-                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count, uint32_t first) {
+                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count, uint32_t first,
+                     const uint64_t* heaps) {
   uint32_t at = first;
   for (size_t k = 0; k < desc.parameters.size() && at < count; ++k) {
     const RootParameter& p = desc.parameters[k];
@@ -355,6 +356,10 @@ void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const u
         if (at < count) sgprs[at++] = static_cast<uint32_t>(args[k] >> 32);
         break;
     }
+  }
+  if (heaps) {
+    if ((desc.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) && at < count) sgprs[at++] = static_cast<uint32_t>(heaps[0]);
+    if ((desc.flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) && at < count) sgprs[at++] = static_cast<uint32_t>(heaps[1]);
   }
 }
 

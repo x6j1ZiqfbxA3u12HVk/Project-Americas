@@ -732,7 +732,12 @@ HRESULT create_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, u
       for (const shader::NativeBlob& b : console->blobs) {
         for (const shader::NativeProgram& prog : b.programs) {
           if (prog.stage != shader::HwStage::Cs || !p->compute_layout.empty()) continue;
-          for (const shader::RootArrival& r : prog.root_layout) p->compute_layout.push_back(UserSlot{r.root, r.user, r.slot, r.sgprs});
+          for (const shader::RootArrival& r : prog.root_layout) {
+            if (r.root == 4) continue;  // a static sampler: no user data
+            bool seen = false;
+            for (const UserSlot& x : p->compute_layout) seen = seen || (x.root == r.root && x.user == r.user && x.slot == r.slot);
+            if (!seen) p->compute_layout.push_back(UserSlot{r.root, r.user, r.slot, r.sgprs});
+          }
         }
       }
     }

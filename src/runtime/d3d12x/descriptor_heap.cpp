@@ -14,9 +14,11 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <atomic>
 #include <cstring>
 
 #include "runtime/d3d12x/d3d12x.h"
+#include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/log.h"
 
@@ -86,6 +88,15 @@ const Kind& heap_kind() {
 
 }  // namespace
 
+bool descriptor_heap_address(const void* heap, uint32_t* type, uint64_t* address) {
+  Object* o = object_of_kind(const_cast<void*>(heap), heap_kind());
+  if (!o) return false;
+  const auto* h = static_cast<const DescriptorHeap*>(o);
+  if (type) *type = h->desc.type;
+  if (address) *address = h->desc.address;
+  return true;
+}
+
 // Whether the description's memory fields name memory for this heap.
 bool names_heap_memory(const HeapDescX& d, uint64_t needed) {
   if (!d.address || d.address % 16 || !needed || d.size < needed || d.size > needed + 65536) return false;
@@ -98,6 +109,33 @@ bool names_heap_memory(const HeapDescX& d, uint64_t needed) {
   return true;
 }
 
+// Memory for a heap the title gave none for. A shader-visible heap's programs get its 32-bit
+// address in a user SGPR (heaps indexed directly: root_signature.h) and read its descriptors
+// through the GPU's page table, so it goes below 4 GiB and the GPU is given a window over it.
+// (The sampler heap was at 0x1e4ea5a0000: its SGPR held a truncated address.)
+void* heap_memory(uint64_t bytes, bool shader_visible) {
+  if (shader_visible) {
+    using Alloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    static const auto alloc2 = reinterpret_cast<Alloc2>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2"));
+    if (alloc2) {
+      MEM_ADDRESS_REQUIREMENTS req{};
+      req.HighestEndingAddress = reinterpret_cast<PVOID>(uint64_t{0xFFFFFFFF});
+      req.Alignment = 0;
+      MEM_EXTENDED_PARAMETER param{};
+      param.Type = MemExtendedParameterAddressRequirements;
+      param.Pointer = &req;
+      if (void* low = alloc2(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &param, 1)) {
+        const bool seen = open_gpu_window(reinterpret_cast<uint64_t>(low));
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 4) logf("d3d12x: a shader-visible heap of ours at 0x%llx (%s)", static_cast<unsigned long long>(reinterpret_cast<uint64_t>(low)),
+                                        seen ? "the GPU sees it" : "no GPU window yet");
+        return low;
+      }
+    }
+  }
+  return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
 HRESULT create_descriptor_heap(const void* desc_in, const GUID* riid, void** out) {
   if (!out || !desc_in) return E_POINTER;
   *out = nullptr;
@@ -106,7 +144,7 @@ HRESULT create_descriptor_heap(const void* desc_in, const GUID* riid, void** out
   const uint64_t needed = uint64_t{d.count} * descriptor_size(d.type);
   auto* h = make_object<DescriptorHeap>(heap_kind());
   if (!names_heap_memory(d, needed)) {
-    h->owned = VirtualAlloc(nullptr, needed ? needed : 1, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    h->owned = heap_memory(needed ? needed : 1, (d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
     if (!h->owned) {
       release(h);
       return E_OUTOFMEMORY;

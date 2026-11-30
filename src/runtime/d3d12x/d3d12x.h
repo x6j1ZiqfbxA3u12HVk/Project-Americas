@@ -99,6 +99,9 @@ void add_frame_methods(std::vector<Method>& out);
 
 // descriptor_heap.cpp: the console's description (D3D12's, then memory address and size).
 HRESULT create_descriptor_heap(const void* desc, const GUID* riid, void** out);
+// A descriptor heap of ours: its type (0 CBV/SRV/UAV, 1 sampler, ...) and the GPU address of its
+// first descriptor (title memory); false for anything else.
+bool descriptor_heap_address(const void* heap, uint32_t* type, uint64_t* address);
 
 // list.cpp
 HRESULT create_allocator(uint32_t type, const GUID* riid, void** out);

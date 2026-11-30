@@ -73,8 +73,16 @@ const RootSignatureDesc* root_signature_desc(const void* object);
 // table from s17 for dword 9). `visibility` is a D3D12_SHADER_VISIBILITY. `args` holds each
 // parameter's address, `constants` each parameter's 32-bit values.
 constexpr uint32_t kUserDataFirst = 8, kMeshUserDataFirst = 16;
+//
+// A root signature that lets shaders index the descriptor heaps directly (CBV_SRV_UAV_HEAP_DIRECTLY_
+// INDEXED 0x400, SAMPLER_HEAP_DIRECTLY_INDEXED 0x800) gives each stage the heaps' 32-bit addresses
+// in the user SGPRs after its parameters, the resource heap's first (the programs' own register
+// tables name them, root types 5 and 6: the world's G-buffer mesh programs load their meshlets'
+// descriptors from s23 = the resource heap; left 0, they read address 0 and drew nothing).
+// `heaps`: the list's bound heaps' addresses (resource, sampler), nullptr for none.
 void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const uint64_t* args,
-                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count, uint32_t first = kUserDataFirst);
+                     const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count, uint32_t first = kUserDataFirst,
+                     const uint64_t* heaps = nullptr);
 
 // Device slot 16, CreateRootSignature(node mask, blob, size, riid, out).
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* riid, void** out);
