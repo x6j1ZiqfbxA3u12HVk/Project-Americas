@@ -9,7 +9,8 @@ The essentials, so they are never missed:
   one-off run scripts.
 - When a cause is unclear, a fix did not work, or before modelling a console feature: read the
   console SDK docs' page on it (`C:\Project Americas\tools\gdkx-docs`) and how the reference in
-  `ref\` does it, before guessing (HANDOFF rule 3). Never copy either or name them in what we produce.
+  `ref\` does it, before guessing (HANDOFF rule 3). Never copy either; naming them (repo, file, function) in notes, HANDOFF and commits is fine
+  (user, 2026-12-01).
 - No invented caps on memory, video memory, threads or time: use what the system reports.
 - Do not move, delete or mass-invalidate the shader cache (`C:\Project Americas\cache\shaders\dxil\rt6`).
 - At the end of a session: stop runs, restore diagnostic shader variants, replace HANDOFF section 4

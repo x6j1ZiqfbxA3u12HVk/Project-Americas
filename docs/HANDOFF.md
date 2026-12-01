@@ -35,9 +35,9 @@ agent's preference.
    git-ignored; section 3 says where). The SDK says what the console does; the reference shows
    one working way to do it on PC; neither is always right, so judge both. Write in the notes
    what each says and whether we match. A smart method: implement it ourselves, our own code.
-   Never copy code or text, never run either's executables, never name the references or the
-   SDK in anything we produce (code, comments, commits, this file): say "the reference", "the
-   SDK docs".
+   Never copy code or text, never run either's executables. **Name them** (which reference
+   repo, file and function; which SDK page) in notes, HANDOFF and commits, so the next agent can
+   look it up (user, 2026-12-01: the old "never name them" rule is gone).
 4. **Use the hardware fully; no invented caps.** Do not add fixed fractions or limits on memory,
    video memory, threads or time (like "40 % of the card") on your own. Size by what the system
    reports (DXGI's budget minus what is in use, the PC's commit limit, the core count) with only a
@@ -147,7 +147,7 @@ Start there: `grep -rn "<concept>" ref\<that folder>\crates` (for example `Execu
 `page table`, `mesh`, `physical`, `CopyPageMappings`).
 
 **The console SDK docs** (`tools\gdkx-docs`, `gdkx-headers`): read to match behaviour; never copy,
-never name in what we produce, never run its executables.
+never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
@@ -199,13 +199,22 @@ still missing** (HDR target mostly 0, a lit horizon strip and some magenta garba
   (960,760) also read 0 from every G-buffer texture and depth 0 while the class plane said 7
   there. Those samples were taken BEFORE the two fixes above; redo them now. Its scale `s[11]`
   (first dwords of a buffer at table+672) is 1.0, not the cause.
-* **The final 4K image:** the title's last passes upscale the tone-mapped 2560x1440 R10G10B10A2
-  target to 3840x2160 (`5c2f80d5...`, full screen) and composite the UI (`b2e880d5...`, the
-  credits box only). The upscale runs but its five samples of its input T# (2560x1440 format 50,
-  mode 27, bound to the GPU's own texture: `AMERICAS_WATCH_TSHARP=2560x1440f24`) read 0, so
-  the 4K image is black behind the UI. Next: which R10G10B10A2 target the tone mapping writes vs
-  which one the upscale reads (frame list + `AMERICAS_WATCH_TSHARP`), in one run. A bypass that
-  showed the last R10G10B10A2 target drawn instead showed a bloom buffer (removed).
+* **The final 4K image works in late frames** (run 1922, ring probe): the upscale
+  (`5c2f80d5...`, bicubic, its constants 2560/1440) samples the tone-mapped R10G10B10A2 target
+  (about 0.19) and its 4K output is 98% non-black, a flat fog grey. Its zero reads seen earlier
+  came from the first frames (loading), see the probe caveat. The scene inside the fog is too
+  dark: the light target averages ~0.0004 (peaks 0.02-0.04) in world frames.
+* **Probe caveat (important):** probes that keep the first N invocations (a counter that stops)
+  record the loading frames, not the world. Use a ring (`slot = base + (n & 15)`) so the report
+  shows the latest frames. The light-shader conclusions above taken with first-N probes (class 7
+  variant 2 "outputs exactly 0", the top-row G-buffer zeros) may be from early frames too; the
+  later lower-screen probe read real G-buffer values. Redo them with rings.
+* **Samplers (fixed):** S#s whose host samplers are identical share one heap slot (the heap holds
+  2,048; one slot per distinct S# words could fill it, after which new S#s were never added and
+  their samples read 0). A full heap is logged.
+* **The reference repos (ref/):** `VIctory-7900XTX-main` and its siblings (Rust) reach the game
+  world; `VICL-main` (C++, added 2026-12-01) reaches the main menu only (its docs, 2026-12-01),
+  so it has nothing yet for the world, lighting or post-processing.
 * **The user's direction (2026-12-01 evening):** short runs only; stop a run as soon as the
   screenshots answer the question.
 * Shadow maps, castable textures, depth T#s: as in the commits of the day (see git log).
@@ -218,11 +227,11 @@ how T#s of that size and format are bound. Skipped draws name their pipeline onc
 `am_atomic(2u, 0xFF00003FFFC0, 1u, 0u)` and a position filter; scripts in the session scratchpad.
 
 **Next steps, in order:**
-1. **The upscale's input:** match the tone-mapping's R10G10B10A2 target with the upscale's T#
-   (one short run), then fix what differs.
-2. **The dark world:** redo the light PS input probe (G-buffer loads at world pixels) now that
-   GPU textures read first are bound; if the G-buffer still reads 0, log those T#s' bindings
-   (`AMERICAS_WATCH_TSHARP` with their size and format).
+1. **The dark world:** the light target averages ~0.0004. With ring probes, in one run: the
+   variant-2 light PS's inputs and outputs at world pixels, its light-loop terms, and the fog
+   pass's inputs (is the fog too dense, or the light too weak?).
+2. Check the screenshots reach the world frames (the script's captures end before them in short
+   runs: extend the script or capture later).
 3. The main depth (format 19, flags 0x1800006) also gets a UAV (view format 41, R32_FLOAT): a
    compute writes its depth plane. Not twinned yet; needs "written since" tracking.
 4. The magenta garbage at the bottom of the HDR target, the spiky meshes.

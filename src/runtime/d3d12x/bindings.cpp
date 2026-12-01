@@ -613,19 +613,38 @@ struct Bindings {
     for (const auto& s : sampler_bindings) {
       if (std::equal(s.words, s.words + 4, w)) return;
     }
-    if (next_sampler >= 2048) return;
     bool compare = false;
     const D3D12_SAMPLER_DESC d = sampler_from(w, compare);
-    D3D12_CPU_DESCRIPTOR_HANDLE h = samplers->GetCPUDescriptorHandleForHeapStart();
-    h.ptr += SIZE_T{next_sampler} * sampler_step;
-    device->CreateSampler(&d, h);
+    // S#s whose host samplers are the same share one heap slot (the title's S# words differ in
+    // fields the host does not take; one slot each filled the 2,048-slot heap, and every sample
+    // through an S# not added after that read zeros: the final upscale's input among them).
+    uint32_t index = UINT32_MAX;
+    for (const auto& [desc, slot] : sampler_slots) {
+      if (std::memcmp(&desc, &d, sizeof d) == 0) {
+        index = slot;
+        break;
+      }
+    }
+    if (index == UINT32_MAX) {
+      if (next_sampler >= 2048) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: the sampler heap is full (2,048 distinct samplers): an S# not added");
+        return;
+      }
+      D3D12_CPU_DESCRIPTOR_HANDLE h = samplers->GetCPUDescriptorHandleForHeapStart();
+      h.ptr += SIZE_T{next_sampler} * sampler_step;
+      device->CreateSampler(&d, h);
+      index = next_sampler++;
+      sampler_slots.emplace_back(d, index);
+    }
     shader::SamplerBinding b;
     std::copy(w, w + 4, b.words);
-    b.index = next_sampler++;
+    b.index = index;
     b.flags = compare ? shader::kSamplerCompare : 0u;
     sampler_bindings.push_back(b);
     table_dirty = true;
   }
+  std::vector<std::pair<D3D12_SAMPLER_DESC, uint32_t>> sampler_slots;  // the host samplers made, by heap slot
 
   // Reads the misses the GPU queued last time: samplers are added; unknown images are counted.
   void take_misses() {
