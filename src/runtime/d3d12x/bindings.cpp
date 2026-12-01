@@ -1763,8 +1763,16 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   const uint32_t format = view.Format ? view.Format : resource.Format;
   const uint32_t mips = std::max<uint32_t>(resource.MipLevels, 1);
   const uint32_t width = static_cast<uint32_t>(resource.Width), height = resource.Height;
-  for (const auto& i : b->images) {
-    if (std::equal(i.words, i.words + 8, words)) return;  // the same view again
+  // The same view again: kept, unless this one is writable and that one is not (a depth
+  // texture's T#, made first by a read view, then by the UAV that binds its twin: the console's
+  // T# is the same for both).
+  const bool writable = host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  for (auto it = b->images.begin(); it != b->images.end(); ++it) {
+    if (!std::equal(it->words, it->words + 8, words)) continue;
+    if (!writable || (it->flags & shader::kImageHasUav)) return;
+    b->images.erase(it);  // its views stay allocated (rare)
+    b->table_dirty = true;
+    break;
   }
   // Every T# made, by its memory (bindings_report_views_in lists those made before a depth
   // texture came to their memory); one inside a depth texture's memory is said when made.

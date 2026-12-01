@@ -139,6 +139,16 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
       D3D12_SHADER_RESOURCE_VIEW_DESC v{};
       v.Format = desc ? desc->Format : d.Format;
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      // A UAV of the depth plane of the console's 16-bit depth with stencil (118-120) in a 16-bit
+      // format: its colour twin, which the plane pass draws into the depth plane (a host depth
+      // texture takes no UAV). The tiled lighting writes each pixel's material class there and
+      // then tests "equal" against it; written to the depth texture, the classes were dropped and
+      // the world was unlit. (The main depth's UAVs stay as they were: it is drawn into too, and
+      // the pass would draw an older twin over it.)
+      const uint32_t own = static_cast<uint32_t>(d.Format), as = static_cast<uint32_t>(v.Format);
+      if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && own >= 118 && own <= 120 && as >= 53 && as <= 59) {
+        if (ID3D12Resource* twin = host_depth_twin(resource)) host = twin;
+      }
       uint32_t words[8] = {};
       bind_texture_view(d, v, address, words, host);
       std::memcpy(reinterpret_cast<void*>(dest), words, sizeof words);
