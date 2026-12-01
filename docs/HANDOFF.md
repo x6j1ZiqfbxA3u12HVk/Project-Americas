@@ -151,14 +151,14 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~00:30. A game run `record-used` (started 00:23, `-Minutes 10`) may still be
+*As of 2026-12-02 ~00:35. Nothing runs (the `record-used` run was stopped after its dump;
 running; it ends itself (log `logs\run-1202-0023-record-used.txt`). No compile runs. All code is
 committed and built (release); tests pass (143).*
 
 ### Do this next, in order (the user wants it done right away)
-1. Wait for the `record-used` run to end (or `Stop-Process -Name americas` once
-   `targets: reading back` is in `logs\run.log`). Check `C:\Project Americas\cache\d3d12\used.txt`
-   (this run's pipelines and compute programs, in first-use order).
+1. ~~Record what a run uses~~ done: the `record-used` run (stopped after its world dump) wrote
+   `C:\Project Americas\cache\d3d12\used.txt`: 1,585 entries (854 compute programs, 363 graphics
+   and 368 mesh pipelines), first-use order.
 2. `powershell -NoProfile -File scripts\prebuild.ps1 -What used`: compiles only what that run used
    (new mode, see below), in its order. It recompiles the used pixel programs that changed with the
    position fix (only those) and rebuilds their pipelines. Watch `logs\compile.log` /
