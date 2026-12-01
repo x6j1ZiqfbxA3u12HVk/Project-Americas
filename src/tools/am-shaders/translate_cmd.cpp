@@ -136,11 +136,34 @@ std::string marker_of(std::span<const uint8_t> code);
 int translate(const std::string& wanted, const fs::path& pack_dir, const fs::path& out_dir) {
   // A program's 48-digit marker: that program alone, as the shader service translates and
   // compiles it (runtime binding; -O0 over 1 MiB), with its form, size, nesting and compile time.
-  if (wanted.size() == 48) {
+  // "<ps>~<ms>" (97 characters): the pixel program linked to that mesh program, its inputs laid
+  // out as the mesh program writes its outputs (as the service makes it, and runs ask for it).
+  const bool linked = wanted.size() == 97 && wanted[48] == '~';
+  const std::string own = linked ? wanted.substr(0, 48) : wanted;
+  if (own.size() == 48) {
     std::vector<fs::path> files = containers(pack_dir);
     std::error_code dir_ec;
     for (const auto& e : fs::directory_iterator(pack_dir.parent_path() / L"runtime", dir_ec)) {
       if (e.path().extension() == L".dxbc") files.push_back(e.path());
+    }
+    std::vector<shader::StageOutput> mesh_outputs;
+    bool mesh_found = false;
+    for (const fs::path& f : files) {
+      if (!linked || mesh_found) break;
+      std::string error;
+      const auto shader = load(f, error);
+      if (!shader) continue;
+      for (const shader::NativeBlob& b : shader->shader.blobs) {
+        for (const shader::NativeProgram& pr : b.programs) {
+          if (mesh_found || marker_of(b.code(pr)) != wanted.substr(49)) continue;
+          mesh_outputs = input_of(shader->bytes, b, pr).outputs;
+          mesh_found = true;
+        }
+      }
+    }
+    if (linked && !mesh_found) {
+      std::printf("%s: its mesh program is in no container\n", wanted.c_str());
+      return 1;
     }
     for (const fs::path& f : files) {
       std::string error;
@@ -148,13 +171,17 @@ int translate(const std::string& wanted, const fs::path& pack_dir, const fs::pat
       if (!shader) continue;
       for (const shader::NativeBlob& b : shader->shader.blobs) {
         for (const shader::NativeProgram& pr : b.programs) {
-          if (marker_of(b.code(pr)) != wanted) continue;
+          if (marker_of(b.code(pr)) != own) continue;
           // AM_SHADERS_OURS=1: the goto form through our own compiler (shader/dxil) instead of DXC.
           // AM_SHADERS_OURS=nested: the structured form at any depth through ours instead.
           char ours_form[16] = {};
           const bool ours = GetEnvironmentVariableA("AM_SHADERS_OURS", ours_form, sizeof ours_form) != 0;
           const bool nested = std::string(ours_form) == "nested";
           shader::TranslateInput tin = input_of(shader->bytes, b, pr);
+          if (linked && !shader::link_to_mesh(tin, mesh_outputs)) {
+            std::printf("%s: it reads attributes past its mesh program's outputs\n", wanted.c_str());
+            return 1;
+          }
           tin.goto_form = ours && !nested;
           tin.any_depth = nested;
           // AM_SHADERS_SPLIT=<parts> (with AM_SHADERS_OURS=1): also the program in parts

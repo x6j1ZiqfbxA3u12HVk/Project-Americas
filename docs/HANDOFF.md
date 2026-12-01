@@ -290,15 +290,21 @@ proposal unless marked done here. Strike items off here as they land.
     forces them); masks-form programs 1,213 -> 429 (PS 626 -> 59), all 11 pixel programs now
     lanes. B: `americas --compile` re-translates every program and every linked one and compiles
     what changed (76 of 92 linked were stale); the service's stale scan includes linked ones.
-  - **Still crashing after both (live compile 1201-2150):** `c031/9299~c031` and `c031/e087~c031`
-    (and with them 0324/9202~, 40d2/1060~, 7773/78ce~, 9bb8/dc47~ so far): AMD's compiler takes an
-    access violation in amdxc64 (reproduced: `AM_PIPELINE_MS`/`AM_PIPELINE_PS` +
-    `AMERICAS_D3D12_DEBUG=1`, `am_tests d3d12x_mesh_pipeline_from_files`), with the pixel program
-    now in the lanes form: the research's cause C family (uniform early `return` / spin-guard
-    returns inside nested structured loops). These were the research's "8 refused" too: they are
-    crashes, caught by `guarded_make`. Next: bisect `9299~c031` with `pairtest.py` (needs the
-    linked HLSL: `am-shaders translate` does not take a `<ps>~<ms>` name yet; add that), then
-    try spin guards as a flag + `break` to one exit instead of `return`.
+  - **Where the failures stand (compile 1201-2215, clean crash list, 151b4ea):** 15 pipelines
+    (32 with their state variants). The "8 refused" were recipes from before linking (fixed:
+    the linked pixel program is used). The "hangs" were the driver's locks held after a caught
+    crash (fixed: a new worker after each crash). Left: **12 genuine crashes** (each crashed again
+    alone): mesh 14da/b2fc, 53cf/07c6, 53cf/081b, 5d05/246b, 60f3/185d, 6f86/9299, 6f86/e087,
+    c031/9299, c031/e087, d57b/43f3, d57b/a219 (all `<ps>~<ms>` linked), graphics 6aac/8aef;
+    **3 refused** (E_INVALIDARG): graphics 5e1f/bdf2, acf0/b741, mesh f031/310f (not looked at).
+  - **c031/9299~c031, tried and ruled out:** the pixel program (lanes form, 1.2 MiB of HLSL,
+    nesting 38) has **no loops**; spin guards as one exit (EXEC cleared + `break`, the
+    reference's way) and removing its one deep early `AM_END(); return;` both still crash at the
+    same address. Repro: `am-shaders translate <ps>~<ms> --raw <dir>` (linked names work now) and
+    `<ms>` → DXIL; `AM_PIPELINE_MS` / `AM_PIPELINE_PS` + `am_tests d3d12x_mesh_pipeline_from_files`
+    (about 10 s a try). **Next: ddmin/cutbisect it** with that test as the oracle (research
+    scripts `cutbisect.py`, `ddmin.py`), then fix only what the trigger needs; the user wants a
+    change confined to the failing programs, not a recompile of everything.
   - Still to do: the vertex-pipeline sweep (`8789/7e86`, `8fde80d5…`), compute `a2fc80d5…`. Its
     scripts (`pairtest.py`, `rgatest.py`, `sweep.py`, ...) and repros are kept in
     `C:\Project Americas\research\amd-crashes\` (not in the repository: the repros come from

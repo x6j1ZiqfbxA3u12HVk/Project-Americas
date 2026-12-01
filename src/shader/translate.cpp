@@ -3413,7 +3413,8 @@ class Structurer {
     if (header_[x]) {
       // A runaway guard: a loop that wrong data keeps going (a linked list with a cycle) ends
       // the program after AM_SPIN_LIMIT passes instead of hanging the GPU (a hang once took the
-      // whole display down).
+      // whole display down). (Leaving through one end instead, EXEC cleared and `break`, as the
+      // reference does, was tried on c031/9299~c031: AMD's compiler crashed the same.)
       line("[loop] for (;;) { if (++am_spins > AM_SPIN_LIMIT) return;");
       frames_.push_back({Kind::Loop, x});
       node_within(x, ys, 0);
