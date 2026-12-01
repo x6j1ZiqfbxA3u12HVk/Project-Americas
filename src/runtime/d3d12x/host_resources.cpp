@@ -394,6 +394,18 @@ const void* host_depth_covering(uint64_t address, uint64_t* base) {
   return nullptr;
 }
 
+ID3D12Resource* host_texture_like(uint64_t width, uint32_t height, uint32_t format) {
+  Host& h = host();
+  std::lock_guard g(h.lock);
+  for (const auto& [console, texture] : h.textures) {
+    D3D12_RESOURCE_DESC d{};
+    if (texture && resource_memory(console, &d, nullptr) && d.Width == width && d.Height == height && static_cast<uint32_t>(d.Format) == format) {
+      return texture.Get();
+    }
+  }
+  return nullptr;
+}
+
 bool host_texture_castable(ID3D12Resource* texture, uint32_t format) {
   if (!texture) return false;
   uint8_t flag = 0;

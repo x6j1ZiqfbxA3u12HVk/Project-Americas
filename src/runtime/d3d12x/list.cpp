@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdarg>
@@ -39,6 +40,7 @@
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/d3d12x.h"
+#include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/host_patch.h"
@@ -1990,6 +1992,12 @@ DXGI_FORMAT raw_texel_format(DXGI_FORMAT format, uint32_t bytes) {
     case DXGI_FORMAT_R32G32_UINT: return bytes == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_UNKNOWN;
     case DXGI_FORMAT_R32_TYPELESS:
     case DXGI_FORMAT_R32_UINT: return bytes == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_UNKNOWN;
+    // One channel of 16 or 8 bits (the lighting's 20x12 tile flags are R8_UINT): its value is
+    // the element's bits.
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_UINT: return bytes == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UINT: return bytes == 1 ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_UNKNOWN;
     default: return DXGI_FORMAT_UNKNOWN;
   }
 }
@@ -2985,19 +2993,42 @@ std::string describe_writers(uint64_t address) {
 struct WatchWrites {
   static constexpr uint64_t kRing = kDebugBuffer + kDebugBytes / 2, kSlots = kDebugBytes / 2 / 128, kWords = 16;
   uint64_t address = 0;
+  uint64_t like_width = 0;
+  uint32_t like_height = 0, like_format = 0;
+  bool texture = false;  // AMERICAS_WATCH_TEXTURE: the GPU's texture at `address`, its first 64 texel bytes
   std::mutex lock;
   uint64_t next = 0, reported = 0;
   uint32_t last[kWords] = {};
   bool any = false;
   std::vector<std::string> names = std::vector<std::string>(kSlots);
+  // Each slot's list: lists are recorded side by side, so a change is told against the same
+  // list's command before it (a list's commands run in order); the list's first is not told.
+  std::vector<const void*> lists = std::vector<const void*>(kSlots);
+  std::map<const void*, std::array<uint32_t, kWords>> last_of;
 };
 
 WatchWrites* watch_writes() {
   static WatchWrites* const made = []() -> WatchWrites* {
+    // AMERICAS_WATCH_TEXTURE=<hex> (diagnosis, with AMERICAS_DEBUG_BUFFER=1): the same for the
+    // texture the GPU writes whose memory starts there: its first 64 bytes of texels (16 x 4
+    // texels of one byte, 4 x 4 of four, ...), copied on the GPU after every command.
     char text[32] = {};
-    if (!GetEnvironmentVariableA("AMERICAS_WATCH_WRITES", text, sizeof text)) return nullptr;
+    bool texture = false;
+    if (!GetEnvironmentVariableA("AMERICAS_WATCH_WRITES", text, sizeof text)) {
+      if (!GetEnvironmentVariableA("AMERICAS_WATCH_TEXTURE", text, sizeof text)) return nullptr;
+      texture = true;
+    }
     auto* w = new WatchWrites;
     w->address = std::strtoull(text, nullptr, 16);
+    // A texture named by its size and console format instead ("20x12f62": its address changes
+    // from run to run).
+    if (texture && std::strchr(text, 'x') && std::strchr(text, 'f')) {
+      w->like_width = std::strtoull(text, nullptr, 10);
+      w->like_height = static_cast<uint32_t>(std::strtoul(std::strchr(text, 'x') + 1, nullptr, 10));
+      w->like_format = static_cast<uint32_t>(std::strtoul(std::strchr(text, 'f') + 1, nullptr, 10));
+      w->address = 1;  // watched from the start
+    }
+    w->texture = texture;
     logf("gpu: watching the writes to 0x%llx (needs AMERICAS_DEBUG_BUFFER=1; 0: the first ExecuteIndirect AMERICAS_WATCH_DRAW names)",
          static_cast<unsigned long long>(w->address));
     return w;
@@ -3038,10 +3069,35 @@ void watch_writes_after(CommandList* l, const Command& c) {
   std::lock_guard g(w->lock);
   const uint64_t n = w->next;
   const uint64_t slot = w->kRing + (n % WatchWrites::kSlots) * 128;
-  if (!gpu_copy_memory(h, h.list.Get(), slot, w->address, WatchWrites::kWords * 4, false, 0)) return;
+  if (w->texture) {
+    // Looked up again every 1024 commands (the lookup walks every host texture).
+    static ID3D12Resource* tex = nullptr;
+    static uint64_t looked = 0;
+    if (!tex || n - looked >= 1024) {
+      D3D12_RESOURCE_DESC td{};
+      tex = w->like_width ? host_texture_like(w->like_width, w->like_height, w->like_format) : host_texture_at(w->address, &td);
+      looked = n;
+    }
+    if (!tex) return;
+    const D3D12_RESOURCE_DESC hd = tex->GetDesc();
+    const uint32_t eb = std::max<uint32_t>(format_size(hd.Format).bytes, 1);
+    TexelCopy t;
+    t.source = tex;
+    t.element_bytes = eb;
+    t.width = std::min<uint32_t>(static_cast<uint32_t>(hd.Width), std::max<uint32_t>(16 / eb, 1));
+    t.rows = std::min<uint32_t>(hd.Height, 4);
+    t.depth = 1;
+    t.to = slot;
+    t.row_pitch = 16;
+    t.slice_pitch = 64;
+    if (!gpu_copy_texels(h, h.list.Get(), t)) return;
+  } else if (!gpu_copy_memory(h, h.list.Get(), slot, w->address, WatchWrites::kWords * 4, false, 0)) {
+    return;
+  }
   gpu_copy_memory(h, h.list.Get(), slot + WatchWrites::kWords * 4, 0, 4, true, static_cast<uint32_t>(n + 1));
   const bool runs = c.op == kDrawInstanced || c.op == kDrawIndexedInstanced || c.op == 129 || c.op == kExecuteIndirect || c.op == kDispatch ||
                     c.op == 80;
+  w->lists[n % WatchWrites::kSlots] = l;
   w->names[n % WatchWrites::kSlots] = std::string(op_name(c.op)) + " " + (runs ? describe_pipeline(h.pipeline).substr(0, 110) : std::string());
   ++w->next;
 }
@@ -3064,8 +3120,12 @@ void report_watch_writes() {
       if (w->next - n < 8192) break;  // not run yet: from here next time
       continue;                       // long recorded and not run (a list never executed): skipped
     }
-    bool changed = !w->any;
-    for (uint32_t k = 0; k < WatchWrites::kWords; ++k) changed |= q[k] != w->last[k];
+    std::array<uint32_t, WatchWrites::kWords> now_words{};
+    for (uint32_t k = 0; k < WatchWrites::kWords; ++k) now_words[k] = q[k];
+    const void* list = w->lists[n % WatchWrites::kSlots];
+    auto before = w->last_of.find(list);
+    const bool changed = before != w->last_of.end() && before->second != now_words;
+    w->last_of[list] = now_words;
     if (changed) {
       w->any = true;
       if (told++ < 64) {
@@ -3074,7 +3134,6 @@ void report_watch_writes() {
         logf("gpu: watched 0x%llx is%s after command %llu: %s", static_cast<unsigned long long>(w->address), words.c_str(),
              static_cast<unsigned long long>(n), w->names[n % WatchWrites::kSlots].c_str());
       }
-      for (uint32_t k = 0; k < WatchWrites::kWords; ++k) w->last[k] = q[k];
     }
   }
   w->reported = n;

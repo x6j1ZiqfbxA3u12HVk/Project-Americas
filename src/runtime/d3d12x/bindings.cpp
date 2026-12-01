@@ -1921,6 +1921,17 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   // The memory of a render target, viewed in another format of the same size: a texture of that
   // format, which the target is copied into after each pass that draws into it (the GPU never
   // writes title memory, and viewing the target itself in that format is not allowed).
+  // A GPU-written colour texture of this size there whose host texture is not made yet (it is
+  // made when the GPU first writes it; this read came first): made now, so the read and the later
+  // writes share it. Made from title memory instead, the binding (kept by its T#) read zeros for
+  // good: the lighting's R9G9B9E5 views of the R32_UINT textures its compute writes.
+  if (const void* gpu = gpu_texture_at_sized(address, resource.Width, resource.Height)) {
+    D3D12_RESOURCE_DESC gd{};
+    if (resource_memory(gpu, &gd, nullptr) && !(gd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !host_texture(gpu, false) &&
+        gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+      host_texture(gpu, true);
+    }
+  }
   D3D12_RESOURCE_DESC target_desc{};
   if (ID3D12Resource* target = host_texture_at(address, &target_desc)) {
     const D3D12_RESOURCE_DESC td = target->GetDesc();
@@ -1996,6 +2007,29 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       logf("gpu: texture %ux%u, format %u, at 0x%s: a copy of the render target there (format %u): view %u", width, height,
            resource.Format, hex(address).c_str(), td.Format, index);
       return;
+    }
+  }
+  // (diagnosis) A texture made from title memory where the GPU writes a texture: its reads miss
+  // what the GPU wrote. Each kind said once.
+  {
+    uint64_t base = 0;
+    if (const void* gpu = gpu_texture_covering(address, &base)) {
+      D3D12_RESOURCE_DESC gd{};
+      static std::mutex told_lock;
+      static std::set<std::string> told;
+      if (resource_memory(gpu, &gd, nullptr)) {
+        const std::string kind = std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(format) + " in " +
+                                 std::to_string(gd.Width) + "x" + std::to_string(gd.Height) + "x" + std::to_string(gd.DepthOrArraySize) + "f" +
+                                 std::to_string(gd.Format) + " +" + std::to_string(address - base);
+        std::lock_guard g(told_lock);
+        if (told.size() < 96 && told.insert(kind).second) {
+          logf("gpu: a texture from title memory over GPU texture #%04llx: %ux%u format %u (T# type %u) at 0x%llx, inside %llux%u x%u format %u "
+               "flags 0x%x at +0x%llx; host texture there: %s",
+               static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gpu) >> 4) & 0xFFFF), width, height, format, words[3] >> 28,
+               static_cast<unsigned long long>(address), static_cast<unsigned long long>(gd.Width), gd.Height, gd.DepthOrArraySize, gd.Format,
+               gd.Flags, static_cast<unsigned long long>(address - base), host_texture(gpu, false) ? "yes" : "no");
+        }
+      }
     }
   }
   // AMERICAS_SKIP_TEXTURE=<width>x<height>f<format> (diagnosis): title-memory textures of that
