@@ -4,10 +4,12 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <set>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -671,6 +673,27 @@ struct Bindings {
   bool add_from_descriptor(const uint32_t words[8]) {
     for (const auto& i : images) {
       if (std::equal(i.words, i.words + 8, words)) return true;
+    }
+    {
+      // A T# into a depth texture's planes (the title writes or reads them through descriptors
+      // it builds itself): said once per T#, with what it describes.
+      const uint64_t at = (uint64_t{words[0]} | (uint64_t{words[1] & 0xFF} << 32)) << 8;
+      uint64_t base = 0;
+      if (const void* depth = host_depth_covering(at, &base)) {
+        static std::mutex seen_lock;
+        static std::set<std::array<uint32_t, 8>> seen;
+        std::array<uint32_t, 8> key{};
+        std::copy(words, words + 8, key.begin());
+        std::lock_guard g(seen_lock);
+        if (seen.size() < 64 && seen.insert(key).second) {
+          logf("gpu: a title T# into depth texture #%04llx (at 0x%llx): +0x%llx, type %u, image format %u, %ux%u, mode %u: %08x %08x %08x %08x %08x "
+               "%08x %08x %08x",
+               static_cast<unsigned long long>((reinterpret_cast<uint64_t>(depth) >> 4) & 0xFFFF), static_cast<unsigned long long>(base),
+               static_cast<unsigned long long>(at - base), words[3] >> 28, (words[1] >> 20) & 0x1FF,
+               ((((words[2] & 0x3FFF) << 2) | (words[1] >> 30)) + 1), ((words[2] >> 14) & 0xFFFF) + 1, (words[3] >> 20) & 31, words[0],
+               words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+        }
+      }
     }
     D3D12_RESOURCE_DESC desc{};
     uint64_t address = 0;

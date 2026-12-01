@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <windows.h>
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -97,6 +98,8 @@ class ViewHeap {
 struct Host {
   std::mutex lock;
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> textures;  // by console resource
+  // Colour twins of depth textures (host_depth_twin), by console resource.
+  std::unordered_map<const void*, ComPtr<ID3D12Resource>> twins;
   std::map<std::pair<ID3D12Resource*, uint32_t>, D3D12_CPU_DESCRIPTOR_HANDLE> rtvs, dsvs;
   ViewHeap rtv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4096};
   ViewHeap dsv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024};
@@ -118,8 +121,17 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   if (auto it = h.textures.find(console_resource); it != h.textures.end()) return it->second.Get();
   if (!create) return nullptr;
   D3D12_RESOURCE_DESC d{};
-  if (!resource_memory(console_resource, &d, nullptr)) return nullptr;
+  uint64_t address = 0;
+  if (!resource_memory(console_resource, &d, &address)) return nullptr;
   if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !(d.Flags & kGpuWritten)) return nullptr;
+  if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {  // where its planes are in title memory
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 128) {
+      logf("gpu: depth texture #%04llx: %llux%u x%u, format %u, flags 0x%x, at 0x%llx",
+           static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_resource) >> 4) & 0xFFFF),
+           static_cast<unsigned long long>(d.Width), d.Height, d.DepthOrArraySize, d.Format, d.Flags, static_cast<unsigned long long>(address));
+    }
+  }
   // The console's own flag bits and layouts stay on the console side.
   d.Flags &= kGpuWritten | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
   if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) d.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -209,6 +221,65 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
   return slot;
 }
 
+// The colour twin of a depth texture: what shaders write the depth plane through (a host
+// depth texture takes no unordered access). The console's depth plane is memory a compute pass
+// may write, e.g. the lighting's material classes, 16-bit codes in its D16S8 plane that the
+// light passes then test "equal" against. Same size, slices and mips; 16-bit depth formats get
+// R16, 32-bit ones R32 (typeless: views pick unorm, uint or float). The plane pass
+// (list.cpp) draws it into the depth plane before the depth texture is used as a target.
+ID3D12Resource* host_depth_twin(const void* console_resource, bool create) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu || !console_resource) return nullptr;
+  ID3D12Resource* depth = host_texture(console_resource, create);
+  if (!depth) return nullptr;
+  Host& h = host();
+  std::lock_guard g(h.lock);
+  if (auto it = h.twins.find(console_resource); it != h.twins.end()) return it->second.Get();
+  if (!create) return nullptr;
+  D3D12_RESOURCE_DESC d = depth->GetDesc();
+  if (!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return nullptr;
+  switch (d.Format) {
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_TYPELESS: d.Format = DXGI_FORMAT_R16_TYPELESS; break;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:  // the console's 16-bit depth with stencil (118) here
+    case DXGI_FORMAT_R24G8_TYPELESS: d.Format = DXGI_FORMAT_R16_TYPELESS; break;
+    default: d.Format = DXGI_FORMAT_R32_TYPELESS; break;
+  }
+  d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+  d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  d.Alignment = 0;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  ComPtr<ID3D12Resource> t;
+  const HRESULT hr = gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
+  if (t) t->SetName(widen("depth twin " + std::to_string(d.Width) + "x" + std::to_string(d.Height)).c_str());
+  if (t) count_host_memory(HostMemoryKind::Target, t.Get());
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+    logf("gpu: depth twin #%04llx: %llux%u x%u, format %u%s", static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_resource) >> 4) & 0xFFFF),
+         static_cast<unsigned long long>(d.Width), d.Height, d.DepthOrArraySize, d.Format, FAILED(hr) ? " (not made)" : "");
+  }
+  h.twins[console_resource] = t;
+  return t.Get();
+}
+
+const void* host_depth_covering(uint64_t address, uint64_t* base) {
+  Host& h = host();
+  std::lock_guard g(h.lock);
+  for (const auto& [console, texture] : h.textures) {
+    uint64_t at = 0;
+    D3D12_RESOURCE_DESC d{};
+    if (!texture || !resource_memory(console, &d, &at) || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) continue;
+    // At most 8 bytes a texel over every plane (32-bit depth with stencil), padding aside.
+    const uint64_t bound = d.Width * d.Height * std::max<uint64_t>(d.DepthOrArraySize, 1) * 8 + (1ull << 20);
+    if (address >= at && address < at + bound) {
+      if (base) *base = at;
+      return console;
+    }
+  }
+  return nullptr;
+}
+
 ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc) {
   Host& h = host();
   std::lock_guard g(h.lock);
@@ -225,7 +296,7 @@ ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc) {
 
 void forget_host_texture(const void* console_resource) {
   Host& h = host();
-  ComPtr<ID3D12Resource> gone;
+  ComPtr<ID3D12Resource> gone, twin;
   {
   std::lock_guard g(h.lock);
   auto it = h.textures.find(console_resource);
@@ -249,7 +320,12 @@ void forget_host_texture(const void* console_resource) {
   }
   gone = std::move(it->second);
   h.textures.erase(it);
+  if (auto tw = h.twins.find(console_resource); tw != h.twins.end()) {
+    twin = std::move(tw->second);
+    h.twins.erase(tw);
   }
+  }
+  if (twin && present::host_gpu()) bindings_forget_host(std::move(twin));
   // Work recorded so far may still use it, held queues' lists submitted later too: the bindings
   // release it (and drop the images viewing it) once none can (outside our lock: theirs first).
   if (present::host_gpu()) bindings_forget_host(std::move(gone));

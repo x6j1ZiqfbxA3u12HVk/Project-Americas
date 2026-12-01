@@ -185,6 +185,27 @@ TEST_CASE(d3d12x_texture_layouts) {
   d.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100);
   CHECK(texture_layout(d, t) && t.swizzle_mode == 0 && t.subresources[0].row_pitch == 15360);
 
+  // Depth with stencil: two planes, the depth plane (32-bit, or 16 for the console's D16S8),
+  // then the 8-bit stencil plane, each its own subresource in D3D12's order (plane last).
+  {
+    D3D12_RESOURCE_DESC z = d;
+    z.Width = 2560;
+    z.Height = 1440;
+    z.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 + 24);  // 64 KiB Z blocks
+    z.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    for (const uint32_t f : {19u, 118u}) {
+      z.Format = static_cast<DXGI_FORMAT>(f);
+      TextureLayout zt;
+      CHECK(texture_layout(z, zt) && zt.planes == 2 && zt.subresources.size() == 2);
+      const uint32_t depth_bytes = f == 19 ? 4 : 2;
+      CHECK(zt.element_bytes == depth_bytes && zt.subresources[0].element_bytes == depth_bytes && zt.subresources[0].plane == 0);
+      CHECK(zt.subresources[1].plane == 1 && zt.subresources[1].element_bytes == 1);
+      CHECK(zt.subresources[1].offset >= uint64_t{2560} * 1440 * depth_bytes && zt.subresources[1].offset % 65536 == 0);
+      CHECK(zt.size >= zt.subresources[1].offset + uint64_t{2560} * 1440 && zt.size % 65536 == 0);
+      CHECK(zt.subresources[1].width_elements == 2560 && zt.subresources[1].rows == 1440);
+    }
+  }
+
   // Mips and layers: a 256 x 256 BC3 array of 2 with a full chain, 64 KiB blocks of 64 x 64
   // elements (16 bytes each). Mip 0 fills a block; mips 1-8 (32 elements and less) share the
   // mip tail, which comes first: each layer is the tail block, then mip 0.

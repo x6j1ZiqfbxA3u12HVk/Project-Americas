@@ -73,7 +73,7 @@ uint32_t swizzle_mode_of(const D3D12_RESOURCE_DESC& d) {
   return suggest_swizzle_mode(d);
 }
 
-bool texture_layout(const D3D12_RESOURCE_DESC& d, TextureLayout& out) {
+static bool texture_layout_one(const D3D12_RESOURCE_DESC& d, TextureLayout& out) {
   if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
       d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
     return false;
@@ -187,6 +187,48 @@ bool texture_layout(const D3D12_RESOURCE_DESC& d, TextureLayout& out) {
   }
   out.alignment = out.block_bytes >= k64K || out.samples > 1 ? k64K : k4K;
   out.size = align_up(layer_stride * out.layers, out.alignment);
+  return true;
+}
+
+
+// The console's depth formats with stencil keep two planes, one after the other (the SDK docs'
+// texture layouts: a DEPTH plane, then a STENCIL plane; each is its own subresources, D3D12's
+// plane slice): the depth plane in 32 bits (formats 19-22 and the 24-bit ones, 44-47) or 16
+// (118-120), then 8 bits of stencil, each laid out in the texture's swizzle mode. Laid out as
+// one plane of 8 bytes (or 2) a texel, copies of the depth plane out of the main depth buffer
+// were left undone ("between element sizes").
+bool texture_layout(const D3D12_RESOURCE_DESC& d, TextureLayout& out) {
+  uint32_t depth_plane = 0;
+  switch (static_cast<uint32_t>(d.Format)) {
+    case 19: case 20: case 21: case 22: case 44: case 45: case 46: case 47: depth_plane = 39; break;  // R32_TYPELESS
+    case 118: case 119: case 120: depth_plane = 53; break;  // R16_TYPELESS
+    default: return texture_layout_one(d, out);
+  }
+  if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return texture_layout_one(d, out);
+  D3D12_RESOURCE_DESC p = d;
+  p.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(kLayoutSwizzleFlag | swizzle_mode_of(d));  // the texture's mode for both planes
+  p.Format = static_cast<DXGI_FORMAT>(depth_plane);
+  TextureLayout stencil;
+  if (!texture_layout_one(p, out)) return false;
+  p.Format = DXGI_FORMAT_R8_TYPELESS;
+  if (!texture_layout_one(p, stencil)) return false;
+  for (SubresourceLayout& s : out.subresources) {
+    s.element_bytes = out.element_bytes;
+    s.block_width = out.block_width;
+    s.block_bytes = out.block_bytes;
+  }
+  const uint64_t at = align_up(out.size, std::max<uint64_t>(stencil.alignment, 1));
+  for (SubresourceLayout s : stencil.subresources) {
+    s.offset += at;
+    s.plane = 1;
+    s.element_bytes = stencil.element_bytes;
+    s.block_width = stencil.block_width;
+    s.block_bytes = stencil.block_bytes;
+    out.subresources.push_back(s);
+  }
+  out.planes = 2;
+  out.alignment = std::max(out.alignment, stencil.alignment);
+  out.size = align_up(at + stencil.size, out.alignment);
   return true;
 }
 

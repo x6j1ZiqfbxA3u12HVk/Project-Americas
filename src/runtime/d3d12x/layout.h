@@ -42,6 +42,9 @@ struct SubresourceLayout {
   uint32_t depth = 1;           // depth slices (3D textures)
   bool in_tail = false;         // in the mip tail: offset is the tail block's, see tail_x/tail_y
   uint32_t tail_x = 0, tail_y = 0;  // in the tail: where it starts in the block, in elements
+  // Textures of two planes (depth with stencil): this subresource's plane and its element size,
+  // block width (elements) and block bytes; 0 for one-plane textures (the layout's own).
+  uint32_t plane = 0, element_bytes = 0, block_width = 0, block_bytes = 0;
 };
 
 struct TextureLayout {
@@ -54,7 +57,8 @@ struct TextureLayout {
   uint32_t first_tail_mip = 1;  // the first mip in the tail; `mips` without one
   uint64_t size = 0;
   uint64_t alignment = 0;
-  std::vector<SubresourceLayout> subresources;  // D3D12's order: mip + mips * layer
+  uint32_t planes = 1;  // 2: a depth plane, then a stencil plane (the fields above are the depth plane's)
+  std::vector<SubresourceLayout> subresources;  // D3D12's order: mip + mips * (layer + layers * plane)
 };
 
 // The block size (bytes) a swizzle mode uses.

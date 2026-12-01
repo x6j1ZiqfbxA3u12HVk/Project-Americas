@@ -41,6 +41,12 @@ void forget_host_texture(const void* console_resource);
 // The host texture of a GPU-written console resource whose memory starts at `address` (its
 // description in `desc`), or nullptr.
 ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc);
+// The console resource of a host depth texture whose title memory holds `address` (its planes),
+// and that memory's start; nullptr for none.
+const void* host_depth_covering(uint64_t address, uint64_t* base);
+// A depth texture's colour twin (R16 or R32, unordered access): shaders' writes to its depth
+// plane go there; list.cpp's plane pass draws it into the depth plane. nullptr without one.
+ID3D12Resource* host_depth_twin(const void* console_resource, bool create = true);
 
 // copy.cpp: a submitted list's copies (buffer and texture regions, whole resources), done in
 // title memory in list order; how many were done and skipped so far.
@@ -55,7 +61,7 @@ uint64_t copies_skipped();
 struct Command;
 struct TexelCopy {
   ID3D12Resource* source = nullptr;  // the host texture
-  uint32_t mip = 0, slice = 0;
+  uint32_t mip = 0, slice = 0, plane = 0;  // plane 1: a depth texture's stencil
   uint32_t x = 0, y = 0;  // the region's corner in the source, in its elements
   uint32_t width = 0, rows = 0, depth = 0;  // in elements
   uint32_t element_bytes = 0;
@@ -63,6 +69,17 @@ struct TexelCopy {
   uint64_t notify_at = 0, notify_bytes = 0;  // what the copy changes there
 };
 bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out);
+// CopyTextureRegion between two textures the GPU writes (their host textures), recorded by
+// list.cpp through a buffer (a depth texture's plane to a colour texture of its element size).
+struct HostRegionCopy {
+  ID3D12Resource *source = nullptr, *dest = nullptr;
+  uint32_t source_sub = 0, dest_sub = 0;
+  uint32_t x = 0, y = 0, z = 0;  // the destination's corner, in texels
+  bool has_box = false;
+  D3D12_BOX box{};
+  uint32_t element_bytes = 0;
+};
+bool plan_host_region_copy(const Command& c, const Recording& r, HostRegionCopy& out);
 // CopyResource from a texture the GPU writes: host texture to host texture (`*host_dst`), or
 // texel copies of each subresource into the destination's memory.
 bool plan_resource_copy(const Command& c, std::vector<TexelCopy>& out, ID3D12Resource** host_src, ID3D12Resource** host_dst);

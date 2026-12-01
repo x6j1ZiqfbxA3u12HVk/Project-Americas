@@ -97,8 +97,10 @@ struct Surface {
   uint64_t slice_pitch = 0;     // bytes
   uint32_t width = 0, rows = 0, depth = 1;  // in elements
   uint64_t notify_bytes = 0;    // what a write to it changes, from base
-  uint64_t at(uint32_t x, uint32_t y, uint32_t z, uint32_t element_bytes) const {
-    return base + z * slice_pitch + y * row_pitch + uint64_t{x} * element_bytes;
+  uint32_t element_bytes = 0;   // a texture subresource's own (planes differ: depth, stencil)
+  uint32_t plane = 0;
+  uint64_t at(uint32_t x, uint32_t y, uint32_t z, uint32_t bytes) const {
+    return base + z * slice_pitch + y * row_pitch + uint64_t{x} * bytes;
   }
 };
 
@@ -111,12 +113,15 @@ bool texture_surface(const void* resource, uint32_t subresource, Surface& s, Tex
   s.width = sub.width_elements;
   s.rows = sub.rows;
   s.depth = sub.depth;
+  s.plane = sub.plane;
+  s.element_bytes = sub.element_bytes ? sub.element_bytes : l.element_bytes;
+  const uint32_t block_width = sub.block_width ? sub.block_width : l.block_width, block_bytes = sub.block_bytes ? sub.block_bytes : l.block_bytes;
   if (sub.in_tail) {
     // Rows of the tail block, from (tail_x, tail_y).
-    s.row_pitch = uint64_t{l.block_width} * l.element_bytes;
-    s.slice_pitch = l.block_bytes;
-    s.base = address + sub.offset + (uint64_t{sub.tail_y} * l.block_width + sub.tail_x) * l.element_bytes;
-    s.notify_bytes = l.block_bytes;
+    s.row_pitch = uint64_t{block_width} * s.element_bytes;
+    s.slice_pitch = block_bytes;
+    s.base = address + sub.offset + (uint64_t{sub.tail_y} * block_width + sub.tail_x) * s.element_bytes;
+    s.notify_bytes = block_bytes;
   } else {
     s.row_pitch = sub.row_pitch;
     s.slice_pitch = uint64_t{sub.row_pitch} * sub.padded_rows;
@@ -200,8 +205,19 @@ void copy_texture_region(const Command& c, const Recording& r) {
   if (src_texture && !texture_surface(src.pResource, src.SubresourceIndex, ss, ls)) return skipped("CopyTextureRegion from a texture we cannot lay out");
   if (!dst_texture && !src_texture) return skipped("CopyTextureRegion between two footprints");
   const TextureLayout& l = dst_texture ? ld : ls;
-  const uint32_t eb = l.element_bytes, et = std::max<uint32_t>(l.element_texels, 1);
-  if (dst_texture && src_texture && ls.element_bytes != ld.element_bytes) return skipped("CopyTextureRegion between element sizes");
+  const uint32_t eb = dst_texture ? sd.element_bytes : ss.element_bytes, et = std::max<uint32_t>(l.element_texels, 1);
+  if (dst_texture && src_texture && ss.element_bytes != sd.element_bytes) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      D3D12_RESOURCE_DESC a{}, b{};
+      resource_memory(src.pResource, &a, nullptr);
+      resource_memory(dst.pResource, &b, nullptr);
+      logf("d3d12x: a CopyTextureRegion between element sizes: %llux%u format %u subresource %u (%u bytes) to %llux%u format %u subresource %u (%u bytes)",
+           static_cast<unsigned long long>(a.Width), a.Height, a.Format, src.SubresourceIndex, ss.element_bytes,
+           static_cast<unsigned long long>(b.Width), b.Height, b.Format, dst.SubresourceIndex, sd.element_bytes);
+    }
+    return skipped("CopyTextureRegion between element sizes");
+  }
   if (!dst_texture && !footprint_surface(dst, eb, et, sd)) return skipped("CopyTextureRegion to a footprint of no resource");
   if (!src_texture && !footprint_surface(src, eb, et, ss)) return skipped("CopyTextureRegion from a footprint of no resource");
   // The source region and the destination's corner, in elements.
@@ -295,15 +311,15 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   const bool dst_texture = dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   if (dst_texture) {
     if (!texture_surface(dst.pResource, dst.SubresourceIndex, sd, ld)) return no("its destination cannot be laid out");
-    if (ld.element_bytes != ls.element_bytes) {
+    if (sd.element_bytes != ss.element_bytes) {
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
         D3D12_RESOURCE_DESC a{}, b{};
         resource_memory(src.pResource, &a, nullptr);
         resource_memory(dst.pResource, &b, nullptr);
         logf("gpu: a texel copy between element sizes: %llux%u format %u (%u bytes, %u texels a side) to %llux%u format %u (%u bytes, %u)",
-             static_cast<unsigned long long>(a.Width), a.Height, a.Format, ls.element_bytes, ls.element_texels,
-             static_cast<unsigned long long>(b.Width), b.Height, b.Format, ld.element_bytes, ld.element_texels);
+             static_cast<unsigned long long>(a.Width), a.Height, a.Format, ss.element_bytes, ls.element_texels,
+             static_cast<unsigned long long>(b.Width), b.Height, b.Format, sd.element_bytes, ld.element_texels);
       }
       return no("elements of different sizes");
     }
@@ -312,7 +328,7 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
     if (!resource_memory(dst.pResource, &ddesc, &daddress) || gpu_written(daddress)) return no("into a texture the GPU writes");
   } else {
     ld = ls;
-    if (!footprint_surface(dst, ls.element_bytes, std::max<uint32_t>(ls.element_texels, 1), sd)) return no("a footprint of no resource");
+    if (!footprint_surface(dst, ss.element_bytes, std::max<uint32_t>(ls.element_texels, 1), sd)) return no("a footprint of no resource");
   }
   // Each side counts in its own texels: the source's box in the source's, the destination's
   // corner in the destination's (a block-compressed one's are 4 a side to an element).
@@ -332,17 +348,60 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   w = std::min({w, ss.width > x0 ? ss.width - x0 : 0u, sd.width > dx ? sd.width - dx : 0u});
   h = std::min({h, ss.rows > y0 ? ss.rows - y0 : 0u, sd.rows > dy ? sd.rows - dy : 0u});
   if (!w || !h || dz >= sd.depth) return no("an empty region");
-  const uint32_t mips = std::max<uint32_t>(sdesc.MipLevels, 1);
+  const uint32_t mips = std::max<uint32_t>(ls.mips, 1), layers = std::max<uint32_t>(ls.layers, 1);
   out.source = host;
   out.mip = src.SubresourceIndex % mips;
-  out.slice = src.SubresourceIndex / mips;
+  out.slice = (src.SubresourceIndex / mips) % layers;
+  out.plane = ss.plane;
   out.x = x0, out.y = y0, out.width = w, out.rows = h, out.depth = 1;
-  out.element_bytes = ls.element_bytes;
-  out.to = sd.at(dx, dy, dz, ls.element_bytes);
+  out.element_bytes = ss.element_bytes;
+  out.to = sd.at(dx, dy, dz, ss.element_bytes);
   out.row_pitch = sd.row_pitch;
   out.slice_pitch = sd.slice_pitch;
   out.notify_at = sd.base;
   out.notify_bytes = sd.notify_bytes;
+  return true;
+}
+
+// CopyTextureRegion between two textures the GPU writes: host texture to host texture, each
+// side's subresource (a depth texture's plane included). The main depth buffer's depth plane is
+// copied into an R32 texture the lighting reads this way; such copies had been left undone.
+bool plan_host_region_copy(const Command& c, const Recording& r, HostRegionCopy& out) {
+  constexpr size_t kLoc = sizeof(D3D12_TEXTURE_COPY_LOCATION);
+  if (c.op != kCopyTextureRegion || c.data_size < 2 * kLoc || c.data_at + c.data_size > r.data.size()) return false;
+  D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+  std::memcpy(&dst, r.data.data() + c.data_at, kLoc);
+  std::memcpy(&src, r.data.data() + c.data_at + kLoc, kLoc);
+  if (src.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || dst.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) return false;
+  D3D12_RESOURCE_DESC sdesc{}, ddesc{};
+  uint64_t sa = 0, da = 0;
+  if (!resource_memory(src.pResource, &sdesc, &sa) || !resource_memory(dst.pResource, &ddesc, &da) || !gpu_written(sa) || !gpu_written(da)) {
+    return false;
+  }
+  const auto no = [&](const char* why) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 12) {
+      logf("gpu: a copy between textures the GPU writes not done: %s (%llux%u format %u subresource %u to %llux%u format %u subresource %u)", why,
+           static_cast<unsigned long long>(sdesc.Width), sdesc.Height, sdesc.Format, src.SubresourceIndex,
+           static_cast<unsigned long long>(ddesc.Width), ddesc.Height, ddesc.Format, dst.SubresourceIndex);
+    }
+    return false;
+  };
+  out.source = host_texture(src.pResource, false);
+  out.dest = host_texture(dst.pResource, false);
+  if (!out.source || !out.dest) return no("no host texture");
+  TextureLayout ls, ld;
+  Surface ss, sd;
+  if (!texture_surface(src.pResource, src.SubresourceIndex, ss, ls) || !texture_surface(dst.pResource, dst.SubresourceIndex, sd, ld)) {
+    return no("a side we cannot lay out");
+  }
+  if (ss.element_bytes != sd.element_bytes || ls.element_texels != ld.element_texels) return no("elements of different sizes");
+  out.source_sub = src.SubresourceIndex;
+  out.dest_sub = dst.SubresourceIndex;
+  out.x = static_cast<uint32_t>(c.a[1]), out.y = static_cast<uint32_t>(c.a[2]), out.z = static_cast<uint32_t>(c.a[3]);
+  out.has_box = c.a[5] != 0 && c.data_size >= 2 * kLoc + sizeof(D3D12_BOX);
+  if (out.has_box) std::memcpy(&out.box, r.data.data() + c.data_at + 2 * kLoc, sizeof out.box);
+  out.element_bytes = ss.element_bytes;
   return true;
 }
 
@@ -372,7 +431,7 @@ bool plan_resource_copy(const Command& c, std::vector<TexelCopy>& out, ID3D12Res
   TextureLayout ls, ld;
   if (!texture_layout(sd, ls) || !texture_layout(dd, ld)) return no("textures we cannot lay out");
   if (ls.element_bytes != ld.element_bytes || ls.subresources.size() != ld.subresources.size()) return no("different layouts");
-  const uint32_t mips = std::max<uint32_t>(sd.MipLevels, 1);
+  const uint32_t mips = std::max<uint32_t>(ls.mips, 1), layers = std::max<uint32_t>(ls.layers, 1);
   for (uint32_t k = 0; k < ls.subresources.size(); ++k) {
     Surface ss, ds;
     TextureLayout a, b;
@@ -380,11 +439,12 @@ bool plan_resource_copy(const Command& c, std::vector<TexelCopy>& out, ID3D12Res
     TexelCopy t;
     t.source = *host_src;
     t.mip = k % mips;
-    t.slice = k / mips;
+    t.slice = (k / mips) % layers;
+    t.plane = ss.plane;
     t.width = std::min(ss.width, ds.width);
     t.rows = std::min(ss.rows, ds.rows);
     t.depth = 1;
-    t.element_bytes = ls.element_bytes;
+    t.element_bytes = ss.element_bytes;
     t.to = ds.base;
     t.row_pitch = ds.row_pitch;
     t.slice_pitch = ds.slice_pitch;
