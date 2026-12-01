@@ -11,6 +11,8 @@ namespace am::rt {
 
 void log_open(const std::filesystem::path& file);
 void log_line(const std::string& line);
+// Lines to the console too (on by default; americas --compile draws its own view there).
+void log_console(bool on);
 void logf(_Printf_format_string_ const char* format, ...);
 
 }  // namespace am::rt

@@ -1,0 +1,195 @@
+#include "runtime/compile.h"
+
+#include <windows.h>
+#include <psapi.h>
+
+#include <fstream>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "core/progress.h"
+#include "core/text.h"
+#include "host/system.h"
+#include "runtime/d3d12x/host.h"
+#include "runtime/log.h"
+#include "shader/translate.h"
+#include "tools/am-shaders/survey.h"
+
+namespace am::rt {
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr const char* kWorkerEnv = "AMERICAS_COMPILE_WORKER";
+// One item alone (a suspect after a crash): its name as the log gives it.
+constexpr const char* kOneEnv = "AMERICAS_COMPILE_ONE";
+
+void log_sink(const std::string& line) { log_line(line); }
+
+std::string env(const char* name) {
+  char text[2048] = {};
+  const DWORD n = GetEnvironmentVariableA(name, text, sizeof text);
+  return n && n < sizeof text ? std::string(text, n) : std::string();
+}
+
+// ---- the worker: the compiles themselves ----
+
+int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
+  log_console(false);  // the console shows the progress view; the log file has every line
+  log_open(logs / "compile.log");
+  SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+  core::Progress& progress = core::Progress::get();
+  progress.set_sink(&log_sink);
+  progress.use_dashboard(true);
+  const std::wstring cache_w = cache.wstring();
+  const fs::path pack = cache / "shaders" / "pack", runtime = cache / "shaders" / "runtime";
+  const fs::path dxil = cache / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
+  int failed = 0;
+
+  const std::string one = env(kOneEnv);
+  if (!one.empty()) {
+    // A suspect alone: a graphics or mesh pipeline (by its recipe's name), or a compute program.
+    logf("compile: %s alone", one.c_str());
+    progress.line("compile: trying " + one + " alone");
+    if (one.rfind("graphics ", 0) == 0 || one.rfind("mesh ", 0) == 0) {
+      const fs::path only = logs / "compile-one.txt";
+      std::ofstream(only) << one << '\n';
+      SetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only.string().c_str());
+      SetEnvironmentVariableA("AMERICAS_PREBUILD_JOBS", "1");
+      failed = d3d12x::prebuild_graphics_pipelines(cache_w);
+    } else {
+      failed = d3d12x::prebuild_compute_pipelines(one.substr(0, one.find(' ')), cache_w);
+    }
+    progress.dashboard(true);
+    return failed ? 1 : 0;
+  }
+
+  logf("compile: %s", mode.c_str());
+  progress.set_activity("starting");
+  // 1. Shaders: what the game's pipelines use (with `all`, every program).
+  progress.set_phase(std::string("step 1 of 3: shaders (console programs translated to HLSL, then DXIL) for ") +
+                     (mode == "all" ? "every program" : "the programs the game's pipelines use"));
+  tools::precompile(pack, runtime, dxil, mode == "all");
+  progress.dashboard(true);
+  // 2. Compute pipelines: those runs waited for, then those they dispatched (`all`: then the rest).
+  progress.set_phase("step 2 of 3: compute pipelines (the driver compiles each into GPU code; those runs waited for first)");
+  progress.set_activity("compute pipelines: finding those already in the driver's cache");
+  failed += d3d12x::prebuild_compute_pipelines(mode == "all" ? "all" : "wanted", cache_w);
+  progress.dashboard(true);
+  // 3. Graphics and mesh pipelines runs made.
+  progress.set_phase("step 3 of 3: graphics and mesh pipelines (each pair of programs with its draw states, as runs made them)");
+  progress.set_activity("graphics and mesh pipelines: reading those runs made");
+  failed += d3d12x::prebuild_graphics_pipelines(cache_w);
+  progress.set_phase("finished");
+  progress.set_activity("finished: every shader and pipeline is made; this window can be closed");
+  progress.dashboard(true);
+  progress.line("compile: finished (logs\\compile.log has every item)");
+  logf("compile: finished, %d failed", failed);
+  return 0;
+}
+
+// ---- the supervisor: runs the worker, and finds what crashed it ----
+
+// The items the last worker started and did not finish, from its log: "prebuild: building X",
+// then "prebuild: X: ..." or "prebuild: X (...)" when done.
+std::vector<std::string> unfinished(const fs::path& log) {
+  std::vector<std::string> started;
+  std::set<std::string> finished;
+  std::ifstream in(log);
+  const std::string building = "prebuild: building ";
+  for (std::string line; std::getline(in, line);) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (line.rfind(building, 0) == 0) {
+      started.push_back(line.substr(building.size()));
+    } else if (line.rfind("prebuild: ", 0) == 0) {
+      const std::string rest = line.substr(10);
+      for (const std::string& s : started) {
+        if (rest.size() > s.size() && rest.compare(0, s.size(), s) == 0 && (rest[s.size()] == ':' || rest[s.size()] == ' ')) finished.insert(s);
+      }
+    }
+  }
+  std::vector<std::string> out;
+  for (const std::string& s : started) {
+    if (!finished.count(s)) out.push_back(s);
+  }
+  return out;
+}
+
+// The skip list takes compute programs by marker and pipelines by their recipe's name.
+void add_to_skip_list(const fs::path& cache, const std::string& item) {
+  std::string name = item;
+  if (name.rfind("graphics ", 0) != 0 && name.rfind("mesh ", 0) != 0) name = name.substr(0, name.find(' '));  // "marker part 2"
+  std::error_code ec;
+  fs::create_directories(cache / "d3d12", ec);
+  std::ofstream(cache / "d3d12" / "prebuild-skip.txt", std::ios::app) << name << '\n';
+  logf("compile: %s goes on the skip list (the compiler crashed on it, or it ran out of memory)", name.c_str());
+  std::printf("compile: %s goes on the skip list (the compiler crashed on it, or it ran out of memory)\n", name.c_str());
+}
+
+// Runs the worker (this executable, the same arguments) and waits; true when it finished. Its
+// private memory past the PC's physical memory ends it (`killed`).
+bool run_worker(const std::string& one, bool& killed) {
+  killed = false;
+  wchar_t exe[MAX_PATH] = {};
+  GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  std::wstring command = GetCommandLineW();
+  SetEnvironmentVariableA(kWorkerEnv, "1");
+  SetEnvironmentVariableA(kOneEnv, one.empty() ? nullptr : one.c_str());
+  STARTUPINFOW si{};
+  si.cb = sizeof si;
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    std::printf("compile: cannot start the worker (error %lu)\n", GetLastError());
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  MEMORYSTATUSEX m{};
+  m.dwLength = sizeof m;
+  GlobalMemoryStatusEx(&m);
+  const uint64_t limit = m.ullTotalPhys;
+  while (WaitForSingleObject(pi.hProcess, 500) == WAIT_TIMEOUT) {
+    PROCESS_MEMORY_COUNTERS_EX pm{};
+    if (GetProcessMemoryInfo(pi.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm) && pm.PrivateUsage > limit) {
+      TerminateProcess(pi.hProcess, 3);
+      killed = true;
+    }
+  }
+  DWORD code = 1;
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hProcess);
+  return !killed && (code == 0 || (!one.empty() && code == 1));  // alone: a failed build is not a crash
+}
+
+int supervise(const fs::path& cache, const fs::path& logs) {  // the worker gets the same command line
+  log_open(logs / "compile-supervisor.log");
+  const fs::path worker_log = logs / "compile.log";
+  for (int round = 0; round < 1000; ++round) {
+    bool killed = false;
+    if (run_worker("", killed)) return 0;
+    std::vector<std::string> suspects = unfinished(worker_log);
+    std::printf("\ncompile: the worker %s; %zu items were being built\n", killed ? "used more memory than the PC has" : "crashed",
+                suspects.size());
+    logf("compile: the worker %s; %zu items were being built", killed ? "ran out of memory" : "crashed", suspects.size());
+    if (suspects.empty()) return 1;  // not in a pipeline build (a shader compile?): see the log
+    if (suspects.size() == 1) {
+      add_to_skip_list(cache, suspects[0]);
+      continue;
+    }
+    // Each alone: the one that crashes alone goes on the skip list.
+    for (const std::string& s : suspects) {
+      bool alone_killed = false;
+      if (!run_worker(s, alone_killed)) add_to_skip_list(cache, s);
+    }
+  }
+  return 1;
+}
+
+}  // namespace
+
+int compile_everything(const std::string& mode, const fs::path& cache_dir, const fs::path& logs_dir) {
+  if (!env(kWorkerEnv).empty()) return work(mode, cache_dir, logs_dir);
+  return supervise(cache_dir, logs_dir);
+}
+
+}  // namespace am::rt

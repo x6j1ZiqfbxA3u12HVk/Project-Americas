@@ -56,8 +56,9 @@ add_library(am_runtime STATIC
   hle/network.cpp
   hle/registry.cpp
   hle/system.cpp
-  hle/xmem.cpp)
-target_link_libraries(am_runtime PUBLIC am_core am_pe am_loader am_x86 am_formats am_shader PRIVATE am_host ws2_32 winhttp d3d12 dxgi)
+  hle/xmem.cpp
+  compile.cpp)
+target_link_libraries(am_runtime PUBLIC am_core am_pe am_loader am_x86 am_formats am_shader PRIVATE am_shader_build am_host ws2_32 winhttp d3d12 dxgi psapi)
 
 # The runtime proper, loaded by americas.exe.
 add_library(americas_rt SHARED rt_main.cpp)

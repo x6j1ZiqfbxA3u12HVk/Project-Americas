@@ -3,17 +3,14 @@
 //   americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]
 //            [--allow-missing-cpu-features] [--console auto|series_s|series_x]
 //            [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]
-//            [--prebuild <markers>|wanted|large|all|graphics] [-- <title arguments>]
+//            [--compile [all]] [-- <title arguments>]
 //
 // --memory-limit caps the process's committed memory (a job object, which counts private memory;
 // the physical page pool holds itself to the same cap); --timeout ends the run after that many
 // seconds, report written. Both are for unattended test runs. --console overrides americas.ini.
 // --no-shader-service: do not start `am-shaders serve` (americas.ini shader_service = off).
-// --prebuild builds pipelines into the cache and ends, the title not run (AMD's driver caches
-// what it compiles per executable: only builds in this process serve game runs); its log is
-// prebuild.log. "graphics": the graphics and mesh pipelines runs made; "wanted" and "all" build
-// those after the compute programs. See d3d12x/host.h, prebuild_compute_pipelines and
-// prebuild_graphics_pipelines.
+// --compile makes every shader and pipeline the game needs and ends, the title not run, with a
+// live view of the progress (compile.h); `all`: every program too.
 //
 // Without --title it runs the executable MicrosoftGame.Config names in game_dir (americas.ini).
 
@@ -24,8 +21,10 @@
 #include <string>
 
 #include "core/config.h"
+#include "core/progress.h"
 #include "core/text.h"
 #include "host/system.h"
+#include "runtime/compile.h"
 #include "runtime/console.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/files/console_paths.h"
@@ -52,7 +51,7 @@ int usage() {
                "usage: americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]\n"
                "                [--allow-missing-cpu-features] [--console auto|series_s|series_x]\n"
                "                [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]\n"
-               "                [--prebuild <markers>|wanted|large|all|graphics] [-- <title arguments>]\n");
+               "                [--compile [all]] [-- <title arguments>]\n");
   return 2;
 }
 
@@ -95,7 +94,7 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
 
   rt::RunOptions options;
   uint64_t memory_limit_mib = 0, timeout_s = 0;
-  std::string prebuild;
+  std::string compile;
   std::string console_setting = config.console;
   bool shader_service = config.shader_service;
   options.logs_dir = config.logs_dir();
@@ -109,8 +108,10 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
       console_setting = narrow(info->argv[++i]);
     } else if (a == L"--force-relocation") {
       options.force_relocation = true;
-    } else if (a == L"--prebuild" && i + 1 < info->argc) {
-      prebuild = narrow(info->argv[++i]);
+    } else if (a == L"--compile") {
+      // --compile [all]: an optional word after it.
+      compile = "wanted";
+      if (i + 1 < info->argc && std::wstring(info->argv[i + 1]) == L"all") compile = narrow(info->argv[++i]);
     } else if (a == L"--no-shader-service") {
       shader_service = false;
     } else if (a == L"--allow-missing-cpu-features") {
@@ -132,14 +133,7 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
       return usage();
     }
   }
-  if (!prebuild.empty()) {
-    rt::log_open(options.logs_dir / L"prebuild.log");
-    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-    const std::wstring cache = options.cache_dir.wstring();
-    int failed = prebuild == "graphics" ? 0 : rt::d3d12x::prebuild_compute_pipelines(prebuild, cache);
-    if (prebuild == "graphics" || prebuild == "wanted" || prebuild == "all") failed += rt::d3d12x::prebuild_graphics_pipelines(cache);
-    return failed ? 1 : 0;
-  }
+  if (!compile.empty()) return rt::compile_everything(compile, options.cache_dir, options.logs_dir);
   if (options.title.empty()) {
     if (config.game_dir.empty()) {
       std::fprintf(stderr, "no --title and no game_dir in %s\n", narrow(config.ini_path.wstring()).c_str());
@@ -153,6 +147,8 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
   }
 
   rt::log_open(options.logs_dir / L"run.log");
+  // Pipelines the run has to compile itself: a progress line in its console every few seconds.
+  core::Progress::get().set_sink(&rt::log_line);
   for (const std::string& w : warnings) rt::logf("warning: %s", w.c_str());
   rt::logf("title %s", narrow(options.title.wstring()).c_str());
   rt::set_title_config(rt::read_title_config(options.title.parent_path()));

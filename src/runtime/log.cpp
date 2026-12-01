@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -93,6 +94,10 @@ void log_open(const std::filesystem::path& file) {
   ReleaseSRWLockExclusive(&g_lock);
 }
 
+std::atomic<bool> g_console{true};
+
+void log_console(bool on) { g_console = on; }
+
 void log_line(const std::string& line) {
   script_on_log(line);  // a scripted step may wait for it
   const std::string text = line + "\n";
@@ -101,7 +106,7 @@ void log_line(const std::string& line) {
     DWORD written = 0;
     WriteFile(g_file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
   }
-  {
+  if (g_console) {
     ConsoleOut& out = console_out();
     std::lock_guard g(out.lock);
     out.lines.push_back(text);

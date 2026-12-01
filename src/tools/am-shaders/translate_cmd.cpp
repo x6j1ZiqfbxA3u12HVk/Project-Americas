@@ -1,6 +1,7 @@
 // am-shaders translate / tsurvey: the shader translator on the corpus.
 
 #include <windows.h>
+#include <process.h>
 #include <share.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <deque>
+#include <functional>
 #include <map>
 #include <set>
 #include <span>
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include "core/file_view.h"
+#include "core/progress.h"
 #include "core/json.h"
 #include "core/sha256.h"
 #include "core/text.h"
@@ -38,6 +41,36 @@ namespace fs = std::filesystem;
 
 namespace am::tools {
 namespace {
+
+// Worker threads with a 256 MiB stack reservation (address space; pages are committed as used):
+// DXC recurses deeply on the largest programs (2 MB of HLSL). am-shaders.exe gives every thread
+// that much (its /STACK); the game executable, which runs the same compiles with --compile, gives
+// 16 MiB, so the compiles start their own threads.
+class Workers {
+ public:
+  template <class F>
+  Workers(unsigned count, F f) : body_(std::move(f)) {
+    for (unsigned k = 0; k < count; ++k) {
+      const uintptr_t h = _beginthreadex(nullptr, 256u << 20, &Workers::run, this, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+      if (h) threads_.push_back(reinterpret_cast<HANDLE>(h));
+    }
+    if (threads_.empty()) body_();  // no thread could start: the work on this one
+  }
+  ~Workers() {
+    for (HANDLE h : threads_) {
+      WaitForSingleObject(h, INFINITE);
+      CloseHandle(h);
+    }
+  }
+
+ private:
+  static unsigned __stdcall run(void* self) {
+    static_cast<Workers*>(self)->body_();
+    return 0;
+  }
+  std::function<void()> body_;
+  std::vector<HANDLE> threads_;
+};
 
 std::vector<fs::path> containers(const fs::path& dir) {
   std::vector<fs::path> files;
@@ -746,6 +779,17 @@ std::string source_key(const shader::Translation& t) {
   return out;
 }
 
+// A line of the precompile through the progress view (stdout in am-shaders; above the dashboard
+// in americas --compile).
+void progress_line(const char* format, ...) {
+  char text[1024];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(text, sizeof text, format, args);
+  va_end(args);
+  core::Progress::get().line(text);
+}
+
 int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path& out_dir, bool all, const fs::path& hlsl_dir,
                bool refresh) {
   SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
@@ -773,6 +817,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     }
   }
   size_t new_bundles = 0;
+  core::Progress::get().set_activity("reading the pipelines the game made (its saved bundles)");
   {
     std::ofstream index(out_dir / L"cpipe-index.tsv", std::ios::app);
     for (const auto& e : fs::directory_iterator(runtime_dir, ec)) {
@@ -801,6 +846,9 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
       }
       index << name << '\t' << markers << '\n';
       ++new_bundles;
+      if (new_bundles % 200 == 0) {
+        core::Progress::get().set_activity("reading the pipelines the game made: " + std::to_string(new_bundles) + " new bundles read");
+      }
     }
   }
   // The programs the game waited for (the runtime lists them in wanted-first.txt): compiled
@@ -813,10 +861,12 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     }
   }
   for (const fs::path& f : containers(pack_dir)) files.push_back(f);
-  std::printf("precompile: %zu programs wanted from the game's pipelines (%zu new bundles read), %zu the game waited for "
-              "first, %zu containers to look through%s\n",
+  progress_line("precompile: %zu programs wanted from the game's pipelines (%zu new bundles read), %zu the game waited for "
+              "first, %zu containers to look through%s",
               wanted.size(), new_bundles, first.size(), files.size(), all ? " (all of their programs)" : "");
   std::fflush(stdout);
+  core::Progress::get().set_activity("looking through " + std::to_string(files.size()) + " shader containers for the " +
+                                     std::to_string(wanted.size()) + " programs the game's pipelines use");
   // Pass 1, over the containers in parallel: what each wanted program needs. Programs already
   // compiled, or whose source was compiled before (by-source), are settled here; the rest become
   // jobs, one a distinct source (the markers sharing it get the same DXIL).
@@ -842,9 +892,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     ++failed;
   };
   {
-    std::vector<std::thread> workers;
-    for (unsigned w = 0; w < threads; ++w) {
-      workers.emplace_back([&] {
+    Workers pass1(threads, [&] {
         for (size_t i; (i = next.fetch_add(1)) < files.size();) {
           const bool runtime_file = files[i].parent_path() == runtime_dir;
           std::string error;
@@ -915,8 +963,6 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           }
         }
       });
-    }
-    for (std::thread& t : workers) t.join();
   }
   // Pass 2: the compiles, on every core: what the game waited for first, then the largest
   // sources first, so no long compile is left running alone at the end.
@@ -926,22 +972,30 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   });
   size_t hlsl_total = 0;
   for (const Job& j : jobs) hlsl_total += j.hlsl_size;
-  std::printf("precompile: %zu sources to compile (%zu MiB of HLSL), %zu there already, %zu reused, %zu failed to translate; "
-              "%u at a time\n",
+  progress_line("precompile: %zu sources to compile (%zu MiB of HLSL), %zu there already, %zu reused, %zu failed to translate; "
+              "%u at a time",
               jobs.size(), hlsl_total >> 20, skipped.load(), reused.load(), failed.load(), threads);
   std::fflush(stdout);
+  core::Progress& progress = core::Progress::get();
+  progress.set_activity("");
+  progress.add_total(core::Progress::kShaders, jobs.size() + skipped.load() + reused.load() + failed.load());
+  progress.skip(core::Progress::kShaders, skipped.load() + reused.load() + failed.load());
+  progress.update(true);
   const auto start = std::chrono::steady_clock::now();
   std::atomic<size_t> hlsl_done{0};
   next = 0;
   {
-    std::vector<std::thread> workers;
-    for (unsigned w = 0; w < threads; ++w) {
-      workers.emplace_back([&] {
+    Workers pass2(threads, [&] {
         for (size_t i; (i = next.fetch_add(1)) < jobs.size();) {
           const Job& j = jobs[i];
+          const uint64_t item =
+              progress.begin(core::Progress::kShaders, std::string(shader::hw_stage_name(j.markers[0].second)) + " " + j.markers[0].first, j.hlsl_size);
           std::string error;
           const auto shader = load(files[j.file], error);
-          if (!shader) continue;
+          if (!shader) {
+            progress.end(item, false);
+            continue;
+          }
           const shader::NativeBlob& b = shader->shader.blobs[j.blob];
           const shader::Translation t =
               shader::translate(input_of(shader->bytes, b, b.programs[j.program]), shader::Binding::Runtime);
@@ -951,6 +1005,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           std::lock_guard<std::mutex> g(lock);
           if (!c.ok) {
             for (const auto& [m, stage] : j.markers) fail(m, stage, "DXC: " + dxc_error(c.messages));
+            progress.end(item, false);
             continue;
           }
           const auto write = [&](const fs::path& f) {
@@ -965,15 +1020,14 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           hlsl_done += j.hlsl_size;
           const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
           const double left = hlsl_done ? elapsed * static_cast<double>(hlsl_total - hlsl_done) / static_cast<double>(hlsl_done) : 0;
-          std::printf("  %zu/%zu %s %s, %zu KiB of HLSL, %.1f s (about %.0f min left)\n", done.load(), jobs.size(),
-                      shader::hw_stage_name(j.markers[0].second), j.markers[0].first.c_str(), j.hlsl_size >> 10, took, left / 60);
-          std::fflush(stdout);
+          (void)took;
+          (void)left;
+          progress.end(item, true);
         }
       });
-    }
-    for (std::thread& t : workers) t.join();
   }
-  std::printf("precompile: %zu compiled, %zu reused from earlier compiles of the same source, %zu there already, %zu failed (%s)\n",
+  progress.update(true);
+  progress_line("precompile: %zu compiled, %zu reused from earlier compiles of the same source, %zu there already, %zu failed (%s)",
               done.load(), reused.load(), skipped.load(), failed.load(), narrow((out_dir / L"failures.tsv").wstring()).c_str());
   return 0;
 }

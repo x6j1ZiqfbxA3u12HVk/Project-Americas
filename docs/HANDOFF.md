@@ -79,7 +79,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Game run | `powershell -NoProfile -File scripts\run-game.ps1 -Name <what it tests> [-Minutes 15] [-MemoryMiB 32768] [-Set AMERICAS_X=1,AMERICAS_Y=2] [-Menus]` |
 | Stop a run | `Stop-Process -Name americas` (its log is kept anyway) |
 | Shader service | `powershell -NoProfile -File scripts\shader-service.ps1` (start) / `-Stop` / `-Status` |
-| Prebuild | `powershell -NoProfile -File scripts\prebuild.ps1 -What wanted` (compute, then graphics) or `-What graphics` |
+| Compile everything | `powershell -NoProfile -File scripts\prebuild.ps1` (`americas --compile`: shaders, compute, graphics and mesh pipelines in one program, live view; `-What all`: every program) |
 | Stacks of a hung game | `python -I scripts\stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map"` |
 | Name addresses in a log | `python -I scripts\symbolize.py "C:\Project Americas\build\release\bin\americas_rt.map" <file>` |
 | One program's HLSL/DXIL | `C:\Project Americas\build\release\bin\am-shaders.exe translate <48-digit marker> --raw <dir>` |
@@ -230,7 +230,7 @@ how T#s of that size and format are bound. Skipped draws name their pipeline onc
   pipelines at once; they were made on 2 fixed threads each (graphics/mesh and compute), so
   4,000-6,000 mesh draws and ~600 draws were skipped while they queued, and the dumped world
   frame (about 30 frames in) was missing geometry. The makers now use every CPU thread (below
-  normal priority). Also run `scripts\prebuild.ps1 -What graphics` after runs that noted new
+  normal priority). Also run `scripts\prebuild.ps1` after runs that noted new
   pipelines ("for the next prebuild"): the library then has them from the first frame. Judge a
   world frame only once "skipped so far" stops growing.
 * **Texture uploads (measured, not changed yet):** the GPU already detiles textures from title

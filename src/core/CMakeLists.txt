@@ -3,6 +3,7 @@ add_library(am_core STATIC
   file_view.cpp
   json.cpp
   paths.cpp
+  progress.cpp
   sha256.cpp
   text.cpp)
 target_include_directories(am_core PUBLIC "${PROJECT_SOURCE_DIR}/src")

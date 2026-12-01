@@ -33,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/progress.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/gpu_memory.h"
@@ -504,12 +505,16 @@ void queue_host_compute(PipelineState* p, bool front) {
   if (!gpu || p->compute_marker.empty()) return;
   add_ref(p);  // kept alive until its job is done
   ++g_compute_queued;
+  core::Progress::get().add_total(core::Progress::kCompute, 1);  // the game console's progress line
   pipeline_maker().add([p, gpu] {
     if (p->compute_tried.exchange(true)) {
+      core::Progress::get().skip(core::Progress::kCompute);
       release(p);
       return;
     }
+    const uint64_t item = core::Progress::get().begin(core::Progress::kCompute, "CS " + p->compute_marker.substr(0, 16), 0);
     make_host_compute(p, gpu, false);
+    core::Progress::get().end(item, true);
   }, front);
 }
 
@@ -1437,10 +1442,14 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   c.making.insert(key);
   add_ref(owner);  // kept alive until its pipeline is made
   ConsolePipeline* cp = &c;
-  graphics_pipeline_maker().add([owner, cp, job] {
+  core::Progress::get().add_total(core::Progress::kMesh, 1);  // the game console's progress line
+  const std::string what = describe_pipeline(owner).substr(0, 80);
+  graphics_pipeline_maker().add([owner, cp, job, what] {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     HRESULT hr = E_FAIL;
+    const uint64_t item = core::Progress::get().begin(core::Progress::kMesh, what, job->ms.size() + job->ps.size());
     pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr));  // from the library, or compiled
+    core::Progress::get().end(item, pso != nullptr);
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
       // Its programs, for d3d12x_mesh_pipeline_from_files (which says D3D12's reason).
@@ -1614,9 +1623,13 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   c.making.insert(key);
   add_ref(owner);  // kept alive until its pipeline is made
   ConsolePipeline* cp = &c;
-  graphics_pipeline_maker().add([owner, cp, job] {
+  core::Progress::get().add_total(core::Progress::kGraphics, 1);  // the game console's progress line
+  const std::string what = describe_pipeline(owner).substr(0, 80);
+  graphics_pipeline_maker().add([owner, cp, job, what] {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+    const uint64_t item = core::Progress::get().begin(core::Progress::kGraphics, what, job->d.VS.BytecodeLength + job->d.PS.BytecodeLength);
     pso.Attach(make_host_graphics_pipeline(job->d, "a DeserializeGraphicsPipelineStateX pipeline"));
+    core::Progress::get().end(item, pso != nullptr);
     {
       std::lock_guard g(cp->lock);
       cp->made[job->key] = pso;
@@ -1847,6 +1860,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   if (char text[8] = {}; GetEnvironmentVariableA("AMERICAS_PREBUILD_JOBS", text, sizeof text)) {
     workers = std::clamp(std::atoi(text), 1, 16);
   }
+  core::Progress::get().set_workers(workers);
   logf("prebuild: %d at a time", workers);
   set_compile_slots(workers);
   // Pipelines AMD's compiler crashed on (cache\d3d12\prebuild-skip.txt, by the name logged below:
@@ -1866,6 +1880,16 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   const bool only_listed = GetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only_file, sizeof only_file) != 0;
   if (only_listed) only = lines_of(only_file);
   std::atomic<int> skipped{0};
+  core::Progress& board = core::Progress::get();
+  {
+    size_t graphics = 0, mesh = 0;
+    for (const GraphicsRecipe& r : recipes) {
+      if (only_listed && !only.count(recipe_name(r))) continue;
+      ++(r.mesh ? mesh : graphics);
+    }
+    board.set_total(core::Progress::kGraphics, graphics);
+    board.set_total(core::Progress::kMesh, mesh);
+  }
   // Progress, every 5 s: how many of the pipelines are done, how many the driver had to compile
   // (the others were in its cache: found in well under a second), and the time left estimated
   // from the share that needs compiling and the driver's average time, over the threads.
@@ -1900,20 +1924,24 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
       const std::string name = recipe_name(r);
       if (!only_listed || only.count(name)) ++done;
       if (only_listed && !only.count(name)) continue;
+      const core::Progress::Kind kind = r.mesh ? core::Progress::kMesh : core::Progress::kGraphics;
       if (skip.count(name)) {
         ++skipped;
+        board.skip(kind);
         continue;
       }
       const std::vector<uint8_t> vs = r.vs.empty() ? std::vector<uint8_t>{} : read(r.vs);
       const std::vector<uint8_t> ps = r.ps.empty() ? std::vector<uint8_t>{} : read(r.ps);
       const std::vector<uint8_t> ms = r.ms.empty() ? std::vector<uint8_t>{} : read(r.ms);
       if ((!r.vs.empty() && vs.empty()) || (!r.ps.empty() && ps.empty()) || (!r.ms.empty() && ms.empty())) {
-        ++waiting;  // a program not compiled (yet): the shader service makes it, a later prebuild this
+        ++waiting;  // a program that did not translate or compile: none to build with
+        board.end(board.begin(kind, name + " (a program missing)", 0), false);
         continue;
       }
       const std::string& what = name;
       const ULONGLONG t0 = GetTickCount64();
       logf("prebuild: building %s", what.c_str());
+      const uint64_t item = board.begin(kind, name, vs.size() + ps.size() + ms.size());
       ID3D12PipelineState* pso = nullptr;
       if (r.mesh) {
         pso = make_host_mesh_pipeline(ms, ps, r.states);
@@ -1927,6 +1955,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         const std::vector<uint8_t> gs = vs.empty() ? std::vector<uint8_t>{} : geometry_shader(vs, ps, r.rect_list, gs_failed);
         if (gs_failed) {
           ++failed;
+          board.end(item, false);
           continue;
         }
         if (!gs.empty()) d.GS = {gs.data(), gs.size()};
@@ -1935,6 +1964,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         d.InputLayout = {elements.empty() ? nullptr : elements.data(), static_cast<UINT>(elements.size())};
         pso = make_host_graphics_pipeline(d, "a prebuilt pipeline");
       }
+      board.end(item, pso != nullptr);
       const ULONGLONG took = GetTickCount64() - t0;
       if (took >= 1000) {  // the driver compiled it (a pipeline in its cache is found in milliseconds)
         ++compiled;

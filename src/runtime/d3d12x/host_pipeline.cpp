@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/progress.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/pipeline_cache.h"
@@ -240,6 +241,8 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     for (std::string m; in >> m;) skip.insert(m);
   }
   logf("prebuild: %zu programs (%zu on the skip list)", list.size(), skip.size());
+  core::Progress& progress = core::Progress::get();
+  progress.set_total(core::Progress::kCompute, list.size());
   std::atomic<int> failed{0};
   const auto build = [&](const std::string& what, ID3D12RootSignature* rs, const std::vector<uint8_t>& code) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
@@ -247,7 +250,9 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     d.CS = {code.data(), code.size()};
     const ULONGLONG t0 = GetTickCount64();
     logf("prebuild: building %s", what.c_str());  // the program a cap ended the prebuild on
+    const uint64_t item = progress.begin(core::Progress::kCompute, "CS " + what, code.size());
     ID3D12PipelineState* pso = cached_compute_pipeline(d);
+    progress.end(item, pso != nullptr);
     logf("prebuild: %s (%zu KiB of DXIL): %s in %.0f s", what.c_str(), code.size() >> 10, pso ? "built (or found)" : "FAILED",
          (GetTickCount64() - t0) / 1000.0);
     if (!pso) {
@@ -258,16 +263,19 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     pso->Release();
     return true;
   };
-  // Half the processor's threads at a time (no game runs beside a prebuild; a program over 1 MiB
-  // of DXIL still compiles alone), in list order.
-  const int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 2, 8);
+  // Every hardware thread (no game runs beside a compile), in list order.
+  const int workers = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
   set_compile_slots(workers);
+  progress.set_workers(workers);
   logf("prebuild: %d at a time", workers);
   std::atomic<size_t> next{0};
   const auto work = [&] {
     for (size_t at; (at = next.fetch_add(1)) < list.size();) {
       const std::string& m = list[at];
-      if (skip.count(m)) continue;
+      if (skip.count(m)) {
+        progress.skip(core::Progress::kCompute);
+        continue;
+      }
       // A program installed in parts: each part, as make_host_split makes them.
       if (std::ifstream desc(dir / (m + ".split")); desc) {
         std::string word;
@@ -275,23 +283,36 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
         while (desc >> word) {
           if (word == "parts") desc >> parts;
         }
+        // Each part is a pipeline of its own: the total counted the program once, so its other
+        // parts are added (done went past the total, "102 %", without this).
+        if (parts > 1) progress.add_total(core::Progress::kCompute, parts - 1);
+        if (parts == 0) progress.skip(core::Progress::kCompute);
         for (uint32_t i = 0; i < parts; ++i) {
           const std::vector<uint8_t> code = read(dir / (m + ".part" + std::to_string(i) + ".dxil"));
           if (code.empty()) {
             logf("prebuild: %s lacks part %u", m.c_str(), i);
             ++failed;
+            progress.end(progress.begin(core::Progress::kCompute, "CS " + m + " part " + std::to_string(i) + " (no DXIL)", 0), false);
+            progress.skip(core::Progress::kCompute, parts - i - 1);  // the parts after it are not tried
             break;
           }
-          if (!build(m + " part " + std::to_string(i), split_root, code)) break;
+          if (!build(m + " part " + std::to_string(i), split_root, code)) {
+            progress.skip(core::Progress::kCompute, parts - i - 1);
+            break;
+          }
         }
         continue;
       }
       const std::vector<uint8_t> code = read(dir / (m + ".dxil"));
       if (code.empty()) {
         logf("prebuild: %s: no DXIL", m.c_str());
+        progress.end(progress.begin(core::Progress::kCompute, "CS " + m + " (no DXIL)", 0), false);
         continue;
       }
-      if (!compute(code)) continue;  // a graphics program
+      if (!compute(code)) {  // a graphics program
+        progress.skip(core::Progress::kCompute);
+        continue;
+      }
       build(m, root, code);
     }
   };
