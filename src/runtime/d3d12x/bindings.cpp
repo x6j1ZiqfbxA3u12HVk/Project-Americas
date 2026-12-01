@@ -2151,6 +2151,45 @@ ID3D12DescriptorHeap* sampler_heap() {
 namespace {
 std::atomic<uint64_t> g_host_bytes[static_cast<int>(HostMemoryKind::Count)];
 std::atomic<uint64_t> g_host_count[static_cast<int>(HostMemoryKind::Count)];
+std::atomic<int64_t> g_live_bytes[static_cast<int>(HostMemoryKind::Count)];
+std::atomic<int64_t> g_live_count[static_cast<int>(HostMemoryKind::Count)];
+
+// Held by a resource as private data: D3D12 releases it when the resource is destroyed, and its
+// bytes then leave the live count.
+class LiveTracker final : public IUnknown {
+ public:
+  LiveTracker(int kind, int64_t bytes) : kind_(kind), bytes_(bytes) {
+    g_live_bytes[kind_] += bytes_;
+    ++g_live_count[kind_];
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+    if (!out) return E_POINTER;
+    if (id == __uuidof(IUnknown)) {
+      *out = static_cast<IUnknown*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG n = --refs_;
+    if (n == 0) {
+      g_live_bytes[kind_] -= bytes_;
+      --g_live_count[kind_];
+      delete this;
+    }
+    return n;
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+  int kind_;
+  int64_t bytes_;
+};
+// {6f3b9a52-0c41-4d7e-9a1d-3e5f0b7c2a91}
+constexpr GUID kLiveTrackerGuid = {0x6f3b9a52, 0x0c41, 0x4d7e, {0x9a, 0x1d, 0x3e, 0x5f, 0x0b, 0x7c, 0x2a, 0x91}};
 }  // namespace
 
 void count_host_memory(HostMemoryKind kind, ID3D12Resource* resource) {
@@ -2161,6 +2200,10 @@ void count_host_memory(HostMemoryKind kind, ID3D12Resource* resource) {
   const D3D12_RESOURCE_ALLOCATION_INFO a = device->GetResourceAllocationInfo(0, 1, &d);
   g_host_bytes[static_cast<int>(kind)] += a.SizeInBytes;
   ++g_host_count[static_cast<int>(kind)];
+  // Live: until the resource is destroyed (the tracker goes with it).
+  auto* t = new LiveTracker(static_cast<int>(kind), static_cast<int64_t>(a.SizeInBytes));
+  resource->SetPrivateDataInterface(kLiveTrackerGuid, t);  // holds its own reference
+  t->Release();
 }
 
 uint64_t bindings_drop_epoch() { return g_drop_epoch.load(); }
@@ -2221,8 +2264,13 @@ std::string host_memory_counts() {
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times); ";
   }
-  // Running totals of what was ever made (count_host_memory never subtracts): not what is alive.
-  text += "made in all: ";
+  // What is alive now (resources not yet destroyed), then running totals of what was ever made.
+  text += "alive: ";
+  for (int k = 0; k < static_cast<int>(HostMemoryKind::Count); ++k) {
+    text += (k ? ", " : "") + std::string(kNames[k]) + " " + std::to_string(g_live_count[k].load()) + " (" +
+            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_live_bytes[k].load(), 0))) + ")";
+  }
+  text += "; made in all: ";
   for (int k = 0; k < static_cast<int>(HostMemoryKind::Count); ++k) {
     text += (k ? ", " : "") + std::string(kNames[k]) + " " + std::to_string(g_host_count[k].load()) + " (" + format_bytes(g_host_bytes[k].load()) + ")";
   }

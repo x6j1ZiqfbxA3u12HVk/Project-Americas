@@ -196,10 +196,13 @@ missing would give exactly this. The "made in all" figures in the memory line ar
 (never decremented), not what is alive: what fills the card is not yet measured.
 
 **Next steps, in order:**
-1. **Measure what holds video memory** (live, by kind: textures alive, render targets, lazy-pool
-   copies, windows, the bindings' buffers, upload buffers in flight): add live counters (subtract
-   on release) and log them with the memory line. Then free what should not stay (the console's
-   memory is 13.5 GB unified; we hold ~20 GiB between video and shared memory).
+1. **Measure what holds video memory.** Done in part (built, tests pass, not yet run): the memory
+   line now says `alive:` per kind, counted live (bindings.cpp `count_host_memory` attaches a
+   tracker as private data; D3D12 releases it with the resource). It covers what goes through
+   `count_host_memory` (textures, targets, target copies, the bindings' buffers). Still to add:
+   the resources made in `gpu_memory.cpp` (windows, lazy-pool copies), `device.cpp`, `list.cpp`.
+   Run once to the world and read `alive:` against DXGI's GPU local / shared figures; then free
+   what should not stay (the console has 13.5 GB unified; we hold ~20 GiB in video + shared).
 2. Then check the lighting pass's inputs: which textures its programs read that were not made
    (the bindings log "not made now"); with them present the HDR target should light up.
 3. The spiky meshes (vertex positions in some mesh programs).
