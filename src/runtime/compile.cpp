@@ -4,10 +4,14 @@
 #include <psapi.h>
 
 #include <fstream>
+#include <thread>
+#include <map>
+#include <atomic>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "core/compile_state.h"
 #include "core/progress.h"
 #include "core/text.h"
 #include "host/system.h"
@@ -69,24 +73,56 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   logf("compile: %s", mode.c_str());
   const fs::path failures_file = logs / "compile-failures.txt";
   progress.set_activity("starting");
-  // 1. Shaders: what the game's pipelines use (with `all`, every program).
-  progress.set_phase(std::string("step 1 of 3: shaders (console programs translated to HLSL, then DXIL) for ") +
-                     (mode == "all" ? "every program" : "the programs the game's pipelines use"));
-  // `refresh`: every program translated again and checked against the key its DXIL was made from
-  // (a translator change makes only the programs it changes stale; seconds on every core).
-  tools::precompile(pack, runtime, dxil, mode == "all", {}, true);
-  progress.write_failures(failures_file);
-  progress.dashboard(true);
-  // 2. Compute pipelines: those runs waited for, then those they dispatched (`all`: then the rest).
-  progress.set_phase("step 2 of 3: compute pipelines (the driver compiles each into GPU code; those runs waited for first)");
-  progress.set_activity("compute pipelines: reading the list");
-  failed += d3d12x::prebuild_compute_pipelines(mode == "all" ? "all" : "wanted", cache_w);
-  progress.write_failures(failures_file);
-  progress.dashboard(true);
-  // 3. Graphics and mesh pipelines runs made.
-  progress.set_phase("step 3 of 3: graphics and mesh pipelines (each pair of programs with its draw states, as runs made them)");
-  progress.set_activity("graphics and mesh pipelines: reading those runs made");
-  failed += d3d12x::prebuild_graphics_pipelines(cache_w);
+  // The order the game asked for things, across kinds (requests.txt): pipelines in that order,
+  // and each program at the place of the first pipeline that uses it.
+  {
+    std::ifstream in(cache / "d3d12" / "requests.txt");
+    int64_t at = 0;
+    std::map<std::string, int64_t> pipelines;
+    for (std::string l; std::getline(in, l); ++at) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      core::set_request_order(l, at);
+      if (l.rfind("compute ", 0) == 0) core::set_request_order("program " + l.substr(8), at);
+      if (l.rfind("pipeline ", 0) == 0) pipelines.emplace(l.substr(9), at);
+    }
+    if (!pipelines.empty()) {
+      for (const d3d12x::GraphicsRecipe& r : d3d12x::read_graphics_recipes(cache / "d3d12" / "graphics-recipes.bin")) {
+        const auto it = pipelines.find(d3d12x::graphics_recipe_name(r));
+        if (it == pipelines.end()) continue;
+        for (const std::string* p : {&r.vs, &r.ps, &r.ms}) {
+          if (!p->empty()) core::set_request_order("program " + *p, it->second);
+        }
+      }
+    }
+    logf("compile: %lld requests in the game's order (requests.txt)", static_cast<long long>(at));
+  }
+  // The three steps together: the shaders step compiles programs while the pipeline steps build
+  // each pipeline as soon as its programs are there (one waiting for a program is built when it
+  // is written). One pool of slots, a hardware thread each, for DXC and the driver; a free slot
+  // goes to the item the game asked for first, whatever its kind.
+  core::programs_expected();
+  core::set_compile_slot_count(std::max(2, static_cast<int>(std::thread::hardware_concurrency())));
+  progress.set_phase(std::string("shaders, compute, graphics and mesh pipelines together, in the order the game asked for them ") +
+                     "(a pipeline as soon as its programs are compiled)" + (mode == "all" ? "; then every other program" : ""));
+  std::atomic<int> step_failures{0};
+  std::thread shaders([&] {
+    // `refresh`: every program translated again and checked against the key its DXIL was made
+    // from (a translator change makes only the programs it changes stale; seconds on every core).
+    tools::precompile(pack, runtime, dxil, mode == "all", {}, true);
+    progress.write_failures(failures_file);
+  });
+  std::thread compute([&] {
+    step_failures += d3d12x::prebuild_compute_pipelines(mode == "all" ? "all" : "wanted", cache_w);
+    progress.write_failures(failures_file);
+  });
+  std::thread graphics([&] {
+    step_failures += d3d12x::prebuild_graphics_pipelines(cache_w);
+    progress.write_failures(failures_file);
+  });
+  shaders.join();
+  compute.join();
+  graphics.join();
+  failed += step_failures.load();
   const size_t failures = progress.write_failures(failures_file);
   progress.set_phase("finished");
   progress.set_activity(failures ? "finished: " + std::to_string(failures) + " items failed (logs\\compile-failures.txt); this window can be closed"

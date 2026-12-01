@@ -12,12 +12,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "core/compile_state.h"
 #include "core/progress.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
@@ -98,6 +100,7 @@ void note_dispatched(const std::string& marker) {
   }
   if (!noted.insert(marker).second) return;
   std::ofstream(file, std::ios::app) << marker << '\n';
+  note_request("compute " + marker);
 }
 
 bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil) {
@@ -271,12 +274,25 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
   progress.set_workers(workers);
   logf("prebuild: %d at a time", workers);
   std::atomic<size_t> next{0};
-  const auto work = [&] {
-    for (size_t at; (at = next.fetch_add(1)) < list.size();) {
-      const std::string& m = list[at];
+  // A compile runs the shaders step beside this one: wait until it knows which programs it still
+  // compiles; a program of those is built once it is written (the item waits meanwhile).
+  progress.set_activity("compute pipelines: waiting for the shaders step to look at every program");
+  core::wait_programs_known();
+  // One program: false while its DXIL is still to come.
+  const auto handle = [&](const std::string& m) -> bool {
+    {
+      std::string why;
+      const core::ProgramState state = core::program_state(m, &why);
+      if (state == core::ProgramState::kPending) return false;
+      if (state == core::ProgramState::kFailed) {
+        progress.failed_item(core::Progress::kCompute, "CS " + m, "its program did not compile: " + why);
+        return true;
+      }
+    }
+    {
       if (skip.count(m)) {
         progress.failed_item(core::Progress::kCompute, "CS " + m, "not tried: a compile crashed or ran out of memory on it before (prebuild-skip.txt)");
-        continue;
+        return true;
       }
       // A program installed in parts: each part, as make_host_split makes them.
       if (std::ifstream desc(dir / (m + ".split")); desc) {
@@ -307,19 +323,55 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
             break;
           }
         }
-        continue;
+        return true;
       }
       const std::vector<uint8_t> code = read(dir / (m + ".dxil"));
       if (code.empty()) {
         logf("prebuild: %s: no DXIL", m.c_str());
         progress.failed_item(core::Progress::kCompute, "CS " + m, "no DXIL (the program did not translate or compile: see failures.tsv)");
-        continue;
+        return true;
       }
       if (!compute(code)) {  // a graphics program in the list: not a compute pipeline at all
         progress.drop(core::Progress::kCompute);
-        continue;
+        return true;
       }
       build(m, root, code);
+      return true;
+    }
+  };
+  // Each item's place in the order the game asked for things (requests.txt, across kinds: the
+  // shared compile slots go to the item asked for first); items not in it keep the list's order.
+  const auto order_of = [&](size_t at) {
+    const int64_t o = core::request_order("compute " + list[at]);
+    return o == core::kUnrequested ? core::kUnrequested + static_cast<int64_t>(at) : o;
+  };
+  // The list in order; what waits for its program is taken again as programs are written.
+  std::mutex waiting_lock;
+  std::deque<size_t> waiting;
+  const auto work = [&] {
+    for (size_t at; (at = next.fetch_add(1)) < list.size();) {
+      core::set_current_order(order_of(at));
+      if (!handle(list[at])) {
+        std::lock_guard g(waiting_lock);
+        waiting.push_back(at);
+      }
+    }
+    uint64_t seen = 0;
+    for (;;) {
+      size_t at;
+      {
+        std::lock_guard g(waiting_lock);
+        if (waiting.empty()) return;
+        at = waiting.front();
+        waiting.pop_front();
+      }
+      core::set_current_order(order_of(at));
+      if (handle(list[at])) continue;
+      {
+        std::lock_guard g(waiting_lock);
+        waiting.push_back(at);
+      }
+      core::wait_program_change(seen);
     }
   };
   std::vector<std::thread> others;
@@ -436,13 +488,40 @@ void note_graphics_recipe(const GraphicsRecipe& r) {
   static bool read = false;
   const std::filesystem::path file = p->cache_dir() / "d3d12" / "graphics-recipes.bin";
   const std::string rec = recipe_bytes(r);
-  std::lock_guard g(lock);
-  if (!read) {  // each pipeline once in the file, over all runs
-    read = true;
-    for (std::string& x : recipe_records(file)) known.insert(std::move(x));
+  {
+    std::lock_guard g(lock);
+    if (!read) {  // each pipeline once in the file, over all runs
+      read = true;
+      for (std::string& x : recipe_records(file)) known.insert(std::move(x));
+    }
+    if (!known.insert(rec).second) return;
+    append_graphics_recipe(file, r);
   }
-  if (!known.insert(rec).second) return;
-  append_graphics_recipe(file, r);
+  note_request("pipeline " + graphics_recipe_name(r));
+}
+
+std::string graphics_recipe_name(const GraphicsRecipe& r) {
+  return (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
+         (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
+}
+
+void note_request(const std::string& key) {
+  TitleProcess* p = process();
+  if (key.empty() || !p || p->cache_dir().empty()) return;
+  static std::mutex lock;
+  static std::set<std::string> noted;
+  static bool read = false;
+  const std::filesystem::path file = p->cache_dir() / "d3d12" / "requests.txt";
+  std::lock_guard g(lock);
+  if (!read) {  // each request once in the file, over all runs
+    read = true;
+    std::ifstream in(file);
+    for (std::string l; std::getline(in, l);) noted.insert(l);
+  }
+  if (!noted.insert(key).second) return;
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  std::ofstream(file, std::ios::app) << key << '\n';
 }
 
 void append_graphics_recipe(const std::filesystem::path& file, const GraphicsRecipe& r) {

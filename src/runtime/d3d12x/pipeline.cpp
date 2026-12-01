@@ -33,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/compile_state.h"
 #include "core/progress.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "host/dxc_compile.h"
@@ -176,10 +177,7 @@ std::filesystem::path runtime_shader_dir() {
 }
 
 // A graphics recipe's name in the prebuild's log and skip list.
-std::string recipe_name(const GraphicsRecipe& r) {
-  return (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
-         (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
-}
+std::string recipe_name(const GraphicsRecipe& r) { return graphics_recipe_name(r); }
 
 // Whether AMD's compiler crashed on this pipeline in a compile (cache\d3d12\prebuild-skip.txt,
 // written by americas --compile; an entry stands while its programs are unchanged): made in a
@@ -1943,17 +1941,33 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
          "%llu min %02llu s so far, %s",
          d, total, total ? 100.0 * double(d) / double(total) : 100.0, c, avg, d - c, secs / 60, secs % 60, left_text);
   };
-  const auto work = [&] {
-    for (size_t at; (at = next.fetch_add(1)) < recipes.size(); progress(false)) {
-      const GraphicsRecipe& r = recipes[order[at]];
+  // A compile runs the shaders step beside this one: wait until it knows which programs it still
+  // compiles; a pipeline with one of those is built once that program is written.
+  board.set_activity("graphics and mesh pipelines: waiting for the shaders step to look at every program");
+  core::wait_programs_known();
+  // One recipe: false while a program of it is still to come.
+  const auto handle = [&](size_t index) -> bool {
+    {
+      const GraphicsRecipe& r = recipes[index];
       const std::string name = recipe_name(r);
-      if (!only_listed || only.count(name)) ++done;
-      if (only_listed && !only.count(name)) continue;
+      if (only_listed && !only.count(name)) return true;
       const core::Progress::Kind kind = r.mesh ? core::Progress::kMesh : core::Progress::kGraphics;
+      for (const std::string* program : {&r.vs, &r.ps, &r.ms}) {
+        if (program->empty()) continue;
+        std::string why;
+        const core::ProgramState state = core::program_state(*program, &why);
+        if (state == core::ProgramState::kPending) return false;
+        if (state == core::ProgramState::kFailed) {
+          ++done;
+          board.failed_item(kind, name, "its program " + program->substr(0, 16) + " did not compile: " + why);
+          return true;
+        }
+      }
+      ++done;
       if (skip.count(name)) {
         ++skipped;
         board.failed_item(kind, name, "not tried: AMD's compiler crashed or ran out of memory on it before (prebuild-skip.txt)");
-        continue;
+        return true;
       }
       const std::vector<uint8_t> vs = r.vs.empty() ? std::vector<uint8_t>{} : read(r.vs);
       const std::vector<uint8_t> ps = r.ps.empty() ? std::vector<uint8_t>{} : read(r.ps);
@@ -1961,7 +1975,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
       if ((!r.vs.empty() && vs.empty()) || (!r.ps.empty() && ps.empty()) || (!r.ms.empty() && ms.empty())) {
         ++waiting;  // a program that did not translate or compile: none to build with
         board.failed_item(kind, name, "a program of it is missing (did not translate or compile: see failures.tsv)");
-        continue;
+        return true;
       }
       const std::string& what = name;
       const ULONGLONG t0 = GetTickCount64();
@@ -1981,7 +1995,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         if (gs_failed) {
           ++failed;
           board.end(item, core::Progress::kFailed, "its geometry shader (rect lists) could not be made");
-          continue;
+          return true;
         }
         if (!gs.empty()) d.GS = {gs.data(), gs.size()};
         std::vector<D3D12_INPUT_ELEMENT_DESC> elements = r.elements;
@@ -1998,10 +2012,52 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
       logf("prebuild: %s: %s in %.0f s", what.c_str(), pso ? "built (or found)" : "FAILED", took / 1000.0);
       if (!pso) {
         ++failed;
-        continue;
+        return true;
       }
       save_pipeline_cache();
       pso->Release();
+      return true;
+    }
+  };
+  // The recipes in order (new ones first); what waits for a program is taken again as programs
+  // are written.
+  std::mutex held_lock;
+  std::deque<size_t> held;
+  // Each recipe's place in the order the game asked for things (requests.txt, across kinds: the
+  // shared compile slots go to the item asked for first); the rest keep their order here.
+  std::vector<int64_t> asked(recipes.size());
+  for (size_t at = 0; at < order.size(); ++at) {
+    const int64_t o = core::request_order("pipeline " + recipe_name(recipes[order[at]]));
+    asked[order[at]] = o == core::kUnrequested ? core::kUnrequested + static_cast<int64_t>(at) : o;
+  }
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return asked[a] < asked[b]; });
+  const auto work = [&] {
+    for (size_t at; (at = next.fetch_add(1)) < recipes.size(); progress(false)) {
+      core::set_current_order(asked[order[at]]);
+      if (!handle(order[at])) {
+        std::lock_guard g(held_lock);
+        held.push_back(order[at]);
+      }
+    }
+    uint64_t seen = 0;
+    for (;;) {
+      size_t index;
+      {
+        std::lock_guard g(held_lock);
+        if (held.empty()) return;
+        index = held.front();
+        held.pop_front();
+      }
+      core::set_current_order(asked[index]);
+      if (handle(index)) {
+        progress(false);
+        continue;
+      }
+      {
+        std::lock_guard g(held_lock);
+        held.push_back(index);
+      }
+      core::wait_program_change(seen);
     }
   };
   std::vector<std::thread> others;
@@ -2009,6 +2065,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   work();
   for (std::thread& t : others) t.join();
   progress(true);
+  board.set_activity("");
   logf("prebuild: graphics done, %d failed, %d with a program missing, %d not tried (on prebuild-skip.txt)", failed.load(), waiting.load(),
        skipped.load());
   // Every recipe up to here has been through a compile: the next one builds those after it first.

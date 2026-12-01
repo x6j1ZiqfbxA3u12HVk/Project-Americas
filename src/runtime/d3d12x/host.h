@@ -143,6 +143,11 @@ struct GraphicsRecipe {
   std::vector<std::string> names;
 };
 void note_graphics_recipe(const GraphicsRecipe& r);
+// Its name in logs, the skip list and requests.txt: "mesh <MS16> / <PS16>", "graphics <VS16> / <PS16>".
+std::string graphics_recipe_name(const GraphicsRecipe& r);
+// cache\d3d12\requests.txt: what the game asked for, across kinds, in the order first asked for
+// ("compute <marker>", "pipeline <recipe name>"): a compile takes them in that order.
+void note_request(const std::string& key);
 void append_graphics_recipe(const std::filesystem::path& file, const GraphicsRecipe& r);  // no check for one there
 std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& file);
 // A mesh pipeline (the translated mesh root signature filled in) from its programs and the

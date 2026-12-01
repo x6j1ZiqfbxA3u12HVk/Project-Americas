@@ -1,4 +1,5 @@
 add_library(am_core STATIC
+  compile_state.cpp
   config.cpp
   file_view.cpp
   json.cpp

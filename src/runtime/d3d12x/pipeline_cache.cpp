@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "core/compile_state.h"
 #include "core/sha256.h"
 #include "core/text.h"
 #include "runtime/log.h"
@@ -135,15 +136,10 @@ std::span<const uint8_t> code_of(const D3D12_SHADER_BYTECODE& b) {
   return {static_cast<const uint8_t*>(b.pShaderBytecode), b.pShaderBytecode ? b.BytecodeLength : 0};
 }
 
-// Driver compiles at most two at a time in game runs (each can take gigabytes while it runs);
-// a prebuild, with no game beside it, allows more (set_compile_slots).
-constexpr int kMaxCompileSlots = 16;
+// Driver compiles take slots of the pool they share with DXC (core/compile_state.h): two in game
+// runs (each can take gigabytes while it runs); a compile, with no game beside it, sets more
+// (set_compile_slots).
 thread_local bool g_compiler_crashed = false;  // the last compile on this thread crashed the driver's compiler
-std::atomic<int> g_compile_slots{2};
-std::counting_semaphore<kMaxCompileSlots>& compiles() {
-  static std::counting_semaphore<kMaxCompileSlots> s(2);
-  return s;
-}
 
 uint64_t commit_now() {
   PROCESS_MEMORY_COUNTERS_EX pm{};
@@ -238,12 +234,12 @@ ID3D12PipelineState* compile(const char* what, uint64_t code_bytes, Make make) {
   // it takes every slot, one large one at a time so two cannot each hold some and wait.
   static std::mutex large;
   const bool alone = code_bytes > (1u << 20);
-  const int slots = g_compile_slots.load();
+  const int slots = alone ? core::compile_slot_count() : 1;
   if (alone) {
     std::lock_guard g(large);
-    for (int k = 0; k < slots; ++k) compiles().acquire();
+    core::acquire_compile_slots(slots);
   } else {
-    compiles().acquire();
+    core::acquire_compile_slots(1);
   }
   const uint64_t before = commit_now();
   const ULONGLONG start = GetTickCount64();
@@ -252,7 +248,7 @@ ID3D12PipelineState* compile(const char* what, uint64_t code_bytes, Make make) {
   g_compiler_crashed = crashed;
   const ULONGLONG took = GetTickCount64() - start;
   const int64_t added = static_cast<int64_t>(commit_now()) - static_cast<int64_t>(before);
-  compiles().release(alone ? slots : 1);
+  core::release_compile_slots(slots);
   static std::atomic<int> told{0};
   if ((took > 2000 || added > (int64_t{256} << 20)) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
     logf("gpu: the driver compiled a %s pipeline (%s of DXIL) in %llu ms; process commit %s%s since", what,
@@ -549,9 +545,8 @@ std::string pipeline_result_text(const PipelineResult& r) {
 void set_pipeline_cache_dir(const fs::path& dir) { cache_dir_override() = dir; }
 
 void set_compile_slots(int slots) {
-  slots = std::clamp(slots, 2, kMaxCompileSlots);
-  const int was = g_compile_slots.exchange(slots);
-  if (slots > was) compiles().release(slots - was);  // raised only, before compiles start
+  // Raised only (a compile's steps each ask for the CPU's threads; none lowers another's).
+  if (slots > core::compile_slot_count()) core::set_compile_slot_count(std::max(2, slots));
 }
 
 void save_pipeline_cache() {
