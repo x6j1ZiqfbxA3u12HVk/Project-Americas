@@ -174,6 +174,21 @@ void WINAPI create_uav_x(Device*, const D3D12_RESOURCE_DESC* resource, const uin
   if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
     logf("d3d12x: UAV (slot 71): dimension %u, format %u, at 0x%s", u.ViewDimension, u.Format, hex(address).c_str());
   }
+  {
+    // A view into the memory of a texture the GPU writes as a depth target (its planes written as
+    // plain memory): said once each.
+    uint64_t base = 0;
+    if (const void* g = gpu_texture_covering(address, &base)) {
+      D3D12_RESOURCE_DESC rd{};
+      static std::atomic<int> told_depth{0};
+      if (resource_memory(g, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+          told_depth.fetch_add(1, std::memory_order_relaxed) < 32) {
+        logf("d3d12x: UAV (slot 71) into depth texture #%04llx (%llux%u format %u) +0x%llx: dimension %u, format %u, %u elements",
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(g) >> 4) & 0xFFFF), static_cast<unsigned long long>(rd.Width),
+             rd.Height, rd.Format, static_cast<unsigned long long>(address - base), u.ViewDimension, u.Format, u.Buffer.NumElements);
+      }
+    }
+  }
   if (u.ViewDimension == D3D12_UAV_DIMENSION_BUFFER || (resource && resource->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
     const bool raw = (u.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
     const FormatSize f = format_size(u.Format);

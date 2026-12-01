@@ -151,122 +151,65 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~06:00.*
+*As of 2026-12-01 ~07:15 (the user asked for work through the night, across sessions).*
 
-**Where the game is:** it boots, runs the menus by script, loads the world and starts the intro,
-and **now runs in the world without losing the GPU** (run 1201-0357,
-`logs\run-1201-0357-cmpswap32.txt`: script steps to 55, no device loss, no list stuck past 2 s).
-The 3D world draws into the G-buffer (run 1201-0331: `target-07/09-2560x1440-f28.bmp` held the
-characters, street, buildings and a crane; shadow depth maps full), but **the screen stays black**
-(the presented image; the user sees nothing), and some meshes are stretched into spikes.
+**Where the game is:** boots, menus by script, the world loads and runs without losing the GPU
+(64-bit image atomics, helper lanes and 32-bit cmpswaps fixed earlier tonight; old DXIL of those
+recompiles in `cache\shaders\bench\{atomic64,helper-lanes,cmpswap32}-before`). The G-buffer and
+shadow maps draw. **The presented image now shows the sky and fog** (grey-blue, a horizon band;
+run 1201-0616, `target-80-2560x1440-f24.bmp`) instead of black, but the **world's lighting is
+still missing** (HDR target mostly 0, a lit horizon strip and some magenta garbage at the bottom).
 
-**Done this session (committed):**
-* Every shader-visible heap slot starts as the null view (slots between the windows and the
-  texture views held garbage; correct, but not the world-start fault).
-* **64-bit image atomics** (MIMG DMASK 3; a cmpswap's 15): one 64-bit atomic on the texture's
-  R32G32_UINT view (`kAtomic64Helpers`). They had been 32-bit atomics through that view: the
-  world-start page faults (RGD named image_atomic_max on the 2560x1440 32_32 visibility target).
-  458 programs recompiled (old DXIL in `cache\shaders\bench\atomic64-before`).
-* **Helper lanes in the masks form's wave operations:** after that the GPU hung at the world's
-  start (RGD, `logs\rgd\hang-atomic64-report.txt`: pixel program `3c6080d5…` spinning in a
-  waterfall loop). In the masks form, EXEC began as `WaveActiveBallot(true)` and every compare
-  mask was a host ballot, both without helper lanes, while `s_wqm` turned their bits on: a loop
-  that picked a helper lane never took its bit off. The SDK's intrinsics page: the console's
-  cross-lane operations include helper lanes once enabled. Masks-form pixel shaders now compile
-  as `ps_6_7` with `[WaveOpsIncludeHelperLanes]`, and EXEC starts from coverage (`am_cov`). Our
-  DXIL compiler takes the attribute (DXIL 1.7) and reads `SV_Coverage` with dx.op 91 (a signature
-  element was refused by the validator). 508 programs recompiled (old DXIL in
-  `cache\shaders\bench\helper-lanes-before`; 8 large ones not yet compiled). `am-shaders tsurvey 0`
-  also writes `cache\shaders\masks-pixel.txt` (the 625 masks-form pixel programs).
-* **A cmpswap's DMASK counts its compare value:** 3 is a 32-bit cmpswap, 15 a 64-bit one. The
-  64-bit change above took DMASK-3 cmpswaps as 64-bit, so compute program `9c5180d5…` (a 3-group
-  CAS loop on an image, dispatched between 16x16x16 volume passes) never matched and hung the GPU
-  a minute into the world (RGD, `logs\rgd\later-loss.txt`: Dispatch(3,1,1) in progress, no page
-  fault; Windows watchdog dump). Fixed; it was the only program with a 32-bit cmpswap (old DXIL
-  in `cache\shaders\bench\cmpswap32-before`). Test `translate_image_atomic_cmpswap_widths`.
+**Done tonight (committed 520e5b6 and before):**
+* **Depth with stencil as two planes** (layout.cpp `texture_layout`): the depth plane (4 bytes,
+  formats 19-22 and 44-47; 2 bytes, 118-120), then the 8-bit stencil plane, each its own
+  subresources (SDK texture-layout page: DEPTH and STENCIL planes). Test in
+  `d3d12x_texture_layouts`.
+* Copies take each subresource's element size; texel copies read a depth texture's plane through
+  a shader view (`depth_plane_view`, kinds 6-9; 1- and 2-byte elements written masked);
+  **CopyTextureRegion between two GPU-written textures runs host to host through a buffer**
+  (`gpu_copy_host_region`). The main depth's depth plane (format 19) into an R32 texture is now
+  copied every frame: that brought the sky/fog back.
+* Diagnostics: views of depth textures, T#s and copies into depth memory, the depth state of
+  pipelines drawing into a 16-bit depth with stencil (each distinct one once).
+* Not committed yet (built and tested, in the working tree): depth **twins**
+  (`host_depth_twin`), the **plane pass** (list.cpp `record_plane_pass`: twin to depth plane,
+  depth = code x 0x37800080, run when a twinned depth is bound), title T#s of a depth plane bound
+  to the twin (bindings `add_from_descriptor`), XG `GetResourceLayout` with both planes, a
+  registry of GPU-written textures by address (`gpu_texture_at`, `gpu_texture_covering`), and
+  more diagnostics (texture UAVs, root views and T#s into depth memory). Commit them together
+  once the lighting test below is done.
 
-**Video memory, measured and fixed (runs 1201-0448, 1201-0457):** the memory line now also says
-`lazy-pool copies: ...; other windows ...; page table ...` (gpu_memory.cpp `gpu_memory_counts`).
-Run 0448: the lazy-pool copies held **5.9 GiB of video memory, only 2.3-2.5 GiB of it mapped by
-the page table** (chunks of 64 MiB were copied whole when the GPU mapped any page of them). As they
-grew, the textures went from 5.3 to 1.9 GiB (dropped at 95 % full every second). Now each lazy chunk
-is a **reserved buffer with a 64 KiB tile behind only the pages page-table entries name** (counted
-per page in `add_pending`; mapped/unmapped on the host queue in `update_tiles`, an unmap one flush
-after the last entry went; tiles from 64 MiB heaps in video memory while DXGI's budget has room,
-else system memory). Run 0457: lazy tiles 2.4 GiB (heaps 3.0 GiB), **textures alive 4.0 GiB, none
-refused for the budget**, GPU local 13.7 of 14.6 GiB, no device loss (script step 30). The other
-windows (title memory in place, system memory) are 4.3 GiB.
-
-**The black screen is still there (runs 0457, 0508, 0517; `logs\run-1201-0517-gpu-copyresource.txt`,
-79 targets).** Ruled out this session:
-* **Skipped copies:** copies out of render targets made in a typed format (`R32G32B32A32_FLOAT`
-  1x1 and 5x1, likely exposure readbacks) had no raw view and were left undone; texel copies
-  now read such textures in their own format and put the values back into their bits (list.cpp
-  `texel_view_kind`, float32/float16/unorm8/rgb10a2). `CopyResource` out of a texture the GPU
-  writes was always skipped (12 a frame); it now runs on the GPU, host texture to host texture
-  or as texel copies (copy.cpp `plan_resource_copy`). Both are real fixes; the lighting stayed
-  black.
-* **Exports and blend:** the pixel exports (16-bit compressed, en 0xF) unpack right; CB_BLEND
-  factors, functions and bit fields match AMD's layout; the blend constant is passed on.
-* **"Alpha only" was a red herring:** in run 0517 the HDR target `#e5c4` has RGB 0 and alpha
-  mean 0 too (peak 3.4).
-
-**What the frame shows (run 0517's targets):** the G-buffer has content (targets 05-10:
-2560x1440 f28/f29 with colour), shadow maps are full, and `1x1 f2 #e20c` holds a value. The
-full-resolution compute `10ae80d5…1f41fe03…` (`dispatch(320,180,1)`) is the **sky** (it lights
-only pixels whose depth is 0) and adds ~0. **The lighting proper is the graphics draws into the
-HDR target `#e5c4` that use depth-stencil `#cb10`** (two passes, `indirect(1)` many times; one also
-writes `f42 #c3e4`, all zero). **`#cb10` is the console's format 118, `D16_UNORM_S8_UINT`** (SDK
-header `d3d12_xs.h`: 118 D16_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS, 120
-X16_TYPELESS_G8_UINT), made on the host as `D24_UNORM_S8_UINT` (formats.cpp), and **it is all
-zero in the dump, and no pass draws depth into it before the lighting.** On the console depth and
-stencil are memory planes that compute programs and copies can write (as 119/120 or R16/R8
-views); our host depth texture has no UAV and title-memory writes never reach it. Lighting draws
-whose stencil (or depth) test reads an unfilled `#cb10` draw nothing: the black image.
-**Format size mismatch found:** the reference lays 118-120 out as two planes, 3 bytes a texel
-(16-bit depth plane + 8-bit stencil plane); our `format_size` gives them 2 bytes (the depth plane
-only), so `#cb10`'s title-memory layout and the views of its stencil plane are wrong too.
-
-**Last session (06:00, built and tested, no run yet):** two log lines for step 1 below.
-`d3d12x: SRV|UAV of depth texture #xxxx (WxH, format, flags) in format N` (views.cpp
-`note_depth_view`, once per resource, kind and format) says whether the title reads or writes
-`#cb10`'s planes through views: **a UAV of a depth texture goes nowhere today** (host_resources.cpp
-drops `ALLOW_UNORDERED_ACCESS` from depth textures; the reference gives such textures colour
-"twins", R16 for the depth plane and R8 for stencil, that the UAVs write, and a pass draws the
-depth plane from its twin). `gpu: a pipeline drawing into a 16-bit depth with stencil: <pipeline>;
-depth ... stencil ... DB_DEPTH_CONTROL ...` (pipeline.cpp, `describe_depth_state`) gives the light
-passes' depth/stencil tests. **The user added this account to the event-tracing group**, so RGD
-captures now name resources and give the VA timeline (PLAN, local tools).
+**The lighting, what is known.** The light passes draw into HDR `f10` with depth-stencil
+**`#cb10`-like D16S8 (format 118, 2560x1440, flags 0x6 = depth + unordered access, at
+0x104eaa0000)** with depth test **equal**, depth writes off, stencil off (the only depth state
+any pipeline into it has). The reference: the tiled lighting writes each pixel's **material
+class into that texture's depth plane** (and masks into its stencil plane) through unordered
+access views, then draws one rectangle per class at depth class x 0x37800080 with test equal; it
+keeps colour twins (R16 depth plane, R8 stencil plane) for depth textures with unordered access
+and draws the twin into the plane before use. The classes come from the **main depth's stencil
+plane** (material class in its low bits, 0x08 "inside a room").
+**Not found yet: what writes 118's planes in our runs.** Ruled out with logs (runs 0600-0707):
+no `CreateUnorderedAccessView`/slot-71 view, no title-built T#, no T# made before it was placed,
+no resource placed over its memory, no copy, no clear, no draw writing depth into it, no root
+view into it, no compute dispatch skipped (only the ray-tracing structure builder). Caveat: the
+depth-view log (`note_depth_view`) stops after 256 entries, which the shadow maps fill; run
+1201-0712 ('texture-uavs') logs every texture UAV's size and format to settle it.
 
 **Next steps, in order:**
-1. **Fill `#cb10` as the console does.** First one world run (no switches) and read the two
-   log lines above for `#cb10` and the light pipelines (`173b8ba3abb14977`, `b2dc32054a02a83b`). Find what writes it (a compute pass or copy into its
-   planes: views of the resource with formats 119/120 or R16/R8, `CopyTextureRegion` into it,
-   or a depth-only pass whose description we drop) and the depth/stencil state of the two light
-   passes (`DB_DEPTH_CONTROL`/`DB_STENCIL_CONTROL` in their register packets: the stencil func
-   and reference). SDK docs first: the depth/stencil and HTILE pages (`tools\gdkx-docs`, grep
-   `D16_UNORM_S8_UINT`, `stencil`, `htile`), then how the reference keeps title-memory planes and
-   the host depth texture in step (its GPU back end: resources, and the depth state of draws). Fix
-   `format_size` for 118-120 (two planes) with that.
-2. Also check the lighting pass's inputs: which textures its programs read that were not made
-   (the bindings log "not made now"); with them present the HDR target should light up.
-3. The spiky meshes (vertex positions in some mesh programs).
-4. **The lanes form's pixel shaders may have the same helper-lane loop:** `am_first_on` ballots
-   without helper lanes; changing it recompiles ~11,400 programs: ask the user first.
-5. As before: mesh dispatches over 65,535 groups (split them); the lazy copies' GPU write-back;
-   the pipelines AMD's compiler crashes on (`cache\d3d12\compiler-crashes.txt`, new:
-   `2b5625a5f4840473`, `ecf4a7c829a0fc77`); speed. **The user flags mesh program `c03180d5a211ff03`**
-   (pixel programs `e08780d56869ff03` and `929980d5e939ff03`): "not made (AMD's compiler crashed on
-   it in a prebuild; its draws are skipped)", used several times a frame: likely visible geometry
-   missing. Lead: translate.cpp's `initial_exec` comment says c031/9299 crashed on
-   `IsHelperLane` next to `WaveReadLaneAt` and builds in the coverage form; today's c031 HLSL has
-   no IsHelperLane (lanes form, 356 KiB, 5 WaveReadLaneAt, 2 am_first_on). A crashed pipeline is
-   listed in `cache\d3d12\compiler-crashes.txt` (by hash) and never retried, so its entry is
-   likely stale: retry these pipelines (remove their entries or prebuild them again) before RGA.
-6. **Rule changed by the user (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4,
-   no ReBAR): use every feature it has that gains speed (async compute queues, wave64, AMD paths,
-   SM 6.7+) without fallbacks; other hardware later. Note here what each such path requires
-   (masks-form pixel programs: SM 6.7).
+1. Read run 0712's `texture UAV #` lines for a 2560x1440 view of format 118/119/120 or R16/R8.
+   If one exists: make the UAV bind the twin (views.cpp `create_uav`: host = `host_depth_twin`),
+   and a stencil twin (R8) for 120/R8 views, copied into the stencil plane through a buffer; run
+   with `AMERICAS_DUMP_TARGETS=1` and look at the HDR target. If none: read the classification
+   program that runs before the light passes (pipelines `ee9350fd1c9c0314` 40x23 and
+   `6718c2808a278220`/`991b408ca66efc27` 320x180 in run 0629's frame; markers via
+   `cache\shaders\runtime\<blocks>.cpipe`) for where its image store's T# comes from.
+2. The magenta garbage at the bottom of the HDR target, and the spiky meshes.
+3. Mesh program `c03180d5a211ff03` "not made" (compiler crash list likely stale: retry), mesh
+   dispatches over 65,535 groups, the lazy copies' GPU write-back, speed (see the research).
+4. **The lanes form's pixel shaders may have the helper-lane loop too** (`am_first_on`): ~11,400
+   recompiles: ask the user first.
+5. **User rule (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4, no ReBAR).
 
 **Research done, not acted on yet (2026-12-01; read the report before starting its work).**
 Three reports, each ranked, each with files/functions, gain and risk. Each item is still a

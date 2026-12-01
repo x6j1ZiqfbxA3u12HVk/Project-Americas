@@ -1404,10 +1404,13 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   for (size_t k = 0; k + 2 < key.size(); ++k) s.RTVFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
   s.DSVFormat = depth;
   if (depth == DXGI_FORMAT_D24_UNORM_S8_UINT) {  // the console's D16S8 (118) here: the lighting's depth-stencil
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 48) {
-      logf("gpu: a pipeline drawing into a 16-bit depth with stencil: %s; %s", describe_pipeline(owner).c_str(),
-           describe_depth_state(owner).c_str());
+    // Each distinct depth-stencil state once (the light passes make over a hundred pipelines).
+    static std::mutex told_lock;
+    static std::set<std::string> told;
+    const std::string state = describe_depth_state(owner);
+    std::lock_guard told_guard(told_lock);
+    if (told.size() < 64 && told.insert(state).second) {
+      logf("gpu: a pipeline drawing into a 16-bit depth with stencil: %s; %s", describe_pipeline(owner).c_str(), state.c_str());
     }
   }
   s.SampleDesc = {1, 0};
@@ -1554,10 +1557,13 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   if (!gs.empty()) d.GS = {gs.data(), gs.size()};
   d.DSVFormat = depth;
   if (depth == DXGI_FORMAT_D24_UNORM_S8_UINT) {  // the console's D16S8 (118) here: the lighting's depth-stencil
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 48) {
-      logf("gpu: a pipeline drawing into a 16-bit depth with stencil: %s; %s", describe_pipeline(owner).c_str(),
-           describe_depth_state(owner).c_str());
+    // Each distinct depth-stencil state once (the light passes make over a hundred pipelines).
+    static std::mutex told_lock;
+    static std::set<std::string> told;
+    const std::string state = describe_depth_state(owner);
+    std::lock_guard told_guard(told_lock);
+    if (told.size() < 64 && told.insert(state).second) {
+      logf("gpu: a pipeline drawing into a 16-bit depth with stencil: %s; %s", describe_pipeline(owner).c_str(), state.c_str());
     }
   }
   d.DepthStencilState = depth_stencil_of(c, depth);

@@ -6,6 +6,9 @@
 // The resource's slots follow D3D12's ID3D12Resource order (to confirm by the game's calls; each
 // implemented slot traces its first calls).
 
+#include <map>
+#include <vector>
+#include <mutex>
 #include <windows.h>
 #include <d3d12.h>
 
@@ -26,6 +29,27 @@ namespace {
 
 namespace xalloc = hle::xalloc;
 
+// Textures the GPU writes (render targets, depth, unordered access), by their memory's start:
+// a descriptor the title builds itself names memory, not a resource (gpu_texture_at).
+std::mutex g_gpu_textures_lock;
+std::map<uint64_t, const void*> g_gpu_textures;
+std::map<uint64_t, uint64_t> g_gpu_texture_sizes;  // by start: bytes
+
+void note_gpu_texture(const void* resource, const D3D12_RESOURCE_DESC& d, uint64_t address) {
+  if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !address) return;
+  if (!(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) return;
+  std::lock_guard g(g_gpu_textures_lock);
+  g_gpu_textures[address] = resource;  // the latest placed there wins (aliased memory)
+  D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(d);
+  g_gpu_texture_sizes[address] = info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
+}
+
+void forget_gpu_texture(const void* resource, uint64_t address) {
+  std::lock_guard g(g_gpu_textures_lock);
+  auto it = g_gpu_textures.find(address);
+  if (it != g_gpu_textures.end() && it->second == resource) g_gpu_textures.erase(it);
+}
+
 struct Resource : Object {
   D3D12_RESOURCE_DESC desc{};
   D3D12_HEAP_PROPERTIES heap{};
@@ -38,6 +62,7 @@ struct Resource : Object {
   Object* device = nullptr;
 
   ~Resource() {
+    forget_gpu_texture(this, address);
     forget_host_texture(this);
     if (owned && address) hle::xmem_free(reinterpret_cast<void*>(address), attributes);
   }
@@ -141,9 +166,11 @@ HRESULT create_committed_resource(Object* device, const D3D12_HEAP_PROPERTIES* h
   r->size = info.SizeInBytes;
   r->attributes = attributes;
   r->owned = true;
+  note_gpu_texture(r, *desc, r->address);
   r->device = device;
   static std::atomic<int> logged{0};
-  if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+  const uint32_t cf = static_cast<uint32_t>(desc->Format);
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 64 || (cf >= 118 && cf <= 120)) {
     logf("d3d12x: committed resource (dim %u, %llux%u x%u, %u mips, format %u, flags 0x%x; heap %u, flags 0x%x, layout %u)"
          " = %p: %s at 0x%s, attributes 0x%s",
          desc->Dimension, static_cast<unsigned long long>(desc->Width), desc->Height, desc->DepthOrArraySize,
@@ -152,6 +179,23 @@ HRESULT create_committed_resource(Object* device, const D3D12_HEAP_PROPERTIES* h
   }
   *out = r;
   return S_OK;
+}
+
+const void* gpu_texture_at(uint64_t address) {
+  std::lock_guard g(g_gpu_textures_lock);
+  auto it = g_gpu_textures.find(address);
+  return it == g_gpu_textures.end() ? nullptr : it->second;
+}
+
+const void* gpu_texture_covering(uint64_t address, uint64_t* base) {
+  std::lock_guard g(g_gpu_textures_lock);
+  auto it = g_gpu_textures.upper_bound(address);
+  if (it == g_gpu_textures.begin()) return nullptr;
+  --it;
+  const auto size = g_gpu_texture_sizes.find(it->first);
+  if (size == g_gpu_texture_sizes.end() || address >= it->first + size->second) return nullptr;
+  if (base) *base = it->first;
+  return it->second;
 }
 
 bool resource_memory(const void* object, D3D12_RESOURCE_DESC* desc, uint64_t* address) {
@@ -178,6 +222,46 @@ HRESULT create_placed_resource_at(Object* device, uint64_t address, const D3D12_
   r->address = address;
   r->size = info.SizeInBytes;
   r->device = device;
+  note_gpu_texture(r, *desc, address);
+  {
+    // The console's 16-bit depth with stencil (118-120) and what else the title places over its
+    // memory (its planes may be written through another resource there): logged.
+    static std::mutex lock;
+    static std::vector<std::pair<uint64_t, uint64_t>> d16s8;
+    struct Placed {
+      uint64_t at, size;
+      uint32_t dim, format, flags;
+      uint64_t width;
+      uint32_t height;
+    };
+    static std::vector<Placed> placed;  // every placed resource so far (what was there before a D16S8)
+    const uint32_t f = static_cast<uint32_t>(desc->Format);
+    std::lock_guard g(lock);
+    const bool mine = f >= 118 && f <= 120;
+    bool over = false;
+    for (const auto& [at, size] : d16s8) over = over || (address < at + size && at < address + r->size);
+    if (mine && d16s8.size() < 64) {
+      d16s8.emplace_back(address, r->size);
+      for (const Placed& p : placed) {
+        if (address < p.at + p.size && p.at < address + r->size) {
+          logf("d3d12x: placed before over the 16-bit depth with stencil at 0x%s: dim %u, %llux%u, format %u, flags 0x%x, at 0x%s +0x%llx, %s",
+               hex(address).c_str(), p.dim, static_cast<unsigned long long>(p.width), p.height, p.format, p.flags, hex(p.at).c_str(),
+               static_cast<unsigned long long>(p.at >= address ? p.at - address : 0), format_bytes(p.size).c_str());
+        }
+      }
+    }
+    if (placed.size() < 1000000) {
+      placed.push_back({address, r->size, static_cast<uint32_t>(desc->Dimension), f, static_cast<uint32_t>(desc->Flags), desc->Width, desc->Height});
+    }
+    static std::atomic<int> told{0};
+    if ((mine || over) && told.fetch_add(1, std::memory_order_relaxed) < 96) {
+      logf("d3d12x: placed resource %s (dim %u, %llux%u x%u, %u mips, format %u, layout 0x%x, flags 0x%x; at 0x%s, %s) = %p #%04llx",
+           mine ? "of 16-bit depth with stencil" : "over a 16-bit depth with stencil's memory", desc->Dimension,
+           static_cast<unsigned long long>(desc->Width), desc->Height, desc->DepthOrArraySize, desc->MipLevels, desc->Format,
+           static_cast<uint32_t>(desc->Layout), desc->Flags, hex(address).c_str(), format_bytes(r->size).c_str(), static_cast<void*>(r),
+           static_cast<unsigned long long>((reinterpret_cast<uint64_t>(r) >> 4) & 0xFFFF));
+    }
+  }
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
     logf("d3d12x: placed resource (dim %u, %llux%u x%u, %u mips, format %u, layout 0x%x, flags 0x%x; at 0x%s, %s) = %p",

@@ -21,6 +21,7 @@
 #include "core/text.h"
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/commands.h"
+#include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
@@ -357,6 +358,14 @@ D3D12_SAMPLER_DESC sampler_from(const uint32_t w[4], bool& compare) {
 struct Bindings;
 void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
                  const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout);
+// Every T# made (diagnosis: which ones a depth texture's memory had before it, bindings_report_views_in).
+struct TSharpSeen {
+  uint64_t address;
+  uint32_t width, height, format, view_format, type;
+  bool host;
+};
+std::mutex g_tsharps_lock;
+std::vector<TSharpSeen> g_tsharps;
 bool texture_from_descriptor(const uint32_t words[8], D3D12_RESOURCE_DESC& desc, uint64_t& address);
 
 // Threads that fill texture uploads with the upkeep's (Bindings::fill_uploads), made once at device
@@ -701,6 +710,27 @@ struct Bindings {
     if (!texture_from_descriptor(words, desc, address) || !texture_layout(desc, layout)) return false;
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = desc.Format;
+    // A T# of a depth texture's depth plane (its memory's start, the plane's size): its colour
+    // twin, which shaders write (the lighting's material classes into its D16S8) and the plane
+    // pass (list.cpp) draws into the depth texture. Made from title memory instead, the writes
+    // were dropped and the light passes, testing "equal" against the plane, drew nothing.
+    if (const void* gpu = gpu_texture_at(address)) {
+      D3D12_RESOURCE_DESC rd{};
+      if (resource_memory(gpu, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && rd.Width == desc.Width &&
+          rd.Height == desc.Height) {
+        if (ID3D12Resource* twin = host_depth_twin(gpu)) {
+          const size_t before = images.size();
+          add_texture(this, desc, view, address, words, twin, layout);
+          static std::atomic<int> told{0};
+          if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+            logf("gpu: a title T# of depth texture #%04llx's plane (%llux%u, format %u as %u): its twin%s",
+                 static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gpu) >> 4) & 0xFFFF), static_cast<unsigned long long>(desc.Width),
+                 desc.Height, rd.Format, desc.Format, images.size() > before ? "" : " (not bound)");
+          }
+          return images.size() > before;
+        }
+      }
+    }
     const size_t before = images.size();
     add_texture(this, desc, view, address, words, nullptr, layout);
     static std::atomic<int> told{0};
@@ -1736,6 +1766,40 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   for (const auto& i : b->images) {
     if (std::equal(i.words, i.words + 8, words)) return;  // the same view again
   }
+  // Every T# made, by its memory (bindings_report_views_in lists those made before a depth
+  // texture came to their memory); one inside a depth texture's memory is said when made.
+  {
+    std::lock_guard g(g_tsharps_lock);
+    if (g_tsharps.size() < 400000) {
+      g_tsharps.push_back({address, width, height, static_cast<uint32_t>(resource.Format), format, words[3] >> 28, host != nullptr});
+    }
+    uint64_t base = 0;
+    if (const void* gd = gpu_texture_covering(address, &base)) {
+      D3D12_RESOURCE_DESC rd{};
+      static std::atomic<int> told{0};
+      if (resource_memory(gd, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && gd != nullptr &&
+          told.fetch_add(1, std::memory_order_relaxed) < 48) {
+        logf("gpu: a T# inside depth texture #%04llx (%llux%u format %u) +0x%llx: %ux%u format %u (view %u), type %u, host %s",
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gd) >> 4) & 0xFFFF), static_cast<unsigned long long>(rd.Width),
+             rd.Height, rd.Format, static_cast<unsigned long long>(address - base), width, height, resource.Format, format, words[3] >> 28,
+             host ? "yes" : "no");
+      }
+    }
+  }
+  // Every T# into a depth texture's memory (its depth plane at the start), however it came: said
+  // once a T# (which texture it is bound to: the depth texture's own, its twin, or a copy).
+  if (const void* g = gpu_texture_at(address)) {
+    D3D12_RESOURCE_DESC rd{};
+    if (resource_memory(g, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
+        logf("gpu: a T# into depth texture #%04llx (%llux%u format %u): %ux%u format %u (view %u), type %u, to %s",
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(g) >> 4) & 0xFFFF), static_cast<unsigned long long>(rd.Width), rd.Height,
+             rd.Format, width, height, resource.Format, format, words[3] >> 28,
+             !host ? "a texture from title memory" : (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? "the depth texture" : "a colour texture");
+      }
+    }
+  }
   if (host) {
     // A texture the GPU renders into: its own view, no copy from title memory.
     if (host->GetDesc().SampleDesc.Count > 1) return;  // multisampled: a view of its own kind, not yet
@@ -2052,6 +2116,17 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
 }
 
 }  // namespace
+
+void bindings_report_views_in(uint64_t at, uint64_t size, const char* what) {
+  std::lock_guard g(g_tsharps_lock);
+  int told = 0;
+  for (const TSharpSeen& t : g_tsharps) {
+    if (t.address < at || t.address >= at + size || told >= 16) continue;
+    ++told;
+    logf("gpu: a T# made before %s came to its memory: +0x%llx, %ux%u format %u (view %u), type %u, host %s", what,
+         static_cast<unsigned long long>(t.address - at), t.width, t.height, t.format, t.view_format, t.type, t.host ? "yes" : "no");
+  }
+}
 
 // Title writes are noted here and applied by the next upkeep (apply_title_writes, under the
 // bindings' lock): the storage threads write thousands of times a second, and each waited for

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 #include <string>
 
@@ -81,5 +82,8 @@ ID3D12DescriptorHeap* sampler_heap();
 
 // An RDNA 2 image descriptor's GPU format for a DXGI format (0 when we have none).
 uint32_t image_format(uint32_t dxgi_format);
+
+// (Diagnosis) The T#s made so far whose memory starts in [at, at + size): logged.
+void bindings_report_views_in(uint64_t at, uint64_t size, const char* what);
 
 }  // namespace am::rt::d3d12x

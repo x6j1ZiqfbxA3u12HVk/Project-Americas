@@ -113,6 +113,17 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
   uint64_t address = 0;
   if (resource && dest && resource_memory(resource, &d, &address)) {
     note_depth_view(resource, d, "UAV", desc ? desc->Format : d.Format);
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {  // (diagnosis) texture UAVs: each size and format once
+      static std::mutex uav_lock;
+      static std::set<std::tuple<uint64_t, uint32_t, uint32_t, uint32_t>> uav_seen;
+      std::lock_guard g(uav_lock);
+      if (uav_seen.size() < 256 && uav_seen.insert({d.Width, d.Height, static_cast<uint32_t>(d.Format), desc ? static_cast<uint32_t>(desc->Format) : 0u}).second) {
+        logf("d3d12x: texture UAV #%04llx: %llux%u x%u format %u, flags 0x%x, view format %u dimension %u, at 0x%llx, host %s",
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(resource) >> 4) & 0xFFFF), static_cast<unsigned long long>(d.Width),
+             d.Height, d.DepthOrArraySize, d.Format, d.Flags, desc ? desc->Format : 0, desc ? desc->ViewDimension : 0,
+             static_cast<unsigned long long>(address), host_texture(resource) ? "yes" : "no");
+      }
+    }
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
       const bool raw = desc && (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
       const FormatSize f = format_size(desc ? desc->Format : DXGI_FORMAT_UNKNOWN);

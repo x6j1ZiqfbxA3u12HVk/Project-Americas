@@ -647,6 +647,22 @@ bool track(HostList& h, const Recording& r, const Command& c) {
     case kSetComputeRootSrv:
     case kSetComputeRootUav:
       if (index < HostList::kParams) h.compute_args[index] = c.a[1];
+      if (c.op != kSetComputeRootDescriptorTable) {
+        // (Diagnosis) A root view into a depth texture's memory: its planes read or written as
+        // plain memory.
+        uint64_t base = 0;
+        if (const void* g = gpu_texture_covering(c.a[1], &base)) {
+          D3D12_RESOURCE_DESC rd{};
+          static std::atomic<int> told{0};
+          if (resource_memory(g, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+              told.fetch_add(1, std::memory_order_relaxed) < 32) {
+            logf("gpu: a compute root %s (parameter %zu) into depth texture #%04llx (%llux%u format %u) +0x%llx; pipeline %s",
+                 c.op == kSetComputeRootUav ? "UAV" : c.op == kSetComputeRootSrv ? "SRV" : "CBV", index,
+                 static_cast<unsigned long long>((reinterpret_cast<uint64_t>(g) >> 4) & 0xFFFF), static_cast<unsigned long long>(rd.Width),
+                 rd.Height, rd.Format, static_cast<unsigned long long>(c.a[1] - base), describe_pipeline(h.pipeline).substr(0, 80).c_str());
+          }
+        }
+      }
       return true;
     case kSetComputeRoot32BitConstant:
       if (index < HostList::kParams) {
@@ -2154,6 +2170,140 @@ bool gpu_copy_host_region(HostList& h, ID3D12GraphicsCommandList* list, const Ho
   return true;
 }
 
+void forward(CommandList* l, Command& c);
+
+// The plane pass: a depth texture's colour twin (host_depth_twin, what shaders wrote its depth
+// plane through) drawn into its depth plane, one triangle over the texture, depth "always". A
+// 16-bit twin holds unorm steps: the depth written is the step times the float nearest 1/65535
+// (0x37800080), the float the title's tiled lighting gives the rectangles it draws with the test
+// "equal" (class times that constant), so both turn into the same host depth. A 32-bit twin
+// holds the float itself. Its pipeline per depth format, made once.
+struct PlanePass {
+  ComPtr<ID3D12RootSignature> root;
+  std::map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> pipelines;
+  std::map<ID3D12Resource*, uint32_t> views;  // the twins' shader views (heap slots)
+  std::mutex lock;
+  bool failed = false;
+};
+
+PlanePass& plane_pass() {
+  static PlanePass* const p = new PlanePass;
+  return *p;
+}
+
+ID3D12PipelineState* plane_pass_pipeline(DXGI_FORMAT depth) {
+  PlanePass& p = plane_pass();
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu || p.failed) return nullptr;
+  if (auto it = p.pipelines.find(depth); it != p.pipelines.end()) return it->second.Get();
+  static const char* const kHlsl = R"hlsl(
+#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)"
+cbuffer am_pass : register(b0) { uint am_view; uint am_steps; };
+[RootSignature(RS)]
+float4 corner(uint i : SV_VertexID) : SV_Position {
+  return float4(float(i & 1u) * 4.0f - 1.0f, float(i >> 1) * 4.0f - 1.0f, 0.0f, 1.0f);
+}
+[RootSignature(RS)]
+float plane(float4 p : SV_Position) : SV_Depth {
+  if (am_steps != 0u) {
+    Texture2D<uint> steps = ResourceDescriptorHeap[am_view];
+    return float(steps.Load(int3(int2(p.xy), 0))) * asfloat(0x37800080u);
+  }
+  Texture2D<float> floats = ResourceDescriptorHeap[am_view];
+  return floats.Load(int3(int2(p.xy), 0));
+}
+)hlsl";
+  const host::CompileResult vs = host::compile_hlsl(kHlsl, "corner", "vs_6_6");
+  const host::CompileResult ps = host::compile_hlsl(kHlsl, "plane", "ps_6_6");
+  if (!vs.ok || !ps.ok) {
+    logf("gpu: the plane pass does not compile: %s", (vs.ok ? ps : vs).messages.substr(0, 300).c_str());
+    p.failed = true;
+    return nullptr;
+  }
+  if (!p.root && FAILED(gpu->device->CreateRootSignature(0, ps.dxil.data(), ps.dxil.size(), IID_PPV_ARGS(&p.root)))) {
+    logf("gpu: the plane pass has no root signature");
+    p.failed = true;
+    return nullptr;
+  }
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+  d.pRootSignature = p.root.Get();
+  d.VS = {vs.dxil.data(), vs.dxil.size()};
+  d.PS = {ps.dxil.data(), ps.dxil.size()};
+  d.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
+  d.SampleMask = UINT_MAX;
+  d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  d.RasterizerState.DepthClipEnable = FALSE;
+  d.DepthStencilState.DepthEnable = TRUE;
+  d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+  d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+  d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  d.NumRenderTargets = 0;
+  d.DSVFormat = depth;
+  d.SampleDesc = {1, 0};
+  ComPtr<ID3D12PipelineState> pso;
+  const HRESULT hr = gpu->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+  if (FAILED(hr)) logf("gpu: no plane pass pipeline for depth format %u (0x%08lx)", depth, static_cast<unsigned long>(hr));
+  p.pipelines[depth] = pso;
+  return pso.Get();
+}
+
+// Records the plane pass of `twin` into `depth` (bound at `dsv` in format `format`); the list's
+// graphics state is set again after it (root signature at the next draw; viewports, scissors and
+// topology from the title's latest commands).
+void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* twin,
+                       D3D12_CPU_DESCRIPTOR_HANDLE dsv, DXGI_FORMAT format) {
+  PlanePass& p = plane_pass();
+  ID3D12PipelineState* pso = nullptr;
+  uint32_t view = 0;
+  const D3D12_RESOURCE_DESC td = twin->GetDesc();
+  const bool steps = td.Format == DXGI_FORMAT_R16_TYPELESS;
+  {
+    std::lock_guard g(p.lock);
+    pso = plane_pass_pipeline(format);
+    if (!pso) return;
+    auto& v = p.views[twin];
+    if (!v) {
+      D3D12_CPU_DESCRIPTOR_HANDLE slot{};
+      v = allocate_view_slot(&slot);
+      if (!v) return;
+      D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+      sv.Format = steps ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_FLOAT;
+      sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      sv.Texture2D = {0, 1, 0, 0.0f};
+      present::host_gpu()->device->CreateShaderResourceView(twin, &sv, slot);
+    }
+    view = v;
+  }
+  if (!set_heaps(h, list)) return;
+  host_use(h, twin, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  host_use(h, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+  const D3D12_RESOURCE_DESC dd = depth->GetDesc();
+  const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(dd.Width), static_cast<float>(dd.Height), 0.0f, 1.0f};
+  const D3D12_RECT sc{0, 0, static_cast<LONG>(dd.Width), static_cast<LONG>(dd.Height)};
+  list->SetGraphicsRootSignature(p.root.Get());
+  const uint32_t constants[2] = {view, steps ? 1u : 0u};
+  list->SetGraphicsRoot32BitConstants(0, 2, constants, 0);
+  list->SetPipelineState(pso);
+  list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+  list->RSSetViewports(1, &vp);
+  list->RSSetScissorRects(1, &sc);
+  list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  list->DrawInstanced(3, 1, 0, 0);
+  host_use(h, twin, D3D12_RESOURCE_STATE_COMMON);
+  h.bound = h.mesh_bound = false;  // the next draw binds its root signature and table again
+  for (const uint32_t n : {h.last_viewports, h.last_scissors, h.last_topology}) {
+    if (n && n - 1 < l->rec.commands.size()) forward(l, l->rec.commands[n - 1]);
+  }
+  static std::atomic<uint64_t> passes{0};
+  const uint64_t k = passes.fetch_add(1, std::memory_order_relaxed);
+  if (k < 4 || k % 1000 == 0) {
+    logf("gpu: plane pass %llu: twin (format %u) into depth %llux%u (format %u)", static_cast<unsigned long long>(k + 1), td.Format,
+         static_cast<unsigned long long>(dd.Width), dd.Height, format);
+  }
+}
+
 // A list's texel copy into its host list; false when it cannot be done there (then copy.cpp
 // skips it, logged).
 bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCopy& t) {
@@ -2849,7 +2999,10 @@ void forward(CommandList* l, Command& c) {
         depth = host_view(h, handles[given], true);
         ViewInfo v;
         if (depth.ptr && read_view(handles[given], v)) {
-          h.depth_format = host_dsv_format(host_texture(reinterpret_cast<const void*>(v.resource)), v.format);
+          const void* console = reinterpret_cast<const void*>(v.resource);
+          h.depth_format = host_dsv_format(host_texture(console), v.format);
+          // Its depth plane as shaders wrote it (through its twin), before the passes test it.
+          if (ID3D12Resource* twin = host_depth_twin(console, false)) record_plane_pass(l, h, list, host_texture(console), twin, depth, h.depth_format);
         }
       }
       list->OMSetRenderTargets(count, count ? views : nullptr, FALSE, depth.ptr ? &depth : nullptr);

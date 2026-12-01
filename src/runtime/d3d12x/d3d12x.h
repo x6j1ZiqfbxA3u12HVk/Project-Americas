@@ -62,6 +62,11 @@ HRESULT create_placed_resource_at(Object* device, uint64_t address, const D3D12_
                                   void** out);
 // A resource's description and memory; false when `object` is not one of our resources.
 bool resource_memory(const void* object, D3D12_RESOURCE_DESC* desc, uint64_t* address);
+// The title's texture the GPU writes whose memory starts at `address` (the latest placed
+// there); nullptr for none.
+const void* gpu_texture_at(uint64_t address);
+// The one whose memory holds `address` (and its start); nullptr for none.
+const void* gpu_texture_covering(uint64_t address, uint64_t* base);
 // The XMemAlloc attributes for a resource's memory of `size` bytes at `alignment`.
 uint64_t resource_attributes(uint64_t size, uint64_t alignment);
 

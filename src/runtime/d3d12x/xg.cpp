@@ -82,8 +82,9 @@ struct ResourceLayout {
 };
 static_assert(sizeof(MipLayout) == 0x70 && sizeof(PlaneLayout) == 0x6c8 && sizeof(ResourceLayout) == 0x1b40);
 
-// Slot 2: GetResourceLayout(&layout). One plane (no separate stencil plane yet); every mip is
-// reported as a standard one (our layouts keep no mip tail).
+// Slot 2: GetResourceLayout(&layout). Its planes (depth with stencil: the depth plane, usage 7,
+// then the stencil plane, usage 8; others one, usage 1, or 7 for a depth texture of one mip);
+// every mip in its plane as our layout places it.
 HRESULT WINAPI get_resource_layout(TextureComputer* self, ResourceLayout* out) {
   if (!out) return E_INVALIDARG;
   std::memset(out, 0, sizeof *out);
@@ -92,42 +93,53 @@ HRESULT WINAPI get_resource_layout(TextureComputer* self, ResourceLayout* out) {
   note_caller("GetResourceLayout", _ReturnAddress(), d, l.size);
   const bool three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
   const uint32_t mips = std::min<uint32_t>(l.mips, 15), array = three_d ? 1 : std::max<uint32_t>(d.DepthOrArraySize, 1);
+  const uint32_t planes = std::min<uint32_t>(std::max<uint32_t>(l.planes, 1), 4);
   out->size = l.size;
   out->alignment = l.alignment;
   out->mips = l.mips;
-  out->planes = 1;
+  out->planes = planes;
   out->dimension = d.Dimension;
-  PlaneLayout& p = out->plane[0];
-  p.usage = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && l.mips == 1 ? 7 : 1;
-  p.size = l.size;
-  p.slice_size = l.size / array;
-  p.alignment = l.alignment;
-  p.element_bytes = l.element_bytes;
-  p.standard_mips = std::min(l.first_tail_mip, mips);
-  p.tail_mips = mips - p.standard_mips;
-  for (uint32_t i = 0; i < mips && i < l.subresources.size(); ++i) {
-    const SubresourceLayout& s = l.subresources[i];
-    MipLayout& m = p.mips[i];
-    const uint32_t pitch_elements = l.element_bytes ? s.row_pitch / l.element_bytes : 0;
-    m.offset = s.offset;
-    m.slice_size = uint64_t{s.row_pitch} * s.padded_rows * l.samples;
-    m.size = m.slice_size * (three_d ? s.depth : 1);
-    m.pitch_texels = pitch_elements * l.element_texels;
-    m.pitch_bytes = s.row_pitch;
-    m.alignment = static_cast<uint32_t>(std::min<uint64_t>(l.alignment, UINT32_MAX));
-    m.padded[0] = pitch_elements;
-    m.padded[1] = s.padded_rows;
-    m.padded[2] = three_d ? s.depth : array;
-    m.elements[0] = s.width_elements;
-    m.elements[1] = s.rows;
-    m.texels[0] = std::max<uint32_t>(static_cast<uint32_t>(d.Width >> i), 1);
-    m.texels[1] = std::max<uint32_t>(d.Height >> i, 1);
-    m.depth_or_array = three_d ? s.depth : array;
-    m.samples = l.samples;
-    m.swizzle_mode = l.swizzle_mode;
-    m.slice_depth = 1;
-    m.in_tail = s.in_tail ? 1 : 0;
-    m.tail_position = s.in_tail ? i - l.first_tail_mip : 0;
+  const size_t per_plane = size_t{l.mips} * l.layers;
+  for (uint32_t k = 0; k < planes; ++k) {
+    PlaneLayout& p = out->plane[k];
+    const size_t first = per_plane * k;
+    if (first >= l.subresources.size()) break;
+    const SubresourceLayout& s0 = l.subresources[first];
+    const uint32_t eb = s0.element_bytes ? s0.element_bytes : l.element_bytes;
+    const uint64_t start = s0.offset;
+    const uint64_t end = k + 1 < planes && per_plane * (k + 1) < l.subresources.size() ? l.subresources[per_plane * (k + 1)].offset : l.size;
+    p.usage = planes == 2 ? (k == 0 ? 7u : 8u) : (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && l.mips == 1 ? 7u : 1u;
+    p.offset = start;
+    p.size = end - start;
+    p.slice_size = p.size / array;
+    p.alignment = l.alignment;
+    p.element_bytes = eb;
+    p.standard_mips = std::min(l.first_tail_mip, mips);
+    p.tail_mips = mips - p.standard_mips;
+    for (uint32_t i = 0; i < mips && first + i < l.subresources.size(); ++i) {
+      const SubresourceLayout& s = l.subresources[first + i];
+      MipLayout& m = p.mips[i];
+      const uint32_t pitch_elements = eb ? s.row_pitch / eb : 0;
+      m.offset = s.offset - start;
+      m.slice_size = uint64_t{s.row_pitch} * s.padded_rows * l.samples;
+      m.size = m.slice_size * (three_d ? s.depth : 1);
+      m.pitch_texels = pitch_elements * l.element_texels;
+      m.pitch_bytes = s.row_pitch;
+      m.alignment = static_cast<uint32_t>(std::min<uint64_t>(l.alignment, UINT32_MAX));
+      m.padded[0] = pitch_elements;
+      m.padded[1] = s.padded_rows;
+      m.padded[2] = three_d ? s.depth : array;
+      m.elements[0] = s.width_elements;
+      m.elements[1] = s.rows;
+      m.texels[0] = std::max<uint32_t>(static_cast<uint32_t>(d.Width >> i), 1);
+      m.texels[1] = std::max<uint32_t>(d.Height >> i, 1);
+      m.depth_or_array = three_d ? s.depth : array;
+      m.samples = l.samples;
+      m.swizzle_mode = l.swizzle_mode;
+      m.slice_depth = 1;
+      m.in_tail = s.in_tail ? 1 : 0;
+      m.tail_position = s.in_tail ? i - l.first_tail_mip : 0;
+    }
   }
   return S_OK;
 }

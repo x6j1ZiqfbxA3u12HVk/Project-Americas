@@ -124,6 +124,13 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   uint64_t address = 0;
   if (!resource_memory(console_resource, &d, &address)) return nullptr;
   if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !(d.Flags & kGpuWritten)) return nullptr;
+  if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+    // A depth texture shaders may also write: the views its memory had before it came.
+    D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(d);
+    char what[64];
+    std::snprintf(what, sizeof what, "depth texture #%04llx", static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_resource) >> 4) & 0xFFFF));
+    bindings_report_views_in(address, info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes, what);
+  }
   if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {  // where its planes are in title memory
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 128) {
