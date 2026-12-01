@@ -235,6 +235,13 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
   d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   d.Alignment = 0;
+  // A 1D texture as a 2D one of one row: shaders read and write it through 2D T#s and views (the
+  // table's views are 2D), and D3D12 takes no 2D view of a 1D texture (the lighting's 4096x1
+  // table, which a read then made from title memory).
+  if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Height = 1;
+  }
   d.Format = static_cast<DXGI_FORMAT>(host_format(d.Format));  // the console's own formats: the host's nearest
   // Multisampled targets are single-sampled here for now: shaders sample them as plain 2D
   // textures (the console reads sample 0 that way), which D3D12 allows only without samples.

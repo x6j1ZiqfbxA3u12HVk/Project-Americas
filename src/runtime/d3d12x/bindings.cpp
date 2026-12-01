@@ -1928,7 +1928,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (const void* gpu = gpu_texture_at_sized(address, resource.Width, resource.Height)) {
     D3D12_RESOURCE_DESC gd{};
     if (resource_memory(gpu, &gd, nullptr) && !(gd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !host_texture(gpu, false) &&
-        gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        (gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)) {
       host_texture(gpu, true);
     }
   }
