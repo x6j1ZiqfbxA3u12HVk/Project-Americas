@@ -697,7 +697,9 @@ bool image(Ctx& c, const ImgOp& op) {
       // visibility buffer takes the max of depth and id together). Done as one 64-bit atomic on
       // the texture's R32G32_UINT view; as a 32-bit one it took the low dword alone, and AMD's
       // hardware faulted on 32-bit atomics through that 64-bit view.
-      if (dmask == 3 || (op.atomic == 1 && dmask == 15)) {
+      // A cmpswap's DMASK counts its compare value too: 3 is a 32-bit cmpswap, 15 a 64-bit one
+      // (taking 3 as 64-bit compared against the wrong registers: a CAS loop that never left).
+      if (op.atomic == 1 ? dmask == 15 : dmask == 3) {
         c.uses_atomic64 = true;
         const bool cmpx = op.atomic == 1;
         c.touch_v(vd + (cmpx ? 3 : 1));

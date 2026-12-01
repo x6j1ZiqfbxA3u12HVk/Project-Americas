@@ -1186,6 +1186,38 @@ TEST_CASE(translate_image_atomic_64) {
   if (!cp.ok) std::printf("    DXC: %s\n", cp.messages.substr(0, 1500).c_str());
 }
 
+// A cmpswap's DMASK counts its compare value: 3 is a 32-bit cmpswap (value v3, compare v4), 15 a
+// 64-bit one (value v[3:4], compare v[5:6]). The world's CAS loops (9c51) use the 32-bit form; taken
+// as 64-bit they never matched and hung the GPU.
+TEST_CASE(translate_image_atomic_cmpswap_widths) {
+  for (const bool wide : {false, true}) {
+    const std::vector<uint32_t> code = {
+        wide ? 0xF0401F08u : 0xF0401308u, 0x00030307,  // image_atomic_cmpswap v[3:..], v[7:8], s[12:19] glc dim:2D
+        0xbf810000,                                     // s_endpgm
+    };
+    TranslateInput in;
+    in.code = code;
+    in.stage = HwStage::Cs;
+    in.vgprs = 12;
+    in.cs_rsrc2 = (20u << 1) | (1u << 7);
+    in.cs_threads[0] = 64;
+    const Translation t = translate(in, Binding::Test);
+    CHECK(t.ok);
+    if (!t.ok) {
+      std::printf("    not translated: %s\n", t.failure.c_str());
+      return;
+    }
+    const bool as64 = t.hlsl.find("am_atomic64_2d(im") != std::string::npos;
+    CHECK(as64 == wide);
+    if (wide) CHECK(t.hlsl.find("1u, am_u64(v[3], v[4]), am_u64(v[5], v[6])") != std::string::npos);
+    std::string why;
+    if (!am::host::dxc_available(&why)) continue;
+    const am::host::CompileResult cp = am::host::compile_hlsl(t.hlsl, t.entry, t.profile);
+    CHECK(cp.ok);
+    if (!cp.ok) std::printf("    DXC: %s\n", cp.messages.substr(0, 1500).c_str());
+  }
+}
+
 // A mesh program with more lanes (128) than vertices and primitives (64): lanes past the counts
 // export nothing, and a primitive naming a vertex no lane writes (past 64) is culled, as the host
 // would otherwise read a vertex nothing set (the world's meshes faulted the GPU so). Compiled by DXC.

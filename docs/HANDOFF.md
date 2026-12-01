@@ -151,61 +151,62 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~03:45.*
+*As of 2026-12-01 ~04:15.*
 
-**Where the game is:** it boots, runs the menus by script, loads the world and starts the intro.
-**The 3D world now draws** (run 1201-0331, `logs\run-1201-0331-helper-lanes.txt`): the world
-frame's G-buffer targets (`logs\target-07/09-2560x1440-f28.bmp`) hold the characters, the street,
-buildings and a crane; the shadow depth maps are full. The presented image is still black (the
-final composite), and some meshes are stretched into spikes. About a minute later (script step 31)
-the device was lost: see next step 1.
+**Where the game is:** it boots, runs the menus by script, loads the world and starts the intro,
+and **now runs in the world without losing the GPU** (run 1201-0357,
+`logs\run-1201-0357-cmpswap32.txt`: script steps to 55, no device loss, no list stuck past 2 s).
+The 3D world draws into the G-buffer (run 1201-0331: `target-07/09-2560x1440-f28.bmp` held the
+characters, street, buildings and a crane; shadow depth maps full), but **the screen stays black**
+(the presented image; the user sees nothing), and some meshes are stretched into spikes.
 
 **Done this session (committed):**
 * Every shader-visible heap slot starts as the null view (slots between the windows and the
   texture views held garbage; correct, but not the world-start fault).
-* **64-bit image atomics** (MIMG DMASK 3; 15 for cmpswap): one 64-bit atomic on the texture's
+* **64-bit image atomics** (MIMG DMASK 3; a cmpswap's 15): one 64-bit atomic on the texture's
   R32G32_UINT view (`kAtomic64Helpers`). They had been 32-bit atomics through that view: the
   world-start page faults (RGD named image_atomic_max on the 2560x1440 32_32 visibility target).
-  459 programs recompiled (old DXIL in `cache\shaders\bench\atomic64-before`).
-* **Helper lanes in the masks form's wave operations:** after that the GPU hung instead (RGD,
-  `logs\rgd\hang-atomic64-report.txt`: a pixel wave of pixel program `3c6080d5…` spinning in a
-  waterfall loop to AM_SPIN_LIMIT). In the masks form, EXEC began as `WaveActiveBallot(true)`
-  and every compare mask was a host ballot, and both leave helper lanes out; `s_wqm` then turned
-  the helper lanes' bits on by arithmetic. A waterfall loop that picked a helper lane never took
-  its bit off. The SDK's intrinsics page says the console's cross-lane operations include helper
-  lanes once the compiler enables them. Masks-form pixel shaders now compile as `ps_6_7` with
-  `[WaveOpsIncludeHelperLanes]`, and EXEC starts from coverage (`am_cov`). Our own DXIL compiler
-  takes the attribute (the entry's `"waveops-include-helper-lanes"`, DXIL 1.7), and reads
-  `SV_Coverage` with dx.op 91 instead of a signature element (the validator refused that).
-  508 programs recompiled (old DXIL in `cache\shaders\bench\helper-lanes-before`, list
-  `moved.txt`; 8 large ones not yet compiled). `am-shaders tsurvey 0` now also writes
-  `cache\shaders\masks-pixel.txt` (the 625 masks-form pixel programs).
-
-**Run 1201-0331 (helper lanes, pipeline stats, target dumps):** no hang at the world's start
-(the first run past steps 25-29). Then, from frame ~2470: video memory 13.4 of 13.3 GiB (3,000
-textures not made, 51,196 dropped), "lists still running after 2 s" with compute programs
-`ee1480d5…`, `8f4680d5…`, `149880d5…`, `983a80d5…`, `5b5a80d5…`; at step 31 Close refused
-lists (0x887a0005), then the device was lost (0x887a0007; DRED looked at no lists). The AMD
-compiler also crashed on mesh pipelines `2b5625a5f4840473` and `ecf4a7c829a0fc77` (draws skipped).
+  458 programs recompiled (old DXIL in `cache\shaders\bench\atomic64-before`).
+* **Helper lanes in the masks form's wave operations:** after that the GPU hung at the world's
+  start (RGD, `logs\rgd\hang-atomic64-report.txt`: pixel program `3c6080d5…` spinning in a
+  waterfall loop). In the masks form, EXEC began as `WaveActiveBallot(true)` and every compare
+  mask was a host ballot, both without helper lanes, while `s_wqm` turned their bits on: a loop
+  that picked a helper lane never took its bit off. The SDK's intrinsics page: the console's
+  cross-lane operations include helper lanes once enabled. Masks-form pixel shaders now compile
+  as `ps_6_7` with `[WaveOpsIncludeHelperLanes]`, and EXEC starts from coverage (`am_cov`). Our
+  DXIL compiler takes the attribute (DXIL 1.7) and reads `SV_Coverage` with dx.op 91 (a signature
+  element was refused by the validator). 508 programs recompiled (old DXIL in
+  `cache\shaders\bench\helper-lanes-before`; 8 large ones not yet compiled). `am-shaders tsurvey 0`
+  also writes `cache\shaders\masks-pixel.txt` (the 625 masks-form pixel programs).
+* **A cmpswap's DMASK counts its compare value:** 3 is a 32-bit cmpswap, 15 a 64-bit one. The
+  64-bit change above took DMASK-3 cmpswaps as 64-bit, so compute program `9c5180d5…` (a 3-group
+  CAS loop on an image, dispatched between 16x16x16 volume passes) never matched and hung the GPU
+  a minute into the world (RGD, `logs\rgd\later-loss.txt`: Dispatch(3,1,1) in progress, no page
+  fault; Windows watchdog dump). Fixed; it was the only program with a 32-bit cmpswap (old DXIL
+  in `cache\shaders\bench\cmpswap32-before`). Test `translate_image_atomic_cmpswap_widths`.
 
 **Next steps, in order:**
-1. The loss after the world draws: find which list ran past 2 s. Capture with RGD (PLAN, local
-   tools; `--rgd-enhanced`) and parse it, as for the world-start hang. Check whether those compute
-   programs have waterfall or spin loops (lanes form too: see 2), and whether running out of
-   video memory comes first (textures dropped by the thousand per second).
-2. **The lanes form's pixel shaders may have the same helper-lane loop:** there, `am_first_on`
-   ballots without helper lanes; once only helper lanes are left in a loop, they read lane 31's
-   value and spin to the limit (the reference fixes this by having a helper lane read its own
-   value). Changing it recompiles the ~11,400 lanes-form pixel programs: ask the user first.
-3. Why the presented image is black, and the spiky meshes (vertex positions in some mesh
-   programs): look at the world frame's later passes in the target dumps.
-4. As before: mesh dispatches over 65,535 groups (split them); the lazy copies' GPU write-back;
-   the pipelines AMD's compiler crashes on (`cache\d3d12\compiler-crashes.txt`); speed.
-5. Hardware note: masks-form pixel programs now need shader model 6.7 (the device check still
-   asks for 6.6). Decide a fallback for 6.6-only drivers.
+1. **The black screen:** the G-buffer fills, the presented image is black. Follow the world frame
+   after the G-buffer (lighting, composite, tone map, the copy to the swap chain) in the target
+   dumps (`AMERICAS_DUMP_TARGETS=1`; the dump catches one frame, which may be a shadow-only one:
+   run 0357's had empty G-buffer targets). Check which pass first writes black.
+2. The spiky meshes (vertex positions in some mesh programs).
+3. **The lanes form's pixel shaders may have the same helper-lane loop:** there `am_first_on`
+   ballots without helper lanes; once only helper lanes are left in a loop they read lane 31's
+   value and spin to the limit. Changing it recompiles ~11,400 programs: ask the user first.
+4. Video memory runs full in the world (13.4 of 13.6 GiB; thousands of textures dropped or not
+   made): measure what holds it (targets 4+ GiB, lazy copies, shared 6.8 GiB).
+5. As before: mesh dispatches over 65,535 groups (split them); the lazy copies' GPU write-back;
+   the pipelines AMD's compiler crashes on (`cache\d3d12\compiler-crashes.txt`, new:
+   `2b5625a5f4840473`, `ecf4a7c829a0fc77`); speed.
+6. Hardware note: masks-form pixel programs need shader model 6.7 (the device check asks for 6.6).
+   Decide a fallback for 6.6-only drivers.
 
-**Shader service:** stopped (start it when not testing: about 7,700 stale programs and the 8
-large ones above are waiting).
+**Tools:** RGD captures a GPU hang even when the game's error is 0x887a0007 (reset); its output is
+buffered until the end. Bulk Python scans of the bundles: a process pool over all cores (75 s for
+568k files).
+
+**Shader service:** stopped (start it when not testing: ~7,700 stale programs and 8 large ones).
 
 **Installed diagnostic variants:** none.
 
