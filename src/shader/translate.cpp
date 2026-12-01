@@ -3835,6 +3835,10 @@ void sgpr_writes(const rd::Instruction& insn, bool wave64, std::vector<std::pair
 struct MaskStep {
   bool mask_op = false;   // a scalar bitwise instruction on lane masks: the numbers it reads become lane bits
   bool conflict = false;  // a register read holding a mask on one path and a number on another
+  // The conflict's registers when the reader takes them as a number (a scalar compare or sum,
+  // half of a wave64 mask, an address or descriptor, a vector value operand); empty when it is
+  // a mask reader (wave-width bitwise, a lane-mask operand) or a number written into EXEC.
+  std::vector<uint32_t> number_regs;
 };
 
 // One instruction's effect on what the SGPRs hold (`k`: before, then after). Lane masks come
@@ -3854,6 +3858,7 @@ MaskStep mask_step(const rd::Instruction& insn, bool wave64, MaskKinds& k) {
   struct Reg {
     uint32_t first, count;
     bool out;
+    bool number;  // read as a number (see MaskStep::number_regs)
   };
   Reg regs[rd::kMaxOperands];
   int n = 0;
@@ -3885,7 +3890,8 @@ MaskStep mask_step(const rd::Instruction& insn, bool wave64, MaskKinds& k) {
     const bool lane_mask = valu && (op.type == T::OPR_VCC || op.type == T::OPR_EXEC || op.type == T::OPR_SDST_EXEC || op.type == T::OPR_SREG);
     if (lane_mask && op.bits == 64 && !wave64) count = 1;
     count = std::min<uint32_t>(count, 128 - reg);
-    if (n < rd::kMaxOperands) regs[n++] = {reg, count, out};
+    const bool number = (!valu && !salu) || (salu && (!bitwise || !wave_width)) || (valu && !lane_mask);
+    if (n < rd::kMaxOperands) regs[n++] = {reg, count, out, number};
   }
   uint8_t in = 0;
   bool writes_exec = false;
@@ -3899,13 +3905,26 @@ MaskStep mask_step(const rd::Instruction& insn, bool wave64, MaskKinds& k) {
         whole |= k[d];
       }
     }
-    if (whole == (kNum | kMask)) st.conflict = true;  // a register, or a pair's two halves, disagree
+    if (whole == (kNum | kMask)) {  // a register, or a pair's two halves, disagree
+      st.conflict = true;
+      if (r.number) {
+        for (uint32_t d = r.first; d < r.first + r.count; ++d) st.number_regs.push_back(d);
+      } else {
+        st.number_regs.clear();
+        st.number_regs.push_back(UINT32_MAX);  // a mask reader too: not resolvable
+      }
+    }
     in |= whole;
   }
   if (salu) {
     if (bitwise && wave_width) st.mask_op = (in & kMask) != 0 || writes_exec || name.starts_with("s_wqm_");
-    else if (writes_exec) st.conflict = true;  // a number, or half of a wave64 mask, into EXEC
+    else if (writes_exec) {  // a number, or half of a wave64 mask, into EXEC
+      st.conflict = true;
+      st.number_regs.assign(1, UINT32_MAX);
+    }
   }
+  // A mask reader among the operands (marked above) makes the conflict unresolvable.
+  if (std::find(st.number_regs.begin(), st.number_regs.end(), UINT32_MAX) != st.number_regs.end()) st.number_regs.assign(1, UINT32_MAX);
   uint8_t kind = kNum;
   if (valu) kind = name == "v_readlane_b32" || name == "v_readfirstlane_b32" ? kNum : kMask;
   else if (bitwise) kind = st.mask_op ? kMask : static_cast<uint8_t>((in & kNum) | ((in & kMask) ? kNum : 0) | consts);
@@ -3960,45 +3979,73 @@ bool mask_kinds(std::span<const uint32_t> code, const rd::ProgramScan& scan, con
       if (i == b.last) b.succ.push_back(next);
     }
   }
-  std::vector<MaskKinds> in(blocks.size(), MaskKinds{});
-  std::vector<bool> seen(blocks.size(), false), queued(blocks.size(), false);
   if (blocks.empty()) return true;
-  in[0] = entry;
-  seen[0] = queued[0] = true;
-  std::vector<size_t> work{0};
-  while (!work.empty()) {
-    const size_t b = work.back();
-    work.pop_back();
-    queued[b] = false;
-    MaskKinds k = in[b];
-    for (size_t i = blocks[b].first; i <= blocks[b].last; ++i) {
-      if (rd::decode(code, scan.starts[i], insn) != rd::DecodeStatus::Ok || !insn.info) return false;
-      if (mask_step(insn, wave64, k).conflict) {
-        char where[16];
-        std::snprintf(where, sizeof where, "%x", scan.starts[i] * 4u);
-        t_mask_conflict = std::string(insn.info->name) + " at byte 0x" + where;
-        return false;
+  // Registers taken as numbers where a block starts. The compiler's "flow" join (a flag VGPR set
+  // on one edge, then `v_cmp_eq vF, -1` and a branch around the read) brings a register in as a
+  // mask on the edge that skips its read and as a number on the edge that reads it: a join that
+  // does not follow paths sees both. When the only reader there takes it as a number and the
+  // block has not written it before, it is a number from the block's start (the masks form, the
+  // fallback before, crashed AMD's compiler on 11 such pixel programs). In the lanes form a mask
+  // there is each lane's 0 or all ones, which read as a mask number still gives each lane its
+  // own bit, so mask readers on the other path keep working.
+  std::vector<std::array<bool, 128>> number_at(blocks.size(), std::array<bool, 128>{});
+  for (size_t round = 0;; ++round) {
+    std::vector<MaskKinds> in(blocks.size(), MaskKinds{});
+    std::vector<bool> seen(blocks.size(), false), queued(blocks.size(), false);
+    in[0] = entry;
+    seen[0] = queued[0] = true;
+    std::vector<size_t> work{0};
+    bool again = false;
+    while (!work.empty() && !again) {
+      const size_t b = work.back();
+      work.pop_back();
+      queued[b] = false;
+      for (uint32_t r = 0; r < 128; ++r) {
+        if (number_at[b][r]) in[b][r] = kNum;
+      }
+      MaskKinds k = in[b];
+      std::array<bool, 128> written{};
+      for (size_t i = blocks[b].first; i <= blocks[b].last && !again; ++i) {
+        if (rd::decode(code, scan.starts[i], insn) != rd::DecodeStatus::Ok || !insn.info) return false;
+        const MaskKinds before = k;
+        const MaskStep st = mask_step(insn, wave64, k);
+        if (st.conflict) {
+          bool resolvable = !st.number_regs.empty() && st.number_regs[0] != UINT32_MAX;
+          for (const uint32_t d : st.number_regs) resolvable = resolvable && d < 128 && !written[d] && !number_at[b][d];
+          if (!resolvable) {
+            char where[16];
+            std::snprintf(where, sizeof where, "%x", scan.starts[i] * 4u);
+            t_mask_conflict = std::string(insn.info->name) + " at byte 0x" + where;
+            return false;
+          }
+          for (const uint32_t d : st.number_regs) number_at[b][d] = true;
+          again = true;  // from the start with it
+          break;
+        }
+        for (uint32_t r = 0; r < 128; ++r) written[r] = written[r] || k[r] != before[r];
+      }
+      if (again) break;
+      for (const uint32_t pc : blocks[b].succ) {
+        const auto it = index.find(pc);
+        if (it == index.end()) continue;
+        const size_t s = it->second;
+        bool changed = !seen[s];
+        seen[s] = true;
+        for (size_t r = 0; r < k.size(); ++r) {
+          const uint8_t x = number_at[s][r] ? kNum : static_cast<uint8_t>(in[s][r] | k[r]);
+          changed = changed || x != in[s][r];
+          in[s][r] = x;
+        }
+        if (changed && !queued[s]) {
+          queued[s] = true;
+          work.push_back(s);
+        }
       }
     }
-    for (const uint32_t pc : blocks[b].succ) {
-      const auto it = index.find(pc);
-      if (it == index.end()) continue;
-      const size_t s = it->second;
-      bool changed = !seen[s];
-      seen[s] = true;
-      for (size_t r = 0; r < k.size(); ++r) {
-        const uint8_t x = in[s][r] | k[r];
-        changed = changed || x != in[s][r];
-        in[s][r] = x;
-      }
-      if (changed && !queued[s]) {
-        queued[s] = true;
-        work.push_back(s);
-      }
-    }
+    if (again) continue;
+    for (size_t b = 0; b < blocks.size(); ++b) at[scan.starts[blocks[b].first]] = in[b];
+    return true;
   }
-  for (size_t b = 0; b < blocks.size(); ++b) at[scan.starts[blocks[b].first]] = in[b];
-  return true;
 }
 
 // Which SGPRs (and SCC, bit 128) may differ between lanes where each block starts, with lanes

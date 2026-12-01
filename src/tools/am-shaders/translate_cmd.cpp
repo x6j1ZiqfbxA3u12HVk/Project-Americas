@@ -766,6 +766,12 @@ std::string marker_of(std::span<const uint8_t> code) {
 }
 
 // A translation's content key: hex SHA-256 of profile, entry and source.
+// Whether a stored key (a .src file) is this source's: the service adds "-o3" (large programs)
+// or "-ours-o3" (our compiler) to the same key.
+bool same_source(const std::string& stored, const std::string& key) {
+  return stored == key || stored == key + "-o3" || stored == key + "-ours-o3";
+}
+
 std::string source_key(const shader::Translation& t) {
   const std::string text = t.profile + "\n" + t.entry + "\n" + t.hlsl;
   const auto h = sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
@@ -870,13 +876,31 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   // Pass 1, over the containers in parallel: what each wanted program needs. Programs already
   // compiled, or whose source was compiled before (by-source), are settled here; the rest become
   // jobs, one a distinct source (the markers sharing it get the same DXIL).
+  struct Where {
+    size_t file = 0, blob = 0, program = 0;
+  };
   struct Job {
     size_t file = 0, blob = 0, program = 0;  // where the program is, to translate it again
     size_t hlsl_size = 0;
     bool first = false;
     std::string key;
     std::vector<std::pair<std::string, shader::HwStage>> markers;
+    bool linked = false;  // a pixel program linked to a mesh program ("<ps>~<ms>"): where that is
+    Where mesh;
   };
+  // Linked pixel programs made before ("<ps>~<ms>.dxil", the runtime asks for them so): checked
+  // against today's translation too, linked as the service links them. Where their programs are.
+  std::vector<std::string> linked_names;
+  std::set<std::string> linked_need;
+  std::map<std::string, Where> linked_where;
+  for (const auto& f : fs::directory_iterator(out_dir, ec)) {
+    const std::string n = narrow(f.path().filename().wstring());
+    const size_t tilde = n.find('~');
+    if (tilde == std::string::npos || n.size() < 5 || n.compare(n.size() - 5, 5, ".dxil") != 0) continue;
+    linked_names.push_back(n.substr(0, n.size() - 5));
+    linked_need.insert(n.substr(0, tilde));
+    linked_need.insert(n.substr(tilde + 1, n.size() - 5 - tilde - 1));
+  }
   std::vector<Job> jobs;
   std::map<std::string, size_t> job_of_key;
   std::set<std::string> claimed;
@@ -909,6 +933,13 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
             const shader::NativeBlob& b = shader->shader.blobs[bi];
             for (size_t pi = 0; pi < b.programs.size(); ++pi) {
               const shader::NativeProgram& p = b.programs[pi];
+              if (!linked_need.empty() && (p.stage == shader::HwStage::Ps || p.stage == shader::HwStage::Ms)) {
+                const std::string m = marker_of(b.code(p));
+                if (linked_need.count(m)) {
+                  std::lock_guard<std::mutex> g(lock);
+                  linked_where.emplace(m, Where{i, bi, pi});
+                }
+              }
               if (p.stage != shader::HwStage::Vs && p.stage != shader::HwStage::Ps && p.stage != shader::HwStage::Cs) continue;
               const std::string marker = marker_of(b.code(p));
               if (!all && !runtime_file && !wanted.count(marker)) continue;
@@ -941,7 +972,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
                 in.close();
                 // Unchanged, or files from before content keys (adopted as they are on a
                 // refresh), or a program that no longer translates: kept.
-                if (!t.ok || was == key || was.empty()) {
+                if (!t.ok || same_source(was, key) || was.empty()) {
                   if (t.ok && was.empty()) {
                     std::ofstream(sidecar) << key;
                     if (!fs::exists(stored, ec)) fs::copy_file(out, stored, ec);
@@ -970,6 +1001,54 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           }
         }
       });
+  }
+  // The linked pixel programs: today's translation (linked to its mesh program) against the key
+  // their DXIL was made from; a changed one becomes a job of its own.
+  size_t linked_stale = 0;
+  {
+    std::atomic<size_t> at{0};
+    Workers linked(threads, [&] {
+      for (size_t k; (k = at.fetch_add(1)) < linked_names.size();) {
+        const std::string& name = linked_names[k];
+        const size_t tilde = name.find('~');
+        const auto own = linked_where.find(name.substr(0, tilde)), mesh = linked_where.find(name.substr(tilde + 1));
+        if (own == linked_where.end() || mesh == linked_where.end()) continue;  // (programs the game no longer has)
+        std::string error;
+        const auto ps = load(files[own->second.file], error);
+        const auto ms = load(files[mesh->second.file], error);
+        if (!ps || !ms) continue;
+        const shader::NativeBlob& b = ps->shader.blobs[own->second.blob];
+        const shader::NativeBlob& mb = ms->shader.blobs[mesh->second.blob];
+        shader::TranslateInput in = input_of(ps->bytes, b, b.programs[own->second.program]);
+        if (!shader::link_to_mesh(in, input_of(ms->bytes, mb, mb.programs[mesh->second.program]).outputs)) continue;
+        const shader::Translation t = shader::translate(in, shader::Binding::Runtime);
+        if (!t.ok) continue;
+        const std::string key = source_key(t);
+        std::string was;
+        std::ifstream(out_dir / widen(name + ".src")) >> was;
+        if (same_source(was, key)) {
+          ++skipped;
+          continue;
+        }
+        const fs::path stored = by_source / widen(key + ".dxil");
+        if (fs::exists(stored, ec)) {
+          fs::copy_file(stored, out_dir / widen(name + ".dxil"), fs::copy_options::overwrite_existing, ec);
+          std::ofstream(out_dir / widen(name + ".src")) << key;
+          ++reused;
+          continue;
+        }
+        std::lock_guard<std::mutex> g(lock);
+        Job j{own->second.file, own->second.blob, own->second.program, t.hlsl.size(), true, key, {{name, shader::HwStage::Ps}}};
+        j.linked = true;
+        j.mesh = mesh->second;
+        jobs.push_back(std::move(j));
+        ++linked_stale;
+      }
+    });
+  }
+  if (!linked_names.empty()) {
+    progress_line("precompile: %zu linked pixel programs looked at, %zu to compile again (made from an older translation)", linked_names.size(),
+                  linked_stale);
   }
   // Pass 2: the compiles, on every core: what the game waited for first, then the largest
   // sources first, so no long compile is left running alone at the end.
@@ -1007,8 +1086,17 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
             continue;
           }
           const shader::NativeBlob& b = shader->shader.blobs[j.blob];
-          const shader::Translation t =
-              shader::translate(input_of(shader->bytes, b, b.programs[j.program]), shader::Binding::Runtime);
+          shader::TranslateInput in = input_of(shader->bytes, b, b.programs[j.program]);
+          if (j.linked) {  // its inputs as its mesh program writes them
+            const auto ms = load(files[j.mesh.file], error);
+            if (!ms) {
+              progress.end(item, core::Progress::kFailed, "its mesh program's container could not be read: " + error);
+              continue;
+            }
+            const shader::NativeBlob& mb = ms->shader.blobs[j.mesh.blob];
+            shader::link_to_mesh(in, input_of(ms->bytes, mb, mb.programs[j.mesh.program]).outputs);
+          }
+          const shader::Translation t = shader::translate(in, shader::Binding::Runtime);
           const auto t0 = std::chrono::steady_clock::now();
           const host::CompileResult c = host::compile_hlsl(t.hlsl, t.entry, t.profile);
           const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1443,7 +1531,51 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
         if (stale_set.insert(m).second) stale.push_back(m);
         ++found;
       }
-      say("serve: %zu of %zu compiled programs come from an older translation: compiled again when idle\n", found, made.size());
+      // Linked pixel programs ("<ps>~<ms>.dxil", made as compile_one makes them: inputs laid out
+      // as the mesh program writes them). They were never looked at: after a translator change
+      // they kept the old translation (27 kept isHelperLane, and two crashed AMD's compiler).
+      size_t linked = 0, linked_found = 0;
+      {
+        std::error_code e;
+        std::vector<std::string> names;
+        for (const auto& f : fs::directory_iterator(out_dir, e)) {
+          const std::string n = narrow(f.path().filename().wstring());
+          if (n.size() > 5 && n.compare(n.size() - 5, 5, ".dxil") == 0 && n.find('~') != std::string::npos) names.push_back(n.substr(0, n.size() - 5));
+        }
+        for (const std::string& m : names) {
+          std::string stored;
+          std::ifstream(out_dir / widen(m + ".src")) >> stored;
+          const auto [own, mesh] = linked_parts(m);
+          Location at, mesh_at;
+          fs::path file, mesh_file;
+          {
+            std::lock_guard<std::mutex> g(lock);
+            const auto it = where.find(own), mit = where.find(mesh);
+            if (it == where.end() || mit == where.end()) continue;
+            at = it->second;
+            mesh_at = mit->second;
+            file = files[at.file];
+            mesh_file = files[mesh_at.file];
+          }
+          ++linked;
+          std::string error;
+          const auto shader = load(file, error);
+          const auto mesh_shader = load(mesh_file, error);
+          if (!shader || !mesh_shader) continue;
+          const shader::NativeBlob& b = shader->shader.blobs[at.blob];
+          const shader::NativeBlob& mb = mesh_shader->shader.blobs[mesh_at.blob];
+          shader::TranslateInput in = input_of(shader->bytes, b, b.programs[at.program]);
+          if (!shader::link_to_mesh(in, input_of(mesh_shader->bytes, mb, mb.programs[mesh_at.program]).outputs)) continue;
+          const shader::Translation t = service_translation(in, service_ours());
+          if (!t.ok || (!stored.empty() && service_key(t, service_ours()) == stored)) continue;
+          std::lock_guard<std::mutex> g(lock);
+          if (stale_set.insert(m).second) stale.push_back(m);
+          ++linked_found;
+        }
+      }
+      found += linked_found;
+      say("serve: %zu of %zu linked pixel programs come from an older translation (or kept no key)\n", linked_found, linked);
+      say("serve: %zu of %zu compiled programs come from an older translation: compiled again when idle\n", found, made.size() + linked);
       std::fflush(stdout);
     }).detach();
   }

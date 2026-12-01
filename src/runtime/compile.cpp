@@ -72,7 +72,9 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   // 1. Shaders: what the game's pipelines use (with `all`, every program).
   progress.set_phase(std::string("step 1 of 3: shaders (console programs translated to HLSL, then DXIL) for ") +
                      (mode == "all" ? "every program" : "the programs the game's pipelines use"));
-  tools::precompile(pack, runtime, dxil, mode == "all");
+  // `refresh`: every program translated again and checked against the key its DXIL was made from
+  // (a translator change makes only the programs it changes stale; seconds on every core).
+  tools::precompile(pack, runtime, dxil, mode == "all", {}, true);
   progress.write_failures(failures_file);
   progress.dashboard(true);
   // 2. Compute pipelines: those runs waited for, then those they dispatched (`all`: then the rest).
