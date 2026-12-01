@@ -563,8 +563,29 @@ void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]) 
     for (int k = 1; k < 8; ++k) b.RenderTarget[k] = b.RenderTarget[0];
     b.IndependentBlendEnable = TRUE;
   }
+  // An integer target does not blend: the hardware writes its values as they are, whatever the
+  // blend state says (the console's titles leave blending on for them), while D3D12 refuses a
+  // pipeline that blends into one (E_INVALIDARG, debug message 676).
+  const auto integer = [](DXGI_FORMAT f) {
+    switch (f) {
+      case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32B32_UINT:
+      case DXGI_FORMAT_R32G32B32_SINT: case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+      case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: case DXGI_FORMAT_R10G10B10A2_UINT:
+      case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16_UINT:
+      case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R8G8_UINT:
+      case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8_UINT:
+      case DXGI_FORMAT_R8_SINT:
+        return true;
+      default:
+        return false;
+    }
+  };
   for (int k = 0; k < 8; ++k) {
     D3D12_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[k];
+    if (t.BlendEnable && static_cast<UINT>(k) < targets && integer(formats[k])) {
+      t.BlendEnable = FALSE;
+      plain(t);
+    }
     if (!t.BlendEnable && uses_dual(t)) plain(t);
     if (k > 0 && t.BlendEnable) own_source(t);
   }

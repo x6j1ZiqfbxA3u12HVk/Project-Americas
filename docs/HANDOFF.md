@@ -297,6 +297,20 @@ proposal unless marked done here. Strike items off here as they land.
     alone): mesh 14da/b2fc, 53cf/07c6, 53cf/081b, 5d05/246b, 60f3/185d, 6f86/9299, 6f86/e087,
     c031/9299, c031/e087, d57b/43f3, d57b/a219 (all `<ps>~<ms>` linked), graphics 6aac/8aef;
     **3 refused** (E_INVALIDARG): graphics 5e1f/bdf2, acf0/b741, mesh f031/310f (not looked at).
+  - **Latest (2026-12-01 ~23:30, the user: "fix all the crashes, whatever it takes"):** the 3
+    refusals were blending on integer targets (R32G32_UINT, R8_UINT): fixed in `legal_blend`
+    (not yet confirmed by a compile). Our HLSL compiler now takes overloads (am_f4 & co.).
+    The 11 mesh crashers all have pixel programs with GetAttributeAtVertex/SV_Barycentrics,
+    but that is not the trigger. Shrinking 9299~c031 (scratchpad `shrink_crash.py`, then
+    `features.py`, oracle `am_tests d3d12x_mesh_pipeline_from_files`): the crash needs ALL of
+    **QuadReadAcross\* (our s_wqm), EXEC started from SV_Coverage, and the am_sload4 scalar
+    loads**; removing any one builds. Not the cause: DXC -O0..-O3, our goto form, the spin
+    guards, the deep return, GetAttributeAtVertex, discard, ballots. Simplifying only the entry
+    s_wqm, or only the later ones (s_wqm of the live mask after discards), still crashes.
+    **Next ideas:** start EXEC as all lanes (helpers live, as the reference does; D3D drops
+    helper writes) so s_wqm needs no quad reads on the entry mask; or compute wqm without
+    QuadReadAcross (quad ballot); test each on the shrunk repro, then on all 11; graphics
+    6aac/8aef (no GetAttributeAtVertex) separately.
   - **c031/9299~c031, tried and ruled out:** the pixel program (lanes form, 1.2 MiB of HLSL,
     nesting 38) has **no loops**; spin guards as one exit (EXEC cleared + `break`, the
     reference's way) and removing its one deep early `AM_END(); return;` both still crash at the

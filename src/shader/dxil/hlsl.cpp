@@ -496,8 +496,8 @@ class Compiler {
   void run(std::string_view entry, std::string_view profile) {
     top_level();
     const auto it = fns_.find(syms_.id(entry));
-    if (it == fns_.end()) throw Failure{"no entry function " + std::string(entry)};
-    compile_entry(*it->second, profile);
+    if (it == fns_.end() || it->second.empty()) throw Failure{"no entry function " + std::string(entry)};
+    compile_entry(*it->second.back(), profile);
   }
 
  private:
@@ -897,7 +897,8 @@ class Compiler {
   // ---- top level ----
   std::vector<StructDef> structs_;
   std::unordered_map<uint32_t, uint32_t> structs_by_name_;
-  std::unordered_map<uint32_t, std::unique_ptr<Fn>> fns_;
+  // Functions by name; overloads (am_f4(float), am_f4(float2), ...) each a declaration.
+  std::unordered_map<uint32_t, std::vector<std::unique_ptr<Fn>>> fns_;
   std::unordered_map<uint32_t, Global> globals_;
   std::vector<CBuffer> cbuffers_;
 
@@ -1104,7 +1105,7 @@ class Compiler {
     if (!is_p(p_lbrace)) fail("a function declaration without a body");
     f->body = pos_ + 1;
     skip_group();
-    fns_[name] = std::move(f);
+    fns_[name].push_back(std::move(f));
   }
 
   // Local arrays a function indexes by a value (they live in memory).
@@ -2286,12 +2287,52 @@ class Compiler {
   Ex call(uint32_t name) {
     expect(p_lparen);
     const auto f = fns_.find(name);
-    if (f != fns_.end()) return rv(inline_call(*f->second));
+    if (f != fns_.end() && !f->second.empty()) {
+      std::vector<Ex> args = exprs_until_paren();
+      Fn& chosen = overload(f->second, args);  // (before the arguments move: the order of evaluation is not fixed)
+      return rv(inline_call(chosen, std::move(args)));
+    }
     return rv(intrinsic(syms_.name(name)));
   }
 
-  RV inline_call(Fn& f) {
-    std::vector<Ex> args = exprs_until_paren();
+  // The declaration a call takes: the one whose parameters the arguments fit best (as HLSL picks:
+  // the same type first, then the same component count, then any that takes them).
+  Fn& overload(std::vector<std::unique_ptr<Fn>>& fs, const std::vector<Ex>& args) {
+    if (fs.size() == 1) return *fs[0];
+    Fn* best = nullptr;
+    int best_score = -1;
+    for (const auto& f : fs) {
+      if (args.size() > f->params.size()) continue;
+      bool fits = true;
+      for (size_t k = args.size(); k < f->params.size(); ++k) fits = fits && f->params[k].def_begin != f->params[k].def_end;
+      if (!fits) continue;
+      int score = 0;
+      for (size_t k = 0; k < args.size(); ++k) {
+        const Ty& a = args[k].is_lv ? args[k].lv.t : args[k].rv.t;
+        const Ty& want = f->params[k].t;
+        if (a == want) score += 3;
+        else if (a.n == want.n && !a.arr && !want.arr) score += 2;
+        else if (a.n == 1 || want.n == 1) score += 0;  // a scalar spread, or a vector's first
+        else if (a.n > want.n) score += 1;              // narrowed (HLSL truncates)
+        else fits = false;                              // widened: not possible
+      }
+      if (fits && score > best_score) {
+        best = f.get();
+        best_score = score;
+      }
+    }
+    if (!best) {
+      std::string types;
+      for (const Ex& a : args) {
+        const Ty& t = a.is_lv ? a.lv.t : a.rv.t;
+        types += (types.empty() ? "" : ", ") + std::to_string(static_cast<int>(t.b)) + "x" + std::to_string(t.n) + (t.arr ? "[]" : "");
+      }
+      fail("no declaration of " + syms_.name(fs[0]->name) + " takes these arguments (" + types + ")");
+    }
+    return *best;
+  }
+
+  RV inline_call(Fn& f, std::vector<Ex> args) {
     if (args.size() > f.params.size()) fail("too many arguments to " + syms_.name(f.name));
     // Arguments are values (in) or places (out, inout); defaults are evaluated in the caller.
     std::vector<RV> in(f.params.size());
