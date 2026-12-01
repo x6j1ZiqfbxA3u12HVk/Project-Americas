@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~07:15 (the user asked for work through the night, across sessions).*
+*As of 2026-12-01 ~07:55 (the user asked for work through the night, across sessions).*
 
 **Where the game is:** boots, menus by script, the world loads and runs without losing the GPU
 (64-bit image atomics, helper lanes and 32-bit cmpswaps fixed earlier tonight; old DXIL of those
@@ -172,44 +172,50 @@ still missing** (HDR target mostly 0, a lit horizon strip and some magenta garba
   copied every frame: that brought the sky/fog back.
 * Diagnostics: views of depth textures, T#s and copies into depth memory, the depth state of
   pipelines drawing into a 16-bit depth with stencil (each distinct one once).
-* Not committed yet (built and tested, in the working tree): depth **twins**
-  (`host_depth_twin`), the **plane pass** (list.cpp `record_plane_pass`: twin to depth plane,
-  depth = code x 0x37800080, run when a twinned depth is bound), title T#s of a depth plane bound
-  to the twin (bindings `add_from_descriptor`), XG `GetResourceLayout` with both planes, a
-  registry of GPU-written textures by address (`gpu_texture_at`, `gpu_texture_covering`), and
-  more diagnostics (texture UAVs, root views and T#s into depth memory). Commit them together
-  once the lighting test below is done.
+* Depth **twins** (`host_depth_twin`) and the **plane pass** (list.cpp `record_plane_pass`: twin
+  to depth plane, depth = code x 0x37800080, when a twinned depth is bound as a target); XG
+  `GetResourceLayout` with both planes; a registry of GPU-written textures by address
+  (`gpu_texture_at`, `gpu_texture_covering`); diagnostics (texture UAVs, root views, T#s and
+  copies into depth memory, views made before a depth texture; the indirect trace names draws
+  that drew).
 
-**The lighting, what is known.** The light passes draw into HDR `f10` with depth-stencil
-**`#cb10`-like D16S8 (format 118, 2560x1440, flags 0x6 = depth + unordered access, at
-0x104eaa0000)** with depth test **equal**, depth writes off, stencil off (the only depth state
-any pipeline into it has). The reference: the tiled lighting writes each pixel's **material
-class into that texture's depth plane** (and masks into its stencil plane) through unordered
-access views, then draws one rectangle per class at depth class x 0x37800080 with test equal; it
-keeps colour twins (R16 depth plane, R8 stencil plane) for depth textures with unordered access
-and draws the twin into the plane before use. The classes come from the **main depth's stencil
-plane** (material class in its low bits, 0x08 "inside a room").
-**Not found yet: what writes 118's planes in our runs.** Ruled out with logs (runs 0600-0707):
-no `CreateUnorderedAccessView`/slot-71 view, no title-built T#, no T# made before it was placed,
-no resource placed over its memory, no copy, no clear, no draw writing depth into it, no root
-view into it, no compute dispatch skipped (only the ray-tracing structure builder). Caveat: the
-depth-view log (`note_depth_view`) stops after 256 entries, which the shadow maps fill; run
-1201-0712 ('texture-uavs') logs every texture UAV's size and format to settle it.
+**The lighting, where it stands (runs 1201-0717..0747).** The tiled lighting (reference and
+our logs agree): (1) G-buffer passes write each pixel's material class into the main depth's
+stencil plane; (2) compute passes classify 8x8/64x64 tiles; they write the class of each pixel
+into the depth plane of a 2560x1440 D16S8 (format 118, flags 0x6) through **R16 UAVs** (view
+format 56; R8 view 62 for its stencil plane) and per-tile class bitmasks into small textures;
+(3) per class, an ExecuteIndirect draws one rectangle per tile with z = class x 0x37800080 and
+depth test "equal" (depth writes off, stencil off; blend 0xe1010101 = additive ONE/ONE or off).
+* **Fixed (5475a16):** those R16 UAVs bind the D16S8's colour twin, and the plane pass draws it
+  into the depth plane: the plane now holds the classes (`target-39-...-f118.bmp` in run 0717
+  shows the scene).
+* **Still dark:** the light passes add nothing. Ruled out: the depth test (diagnostic
+  `AMERICAS_D16S8_ALWAYS=1` makes "equal" into "always": still nothing), the pixel shader's
+  output path (a variant of light PS `630380d5...` returning constant magenta drew nothing; the
+  variant is restored). Pipeline stats (run 0721, list 102): 55,681 primitives into the clipper,
+  5,222 out. **The rectangles collapse in the vertex shader:** VS `7c7580d5...` (272 dwords)
+  reads a per-tile class bitmask with `image_load` (T# from the table at s[14:15]), ANDs it with
+  the pass's class bit and drops the vertex when 0, then sets z = class x 0x37800080.
 
 **Next steps, in order:**
-1. Read run 0712's `texture UAV #` lines for a 2560x1440 view of format 118/119/120 or R16/R8.
-   If one exists: make the UAV bind the twin (views.cpp `create_uav`: host = `host_depth_twin`),
-   and a stencil twin (R8) for 120/R8 views, copied into the stencil plane through a buffer; run
-   with `AMERICAS_DUMP_TARGETS=1` and look at the HDR target. If none: read the classification
-   program that runs before the light passes (pipelines `ee9350fd1c9c0314` 40x23 and
-   `6718c2808a278220`/`991b408ca66efc27` 320x180 in run 0629's frame; markers via
-   `cache\shaders\runtime\<blocks>.cpipe`) for where its image store's T# comes from.
-2. The magenta garbage at the bottom of the HDR target, and the spiky meshes.
-3. Mesh program `c03180d5a211ff03` "not made" (compiler crash list likely stale: retry), mesh
+1. **The per-tile class bitmask the light VS reads is likely zero.** Find which texture it is (the
+   VS's T# at s[14:15]: `AMERICAS_WATCH_PROGRAM` does compute only; read the VS HLSL
+   `am-shaders translate 7c7580d56435fe03f7ff7d411d3680d56e9dfe031db629ec` and the classification
+   computes before it: pipelines `a22f51ef7b5ca651` (160x90), `a1f902702bb7483a` (20x12),
+   `7e05a65f1a0f2b85` (40x23); their image stores and atomics, e.g. `image_atomic_or` on a small
+   R32_UINT texture). Check that those writes reach the texture the VS reads (UAV of a texture
+   made from title memory instead of a GPU-written one? a 64-bit/32-bit atomic width? a twin?).
+   The texture UAV log (`texture UAV #`) lists the small tile textures (160x90 format 16/41/42,
+   20x12 format 2, 40x23x32 format 34).
+2. The main depth (format 19, flags 0x1800006) also gets a UAV (view format 41, R32_FLOAT): a
+   compute writes its depth plane. Not twinned yet (it is drawn into too: the plane pass would
+   draw an older twin over fresh depth); needs "written since" tracking, as the reference does.
+3. The magenta garbage at the bottom of the HDR target, the spiky meshes.
+4. Mesh program `c03180d5a211ff03` "not made" (compiler crash list likely stale: retry), mesh
    dispatches over 65,535 groups, the lazy copies' GPU write-back, speed (see the research).
-4. **The lanes form's pixel shaders may have the helper-lane loop too** (`am_first_on`): ~11,400
+5. **The lanes form's pixel shaders may have the helper-lane loop too** (`am_first_on`): ~11,400
    recompiles: ask the user first.
-5. **User rule (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4, no ReBAR).
+6. **User rule (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4, no ReBAR).
 
 **Research done, not acted on yet (2026-12-01; read the report before starting its work).**
 Three reports, each ranked, each with files/functions, gain and risk. Each item is still a

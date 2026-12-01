@@ -2558,7 +2558,9 @@ void report_indirect() {
     const bool empty = kind == 'M' ? w[0] == 0 : kind == 'C' ? (w[0] == 0 || w[1] == 0 || w[2] == 0) : (w[0] == 0 || w[1] == 0);
     if (w[12] != 0 && empty) {
       ++y.empty;
-      ++zero_names["(empty first record) " + name.substr(0, 40)];
+      ++zero_names["(empty first record) " + name.substr(0, 90)];
+    } else if (w[12] != 0 && kind == 'D') {
+      ++zero_names["(drawing: " + std::to_string(w[0]) + " vertices x " + std::to_string(w[1]) + ") " + name.substr(0, 90)];
     }
     if (w[12] == 0) {
       ++y.zero;
@@ -2576,7 +2578,7 @@ void report_indirect() {
   std::vector<std::pair<uint64_t, std::string>> top;
   for (const auto& [name, n] : zero_names) top.emplace_back(n, name);
   std::sort(top.rbegin(), top.rend());
-  for (size_t k = 0; k < top.size() && k < 6; ++k) logf("gpu:   count 0 %llu times: %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
+  for (size_t k = 0; k < top.size() && k < 16; ++k) logf("gpu:   count 0 %llu times: %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
 }
 
 // Copies the call's first record (up to 48 bytes) and its count into the next slot; the slot's

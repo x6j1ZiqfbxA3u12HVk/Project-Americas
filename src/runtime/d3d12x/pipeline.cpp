@@ -591,7 +591,10 @@ std::string describe_depth_state(const void* object) {
                 d.FrontFace.StencilFunc, d.BackFace.StencilFailOp, d.BackFace.StencilDepthFailOp, d.BackFace.StencilPassOp,
                 d.BackFace.StencilFunc, c.has_depth_desc ? " (derived description)" : "", c.depth_control, c.stencil_control,
                 c.stencil_masks);
-  return text;
+  char more[160];
+  std::snprintf(more, sizeof more, "; CB_TARGET_MASK 0x%08x, CB_BLEND0 0x%08x, CB_BLEND1 0x%08x%s", c.target_mask, c.blend[0], c.blend[1],
+                c.has_blend_desc ? " (derived blend)" : "");
+  return std::string(text) + more;
 }
 
 // A stream pipeline's host pipeline from its kept description (p->stream->lock held). A shader
@@ -1109,7 +1112,12 @@ D3D12_DEPTH_STENCIL_DESC depth_stencil_of(const ConsolePipeline& c, DXGI_FORMAT 
   if (depth == DXGI_FORMAT_UNKNOWN || off) return d;
   if (c.has_depth_desc) return c.depth_desc;
   if (!c.has_depth_regs) return d;
-  return console_depth_stencil(c.depth_control, c.stencil_control, c.stencil_masks);
+  D3D12_DEPTH_STENCIL_DESC r = console_depth_stencil(c.depth_control, c.stencil_control, c.stencil_masks);
+  // AMERICAS_D16S8_ALWAYS=1 (diagnosis): passes into the console's 16-bit depth with stencil
+  // (24-bit here) that test "equal" test "always" (is the light passes' depth test what stops them).
+  static const bool always = GetEnvironmentVariableA("AMERICAS_D16S8_ALWAYS", nullptr, 0) != 0;
+  if (always && depth == DXGI_FORMAT_D24_UNORM_S8_UINT && r.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL) r.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+  return r;
 }
 
 }  // namespace
