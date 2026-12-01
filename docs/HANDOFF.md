@@ -151,199 +151,92 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~19:05 (the user asked for work through the night and day, across sessions).*
+*As of 2026-12-01 ~23:45. Last commit fc58025. Nothing running; shader service stopped.*
 
-**Where the game is:** boots, menus by script, the world loads and runs without losing the GPU
-(64-bit image atomics, helper lanes and 32-bit cmpswaps fixed earlier tonight; old DXIL of those
-recompiles in `cache\shaders\bench\{atomic64,helper-lanes,cmpswap32}-before`). The G-buffer and
-shadow maps draw. **The presented image now shows the sky and fog** (grey-blue, a horizon band;
-run 1201-0616, `target-80-2560x1440-f24.bmp`) instead of black, but the **world's lighting is
-still missing** (HDR target mostly 0, a lit horizon strip and some magenta garbage at the bottom).
+### Where the game is
+Boots, menus by script, the world loads and **runs without losing the GPU** (fixed today: 64-bit
+image atomics, helper lanes in masks-form pixel programs, 32-bit cmpswap width). The G-buffer and
+shadow maps draw, but **the screen is dark**: the HDR lighting target stays almost black (see
+"The dark world" below). Video memory runs full in the world (~13-14 GiB; textures dropped).
 
-**Done tonight (committed 520e5b6 and before):**
-* **Depth with stencil as two planes** (layout.cpp `texture_layout`): the depth plane (4 bytes,
-  formats 19-22 and 44-47; 2 bytes, 118-120), then the 8-bit stencil plane, each its own
-  subresources (SDK texture-layout page: DEPTH and STENCIL planes). Test in
-  `d3d12x_texture_layouts`.
-* Copies take each subresource's element size; texel copies read a depth texture's plane through
-  a shader view (`depth_plane_view`, kinds 6-9; 1- and 2-byte elements written masked);
-  **CopyTextureRegion between two GPU-written textures runs host to host through a buffer**
-  (`gpu_copy_host_region`). The main depth's depth plane (format 19) into an R32 texture is now
-  copied every frame: that brought the sky/fog back.
-* Diagnostics: views of depth textures, T#s and copies into depth memory, the depth state of
-  pipelines drawing into a 16-bit depth with stencil (each distinct one once).
-* Depth **twins** (`host_depth_twin`) and the **plane pass** (list.cpp `record_plane_pass`: twin
-  to depth plane, depth = code x 0x37800080, when a twinned depth is bound as a target); XG
-  `GetResourceLayout` with both planes; a registry of GPU-written textures by address
-  (`gpu_texture_at`, `gpu_texture_covering`); diagnostics (texture UAVs, root views, T#s and
-  copies into depth memory, views made before a depth texture; the indirect trace names draws
-  that drew).
+### What the user asked for, in order (open)
+1. **Fix every compile failure ("whatever it takes")** - in progress, see "Compile failures".
+2. Then **the black/dark screen** (lighting).
+3. Merge the shader service (`am-shaders serve`, the window every game run opens) into the same
+   compile code as `americas --compile` ("one compiler for everything").
+4. Video memory: count the ~8 GiB of resources not yet counted live (gpu_memory.cpp windows and
+   lazy-pool copies, device.cpp, list.cpp), then free what should not stay.
+5. Rule from the user: **build for this PC first** (i7-7700K, RX 9060 XT RDNA4, 16 GB, no ReBAR):
+   use its features for speed, fallbacks for other hardware later.
 
-**The lighting, where it stands (runs 1201-1752..1847).**
-* **Fixed this evening:** a T# the title builds for a GPU-written texture before the GPU's first
-  write to it now makes and binds that texture (it was made from title memory and kept: the
-  lighting's R9G9B9E5 views of its R32_UINT results read zeros at every size); 1D GPU textures are
-  2D textures of one row on the host (shaders use 2D T#s; the 4096x1 and 16x1 tables read zeros).
-  After both, no texture is made from title memory over a GPU texture any more (log line
-  "a texture from title memory over GPU texture" is the check), the light target went from ~10% to
-  ~42% non-black and its peaks from 0.007 to ~1.0, and the tone-mapped 2560x1440 targets show
-  depth/fog structure instead of a flat grey.
-* **What the light passes do (settled with probes):** per material class two pipelines
-  (variant 1 and 2) draw all 240 tiles; the VS keeps a tile when its class bit is set in the
-  20x12 R32_UINT mask and the R8 mask's bit `(s23 >> 4) & 31` is clear. The R8 mask is 1 in every
-  tile and 3 in some: variant 2 lights those tiles (variant-2 PS probes ran on world pixels with
-  the right class depth). So the passes and masks work. The compute light passes
-  (`2de780d5...`, `be0880d5...`) get 0 groups because no tile has class 6 in this scene.
-* **Open: the world is still very dark.** The variant-2 light PS of class 7 output exactly 0 on
-  sampled top-of-screen pixels, where its 8 G-buffer/depth loads all read 0 (sky?); a sample at
-  (960,760) also read 0 from every G-buffer texture and depth 0 while the class plane said 7
-  there. Those samples were taken BEFORE the two fixes above; redo them now. Its scale `s[11]`
-  (first dwords of a buffer at table+672) is 1.0, not the cause.
-* **The final 4K image works in late frames** (run 1922, ring probe): the upscale
-  (`5c2f80d5...`, bicubic, its constants 2560/1440) samples the tone-mapped R10G10B10A2 target
-  (about 0.19) and its 4K output is 98% non-black, a flat fog grey. Its zero reads seen earlier
-  came from the first frames (loading), see the probe caveat. The scene inside the fog is too
-  dark: the light target averages ~0.0004 (peaks 0.02-0.04) in world frames.
-* **Probe caveat (important):** probes that keep the first N invocations (a counter that stops)
-  record the loading frames, not the world. Use a ring (`slot = base + (n & 15)`) so the report
-  shows the latest frames. The light-shader conclusions above taken with first-N probes (class 7
-  variant 2 "outputs exactly 0", the top-row G-buffer zeros) may be from early frames too; the
-  later lower-screen probe read real G-buffer values. Redo them with rings.
-* **Samplers (fixed):** S#s whose host samplers are identical share one heap slot (the heap holds
-  2,048; one slot per distinct S# words could fill it, after which new S#s were never added and
-  their samples read 0). A full heap is logged.
-* **The reference repos (ref/):** `VIctory-7900XTX-main` and its siblings (Rust) reach the game
-  world; `VICL-main` (C++, added 2026-12-01) reaches the main menu only (its docs, 2026-12-01),
-  so it has nothing yet for the world, lighting or post-processing.
-* **The user's direction (2026-12-01 evening):** short runs only; stop a run as soon as the
-  screenshots answer the question.
-* Shadow maps, castable textures, depth T#s: as in the commits of the day (see git log).
+### The compile (`scripts\prebuild.ps1` = `americas --compile [all]`), built today
+* Supervisor + worker process (runtime/compile.cpp). Shaders, compute, graphics and mesh pipelines
+  run **together** (core/compile_state): a pipeline is built as soon as its programs are compiled;
+  one slot pool (a hardware thread each) for DXC and AMD's driver; a free slot goes to the item
+  the game asked for first (`cache\d3d12\requests.txt`, written by runs from today on via
+  `note_request`; empty until the next game run).
+* Step 1 re-translates every wanted program and every linked `<ps>~<ms>` one and compiles only
+  what changed (keys in `.src`; `same_source` accepts the service's `-o3` suffixes).
+* Dashboard (core/progress): per kind done/total, new, built before, failed, time left; rows cut
+  to the window width; "now", "last", failures. Every failure with its reason in
+  `logs\compile-failures.txt`. Logs: `logs\compile.log`, `logs\compile-supervisor.log`.
+* After a **caught AMD compiler crash the worker exits (code 4)** and the supervisor starts a new
+  one: the driver keeps its locks after a crash and every later compile hung (that was the "hang").
+* Skip lists: `cache\d3d12\compiler-crashes.txt` (exact pipeline hash, retried when the DXIL
+  changes; backup of the old list `compiler-crashes.txt.bak-1201-2215`), `prebuild-skip.txt`
+  (names + time, retried when its programs change).
+* `run-game.ps1` may run beside a compile (only another game run blocks it).
+* Deleted today (user's request): 35,667 unreferenced files (5.9 GiB) in `dxil\by-source`.
+  AMD's `%LOCALAPPDATA%\AMD\DxcCache` (5.9 GB) is the driver's; left alone.
 
-**New diagnostics this evening:** `AMERICAS_WATCH_TEXTURE=<hex | WxHfF>` (with the debug
-buffer): a GPU texture's first texels after every command; changes are told per list, but lists
-run in parts that interleave, so the named command is only a hint. `AMERICAS_WATCH_TSHARP=WxHfF`:
-how T#s of that size and format are bound. Skipped draws name their pipeline once
-("draws skipped"). Script captures of 10-bit images are saved too. Probe pattern: a slot counter
-`am_atomic(2u, 0xFF00003FFFC0, 1u, 0u)` and a position filter; scripts in the session scratchpad.
+### Compile failures: 15 pipelines (32 with state variants) at the last full compile
+* **3 refused by D3D12** (graphics 5e1f/bdf2, acf0/b741, mesh f031/310f): blending enabled on
+  integer targets. **Fixed in `legal_blend` (fc58025), not yet confirmed by a compile.**
+* **12 genuine AMD compiler crashes** (each crashed again alone): mesh 14da/b2fc, 53cf/07c6,
+  53cf/081b, 5d05/246b, 60f3/185d, 6f86/9299, 6f86/e087, c031/9299, c031/e087, d57b/43f3,
+  d57b/a219 (all with linked pixel programs `<ps>~<ms>`), and graphics 6aac/8aef.
+* **What the mesh crashes need** (shrunk repro of 9299~c031, 6,672 statements -> 30): all of
+  (1) our `s_wqm` translation `x | QuadReadAcrossX/Y/Diagonal(x)`, (2) EXEC started from
+  `SV_Coverage` (`s[126] = 0u - uint(am_in.am_cov != 0u)`), (3) the `am_sload4` scalar loads.
+  Remove any one and it builds. **Not the cause** (each tried): DXC -O0..-O3, our own goto-form
+  DXIL, spin-guard `return`s (a one-exit guard like the reference's was tried), the deep early
+  `AM_END(); return;`, GetAttributeAtVertex (every crashing pixel program uses it, but removing
+  it does not help), discard, ballots, outputs. Simplifying only the entry `s_wqm` (to all ones)
+  or only the later ones (s_wqm of the live mask after discards, `s[64] &= ~exec`) still crashes.
+* **Next ideas, in order:** (a) start EXEC with every lane on (helper lanes live, as the
+  reference counts them; D3D drops helper lanes' writes and exports), so `s_wqm` of the entry
+  mask is the identity; (b) compute whole-quad masks without QuadReadAcross (e.g. from a ballot
+  of the quad's lanes); (c) look at what the scalar loads do there (am_sload4 = raw loads through
+  `ResourceDescriptorHeap`). Test each on the repro first, then on all 11, then graphics
+  6aac/8aef separately (its pixel program 8aef has no GetAttributeAtVertex).
+* **Repro and tools:** `C:\Project Americas\research\amd-crashes\1201-shrink\` (min9299.hlsl,
+  the c031 mesh DXIL, shrink_crash.py, features.py, cutline.py). One pipeline against AMD's real
+  driver: set `AM_PIPELINE_MS=<ms.dxil>`, `AM_PIPELINE_PS=<ps.dxil>`, run
+  `am_tests.exe d3d12x_mesh_pipeline_from_files` (CRASH / ok, ~3-10 s; `AMERICAS_D3D12_DEBUG=1`
+  gives D3D12's message for refusals). Linked HLSL: `am-shaders translate <ps48>~<ms48> --raw <dir>`.
+  DXC: `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe -E main -T ps_6_6
+  -HV 2021 -O3`. One item through the real compile path with the debug layer:
+  `AMERICAS_COMPILE_WORKER=1 AMERICAS_COMPILE_ONE="mesh <ms16> / <ps16>" AMERICAS_D3D12_DEBUG=1
+  americas.exe --compile` (overwrites logs\compile.log).
+* The research report `docs\research\amd-compiler-crashes.md` has the earlier analysis (causes A
+  and B are fixed: mask_kinds now resolves "number read" conflicts, 1,213 -> 429 masks-form
+  programs; linked programs are rechecked).
 
-* **Pipelines at the world's start (fixed in part, c52dda0):** the world asks for ~1,000 new
-  pipelines at once; they were made on 2 fixed threads each (graphics/mesh and compute), so
-  4,000-6,000 mesh draws and ~600 draws were skipped while they queued, and the dumped world
-  frame (about 30 frames in) was missing geometry. The makers now use every CPU thread (below
-  normal priority). Also run `scripts\prebuild.ps1` after runs that noted new
-  pipelines ("for the next prebuild"): the library then has them from the first frame. Judge a
-  world frame only once "skipped so far" stops growing.
-* **Texture uploads (measured, not changed yet):** the GPU already detiles textures from title
-  memory it reads directly (`gpu_uploads_on`); per 5 s about 300 MB are new textures, 200-800 MB
-  are marked by GPU writes or page mappings (streaming), 150-250 MB by the CPU's checksum "live
-  check". Ideas: DirectStorage requests write straight into the destination texture (the
-  destination is known at the request), and fewer checksum rounds. Measure the CPU cost first
-  (`AMERICAS_SAMPLE=10`).
+### The dark world (after the compile work)
+Full-frame target dumps (`AMERICAS_DUMP_TARGETS=1`, now every target, no limits;
+`AMERICAS_TRACE_FRAMES=<frame>` adds a later frame): G-buffer full, shadow maps full, HDR light
+target nearly black, everything after it dark. Earlier notes: textures that were not made read
+as black (video memory full), the light passes draw (masks checked), use ring probes (not
+first-N) when probing shaders. Check the lighting pass's inputs that were not made.
 
-**Next steps, in order:**
-1. **The dark world:** the light target averages ~0.0004. With ring probes, in one run: the
-   variant-2 light PS's inputs and outputs at world pixels, its light-loop terms, and the fog
-   pass's inputs (is the fog too dense, or the light too weak?).
-2. Check the screenshots reach the world frames (the script's captures end before them in short
-   runs: extend the script or capture later).
-3. The main depth (format 19, flags 0x1800006) also gets a UAV (view format 41, R32_FLOAT): a
-   compute writes its depth plane. Not twinned yet; needs "written since" tracking.
-4. The magenta garbage at the bottom of the HDR target, the spiky meshes.
-5. Mesh program `c03180d5a211ff03` "not made", mesh dispatches over 65,535 groups, the lazy
-   copies' GPU write-back, speed (see the research).
-6. **The lanes form's pixel shaders may have the helper-lane loop too** (`am_first_on`): ~11,400
-   recompiles: ask the user first.
-7. **User rule (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4, no ReBAR).
+### Other open items
+* The lanes form's pixel programs may spin in a helper-lane waterfall (`am_first_on`): changing
+  it recompiles ~11,400 programs: ask first.
+* Mesh dispatches over 65,535 groups (split them); the spiky meshes; the lazy copies' GPU
+  write-back; speed (async compute etc., `docs\research\vram-and-amd-features.md`).
+* Masks-form pixel programs need SM 6.7 (`[WaveOpsIncludeHelperLanes]`).
 
-**Research done, not acted on yet (2026-12-01; read the report before starting its work).**
-Three reports, each ranked, each with files/functions, gain and risk. Each item is still a
-proposal unless marked done here. Strike items off here as they land.
-* [`docs\research\vram-and-amd-features.md`](research/vram-and-amd-features.md): video memory
-  and this card's features (no resizable BAR here; SM 6.8, enhanced barriers, tiled resources
-  tier 4, 8 compute + 8 copy queues).
-  - Done: its #1 in another form (lazy copies are now sparse, tiles only under mapped pages).
-  - Open: **#2, async compute and copy queues** (all six console queues run on one host queue
-    today; phases A-E in its section 3). #3 textures placed in heaps, dropped by last use, no
-    fixed caps. #4 upload rings, `CREATE_NOT_ZEROED`, batched barriers. #5 the GPU writes fence
-    and memory values itself. #6-#14 (target aliasing, sparse texture mips, native FP16, residency
-    priorities, SM 6.8 features, tile mappings for page mappings, GPU decompression, AGS).
-  - Not measured yet: GPU busy time in the world.
-* [`docs\research\ram-and-build-cleanup.md`](research/ram-and-build-cleanup.md): where commit
-  and RAM go, and what can be removed.
-  - Open, memory: **#8 the run's 32 GiB job cap counts video memory and will end long world runs:
-    size it from the commit limit**. #1 stop locking whole private allocations (windows 9 and 12:
-    3.2 GiB). #2 no system-memory lazy copies (open the chunk in place). #3 size the committed pool
-    from the game's requests (not a fixed 1 GiB). #4 upload rings. #6 release freed pages. #7 the
-    lazy pool on a sparse file. Fixed caps it lists: the texture budget (a quarter, and 95 % drops),
-    `kLazyUploadBytes`, `kUploadBudget`, `kUploadPerSubmission`.
-  - Open, build (part 2): unused `AMERICAS_*` switches, dead code, duplicates, build flags (its
-    order of work, 2.4).
-* [`docs\research\amd-compiler-crashes.md`](research/amd-compiler-crashes.md): the pipelines
-  AMD's compiler crashes on, reproduced offline with RGA.
-  - Found: 14 of 772 mesh pairs crash, and each time **the pixel program is the trigger**. Three
-    causes: (A) masks-form pixel programs, 11 of them: a spurious "number or mask" conflict at a
-    flow idiom sends them to the masks form; (B) 27 stale linked pixel variants (`<ps>~<ms>.dxil`,
-    still with `isHelperLane`) the service never rechecks; (C) lanes-form pixel `43f3`,
-    unfinished. 18 of the 23 entries in `compiler-crashes.txt` name DXIL that no longer exists.
-  - **Done (ce1b87f, 2026-12-01 evening):** A: a conflict read as a number, not written in its
-    block, is a number from the block's start (`mask_step` names the registers, `mask_kinds`
-    forces them); masks-form programs 1,213 -> 429 (PS 626 -> 59), all 11 pixel programs now
-    lanes. B: `americas --compile` re-translates every program and every linked one and compiles
-    what changed (76 of 92 linked were stale); the service's stale scan includes linked ones.
-  - **Where the failures stand (compile 1201-2215, clean crash list, 151b4ea):** 15 pipelines
-    (32 with their state variants). The "8 refused" were recipes from before linking (fixed:
-    the linked pixel program is used). The "hangs" were the driver's locks held after a caught
-    crash (fixed: a new worker after each crash). Left: **12 genuine crashes** (each crashed again
-    alone): mesh 14da/b2fc, 53cf/07c6, 53cf/081b, 5d05/246b, 60f3/185d, 6f86/9299, 6f86/e087,
-    c031/9299, c031/e087, d57b/43f3, d57b/a219 (all `<ps>~<ms>` linked), graphics 6aac/8aef;
-    **3 refused** (E_INVALIDARG): graphics 5e1f/bdf2, acf0/b741, mesh f031/310f (not looked at).
-  - **Latest (2026-12-01 ~23:30, the user: "fix all the crashes, whatever it takes"):** the 3
-    refusals were blending on integer targets (R32G32_UINT, R8_UINT): fixed in `legal_blend`
-    (not yet confirmed by a compile). Our HLSL compiler now takes overloads (am_f4 & co.).
-    The 11 mesh crashers all have pixel programs with GetAttributeAtVertex/SV_Barycentrics,
-    but that is not the trigger. Shrinking 9299~c031 (scratchpad `shrink_crash.py`, then
-    `features.py`, oracle `am_tests d3d12x_mesh_pipeline_from_files`): the crash needs ALL of
-    **QuadReadAcross\* (our s_wqm), EXEC started from SV_Coverage, and the am_sload4 scalar
-    loads**; removing any one builds. Not the cause: DXC -O0..-O3, our goto form, the spin
-    guards, the deep return, GetAttributeAtVertex, discard, ballots. Simplifying only the entry
-    s_wqm, or only the later ones (s_wqm of the live mask after discards), still crashes.
-    **Next ideas:** start EXEC as all lanes (helpers live, as the reference does; D3D drops
-    helper writes) so s_wqm needs no quad reads on the entry mask; or compute wqm without
-    QuadReadAcross (quad ballot); test each on the shrunk repro, then on all 11; graphics
-    6aac/8aef (no GetAttributeAtVertex) separately.
-  - **c031/9299~c031, tried and ruled out:** the pixel program (lanes form, 1.2 MiB of HLSL,
-    nesting 38) has **no loops**; spin guards as one exit (EXEC cleared + `break`, the
-    reference's way) and removing its one deep early `AM_END(); return;` both still crash at the
-    same address. Repro: `am-shaders translate <ps>~<ms> --raw <dir>` (linked names work now) and
-    `<ms>` → DXIL; `AM_PIPELINE_MS` / `AM_PIPELINE_PS` + `am_tests d3d12x_mesh_pipeline_from_files`
-    (about 10 s a try). **Next: ddmin/cutbisect it** with that test as the oracle (research
-    scripts `cutbisect.py`, `ddmin.py`), then fix only what the trigger needs; the user wants a
-    change confined to the failing programs, not a recompile of everything.
-  - Still to do: the vertex-pipeline sweep (`8789/7e86`, `8fde80d5…`), compute `a2fc80d5…`. Its
-    scripts (`pairtest.py`, `rgatest.py`, `sweep.py`, ...) and repros are kept in
-    `C:\Project Americas\research\amd-crashes\` (not in the repository: the repros come from
-    the game's shaders).
-
-**Tools:** the world frame is now described and dumped in full (no length limit; every target):
-`AMERICAS_TRACE_FRAMES=<frame>` makes a later frame one too (run 0413 stopped before 2800). RGD captures a GPU hang even when the game's error is 0x887a0007 (reset); its output is
-buffered until the end. Bulk Python scans of the bundles: a process pool over all cores (75 s for
-568k files).
-
-**Compiling (2026-12-01 evening, commits 77b9f24..8c7d174):** `scripts\prebuild.ps1` runs
-`americas --compile` (supervised worker; dashboard: done / new / built before / failed per kind,
-every failure with its reason in `logs\compile-failures.txt`). Shaders, compute, graphics and mesh
-pipelines run together (core/compile_state): a pipeline is built as soon as its programs are
-compiled, in the order runs asked for things (`cache\d3d12\requests.txt`, written by runs from now
-on), one slot pool for DXC and the driver. `prebuild-skip.txt` entries carry a time and are retried
-once their programs change. AMD's compiler can also **hang** on a pipeline (seen 12+ minutes on
-three old-DXIL ones): the supervisor does not catch hangs yet. Old compiles no program refers to
-were deleted from `dxil\by-source` (35,667 files, 5.9 GiB; the user's request). AMD's own
-`%LOCALAPPDATA%\AMD\DxcCache` (5.9 GB) is the driver's; left alone.
-
-**Shader service:** stopped. `americas --compile` now also refreshes stale programs.
-
-**Installed diagnostic variants:** none (all restored; originals of probed programs are
-backed up only in the session scratchpad).
+**Installed diagnostic variants:** none.
 
 ## 5. Lessons (durable)
 
