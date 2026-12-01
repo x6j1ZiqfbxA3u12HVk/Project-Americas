@@ -813,6 +813,30 @@ std::string source_key(const shader::Translation& t) {
   return out;
 }
 
+// The programs that must take today's translation (current-form.txt in the DXIL folder: a
+// pipeline using them crashed AMD's compiler), one a line.
+std::set<std::string> current_form(const fs::path& out_dir) {
+  std::set<std::string> out;
+  std::ifstream in(out_dir / shader::kCurrentFormFile);
+  for (std::string m; std::getline(in, m);) {
+    while (!m.empty() && (m.back() == '\r' || m.back() == ' ')) m.pop_back();
+    if (!m.empty()) out.insert(m);
+  }
+  return out;
+}
+
+// Whether DXIL made from `was` came from an older form of the program that computes the same
+// (TranslateInput::entry_wqm_quad_reads): kept, so a change of form compiles nothing again
+// (only the programs current-form.txt lists take today's form). `ours`: our own compiler's form.
+bool older_form_matches(shader::TranslateInput in, const std::string& was, bool ours) {
+  if (in.stage != shader::HwStage::Ps || was.empty()) return false;
+  in.entry_wqm_quad_reads = true;
+  in.goto_form = ours;
+  in.any_depth = ours;
+  const shader::Translation t = shader::translate(in, shader::Binding::Runtime);
+  return t.ok && same_source(was, source_key(t));
+}
+
 // A line of the precompile through the progress view (stdout in am-shaders; above the dashboard
 // in americas --compile).
 void progress_line(const char* format, ...) {
@@ -935,6 +959,8 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     linked_need.insert(n.substr(0, tilde));
     linked_need.insert(n.substr(tilde + 1, n.size() - 5 - tilde - 1));
   }
+  // Programs a crashed pipeline uses: today's form (the others keep an older equivalent one).
+  const std::set<std::string> must_be_current = current_form(out_dir);
   std::vector<Job> jobs;
   std::map<std::string, size_t> job_of_key;
   std::set<std::string> claimed;
@@ -1006,7 +1032,8 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
                 in.close();
                 // Unchanged, or files from before content keys (adopted as they are on a
                 // refresh), or a program that no longer translates: kept.
-                if (!t.ok || same_source(was, key) || was.empty()) {
+                if (!t.ok || same_source(was, key) || was.empty() ||
+                    (!must_be_current.count(marker) && older_form_matches(input_of(shader->bytes, b, p), was, false))) {
                   if (t.ok && was.empty()) {
                     std::ofstream(sidecar) << key;
                     if (!fs::exists(stored, ec)) fs::copy_file(out, stored, ec);
@@ -1060,7 +1087,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
         const std::string key = source_key(t);
         std::string was;
         std::ifstream(out_dir / widen(name + ".src")) >> was;
-        if (same_source(was, key)) {
+        if (same_source(was, key) || (!must_be_current.count(name) && older_form_matches(in, was, false))) {
           ++skipped;
           continue;
         }
@@ -1570,6 +1597,7 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
   }
   std::ofstream ours_refused(out_dir / L"ours-refused.txt", std::ios::app);
   if (service_ours()) say("serve: compiling with our own compiler (DXC for what it refuses: %zu so far)\n", taken_by_dxc.size());
+  const std::set<std::string> must_be_current = current_form(out_dir);  // (older_form_matches)
   if (everything) {
     std::thread([&] {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
@@ -1600,6 +1628,11 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
         const std::string key = service_key(t, service_ours());
         // A program ours refused and DXC compiled keeps DXC's key: not stale for that.
         if (key == stored) continue;
+        // DXIL from an older form that computes the same (current_form: unless listed).
+        if (!must_be_current.count(m) && (older_form_matches(input_of(shader->bytes, b, b.programs[at.program]), stored, false) ||
+                                          (service_ours() && older_form_matches(input_of(shader->bytes, b, b.programs[at.program]), stored, true)))) {
+          continue;
+        }
         bool dxc_kept = false;
         if (service_ours() && stored.find("-ours") == std::string::npos) {
           std::lock_guard<std::mutex> g(lock);
@@ -1650,6 +1683,7 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
           if (!shader::link_to_mesh(in, input_of(mesh_shader->bytes, mb, mb.programs[mesh_at.program]).outputs)) continue;
           const shader::Translation t = service_translation(in, service_ours());
           if (!t.ok || (!stored.empty() && service_key(t, service_ours()) == stored)) continue;
+          if (!must_be_current.count(m) && older_form_matches(in, stored, service_ours())) continue;
           std::lock_guard<std::mutex> g(lock);
           if (stale_set.insert(m).second) stale.push_back(m);
           ++linked_found;

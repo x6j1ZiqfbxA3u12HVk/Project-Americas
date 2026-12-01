@@ -159,6 +159,9 @@ ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, con
 // library under `cache`, as the runtime makes them, before a run (americas --prebuild graphics).
 // Returns how many failed.
 int prebuild_graphics_pipelines(const std::wstring& cache);
+// Programs the build above put on current-form.txt (a pipeline using them is on the crash list):
+// the compile runs again so they take today's translation (shader/service.h).
+int current_form_added();
 
 // pipeline.cpp: a console pipeline's host pipeline (nullptr when there is none) and its console
 // root signature object. The console's own pipelines (slot 57) are made at their first draw, for

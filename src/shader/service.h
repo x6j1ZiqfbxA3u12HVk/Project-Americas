@@ -12,5 +12,10 @@ inline constexpr wchar_t kServiceStopEvent[] = L"Local\\AmericasShaderServiceSto
 // written by the service when it starts.
 inline constexpr wchar_t kServiceFolder[] = L"service";
 inline constexpr wchar_t kServiceRunningFile[] = L"running.txt";
+// <dxil dir>\current-form.txt: programs (markers, or "<ps>~<ms>") a pipeline uses that AMD's
+// compiler crashed on (the compile's pipeline step lists them). They take today's translation;
+// every other program keeps DXIL made from an older but equivalent form (TranslateInput's
+// entry_wqm_quad_reads), so such a change does not compile thousands of programs again.
+inline constexpr wchar_t kCurrentFormFile[] = L"current-form.txt";
 
 }  // namespace am::shader

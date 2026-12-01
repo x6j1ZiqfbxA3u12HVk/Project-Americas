@@ -34,6 +34,9 @@ void log_sink(const std::string& line) { log_line(line); }
 
 // The worker's exit code after a caught crash of the driver's compiler: start a new worker.
 constexpr DWORD kRestart = 4;
+// Its exit code when pipelines on the crash list put their programs on current-form.txt: the
+// next worker compiles those programs in today's form, then their pipelines.
+constexpr DWORD kAgain = 5;
 fs::path g_failures_file;
 void after_compiler_crash() {
   d3d12x::save_pipeline_cache();
@@ -143,6 +146,12 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   progress.dashboard(true);
   progress.line("compile: finished (logs\\compile.log has every item, logs\\compile-failures.txt every failure)");
   logf("compile: finished, %zu failed (%d by the steps' own count)", failures, failed);
+  if (const int added = d3d12x::current_form_added()) {
+    logf("compile: %d programs of crashed pipelines take today's translation (current-form.txt): compiling again", added);
+    progress.line("compile: " + std::to_string(added) + " programs of crashed pipelines take today's translation: one more round");
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), kAgain);
+  }
   return 0;
 }
 
@@ -224,6 +233,11 @@ int supervise(const fs::path& cache, const fs::path& logs) {  // the worker gets
     bool killed = false;
     DWORD code = 0;
     if (run_worker("", killed, &code)) return 0;
+    if (!killed && code == kAgain) {
+      std::printf("\ncompile: programs of crashed pipelines take today's translation; one more round\n");
+      logf("compile: one more round (current-form.txt grew)");
+      continue;
+    }
     if (!killed && code == kRestart) {  // a caught compiler crash: the next worker goes on
       std::printf("\ncompile: the driver's compiler crashed on a pipeline (now on compiler-crashes.txt); a new worker goes on\n");
       logf("compile: a worker ended after a compiler crash; starting a new one");

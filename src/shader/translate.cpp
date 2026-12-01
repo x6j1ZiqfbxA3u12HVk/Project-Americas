@@ -155,6 +155,31 @@ struct Ctx {
   bool lane = false;
   MaskKinds mt{};
   bool mask_op = false;
+  // A pixel shader with lanes as threads, in the straight-line code from its start: the SGPRs
+  // that hold the entry mask (EXEC as the program starts, and copies of it). s_wqm of it is every
+  // lane the host runs: the console's s_wqm turns on the helper lanes of the quads that have a
+  // lane on at entry (GDKX, "Xbox DXC intrinsics", cross-lane: "active on entry"), and D3D runs
+  // exactly those quads, helper lanes and all. Built with quad reads instead, the start of the
+  // program made AMD's compiler crash (amdxc64) on 11 mesh pipelines and graphics 6aac/8aef, with
+  // the coverage start and the scalar loads (research\amd-crashes\1201-shrink, wqm_variants.py:
+  // QuadReadAcross, QuadReadLaneAt, WaveReadLaneAt and a ballot all crash; all on builds).
+  std::bitset<128> entry_mask;
+  bool in_prefix = false;
+  // The live mask, anywhere in the program: SGPRs the start copies EXEC into that every later
+  // write only clears bits of (the console compiler's discard: `live &= ~killed`, then
+  // `s_wqm tmp, live` and `exec = saved & tmp` so the helper lanes of quads still alive keep
+  // sampling). Its whole quads are every lane that runs, but for quads whose four pixels were all
+  // killed: those lanes then run in the console's whole-quad mode only, where nothing is stored
+  // or exported (stores and exports take EXEC with the live mask, "exact" mode), so turning them
+  // on changes nothing that is written. The full 9299~c031 program needs this too: each
+  // cross-lane form of these masks (quad reads, lane reads, ballots) crashes AMD's compiler
+  // (research\amd-crashes\1202).
+  std::bitset<128> live_masks;
+  bool wqm_of_entry(uint32_t code) const {
+    if (!lane || code >= 127) return false;
+    const auto holds = [&](const std::bitset<128>& m) { return m[code] && (!wave64 || m[code + 1]); };
+    return (in_prefix && holds(entry_mask)) || holds(live_masks);
+  }
 
   // The lane condition of a vector write (EXEC, and DPP's masks when it has them).
   std::string act() const { return dpp ? "and(AM_ACT != 0u, am_dpp_on)" : "(AM_ACT != 0u)"; }
@@ -1528,6 +1553,10 @@ const std::unordered_map<std::string, Handler>& table() {
       return true;
     };
     t["s_wqm_b64"] = [](Ctx& c) {
+      if (c.wqm_of_entry(c.f(Field::SSRC0))) {  // every lane the host runs (Ctx::entry_mask)
+        c.line("scc = true; s[" + num(c.f(Field::SDST)) + "] = 0xFFFFFFFFu; s[" + num(c.f(Field::SDST) + 1) + "] = 0xFFFFFFFFu;");
+        return true;
+      }
       if (c.lane) {
         // A lane is on when any lane of its quad is (helper lanes too: quad reads include them).
         c.line("{ uint64_t a = " + c.src64(c.f(Field::SSRC0)) + "; uint x = uint(a); x = x | QuadReadAcrossX(x) | QuadReadAcrossY(x) | "
@@ -1539,6 +1568,10 @@ const std::unordered_map<std::string, Handler>& table() {
       return true;
     };
     t["s_wqm_b32"] = [](Ctx& c) {
+      if (!c.wave64 && c.wqm_of_entry(c.f(Field::SSRC0))) {
+        c.line("scc = true; " + c.sdst(c.f(Field::SDST)) + " = 0xFFFFFFFFu;");
+        return true;
+      }
       const std::string x = c.lane && !c.wave64 ? "x | QuadReadAcrossX(x) | QuadReadAcrossY(x) | QuadReadAcrossDiagonal(x)" : "am_wqm(x)";
       c.line("{ uint x = " + c.src(c.f(Field::SSRC0)) + "; uint r = " + x + "; scc = r != 0u; " + c.sdst(c.f(Field::SDST)) + " = r; }");
       return true;
@@ -4934,11 +4967,64 @@ Translation translate(const TranslateInput& in, Binding binding) {
   // What SCC holds for a branch (goto form): a number (an ordinary scalar compare: the same in
   // every lane) or a lane's bit (a mask operation's); unknown when set in another block.
   enum class SccKind : uint8_t { Unknown, Mask, Num } scc_kind = SccKind::Unknown;
+  c.in_prefix = c.lane && in.stage == HwStage::Ps && !in.entry_wqm_quad_reads;
+  c.entry_mask.reset();
+  c.entry_mask[126] = true;
+  c.entry_mask[127] = c.wave64;
+  // The live mask (Ctx::live_masks): registers the straight-line start copies EXEC into and every
+  // later write only clears bits of (`r = r & x`, `r = r & ~x`: the console compiler's discard).
+  c.live_masks.reset();
+  if (c.in_prefix) {
+    const std::string mov = c.wave64 ? "s_mov_b64" : "s_mov_b32", and_ = c.wave64 ? "s_and_b64" : "s_and_b32",
+                      andn2 = c.wave64 ? "s_andn2_b64" : "s_andn2_b32";
+    const uint32_t width = c.wave64 ? 2 : 1;
+    std::bitset<128> exec_copy;
+    exec_copy[126] = true;
+    exec_copy[127] = c.wave64;
+    std::vector<std::pair<uint32_t, uint32_t>> written;
+    for (size_t k = 0; k < scan.starts.size(); ++k) {  // the copies, in the straight-line start
+      const uint32_t at = scan.starts[k];
+      if (k != 0 && starts.count(at)) break;
+      rd::Instruction insn;
+      if (rd::decode(in.code, at, insn) != rd::DecodeStatus::Ok || !insn.info) break;
+      const std::string_view n = insn.info->name;
+      if ((insn.info->flags & (rd::kBranch | rd::kTerminator)) || n == "s_setpc_b64") break;
+      sgpr_writes(insn, c.wave64, written);
+      const uint32_t s0 = n == mov ? insn.field(Field::SSRC0) : 128;
+      const bool copy = s0 < 127 && exec_copy[s0] && (width == 1 || exec_copy[s0 + 1]);
+      for (const auto& [first, count] : written) {
+        for (uint32_t r = first; r < first + count && r < 128; ++r) exec_copy[r] = copy;
+      }
+      if (copy) {
+        const uint32_t d = insn.field(Field::SDST);
+        for (uint32_t r = d; r < d + width && r < 106; ++r) c.live_masks[r] = true;
+      }
+    }
+    for (const uint32_t at : scan.starts) {  // every write to them anywhere: only clearing bits
+      if (c.live_masks.none()) break;
+      rd::Instruction insn;
+      if (rd::decode(in.code, at, insn) != rd::DecodeStatus::Ok || !insn.info) continue;
+      sgpr_writes(insn, c.wave64, written);
+      const std::string_view n = insn.info->name;
+      for (const auto& [first, count] : written) {
+        for (uint32_t r = first; r < first + count && r < 128; ++r) {
+          if (!c.live_masks[r]) continue;
+          const uint32_t base = r - (c.wave64 ? (r & 1) : 0);
+          const bool copy_of_exec = n == mov && insn.field(Field::SDST) == base && insn.field(Field::SSRC0) == 126;
+          const bool clears = (n == and_ || n == andn2) && insn.field(Field::SDST) == base && insn.field(Field::SSRC0) == base;
+          if (copy_of_exec || clears) continue;
+          c.live_masks[base] = false;
+          if (c.wave64) c.live_masks[base + 1] = false;
+        }
+      }
+    }
+  }
   for (size_t k = 0; k < scan.starts.size(); ++k) {
     const uint32_t at = scan.starts[k];
     rd::Instruction insn;
     rd::decode(in.code, at, insn);
     const uint32_t next = at + insn.dwords;
+    if (k != 0 && starts.count(at)) c.in_prefix = false;  // a block other paths reach
     if (starts.count(at) || blocks.empty()) {
       if (!blocks.empty() && blocks.back().end == CfgBlock::Fall) blocks.back().next = at;
       blocks.emplace_back();
@@ -5044,6 +5130,18 @@ Translation translate(const TranslateInput& in, Binding binding) {
       continue;
     }
     blk.code += c.out;
+    if (c.in_prefix) {  // the entry mask's copies (Ctx::entry_mask); a branch ends the prefix
+      if ((flags & (rd::kBranch | rd::kTerminator)) || name == "s_setpc_b64") {
+        c.in_prefix = false;
+      } else {
+        std::vector<std::pair<uint32_t, uint32_t>> written;
+        sgpr_writes(insn, c.wave64, written);
+        const bool copy = name == (c.wave64 ? "s_mov_b64" : "s_mov_b32") && c.wqm_of_entry(c.f(Field::SSRC0));
+        for (const auto& [first, count] : written) {
+          for (uint32_t r = first; r < first + count && r < 128; ++r) c.entry_mask[r] = copy;
+        }
+      }
+    }
     forget_written(c, insn);
     if (!c.typed_vs.empty()) {
       std::vector<std::pair<uint32_t, uint32_t>> written;

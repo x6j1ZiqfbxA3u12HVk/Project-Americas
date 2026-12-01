@@ -46,6 +46,7 @@
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/process.h"
+#include "shader/service.h"
 #include "shader/translate.h"
 
 namespace am::rt::d3d12x {
@@ -1839,6 +1840,31 @@ HRESULT create_console_pipeline(const char* how, bool compute, const void* desc,
   return S_OK;
 }
 
+// Adds programs to the DXIL folder's current-form.txt (shader/service.h), each once.
+std::mutex g_current_form_lock;
+std::atomic<int> g_current_form_added{0};
+void note_current_form(const std::filesystem::path& dir, std::initializer_list<std::string> programs) {
+  std::lock_guard g(g_current_form_lock);
+  const std::filesystem::path file = dir / shader::kCurrentFormFile;
+  std::set<std::string> have;
+  {
+    std::ifstream in(file);
+    for (std::string l; std::getline(in, l);) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      have.insert(l);
+    }
+  }
+  std::ofstream out(file, std::ios::app);
+  for (const std::string& p : programs) {
+    if (p.empty() || !have.insert(p).second) continue;
+    out << p << '\n';
+    ++g_current_form_added;
+    logf("prebuild: %s takes today's translation (current-form.txt): a pipeline using it crashed AMD's compiler", p.c_str());
+  }
+}
+
+int current_form_added() { return g_current_form_added.load(); }
+
 int prebuild_graphics_pipelines(const std::wstring& cache) {
   if (!present::host_gpu()) {
     logf("prebuild: no host GPU");
@@ -2021,6 +2047,11 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
       logf("prebuild: %s: %s in %.0f s", what.c_str(), pso ? "built (or found)" : "FAILED", took / 1000.0);
       if (!pso) {
         ++failed;
+        // AMD's compiler crashed on it: its programs take today's translation (current-form.txt),
+        // which avoids crashes an older form met; the compile then runs again with them.
+        if (last_pipeline_result().outcome == PipelineOutcome::kOnCrashList) {
+          note_current_form(dir, {r.vs, ps_name, r.ms});
+        }
         return true;
       }
       save_pipeline_cache();

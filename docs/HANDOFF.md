@@ -151,90 +151,108 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~23:45. Last commit fc58025. Nothing running; shader service stopped.*
+*As of 2026-12-02. Nothing running; shader service stopped. The commit that follows this text
+holds today's code.*
 
 ### Where the game is
-Boots, menus by script, the world loads and **runs without losing the GPU** (fixed today: 64-bit
-image atomics, helper lanes in masks-form pixel programs, 32-bit cmpswap width). The G-buffer and
-shadow maps draw, but **the screen is dark**: the HDR lighting target stays almost black (see
-"The dark world" below). Video memory runs full in the world (~13-14 GiB; textures dropped).
+Boots, menus by script, the world loads and runs without losing the GPU. The G-buffer and shadow
+maps draw, but **the screen is dark**: the HDR lighting target stays almost black (see "The dark
+world" below). Video memory runs full in the world (~13-14 GiB; textures dropped).
+**The compile now makes everything: `scripts\prebuild.ps1` finished with 0 failures** (12,496
+programs, every graphics, mesh and compute pipeline the game recorded).
 
 ### What the user asked for, in order (open)
-1. **Fix every compile failure ("whatever it takes")** - in progress, see "Compile failures".
-2. Then **the black/dark screen** (lighting).
+1. ~~Fix every compile failure~~ **done today** (see "Compile failures: fixed").
+2. **Next: the black/dark screen** (lighting). Needs game runs (one at a time, short, several
+   things tested per run; stop a run as soon as its captures answer the question).
 3. Merge the shader service (`am-shaders serve`, the window every game run opens) into the same
-   compile code as `americas --compile` ("one compiler for everything").
+   compile code as `americas --compile` ("one compiler for everything"). Notes below.
 4. Video memory: count the ~8 GiB of resources not yet counted live (gpu_memory.cpp windows and
    lazy-pool copies, device.cpp, list.cpp), then free what should not stay.
 5. Rule from the user: **build for this PC first** (i7-7700K, RX 9060 XT RDNA4, 16 GB, no ReBAR):
    use its features for speed, fallbacks for other hardware later.
 
-### The compile (`scripts\prebuild.ps1` = `americas --compile [all]`), built today
+### Compile failures: fixed (all 15)
+* **3 refused by D3D12** (graphics 5e1f/bdf2, acf0/b741, mesh f031/310f, blending on integer
+  targets): `legal_blend` (fc58025) confirmed by today's compile; they build.
+* **12 AMD compiler crashes** (mesh 14da/b2fc, 53cf/07c6, 53cf/081b, 5d05/246b, 60f3/185d,
+  6f86/9299, 6f86/e087, c031/9299, c031/e087, d57b/43f3, d57b/a219; graphics 6aac/8aef): **fixed in
+  the translator**, all build now.
+  * Cause: whole-quad masks (`s_wqm`) computed across lanes and then used as the lane mask (EXEC).
+    Every cross-lane form crashes amdxc64 on the full programs: QuadReadAcross, QuadReadLaneAt,
+    WaveReadLaneAt, a ballot (tested on the full 9299~c031 program with
+    `research\amd-crashes\1201-shrink\wqm_variants.py`; the shrunk 30-statement repro needed only
+    the entry one, the full program needed all of them).
+  * What the console does (GDKX "Xbox DXC intrinsics", cross-lane section: lanes "active on entry",
+    `s_wqm` turns on the helper lanes of their quads): at entry `s_mov live, exec; s_wqm exec,
+    exec`; at a discard `live &= ~killed; s_wqm tmp, live; exec = saved & tmp`. Stores and exports
+    take EXEC with the live mask ("exact" mode), never the whole-quad mask.
+  * The fix (translate.cpp, `Ctx::entry_mask`, `Ctx::live_masks`): in lanes-form pixel programs,
+    `s_wqm` of the entry mask (straight-line start) or of a live mask (a register the start copies
+    EXEC into and every later write only clears: `r &= x`, `r &= ~x`) is **every lane on**. D3D runs
+    exactly the quads with a lane on at entry, so that is exact at entry; after discards it differs
+    only for quads whose four pixels were all killed, which then store and export nothing.
+* **Recompiles only where needed (user's rule, 2026-12-02):** a translator change that keeps a
+  program's meaning must not recompile programs that were not failing (the first attempt marked
+  ~4,500 pixel programs stale; stopped). Mechanism:
+  * `TranslateInput::entry_wqm_quad_reads` gives the old form. The refresh (precompile pass 1,
+    the linked-program check, and the service's stale scan) keeps DXIL whose key matches the old
+    form (`older_form_matches` in translate_cmd.cpp).
+  * `cache\shaders\dxil\rt6\current-form.txt` (`shader::kCurrentFormFile`) lists programs that must
+    take today's form. The compile's pipeline step writes the programs of every pipeline that is on
+    `compiler-crashes.txt` (`note_current_form`, pipeline.cpp); the worker then exits with code 5
+    and the supervisor runs one more round, which compiles just those (today: 20 programs).
+  * Use the same pattern (an input flag for the old form, accepted by the refresh) for any future
+    form change that is not a correctness fix for every program.
+* The compile's skip/crash lists: `cache\d3d12\compiler-crashes.txt` has 23 entries, all for DXIL
+  that no longer exists (old forms); harmless. `prebuild-skip.txt` has none standing.
+
+### The compile (`scripts\prebuild.ps1` = `americas --compile [all]`)
 * Supervisor + worker process (runtime/compile.cpp). Shaders, compute, graphics and mesh pipelines
-  run **together** (core/compile_state): a pipeline is built as soon as its programs are compiled;
-  one slot pool (a hardware thread each) for DXC and AMD's driver; a free slot goes to the item
-  the game asked for first (`cache\d3d12\requests.txt`, written by runs from today on via
-  `note_request`; empty until the next game run).
+  run together (core/compile_state); one slot pool for DXC and AMD's driver; a free slot goes to
+  the item the game asked for first (`cache\d3d12\requests.txt`).
+* Worker exit codes: 4 = caught AMD compiler crash (the driver keeps its locks: a new worker goes
+  on); 5 = current-form.txt grew (one more round). `logs\compile.log` starts anew with each worker
+  (use `logs\compile-supervisor.log` for the rounds).
 * Step 1 re-translates every wanted program and every linked `<ps>~<ms>` one and compiles only
   what changed (keys in `.src`; `same_source` accepts the service's `-o3` suffixes).
-* Dashboard (core/progress): per kind done/total, new, built before, failed, time left; rows cut
-  to the window width; "now", "last", failures. Every failure with its reason in
-  `logs\compile-failures.txt`. Logs: `logs\compile.log`, `logs\compile-supervisor.log`.
-* After a **caught AMD compiler crash the worker exits (code 4)** and the supervisor starts a new
-  one: the driver keeps its locks after a crash and every later compile hung (that was the "hang").
-* Skip lists: `cache\d3d12\compiler-crashes.txt` (exact pipeline hash, retried when the DXIL
-  changes; backup of the old list `compiler-crashes.txt.bak-1201-2215`), `prebuild-skip.txt`
-  (names + time, retried when its programs change).
-* `run-game.ps1` may run beside a compile (only another game run blocks it).
-* Deleted today (user's request): 35,667 unreferenced files (5.9 GiB) in `dxil\by-source`.
-  AMD's `%LOCALAPPDATA%\AMD\DxcCache` (5.9 GB) is the driver's; left alone.
+* Dashboard (core/progress), every failure with its reason in `logs\compile-failures.txt`.
 
-### Compile failures: 15 pipelines (32 with state variants) at the last full compile
-* **3 refused by D3D12** (graphics 5e1f/bdf2, acf0/b741, mesh f031/310f): blending enabled on
-  integer targets. **Fixed in `legal_blend` (fc58025), not yet confirmed by a compile.**
-* **12 genuine AMD compiler crashes** (each crashed again alone): mesh 14da/b2fc, 53cf/07c6,
-  53cf/081b, 5d05/246b, 60f3/185d, 6f86/9299, 6f86/e087, c031/9299, c031/e087, d57b/43f3,
-  d57b/a219 (all with linked pixel programs `<ps>~<ms>`), and graphics 6aac/8aef.
-* **What the mesh crashes need** (shrunk repro of 9299~c031, 6,672 statements -> 30): all of
-  (1) our `s_wqm` translation `x | QuadReadAcrossX/Y/Diagonal(x)`, (2) EXEC started from
-  `SV_Coverage` (`s[126] = 0u - uint(am_in.am_cov != 0u)`), (3) the `am_sload4` scalar loads.
-  Remove any one and it builds. **Not the cause** (each tried): DXC -O0..-O3, our own goto-form
-  DXIL, spin-guard `return`s (a one-exit guard like the reference's was tried), the deep early
-  `AM_END(); return;`, GetAttributeAtVertex (every crashing pixel program uses it, but removing
-  it does not help), discard, ballots, outputs. Simplifying only the entry `s_wqm` (to all ones)
-  or only the later ones (s_wqm of the live mask after discards, `s[64] &= ~exec`) still crashes.
-* **Next ideas, in order:** (a) start EXEC with every lane on (helper lanes live, as the
-  reference counts them; D3D drops helper lanes' writes and exports), so `s_wqm` of the entry
-  mask is the identity; (b) compute whole-quad masks without QuadReadAcross (e.g. from a ballot
-  of the quad's lanes); (c) look at what the scalar loads do there (am_sload4 = raw loads through
-  `ResourceDescriptorHeap`). Test each on the repro first, then on all 11, then graphics
-  6aac/8aef separately (its pixel program 8aef has no GetAttributeAtVertex).
-* **Repro and tools:** `C:\Project Americas\research\amd-crashes\1201-shrink\` (min9299.hlsl,
-  the c031 mesh DXIL, shrink_crash.py, features.py, cutline.py). One pipeline against AMD's real
-  driver: set `AM_PIPELINE_MS=<ms.dxil>`, `AM_PIPELINE_PS=<ps.dxil>`, run
-  `am_tests.exe d3d12x_mesh_pipeline_from_files` (CRASH / ok, ~3-10 s; `AMERICAS_D3D12_DEBUG=1`
-  gives D3D12's message for refusals). Linked HLSL: `am-shaders translate <ps48>~<ms48> --raw <dir>`.
-  DXC: `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe -E main -T ps_6_6
-  -HV 2021 -O3`. One item through the real compile path with the debug layer:
-  `AMERICAS_COMPILE_WORKER=1 AMERICAS_COMPILE_ONE="mesh <ms16> / <ps16>" AMERICAS_D3D12_DEBUG=1
-  americas.exe --compile` (overwrites logs\compile.log).
-* The research report `docs\research\amd-compiler-crashes.md` has the earlier analysis (causes A
-  and B are fixed: mask_kinds now resolves "number read" conflicts, 1,213 -> 429 masks-form
-  programs; linked programs are rechecked).
+### Merging the shader service into the compile code (item 3): notes for the work
+* Both live in `src\tools\am-shaders\translate_cmd.cpp`: `precompile` (~400 lines, used by
+  `americas --compile`) and `serve` (~700 lines, `am-shaders serve`, started by game runs via
+  runtime/shader_service.cpp). They duplicate: container mapping, linked-program translation,
+  stale checks, by-source reuse, the DXC call, writing `.dxil`/`.src`, failures.tsv.
+* They differ (pick one behaviour each when merging): serve writes through `.tmp` + rename, retries
+  transient DXC errors, defers >1 MiB compiles when RAM is short, refuses dispatcher-form >1 MiB
+  programs (precompile compiles them), records `guarded.txt` (precompile does not, so serve later
+  recompiles looping programs precompile made), adds `-o3` to large keys, can use our own compiler
+  (`AM_SHADERS_OURS`). Precompile dedupes jobs by source key and reports to core::Progress.
+* Plan: one `ProgramCompiler` (map, translate, key, compile one, write) used by both; precompile =
+  queue of wanted + stale, run to the end; serve = the same queue fed by wanted-first.txt, forever;
+  the service's console shows the same core::Progress dashboard.
 
-### The dark world (after the compile work)
-Full-frame target dumps (`AMERICAS_DUMP_TARGETS=1`, now every target, no limits;
+### The dark world (next)
+Full-frame target dumps (`AMERICAS_DUMP_TARGETS=1`, every target, no limits;
 `AMERICAS_TRACE_FRAMES=<frame>` adds a later frame): G-buffer full, shadow maps full, HDR light
-target nearly black, everything after it dark. Earlier notes: textures that were not made read
-as black (video memory full), the light passes draw (masks checked), use ring probes (not
-first-N) when probing shaders. Check the lighting pass's inputs that were not made.
+target nearly black, everything after it dark. Earlier notes: textures that were not made read as
+black (video memory full); the light passes draw (masks checked); use ring probes (`n & 15`, not
+first-N) when probing shaders. Check the lighting pass's inputs that were not made. Today's fix
+also means pipelines that were skipped before (12 crashed ones) now draw: look at the next run's
+"draws skipped" lines first.
 
 ### Other open items
-* The lanes form's pixel programs may spin in a helper-lane waterfall (`am_first_on`): changing
-  it recompiles ~11,400 programs: ask first.
+* The lanes form's pixel programs may spin in a helper-lane waterfall (`am_first_on`): changing it
+  recompiles ~11,400 programs: ask first (or use the old-form pattern above).
 * Mesh dispatches over 65,535 groups (split them); the spiky meshes; the lazy copies' GPU
   write-back; speed (async compute etc., `docs\research\vram-and-amd-features.md`).
 * Masks-form pixel programs need SM 6.7 (`[WaveOpsIncludeHelperLanes]`).
+
+### Research files (outside the repository)
+`C:\Project Americas\research\amd-crashes\1201-shrink\` (shrunk repro, shrink/feature/cut scripts,
+`wqm_variants.py`: tries s_wqm forms against AMD's driver) and `...\1202\` (the full 9299~c031
+HLSL in old and new form, the c031 mesh DXIL). One pipeline against the driver:
+`AM_PIPELINE_MS=<ms.dxil> AM_PIPELINE_PS=<ps.dxil> am_tests.exe d3d12x_mesh_pipeline_from_files`.
 
 **Installed diagnostic variants:** none.
 
@@ -264,8 +282,12 @@ first-N) when probing shaders. Check the lighting pass's inputs that were not ma
   not scale on 16 GB: shared GPU memory fills up. Video-memory copies or a reference-style mapping
   are the way.
 * **AMD driver:** caches compiled pipelines per executable: only builds in `americas.exe` serve game
-  runs (hence `--prebuild`). Its compiler crashes on some wave-masks programs and on
-  `IsHelperLane` with wave reads; a crashed pipeline is listed and never retried.
+  runs (hence `--compile`). Its compiler crashes on some wave-masks programs, on
+  `IsHelperLane` with wave reads, and on lane masks (EXEC) computed across lanes (quad reads,
+  lane reads, ballots: the s_wqm crashes of 2026-12-02); a crashed pipeline is listed and is
+  retried only when its DXIL changes.
+* **Recompiles:** a change of form that keeps programs' meaning must not recompile programs that
+  are not failing (user): give the old form an input flag the refresh accepts (section 4).
 * **The launcher never uses `thread_local`** (its TLS block is the title's); console objects never
   have C++ vtables (offset 0 is the console's); thread start/exit runs under the loader lock (no
   waits on our locks there).

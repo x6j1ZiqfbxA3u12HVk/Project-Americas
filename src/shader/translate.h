@@ -75,6 +75,13 @@ struct TranslateInput {
   // The structured form however deeply it nests (for our compiler, which has no limit like DXC's
   // 256 brackets): no chained form. Programs that fit DXC's limit are unchanged.
   bool any_depth = false;
+  // The form from before 2026-12-02 for a pixel program's s_wqm of its entry mask and of its
+  // live mask: quad reads, where today's form says "every lane on" (the same for everything
+  // written: Ctx::entry_mask and Ctx::live_masks in translate.cpp).
+  // A refresh keeps DXIL made from this form (only today's form avoids AMD's compiler crash; a
+  // program a crashed pipeline uses is listed in current-form.txt and takes today's form), so
+  // the change compiles again only what needs it, not the ~4,500 pixel programs it touches.
+  bool entry_wqm_quad_reads = false;
   // Split mode (compute programs in the goto form whose group is one wave): the program as about
   // this many compute programs ("parts": runs of its blocks in reverse postorder, cut where few
   // branches cross, and before every block dozens of branches reach), for programs too large
