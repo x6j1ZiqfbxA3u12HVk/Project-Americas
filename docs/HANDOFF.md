@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~04:30.*
+*As of 2026-12-01 ~05:10.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world and starts the intro,
 and **now runs in the world without losing the GPU** (run 1201-0357,
@@ -185,28 +185,33 @@ characters, street, buildings and a crane; shadow depth maps full), but **the sc
   fault; Windows watchdog dump). Fixed; it was the only program with a 32-bit cmpswap (old DXIL
   in `cache\shaders\bench\cmpswap32-before`). Test `translate_image_atomic_cmpswap_widths`.
 
-**The black screen (run 1201-0413, `logs\run-1201-0413-full-frame-dump.txt`, 86 targets dumped):**
-the world frame's G-buffer is full (list 28: 9.4M pixels; targets 07/09 hold the scene) and the
-shadow maps are full, but the HDR lighting target (2560x1440 f10 `#3c58`, target 45) is all black,
-and so is everything after it (tone-mapped f24 targets ~0.4% lit, the 3840x2160 outputs black).
-So the light never reaches the image. At the same time video memory is full (13.2 of 13.4 GiB,
-shared 7.3 of 7.3): 19,352 textures not made for the budget and 52,863 dropped, 1,671 alive. A
-texture not made reads as the null view (black): lighting's environment maps, probes or exposure
-missing would give exactly this. The "made in all" figures in the memory line are running totals
-(never decremented), not what is alive: what fills the card is not yet measured.
+**Video memory, measured and fixed (runs 1201-0448, 1201-0457):** the memory line now also says
+`lazy-pool copies: ...; other windows ...; page table ...` (gpu_memory.cpp `gpu_memory_counts`).
+Run 0448: the lazy-pool copies held **5.9 GiB of video memory, only 2.3-2.5 GiB of it mapped by
+the page table** (chunks of 64 MiB were copied whole when the GPU mapped any page of them). As they
+grew, the textures went from 5.3 to 1.9 GiB (dropped at 95 % full every second). Now each lazy chunk
+is a **reserved buffer with a 64 KiB tile behind only the pages page-table entries name** (counted
+per page in `add_pending`; mapped/unmapped on the host queue in `update_tiles`, an unmap one flush
+after the last entry went; tiles from 64 MiB heaps in video memory while DXGI's budget has room,
+else system memory). Run 0457: lazy tiles 2.4 GiB (heaps 3.0 GiB), **textures alive 4.0 GiB, none
+refused for the budget**, GPU local 13.7 of 14.6 GiB, no device loss (script step 30). The other
+windows (title memory in place, system memory) are 4.3 GiB.
+
+**The black screen is still there (run 0457, `logs\run-1201-0457-sparse-lazy.txt`, 83 targets):**
+the intro credits draw over black. Now that textures are not missing, a sharper clue: **the f10
+(R16G16B16A16_FLOAT) lighting targets hold values only in alpha** (2560x1440 `#5720`: RGB 0, alpha
+peaks 65504; 480x270 `#1404`/`#1090`: RGB 0, alpha mean 4.67, peaks 326; 1280x720 `#172c`: alpha
+mean -21). So the lighting programs run and write, but red, green and blue come out 0.
 
 **Next steps, in order:**
-1. **Measure what holds video memory.** Done in part (built, tests pass, not yet run): the memory
-   line now says `alive:` per kind, counted live (bindings.cpp `count_host_memory` attaches a
-   tracker as private data; D3D12 releases it with the resource). It covers what goes through
-   `count_host_memory` (textures, targets, target copies, the bindings' buffers). Still to add:
-   the resources made in `gpu_memory.cpp` (windows, lazy-pool copies), `device.cpp`, `list.cpp`.
-   **Run 1201-0429 (`logs\run-1201-0429-vram-live.txt`, step 30):** GPU local 14.2 of 14.6 GiB, shared 6.1; counted
-   alive only ~6.5 GiB (targets 1,189 = 4.0 GiB, textures 3,301 = 1.8 GiB, buffers 456 MiB,
-   target copies 218 MiB). So **~8 GiB of video memory is in uncounted resources**
-   (gpu_memory.cpp's windows and lazy-pool copies first, then device.cpp, list.cpp): count those
-   next, then free what should not stay; textures are being dropped to make room for them.
-2. Then check the lighting pass's inputs: which textures its programs read that were not made
+1. **Why the lighting writes only alpha.** Find the programs that write `#5720`/`#1404` (the frame
+   description names each list's targets and programs) and check: the render-target write masks
+   and the blend state we build (pipeline*.cpp; a mask or blend mapped from the console's
+   CB_TARGET_MASK / CB_BLEND registers wrongly would leave RGB at the clear value); the export
+   format (a console 32_AR / FP16_ABGR export mapped to the wrong components; SDK docs first, rule
+   3, then the reference's export packing); a compute lighting pass writing through an image whose
+   format/component swizzle we decode wrongly (`formats.cpp`).
+2. Also check the lighting pass's inputs: which textures its programs read that were not made
    (the bindings log "not made now"); with them present the HDR target should light up.
 3. The spiky meshes (vertex positions in some mesh programs).
 4. **The lanes form's pixel shaders may have the same helper-lane loop:** `am_first_on` ballots
@@ -225,6 +230,11 @@ missing would give exactly this. The "made in all" figures in the memory line ar
    no ReBAR): use every feature it has that gains speed (async compute queues, wave64, AMD paths,
    SM 6.7+) without fallbacks; other hardware later. Note here what each such path requires
    (masks-form pixel programs: SM 6.7).
+
+**Research (2026-12-01, read before the speed and memory work):** `docsesearchram-and-amd-features.md`
+(ranked: lazy copies only where raw-read, async compute and copy queues with a phased plan, texture
+churn and fixed caps, upload rings, native FP16, ...) and `docsesearcham-and-build-cleanup.md`
+(where commit and RAM go, what is duplicated, unused switches, dead code, build flags).
 
 **Tools:** the world frame is now described and dumped in full (no length limit; every target):
 `AMERICAS_TRACE_FRAMES=<frame>` makes a later frame one too (run 0413 stopped before 2800). RGD captures a GPU hang even when the game's error is 0x887a0007 (reset); its output is

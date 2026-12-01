@@ -25,6 +25,7 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -78,6 +79,9 @@ void map_gpu_pages(uint64_t address, const int64_t* pages, uint64_t count, uint6
 // placed, the pages it put there; elsewhere `address` itself. nullptr where the GPU sees
 // nothing. `*bytes`: how many bytes from there stay in a row.
 const void* gpu_bytes_at(uint64_t address, uint64_t* bytes);
+// Our GPU memory alive (lazy-pool copies and how much of them is mapped, windows, the page
+// table), for the memory line.
+std::string gpu_memory_counts();
 // Where the title's CPU writes the bytes the GPU sees at [address, address + size), as
 // [first, end) ranges: its views of the pages the GPU's own mapping placed, elsewhere the
 // addresses themselves. False where the GPU sees pages no view of the title's shows.

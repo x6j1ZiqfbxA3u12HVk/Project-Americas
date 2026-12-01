@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -69,9 +70,24 @@ struct GpuMemory {
         if (!entries[k]) continue;  // no chunk is made for pages that stay unmapped
         it = known.emplace(page >> 10, std::make_unique<uint32_t[]>(1024)).first;  // zeroed
       }
-      it->second[page & 1023] = entries[k];
+      uint32_t& entry = it->second[page & 1023];
+      if (entry == entries[k]) continue;
+      count_lazy_entry(entry, -1);
+      count_lazy_entry(entries[k], +1);
+      entry = entries[k];
     }
     pending.emplace_back(first, std::move(entries));
+  }
+  // How many page-table entries name each lazy-pool page (by its entry value), under
+  // pending_lock: a page gets video memory when the first names it and gives it back when the
+  // last stops (update_tiles). `tile_changes`: the pages whose count went to or from 0.
+  std::unordered_map<uint32_t, uint32_t> lazy_refs;
+  std::vector<uint32_t> tile_changes;
+  void count_lazy_entry(uint32_t entry, int change) {
+    if (!entry || !lazy_ids[(entry >> 16) & 0xFFFF].load(std::memory_order_relaxed)) return;
+    uint32_t& refs = lazy_refs[entry];
+    if (change < 0 && refs == 0) return;
+    if ((change > 0 && refs++ == 0) || (change < 0 && --refs == 0)) tile_changes.push_back(entry);
   }
   // The pool's views on the CPU side (first page -> pages, first pool page), for host addresses.
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> pool_views;
@@ -97,11 +113,14 @@ struct GpuMemory {
   // The lazy pool (title memory's pages [0, lazy_pages)): the game streams its meshes and
   // textures into it (its 6.1 GiB allocation). Windows over it pinned in system memory took the
   // GPU's shared budget (7.3 GiB here) past its end, and the run out of memory. So the chunks
-  // (kLazyChunkPages each) the GPU maps get a copy in video memory instead, made when first mapped
-  // and kept up to date from the CPU's side: every page at first, then the pages written since
-  // (storage requests' page writes, the copies and loads we make into views of them:
-  // lazy_pages_written), up to kLazyUploadBytes at each page-table flush, before the submission's
-  // work. Writes the GPU makes stay in the copy.
+  // (kLazyChunkPages each) the GPU maps get a copy instead: a reserved buffer per chunk, with
+  // memory (a 64 KiB tile, the console's page size) only behind the pages the page table names
+  // (update_tiles). Whole chunks in video memory held 5.9 GiB with 2.3-2.5 GiB of it mapped
+  // (run 1201-0448), and the textures they crowded out were dropped (the black world). A page's
+  // copy is kept up to date from the CPU's side: all of it when it gets its tile, then what is
+  // written since (storage requests' page writes, the copies and loads we make into views of
+  // them: lazy_pages_written), up to kLazyUploadBytes at each page-table flush, before the
+  // submission's work. Writes the GPU makes stay in the copy.
   static constexpr uint64_t kLazyChunkPages = 1024;  // 64 MiB
   static constexpr uint64_t kLazyUploadBytes = uint64_t{96} << 20;
   HANDLE lazy_section = nullptr;
@@ -114,8 +133,23 @@ struct GpuMemory {
     uint64_t pages = 0;
     std::vector<uint8_t> dirty;
     uint64_t dirty_count = 0;
+    std::vector<int32_t> tile;  // per page: its tile in the tile heaps (heap * kTilesPerHeap + n), -1: none
   };
   std::unordered_map<uint64_t, LazyChunk> lazy_chunks;
+  std::unordered_map<uint32_t, uint64_t> lazy_by_window;  // window -> chunk
+  // The tiles behind the lazy copies: heaps of kTilesPerHeap tiles, in video memory while the
+  // card has room (lazy_room), else in system memory the GPU reads over the bus. Tiles are mapped
+  // and unmapped on the host queue (UpdateTileMappings), in order with the submissions: the
+  // console's queues all submit to that one queue.
+  static constexpr uint32_t kTilesPerHeap = 1024;  // 64 MiB
+  struct TileHeap {
+    ComPtr<ID3D12Heap> heap;
+    bool system = false;
+  };
+  std::vector<TileHeap> tile_heaps;
+  std::vector<int32_t> free_tiles;
+  uint64_t tiles_used[2] = {};  // video, system
+  std::vector<uint32_t> unmap_next;  // pages no entry named at the last flush: unmapped at this one
   // Windows that are lazy-pool copies (by window number; read without the lock by gpu_sees): a
   // copy holds what was last uploaded, which the game's own CPU writes may have changed since.
   std::array<std::atomic<uint8_t>, 65536> lazy_ids{};
@@ -177,52 +211,33 @@ struct GpuMemory {
     if (!lazy_section || first >= lazy_pages || windows.size() + 2 >= next_view) return c.window;
     c.pages = std::min(kLazyChunkPages, lazy_pages - first);
     const uint64_t bytes = c.pages * kPage, offset = first * kPage;
-    uint64_t free_bytes = 0;
-    const bool in_video = lazy_room(bytes, &free_bytes);
-    const bool in_system = !in_video && lazy_system_room(bytes);
-    if (!in_video && !in_system) {
-      static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
-        logf("gpu memory: lazy pool chunk %llu has no copy: the card has %s free, its shared memory no room either (copies so far %s)",
-             static_cast<unsigned long long>(chunk), format_bytes(free_bytes).c_str(), format_bytes(lazy_bytes).c_str());
-      }
-      c.retry_at = GetTickCount64() + 1000;  // asked again in a second: there may be room then
-      return c.window;
-    }
     c.mirror = static_cast<const uint8_t*>(
         MapViewOfFile(lazy_section, FILE_MAP_READ, static_cast<DWORD>(offset >> 32), static_cast<DWORD>(offset), bytes));
-    // In the card's memory, or (no room there) in system memory the GPU reads over the bus.
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    if (in_system) {
-      hp.Type = D3D12_HEAP_TYPE_CUSTOM;
-      hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
-      hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-    }
+    // A reserved buffer: no memory until update_tiles maps tiles under the pages entries name.
+    // Unmapped tiles read zeros and drop writes (tiled resources tier 2 and up).
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    if (!c.mirror || FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                            IID_PPV_ARGS(&c.vram)))) {
+    if (!c.mirror || FAILED(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&c.vram)))) {
       if (c.mirror) UnmapViewOfFile(const_cast<uint8_t*>(c.mirror));
       c.mirror = nullptr;
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu memory: no video memory copy of lazy pool chunk %llu", static_cast<unsigned long long>(chunk));
       return c.window;
     }
-    c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk) + (in_system ? " (system memory)" : "")).c_str());
-    (in_system ? lazy_system_bytes : lazy_bytes) += bytes;
+    c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk)).c_str());
     Window w;
     w.base = reinterpret_cast<uint64_t>(c.mirror);  // not a title address
     w.size = bytes;
     w.buffer = c.vram;
     c.window = add_window(std::move(w));
     lazy_ids[c.window & 0xFFFF].store(1, std::memory_order_relaxed);
+    lazy_by_window[c.window] = chunk;
     c.dirty.assign(c.pages, 0);
-    for (uint64_t k = 0; k < c.pages; ++k) mark_lazy(c, chunk, k);
+    c.tile.assign(c.pages, -1);
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 256) {
-      logf("gpu memory: window %u over lazy pool chunk %llu, in %s memory (%llu chunks): GPU 0x%llx, view 0x%llx", c.window,
-           static_cast<unsigned long long>(chunk), in_system ? "system" : "video", static_cast<unsigned long long>(lazy_chunks.size()),
+      logf("gpu memory: window %u over lazy pool chunk %llu (%llu chunks): GPU 0x%llx, view 0x%llx", c.window,
+           static_cast<unsigned long long>(chunk), static_cast<unsigned long long>(lazy_chunks.size()),
            static_cast<unsigned long long>(c.vram->GetGPUVirtualAddress()), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.mirror)));
     }
     return c.window;
@@ -244,6 +259,127 @@ struct GpuMemory {
     const uint8_t* from;          // the page in the chunk's read-only view
     uint64_t to;                  // its offset in the copy
   };
+  // Another heap of tiles: in video memory while the card has room, else in system memory.
+  bool grow_tiles() {
+    const uint64_t bytes = uint64_t{kTilesPerHeap} * kPage;
+    uint64_t free_bytes = 0;
+    const bool in_video = lazy_room(bytes, &free_bytes);
+    const bool in_system = !in_video && lazy_system_room(bytes);
+    if (!in_video && !in_system) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+        logf("gpu memory: no room for more lazy-pool tiles: the card has %s free, its shared memory none either (%s of tiles)",
+             format_bytes(free_bytes).c_str(), format_bytes(lazy_bytes + lazy_system_bytes).c_str());
+      }
+      return false;
+    }
+    D3D12_HEAP_DESC hd{};
+    hd.SizeInBytes = bytes;
+    hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (in_system) {
+      hd.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+      hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+      hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    }
+    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    TileHeap h;
+    h.system = in_system;
+    if (FAILED(device->CreateHeap(&hd, IID_PPV_ARGS(&h.heap)))) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu memory: a heap of lazy-pool tiles in %s memory not made", in_system ? "system" : "video");
+      return false;
+    }
+    h.heap->SetName(in_system ? L"lazy pool tiles (system memory)" : L"lazy pool tiles");
+    (in_system ? lazy_system_bytes : lazy_bytes) += bytes;
+    const int32_t base = static_cast<int32_t>(tile_heaps.size() * kTilesPerHeap);
+    tile_heaps.push_back(std::move(h));
+    for (int32_t k = kTilesPerHeap - 1; k >= 0; --k) free_tiles.push_back(base + k);
+    return true;
+  }
+  // Tiles under the lazy pages page-table entries name now, and none under those no entry has
+  // named since the last flush (a flush later than the entries stopped: the table without them
+  // has run by then), on the host queue ahead of this submission. Under lock.
+  void update_tiles() {
+    std::vector<uint32_t> map, unmap;
+    {
+      std::lock_guard p(pending_lock);
+      if (tile_changes.empty() && unmap_next.empty()) return;
+      for (const uint32_t e : unmap_next) {
+        const auto it = lazy_refs.find(e);
+        if (it == lazy_refs.end() || it->second == 0) unmap.push_back(e);
+      }
+      unmap_next.clear();
+      for (const uint32_t e : tile_changes) {
+        const auto it = lazy_refs.find(e);
+        if (it != lazy_refs.end() && it->second) {
+          map.push_back(e);
+        } else {
+          unmap_next.push_back(e);
+          if (it != lazy_refs.end()) lazy_refs.erase(it);
+        }
+      }
+      tile_changes.clear();
+    }
+    present::HostGpu* gpu = present::host_gpu();
+    if (!gpu) return;
+    // One call per buffer and heap (mapping) or per buffer (unmapping).
+    struct Group {
+      std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
+      std::vector<UINT> offsets;
+    };
+    std::map<std::pair<ID3D12Resource*, int32_t>, Group> maps;
+    std::map<ID3D12Resource*, Group> unmaps;
+    for (const uint32_t e : unmap) {
+      const auto w = lazy_by_window.find(e >> 16);
+      if (w == lazy_by_window.end()) continue;
+      LazyChunk& c = lazy_chunks[w->second];
+      const uint32_t page = e & 0xFFFF;
+      if (page >= c.pages || c.tile[page] < 0) continue;
+      unmaps[c.vram.Get()].at.push_back({page, 0, 0, 0});
+      --tiles_used[tile_heaps[c.tile[page] / kTilesPerHeap].system];
+      free_tiles.push_back(c.tile[page]);  // a later mapping of it comes after this unmapping on the queue
+      c.tile[page] = -1;
+    }
+    bool full = false;
+    std::vector<uint32_t> left;
+    for (const uint32_t e : map) {
+      const auto w = lazy_by_window.find(e >> 16);
+      if (w == lazy_by_window.end()) continue;
+      LazyChunk& c = lazy_chunks[w->second];
+      const uint32_t page = e & 0xFFFF;
+      if (page >= c.pages || c.tile[page] >= 0) continue;
+      if (free_tiles.empty() && (full || !grow_tiles())) {
+        full = true;
+        left.push_back(e);  // tried again at the next flush: there may be room then
+        continue;
+      }
+      const int32_t t = free_tiles.back();
+      free_tiles.pop_back();
+      c.tile[page] = t;
+      ++tiles_used[tile_heaps[t / kTilesPerHeap].system];
+      Group& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+      g.at.push_back({page, 0, 0, 0});
+      g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
+      mark_lazy(c, w->second, page);  // its bytes, before work that reads it
+    }
+    if (!left.empty()) {
+      std::lock_guard p(pending_lock);
+      tile_changes.insert(tile_changes.end(), left.begin(), left.end());
+    }
+    for (auto& [resource, g] : unmaps) {
+      const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
+      const UINT count = static_cast<UINT>(g.at.size());
+      gpu->queue->UpdateTileMappings(resource, count, g.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count,
+                                     D3D12_TILE_MAPPING_FLAG_NONE);
+    }
+    for (auto& [key, g] : maps) {
+      const std::vector<UINT> ones(g.at.size(), 1u);
+      gpu->queue->UpdateTileMappings(key.first, static_cast<UINT>(g.at.size()), g.at.data(), nullptr, tile_heaps[key.second].heap.Get(),
+                                     static_cast<UINT>(g.offsets.size()), nullptr, g.offsets.data(), ones.data(),
+                                     D3D12_TILE_MAPPING_FLAG_NONE);
+    }
+  }
   std::vector<LazyCopy> take_lazy() {
     std::vector<LazyCopy> plan;
     uint64_t bytes = 0;
@@ -252,10 +388,11 @@ struct GpuMemory {
       LazyChunk& c = lazy_chunks[chunk];
       for (uint64_t k = 0; k < c.pages && bytes + kPage <= kLazyUploadBytes; ++k) {
         if (!c.dirty[k]) continue;
-        plan.push_back({c.vram, c.mirror + k * kPage, k * kPage});
-        bytes += kPage;
         c.dirty[k] = 0;
         --c.dirty_count;
+        if (c.tile[k] < 0) continue;  // no memory behind it: uploaded when it gets a tile
+        plan.push_back({c.vram, c.mirror + k * kPage, k * kPage});
+        bytes += kPage;
       }
       if (!c.dirty_count) dirty_chunks.erase(dirty_chunks.begin());
     }
@@ -977,11 +1114,31 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   {
     std::lock_guard g(memory().lock);
     if (GpuMemory* m = ready()) {
+      m->update_tiles();
       plan = m->take_lazy();
       m->flush(list);
     }
   }
   record_lazy_copies(list, plan);
+}
+
+// What GPU memory of ours is alive, for the memory line: the lazy-pool copies' tiles (in use,
+// in video and in system memory, of the heaps made), the windows over title memory, the page
+// table.
+std::string gpu_memory_counts() {
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  if (!m.usable) return std::string();
+  uint64_t windows = 0, window_bytes = 0;
+  for (uint32_t n = 0; n < m.windows.size(); ++n) {
+    if (m.lazy_by_window.count(n) || !m.windows[n].buffer) continue;
+    ++windows;
+    window_bytes += m.windows[n].size;
+  }
+  return "lazy-pool copies: " + std::to_string(m.lazy_chunks.size()) + " chunks, tiles in use " + format_bytes(m.tiles_used[0] * kPage) +
+         " in video memory (of " + format_bytes(m.lazy_bytes) + "), " + format_bytes(m.tiles_used[1] * kPage) + " in system memory (of " +
+         format_bytes(m.lazy_system_bytes) + "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
+         "); page table " + format_bytes(kTableEntries * 4);
 }
 
 }  // namespace am::rt::d3d12x
