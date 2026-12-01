@@ -327,8 +327,13 @@ class PipelineMaker {
 
 std::atomic<uint64_t> g_compute_queued{0}, g_compute_made{0}, g_compute_missing{0}, g_compute_refused{0};
 
+// Threads for making pipelines: as many as the CPU has (they run below normal priority, so the
+// title's own threads come first). Two fixed threads left the world's ~1,000 new pipelines at
+// its start queued for seconds, and their draws skipped meanwhile.
+int maker_threads() { return static_cast<int>(std::max(2u, std::thread::hardware_concurrency())); }
+
 PipelineMaker& pipeline_maker() {
-  static PipelineMaker* const m = new PipelineMaker(2);
+  static PipelineMaker* const m = new PipelineMaker(maker_threads());
   return *m;
 }
 // Programs over kLargeDxil bytes are made on a lane of their own: the driver can take minutes
@@ -1316,7 +1321,7 @@ std::vector<uint8_t> geometry_shader(const std::vector<uint8_t>& vs, const std::
 // seconds), and made inside a draw that stalled the title's recording threads past its watchdog.
 // A draw whose pipeline is still being made is skipped.
 PipelineMaker& graphics_pipeline_maker() {
-  static PipelineMaker* const m = new PipelineMaker(2);
+  static PipelineMaker* const m = new PipelineMaker(maker_threads());
   return *m;
 }
 
