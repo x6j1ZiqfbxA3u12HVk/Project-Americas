@@ -65,6 +65,10 @@ bool resource_memory(const void* object, D3D12_RESOURCE_DESC* desc, uint64_t* ad
 // The title's texture the GPU writes whose memory starts at `address` (the latest placed
 // there); nullptr for none.
 const void* gpu_texture_at(uint64_t address);
+// Of the title's GPU-written textures whose memory starts at `address` (the title places several
+// over the same memory: shadow maps of different sizes), the latest of that width and height;
+// nullptr for none.
+const void* gpu_texture_at_sized(uint64_t address, uint64_t width, uint32_t height);
 // The one whose memory holds `address` (and its start); nullptr for none.
 const void* gpu_texture_covering(uint64_t address, uint64_t* base);
 // The XMemAlloc attributes for a resource's memory of `size` bytes at `alignment`.

@@ -34,12 +34,15 @@ namespace xalloc = hle::xalloc;
 std::mutex g_gpu_textures_lock;
 std::map<uint64_t, const void*> g_gpu_textures;
 std::map<uint64_t, uint64_t> g_gpu_texture_sizes;  // by start: bytes
+// Every one placed at each start, oldest first (aliased memory: several at one address).
+std::map<uint64_t, std::vector<const void*>> g_gpu_textures_all;
 
 void note_gpu_texture(const void* resource, const D3D12_RESOURCE_DESC& d, uint64_t address) {
   if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !address) return;
   if (!(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) return;
   std::lock_guard g(g_gpu_textures_lock);
   g_gpu_textures[address] = resource;  // the latest placed there wins (aliased memory)
+  g_gpu_textures_all[address].push_back(resource);
   D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(d);
   g_gpu_texture_sizes[address] = info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
 }
@@ -48,6 +51,10 @@ void forget_gpu_texture(const void* resource, uint64_t address) {
   std::lock_guard g(g_gpu_textures_lock);
   auto it = g_gpu_textures.find(address);
   if (it != g_gpu_textures.end() && it->second == resource) g_gpu_textures.erase(it);
+  if (auto all = g_gpu_textures_all.find(address); all != g_gpu_textures_all.end()) {
+    std::erase(all->second, resource);
+    if (all->second.empty()) g_gpu_textures_all.erase(all);
+  }
 }
 
 struct Resource : Object {
@@ -185,6 +192,17 @@ const void* gpu_texture_at(uint64_t address) {
   std::lock_guard g(g_gpu_textures_lock);
   auto it = g_gpu_textures.find(address);
   return it == g_gpu_textures.end() ? nullptr : it->second;
+}
+
+const void* gpu_texture_at_sized(uint64_t address, uint64_t width, uint32_t height) {
+  std::lock_guard g(g_gpu_textures_lock);
+  auto it = g_gpu_textures_all.find(address);
+  if (it == g_gpu_textures_all.end()) return nullptr;
+  for (auto r = it->second.rbegin(); r != it->second.rend(); ++r) {
+    D3D12_RESOURCE_DESC d{};
+    if (resource_memory(*r, &d, nullptr) && d.Width == width && d.Height == height) return *r;
+  }
+  return nullptr;
 }
 
 const void* gpu_texture_covering(uint64_t address, uint64_t* base) {

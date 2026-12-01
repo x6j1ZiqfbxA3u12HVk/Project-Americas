@@ -188,19 +188,30 @@ otherwise (the per-class records at a table like `0xde9677ed0`, 16 bytes a class
 `2de780d5...` and `be0880d5...`, each an ExecuteIndirect dispatch.
 * Both masks are written correctly (dumped: class bits like `0x20000081`; the R8 mask is 1 in
   every tile, 3 in some). So every world tile goes to the compute path.
-* **The compute lighting never runs: its indirect arguments are (0, 1, 1)**
-  (`AMERICAS_WATCH_INDIRECT=2de780d5+be0880d5`). The group count comes from `26e680d5...` (one
-  group), which reads a tile count of **0** from element 4 of a 13-entry R32_UINT buffer at
-  `0xDE702EEB0` (probe). **Nothing writes that buffer in 2,200 world frames**
-  (`AMERICAS_WATCH_WRITES=de702eeb0`).
-* The tile appends should come from the classification `2dcd80d5...` (320x180 groups of 8x8,
-  wave64, frame list "dispatch(320,180)" twice, the other `163680d5...`): four wave-aggregated
-  `buffer_atomic_add`s. A probe shows it runs and reads its 160x90 R32_UINT class mask (T# at
-  `0x104EA90000`, plausible bits), but **none of its four atomics is ever reached**, nor the point
-  just before them (HLSL line ~8147 of its translation, before the `s[38]` mask test).
-  **Next: bisect with probes between its first image load (HLSL line ~760) and line ~8147** to
-  find the branch that sends every wave away (a translation bug in a wave or mask idiom is the
-  likely cause; check the SDK docs and the reference for the idiom found).
+* **The compute lighting runs with 0 groups** (`AMERICAS_WATCH_INDIRECT=2de780d5+be0880d5`:
+  (0,1,1)): its group count (`26e680d5...`) reads tile count 0 from a 13-entry R32 buffer at
+  `0xDE702EEB0`, which nothing writes. Its appender `2dcd80d5...` (320x180) handles **class 6
+  only**: it goes on only for 16x16 tiles whose 160x90 class mask (`0x104EA90000`) has bit 6, and
+  no sampled tile has it (bisect probe: every wave leaves at its first test). So this count may be
+  right for the scene; `163680d5...` is the sibling for another class.
+* **Open question: who should light the world tiles.** The 20x12 R8 mask has bit 0 in every
+  tile, which keeps every light raster pass off them. A variant of the light VS ignoring that mask
+  made the passes draw world tiles, but the light target still lit only a horizon band (rows
+  ~470-569, run 1535), also with the depth test forced to "always". Next: find the writer of the
+  R8 mask (a 20x12 R8_UINT UAV at about `0x104EA50000`) and what its bit 0 means; and why the
+  light pixel shaders output 0 off the horizon band (their inputs: G-buffer, shadow maps, the
+  `s[11]` scale).
+* **Shadow maps (fixed, 2nd commit of the day):** the light shaders read the cascades and the
+  point-light cubes through title-built T#s. Three faults: several depth textures sit at one
+  address (768x768x6, 1024x1024x3, 2048x2048) and the lookup took whichever was placed last
+  (`gpu_texture_at_sized` now takes the T#'s size); a depth texture's T# was bound to its colour
+  twin, which only shaders write (the drawn shadow depth never reached it: reads now come from
+  the depth texture, writes still go to the twin, `read_depth_itself`); and a 2D view of an array
+  texture is invalid in D3D12 (array textures now get array views of slice 0). Not yet seen to
+  light the world (the frame dumped in run 1547 was a transition frame with an empty G-buffer).
+* Caveat: the final screenshots in these runs are the intro's credits over black; that sequence
+  may be black by design for a while. Judge the lighting by the light target (f10) and the
+  tone-mapped f24 targets of a frame whose G-buffer is filled, not by the screenshot alone.
 * Fixed on the way (this commit): a title-built T# of a GPU-written texture in its own format and
   size binds that texture (it was made from stale title memory); GPU-written colour 2D textures
   are created **castable** to every format of their texel size (relaxed format casting,
@@ -220,7 +231,8 @@ values. Probe variants this session were written with `am_atomic(2u, 0xFF00003FF
 slot counter (each invocation its own debug slot): see the scratchpad scripts' pattern.
 
 **Next steps, in order:**
-1. **The classification's appends** (just above): bisect `2dcd80d5...` with probes.
+1. **Who lights the world tiles** (the open question just above): the R8 mask's writer and the
+   light pixel shaders' zero output off the horizon band, on a frame whose G-buffer is filled.
 2. The main depth (format 19, flags 0x1800006) also gets a UAV (view format 41, R32_FLOAT): a
    compute writes its depth plane. Not twinned yet; needs "written since" tracking.
 3. The magenta garbage at the bottom of the HDR target, the spiky meshes.

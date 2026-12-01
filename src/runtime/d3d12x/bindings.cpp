@@ -358,6 +358,8 @@ D3D12_SAMPLER_DESC sampler_from(const uint32_t w[4], bool& compare) {
 struct Bindings;
 void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
                  const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout);
+// A depth texture's binding made on its twin: its reads from the depth texture itself.
+void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* console_depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& view);
 // Every T# made (diagnosis: which ones a depth texture's memory had before it, bindings_report_views_in).
 struct TSharpSeen {
   uint64_t address;
@@ -714,13 +716,20 @@ struct Bindings {
     // twin, which shaders write (the lighting's material classes into its D16S8) and the plane
     // pass (list.cpp) draws into the depth texture. Made from title memory instead, the writes
     // were dropped and the light passes, testing "equal" against the plane, drew nothing.
-    if (const void* gpu = gpu_texture_at(address)) {
+    // Of several textures the title placed at this memory (shadow maps of different sizes), the
+    // one of the T#'s size.
+    if (const void* gpu = gpu_texture_at_sized(address, desc.Width, desc.Height)) {
       D3D12_RESOURCE_DESC rd{};
       if (resource_memory(gpu, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && rd.Width == desc.Width &&
           rd.Height == desc.Height) {
         if (ID3D12Resource* twin = host_depth_twin(gpu)) {
           const size_t before = images.size();
           add_texture(this, desc, view, address, words, twin, layout);
+          // Its reads (loads and samples) from the depth texture itself: what draws wrote there
+          // (shadow maps are drawn, never written by shaders: read through the twin they were
+          // empty and everything nearer than the shadows' end was dark). Writes stay on the twin,
+          // which the plane pass draws into the depth texture before it is drawn into again.
+          if (images.size() > before) read_depth_itself(this, images.back(), gpu, view);
           static std::atomic<int> told{0};
           if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
             logf("gpu: a title T# of depth texture #%04llx's plane (%llux%u, format %u as %u): its twin%s",
@@ -1830,6 +1839,16 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     const bool cube = kind == 11 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.DepthOrArraySize >= 6 &&
                       hd.DepthOrArraySize % 6 == 0;
     const UINT slices = hd.DepthOrArraySize;
+    // A 2D T# of a texture of several slices (a shadow map's cascades, its faces read one by one):
+    // its first slice through an array view (D3D12 takes no 2D view of an array; the shaders'
+    // 2D reads give an array view slice 0).
+    const bool array2d = !three_d && !cube && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && slices > 1;
+    if (array2d) {
+      const UINT plane = v.Texture2D.PlaneSlice;
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+      v.Texture2DArray = {0, mips, 0, 1, plane, 0.0f};
+      image_flags |= shader::kImageArray;
+    }
     if (three_d) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
       v.Texture3D = {0, mips, 0.0f};
@@ -1879,6 +1898,9 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
           } else if (cube) {
             u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
             u.Texture2DArray = {0, 0, slices, 0};  // every face
+          } else if (array2d) {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            u.Texture2DArray = {0, 0, 1, 0};  // its first slice, as the srv
           }
           b->device->CreateUnorderedAccessView(host, nullptr, &u, uav_slot);
           ib.uav = uav;
@@ -2147,6 +2169,47 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (logged.fetch_add(1) < 200) {
     logf("gpu: texture %ux%u, %u mips, format %u, mode %u, at 0x%s: view %u", width, height, mips, format, layout.swizzle_mode,
          hex(address).c_str(), index);
+  }
+}
+
+void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* console_depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& view) {
+  ID3D12Resource* depth = host_texture(console_depth, false);
+  if (!depth) return;
+  const D3D12_RESOURCE_DESC dd = depth->GetDesc();
+  if (dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.SampleDesc.Count > 1) return;
+  D3D12_CPU_DESCRIPTOR_HANDLE slot{};
+  const uint32_t index = allocate_view_slot(&slot);
+  if (!index) return;
+  D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
+  uint32_t image_flags = 0;
+  if (!host_view_desc(b->device.Get(), dd.Format, v, 1, image_flags)) {
+    release_view_slot(index);
+    return;
+  }
+  if (dd.DepthOrArraySize > 1) {  // its first slice, as the twin's views (add_texture)
+    const UINT plane = v.Texture2D.PlaneSlice;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    v.Texture2DArray = {0, 1, 0, 1, plane, 0.0f};
+    image_flags |= shader::kImageArray;
+  }
+  b->device->CreateShaderResourceView(depth, &v, slot);
+  // The twin's read view goes; its writable view stays. The binding goes with the twin
+  // (bindings_forget_host: the depth texture and its twin are released together).
+  ID3D12Resource* twin = nullptr;
+  if (auto it = b->host_views.find(ib.srv); it != b->host_views.end()) {
+    twin = it->second;
+    b->host_views.erase(it);
+  }
+  release_view_slot(ib.srv);
+  ib.srv = ib.alt = index;
+  ib.flags = (ib.flags & (shader::kImageHasUav | shader::kImageArray)) | image_flags;  // loads read the srv
+  if (twin) b->host_views[index] = twin;
+  b->table_dirty = true;
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("gpu: a title T# of depth texture #%04llx (%llux%u x%u): reads from the depth texture, writes to its twin",
+         static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_depth) >> 4) & 0xFFFF), static_cast<unsigned long long>(dd.Width),
+         dd.Height, dd.DepthOrArraySize);
   }
 }
 
