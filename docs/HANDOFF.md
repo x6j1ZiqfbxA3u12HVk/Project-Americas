@@ -151,44 +151,50 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~01:05.*
+*As of 2026-12-01 ~01:45.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world and starts the intro;
-2D and the intro video draw. The 3D world has never drawn yet.
+2D and the intro video draw. The 3D world has never drawn: the GPU hangs at the world's start
+(script steps 25-29) in every run.
 
 **Done this session (committed):**
-* Rule 3 and CLAUDE.md: read the SDK docs' page on a feature first, then the reference. The SDK's
-  mesh-shader facts are in section 5.
-* Cleanup (~12.9 GB): old translator versions (`dxil\rt4`, `rt5`, `rt`), old-format and
-  pre-fix mesh DXIL, `cache\shaders\hlsl`, `bench`, the LLVM sources and archives, screenshots,
-  old executables. Kept: `rt6`, `by-source` (the service reuses it), `pack`, `runtime`.
-* **DRED names a direct `DispatchMesh`:** each host list recording gets a debug name
-  (`am list N`); DRED keeps it when it reports a reset list's address as 0, and the mesh names are
-  looked up by it (marker texts never reached DRED's report on this PC).
-* **The repeated world-start loss is pipeline `41b870cd57471866`** (mesh program
-  `f40880d5f64bff035ba146ee817f80d55d21fe037047f1ad`, pixel `041980d52fa1fe03…`; a direct
-  DispatchMesh of 1 group, run 0046: `0x887a0006`, DRED op 37). With its draws skipped
-  (`-Set AMERICAS_SKIP_DRAWS=41b870cd`, run 0052) the world got past every earlier loss point to
-  script step 29, where the device was **reset** (`0x887a0007`) with no unfinished list in DRED:
-  a different, new failure.
+* Rule 3 and CLAUDE.md: read the SDK docs' page on a feature first, then the reference.
+* Cleanup (~12.9 GB) of old translator versions, old DXIL, sources and archives (see PLAN).
+* DRED names every Dispatch, ExecuteIndirect and DispatchMesh in its report, by the recording's
+  debug name (`am list N`; DRED gives a reset list's address as 0 and kept no marker texts here).
+* Host textures are checked against the video memory budget DXGI reports before each is made
+  (one that does not fit waits; the oldest go). Bursts went 1 GiB over the budget at the world's
+  start before.
+
+**What the runs of 2026-12-01 showed (logs `run-1201-*`):**
+* Every loss is a GPU timeout (Windows live dumps `C:\Windows\LiveKernelReports\WATCHDOG\*.dmp`,
+  bugcheck 0x141 in amdkmdag.sys, one per run; read with cdb, PLAN's WinDbg row). The PC's
+  display freezes for seconds each time: runs only when the user is away.
+* DRED stopped twice at mesh pipeline `41b870cd57471866` (mesh program `f40880d5…`, runs 0046,
+  0126), with page faults at addresses no allocation ever had (`0x44a2a48000`, `0xdb33754fd000`:
+  DRED lists none, live or freed). Once at an ExecuteIndirect (run 0119).
+* Not the cause: video memory over budget (run 0119 held 2.5 GiB under it, still hung); the split
+  program `24ea…` (skipped in run 0133, still hung); 41b8 alone (skipped in run 0052, the GPU hung
+  later anyway, `0x887a0007`). With GPU-based validation on 41b8's lists (run 0059, debug layer on)
+  there was no hang and no validation error, but the run was far slower.
+* **Found, not yet fixed:** every host texture view is a 2D view (`host_view_desc`), while the
+  translated programs declare `Texture1D`, `Texture3D`, `TextureCube` or arrays from the console
+  instruction's dimension (`am_load_1d` etc.). A view whose dimension differs from the declared
+  one is undefined in D3D12. 41b8's mesh program does a 1D `image_load`. The reference also picks
+  the type from the instruction, but its host views follow the title's own view types.
 
 **Next steps, in order:**
-1. **Why `f40880d5…` hangs the GPU** (848 dwords, wave64, lanes as threads; it reads meshlet data
-   through `s_buffer_load`, typed buffer loads `tbuffer_load_format_*`, `image_load`,
-   `image_sample_lz`). Rule 3 first: the SDK docs' mesh pages, then how the reference translates
-   typed buffer loads and image reads in mesh programs. Then its HLSL
-   (`am-shaders translate f40880d5… --raw <dir>`): loops with a count from memory, the typed loads'
-   format decoding, the image helpers.
-2. The device reset at step 29 with 41b8 skipped: `0x887a0007` with no unfinished list may be a
-   driver timeout of other work or memory pressure; look at the log's memory lines before it and
-   at `logs\hang.txt`.
-3. Mesh dispatches over 65,535 groups: the console runs them (SDK docs); we skip them, the
-   reference clamps. Split them into several dispatches with a group offset.
+1. Make host views match the console descriptor's type (1D, 3D, cube, arrays: the host resource
+   and its view, and the image flags the programs read), so declared and bound dimensions agree;
+   read the SDK docs on texture dimensions first (rule 3). Then one run at the world's start.
+2. If it still hangs: `AMERICAS_SLOT_CHECK=1` with slot-guarded programs for freed view slots, and
+   a WATCHDOG/AMD_WATCHDOG dump read for the hung engine's state.
+3. Mesh dispatches over 65,535 groups: split into several dispatches with a group offset (we skip
+   them now; the console runs them, SDK docs).
 4. As before: the reference's GPU write-back for the lazy copies; the masks-form programs AMD's
    compiler crashes on (`cache\d3d12\compiler-crashes.txt`); speed.
 
-**Shader service:** off; ~6,800 programs from older translations left. Restart when not testing:
-`scripts\shader-service.ps1`.
+**Shader service:** running, on demand (the game's requests); stop it for measured runs.
 
 **Installed diagnostic variants:** none.
 
