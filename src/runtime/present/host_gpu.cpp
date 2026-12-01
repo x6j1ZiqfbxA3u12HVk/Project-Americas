@@ -93,8 +93,8 @@ std::atomic<DispatchNamer> g_dispatch_namer{nullptr};
 void set_dispatch_namer(DispatchNamer namer) { g_dispatch_namer = namer; }
 std::atomic<DispatchNamer> g_indirect_namer{nullptr};
 void set_indirect_namer(DispatchNamer namer) { g_indirect_namer = namer; }
-std::atomic<NameNamer> g_mesh_namer{nullptr};
-void set_mesh_namer(NameNamer namer) { g_mesh_namer = namer; }
+std::atomic<DispatchNamer> g_mesh_namer{nullptr};
+void set_mesh_namer(DispatchNamer namer) { g_mesh_namer = namer; }
 std::atomic<LossReporter> g_loss_reporter{nullptr};
 void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
 std::mutex g_named_traces_lock;
@@ -129,6 +129,7 @@ void report_dred(ID3D12Device* device) {
       logf("gpu: DRED: list %p (%s) stopped after %u of %u operations", static_cast<const void*>(n->pCommandList),
            n->pCommandListDebugNameW ? narrow(n->pCommandListDebugNameW).c_str() : "no name", done, n->BreadcrumbCount);
       const UINT from = done > 6 ? done - 6 : 0, to = std::min<UINT>(n->BreadcrumbCount, done + 4);
+      const std::string list_name = n->pCommandListDebugNameW ? narrow(n->pCommandListDebugNameW) : std::string();
       // Every context text DRED kept near the stop (markers name the work after them).
       for (UINT c = 0; c < n->BreadcrumbContextsCount; ++c) {
         const UINT at = n->pBreadcrumbContexts[c].BreadcrumbIndex;
@@ -148,17 +149,17 @@ void report_dred(ID3D12Device* device) {
           // Which program: the list's dispatches are counted up to this one.
           uint32_t nth = 0;
           for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
-          if (const DispatchNamer namer = g_dispatch_namer.load()) context = namer(n->pCommandList, nth);
+          if (const DispatchNamer namer = g_dispatch_namer.load()) context = namer(list_name, nth);
         }
         if (n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH && context.empty()) {
           uint32_t nth = 0;
           for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
-          if (const NameNamer namer = g_mesh_namer.load(); namer && n->pCommandListDebugNameW) context = namer(narrow(n->pCommandListDebugNameW), nth);
+          if (const DispatchNamer namer = g_mesh_namer.load()) context = namer(list_name, nth);
         }
         if (n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT && context.empty()) {
           uint32_t nth = 0;
           for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
-          if (const DispatchNamer namer = g_indirect_namer.load()) context = namer(n->pCommandList, nth);
+          if (const DispatchNamer namer = g_indirect_namer.load()) context = namer(list_name, nth);
         }
         logf("gpu: DRED:   %s%u %s%s%s", i == done ? "-> " : "   ", i, name ? name : ("op " + std::to_string(n->pCommandHistory[i])).c_str(),
              context.empty() ? "" : ": ", context.c_str());

@@ -301,11 +301,10 @@ void capture(Recording& r, Command& c) {
 
 // ---- the host list ----
 
-void forget_dispatch_names(const void* list);
-std::string dispatch_name(const void* list, uint32_t nth);
-std::string indirect_name(const void* list, uint32_t nth);
+std::string dispatch_name(const std::string& list, uint32_t nth);
+std::string indirect_name(const std::string& list, uint32_t nth);
 std::string mesh_name(const std::string& list, uint32_t nth);
-void note_mesh_name(const std::string& list, std::string name);
+void note_name(const std::string& list, int kind, std::string name);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
 // summary describes is recorded counts its GPU work (pipeline statistics: mesh threads and the
@@ -516,9 +515,8 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.dispatched.clear();
   h.epoch = bindings_drop_epoch();
   if (present::dred_enabled()) {
-    forget_dispatch_names(h.list.Get());
     // A name of its own for each recording: DRED reports a reset list's address as 0 but keeps
-    // its debug name, by which the mesh dispatches' names are found.
+    // its debug name, by which its operations' names are found.
     static std::atomic<uint64_t> recordings{0};
     h.dred_name = "am list " + std::to_string(recordings.fetch_add(1, std::memory_order_relaxed));
     const std::wstring wn(h.dred_name.begin(), h.dred_name.end());
@@ -716,67 +714,42 @@ D3D12_GPU_VIRTUAL_ADDRESS set_heaps(HostList& h, ID3D12GraphicsCommandList* list
   return bindings_table();
 }
 
-// With DRED: each host list's dispatches, in order (program and grid), to name the one a lost
-// device stopped at. Cleared when the list is reset.
+// With DRED: each recording's dispatches, ExecuteIndirects and mesh dispatches, in order (what
+// runs, with its grid or arguments), by the recording's debug name (HostList::dred_name; DRED
+// reports a reset list's address as 0 but keeps its name), to name the one a lost device stopped
+// at. The latest 4096 recordings are kept.
 std::mutex g_dispatch_names_lock;
-std::map<const void*, std::vector<std::string>> g_dispatch_names;
+struct RecordingNames {
+  std::vector<std::string> of[3];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh
+};
+std::map<std::string, RecordingNames> g_recording_names;
+std::deque<std::string> g_recording_order;
 
-void note_dispatch_name(const void* list, std::string name) {
+void note_name(const std::string& list, int kind, std::string name) {
   std::lock_guard g(g_dispatch_names_lock);
-  auto& v = g_dispatch_names[list];
-  if (v.size() < 16384) v.push_back(std::move(name));
-}
-
-std::map<const void*, std::vector<std::string>> g_indirect_names;  // the same for ExecuteIndirect
-
-void note_indirect_name(const void* list, std::string name) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto& v = g_indirect_names[list];
-  if (v.size() < 16384) v.push_back(std::move(name));
-}
-
-std::string indirect_name(const void* list, uint32_t nth) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto it = g_indirect_names.find(list);
-  return it == g_indirect_names.end() || nth >= it->second.size() ? std::string() : it->second[nth];
-}
-
-// DispatchMesh names by the recording's debug name (HostList::dred_name); the latest 4096
-// recordings are kept.
-std::map<std::string, std::vector<std::string>> g_mesh_names;
-std::deque<std::string> g_mesh_name_order;
-
-void note_mesh_name(const std::string& list, std::string name) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto [it, added] = g_mesh_names.try_emplace(list);
+  auto [it, added] = g_recording_names.try_emplace(list);
   if (added) {
-    g_mesh_name_order.push_back(list);
-    if (g_mesh_name_order.size() > 4096) {
-      g_mesh_names.erase(g_mesh_name_order.front());
-      g_mesh_name_order.pop_front();
+    g_recording_order.push_back(list);
+    if (g_recording_order.size() > 4096) {
+      g_recording_names.erase(g_recording_order.front());
+      g_recording_order.pop_front();
     }
   }
-  if (it->second.size() < 16384) it->second.push_back(std::move(name));
+  if (it->second.of[kind].size() < 16384) it->second.of[kind].push_back(std::move(name));
 }
 
-std::string mesh_name(const std::string& list, uint32_t nth) {
+std::string name_of(const std::string& list, int kind, uint32_t nth) {
   std::lock_guard g(g_dispatch_names_lock);
-  auto it = g_mesh_names.find(list);
-  return it == g_mesh_names.end() || nth >= it->second.size() ? std::string() : it->second[nth];
+  auto it = g_recording_names.find(list);
+  return it == g_recording_names.end() || nth >= it->second.of[kind].size() ? std::string() : it->second.of[kind][nth];
 }
 
-void forget_dispatch_names(const void* list) {
-  std::lock_guard g(g_dispatch_names_lock);
-  g_dispatch_names.erase(list);
-  g_indirect_names.erase(list);
+std::string dispatch_name(const std::string& list, uint32_t nth) {
+  const std::string n = name_of(list, 0, nth);
+  return n.empty() ? n : "program " + n;
 }
-
-std::string dispatch_name(const void* list, uint32_t nth) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto it = g_dispatch_names.find(list);
-  if (it == g_dispatch_names.end() || nth >= it->second.size()) return {};
-  return "program " + it->second[nth];
-}
+std::string indirect_name(const std::string& list, uint32_t nth) { return name_of(list, 1, nth); }
+std::string mesh_name(const std::string& list, uint32_t nth) { return name_of(list, 2, nth); }
 
 // Split programs (shader/translate.h, split mode): their scratch (the round flags, then a block
 // a group) and the predicate later rounds run on (a copy of their flags). One of each for every
@@ -1316,7 +1289,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   }
   if (gx == 0 || gy == 0 || gz == 0) return;  // nothing to run
   if (present::dred_enabled()) {  // names the dispatch's program and grid in DRED's breadcrumbs
-    note_dispatch_name(list, compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" +
+    note_name(h.dred_name, 0, compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" +
                                  std::to_string(gz));
     char text[96];
     std::snprintf(text, sizeof text, "CS %s %llux%llux%llu", compute_marker_of(h.pipeline).substr(0, 16).c_str(),
@@ -1600,7 +1573,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   }
   if (present::dred_enabled()) {
     const std::string name = describe_pipeline(h.pipeline).substr(0, 120) + ", " + std::to_string(groups) + " groups";
-    note_mesh_name(h.dred_name, name);
+    note_name(h.dred_name, 2, name);
     // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
     const std::string marker = "DispatchMesh " + name;
     const std::wstring w(marker.begin(), marker.end());
@@ -2400,9 +2373,8 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", type, describe_pipeline(h.pipeline).substr(0, 120).c_str(),
                   words[0], words[1], words[2], words[3], words[4], traced >= 0 ? (", trace " + std::to_string(traced)).c_str() : "");
     if (present::dred_enabled()) {
-      note_indirect_name(list, text);
-      // Also a marker: DRED keeps its text with the list's breadcrumbs, a released list's too
-      // (then its address, which note_indirect_name keys by, is gone).
+      note_name(h.dred_name, 1, text);
+      // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
       const std::string marker = std::string("ExecuteIndirect ") + text;
       const std::wstring w(marker.begin(), marker.end());
       list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));

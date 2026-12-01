@@ -539,6 +539,7 @@ struct Bindings {
     uint64_t version = 0;  // the first table version without it (0: it was in none)
     uint64_t address = 0;  // what it was (for a slot check's report): its title address
     uint32_t why = 0;      // 1 overlapped by a new texture, 2 the budget, 3 its console resource gone, 4 a target's copy
+    uint64_t bytes = 0;    // its memory (the budget check counts what is on its way out)
   };
   std::vector<Evicted> evicted;
   // Slots given back, by slot: what they held (AMERICAS_SLOT_CHECK's reports).
@@ -559,7 +560,7 @@ struct Bindings {
   // bindings_forget_host).
   std::map<uint32_t, ID3D12Resource*> host_views;
   uint64_t frames = 0, evictions = 0;
-  uint64_t made_since_check = 0, budget_drops = 0;  // the video memory budget (add_texture)
+  uint64_t made_since_check = 0, budget_drops = 0, budget_refusals = 0;  // the video memory budget (add_texture)
   const void* recording = nullptr;  // the list being flushed into
   const void* readback_list = nullptr;
 
@@ -1863,6 +1864,47 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }();
     if (!skip.empty() && skip == std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(resource.Format)) return;
   }
+  // The card's memory as DXGI reports it, before every texture: one that does not fit in the
+  // budget is not made now (a shader that uses it asks again), and the oldest textures go to make
+  // room (their memory is freed once the GPU is past them; what is already on its way out counts).
+  // Checked only every 32 textures and once a second, bursts at the world's start went 1 GiB over
+  // the budget within a frame, and the device was lost there in every run that went over it.
+  {
+    present::HostGpu* gpu = present::host_gpu();
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (gpu && gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) &&
+        SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
+        local.CurrentUsage + layout.size > local.Budget) {
+      uint64_t leaving = 0;
+      for (const auto& e : b->evicted) {
+        if (e.resource) leaving += e.bytes;
+      }
+      const uint64_t over = local.CurrentUsage + layout.size - local.Budget;
+      size_t drop = 0;
+      uint64_t freed = 0;
+      while (leaving + freed < over && drop < b->textures.size()) freed += b->textures[drop++].size;
+      for (size_t k = 0; k < drop; ++k) {
+        Texture& old = b->textures[k];
+        const uint32_t view_index = old.view;
+        std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, old.size});
+      }
+      if (drop) {
+        ++g_drop_epoch;
+        b->textures.erase(b->textures.begin(), b->textures.begin() + static_cast<std::ptrdiff_t>(drop));
+        b->budget_drops += drop;
+        b->table_dirty = true;
+      }
+      const uint64_t n = ++b->budget_refusals;
+      if (n <= 8 || n % 1000 == 0) {
+        logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu oldest dropped, %s on its way out",
+             format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
+             static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
+      }
+      return;
+    }
+  }
   // A budget for our copies of the title's textures: they are a second copy of title memory,
   // and on a 16 GB PC the title's own pages and unbounded copies did not fit (video memory
   // counts toward the process's commit). The textures' own bytes are what is budgeted: a quarter
@@ -1899,7 +1941,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         Texture& old = b->textures[k];
         const uint32_t view_index = old.view;
         std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2});
+        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, old.size});
       }
       ++g_drop_epoch;
       b->textures.erase(b->textures.begin(), b->textures.begin() + static_cast<std::ptrdiff_t>(drop));
@@ -1934,7 +1976,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }
     const uint32_t view_index = it->view;
     std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1, it->address, 1});
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1, it->address, 1, it->size});
     ++g_drop_epoch;
     ++b->evictions;
     it = b->textures.erase(it);
@@ -2175,7 +2217,7 @@ std::string host_memory_counts() {
     uint64_t in_flight = 0;
     for (const auto& r : bindings().retired) in_flight += r.bytes;
     text = "textures alive " + std::to_string(bindings().textures.size()) + ", dropped " + std::to_string(bindings().evictions) +
-           " (for the budget " + std::to_string(bindings().budget_drops) + ")" +
+           " (for the budget " + std::to_string(bindings().budget_drops) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times); ";
   }

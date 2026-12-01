@@ -58,15 +58,12 @@ bool gbv_program_wanted(const std::string& marker);
 void gbv_validate_list(ID3D12GraphicsCommandList* list);
 void report_device_removed(ID3D12Device* device);
 // Names the `nth` dispatch recorded in a host command list (set by the D3D12.X layer), for the
-// device-lost report.
-using DispatchNamer = std::string (*)(const void* list, uint32_t nth);
+// device-lost report, found by the list's debug name (DRED reports a reset list's address as 0).
+using DispatchNamer = std::string (*)(const std::string& list_name, uint32_t nth);
 void set_dispatch_namer(DispatchNamer namer);
-// The same for a list's ExecuteIndirect operations (the nth of the list's).
+// The same for a list's ExecuteIndirect operations (the nth of the list's), and its DispatchMesh.
 void set_indirect_namer(DispatchNamer namer);
-// The same for a list's DispatchMesh operations, found by the list's debug name (DRED reports a
-// reset list's address as 0).
-using NameNamer = std::string (*)(const std::string& list_name, uint32_t nth);
-void set_mesh_namer(NameNamer namer);
+void set_mesh_namer(DispatchNamer namer);
 // More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces).
 using LossReporter = void (*)();
 void set_loss_reporter(LossReporter reporter);
