@@ -31,6 +31,15 @@ int console_width() {
   return info.srWindow.Right - info.srWindow.Left + 1;
 }
 
+// Text the view shows, with control characters (a zero byte, a line break) as '?': one in a
+// name broke the view's rows (a list file with a power loss's zero bytes, 2026-12-02).
+std::string printable(std::string text) {
+  for (char& ch : text) {
+    if (static_cast<unsigned char>(ch) < 0x20) ch = '?';
+  }
+  return text;
+}
+
 }  // namespace
 
 struct Progress::State {
@@ -159,7 +168,7 @@ uint64_t Progress::begin(Kind k, const std::string& what, uint64_t bytes) {
   State& st = s();
   std::lock_guard g(st.lock);
   const uint64_t id = st.next_id++;
-  st.running[id] = {k, what, bytes, Clock::now()};
+  st.running[id] = {k, printable(what), bytes, Clock::now()};
   return id;
 }
 
@@ -182,7 +191,7 @@ void Progress::end(uint64_t id, Result result, const std::string& why) {
     } else {
       ++c.failed;
       how = " FAILED";
-      st.failures.push_back({it->second.kind, it->second.what, why});
+      st.failures.push_back({it->second.kind, it->second.what, printable(why)});
     }
     st.finished.push_back(it->second.what + how);
     if (st.finished.size() > 3) st.finished.pop_front();
@@ -210,7 +219,7 @@ void Progress::failed_item(Kind k, const std::string& what, const std::string& w
     ++c.done;
     ++c.failed;
     c.total = std::max(c.total, c.done);
-    st.failures.push_back({k, what, why});
+    st.failures.push_back({k, printable(what), printable(why)});
   }
   update(false);
 }
@@ -390,7 +399,7 @@ void Progress::line(const std::string& text) {
     sink = s().sink;
     board = s().dashboard;
     if (board) {
-      s().notes.push_back(text);
+      s().notes.push_back(printable(text));
       if (s().notes.size() > 20) s().notes.erase(s().notes.begin());
     }
   }

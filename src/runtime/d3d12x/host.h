@@ -148,6 +148,10 @@ std::string graphics_recipe_name(const GraphicsRecipe& r);
 // cache\d3d12\requests.txt: what the game asked for, across kinds, in the order first asked for
 // ("compute <marker>", "pipeline <recipe name>"): a compile takes them in that order.
 void note_request(const std::string& key);
+// What this run uses, in first-use order, each once: "pipeline <recipe name>" for every graphics
+// and mesh pipeline it makes, "compute <marker>" for every compute program it dispatches, in
+// <cache>\d3d12\used.txt (started anew each run). `americas --compile used` compiles only these.
+void note_used(const std::string& key);
 void append_graphics_recipe(const std::filesystem::path& file, const GraphicsRecipe& r);  // no check for one there
 std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& file);
 // A mesh pipeline (the translated mesh root signature filled in) from its programs and the

@@ -68,6 +68,11 @@ struct TranslateInput {
   // primitive n; console_program.h), its user SGPRs (from s8: eight system SGPRs come first).
   // Its outputs (exp param N) are `outputs`, as a vertex shader's.
   uint32_t ms_threads = 0, ms_max_vertices = 0, ms_max_primitives = 0, ms_user_sgprs = 0;
+  // Pixel: SPI_PS_INPUT_ADDR (NativeProgram::ps_input_addr). The system values it places in the
+  // first VGPRs (position, front face, coverage, fixed-point position) are given to the program
+  // when it reads them before writing them; barycentric VGPRs stay 0 (v_interp reads the
+  // attributes itself).
+  uint32_t ps_input_addr = 0;
   // The body in the goto form: each console block a label, its branches gotos, for our own
   // HLSL compiler (shader/dxil/hlsl.h), which keeps the console's control flow. DXC cannot take
   // it. Off, the output is unchanged.

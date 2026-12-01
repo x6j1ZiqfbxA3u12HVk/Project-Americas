@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <fstream>
 #include <thread>
 #include <map>
@@ -89,9 +90,59 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   g_failures_file = failures_file;
   d3d12x::set_after_compiler_crash(&after_compiler_crash);
   progress.set_activity("starting");
+  // `used`: only what the last game run used (cache\d3d12\used.txt, note_used), in that order:
+  // its pipelines (graphics and mesh by recipe name, compute by program) and their programs.
+  const bool used_only = mode == "used";
+  std::set<std::string> used_programs;
+  std::string used_compute;  // comma list of compute markers
+  if (used_only) {
+    std::ifstream in(cache / "d3d12" / "used.txt");
+    std::set<std::string> pipelines;
+    int64_t at = 0;
+    for (std::string l; std::getline(in, l); ++at) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      if (l.rfind("pipeline ", 0) == 0) {
+        pipelines.insert(l.substr(9));
+        core::set_request_order(l, at);
+      } else if (l.rfind("compute ", 0) == 0) {
+        const std::string m = l.substr(8);
+        used_programs.insert(m);
+        used_compute += (used_compute.empty() ? "" : ",") + m;
+        core::set_request_order("compute " + m, at);
+        core::set_request_order("program " + m, at);
+      }
+    }
+    std::error_code ec;
+    for (const d3d12x::GraphicsRecipe& r : d3d12x::read_graphics_recipes(cache / "d3d12" / "graphics-recipes.bin")) {
+      const std::string name = d3d12x::graphics_recipe_name(r);
+      if (!pipelines.count(name)) continue;
+      const int64_t o = core::request_order("pipeline " + name);
+      for (const std::string* p : {&r.vs, &r.ps, &r.ms}) {
+        if (p->empty()) continue;
+        used_programs.insert(*p);
+        core::set_request_order("program " + *p, o);
+      }
+      // A mesh recipe's pixel program linked to its mesh program, as the runs make it.
+      if (r.mesh && !r.ps.empty() && r.ps.find('~') == std::string::npos && fs::exists(dxil / (r.ps + "~" + r.ms + ".dxil"), ec)) {
+        used_programs.insert(r.ps + "~" + r.ms);
+        core::set_request_order("program " + r.ps + "~" + r.ms, o);
+      }
+    }
+    const fs::path only = logs / "compile-used-pipelines.txt";
+    {
+      std::ofstream out(only);
+      for (const std::string& n : pipelines) out << n << '\n';
+    }
+    SetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only.string().c_str());
+    logf("compile: used: %zu pipelines, %zu compute programs, %zu programs in all (cache\\d3d12\\used.txt)", pipelines.size(),
+         static_cast<size_t>(std::count(used_compute.begin(), used_compute.end(), ',') + (used_compute.empty() ? 0 : 1)),
+         used_programs.size());
+    progress.line("compile: only what the last run used: " + std::to_string(pipelines.size()) + " pipelines, " +
+                  std::to_string(used_programs.size()) + " programs");
+  }
   // The order the game asked for things, across kinds (requests.txt): pipelines in that order,
   // and each program at the place of the first pipeline that uses it.
-  {
+  if (!used_only) {
     std::ifstream in(cache / "d3d12" / "requests.txt");
     int64_t at = 0;
     std::map<std::string, int64_t> pipelines;
@@ -124,11 +175,12 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   std::thread shaders([&] {
     // `refresh`: every program translated again and checked against the key its DXIL was made
     // from (a translator change makes only the programs it changes stale; seconds on every core).
-    tools::precompile(pack, runtime, dxil, mode == "all", {}, true);
+    tools::precompile(pack, runtime, dxil, mode == "all", {}, true, used_only ? &used_programs : nullptr);
     progress.write_failures(failures_file);
   });
   std::thread compute([&] {
-    step_failures += d3d12x::prebuild_compute_pipelines(mode == "all" ? "all" : "wanted", cache_w);
+    if (used_only && used_compute.empty()) return;  // (prebuild_compute_pipelines reads no empty list)
+    step_failures += d3d12x::prebuild_compute_pipelines(used_only ? used_compute : mode == "all" ? "all" : "wanted", cache_w);
     progress.write_failures(failures_file);
   });
   std::thread graphics([&] {

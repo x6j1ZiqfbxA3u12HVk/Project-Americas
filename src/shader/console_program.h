@@ -59,6 +59,11 @@ struct NativeProgram {
   // lanes, the most vertices and primitives it outputs, its user SGPRs, its topology (2
   // triangles). Lane n exports vertex n and primitive n.
   uint32_t ms_rsrc2 = 0, ms_threads = 0, ms_max_vertices = 0, ms_max_primitives = 0, ms_user_sgprs = 0, ms_topology = 0;
+  // Pixel only (stage data E + 0x134): SPI_PS_INPUT_ADDR, the system values the hardware puts
+  // in the first VGPRs, one group per bit in a fixed order (barycentrics, line stipple,
+  // position x y z w, front face, ancillary, sample coverage, fixed-point position). The same
+  // offset in ref\VIctory-7900XTX-main crates\victory-shader\src\native.rs.
+  uint32_t ps_input_addr = 0;
 };
 
 struct NativeBlob {

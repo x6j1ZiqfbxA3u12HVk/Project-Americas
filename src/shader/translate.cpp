@@ -4198,6 +4198,60 @@ std::unordered_map<uint32_t, LaneBits> lane_varying(std::span<const uint32_t> co
 // A vertex or pixel shader: its interface as HLSL structs, a body function holding the
 // register file, and an entry that calls it. The host runs the lanes at its own wave size: the
 // emulated EXEC covers the lanes the host wave has.
+// A pixel shader's system-value VGPRs (SPI_PS_INPUT_ADDR, TranslateInput::ps_input_addr) that it
+// reads before it writes them, in address order: (VGPR, input bit). The hardware gives one group
+// of VGPRs per bit set, in order: bits 0-6 barycentrics (2, 2, 2, 3, 2, 2, 2 VGPRs), then one
+// each: 7 line stipple, 8-11 position x y z w, 12 front face, 13 ancillary, 14 sample coverage,
+// 15 fixed-point position (ref\VIctory-7900XTX-main crates\victory-shader\src\io.rs, PS_VGPRS).
+// Without them a program that finds its pixel from v[pos x] and v[pos y] read texel (0, 0) for
+// every pixel: the deferred light passes lit nothing but the sky (run 1201-2351, ring probe).
+std::vector<std::pair<uint32_t, uint32_t>> ps_system_vgprs(const TranslateInput& in) {
+  std::vector<std::pair<uint32_t, uint32_t>> wanted;  // (VGPR, bit) for bits 7-15
+  if (in.stage != HwStage::Ps || in.ps_input_addr == 0) return wanted;
+  static constexpr uint32_t kSize[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  uint32_t vgpr = 0;
+  for (uint32_t bit = 0; bit < 16; ++bit) {
+    if (!((in.ps_input_addr >> bit) & 1)) continue;
+    if (bit >= 7 && bit != 13) wanted.push_back({vgpr, bit});  // ancillary (sample id...) stays 0
+    vgpr += kSize[bit];
+  }
+  if (wanted.empty()) return wanted;
+  std::set<uint32_t> candidates, written, used;
+  for (const auto& [r, bit] : wanted) candidates.insert(r);
+  using T = rd::OperandType;
+  const rd::ProgramScan scan = rd::scan_program(in.code);
+  for (const uint32_t at : scan.starts) {
+    rd::Instruction insn;
+    if (rd::decode(in.code, at, insn) != rd::DecodeStatus::Ok || !insn.info) continue;
+    std::vector<std::pair<uint32_t, uint32_t>> reads, writes;  // (first VGPR, count)
+    for (int i = 0; i < insn.info->operand_count; ++i) {
+      const rd::OperandInfo& op = insn.info->operands[i];
+      if (op.field == Field::Implicit) continue;
+      uint32_t r = insn.field(op.field);
+      if (op.type == T::OPR_VGPR || op.type == T::OPR_VGPR_OR_LDS) {
+        if (r >= 256) r -= 256;
+      } else if (op.type == T::OPR_SRC || op.type == T::OPR_SRC_NOLDS || op.type == T::OPR_SRC_VGPR) {
+        if (r < 256) continue;
+        r -= 256;
+      } else {
+        continue;
+      }
+      const uint32_t n = std::max<uint32_t>(1, op.bits / 32);
+      ((op.flags & rd::kOut) ? writes : reads).push_back({r, n});
+    }
+    for (const auto& [first, n] : reads) {
+      for (uint32_t r = first; r < first + n; ++r) {
+        if (candidates.count(r) && !written.count(r)) used.insert(r);
+      }
+    }
+    for (const auto& [first, n] : writes) {
+      for (uint32_t r = first; r < first + n; ++r) written.insert(r);
+    }
+  }
+  std::erase_if(wanted, [&](const auto& w) { return !used.count(w.first); });
+  return wanted;
+}
+
 Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation tr, const std::string& body, bool uses_br,
                             uint32_t nv, Binding binding) {
   const bool vs = in.stage == HwStage::Vs;
@@ -4243,6 +4297,9 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   // Last, so the attributes keep their registers.
   if (!vs && !c.per_vertex_attrs.empty()) h += "  float3 am_bary_in : SV_Barycentrics;\n";
   if (!vs) h += "  uint am_cov : SV_Coverage;\n";  // initial_exec: helper lanes have none
+  const std::vector<std::pair<uint32_t, uint32_t>> system_vgprs = ps_system_vgprs(in);
+  const bool uses_front = std::any_of(system_vgprs.begin(), system_vgprs.end(), [](const auto& w) { return w.second == 12; });
+  if (uses_front) h += "  bool am_front : SV_IsFrontFace;\n";
   h += "};\n";
   if (!vs && narrow_inputs) {
     // Narrow inputs as float4s (the rest 0).
@@ -4293,6 +4350,19 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
         if (r < nv) h += "  v[" + num(r) + "] = asuint(am_in.i" + num(static_cast<uint32_t>(k)) + "[" + num(ch) + "]);\n";
       }
     }
+  }
+  // The system values the program reads from its input VGPRs (ps_system_vgprs): position x y z w
+  // as D3D gives SV_Position, front face 1.0 / 0, the coverage mask, the fixed-point position
+  // (x in bits 0-15, y in 16-31).
+  for (const auto& [r, bit] : system_vgprs) {
+    if (r >= nv) continue;
+    std::string x;
+    if (bit >= 8 && bit <= 11) x = std::string("asuint(am_in.am_pos.") + "xyzw"[bit - 8] + ")";
+    else if (bit == 12) x = "(am_in.am_front ? 0x3F800000u : 0u)";
+    else if (bit == 14) x = "am_in.am_cov";
+    else if (bit == 15) x = "((uint(am_in.am_pos.y) << 16) | (uint(am_in.am_pos.x) & 0xFFFFu))";
+    else continue;  // line stipple: 0
+    h += "  v[" + num(r) + "] = " + x + ";\n";
   }
   h += initial_exec(c.wave64, c.lane, !vs);
   for (const uint32_t r : c.typed_vs) {

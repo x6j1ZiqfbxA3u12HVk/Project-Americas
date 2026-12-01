@@ -125,6 +125,7 @@ shader::TranslateInput input_of(const std::vector<uint8_t>& container, const sha
   in.vgprs = p.vgprs;
   in.lds_bytes = p.lds_bytes;
   in.cs_rsrc2 = p.cs_rsrc2;
+  in.ps_input_addr = p.ps_input_addr;
   for (int k = 0; k < 3; ++k) in.cs_threads[k] = p.cs_threads[k];
   return in;
 }
@@ -849,7 +850,7 @@ void progress_line(const char* format, ...) {
 }
 
 int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path& out_dir, bool all, const fs::path& hlsl_dir,
-               bool refresh) {
+               bool refresh, const std::set<std::string>* only) {
   // However it ends, the pipeline steps running beside it stop waiting for programs.
   struct Finished {
     ~Finished() { core::programs_finished(); }
@@ -919,7 +920,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   {
     std::ifstream in(out_dir / L"wanted-first.txt");
     for (std::string m; std::getline(in, m);) {
-      if (!m.empty() && !fs::exists(out_dir / widen(m + ".dxil"), ec)) first.insert(m);
+      if (!m.empty() && !fs::exists(out_dir / widen(m + ".dxil"), ec) && (!only || only->count(m))) first.insert(m);
     }
   }
   for (const fs::path& f : containers(pack_dir)) files.push_back(f);
@@ -928,7 +929,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
               wanted.size(), new_bundles, first.size(), files.size(), all ? " (all of their programs)" : "");
   std::fflush(stdout);
   // How many there are, shown from the start (the exact count once every container is read).
-  if (!all) core::Progress::get().set_total(core::Progress::kShaders, wanted.size());
+  if (!all) core::Progress::get().set_total(core::Progress::kShaders, only ? only->size() : wanted.size());
   core::Progress::get().set_activity("looking through " + std::to_string(files.size()) + " shader containers for the " +
                                      std::to_string(wanted.size()) + " programs the game's pipelines use");
   // Pass 1, over the containers in parallel: what each wanted program needs. Programs already
@@ -955,6 +956,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     const std::string n = narrow(f.path().filename().wstring());
     const size_t tilde = n.find('~');
     if (tilde == std::string::npos || n.size() < 5 || n.compare(n.size() - 5, 5, ".dxil") != 0) continue;
+    if (only && !only->count(n.substr(0, n.size() - 5))) continue;  // `only`: what a run used
     linked_names.push_back(n.substr(0, n.size() - 5));
     linked_need.insert(n.substr(0, tilde));
     linked_need.insert(n.substr(tilde + 1, n.size() - 5 - tilde - 1));
@@ -1002,7 +1004,8 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
               }
               if (p.stage != shader::HwStage::Vs && p.stage != shader::HwStage::Ps && p.stage != shader::HwStage::Cs) continue;
               const std::string marker = marker_of(b.code(p));
-              if (!all && !runtime_file && !wanted.count(marker)) continue;
+              // `only` (americas --compile used): just the programs a run used.
+              if (only ? !only->count(marker) : (!all && !runtime_file && !wanted.count(marker))) continue;
               {
                 std::lock_guard<std::mutex> g(lock);
                 if (!claimed.insert(marker).second) continue;

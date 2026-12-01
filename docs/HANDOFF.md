@@ -151,120 +151,114 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~00:20. A compile (`scripts\prebuild.ps1`) is running in its own window,
-recompiling the 4,389 pixel programs the position fix changes; nothing else runs. The working tree
-holds uncommitted code (listed under "Uncommitted"): build and commit it once the compile ends
-(the running americas.exe locks the binaries).*
+*As of 2026-12-02 ~00:30. A game run `record-used` (started 00:23, `-Minutes 10`) may still be
+running; it ends itself (log `logs\run-1202-0023-record-used.txt`). No compile runs. All code is
+committed and built (release); tests pass (143).*
+
+### Do this next, in order (the user wants it done right away)
+1. Wait for the `record-used` run to end (or `Stop-Process -Name americas` once
+   `targets: reading back` is in `logs\run.log`). Check `C:\Project Americas\cache\d3d12\used.txt`
+   (this run's pipelines and compute programs, in first-use order).
+2. `powershell -NoProfile -File scripts\prebuild.ps1 -What used`: compiles only what that run used
+   (new mode, see below), in its order. It recompiles the used pixel programs that changed with the
+   position fix (only those) and rebuilds their pipelines. Watch `logs\compile.log` /
+   `logs\compile-failures.txt` (written when a step ends).
+3. One short test run: `powershell -NoProfile -File scripts\run-game.ps1 -Name position-fix
+   -Minutes 10 -Set AMERICAS_DUMP_TARGETS=1`. Stop it after `targets: reading back` + ~30 s.
+   Check: the HDR light target (2560x1440 RGBA16F at 0xdda540000; the dump names it
+   `target-NN-2560x1440-f10.bmp`, the one at that address) must be lit on surfaces, not only the
+   sky; target at 0x1051f10000 (R16G16F motion vectors) must hold small values, not +-65504.
+4. Then update this section and commit. The rest of the 4,389 changed programs (those no test used)
+   compile later with a full `prebuild.ps1` when the user is away (ask first: large).
 
 ### Where the game is
-Boots, menus by script, the world loads and runs without losing the GPU. G-buffer and shadow maps
-draw. **The screen is dark; the cause is found and fixed in code (not yet seen in a run):** pixel
-shaders never got their screen position (see "The dark world").
+Boots, menus by script, world loads and runs without losing the GPU. G-buffer and shadow maps
+draw. **The dark screen's cause is found and fixed in code (not yet seen in a run).**
 
 ### What the user asked for, in order (open)
-1. ~~Fix every compile failure~~ done 2026-12-02 (0 failures; one damaged list entry since, fixed).
-2. **The black/dark screen: cause found, fix built, recompile running; then a short test run.**
-3. **New (user, 2026-12-02): compile only what a test uses**, in the order the run uses it, instead
-   of everything (see "Compile only what a run uses").
-4. Merge the shader service (`am-shaders serve`) into the same compile code as `americas --compile`
-   ("one compiler for everything"). Notes below.
-5. Video memory: count the ~8 GiB of resources not yet counted live, then free what should not stay.
-6. Rule from the user: **build for this PC first** (i7-7700K, RX 9060 XT RDNA4, 16 GB, no ReBAR).
-7. **Rule from the user: a fix must not recompile programs that were not failing; ask before any
-   large recompile** (memory `no-mass-recompiles`). They approved the 4,389 for the position fix.
+1. ~~Fix every compile failure~~ done 2026-12-02.
+2. **Dark screen: fixed in code; needs steps 2-3 above.**
+3. ~~Compile only what a test uses~~ built today (`--compile used`); first use is step 2 above.
+4. Merge the shader service (`am-shaders serve`) into the compile code ("one compiler for
+   everything"). Notes below.
+5. Video memory: count the ~8 GiB not yet counted live, then free what should not stay.
+6. Rule: **build for this PC first** (i7-7700K, RX 9060 XT RDNA4, 16 GB, no ReBAR).
+7. Rule: **a fix must not recompile programs that were not failing; ask before any large
+   recompile** (memory `no-mass-recompiles`).
 
-### The dark world: found (2026-12-02)
-* **Cause: the translator never filled a pixel shader's system-value VGPRs.** On the console the
-  hardware puts, per bit of `SPI_PS_INPUT_ADDR` (stage data E + 0x134, E = record + 0x54), the
-  barycentrics (bits 0-6: 2, 2, 2, 3, 2, 2, 2 VGPRs), line stipple (7), position x y z w (8-11),
-  front face (12), ancillary (13), sample coverage (14), fixed-point position (15) into the first
-  VGPRs. We left them 0. The deferred light pixel shaders take their pixel from v[pos x], v[pos y]:
-  every pixel read G-buffer texel (0,0) (sky), so surfaces got no light. Proof: ring probe on light
-  PS `ecfa80d57327ff03fd089623ff9c80d583c1ff0381b3c2ce` (run 1201-2351): 16 pixels across the
-  screen, identical loads, load coordinates (0,0). The same bug makes motion vectors overflow
-  (target 10, R16G16F at 0x1051f10000, +-65504 everywhere: the G-buffer shaders read position too).
-* **Fix (uncommitted, built):** `NativeProgram::ps_input_addr` (console_program), copied into
-  `TranslateInput::ps_input_addr`; `ps_system_vgprs` (translate.cpp) finds the system VGPRs a
-  program reads before writing them (address order) and the entry fills them: position from
-  `SV_Position` (x y z w as D3D gives them), front face `SV_IsFrontFace` as 1.0/0, coverage, fixed-
-  point position (x bits 0-15, y 16-31); ancillary and line stipple stay 0, barycentric VGPRs stay
-  0 (v_interp reads attributes itself). Same as the reference: ref\VIctory-7900XTX-main
-  crates\victory-shader\src\io.rs (PS_VGPRS, ps_vgprs) and emit\lower.rs (`Input::Position(c)` is
-  SV_Position column c; front face tested against 0). Only programs that read one change: 4,389.
-* **Next:** when the compile ends, build, then one short run with `AMERICAS_DUMP_TARGETS=1`: the
-  light target (2560x1440 RGBA16F, #… at 0xdda540000, "target-40" in run 2331) should be lit on
-  surfaces, target 10 should hold small values. Dim float targets are now saved scaled to their
-  peak (target_dump.cpp), so where light lands shows even when it is weak.
-* Earlier facts still true: tile classification (dispatch 20x12) and its masks work; the per-class
-  light passes draw 720 vertices (240 tiles x 2 triangles) with instance count 1 when a tile has
-  their class (48 of 180 passes in run 2331); a 16-pixel dot grid shows in the sky (separate).
+### The dark world: cause and fix (2026-12-02)
+* **Cause:** the translator never filled a pixel shader's system-value VGPRs. Per bit of
+  `SPI_PS_INPUT_ADDR` (stage data E + 0x134, E = record + 0x54) the hardware places barycentrics
+  (bits 0-6: 2,2,2,3,2,2,2 VGPRs), line stipple (7), position x y z w (8-11), front face (12),
+  ancillary (13), sample coverage (14), fixed-point position (15) in the first VGPRs; ours were 0.
+  The deferred light shaders find their pixel from v[pos x], v[pos y]: every pixel read G-buffer
+  texel (0,0) (sky), so surfaces got no light. Proof: ring probe of light PS
+  `ecfa80d57327ff03fd089623ff9c80d583c1ff0381b3c2ce` (run 1201-2351): 16 pixels across the screen,
+  identical loads, load coordinates (0,0). The G-buffer shaders read position too: motion vectors
+  overflowed (target at 0x1051f10000, +-65504).
+* **Fix:** `NativeProgram::ps_input_addr` (console_program) -> `TranslateInput::ps_input_addr`;
+  `ps_system_vgprs` (translate.cpp) finds the system VGPRs a program reads before writing them
+  (address order); the entry fills them: position from `SV_Position` (x y z w), front face
+  `SV_IsFrontFace` as 1.0/0, coverage, fixed-point position (x bits 0-15, y 16-31). Ancillary,
+  line stipple and barycentric VGPRs stay 0 (v_interp reads attributes itself). Matches the
+  reference: ref\VIctory-7900XTX-main crates\victory-shader\src\io.rs (PS_VGPRS) and
+  emit\lower.rs (`Input::Position(c)` = SV_Position column c). 4,389 programs change (user
+  approved); a full compile was stopped after ~340 of them for the `used` approach.
+* Other facts: tile classification and masks work; light passes draw 720 vertices (240 tiles);
+  dim float targets are now saved scaled to their peak (target_dump.cpp), so weak light shows;
+  a 16-pixel dot grid in the sky is a separate small issue.
 
-### Power cut (2026-12-01 ~23:50) and what it damaged
-* `cache\shaders\dxil\rt6\wanted-first.txt` (150 zero bytes) and `cache\d3d12\requests.txt`
-  (102): cleaned (zeros replaced by line breaks; backups in the session scratchpad). Every other
-  list file in the cache was scanned: clean. The zeros read as one "program": the compute step
-  failed it ("no DXIL"), and the zero bytes in its name broke the dashboard's rows (the "failed: 1"
-  line repeated, cut after "CS").
-* Code (uncommitted): the compute step takes only 48-hex-digit names from those lists
-  (host_pipeline.cpp); the dashboard shows control characters as '?' (progress.cpp `printable`).
+### `americas --compile used` (new, 2026-12-02)
+* The runtime writes `cache\d3d12\used.txt` each run (started anew): `pipeline <recipe name>` for
+  every graphics/mesh pipeline made (note_graphics_recipe), `compute <marker>` for every compute
+  program dispatched (note_dispatched); each once, first-use order (`note_used`, host_pipeline.cpp).
+* `--compile used` (runtime/compile.cpp): those pipelines only (AMERICAS_PREBUILD_ONLY list in
+  `logs\compile-used-pipelines.txt`), those compute programs, and their programs (vs, ps, ms, linked
+  `<ps>~<ms>`) via `precompile(..., only)`; priority = used.txt order. `prebuild.ps1 -What used`.
+* Untested so far (built, tests pass). If the counts look wrong, check the "compile: used:" log line.
 
-### Compile only what a run uses (user's request, to do next)
-* Today `requests.txt` holds only first-time requests (note_request is called when a recipe is new),
-  so it is no list of what a run uses. To do: the runtime writes every pipeline and program a run
-  uses, in first-use order, to a per-run list (e.g. `cache\d3d12\used.txt`, started anew each run);
-  `americas --compile used` (and `prebuild.ps1 -What used`) compiles the programs of those
-  pipelines and those pipelines only, in that order (the compile already takes a name list:
-  `AMERICAS_PREBUILD_ONLY` for graphics/mesh, a marker list for compute; the shader step needs a
-  filter to those programs). The shader service in demand mode compiles only missing programs, not
-  stale ones: a stale program the run uses would keep its old DXIL unless the compile takes it.
+### Power cut (2026-12-01 ~23:50)
+* Zero bytes in `dxil\rt6\wanted-first.txt` (150) and `d3d12\requests.txt` (102): cleaned (backups
+  in the old session's scratchpad). All other cache list files were scanned: clean. Code now takes
+  only 48-hex names from those lists (host_pipeline.cpp) and the dashboard prints control
+  characters as '?' (progress.cpp `printable`); the zeros had made one fake "CS" failure and broke
+  the dashboard rows ("failed: 1" repeated).
 
 ### Compile failures (fixed 2026-12-02)
-* 3 D3D12 refusals (blending on integer targets): `legal_blend`, confirmed.
+* 3 D3D12 refusals (blending on integer targets): `legal_blend`.
 * 12 AMD compiler crashes (cross-lane whole-quad masks used as EXEC): `s_wqm` of the entry mask or
-  of a live mask (copied from EXEC at the start, only ever cleared) is every lane on
-  (`Ctx::entry_mask`, `Ctx::live_masks`). Only crashed pipelines' programs take that form:
-  `dxil\rt6\current-form.txt` (written by the pipeline step for pipelines on the crash list; the
-  compile then runs one more round, worker exit code 5); other programs keep DXIL from the older,
-  equivalent form (`TranslateInput::entry_wqm_quad_reads`, `older_form_matches`). Use this pattern
-  for any form change that is not a correctness fix for every program.
+  of a live mask is every lane on (`Ctx::entry_mask`, `Ctx::live_masks`). Only crashed pipelines'
+  programs take that form (`dxil\rt6\current-form.txt`, written by the pipeline step; worker exit
+  code 5 = one more round); others keep the older, equivalent form
+  (`TranslateInput::entry_wqm_quad_reads`, `older_form_matches`). Reuse this pattern for any form
+  change that is not a correctness fix for every program.
 
-### The compile (`scripts\prebuild.ps1` = `americas --compile [all]`)
-* Supervisor + worker (runtime/compile.cpp); shaders, compute, graphics and mesh pipelines run
-  together (core/compile_state); one slot pool; order from `requests.txt`. Worker exit codes: 4 a
-  caught AMD crash (new worker), 5 current-form.txt grew (one more round). `logs\compile.log` starts
-  anew with each worker; failures in `logs\compile-failures.txt` (written when a step ends; DXC
-  refusals also in `dxil\rt6\failures.tsv`, flushed at the end).
-* Why pipelines are compiled too: AMD's driver turns DXIL into RDNA4 code per pipeline (programs +
-  fixed states); built beforehand, the game finds them in the driver's cache (run 2322: ~1,750
-  pipelines made in the world, 0 new, 0 failed). A changed program rebuilds its pipelines.
-* Known display bug: "16 of 8 threads busy" (slot count shown wrong).
+### The compile (`scripts\prebuild.ps1` = `americas --compile [all | used]`)
+* Supervisor + worker (runtime/compile.cpp); shaders, compute, graphics, mesh together; one slot
+  pool; worker exit codes 4 (AMD crash caught: new worker) and 5 (current-form.txt grew).
+  `logs\compile.log` starts anew per worker. Pipelines are compiled because AMD's driver makes
+  RDNA4 code per pipeline (programs + states); built beforehand they come from its cache.
+* Display bug: "16 of 8 threads busy".
 
 ### Merging the shader service into the compile code: notes
-* Both in `src\tools\am-shaders\translate_cmd.cpp`: `precompile` (~400 lines) and `serve` (~700).
-  Duplicated: container mapping, linked programs, stale checks, by-source reuse, the DXC call,
-  writing `.dxil`/`.src`, failures.tsv. They differ: serve writes through `.tmp` + rename, retries
-  transient DXC errors, defers >1 MiB compiles when RAM is short, refuses dispatcher-form >1 MiB
-  programs, records `guarded.txt`, adds `-o3` to large keys, can use our own compiler
-  (`AM_SHADERS_OURS`); precompile dedupes by source key and reports to core::Progress.
+* Both in `src\tools\am-shaders\translate_cmd.cpp`: `precompile` (~400 lines), `serve` (~700).
+  Duplicated: mapping, linked programs, stale checks, by-source reuse, DXC, writing `.dxil`/`.src`,
+  failures.tsv. Differences: serve writes via `.tmp` + rename, retries transient DXC errors, defers
+  >1 MiB compiles when RAM is short, refuses dispatcher-form >1 MiB programs, records
+  `guarded.txt`, adds `-o3` to large keys, can use our compiler (`AM_SHADERS_OURS`); precompile
+  dedupes by source key and reports to core::Progress. **Demand mode compiles only missing
+  programs, not stale ones** (a stale program a run uses keeps its old DXIL): fix when merging.
 * Plan: one `ProgramCompiler` used by both; the service's console shows the core::Progress view.
 
 ### Other open items
-* Lanes-form helper-lane waterfall (`am_first_on`): changing it recompiles ~11,400 programs: ask.
-* Mesh dispatches over 65,535 groups; the spiky meshes; the lazy copies' GPU write-back; speed.
+* Lanes-form helper-lane waterfall (`am_first_on`): ~11,400 recompiles: ask first.
+* Mesh dispatches over 65,535 groups; spiky meshes; lazy copies' write-back; speed.
 * Masks-form pixel programs need SM 6.7 (`[WaveOpsIncludeHelperLanes]`).
-* `AMERICAS_WATCH_TSHARP` by address was tried and logged nothing (those T#s bind by another
-  path); the change was reverted.
-* A stale backup `dxil\rt6\235180d5...orig.dxil` (11-30) sits next to its real program: harmless.
-
-### Uncommitted (build and commit after the compile ends)
-`src/shader/console_program.{h,cpp}`, `src/shader/translate.{h,cpp}`,
-`src/tools/am-shaders/translate_cmd.cpp` (position fix), `src/runtime/d3d12x/host_pipeline.cpp`
-(list names), `src/core/progress.cpp` (printable), `src/runtime/d3d12x/target_dump.cpp` (dim float
-targets scaled). All but the last two were built and passed the tests (143).
+* `AMERICAS_WATCH_TSHARP` by address logged nothing (those T#s bind by another path); reverted.
+* Stale backup `dxil\rt6\235180d5...orig.dxil` (11-30) next to its real program: harmless.
 
 ### Research files (outside the repository)
-`C:\Project Americas\research\amd-crashes\` (1201-shrink, 1202: wqm variants). Light-shader probes
-in the session scratchpad (`lt\make_ps_probe5.py`: ring probe of the light PS's first loads).
+`C:\Project Americas\research\amd-crashes\` (1201-shrink, 1202).
 
 **Installed diagnostic variants:** none (the light PS probe was restored from its backup).
 

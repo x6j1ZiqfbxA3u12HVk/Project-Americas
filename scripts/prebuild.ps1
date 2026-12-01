@@ -1,6 +1,8 @@
 # The one way to compile every shader and pipeline before game runs (HANDOFF.md, "Standard procedures"):
 #   powershell -NoProfile -File scripts\prebuild.ps1               (what the game's pipelines need)
 #   powershell -NoProfile -File scripts\prebuild.ps1 -What all     (then every other program too)
+#   powershell -NoProfile -File scripts\prebuild.ps1 -What used    (only what the last game run used,
+#                                                                    cache\d3d12\used.txt, in its order)
 # Heavy (driver compiles, GBs of memory): run it when nobody is testing.
 # It runs `americas --compile [all]` (runtime/compile.h) in a window of its own with the live
 # progress view: steps (shaders, compute, graphics and mesh pipelines), done of how many, what was
@@ -13,5 +15,6 @@
 param([string]$What = 'wanted')
 $arguments = @('--compile')
 if ($What -eq 'all') { $arguments += 'all' }
+if ($What -eq 'used') { $arguments += 'used' }
 Start-Process -FilePath 'C:\Project Americas\build\release\bin\americas.exe' -ArgumentList $arguments -WorkingDirectory 'C:\Project Americas'
 "started americas $($arguments -join ' ') in its own window (logs\compile.log)"

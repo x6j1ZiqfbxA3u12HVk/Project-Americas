@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -87,6 +88,7 @@ void note_wanted(const std::string& marker) {
 void note_dispatched(const std::string& marker) {
   TitleProcess* p = process();
   if (marker.empty() || !p || p->cache_dir().empty()) return;
+  note_used("compute " + marker);
   static std::mutex lock;
   static std::set<std::string> noted;
   static bool read = false;
@@ -207,6 +209,13 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     for (const char* name : {"wanted-first.txt", "dispatched.txt"}) {
       std::ifstream in(dir / name);
       for (std::string m; in >> m;) {
+        // Only program names (48 hex digits): a write cut by a power loss left a run of zero
+        // bytes in wanted-first.txt that read as one more "program" (2026-12-02).
+        const bool marker = m.size() == 48 && std::all_of(m.begin(), m.end(), [](char ch) { return std::isxdigit(static_cast<unsigned char>(ch)) != 0; });
+        if (!marker) {
+          logf("prebuild: %s holds a line that is no program name (%zu characters): left out", name, m.size());
+          continue;
+        }
         if (seen.insert(m).second) list.push_back(m);
       }
     }
@@ -488,6 +497,7 @@ void note_graphics_recipe(const GraphicsRecipe& r) {
   static bool read = false;
   const std::filesystem::path file = p->cache_dir() / "d3d12" / "graphics-recipes.bin";
   const std::string rec = recipe_bytes(r);
+  note_used("pipeline " + graphics_recipe_name(r));
   {
     std::lock_guard g(lock);
     if (!read) {  // each pipeline once in the file, over all runs
@@ -503,6 +513,23 @@ void note_graphics_recipe(const GraphicsRecipe& r) {
 std::string graphics_recipe_name(const GraphicsRecipe& r) {
   return (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +
          (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
+}
+
+void note_used(const std::string& key) {
+  TitleProcess* p = process();
+  if (key.empty() || !p || p->cache_dir().empty()) return;
+  static std::mutex lock;
+  static std::set<std::string> noted;
+  static std::ofstream out;
+  std::lock_guard g(lock);
+  if (!noted.insert(key).second) return;
+  if (!out.is_open()) {  // this run's list, started anew
+    const std::filesystem::path file = p->cache_dir() / "d3d12" / "used.txt";
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    out.open(file, std::ios::trunc);
+  }
+  out << key << '\n' << std::flush;
 }
 
 void note_request(const std::string& key) {

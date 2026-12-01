@@ -274,6 +274,28 @@ void dump_frame_targets() {
         }
       }
     }
+    // A dim float target (light, HDR: all under 0.25) is shown scaled to its own peak, square
+    // rooted, so where its light lands can be seen (c / (1 + c) leaves values like 0.0002 black).
+    const bool float_format = f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT ||
+                              f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP || f == DXGI_FORMAT_R16G16_FLOAT || f == DXGI_FORMAT_R16_FLOAT ||
+                              f == DXGI_FORMAT_R32_FLOAT;
+    const double peak_rgb = std::max({peak[0], channels > 1 ? peak[1] : 0.0, channels > 2 ? peak[2] : 0.0});
+    if (float_format && peak_rgb > 0 && peak_rgb < 0.25) {
+      for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = p + fp.Offset + uint64_t{y} * fp.Footprint.RowPitch;
+        for (uint32_t x = 0; x < w; ++x) {
+          float v[4] = {};
+          uint32_t ch = 4;
+          texel(f, row + uint64_t{x} * eb, v, ch);
+          uint8_t* o = rgb.data() + (uint64_t{y} * w + x) * 3;
+          for (int k = 0; k < 3; ++k) {
+            const float c = ch == 1 ? v[0] : (k < static_cast<int>(ch) ? v[k] : 0.0f);
+            o[k] = static_cast<uint8_t>(std::sqrt(std::clamp(c / static_cast<float>(peak_rgb), 0.0f, 1.0f)) * 255.0f);
+          }
+        }
+      }
+      logf("targets: %s: dim, its image is scaled to its peak %.6f (square root)", t.label.c_str(), peak_rgb);
+    }
     if (t.label.rfind("UAV ", 0) == 0 && uint64_t{w} * h <= 512) {
       // A small texture shaders write: its raw values, a row a line (hex, 4 bytes at a time, or
       // bytes for elements under 4 bytes).

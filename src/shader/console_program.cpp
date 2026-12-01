@@ -100,6 +100,7 @@ bool read_blob(std::span<const uint8_t> blob, NativeBlob& out, std::string& erro
         return false;
       }
     }
+    if (s.stage == HwStage::Ps) read(p, record + kRecordSize + 0x134, prog.ps_input_addr);  // 0 when short
     if (s.stage == HwStage::Ms) {
       // E + 0x18c + 16: SPI_SHADER_PGM_RSRC2_GS; E + 0x448: u16 lanes, u16 maximum vertices, u16
       // maximum primitives, u8 user SGPRs, u8 output topology (2: triangles).
