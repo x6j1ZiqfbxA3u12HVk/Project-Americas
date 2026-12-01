@@ -2221,6 +2221,8 @@ std::string host_memory_counts() {
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times); ";
   }
+  // Running totals of what was ever made (count_host_memory never subtracts): not what is alive.
+  text += "made in all: ";
   for (int k = 0; k < static_cast<int>(HostMemoryKind::Count); ++k) {
     text += (k ? ", " : "") + std::string(kNames[k]) + " " + std::to_string(g_host_count[k].load()) + " (" + format_bytes(g_host_bytes[k].load()) + ")";
   }

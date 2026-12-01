@@ -173,7 +173,7 @@ void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::st
   for (const Target& t : g_targets) {
     if (t.resource.Get() == resource) return;
   }
-  if (g_targets.size() < 64) g_targets.push_back({resource, view, label});
+  g_targets.push_back({resource, view, label});  // every one the frame binds (read back one at a time)
 }
 
 void dump_frame_targets() {

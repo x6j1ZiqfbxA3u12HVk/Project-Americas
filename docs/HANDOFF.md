@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~04:15.*
+*As of 2026-12-01 ~04:30.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world and starts the intro,
 and **now runs in the world without losing the GPU** (run 1201-0357,
@@ -185,24 +185,33 @@ characters, street, buildings and a crane; shadow depth maps full), but **the sc
   fault; Windows watchdog dump). Fixed; it was the only program with a 32-bit cmpswap (old DXIL
   in `cache\shaders\bench\cmpswap32-before`). Test `translate_image_atomic_cmpswap_widths`.
 
+**The black screen (run 1201-0413, `logsun-1201-0413-full-frame-dump.txt`, 86 targets dumped):**
+the world frame's G-buffer is full (list 28: 9.4M pixels; targets 07/09 hold the scene) and the
+shadow maps are full, but the HDR lighting target (2560x1440 f10 `#3c58`, target 45) is all black,
+and so is everything after it (tone-mapped f24 targets ~0.4% lit, the 3840x2160 outputs black).
+So the light never reaches the image. At the same time video memory is full (13.2 of 13.4 GiB,
+shared 7.3 of 7.3): 19,352 textures not made for the budget and 52,863 dropped, 1,671 alive. A
+texture not made reads as the null view (black): lighting's environment maps, probes or exposure
+missing would give exactly this. The "made in all" figures in the memory line are running totals
+(never decremented), not what is alive: what fills the card is not yet measured.
+
 **Next steps, in order:**
-1. **The black screen:** the G-buffer fills, the presented image is black. Follow the world frame
-   after the G-buffer (lighting, composite, tone map, the copy to the swap chain) in the target
-   dumps (`AMERICAS_DUMP_TARGETS=1`; the dump catches one frame, which may be a shadow-only one:
-   run 0357's had empty G-buffer targets). Check which pass first writes black.
-2. The spiky meshes (vertex positions in some mesh programs).
-3. **The lanes form's pixel shaders may have the same helper-lane loop:** there `am_first_on`
-   ballots without helper lanes; once only helper lanes are left in a loop they read lane 31's
-   value and spin to the limit. Changing it recompiles ~11,400 programs: ask the user first.
-4. Video memory runs full in the world (13.4 of 13.6 GiB; thousands of textures dropped or not
-   made): measure what holds it (targets 4+ GiB, lazy copies, shared 6.8 GiB).
+1. **Measure what holds video memory** (live, by kind: textures alive, render targets, lazy-pool
+   copies, windows, the bindings' buffers, upload buffers in flight): add live counters (subtract
+   on release) and log them with the memory line. Then free what should not stay (the console's
+   memory is 13.5 GB unified; we hold ~20 GiB between video and shared memory).
+2. Then check the lighting pass's inputs: which textures its programs read that were not made
+   (the bindings log "not made now"); with them present the HDR target should light up.
+3. The spiky meshes (vertex positions in some mesh programs).
+4. **The lanes form's pixel shaders may have the same helper-lane loop:** `am_first_on` ballots
+   without helper lanes; changing it recompiles ~11,400 programs: ask the user first.
 5. As before: mesh dispatches over 65,535 groups (split them); the lazy copies' GPU write-back;
    the pipelines AMD's compiler crashes on (`cache\d3d12\compiler-crashes.txt`, new:
    `2b5625a5f4840473`, `ecf4a7c829a0fc77`); speed.
 6. Hardware note: masks-form pixel programs need shader model 6.7 (the device check asks for 6.6).
-   Decide a fallback for 6.6-only drivers.
 
-**Tools:** RGD captures a GPU hang even when the game's error is 0x887a0007 (reset); its output is
+**Tools:** the world frame is now described and dumped in full (no length limit; every target):
+`AMERICAS_TRACE_FRAMES=<frame>` makes a later frame one too (run 0413 stopped before 2800). RGD captures a GPU hang even when the game's error is 0x887a0007 (reset); its output is
 buffered until the end. Bulk Python scans of the bundles: a process pool over all cores (75 s for
 568k files).
 

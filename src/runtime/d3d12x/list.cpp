@@ -3774,7 +3774,10 @@ void frame_record(const Recording& rec) {
   ++f.lists;
   f.commands += static_cast<uint32_t>(r->commands.size());
   const bool world = traced_summary(f.frame + 1);
-  const bool describe = summarized(f.frame + 1) && f.clears.size() + f.pipelines.size() < (world ? 200000u : 4000u);
+  // The world frame in full (its last passes, the composite and the image shown, come last; a
+  // length limit cut them off, and with them their targets from AMERICAS_DUMP_TARGETS); other
+  // summarized frames in brief.
+  const bool describe = summarized(f.frame + 1) && (world || f.clears.size() + f.pipelines.size() < 4000u);
   if (describe && world) f.pipelines += " | list";
   for (const Command& c : r->commands) {
     if (c.op < kMaxSlots) ++f.counts[c.op];
