@@ -7,7 +7,7 @@ host's D3D12, and a shader translator (console RDNA 2 programs to HLSL, compiled
 [archive/HANDOFF-2026-11-24-to-11-30.md](archive/HANDOFF-2026-11-24-to-11-30.md): look things up
 there with grep when needed, never append to it, never read it whole.
 
-This file has five parts, kept in this order and short (under ~350 lines):
+This file has five parts, kept in this order:
 1. **Ground rules**: for every agent, every session. They override habits.
 2. **Standard procedures**: the one way to build, test, run, prebuild, and diagnose.
 3. **Map**: where things are in our code and in the references.
@@ -64,7 +64,7 @@ agent's preference.
     milestones. Say plainly what is proven and what is a guess.
 11. **End of a session (or when usage runs low): stop runs and services you started, restore
     installed diagnostic variants (or list them in section 4), replace section 4 with the state
-    and the next steps, commit.** This file stays under ~350 lines: delete what is no longer true
+    and the next steps, commit.** Delete what is no longer true
     rather than adding "later" notes.
 
 ## 2. Standard procedures
