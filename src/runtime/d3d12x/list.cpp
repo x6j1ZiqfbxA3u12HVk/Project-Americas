@@ -4032,11 +4032,13 @@ std::string describe_targets(const Recording& r, const Command& c) {
     ViewInfo v;
     D3D12_RESOURCE_DESC d{};
     char one[96];
-    if (read_view(console, v) && resource_memory(reinterpret_cast<const void*>(v.resource), &d, nullptr)) {
+    uint64_t at = 0;
+    if (read_view(console, v) && resource_memory(reinterpret_cast<const void*>(v.resource), &d, &at)) {
       std::snprintf(one, sizeof one, "%s%llux%u f%u #%04llx", i ? " " : "", static_cast<unsigned long long>(d.Width), d.Height,
                     v.format ? v.format : d.Format, static_cast<unsigned long long>((static_cast<uint64_t>(v.resource) >> 4) & 0xFFFF));
-      note_frame_target(host_texture(reinterpret_cast<const void*>(v.resource), false),
-                        static_cast<DXGI_FORMAT>(v.format ? v.format : d.Format), one[0] == ' ' ? one + 1 : one);
+      // The dump's label also says where the target is (to match T#s by address).
+      note_frame_target(host_texture(reinterpret_cast<const void*>(v.resource), false), static_cast<DXGI_FORMAT>(v.format ? v.format : d.Format),
+                        std::string(one[0] == ' ' ? one + 1 : one) + " at 0x" + hex(at));
     } else {
       std::snprintf(one, sizeof one, "%s?", i ? " " : "");
     }
@@ -4047,12 +4049,13 @@ std::string describe_targets(const Recording& r, const Command& c) {
     ViewInfo v;
     D3D12_RESOURCE_DESC d{};
     char one[96];
-    if (read_view(handles[given], v) && resource_memory(reinterpret_cast<const void*>(v.resource), &d, nullptr)) {
+    uint64_t at = 0;
+    if (read_view(handles[given], v) && resource_memory(reinterpret_cast<const void*>(v.resource), &d, &at)) {
       std::snprintf(one, sizeof one, " depth %llux%u f%u #%04llx", static_cast<unsigned long long>(d.Width), d.Height, v.format ? v.format : d.Format,
                     static_cast<unsigned long long>((static_cast<uint64_t>(v.resource) >> 4) & 0xFFFF));
       text += one;
       note_frame_target(host_texture(reinterpret_cast<const void*>(v.resource), false),
-                        static_cast<DXGI_FORMAT>(v.format ? v.format : d.Format), one + 1);
+                        static_cast<DXGI_FORMAT>(v.format ? v.format : d.Format), std::string(one + 1) + " at 0x" + hex(at));
     } else {
       text += " depth ?";
     }
