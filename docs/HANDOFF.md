@@ -237,9 +237,25 @@ Full-frame target dumps (`AMERICAS_DUMP_TARGETS=1`, every target, no limits;
 `AMERICAS_TRACE_FRAMES=<frame>` adds a later frame): G-buffer full, shadow maps full, HDR light
 target nearly black, everything after it dark. Earlier notes: textures that were not made read as
 black (video memory full); the light passes draw (masks checked); use ring probes (`n & 15`, not
-first-N) when probing shaders. Check the lighting pass's inputs that were not made. Today's fix
-also means pipelines that were skipped before (12 crashed ones) now draw: look at the next run's
-"draws skipped" lines first.
+first-N) when probing shaders. Check the lighting pass's inputs that were not made. 
+**Last run** (`logs\run-1201-2322-wqm-fix-dark.txt`, 12 min, `AMERICAS_DUMP_TARGETS=1`, after
+the crash fix):
+* No lost device. In the world about 1,750 pipelines were made in the game (888 compute, 395
+  graphics, 467 mesh): **0 new, 0 failed**, all from the compile's cache. The shader service
+  compiled nothing (the game waited for no program).
+* Draws skipped for "no host pipeline": 2,383 mesh + 539 others by the world frame (frame 2137),
+  only 30 before it. No pipeline failed, so these are pipelines still loading from the driver's
+  cache as the world appears; check that the count stops growing over later frames (the run was
+  stopped at the dump). Making them before the world shows (at load) would remove it.
+* The `gpu: DispatchMesh(...)` lines in the console are only the first 8 mesh draws, logged on
+  purpose (list.cpp), not errors.
+* Targets (the world frame renders at 2560x1440): G-buffer full (07, 09, 12); spiky meshes still
+  visible. **HDR light target 38 (RGBA16F): 23.9% of pixels lit, means ~0.0002**, and the same
+  ~24% coverage in every target after it (52, 53, 56, 59): only some tiles get light. **Target 10
+  (2560x1440 R16G16_FLOAT, #071c at 0x1051f10000) holds +-65504 everywhere** (yellow/black in the
+  image): a lighting input with overflowed values is a first suspect; find what writes and reads
+  it (the frame description lists each pass's targets). Target 58 (160x90 RGBA16F) means ~16
+  (exposure/luminance?).
 
 ### Other open items
 * The lanes form's pixel programs may spin in a helper-lane waterfall (`am_first_on`): changing it
