@@ -177,18 +177,18 @@ never name in what we produce, never run its executables.
   program `24ea…` (skipped in run 0133, still hung); 41b8 alone (skipped in run 0052, the GPU hung
   later anyway, `0x887a0007`). With GPU-based validation on 41b8's lists (run 0059, debug layer on)
   there was no hang and no validation error, but the run was far slower.
-* **Found, not yet fixed:** every host texture view is a 2D view (`host_view_desc`), while the
-  translated programs declare `Texture1D`, `Texture3D`, `TextureCube` or arrays from the console
-  instruction's dimension (`am_load_1d` etc.). A view whose dimension differs from the declared
-  one is undefined in D3D12. 41b8's mesh program does a 1D `image_load`. The reference also picks
-  the type from the instruction, but its host views follow the title's own view types.
+* Checked and not a cause: texture view dimensions. Textures from title memory are bound only
+  as 2D (1D, 3D, cube and array T#s are never in the table: their reads give zeros), and the GPU's
+  own 3D and cube textures get views of their kind (`add_texture`); a 1D read such as 41b8's
+  misses. (An earlier session's cube-through-2D-view page fault was this kind of bug, fixed.)
 
 **Next steps, in order:**
-1. Make host views match the console descriptor's type (1D, 3D, cube, arrays: the host resource
-   and its view, and the image flags the programs read), so declared and bound dimensions agree;
-   read the SDK docs on texture dimensions first (rule 3). Then one run at the world's start.
-2. If it still hangs: `AMERICAS_SLOT_CHECK=1` with slot-guarded programs for freed view slots, and
-   a WATCHDOG/AMD_WATCHDOG dump read for the hung engine's state.
+1. Find which access of 41b8's mesh program (`f40880d5…`) faults: a diagnostic variant of it
+   (rule 7) that records its buffer windows, view and sampler indices and image flags to the debug
+   buffer (`AMERICAS_DEBUG_BUFFER=1`) before each access, or bypasses one kind of access at a time
+   (images, typed buffer loads, raw loads) to bisect; one run each, while the user is away.
+2. Read an `AMD_WATCHDOG` live dump (`C:\Windows\LiveKernelReports\AMD_WATCHDOG`) for the hung
+   engine's state if cdb's `!analyze` gives more than the engine timeout.
 3. Mesh dispatches over 65,535 groups: split into several dispatches with a group offset (we skip
    them now; the console runs them, SDK docs).
 4. As before: the reference's GPU write-back for the lazy copies; the masks-form programs AMD's
