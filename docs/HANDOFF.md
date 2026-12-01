@@ -221,7 +221,10 @@ missing would give exactly this. The "made in all" figures in the memory line ar
    no IsHelperLane (lanes form, 356 KiB, 5 WaveReadLaneAt, 2 am_first_on). A crashed pipeline is
    listed in `cache\d3d12\compiler-crashes.txt` (by hash) and never retried, so its entry is
    likely stale: retry these pipelines (remove their entries or prebuild them again) before RGA.
-6. Hardware note: masks-form pixel programs need shader model 6.7 (the device check asks for 6.6).
+6. **Rule changed by the user (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4,
+   no ReBAR): use every feature it has that gains speed (async compute queues, wave64, AMD paths,
+   SM 6.7+) without fallbacks; other hardware later. Note here what each such path requires
+   (masks-form pixel programs: SM 6.7).
 
 **Tools:** the world frame is now described and dumped in full (no length limit; every target):
 `AMERICAS_TRACE_FRAMES=<frame>` makes a later frame one too (run 0413 stopped before 2800). RGD captures a GPU hang even when the game's error is 0x887a0007 (reset); its output is
