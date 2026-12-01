@@ -1902,7 +1902,34 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   D3D12_RESOURCE_DESC target_desc{};
   if (ID3D12Resource* target = host_texture_at(address, &target_desc)) {
     const D3D12_RESOURCE_DESC td = target->GetDesc();
+    // The GPU's own texture there, in its own format and size (a T# the title built itself, or
+    // one whose words differ from the view's): that texture. Made from title memory instead, it
+    // held what was there before the GPU wrote it (zeros): the tiled lighting's per-tile class
+    // masks, written by compute, read by the light passes' vertex shaders.
+    if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && td.Format == resource.Format &&
+        td.Dimension == resource.Dimension && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+        logf("gpu: a title T# of the GPU's own texture %ux%u, format %u, at 0x%s: bound to it", width, height, format, hex(address).c_str());
+      }
+      add_texture(b, resource, view, address, words, target, layout);
+      return;
+    }
     const FormatSize a = format_size(td.Format), c = format_size(resource.Format);
+    // Made castable to the formats of its texel size: viewed in the title's format directly (no
+    // copy, which went stale when compute shaders wrote the texture: the lighting's R32_UINT
+    // results, read as R9G9B9E5).
+    if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
+        a.block == 1 && c.block == 1 && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+        host_texture_castable(target, host_format(resource.Format))) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+        logf("gpu: texture %ux%u, format %u, at 0x%s: the GPU's own (format %u), viewed in that format", width, height, resource.Format,
+             hex(address).c_str(), td.Format);
+      }
+      add_texture(b, resource, view, address, words, target, layout);
+      return;
+    }
     // Not of a depth target: D3D12 copies depth only into depth of its own format.
     if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
         a.block == 1 && c.block == 1 && td.Format != resource.Format && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {

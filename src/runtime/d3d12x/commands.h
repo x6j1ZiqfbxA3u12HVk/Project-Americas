@@ -145,6 +145,8 @@ void note_skip(const char* what);
 // AMERICAS_DUMP_TARGETS (target_dump.cpp): a render target of the world frame being described,
 // and, once that frame is presented, all of them read back and saved.
 void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::string& label);
+// AMERICAS_DUMP_TARGETS: a small texture shaders write, read back with every dump (its values logged).
+void note_uav_texture(ID3D12Resource* resource, DXGI_FORMAT format, const std::string& label);
 void dump_frame_targets();
 std::string skip_counts();
 

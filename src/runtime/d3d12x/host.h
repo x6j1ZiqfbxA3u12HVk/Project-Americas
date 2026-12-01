@@ -41,6 +41,9 @@ void forget_host_texture(const void* console_resource);
 // The host texture of a GPU-written console resource whose memory starts at `address` (its
 // description in `desc`), or nullptr.
 ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc);
+// Whether a host texture may be viewed in `format` (made castable to the formats of its texel
+// size, relaxed format casting).
+bool host_texture_castable(ID3D12Resource* texture, uint32_t format);
 // The console resource of a host depth texture whose title memory holds `address` (its planes),
 // and that memory's start; nullptr for none.
 const void* host_depth_covering(uint64_t address, uint64_t* base);

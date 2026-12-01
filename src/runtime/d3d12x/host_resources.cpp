@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -26,6 +27,93 @@ using Microsoft::WRL::ComPtr;
 
 constexpr D3D12_RESOURCE_FLAGS kGpuWritten =
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+// Marks a host texture made castable to the other formats of its texel size.
+constexpr GUID kCastable = {0x6c1f3a52, 0x8e0b, 0x4d6e, {0x9a, 0x41, 0x2f, 0x7b, 0x50, 0xc3, 0x1d, 0x88}};
+
+// The colour formats of one texel size a texture may be viewed as (relaxed format casting): the
+// console views memory the GPU writes in any format of the same texel size (the lighting's
+// compute writes R32_UINT that later passes read as R9G9B9E5).
+std::vector<DXGI_FORMAT> castable_formats(DXGI_FORMAT own) {
+  static const DXGI_FORMAT k1[] = {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_SINT, DXGI_FORMAT_A8_UNORM};
+  static const DXGI_FORMAT k2[] = {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_SNORM,
+                                   DXGI_FORMAT_R16_SINT,  DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_SNORM,
+                                   DXGI_FORMAT_R8G8_SINT, DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_B4G4R4A4_UNORM};
+  static const DXGI_FORMAT k4[] = {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UINT, DXGI_FORMAT_R11G11B10_FLOAT,
+                                   DXGI_FORMAT_R8G8B8A8_UNORM,    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UINT,
+                                   DXGI_FORMAT_R8G8B8A8_SNORM,    DXGI_FORMAT_R8G8B8A8_SINT,   DXGI_FORMAT_R16G16_FLOAT,
+                                   DXGI_FORMAT_R16G16_UNORM,      DXGI_FORMAT_R16G16_UINT,     DXGI_FORMAT_R16G16_SNORM,
+                                   DXGI_FORMAT_R16G16_SINT,       DXGI_FORMAT_R32_FLOAT,       DXGI_FORMAT_R32_UINT,
+                                   DXGI_FORMAT_R32_SINT,          DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                   DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
+  static const DXGI_FORMAT k8[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UINT,
+                                   DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_SINT,  DXGI_FORMAT_R32G32_FLOAT,
+                                   DXGI_FORMAT_R32G32_UINT,        DXGI_FORMAT_R32G32_SINT};
+  static const DXGI_FORMAT k16[] = {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT};
+  const FormatSize s = format_size(own);
+  std::vector<DXGI_FORMAT> out;
+  if (s.block != 1) return out;
+  auto take = [&](const DXGI_FORMAT* list, size_t n) {
+    for (size_t k = 0; k < n; ++k) {
+      if (list[k] != own) out.push_back(list[k]);
+    }
+  };
+  switch (s.bytes) {
+    case 1: take(k1, std::size(k1)); break;
+    case 2: take(k2, std::size(k2)); break;
+    case 4: take(k4, std::size(k4)); break;
+    case 8: take(k8, std::size(k8)); break;
+    case 16: take(k16, std::size(k16)); break;
+    default: break;
+  }
+  return out;
+}
+
+// A colour texture the GPU writes, made castable (castable_formats) when the device casts
+// formats relaxedly; null when it cannot be (the caller makes it as before).
+ComPtr<ID3D12Resource> create_castable(ID3D12Device* device, const D3D12_HEAP_PROPERTIES& heap, const D3D12_RESOURCE_DESC& d) {
+  static const bool relaxed = [device] {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12{};
+    const bool on = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof o12)) && o12.RelaxedFormatCastingSupported;
+    ComPtr<ID3D12Device10> d10;
+    const bool has10 = SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d10)));
+    logf("gpu: relaxed format casting %s, ID3D12Device10 %s", on ? "supported" : "not supported", has10 ? "present" : "absent");
+    return on && has10;
+  }();
+  if (!relaxed || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+      d.DepthOrArraySize != 1) {
+    return nullptr;
+  }
+  const std::vector<DXGI_FORMAT> casts = castable_formats(d.Format);
+  if (casts.empty()) return nullptr;
+  ComPtr<ID3D12Device10> d10;
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d10)))) return nullptr;
+  D3D12_RESOURCE_DESC1 d1{};
+  d1.Dimension = d.Dimension;
+  d1.Alignment = d.Alignment;
+  d1.Width = d.Width;
+  d1.Height = d.Height;
+  d1.DepthOrArraySize = d.DepthOrArraySize;
+  d1.MipLevels = d.MipLevels;
+  d1.Format = d.Format;
+  d1.SampleDesc = d.SampleDesc;
+  d1.Layout = d.Layout;
+  d1.Flags = d.Flags;
+  ComPtr<ID3D12Resource> t;
+  const HRESULT hr = d10->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr,
+                                                   static_cast<UINT32>(casts.size()), casts.data(), IID_PPV_ARGS(&t));
+  if (FAILED(hr)) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: a castable texture %llux%u format %u not made (0x%08lx): made as before", static_cast<unsigned long long>(d.Width), d.Height,
+           d.Format, static_cast<unsigned long>(hr));
+    }
+    return nullptr;
+  }
+  const uint8_t yes = 1;
+  t->SetPrivateData(kCastable, sizeof yes, &yes);
+  return t;
+}
 
 // The depth format a typeless (or shader-view) format stands for.
 DXGI_FORMAT depth_format(DXGI_FORMAT f) {
@@ -153,9 +241,9 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   d.SampleDesc = {1, 0};
   D3D12_HEAP_PROPERTIES heap{};
   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-  ComPtr<ID3D12Resource> t;
+  ComPtr<ID3D12Resource> t = create_castable(gpu->device.Get(), heap, d);
   const HRESULT hr =
-      gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
+      t ? S_OK : gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
   if (t) t->SetName(widen("target " + std::to_string(d.Width) + "x" + std::to_string(d.Height)).c_str());
   if (t) count_host_memory(HostMemoryKind::Target, t.Get());
   static std::atomic<int> logged{0};
@@ -165,6 +253,25 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
          FAILED(hr) ? (" failed: 0x" + std::to_string(static_cast<unsigned long>(hr))).c_str() : "");
   }
   h.textures[console_resource] = t;  // a failure is remembered too: not tried every frame
+  {
+    // (diagnosis) Another console resource with a host texture of its own at the same memory:
+    // the title aliases them (placed resources), and here they are two textures.
+    static std::set<std::string> told;  // each pair of kinds once (under h.lock)
+    if (told.size() < 64) {
+      for (const auto& [other, texture] : h.textures) {
+        D3D12_RESOURCE_DESC od{};
+        uint64_t at = 0;
+        if (other == console_resource || !texture || !resource_memory(other, &od, &at) || at != address) continue;
+        const std::string kind = std::to_string(d.Width) + "x" + std::to_string(d.Height) + "f" + std::to_string(d.Format) + "/" +
+                                 std::to_string(od.Width) + "x" + std::to_string(od.Height) + "f" + std::to_string(od.Format);
+        if (!told.insert(kind).second || told.size() > 64) continue;
+        logf("gpu: aliased host textures at 0x%llx: #%04llx %llux%u format %u flags 0x%x and #%04llx %llux%u format %u flags 0x%x",
+             static_cast<unsigned long long>(address), static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_resource) >> 4) & 0xFFFF),
+             static_cast<unsigned long long>(d.Width), d.Height, d.Format, d.Flags, static_cast<unsigned long long>((reinterpret_cast<uint64_t>(other) >> 4) & 0xFFFF),
+             static_cast<unsigned long long>(od.Width), od.Height, od.Format, od.Flags);
+      }
+    }
+  }
   return t.Get();
 }
 
@@ -285,6 +392,19 @@ const void* host_depth_covering(uint64_t address, uint64_t* base) {
     }
   }
   return nullptr;
+}
+
+bool host_texture_castable(ID3D12Resource* texture, uint32_t format) {
+  if (!texture) return false;
+  uint8_t flag = 0;
+  UINT size = sizeof flag;
+  if (FAILED(texture->GetPrivateData(kCastable, &size, &flag)) || !flag) return false;
+  const DXGI_FORMAT own = texture->GetDesc().Format;
+  if (static_cast<uint32_t>(own) == format) return true;
+  for (const DXGI_FORMAT f : castable_formats(own)) {
+    if (static_cast<uint32_t>(f) == format) return true;
+  }
+  return false;
 }
 
 ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc) {

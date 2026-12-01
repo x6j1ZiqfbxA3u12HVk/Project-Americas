@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~07:55 (the user asked for work through the night, across sessions).*
+*As of 2026-12-01 ~15:40 (the user asked for work through the night and day, across sessions).*
 
 **Where the game is:** boots, menus by script, the world loads and runs without losing the GPU
 (64-bit image atomics, helper lanes and 32-bit cmpswaps fixed earlier tonight; old DXIL of those
@@ -179,45 +179,53 @@ still missing** (HDR target mostly 0, a lit horizon strip and some magenta garba
   copies into depth memory, views made before a depth texture; the indirect trace names draws
   that drew).
 
-**The lighting, where it stands (runs 1201-0717..0747).** The tiled lighting (reference and
-our logs agree): (1) G-buffer passes write each pixel's material class into the main depth's
-stencil plane; (2) compute passes classify 8x8/64x64 tiles; they write the class of each pixel
-into the depth plane of a 2560x1440 D16S8 (format 118, flags 0x6) through **R16 UAVs** (view
-format 56; R8 view 62 for its stencil plane) and per-tile class bitmasks into small textures;
-(3) per class, an ExecuteIndirect draws one rectangle per tile with z = class x 0x37800080 and
-depth test "equal" (depth writes off, stencil off; blend 0xe1010101 = additive ONE/ONE or off).
-* **Fixed (5475a16):** those R16 UAVs bind the D16S8's colour twin, and the plane pass draws it
-  into the depth plane: the plane now holds the classes (`target-39-...-f118.bmp` in run 0717
-  shows the scene).
-* **Still dark:** the light passes add nothing. Ruled out: the depth test (diagnostic
-  `AMERICAS_D16S8_ALWAYS=1` makes "equal" into "always": still nothing), the pixel shader's
-  output path (a variant of light PS `630380d5...` returning constant magenta drew nothing; the
-  variant is restored). Pipeline stats (run 0721, list 102): 55,681 primitives into the clipper,
-  5,222 out. **The rectangles collapse in the vertex shader:** VS `7c7580d5...` (272 dwords)
-  reads a per-tile class bitmask with `image_load` (T# from the table at s[14:15]), ANDs it with
-  the pass's class bit and drops the vertex when 0, then sets z = class x 0x37800080.
+**The lighting, where it stands (runs 1201-1313..1526).** The world is lit in two ways per
+128x128 tile (20x12 tiles): (1) light raster passes, one per material class (`AMERICAS_WATCH_DRAW`
+shows the class in VS s10): 720 vertices x 1 instance when the class is on screen, 0 instances
+otherwise (the per-class records at a table like `0xde9677ed0`, 16 bytes a class); the shared VS
+`7c7580d5...` keeps a tile when its class bit is set in a 20x12 R32_UINT mask **and bit 0 of a
+20x12 R8_UINT mask is clear**; (2) **compute lighting** for the tiles whose R8 bit 0 is set:
+`2de780d5...` and `be0880d5...`, each an ExecuteIndirect dispatch.
+* Both masks are written correctly (dumped: class bits like `0x20000081`; the R8 mask is 1 in
+  every tile, 3 in some). So every world tile goes to the compute path.
+* **The compute lighting never runs: its indirect arguments are (0, 1, 1)**
+  (`AMERICAS_WATCH_INDIRECT=2de780d5+be0880d5`). The group count comes from `26e680d5...` (one
+  group), which reads a tile count of **0** from element 4 of a 13-entry R32_UINT buffer at
+  `0xDE702EEB0` (probe). **Nothing writes that buffer in 2,200 world frames**
+  (`AMERICAS_WATCH_WRITES=de702eeb0`).
+* The tile appends should come from the classification `2dcd80d5...` (320x180 groups of 8x8,
+  wave64, frame list "dispatch(320,180)" twice, the other `163680d5...`): four wave-aggregated
+  `buffer_atomic_add`s. A probe shows it runs and reads its 160x90 R32_UINT class mask (T# at
+  `0x104EA90000`, plausible bits), but **none of its four atomics is ever reached**, nor the point
+  just before them (HLSL line ~8147 of its translation, before the `s[38]` mask test).
+  **Next: bisect with probes between its first image load (HLSL line ~760) and line ~8147** to
+  find the branch that sends every wave away (a translation bug in a wave or mask idiom is the
+  likely cause; check the SDK docs and the reference for the idiom found).
+* Fixed on the way (this commit): a title-built T# of a GPU-written texture in its own format and
+  size binds that texture (it was made from stale title memory); GPU-written colour 2D textures
+  are created **castable** to every format of their texel size (relaxed format casting,
+  `CreateCommittedResource3`), so views in another format (R9G9B9E5 over the lighting's R32_UINT)
+  read the texture itself instead of a copy that only refreshed after draws (never after compute
+  writes). Arrays and 3D textures are left as before (castable ones gave the debug layer
+  "ViewDimension incompatible" errors).
+* Ray tracing stays a stand-in (every ray misses), so it does not darken the world.
 
-* **Run 1201-0753:** a VS variant with every class bit set (mask ignored) made the light passes
-  draw (HDR target 12% lit, but only a horizon strip and garbage at the bottom; the world area
-  stays dark): the mask is one cause, and something more (G-buffer inputs or light data) remains.
-  The variant is restored.
+**New diagnostics:** `AMERICAS_WATCH_WRITES=<hex>` (with `AMERICAS_DEBUG_BUFFER=1`): after every
+GPU command the 64 bytes there are copied into the debug buffer; the commands after which they
+changed are logged (0: the first watched ExecuteIndirect's arguments). `AMERICAS_WATCH_INDIRECT=
+<text>+<text>` (with `AMERICAS_INDIRECT_TRACE=1`): every ExecuteIndirect of those pipelines with
+its first record. `AMERICAS_WATCH_DRAW` also logs the watched ExecuteIndirects' argument
+addresses. `AMERICAS_DUMP_TARGETS` also dumps every UAV texture of up to 512 texels with its raw
+values. Probe variants this session were written with `am_atomic(2u, 0xFF00003FFFC0, 1u, 0u)` as a
+slot counter (each invocation its own debug slot): see the scratchpad scripts' pattern.
 
 **Next steps, in order:**
-1. **The per-tile class bitmask the light VS reads is likely zero.** Find which texture it is (the
-   VS's T# at s[14:15]: `AMERICAS_WATCH_PROGRAM` does compute only; read the VS HLSL
-   `am-shaders translate 7c7580d56435fe03f7ff7d411d3680d56e9dfe031db629ec` and the classification
-   computes before it: pipelines `a22f51ef7b5ca651` (160x90), `a1f902702bb7483a` (20x12),
-   `7e05a65f1a0f2b85` (40x23); their image stores and atomics, e.g. `image_atomic_or` on a small
-   R32_UINT texture). Check that those writes reach the texture the VS reads (UAV of a texture
-   made from title memory instead of a GPU-written one? a 64-bit/32-bit atomic width? a twin?).
-   The texture UAV log (`texture UAV #`) lists the small tile textures (160x90 format 16/41/42,
-   20x12 format 2, 40x23x32 format 34).
+1. **The classification's appends** (just above): bisect `2dcd80d5...` with probes.
 2. The main depth (format 19, flags 0x1800006) also gets a UAV (view format 41, R32_FLOAT): a
-   compute writes its depth plane. Not twinned yet (it is drawn into too: the plane pass would
-   draw an older twin over fresh depth); needs "written since" tracking, as the reference does.
+   compute writes its depth plane. Not twinned yet; needs "written since" tracking.
 3. The magenta garbage at the bottom of the HDR target, the spiky meshes.
-4. Mesh program `c03180d5a211ff03` "not made" (compiler crash list likely stale: retry), mesh
-   dispatches over 65,535 groups, the lazy copies' GPU write-back, speed (see the research).
+4. Mesh program `c03180d5a211ff03` "not made", mesh dispatches over 65,535 groups, the lazy
+   copies' GPU write-back, speed (see the research).
 5. **The lanes form's pixel shaders may have the helper-lane loop too** (`am_first_on`): ~11,400
    recompiles: ask the user first.
 6. **User rule (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4, no ReBAR).
@@ -268,7 +276,8 @@ buffered until the end. Bulk Python scans of the bundles: a process pool over al
 
 **Shader service:** stopped (start it when not testing: ~7,700 stale programs and 8 large ones).
 
-**Installed diagnostic variants:** none.
+**Installed diagnostic variants:** none (all restored; originals of probed programs are
+backed up only in the session scratchpad).
 
 ## 5. Lessons (durable)
 

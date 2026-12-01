@@ -2620,7 +2620,7 @@ void report_indirect() {
   if (end + IndirectTrace::kSlots < t->next || reported + IndirectTrace::kSlots < end) reported = end > IndirectTrace::kSlots ? end - IndirectTrace::kSlots + 512 : 0;
   struct Tally { uint64_t calls = 0, zero = 0, unreached = 0, total = 0, empty = 0; };
   std::map<char, Tally> by;
-  std::map<std::string, uint64_t> zero_names;
+  std::map<std::string, uint64_t> zero_names, watched_names;
   for (uint64_t n = reported; n < end; ++n) {
     const uint32_t slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
     uint32_t w[IndirectTrace::kSlotBytes / 4];
@@ -2638,14 +2638,18 @@ void report_indirect() {
     const bool empty = kind == 'M' ? w[0] == 0 : kind == 'C' ? (w[0] == 0 || w[1] == 0 || w[2] == 0) : (w[0] == 0 || w[1] == 0);
     if (w[12] != 0 && empty) {
       ++y.empty;
-      ++zero_names["(empty first record) " + name.substr(0, 90)];
+      ++zero_names["(empty first record" + (kind == 'D' || kind == 'I' ? ": " + std::to_string(w[0]) + " " + std::to_string(w[1]) : std::string()) +
+                   ") " + name.substr(0, 110)];
     } else if (w[12] != 0 && kind == 'D') {
-      ++zero_names["(drawing: " + std::to_string(w[0]) + " vertices x " + std::to_string(w[1]) + ") " + name.substr(0, 90)];
+      ++zero_names["(drawing: " + std::to_string(w[0]) + " vertices x " + std::to_string(w[1]) + ") " + name.substr(0, 110)];
     }
     if (w[12] == 0) {
       ++y.zero;
       ++zero_names[name.substr(0, 50)];
     }
+    // Every call by its first record and count (AMERICAS_WATCH_INDIRECT picks from these).
+    ++watched_names["(" + std::to_string(w[0]) + " " + std::to_string(w[1]) + " " + std::to_string(w[2]) + ", count " + std::to_string(w[12]) + ") " +
+                    name.substr(0, 110)];
   }
   reported = end;
   std::string line;
@@ -2659,6 +2663,28 @@ void report_indirect() {
   for (const auto& [name, n] : zero_names) top.emplace_back(n, name);
   std::sort(top.rbegin(), top.rend());
   for (size_t k = 0; k < top.size() && k < 16; ++k) logf("gpu:   count 0 %llu times: %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
+  // AMERICAS_WATCH_INDIRECT=<text>[+<text>...] (diagnosis): every call whose name holds one of
+  // the texts, whatever its rank, drawn or empty.
+  static const std::vector<std::string> watch = [] {
+    std::vector<std::string> out;
+    char w[256] = {};
+    if (!GetEnvironmentVariableA("AMERICAS_WATCH_INDIRECT", w, sizeof w)) return out;
+    std::string s = w;
+    for (size_t at = 0; at <= s.size();) {
+      const size_t end = std::min(s.find_first_of("+,", at), s.size());
+      if (end > at) out.push_back(s.substr(at, end - at));
+      at = end + 1;
+    }
+    return out;
+  }();
+  for (const auto& [name, n] : watched_names) {
+    for (const std::string& text : watch) {
+      if (name.find(text) != std::string::npos) {
+        logf("gpu:   watched: %llu times: %s", static_cast<unsigned long long>(n), name.c_str());
+        break;
+      }
+    }
+  }
 }
 
 // Copies the call's first record (up to 48 bytes) and its count into the next slot; the slot's
@@ -2686,6 +2712,8 @@ int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64
   list->ResourceBarrier(1, &b);
   return static_cast<int>(n);
 }
+
+void watch_writes_from(uint64_t address);
 
 void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
   const auto skip = [](const char* why) {
@@ -2768,7 +2796,7 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                                                                                    : "D ";
   const int traced = trace_indirect(list, a.indirect.Get(), at, records,
                                     kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
-                                                                                                   : describe_pipeline(h.pipeline).substr(0, 60)));
+                                                                                                   : describe_pipeline(h.pipeline).substr(0, 110)));
   D3D12_RESOURCE_BARRIER to_args{};
   to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   to_args.Transition.pResource = a.indirect.Get();
@@ -2802,6 +2830,21 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     static std::map<uint32_t, int> told;
     std::lock_guard g(told_lock);
     if (told[type]++ < 6) logf("gpu: ExecuteIndirect %s", text);
+    // AMERICAS_WATCH_DRAW: the watched pipelines' argument and count addresses (title memory),
+    // for "who writes them".
+    static const std::string watch = [] {
+      char w[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_WATCH_DRAW", w, sizeof w) ? std::string(w) : std::string();
+    }();
+    static int watched = 0;
+    if (!watch.empty() && watched < 48 && describe_pipeline(h.pipeline).find(watch) != std::string::npos) {
+      ++watched;
+      uint32_t count_now = 0;
+      if (count_source) guarded_copy(&count_now, reinterpret_cast<const void*>(count_source), 4);
+      logf("gpu: watched ExecuteIndirect: arguments at 0x%llx (stride %u, max %u), count at 0x%llx (now %u); %s",
+           static_cast<unsigned long long>(source), stride, max, static_cast<unsigned long long>(count_source), count_now, text);
+      watch_writes_from(source);  // AMERICAS_WATCH_WRITES=draw: these arguments
+    }
   }
   const uint64_t before = g_draws_run.load() + g_dispatches_run.load();
   if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) dispatch(h, list, c, &ind);
@@ -2934,7 +2977,117 @@ std::string describe_writers(uint64_t address) {
   return text;
 }
 
+// AMERICAS_WATCH_WRITES=<hex address> (diagnosis, with AMERICAS_DEBUG_BUFFER=1): after each
+// command the host runs that can write memory (draws, dispatches, ExecuteIndirect, copies, fills,
+// clears), the GPU copies 64 bytes at that address into a ring of 128-byte slots in the debug
+// buffer's upper half, with the slot's number after them. Every 5 s the commands after which the
+// bytes changed are logged in recording order: "who writes this".
+struct WatchWrites {
+  static constexpr uint64_t kRing = kDebugBuffer + kDebugBytes / 2, kSlots = kDebugBytes / 2 / 128, kWords = 16;
+  uint64_t address = 0;
+  std::mutex lock;
+  uint64_t next = 0, reported = 0;
+  uint32_t last[kWords] = {};
+  bool any = false;
+  std::vector<std::string> names = std::vector<std::string>(kSlots);
+};
+
+WatchWrites* watch_writes() {
+  static WatchWrites* const made = []() -> WatchWrites* {
+    char text[32] = {};
+    if (!GetEnvironmentVariableA("AMERICAS_WATCH_WRITES", text, sizeof text)) return nullptr;
+    auto* w = new WatchWrites;
+    w->address = std::strtoull(text, nullptr, 16);
+    logf("gpu: watching the writes to 0x%llx (needs AMERICAS_DEBUG_BUFFER=1; 0: the first ExecuteIndirect AMERICAS_WATCH_DRAW names)",
+         static_cast<unsigned long long>(w->address));
+    return w;
+  }();
+  return made;
+}
+
+void watch_writes_from(uint64_t address) {
+  WatchWrites* w = watch_writes();
+  if (!w) return;
+  std::lock_guard g(w->lock);
+  if (w->address) return;
+  w->address = address;
+  logf("gpu: watching the writes to 0x%llx from now", static_cast<unsigned long long>(address));
+}
+
+void watch_writes_after(CommandList* l, const Command& c) {
+  WatchWrites* w = watch_writes();
+  if (!w || !w->address || !debug_buffer_ready()) return;
+  switch (c.op) {
+    case kCopyBufferRegion:
+    case kCopyResource:
+    case kCopyMemoryToMemory:
+    case kFillMemory32:
+    case kCopyTextureRegion:
+    case kDrawInstanced:
+    case kDrawIndexedInstanced:
+    case kDispatch:
+    case 80:
+    case 129:
+    case kClearUavUint:
+    case kClearUavFloat:
+    case kExecuteIndirect: break;
+    default: return;
+  }
+  HostList& h = l->host;
+  if (!h.open || !h.list) return;
+  std::lock_guard g(w->lock);
+  const uint64_t n = w->next;
+  const uint64_t slot = w->kRing + (n % WatchWrites::kSlots) * 128;
+  if (!gpu_copy_memory(h, h.list.Get(), slot, w->address, WatchWrites::kWords * 4, false, 0)) return;
+  gpu_copy_memory(h, h.list.Get(), slot + WatchWrites::kWords * 4, 0, 4, true, static_cast<uint32_t>(n + 1));
+  const bool runs = c.op == kDrawInstanced || c.op == kDrawIndexedInstanced || c.op == 129 || c.op == kExecuteIndirect || c.op == kDispatch ||
+                    c.op == 80;
+  w->names[n % WatchWrites::kSlots] = std::string(op_name(c.op)) + " " + (runs ? describe_pipeline(h.pipeline).substr(0, 110) : std::string());
+  ++w->next;
+}
+
+// Every 5 s: the commands after which the watched bytes changed (slots the GPU has written).
+void report_watch_writes() {
+  WatchWrites* w = watch_writes();
+  if (!w || !debug_buffer_ready()) return;
+  static uint64_t at_tick = 0;
+  const uint64_t now = GetTickCount64();
+  if (now - at_tick < 5000) return;
+  at_tick = now;
+  std::lock_guard g(w->lock);
+  if (w->next - w->reported > WatchWrites::kSlots) w->reported = w->next - WatchWrites::kSlots;
+  int told = 0;
+  uint64_t n = w->reported;
+  for (; n < w->next; ++n) {
+    const auto* q = reinterpret_cast<const volatile uint32_t*>(w->kRing + (n % WatchWrites::kSlots) * 128);
+    if (q[WatchWrites::kWords] != static_cast<uint32_t>(n + 1)) {
+      if (w->next - n < 8192) break;  // not run yet: from here next time
+      continue;                       // long recorded and not run (a list never executed): skipped
+    }
+    bool changed = !w->any;
+    for (uint32_t k = 0; k < WatchWrites::kWords; ++k) changed |= q[k] != w->last[k];
+    if (changed) {
+      w->any = true;
+      if (told++ < 64) {
+        std::string words;
+        for (uint32_t k = 0; k < WatchWrites::kWords; ++k) words += " " + std::to_string(q[k]);
+        logf("gpu: watched 0x%llx is%s after command %llu: %s", static_cast<unsigned long long>(w->address), words.c_str(),
+             static_cast<unsigned long long>(n), w->names[n % WatchWrites::kSlots].c_str());
+      }
+      for (uint32_t k = 0; k < WatchWrites::kWords; ++k) w->last[k] = q[k];
+    }
+  }
+  w->reported = n;
+}
+
+void forward_command(CommandList* l, Command& c);
+
 void forward(CommandList* l, Command& c) {
+  forward_command(l, c);
+  watch_writes_after(l, c);
+}
+
+void forward_command(CommandList* l, Command& c) {
   if (c.op == kWaitValue32 || c.op == kWaitValue64) {
     cut_at_wait(l);
     return;
@@ -4454,6 +4607,7 @@ void frame_present() {
   g_frames_presented.fetch_add(1, std::memory_order_relaxed);
   debug_buffer_ready();  // AMERICAS_DEBUG_BUFFER: made at the first present
   report_indirect();
+  report_watch_writes();  // AMERICAS_WATCH_WRITES
   bindings_frame_ended();
   timing_frame();
   FrameLog& f = frame_log();

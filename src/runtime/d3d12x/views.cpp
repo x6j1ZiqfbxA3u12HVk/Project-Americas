@@ -17,6 +17,7 @@
 #include <tuple>
 
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/host.h"
@@ -122,6 +123,14 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
              static_cast<unsigned long long>((reinterpret_cast<uint64_t>(resource) >> 4) & 0xFFFF), static_cast<unsigned long long>(d.Width),
              d.Height, d.DepthOrArraySize, d.Format, d.Flags, desc ? desc->Format : 0, desc ? desc->ViewDimension : 0,
              static_cast<unsigned long long>(address), host_texture(resource) ? "yes" : "no");
+      }
+      // AMERICAS_DUMP_TARGETS: small textures shaders write (the lighting's per-tile masks), with
+      // their values.
+      if (d.Width * d.Height <= 512 && d.DepthOrArraySize == 1) {
+        char label[96];
+        std::snprintf(label, sizeof label, "UAV %llux%u f%u #%04llx", static_cast<unsigned long long>(d.Width), d.Height,
+                      desc && desc->Format ? desc->Format : d.Format, static_cast<unsigned long long>((reinterpret_cast<uint64_t>(resource) >> 4) & 0xFFFF));
+        note_uav_texture(host_texture(resource), d.Format, label);
       }
     }
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {

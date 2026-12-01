@@ -176,12 +176,24 @@ void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::st
   g_targets.push_back({resource, view, label});  // every one the frame binds (read back one at a time)
 }
 
+std::vector<Target> g_uavs;  // small UAV textures: read back with every dump
+
+void note_uav_texture(ID3D12Resource* resource, DXGI_FORMAT format, const std::string& label) {
+  if (!dump_wanted() || !resource) return;
+  std::lock_guard g(g_lock);
+  for (const Target& t : g_uavs) {
+    if (t.resource.Get() == resource) return;
+  }
+  g_uavs.push_back({resource, format, label});
+}
+
 void dump_frame_targets() {
   if (!dump_wanted()) return;
   std::vector<Target> targets;
   {
     std::lock_guard g(g_lock);
     targets.swap(g_targets);
+    targets.insert(targets.end(), g_uavs.begin(), g_uavs.end());
   }
   present::HostGpu* gpu = present::host_gpu();
   TitleProcess* proc = process();
@@ -260,6 +272,32 @@ void dump_frame_targets() {
           const float c = channels == 1 ? v[0] : (k < static_cast<int>(channels) ? v[k] : 0.0f);
           o[k] = static_cast<uint8_t>(std::clamp(c / (1.0f + std::max(c, 0.0f) * (f == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1.0f : 0.0f)), 0.0f, 1.0f) * 255.0f);
         }
+      }
+    }
+    if (t.label.rfind("UAV ", 0) == 0 && uint64_t{w} * h <= 512) {
+      // A small texture shaders write: its raw values, a row a line (hex, 4 bytes at a time, or
+      // bytes for elements under 4 bytes).
+      for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = p + fp.Offset + uint64_t{y} * fp.Footprint.RowPitch;
+        std::string text;
+        char one[16];
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint8_t* at = row + uint64_t{x} * eb;
+          if (eb >= 4) {
+            for (uint32_t k = 0; k < eb; k += 4) {
+              uint32_t word = 0;
+              std::memcpy(&word, at + k, 4);
+              std::snprintf(one, sizeof one, k ? ".%x" : " %x", word);
+              text += one;
+            }
+          } else {
+            for (uint32_t k = 0; k < eb; ++k) {
+              std::snprintf(one, sizeof one, k ? ".%x" : " %x", at[k]);
+              text += one;
+            }
+          }
+        }
+        logf("targets: %s row %u:%s", t.label.c_str(), y, text.c_str());
       }
     }
     back->Unmap(0, nullptr);
