@@ -346,6 +346,55 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   return true;
 }
 
+// CopyResource from a 2D texture the GPU writes, as the GPU does it: into a texture the GPU
+// writes too, host texture to host texture (`*host_dst`); else each subresource as a texel copy
+// into the destination's memory (`out`). They had been skipped: the destination kept old bytes.
+bool plan_resource_copy(const Command& c, std::vector<TexelCopy>& out, ID3D12Resource** host_src, ID3D12Resource** host_dst) {
+  if (c.op != kCopyResource) return false;
+  const auto* dst = reinterpret_cast<const void*>(c.a[0]);
+  const auto* src = reinterpret_cast<const void*>(c.a[1]);
+  D3D12_RESOURCE_DESC dd{}, sd{};
+  uint64_t da = 0, sa = 0;
+  if (!resource_memory(dst, &dd, &da) || !resource_memory(src, &sd, &sa)) return false;
+  if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !gpu_written(sa)) return false;
+  const auto no = [](const char* why) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: a CopyResource from a texture the GPU writes not planned: %s", why);
+    return false;
+  };
+  *host_src = host_texture(src, false);
+  if (!*host_src) return no("no host texture");
+  *host_dst = nullptr;
+  if (gpu_written(da)) {
+    *host_dst = host_texture(dst, false);
+    return *host_dst ? true : no("its destination has no host texture");
+  }
+  TextureLayout ls, ld;
+  if (!texture_layout(sd, ls) || !texture_layout(dd, ld)) return no("textures we cannot lay out");
+  if (ls.element_bytes != ld.element_bytes || ls.subresources.size() != ld.subresources.size()) return no("different layouts");
+  const uint32_t mips = std::max<uint32_t>(sd.MipLevels, 1);
+  for (uint32_t k = 0; k < ls.subresources.size(); ++k) {
+    Surface ss, ds;
+    TextureLayout a, b;
+    if (!texture_surface(src, k, ss, a) || !texture_surface(dst, k, ds, b)) return no("a subresource we cannot lay out");
+    TexelCopy t;
+    t.source = *host_src;
+    t.mip = k % mips;
+    t.slice = k / mips;
+    t.width = std::min(ss.width, ds.width);
+    t.rows = std::min(ss.rows, ds.rows);
+    t.depth = 1;
+    t.element_bytes = ls.element_bytes;
+    t.to = ds.base;
+    t.row_pitch = ds.row_pitch;
+    t.slice_pitch = ds.slice_pitch;
+    t.notify_at = ds.base;
+    t.notify_bytes = ds.notify_bytes;
+    out.push_back(t);
+  }
+  return !out.empty();
+}
+
 void run_copies(const Recording& r, size_t from, size_t to) {
   for (size_t i = from; i < std::min(to, r.commands.size()); ++i) {
     const Command& c = r.commands[i];

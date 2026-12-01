@@ -63,6 +63,9 @@ struct TexelCopy {
   uint64_t notify_at = 0, notify_bytes = 0;  // what the copy changes there
 };
 bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out);
+// CopyResource from a texture the GPU writes: host texture to host texture (`*host_dst`), or
+// texel copies of each subresource into the destination's memory.
+bool plan_resource_copy(const Command& c, std::vector<TexelCopy>& out, ID3D12Resource** host_src, ID3D12Resource** host_dst);
 // pipeline.cpp: a console pipeline's depth-stencil state from its register packet's
 // DB_DEPTH_CONTROL, DB_STENCIL_CONTROL and DB_STENCILREFMASK (the masks; the reference is the
 // list's, OMSetStencilRef).

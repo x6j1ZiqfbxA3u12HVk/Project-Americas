@@ -1867,12 +1867,32 @@ ID3D12PipelineState* copy_texels_pipeline() {
     if (!gpu || !root) return nullptr;
     const std::string hlsl = shader::runtime_prelude() + R"(
 // am_user[0]: destination (lo, hi), row pitch, slice pitch; am_user[1]: width, rows, depth (in
-// elements), dwords an element; am_user[2]: the source corner (x, y), its view's heap index.
+// elements), dwords an element; am_user[2]: the source corner (x, y), its view's heap index, how
+// its view reads (texel_view_kind: 0 raw bits; else the texture's own typed format, the values
+// put back into its bits: 1 32-bit floats, 2 16-bit floats, 3 RGBA8 unorm, 4 BGRA8 unorm,
+// 5 RGB10A2 unorm).
 [numthreads(8, 8, 1)]
 void am_copy_texels(uint3 id : SV_DispatchThreadID) {
   if (id.x >= am_user[1].x || id.y >= am_user[1].y || id.z >= am_user[1].z) return;
-  RWTexture2DArray<uint4> source = ResourceDescriptorHeap[am_user[2].z];
-  const uint4 v = source.Load(int3(am_user[2].x + id.x, am_user[2].y + id.y, 0));
+  const int3 at3 = int3(am_user[2].x + id.x, am_user[2].y + id.y, 0);
+  const uint kind = am_user[2].w;
+  uint4 v;
+  if (kind == 0u) {
+    RWTexture2DArray<uint4> source = ResourceDescriptorHeap[am_user[2].z];
+    v = source.Load(at3);
+  } else {
+    RWTexture2DArray<float4> source = ResourceDescriptorHeap[am_user[2].z];
+    const float4 f = source.Load(at3);
+    if (kind == 1u) v = asuint(f);
+    else if (kind == 2u) v = uint4(f32tof16(f.x) | (f32tof16(f.y) << 16), f32tof16(f.z) | (f32tof16(f.w) << 16), 0u, 0u);
+    else if (kind == 5u) {
+      const uint4 u = uint4(round(saturate(f) * float4(1023.0f, 1023.0f, 1023.0f, 3.0f)));
+      v = uint4(u.x | (u.y << 10) | (u.z << 20) | (u.w << 30), 0u, 0u, 0u);
+    } else {
+      const uint4 u = uint4(round(saturate(kind == 4u ? f.zyxw : f) * 255.0f));
+      v = uint4(u.x | (u.y << 8) | (u.z << 16) | (u.w << 24), 0u, 0u, 0u);
+    }
+  }
   const uint dwords = am_user[1].w;
   const uint64_t at = am_u64(am_user[0].x, am_user[0].y) + uint64_t(id.z) * am_user[0].w + uint64_t(id.y) * am_user[0].z +
                       uint64_t(id.x) * dwords * 4u;
@@ -1913,18 +1933,38 @@ DXGI_FORMAT raw_texel_format(DXGI_FORMAT format, uint32_t bytes) {
   }
 }
 
+// A texture of another format (render targets are made in their typed format: a typed view of
+// them cannot read raw bits): read through a view in its own format and the values put back into
+// its bits (am_copy_texels' kinds). 0 for formats not handled.
+uint32_t texel_view_kind(DXGI_FORMAT format, uint32_t bytes) {
+  switch (format) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return bytes == 16 ? 1u : 0u;
+    case DXGI_FORMAT_R32G32_FLOAT: return bytes == 8 ? 1u : 0u;
+    case DXGI_FORMAT_R32_FLOAT: return bytes == 4 ? 1u : 0u;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return bytes == 8 ? 2u : 0u;
+    case DXGI_FORMAT_R16G16_FLOAT: return bytes == 4 ? 2u : 0u;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return bytes == 4 ? 3u : 0u;
+    case DXGI_FORMAT_B8G8R8A8_UNORM: return bytes == 4 ? 4u : 0u;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return bytes == 4 ? 5u : 0u;
+    default: return 0u;
+  }
+}
+
 std::atomic<uint64_t> g_texel_copies{0};
 
-// A heap index of a UAV of `texture`'s (mip, slice) as raw texels; 0 when none can be made.
-uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint32_t bytes) {
+// A heap index of a UAV of `texture`'s (mip, slice) as raw texels, or in its own format (`*kind`,
+// texel_view_kind); 0 when none can be made.
+uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint32_t bytes, uint32_t* kind) {
   static std::mutex lock;
   static std::map<std::tuple<ID3D12Resource*, uint32_t, uint32_t>, std::pair<ComPtr<ID3D12Resource>, uint32_t>> views;
   std::lock_guard g(lock);
+  const D3D12_RESOURCE_DESC d = texture->GetDesc();
+  DXGI_FORMAT format = raw_texel_format(d.Format, bytes);
+  *kind = 0;
+  if (format == DXGI_FORMAT_UNKNOWN && (*kind = texel_view_kind(d.Format, bytes)) != 0) format = d.Format;
   auto& v = views[{texture, mip, slice}];
   if (v.second) return v.second;
   present::HostGpu* gpu = present::host_gpu();
-  const D3D12_RESOURCE_DESC d = texture->GetDesc();
-  const DXGI_FORMAT format = raw_texel_format(d.Format, bytes);
   if (!gpu || format == DXGI_FORMAT_UNKNOWN || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || views.size() > 4096) return 0;
   D3D12_CPU_DESCRIPTOR_HANDLE handle{};
   const uint32_t index = allocate_view_slot(&handle);
@@ -1960,7 +2000,8 @@ bool texel_copy_ok(const TexelCopy& t, uint64_t* bytes) {
 bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, const TexelCopy& t) {
   uint64_t bytes = 0;
   if (!table || !texel_copy_ok(t, &bytes)) return false;
-  const uint32_t view = texel_view(t.source, t.mip, t.slice, t.element_bytes);
+  uint32_t kind = 0;
+  const uint32_t view = texel_view(t.source, t.mip, t.slice, t.element_bytes, &kind);
   if (!view) return false;
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1969,7 +2010,7 @@ bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRES
   list->SetComputeRootUnorderedAccessView(1, table);
   list->SetComputeRootUnorderedAccessView(2, table);  // unused (u3)
   const uint32_t user[12] = {static_cast<uint32_t>(t.to), static_cast<uint32_t>(t.to >> 32), static_cast<uint32_t>(t.row_pitch),
-                             static_cast<uint32_t>(t.slice_pitch), t.width, t.rows, t.depth, t.element_bytes / 4, t.x, t.y, view, 0};
+                             static_cast<uint32_t>(t.slice_pitch), t.width, t.rows, t.depth, t.element_bytes / 4, t.x, t.y, view, kind};
   list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy_texels_pipeline());
   list->Dispatch((t.width + 7) / 8, (t.rows + 7) / 8, t.depth);
@@ -1986,7 +2027,15 @@ namespace {
 bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCopy& t) {
   uint64_t bytes = 0;
   if (!texel_copy_ok(t, &bytes)) return false;
-  if (!texel_view(t.source, t.mip, t.slice, t.element_bytes)) return copy_left("no raw view of its source", t.to), false;
+  uint32_t kind = 0;
+  if (!texel_view(t.source, t.mip, t.slice, t.element_bytes, &kind)) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      const D3D12_RESOURCE_DESC d = t.source->GetDesc();
+      logf("gpu: no view to copy texels from: format %u, %u bytes an element, flags 0x%x", d.Format, t.element_bytes, d.Flags);
+    }
+    return copy_left("no raw view of its source", t.to), false;
+  }
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
   // A target drawn in this list goes back to COMMON first (as SetRenderTargets does), from which
   // the UAV read promotes it.
@@ -2711,7 +2760,29 @@ void forward(CommandList* l, Command& c) {
       uint64_t to = 0, from = 0, bytes = 0;
       uint32_t value = 0;
       bool fill = false;
-      if (memory_copy_of(c, to, from, bytes, fill, value)) c.on_gpu = gpu_copy_memory(h, list, to, from, bytes, fill, value);
+      if (memory_copy_of(c, to, from, bytes, fill, value)) {
+        c.on_gpu = gpu_copy_memory(h, list, to, from, bytes, fill, value);
+        return;
+      }
+      std::vector<TexelCopy> texels;
+      ID3D12Resource *host_src = nullptr, *host_dst = nullptr;
+      if (!plan_resource_copy(c, texels, &host_src, &host_dst)) return;
+      if (host_dst) {
+        const D3D12_RESOURCE_DESC a = host_src->GetDesc(), b = host_dst->GetDesc();
+        if (a.Width != b.Width || a.Height != b.Height || a.DepthOrArraySize != b.DepthOrArraySize || a.MipLevels != b.MipLevels) {
+          static std::atomic<int> told{0};
+          if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: a CopyResource between host textures of different shapes");
+          return;
+        }
+        host_use(h, host_src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        host_use(h, host_dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(host_dst, host_src);
+        c.on_gpu = true;
+        return;
+      }
+      bool all = true;
+      for (const TexelCopy& t : texels) all = gpu_copy_texels(h, list, t) && all;
+      c.on_gpu = all;
       return;
     }
     case kCopyTextureRegion: {  // from a texture the GPU writes (copy.cpp does the others)

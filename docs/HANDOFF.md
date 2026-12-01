@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~05:10.*
+*As of 2026-12-01 ~05:35.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world and starts the intro,
 and **now runs in the world without losing the GPU** (run 1201-0357,
@@ -197,20 +197,40 @@ else system memory). Run 0457: lazy tiles 2.4 GiB (heaps 3.0 GiB), **textures al
 refused for the budget**, GPU local 13.7 of 14.6 GiB, no device loss (script step 30). The other
 windows (title memory in place, system memory) are 4.3 GiB.
 
-**The black screen is still there (run 0457, `logs\run-1201-0457-sparse-lazy.txt`, 83 targets):**
-the intro credits draw over black. Now that textures are not missing, a sharper clue: **the f10
-(R16G16B16A16_FLOAT) lighting targets hold values only in alpha** (2560x1440 `#5720`: RGB 0, alpha
-peaks 65504; 480x270 `#1404`/`#1090`: RGB 0, alpha mean 4.67, peaks 326; 1280x720 `#172c`: alpha
-mean -21). So the lighting programs run and write, but red, green and blue come out 0.
+**The black screen is still there (runs 0457, 0508, 0517; `logs\run-1201-0517-gpu-copyresource.txt`,
+79 targets).** Ruled out this session:
+* **Skipped copies:** copies out of render targets made in a typed format (`R32G32B32A32_FLOAT`
+  1x1 and 5x1, likely exposure readbacks) had no raw view and were left undone; texel copies
+  now read such textures in their own format and put the values back into their bits (list.cpp
+  `texel_view_kind`, float32/float16/unorm8/rgb10a2). `CopyResource` out of a texture the GPU
+  writes was always skipped (12 a frame); it now runs on the GPU, host texture to host texture
+  or as texel copies (copy.cpp `plan_resource_copy`). Both are real fixes; the lighting stayed
+  black.
+* **Exports and blend:** the pixel exports (16-bit compressed, en 0xF) unpack right; CB_BLEND
+  factors, functions and bit fields match AMD's layout; the blend constant is passed on.
+* **"Alpha only" was a red herring:** in run 0517 the HDR target `#e5c4` has RGB 0 and alpha
+  mean 0 too (peak 3.4).
+
+**What the frame shows (run 0517's targets):** the G-buffer has content (targets 05-10:
+2560x1440 f28/f29 with colour), shadow maps are full, and `1x1 f2 #e20c` holds a value
+(0.88, 0.50, 0.28). The deferred lighting is **compute program `10ae80d5…1f41fe03…`**
+(`dispatch(320,180,1)`, full resolution): it loads the HDR target, adds the light (R, G, B)
+and stores it back with the light's Rec.709 luminance in alpha. The light it adds is ~0
+everywhere. Two full-size inputs are all zero: target 13 (`2560x1440 f3`,
+R32G32B32A32_UINT) and target 11's colour (`f28 #d72c`, RGB 0, alpha 1). Every f26 (R11G11B10)
+and f24 target is black too. Later graphics passes into the HDR target are resamples
+(`daa380d5…`: four samples, weighted, times a scale): they pass the black on.
 
 **Next steps, in order:**
-1. **Why the lighting writes only alpha.** Find the programs that write `#5720`/`#1404` (the frame
-   description names each list's targets and programs) and check: the render-target write masks
-   and the blend state we build (pipeline*.cpp; a mask or blend mapped from the console's
-   CB_TARGET_MASK / CB_BLEND registers wrongly would leave RGB at the clear value); the export
-   format (a console 32_AR / FP16_ABGR export mapped to the wrong components; SDK docs first, rule
-   3, then the reference's export packing); a compute lighting pass writing through an image whose
-   format/component swizzle we decode wrongly (`formats.cpp`).
+1. **Why the lighting pass adds no light.** Read `10ae80d5…`'s HLSL (`am-shaders translate
+   10ae80d51f41fe0327ea9080392a80d5005bfe03a0383f47 --raw <dir>`) back from the store: which
+   images and buffers its light comes from (the G-buffer targets, the f3 target, light lists in
+   memory, constants through `am_sload`). Then find which of those is zero and why: a target
+   no pass writes (13: what writes it, by the frame description), a buffer the CPU fills that
+   the GPU does not see, or a T# whose format we decode wrong. A probe variant of the program
+   writing its inputs into the HDR target (installed diagnostic variant: list it here) answers
+   it in one run. SDK docs first (rule 3) for any format or register in question, then the
+   reference.
 2. Also check the lighting pass's inputs: which textures its programs read that were not made
    (the bindings log "not made now"); with them present the HDR target should light up.
 3. The spiky meshes (vertex positions in some mesh programs).
