@@ -328,6 +328,7 @@ int translation_survey(const fs::path& pack_dir, const fs::path& out_json, size_
   std::map<std::string, uint64_t> mesh_shapes;  // mesh programs by their record's limits
   std::map<std::string, std::string> mesh_examples;  // a container of each
   std::map<std::string, uint64_t> first_missing;
+  std::set<std::string> masks_pixel;  // pixel programs with the wave's masks (their markers)
   std::vector<std::pair<std::string, shader::Translation>> to_compile;
   std::atomic<size_t> next{0};
   std::vector<std::thread> workers;
@@ -353,6 +354,7 @@ int translation_survey(const fs::path& pack_dir, const fs::path& out_json, size_
               ++stages_ok[shader::hw_stage_name(p.stage)];
               if (t.structured) ++stages_structured[shader::hw_stage_name(p.stage)];
               if (t.lanes) ++stages_lanes[shader::hw_stage_name(p.stage)];
+              else if (p.stage == shader::HwStage::Ps) masks_pixel.insert(marker_of(b.code(p)));
               if (to_compile.size() < compile_sample) to_compile.emplace_back(narrow(files[i].stem().wstring()), std::move(t));
             } else {
               for (const auto& [k, n] : t.unsupported) ++missing[k];
@@ -431,6 +433,12 @@ int translation_survey(const fs::path& pack_dir, const fs::path& out_json, size_
   j.end_object();
   std::ofstream(out_json, std::ios::binary) << j.str() << '\n';
 
+  // The pixel programs with the wave's masks, one marker a line, next to the summary: what a
+  // change to that form makes different (to recompile just those).
+  {
+    std::ofstream list(fs::path(out_json).replace_filename(L"masks-pixel.txt"), std::ios::binary);
+    for (const std::string& mk : masks_pixel) list << mk << '\n';
+  }
   std::printf("translation survey (translator %u), %.1f s\n", shader::kTranslatorVersion, seconds);
   for (const auto& [k, n] : stages_total) {
     std::printf("  %-3s %6llu programs, %6llu translated (%.1f %%), %llu structured, %llu lanes as threads\n", k.c_str(),

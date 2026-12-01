@@ -504,7 +504,8 @@ class Compiler {
   // ---- names ----
   uint32_t s_struct, s_cbuffer, s_register, s_static, s_const, s_groupshared, s_in, s_out, s_inout, s_if, s_else, s_for,
       s_while, s_do, s_switch, s_case, s_default, s_break, s_continue, s_return, s_goto, s_true, s_false, s_void, s_uniform,
-      s_precise, s_nointerp, s_heap, s_sheap, s_nonuniform, s_numthreads, s_wavesize, s_discard, s_outputtopology;
+      s_precise, s_nointerp, s_heap, s_sheap, s_nonuniform, s_numthreads, s_wavesize, s_discard, s_outputtopology,
+      s_helperlanes;
   uint32_t p_lparen, p_rparen, p_lbrack, p_rbrack, p_lbrace, p_rbrace, p_comma, p_semi, p_colon, p_dot, p_quest, p_assign, p_lt,
       p_gt;
   void names() {
@@ -516,6 +517,7 @@ class Compiler {
     s_false = s("false"), s_void = s("void"), s_uniform = s("uniform"), s_precise = s("precise"), s_nointerp = s("nointerpolation");
     s_heap = s("ResourceDescriptorHeap"), s_sheap = s("SamplerDescriptorHeap"), s_nonuniform = s("NonUniformResourceIndex");
     s_numthreads = s("numthreads"), s_wavesize = s("WaveSize"), s_discard = s("discard"), s_outputtopology = s("outputtopology");
+    s_helperlanes = s("WaveOpsIncludeHelperLanes");
     p_lparen = s("("), p_rparen = s(")"), p_lbrack = s("["), p_rbrack = s("]"), p_lbrace = s("{"), p_rbrace = s("}");
     p_comma = s(","), p_semi = s(";"), p_colon = s(":"), p_dot = s("."), p_quest = s("?"), p_assign = s("="), p_lt = s("<");
     p_gt = s(">");
@@ -1242,9 +1244,9 @@ class Compiler {
   }
 
   void compile_entry(Fn& f, std::string_view profile) {
-    // Attributes: numthreads, WaveSize.
+    // Attributes: numthreads, WaveSize, outputtopology, WaveOpsIncludeHelperLanes.
     uint32_t threads[3] = {1, 1, 1}, wave = 0;
-    bool compute = false, mesh = false;
+    bool compute = false, mesh = false, helper_lanes = false;
     uint32_t topology = 2;
     const size_t keep = pos_;
     pos_ = f.attr_begin;
@@ -1266,6 +1268,8 @@ class Compiler {
         for (int k = 0; k < 3; ++k) threads[k] = nums[static_cast<size_t>(k)];
       } else if (a == s_wavesize && !nums.empty()) {
         wave = nums[0];
+      } else if (a == s_helperlanes) {
+        helper_lanes = true;
       } else if (a == s_outputtopology) {
         mesh = true;
         topology = text.find("line") != std::string::npos ? 1u : 2u;
@@ -1298,6 +1302,10 @@ class Compiler {
       m_.set_compute(threads[0], threads[1], threads[2], wave);
     }
     else m_.set_graphics(stage_);
+    if (helper_lanes) {
+      if (stage_ != Stage::Pixel) fail("WaveOpsIncludeHelperLanes outside a pixel shader");
+      m_.set_helper_lanes();
+    }
     // Block 0 holds handles and allocas made on first use; the code starts in block 1.
     const Block start = m_.block();
     m_.at(start);
@@ -1357,8 +1365,14 @@ class Compiler {
       for (const Input& x : inputs) els.push_back(element_of(x.field, true));
       pack(els, stage_ == Stage::Vertex);
       for (size_t k = 0; k < inputs.size(); ++k) {
-        const uint32_t id = m_.add_input(els[k]);
         const Field& x = inputs[k].field;
+        if (els[k].kind == 14) {
+          // SV_Coverage in: no signature element (the validator refuses one), Coverage (dx.op 91).
+          const Value cov = m_.dx_call(91, "coverage", m_.i32(), m_.i32(), {}, Attr::ReadNone, {});
+          m_.write(inputs[k].local->vars[x.at], conv(cov, B::Uint, x.t.b));
+          continue;
+        }
+        const uint32_t id = m_.add_input(els[k]);
         for (uint8_t c = 0; c < x.t.n; ++c) {
           const Value raw = m_.load_input(id, c, is_float(x.t.b));
           const uint32_t var = inputs[k].local->vars[x.at + c];

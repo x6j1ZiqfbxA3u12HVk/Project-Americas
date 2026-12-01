@@ -739,11 +739,13 @@ bool Module::finish(std::string& error) {
 void Module::entry_metadata() {
   // Drivers read the producer's name: AMD's compiler crashes on a module without one.
   named_metadata("llvm.ident", {md_node({md_string(producer_)})});
-  named_metadata("dx.version", {md_node({md_u32(1), md_u32(6)})});
-  // Validator 1.6: the first for shader model 6.6, so any newer validator takes the module.
-  named_metadata("dx.valver", {md_node({md_u32(1), md_u32(6)})});
+  // Shader model 6.6; 6.7 for helper lanes in wave operations (6.6 has no such attribute).
+  const uint32_t minor = helper_lanes_ ? 7u : 6u;
+  named_metadata("dx.version", {md_node({md_u32(1), md_u32(minor)})});
+  // Validator 1.6 (1.7): the first for the shader model, so any newer validator takes the module.
+  named_metadata("dx.valver", {md_node({md_u32(1), md_u32(minor)})});
   const char* kind = stage_ == Stage::Compute ? "cs" : stage_ == Stage::Vertex ? "vs" : stage_ == Stage::Pixel ? "ps" : "ms";
-  named_metadata("dx.shaderModel", {md_node({md_string(kind), md_u32(6), md_u32(6)})});
+  named_metadata("dx.shaderModel", {md_node({md_string(kind), md_u32(6), md_u32(minor)})});
   Md resources = kNone;
   if (!srvs_.empty() || !uavs_.empty() || !cbuffers_.empty()) {
     const auto list = [&](const std::vector<Md>& l) { return l.empty() ? kNone : md_node(l); };

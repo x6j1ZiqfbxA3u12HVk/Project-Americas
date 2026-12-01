@@ -3766,12 +3766,16 @@ std::string lane_macros(bool wave64, bool lane) {
 // lane is told by its coverage (0 for helpers: SV_Coverage in AmIn), not by IsHelperLane:
 // IsHelperLane next to WaveReadLaneAt crashed AMD's compiler (amdxc64) on whole pipelines
 // (graphics 8789/7e86, mesh 6f86/9299 and c031/9299; bisected: the coverage form builds).
+// With the wave's masks a pixel shader's wave operations include helper lanes
+// ([WaveOpsIncludeHelperLanes]: the masks decide who takes part, as the console's EXEC does), so
+// the start leaves them out by coverage too.
 std::string initial_exec(bool wave64, bool lane, bool ps) {
   if (lane) {
     const std::string x = ps ? "0u - uint(am_in.am_cov != 0u)" : "0xFFFFFFFFu";
     return "  s[126] = " + x + ";" + (wave64 ? " s[127] = s[126];" : "") + "\n";
   }
-  return std::string("  { uint4 b = WaveActiveBallot(true); s[126] = b.x; s[127] = ") + (wave64 ? "b.y" : "0u") + "; }\n";
+  return std::string("  { uint4 b = WaveActiveBallot(") + (ps ? "am_in.am_cov != 0u" : "true") + "); s[126] = b.x; s[127] = " +
+         (wave64 ? "b.y" : "0u") + "; }\n";
 }
 
 // ---- lanes as threads: what each SGPR holds, through the program ----
@@ -4119,7 +4123,12 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
     tr.unsupported[tr.failure] = 1;
     return tr;
   }
-  tr.profile = vs ? "vs_6_6" : "ps_6_6";
+  // A pixel shader with the wave's masks: its wave operations include helper lanes (6.7's
+  // [WaveOpsIncludeHelperLanes]). After s_wqm its masks hold them, as the console's EXEC does;
+  // with host ballots that left them out, a waterfall loop never took a helper lane's bit off and
+  // spun to its limit (the world's G-buffer programs: the GPU's timeout).
+  const bool helpers_in_waves = !vs && !c.lane;
+  tr.profile = vs ? "vs_6_6" : helpers_in_waves ? "ps_6_7" : "ps_6_6";
   std::string h;
   h += "// Translated by Project Americas' shader translator, version " + num(kTranslatorVersion) + ".\n";
   h += kHelpers;
@@ -4150,7 +4159,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   }
   // Last, so the attributes keep their registers.
   if (!vs && !c.per_vertex_attrs.empty()) h += "  float3 am_bary_in : SV_Barycentrics;\n";
-  if (!vs && c.lane) h += "  uint am_cov : SV_Coverage;\n";  // initial_exec: helper lanes have none
+  if (!vs) h += "  uint am_cov : SV_Coverage;\n";  // initial_exec: helper lanes have none
   h += "};\n";
   if (!vs && narrow_inputs) {
     // Narrow inputs as float4s (the rest 0).
@@ -4232,6 +4241,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
     }
     // A lane that exports no depth keeps the rasterized one.
     if (c.depth_export) fetch += "  o.am_depth = am_in.am_pos.z;\n";
+    if (helpers_in_waves) h += "[WaveOpsIncludeHelperLanes]\n";
     h += "AmOut main(AmIn am_in) {\n  AmOut o = (AmOut)0;\n" + fetch + "  am_body(am_in, o);\n  return o;\n}\n";
   }
   tr.hlsl = std::move(h);

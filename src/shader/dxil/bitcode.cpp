@@ -150,9 +150,17 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
   w.record(kAttrGroupEntry, {2, kFunctionIndex, 0, kAttrNoUnwind, 0, kAttrReadOnly});
   w.record(kAttrGroupEntry, {3, kFunctionIndex, 0, kAttrNoUnwind});
   w.record(kAttrGroupEntry, {4, kFunctionIndex, 0, kAttrNoDuplicate, 0, kAttrNoUnwind});
+  // 5: the entry's "waveops-include-helper-lanes" (a string attribute: kind 3, its bytes, 0).
+  const uint64_t groups = m.helper_lanes() ? 5 : 4;
+  if (m.helper_lanes()) {
+    std::vector<uint64_t> r{5, kFunctionIndex, 3};
+    for (const char ch : std::string_view("waveops-include-helper-lanes")) r.push_back(static_cast<uint8_t>(ch));
+    r.push_back(0);
+    w.record(kAttrGroupEntry, r);
+  }
   w.exit();
   w.enter(kParamAttrBlock);
-  for (uint64_t g = 1; g <= 4; ++g) w.record(kAttrEntry, {g});
+  for (uint64_t g = 1; g <= groups; ++g) w.record(kAttrEntry, {g});
   w.exit();
 
   const auto& types = m.types();
@@ -220,7 +228,9 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
   }
   for (const auto& f : m.functions()) {
     if (!f.used) continue;
-    w.record(kModFunction, {f.type, 0, f.body ? 0u : 1u, 0, f.body ? 0u : attr_set(f.attr), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    // The entry (the one body) carries set 5 when its wave operations include helper lanes.
+    const unsigned set = f.body ? (m.helper_lanes() ? 5u : 0u) : attr_set(f.attr);
+    w.record(kModFunction, {f.type, 0, f.body ? 0u : 1u, 0, set, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
   }
 
   w.enter(kConstantsBlock);

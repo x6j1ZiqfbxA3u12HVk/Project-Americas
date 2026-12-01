@@ -229,6 +229,10 @@ class Module {
   // The entry point.
   void set_compute(uint32_t x, uint32_t y, uint32_t z, uint32_t wave_size = 0);
   void set_graphics(Stage s) { stage_ = s; }
+  // A pixel shader whose wave operations include helper lanes ([WaveOpsIncludeHelperLanes]:
+  // the entry's "waveops-include-helper-lanes" attribute; shader model 6.7).
+  void set_helper_lanes() { helper_lanes_ = true; }
+  bool helper_lanes() const { return helper_lanes_; }
   // A mesh shader: its group, most vertices and primitives, topology (1 lines, 2 triangles).
   void set_mesh(uint32_t x, uint32_t y, uint32_t z, uint32_t max_vertices, uint32_t max_primitives, uint32_t topology);
   // Signatures: elements in order (their ids), packed by the caller. Usage masks are found in
@@ -336,6 +340,7 @@ class Module {
   // Resources listed in dx.resources.
   std::vector<Md> srvs_, uavs_, cbuffers_;
   Stage stage_ = Stage::Compute;
+  bool helper_lanes_ = false;
   std::vector<SigElement> inputs_, outputs_;
   std::vector<uint8_t> input_masks_, output_masks_;  // components read or written (finish())
   uint32_t threads_[3] = {1, 1, 1};

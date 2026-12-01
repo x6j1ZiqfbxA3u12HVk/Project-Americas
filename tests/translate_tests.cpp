@@ -1066,6 +1066,44 @@ TEST_CASE(translate_pixel_shader_depth_export) {
   if (!cp.ok) std::printf("    %s: %s\n", ours ? "ours" : "DXC", cp.messages.substr(0, 1500).c_str());
 }
 
+// A pixel shader with the wave's masks (EXEC computed as a number): its wave operations include
+// helper lanes, as the console's cross-lane operations do once s_wqm turns them on (shader model
+// 6.7's attribute), and EXEC starts from coverage so helper lanes start off. Without it a
+// waterfall loop never took a helper lane's bit off. Compiled by DXC, and by ours (goto form).
+TEST_CASE(translate_pixel_shader_masks_include_helper_lanes) {
+  const std::vector<uint32_t> ps_code = {
+      0xbefe097e,              // s_wqm_b32 exec_lo, exec_lo
+      0x807e807e,              // s_add_u32 exec_lo, exec_lo, 0 (EXEC as a number: the wave's masks)
+      0xf800180f, 0x00000000,  // exp mrt0, v0, v0, v0, v0 done vm
+      0xbf810000,              // s_endpgm
+  };
+  std::string why;
+  const bool dxc = am::host::dxc_available(&why);
+  if (!dxc) std::printf("    skipped compiling: %s\n", why.c_str());
+  for (const bool ours : {false, true}) {
+    TranslateInput ps;
+    ps.code = ps_code;
+    ps.stage = HwStage::Ps;
+    ps.wave32 = true;
+    ps.vgprs = 4;
+    ps.outputs = {{"SV_Target", 0}};
+    ps.goto_form = ours;
+    const Translation tp = translate(ps, Binding::Test);
+    CHECK(tp.ok && !tp.lanes && tp.profile == "ps_6_7");
+    if (!tp.ok) {
+      std::printf("    not translated: %s\n", tp.failure.c_str());
+      return;
+    }
+    CHECK(tp.hlsl.find("[WaveOpsIncludeHelperLanes]\nAmOut main(") != std::string::npos);
+    CHECK(tp.hlsl.find("WaveActiveBallot(am_in.am_cov != 0u)") != std::string::npos);
+    if (!dxc) continue;
+    const am::host::CompileResult cp =
+        ours ? am::test::compile_ours(tp.hlsl, tp.entry, tp.profile) : am::host::compile_hlsl(tp.hlsl, tp.entry, tp.profile);
+    CHECK(cp.ok);
+    if (!cp.ok) std::printf("    %s: %s\n", ours ? "ours" : "DXC", cp.messages.substr(0, 1500).c_str());
+  }
+}
+
 // A pixel program after a mesh program whose outputs are packed (more than fit as float4s, each
 // then at its own width): linked, its inputs are the mesh outputs as declared there, a narrow
 // one read as a float4 (the rest 0). Compiled by DXC; a pixel program reading past the mesh

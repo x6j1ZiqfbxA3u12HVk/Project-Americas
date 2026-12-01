@@ -151,87 +151,61 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~02:20.*
+*As of 2026-12-01 ~03:45.*
 
-**Where the game is:** it boots, runs the menus by script, loads the world and starts the intro;
-2D and the intro video draw. The 3D world has never drawn: the GPU hangs at the world's start
-(script steps 25-29) in every run.
+**Where the game is:** it boots, runs the menus by script, loads the world and starts the intro.
+**The 3D world now draws** (run 1201-0331, `logs\run-1201-0331-helper-lanes.txt`): the world
+frame's G-buffer targets (`logs\target-07/09-2560x1440-f28.bmp`) hold the characters, the street,
+buildings and a crane; the shadow depth maps are full. The presented image is still black (the
+final composite), and some meshes are stretched into spikes. About a minute later (script step 31)
+the device was lost: see next step 1.
 
 **Done this session (committed):**
-* Rule 3 and CLAUDE.md: read the SDK docs' page on a feature first, then the reference.
-* Cleanup (~12.9 GB) of old translator versions, old DXIL, sources and archives (see PLAN).
-* DRED names every Dispatch, ExecuteIndirect and DispatchMesh in its report, by the recording's
-  debug name (`am list N`; DRED gives a reset list's address as 0 and kept no marker texts here).
-* Lazy pool chunks the card's memory has no room for get their copy in system memory the GPU
-  reads over the bus (a custom heap, sized by DXGI's shared budget) instead of reading zeros.
-* Host textures are checked against the video memory budget DXGI reports before each is made
-  (one that does not fit waits; the oldest go). Bursts went 1 GiB over the budget at the world's
-  start before.
+* Every shader-visible heap slot starts as the null view (slots between the windows and the
+  texture views held garbage; correct, but not the world-start fault).
+* **64-bit image atomics** (MIMG DMASK 3; 15 for cmpswap): one 64-bit atomic on the texture's
+  R32G32_UINT view (`kAtomic64Helpers`). They had been 32-bit atomics through that view: the
+  world-start page faults (RGD named image_atomic_max on the 2560x1440 32_32 visibility target).
+  459 programs recompiled (old DXIL in `cache\shaders\bench\atomic64-before`).
+* **Helper lanes in the masks form's wave operations:** after that the GPU hung instead (RGD,
+  `logs\rgd\hang-atomic64-report.txt`: a pixel wave of pixel program `3c6080d5…` spinning in a
+  waterfall loop to AM_SPIN_LIMIT). In the masks form, EXEC began as `WaveActiveBallot(true)`
+  and every compare mask was a host ballot, and both leave helper lanes out; `s_wqm` then turned
+  the helper lanes' bits on by arithmetic. A waterfall loop that picked a helper lane never took
+  its bit off. The SDK's intrinsics page says the console's cross-lane operations include helper
+  lanes once the compiler enables them. Masks-form pixel shaders now compile as `ps_6_7` with
+  `[WaveOpsIncludeHelperLanes]`, and EXEC starts from coverage (`am_cov`). Our own DXIL compiler
+  takes the attribute (the entry's `"waveops-include-helper-lanes"`, DXIL 1.7), and reads
+  `SV_Coverage` with dx.op 91 instead of a signature element (the validator refused that).
+  508 programs recompiled (old DXIL in `cache\shaders\bench\helper-lanes-before`, list
+  `moved.txt`; 8 large ones not yet compiled). `am-shaders tsurvey 0` now also writes
+  `cache\shaders\masks-pixel.txt` (the 625 masks-form pixel programs).
 
-**What the runs of 2026-12-01 showed (logs `run-1201-*`):**
-* Every loss is a GPU timeout (Windows live dumps `C:\Windows\LiveKernelReports\WATCHDOG\*.dmp`,
-  bugcheck 0x141 in amdkmdag.sys, one per run; read with cdb, PLAN's WinDbg row). The PC's
-  display freezes for seconds each time: runs only when the user is away.
-* DRED stopped twice at mesh pipeline `41b870cd57471866` (mesh program `f40880d5…`, runs 0046,
-  0126), with page faults at addresses no allocation ever had (`0x44a2a48000`, `0xdb33754fd000`:
-  DRED lists none, live or freed). Once at an ExecuteIndirect (run 0119).
-* Not the cause: video memory over budget (run 0119 held 2.5 GiB under it, still hung); the split
-  program `24ea…` (skipped in run 0133, still hung); 41b8 alone (skipped in run 0052, the GPU hung
-  later anyway, `0x887a0007`). With GPU-based validation on 41b8's lists (run 0059, debug layer on)
-  there was no hang and no validation error, but the run was far slower.
-* Checked and not a cause: texture view dimensions (title-memory textures are bound only as
-  2D; the GPU's own 3D and cube textures get views of their kind); zeros from lazy chunks
-  without a copy (run 0155 had none, still hung); 41b8's mesh program's image reads (a variant
-  with them off, run 0146, still hung there); the wave size (AMD's compiler runs these mesh
-  programs wave64: RGA's ISA, `s_and_saveexec_b64`, `exec_hi`; `[WaveSize]` is not allowed on
-  mesh shaders). With 41b8's pixel program's images off (run 0158) the GPU hung earlier, at a
-  barrier after another mesh pipeline, `29755f6e3c773fcc`, and a dispatch of `178680d5…`.
-* So the hang moves between mesh pipelines and draws (earlier draws of 41b8 in the same list
-  finish); DRED's arrow is only the first unfinished operation, later ones may be running.
-
-* **RGD captured the hang (run 1201-0207, `logsgd\world-start.rgd`, report
-  `logsgd\world-start.txt`):** a **page fault** at `0x6700bec000` (no resource there) in a
-  mesh program's raw buffer loads (`buffer_load_b32/b64/b96/b128 ... offen`) whose descriptors
-  come from our heap: page-table entry -> window index (0xFFFF when 0) -> `s_load_b128` of the
-  heap slot at index*32. So a **window slot's descriptor points at memory that is gone**
-  (a freed window buffer, or a slot holding something else). Pixel waves also faulted on
-  image_load/image_atomic_max/image_sample_lz 3D in the same pipeline (PSO 0x6c58baf19d72db0).
-
-* **The register parse (`logs\rgd\world-start-full.txt`, 350 MB, done) shows every descriptor the
-  faulting waves hold is a valid window or texture** (bases 0x20d3c0000 the pool, 0x3e69c0000 the
-  2.1 GiB window, lazy chunks, a 3D R8 80x45x64 and a 2560x1440 R32G32 target), all inside
-  resources RGD lists; the odd-looking s[68:71] values are EXEC masks (register reuse). The
-  fault VA 0x6700bec000 lies ~16x above every resource the run ever had (highest end
-  0x6ed440000). So the faulting access used a descriptor no live wave still holds.
-* **Found and changed (2026-12-01 ~02:20, built, unit tests pass, not yet run in the game):** our
-  shader-visible heap (65,536 slots) wrote only slot 0, the windows (1 up), texture views (top
-  down) and the null view; every slot between held whatever the memory held. A program that
-  reaches an unwritten slot gets a garbage descriptor: loads at addresses no resource ever had,
-  as in every run's fault. All slots now start as the null view (gpu_memory.cpp `start`).
-* **Run 1201-0223 (`logs\run-1201-0223-null-heap.txt`) with that: still lost, same place** (DRED:
-  DispatchMesh of mesh pipeline `b78ad45280868cde`, 8 groups; page fault at `0x52856a405000`,
-  again an address no resource has). So unwritten heap slots were not the cause (the change
-  stays: it is correct initialisation).
+**Run 1201-0331 (helper lanes, pipeline stats, target dumps):** no hang at the world's start
+(the first run past steps 25-29). Then, from frame ~2470: video memory 13.4 of 13.3 GiB (3,000
+textures not made, 51,196 dropped), "lists still running after 2 s" with compute programs
+`ee1480d5…`, `8f4680d5…`, `149880d5…`, `983a80d5…`, `5b5a80d5…`; at step 31 Close refused
+lists (0x887a0005), then the device was lost (0x887a0007; DRED looked at no lists). The AMD
+compiler also crashed on mesh pipelines `2b5625a5f4840473` and `ecf4a7c829a0fc77` (draws skipped).
 
 **Next steps, in order:**
-1. The fault addresses are random and far above every resource: look for 64-bit addresses built
-   in the mesh programs from title data and used without going through the page table (root
-   views in the mesh root signature have no bounds check: the binding table u0 / any root UAV
-   indexed by a title value), and at descriptors the CPU rewrites while the GPU may still read
-   them (texture view slots reused by `allocate_view` while earlier work is in flight).
-   Re-parse with registers (done for the 0207 capture, see above; for a new capture): `rgd.exe --parse logsgd\world-start.rgd -o <txt> --raw-gpr-data -e
-   --all-disassembly --all-resources` (slow, ~minutes): the faulting waves' s[40:51] give the
-   descriptor's base and which slot. Then find what freed or replaced that window's buffer
-   (windows in gpu_memory.cpp; lazy chunk copies; windows over title allocations, e.g.
-   "window 84 over the allocation at 0x100330000"). Run `toolsdts\...\scripts\AddUserToGroup.bat`
-   as Administrator (ask the user) so RGD records resource names and the VA timeline.
-2. Fix that lifetime; capture again with RGD (PLAN, local tools) to confirm.
-3. Mesh dispatches over 65,535 groups: split into several dispatches with a group offset (we skip
-   them now; the console runs them, SDK docs).
-4. As before: the reference's GPU write-back for the lazy copies; the masks-form programs AMD's
-   compiler crashes on (`cache\d3d12\compiler-crashes.txt`); speed.
+1. The loss after the world draws: find which list ran past 2 s. Capture with RGD (PLAN, local
+   tools; `--rgd-enhanced`) and parse it, as for the world-start hang. Check whether those compute
+   programs have waterfall or spin loops (lanes form too: see 2), and whether running out of
+   video memory comes first (textures dropped by the thousand per second).
+2. **The lanes form's pixel shaders may have the same helper-lane loop:** there, `am_first_on`
+   ballots without helper lanes; once only helper lanes are left in a loop, they read lane 31's
+   value and spin to the limit (the reference fixes this by having a helper lane read its own
+   value). Changing it recompiles the ~11,400 lanes-form pixel programs: ask the user first.
+3. Why the presented image is black, and the spiky meshes (vertex positions in some mesh
+   programs): look at the world frame's later passes in the target dumps.
+4. As before: mesh dispatches over 65,535 groups (split them); the lazy copies' GPU write-back;
+   the pipelines AMD's compiler crashes on (`cache\d3d12\compiler-crashes.txt`); speed.
+5. Hardware note: masks-form pixel programs now need shader model 6.7 (the device check still
+   asks for 6.6). Decide a fallback for 6.6-only drivers.
 
-**Shader service:** running, on demand (the game's requests); stop it for measured runs.
+**Shader service:** stopped (start it when not testing: about 7,700 stale programs and the 8
+large ones above are waiting).
 
 **Installed diagnostic variants:** none.
 
