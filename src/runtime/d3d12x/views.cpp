@@ -11,6 +11,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
+#include <tuple>
 
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/d3d12x.h"
@@ -38,6 +42,21 @@ static_assert(sizeof(Record) == 16);
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
+// Views of depth textures, once per resource, kind and format (the log names a resource as the
+// world frame's description does, #<address bits>): whether the title reads or writes a depth
+// texture's planes through views (a writable view of a depth texture has no host texture to go
+// to: our depth textures have no unordered access).
+void note_depth_view(const Object* resource, const D3D12_RESOURCE_DESC& d, const char* kind, uint32_t format) {
+  if (!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return;
+  static std::mutex lock;
+  static std::set<std::tuple<const Object*, std::string, uint32_t>> seen;
+  std::lock_guard g(lock);
+  if (seen.size() >= 256 || !seen.insert({resource, kind, format}).second) return;
+  logf("d3d12x: %s of depth texture #%04llx (%llux%u, format %u, flags 0x%x) in format %u", kind,
+       static_cast<unsigned long long>((reinterpret_cast<uint64_t>(resource) >> 4) & 0xFFFF), static_cast<unsigned long long>(d.Width),
+       d.Height, d.Format, d.Flags, format);
+}
+
 void write_record(uint64_t dest, ViewKind kind, uint32_t format, uint64_t resource) {
   if (!dest) return;
   Record r{kRecordMagic, kind, static_cast<uint16_t>(format), resource};
@@ -61,6 +80,7 @@ void WINAPI create_srv(Object* self, Object* resource, const D3D12_SHADER_RESOUR
   D3D12_RESOURCE_DESC d{};
   uint64_t address = 0;
   if (resource && dest && resource_memory(resource, &d, &address)) {
+    note_depth_view(resource, d, "SRV", desc ? desc->Format : d.Format);
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     if (desc) {
       v = *desc;
@@ -92,6 +112,7 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
   D3D12_RESOURCE_DESC d{};
   uint64_t address = 0;
   if (resource && dest && resource_memory(resource, &d, &address)) {
+    note_depth_view(resource, d, "UAV", desc ? desc->Format : d.Format);
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
       const bool raw = desc && (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
       const FormatSize f = format_size(desc ? desc->Format : DXGI_FORMAT_UNKNOWN);

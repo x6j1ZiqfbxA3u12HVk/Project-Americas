@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~05:35.*
+*As of 2026-12-01 ~06:00.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world and starts the intro,
 and **now runs in the world without losing the GPU** (run 1201-0357,
@@ -227,8 +227,20 @@ whose stencil (or depth) test reads an unfilled `#cb10` draw nothing: the black 
 (16-bit depth plane + 8-bit stencil plane); our `format_size` gives them 2 bytes (the depth plane
 only), so `#cb10`'s title-memory layout and the views of its stencil plane are wrong too.
 
+**Last session (06:00, built and tested, no run yet):** two log lines for step 1 below.
+`d3d12x: SRV|UAV of depth texture #xxxx (WxH, format, flags) in format N` (views.cpp
+`note_depth_view`, once per resource, kind and format) says whether the title reads or writes
+`#cb10`'s planes through views: **a UAV of a depth texture goes nowhere today** (host_resources.cpp
+drops `ALLOW_UNORDERED_ACCESS` from depth textures; the reference gives such textures colour
+"twins", R16 for the depth plane and R8 for stencil, that the UAVs write, and a pass draws the
+depth plane from its twin). `gpu: a pipeline drawing into a 16-bit depth with stencil: <pipeline>;
+depth ... stencil ... DB_DEPTH_CONTROL ...` (pipeline.cpp, `describe_depth_state`) gives the light
+passes' depth/stencil tests. **The user added this account to the event-tracing group**, so RGD
+captures now name resources and give the VA timeline (PLAN, local tools).
+
 **Next steps, in order:**
-1. **Fill `#cb10` as the console does.** Find what writes it (a compute pass or copy into its
+1. **Fill `#cb10` as the console does.** First one world run (no switches) and read the two
+   log lines above for `#cb10` and the light pipelines (`173b8ba3abb14977`, `b2dc32054a02a83b`). Find what writes it (a compute pass or copy into its
    planes: views of the resource with formats 119/120 or R16/R8, `CopyTextureRegion` into it,
    or a depth-only pass whose description we drop) and the depth/stencil state of the two light
    passes (`DB_DEPTH_CONTROL`/`DB_STENCIL_CONTROL` in their register packets: the stencil func

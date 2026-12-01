@@ -571,6 +571,29 @@ std::string describe_pipeline(const void* object) {
   return text;
 }
 
+// The depth-stencil state a console pipeline draws with (its registers or a derived pipeline's
+// own description), for the log.
+std::string describe_depth_state(const void* object) {
+  Object* o = object_of_kind(object, pipeline_kind());
+  if (!o) return {};
+  const auto* p = static_cast<const PipelineState*>(o);
+  if (!p->console) return "(no console state)";
+  const ConsolePipeline& c = *p->console;
+  if (!c.has_depth_desc && !c.has_depth_regs) return "(none given)";
+  const D3D12_DEPTH_STENCIL_DESC d =
+      c.has_depth_desc ? c.depth_desc : console_depth_stencil(c.depth_control, c.stencil_control, c.stencil_masks);
+  char text[256];
+  std::snprintf(text, sizeof text,
+                "depth %s write %u func %u; stencil %s read 0x%02x write 0x%02x front (fail %u, depth fail %u, pass %u, func %u) back (%u, %u, "
+                "%u, %u)%s; DB_DEPTH_CONTROL 0x%08x DB_STENCIL_CONTROL 0x%08x masks 0x%08x",
+                d.DepthEnable ? "on" : "off", d.DepthWriteMask, d.DepthFunc, d.StencilEnable ? "on" : "off", d.StencilReadMask,
+                d.StencilWriteMask, d.FrontFace.StencilFailOp, d.FrontFace.StencilDepthFailOp, d.FrontFace.StencilPassOp,
+                d.FrontFace.StencilFunc, d.BackFace.StencilFailOp, d.BackFace.StencilDepthFailOp, d.BackFace.StencilPassOp,
+                d.BackFace.StencilFunc, c.has_depth_desc ? " (derived description)" : "", c.depth_control, c.stencil_control,
+                c.stencil_masks);
+  return text;
+}
+
 // A stream pipeline's host pipeline from its kept description (p->stream->lock held). A shader
 // not precompiled yet is listed for the shader service, and draws try again a while later.
 void make_stream_host(PipelineState* p) {
@@ -1380,6 +1403,13 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   s.NumRenderTargets = static_cast<UINT>(key.size() - 2);
   for (size_t k = 0; k + 2 < key.size(); ++k) s.RTVFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
   s.DSVFormat = depth;
+  if (depth == DXGI_FORMAT_D24_UNORM_S8_UINT) {  // the console's D16S8 (118) here: the lighting's depth-stencil
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 48) {
+      logf("gpu: a pipeline drawing into a 16-bit depth with stencil: %s; %s", describe_pipeline(owner).c_str(),
+           describe_depth_state(owner).c_str());
+    }
+  }
   s.SampleDesc = {1, 0};
   recipe.mesh = true;
   recipe.states = s;
@@ -1523,6 +1553,13 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   }
   if (!gs.empty()) d.GS = {gs.data(), gs.size()};
   d.DSVFormat = depth;
+  if (depth == DXGI_FORMAT_D24_UNORM_S8_UINT) {  // the console's D16S8 (118) here: the lighting's depth-stencil
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 48) {
+      logf("gpu: a pipeline drawing into a 16-bit depth with stencil: %s; %s", describe_pipeline(owner).c_str(),
+           describe_depth_state(owner).c_str());
+    }
+  }
   d.DepthStencilState = depth_stencil_of(c, depth);
   if (debug_ps.empty() && debug_vs.empty()) {  // for the next prebuild
     recipe.states = d;
