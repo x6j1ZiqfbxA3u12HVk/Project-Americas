@@ -212,25 +212,30 @@ windows (title memory in place, system memory) are 4.3 GiB.
   mean 0 too (peak 3.4).
 
 **What the frame shows (run 0517's targets):** the G-buffer has content (targets 05-10:
-2560x1440 f28/f29 with colour), shadow maps are full, and `1x1 f2 #e20c` holds a value
-(0.88, 0.50, 0.28). The deferred lighting is **compute program `10ae80d5…1f41fe03…`**
-(`dispatch(320,180,1)`, full resolution): it loads the HDR target, adds the light (R, G, B)
-and stores it back with the light's Rec.709 luminance in alpha. The light it adds is ~0
-everywhere. Two full-size inputs are all zero: target 13 (`2560x1440 f3`,
-R32G32B32A32_UINT) and target 11's colour (`f28 #d72c`, RGB 0, alpha 1). Every f26 (R11G11B10)
-and f24 target is black too. Later graphics passes into the HDR target are resamples
-(`daa380d5…`: four samples, weighted, times a scale): they pass the black on.
+2560x1440 f28/f29 with colour), shadow maps are full, and `1x1 f2 #e20c` holds a value. The
+full-resolution compute `10ae80d5…1f41fe03…` (`dispatch(320,180,1)`) is the **sky** (it lights
+only pixels whose depth is 0) and adds ~0. **The lighting proper is the graphics draws into the
+HDR target `#e5c4` that use depth-stencil `#cb10`** (two passes, `indirect(1)` many times; one also
+writes `f42 #c3e4`, all zero). **`#cb10` is the console's format 118, `D16_UNORM_S8_UINT`** (SDK
+header `d3d12_xs.h`: 118 D16_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS, 120
+X16_TYPELESS_G8_UINT), made on the host as `D24_UNORM_S8_UINT` (formats.cpp), and **it is all
+zero in the dump, and no pass draws depth into it before the lighting.** On the console depth and
+stencil are memory planes that compute programs and copies can write (as 119/120 or R16/R8
+views); our host depth texture has no UAV and title-memory writes never reach it. Lighting draws
+whose stencil (or depth) test reads an unfilled `#cb10` draw nothing: the black image.
+**Format size mismatch found:** the reference lays 118-120 out as two planes, 3 bytes a texel
+(16-bit depth plane + 8-bit stencil plane); our `format_size` gives them 2 bytes (the depth plane
+only), so `#cb10`'s title-memory layout and the views of its stencil plane are wrong too.
 
 **Next steps, in order:**
-1. **Why the lighting pass adds no light.** Read `10ae80d5…`'s HLSL (`am-shaders translate
-   10ae80d51f41fe0327ea9080392a80d5005bfe03a0383f47 --raw <dir>`) back from the store: which
-   images and buffers its light comes from (the G-buffer targets, the f3 target, light lists in
-   memory, constants through `am_sload`). Then find which of those is zero and why: a target
-   no pass writes (13: what writes it, by the frame description), a buffer the CPU fills that
-   the GPU does not see, or a T# whose format we decode wrong. A probe variant of the program
-   writing its inputs into the HDR target (installed diagnostic variant: list it here) answers
-   it in one run. SDK docs first (rule 3) for any format or register in question, then the
-   reference.
+1. **Fill `#cb10` as the console does.** Find what writes it (a compute pass or copy into its
+   planes: views of the resource with formats 119/120 or R16/R8, `CopyTextureRegion` into it,
+   or a depth-only pass whose description we drop) and the depth/stencil state of the two light
+   passes (`DB_DEPTH_CONTROL`/`DB_STENCIL_CONTROL` in their register packets: the stencil func
+   and reference). SDK docs first: the depth/stencil and HTILE pages (`tools\gdkx-docs`, grep
+   `D16_UNORM_S8_UINT`, `stencil`, `htile`), then how the reference keeps title-memory planes and
+   the host depth texture in step (its GPU back end: resources, and the depth state of draws). Fix
+   `format_size` for 118-120 (two planes) with that.
 2. Also check the lighting pass's inputs: which textures its programs read that were not made
    (the bindings log "not made now"); with them present the HDR target should light up.
 3. The spiky meshes (vertex positions in some mesh programs).
