@@ -1442,6 +1442,38 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   uint32_t vs[kUserDataConstants] = {}, ps[kUserDataConstants] = {};
   user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_VERTEX, h.args, h.constants, vs, kUserDataConstants, kUserDataFirst, h.heap_address);
   user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
+  {
+    // AMERICAS_WATCH_DRAW=<text in the pipeline's description> (diagnosis): the vertex program's
+    // user SGPRs s8-s19 at its first draws, and the root parameters they come from (type,
+    // visibility, constants given).
+    static const std::string watch = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_WATCH_DRAW", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    static std::atomic<int> watched{0};
+    if (!watch.empty() && watched.load(std::memory_order_relaxed) < 24) {
+      const std::string what = describe_pipeline(h.pipeline);
+      if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 24) {
+        std::string params, regs;
+        for (size_t k = 0; k < rs->parameters.size(); ++k) {
+          const RootParameter& p = rs->parameters[k];
+          params += " [" + std::to_string(k) + ": type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility);
+          if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && k < HostList::kParams) {
+            params += " n " + std::to_string(p.constants) + " =";
+            for (const uint32_t v : h.constants[k]) params += " " + std::to_string(v);
+          }
+          params += "]";
+        }
+        for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 12; ++k) {
+          char t[16];
+          std::snprintf(t, sizeof t, " %08x", vs[k]);
+          regs += t;
+        }
+        logf("gpu: watched draw (%s)%s: VS s%u..%s; root parameters%s", what.substr(0, 90).c_str(), indirect ? " (indirect)" : "", kUserDataFirst,
+             regs.c_str(), params.c_str());
+      }
+    }
+  }
   list->SetPipelineState(pso);
   list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, vs, 0);
   list->SetGraphicsRoot32BitConstants(1, kUserDataConstants, ps, 0);
@@ -2298,9 +2330,57 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
   }
   static std::atomic<uint64_t> passes{0};
   const uint64_t k = passes.fetch_add(1, std::memory_order_relaxed);
+  {
+    // (Diagnosis) The twin's values: read back once (the 200th pass), their histogram logged
+    // at the 400th (the GPU is long past it by then).
+    static ComPtr<ID3D12Resource> back;
+    static UINT64 back_pitch = 0, back_rows = 0, back_width = 0;
+    if (k == 199 && steps) {
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+      UINT rows = 0;
+      UINT64 row = 0, total = 0;
+      present::host_gpu()->device->GetCopyableFootprints(&td, 0, 1, 0, &fp, &rows, &row, &total);
+      D3D12_HEAP_PROPERTIES hp{};
+      hp.Type = D3D12_HEAP_TYPE_READBACK;
+      D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                             D3D12_RESOURCE_FLAG_NONE};
+      if (SUCCEEDED(present::host_gpu()->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                         nullptr, IID_PPV_ARGS(&back)))) {
+        host_use(h, twin, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION from{twin, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION to{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        to.PlacedFootprint = fp;
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        host_use(h, twin, D3D12_RESOURCE_STATE_COMMON);
+        back_pitch = fp.Footprint.RowPitch;
+        back_rows = rows;
+        back_width = fp.Footprint.Width;
+      }
+    }
+    if (k == 399 && back) {
+      const uint8_t* bytes = nullptr;
+      if (SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&bytes))))) {
+        std::map<uint16_t, uint64_t> counts;
+        for (UINT64 y = 0; y < back_rows; ++y) {
+          const auto* r = reinterpret_cast<const uint16_t*>(bytes + y * back_pitch);
+          for (UINT64 x = 0; x < back_width; ++x) ++counts[r[x]];
+        }
+        std::vector<std::pair<uint64_t, uint16_t>> top;
+        for (const auto& [v, n] : counts) top.emplace_back(n, v);
+        std::sort(top.rbegin(), top.rend());
+        std::string text;
+        for (size_t i = 0; i < top.size() && i < 24; ++i) text += " " + std::to_string(top[i].second) + "x" + std::to_string(top[i].first);
+        logf("gpu: the depth twin's values (%zu distinct), the commonest:%s", counts.size(), text.c_str());
+        D3D12_RANGE none{0, 0};
+        back->Unmap(0, &none);
+      }
+      back.Reset();
+    }
+  }
   if (k < 4 || k % 1000 == 0) {
-    logf("gpu: plane pass %llu: twin (format %u) into depth %llux%u (format %u)", static_cast<unsigned long long>(k + 1), td.Format,
-         static_cast<unsigned long long>(dd.Width), dd.Height, format);
+    logf("gpu: plane pass %llu: twin (format %u) into depth %llux%u (format %u); the title's viewport %.1f %.1f %.1fx%.1f depth %g..%g",
+         static_cast<unsigned long long>(k + 1), td.Format, static_cast<unsigned long long>(dd.Width), dd.Height, format, h.viewport.TopLeftX,
+         h.viewport.TopLeftY, h.viewport.Width, h.viewport.Height, h.viewport.MinDepth, h.viewport.MaxDepth);
   }
 }
 
@@ -3022,6 +3102,13 @@ void forward(CommandList* l, Command& c) {
         list->RSSetViewports(static_cast<UINT>(c.data_size / sizeof(D3D12_VIEWPORT)), reinterpret_cast<const D3D12_VIEWPORT*>(data));
         h.has_viewport = true;
         std::memcpy(&h.viewport, data, sizeof h.viewport);
+        if (h.depth_format == DXGI_FORMAT_D24_UNORM_S8_UINT) {  // (diagnosis) the light passes' viewport
+          static std::atomic<int> told{0};
+          if (told.fetch_add(1, std::memory_order_relaxed) < 6) {
+            logf("gpu: a viewport with a 16-bit depth-stencil bound: %.1f %.1f %.1fx%.1f depth %g..%g", h.viewport.TopLeftX, h.viewport.TopLeftY,
+                 h.viewport.Width, h.viewport.Height, h.viewport.MinDepth, h.viewport.MaxDepth);
+          }
+        }
       }
       return;
     case kSetScissorRects:
