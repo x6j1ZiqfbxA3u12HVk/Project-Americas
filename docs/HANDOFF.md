@@ -152,7 +152,7 @@ never run its executables; name the page you used.
 ## 4. State and next steps (replace this section every session)
 
 *As of 2026-12-02 ~00:35. Nothing runs (the `record-used` run was stopped after its dump;
-running; it ends itself (log `logs\run-1202-0023-record-used.txt`). No compile runs. All code is
+its log is `logs\run-1202-0023-record-used.txt`). No compile runs. All code is
 committed and built (release); tests pass (143).*
 
 ### Do this next, in order (the user wants it done right away)
