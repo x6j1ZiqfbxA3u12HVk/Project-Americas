@@ -256,10 +256,44 @@ only), so `#cb10`'s title-memory layout and the views of its stencil plane are w
    SM 6.7+) without fallbacks; other hardware later. Note here what each such path requires
    (masks-form pixel programs: SM 6.7).
 
-**Research (2026-12-01, read before the speed and memory work):** `docsesearchram-and-amd-features.md`
-(ranked: lazy copies only where raw-read, async compute and copy queues with a phased plan, texture
-churn and fixed caps, upload rings, native FP16, ...) and `docsesearcham-and-build-cleanup.md`
-(where commit and RAM go, what is duplicated, unused switches, dead code, build flags).
+**Research done, not acted on yet (2026-12-01; read the report before starting its work).**
+Three reports, each ranked, each with files/functions, gain and risk. Each item is still a
+proposal unless marked done here. Strike items off here as they land.
+* [`docs\research\vram-and-amd-features.md`](research/vram-and-amd-features.md): video memory
+  and this card's features (no resizable BAR here; SM 6.8, enhanced barriers, tiled resources
+  tier 4, 8 compute + 8 copy queues).
+  - Done: its #1 in another form (lazy copies are now sparse, tiles only under mapped pages).
+  - Open: **#2, async compute and copy queues** (all six console queues run on one host queue
+    today; phases A-E in its section 3). #3 textures placed in heaps, dropped by last use, no
+    fixed caps. #4 upload rings, `CREATE_NOT_ZEROED`, batched barriers. #5 the GPU writes fence
+    and memory values itself. #6-#14 (target aliasing, sparse texture mips, native FP16, residency
+    priorities, SM 6.8 features, tile mappings for page mappings, GPU decompression, AGS).
+  - Not measured yet: GPU busy time in the world.
+* [`docs\research\ram-and-build-cleanup.md`](research/ram-and-build-cleanup.md): where commit
+  and RAM go, and what can be removed.
+  - Open, memory: **#8 the run's 32 GiB job cap counts video memory and will end long world runs:
+    size it from the commit limit**. #1 stop locking whole private allocations (windows 9 and 12:
+    3.2 GiB). #2 no system-memory lazy copies (open the chunk in place). #3 size the committed pool
+    from the game's requests (not a fixed 1 GiB). #4 upload rings. #6 release freed pages. #7 the
+    lazy pool on a sparse file. Fixed caps it lists: the texture budget (a quarter, and 95 % drops),
+    `kLazyUploadBytes`, `kUploadBudget`, `kUploadPerSubmission`.
+  - Open, build (part 2): unused `AMERICAS_*` switches, dead code, duplicates, build flags (its
+    order of work, 2.4).
+* [`docs\research\amd-compiler-crashes.md`](research/amd-compiler-crashes.md): the pipelines
+  AMD's compiler crashes on, reproduced offline with RGA.
+  - Found: 14 of 772 mesh pairs crash, and each time **the pixel program is the trigger**. Three
+    causes: (A) masks-form pixel programs, 11 of them: a spurious "number or mask" conflict at a
+    flow idiom sends them to the masks form; (B) 27 stale linked pixel variants (`<ps>~<ms>.dxil`,
+    still with `isHelperLane`) the service never rechecks; (C) lanes-form pixel `43f3`,
+    unfinished. 18 of the 23 entries in `compiler-crashes.txt` name DXIL that no longer exists.
+  - Proposed, not made: resolve those conflicts by the reader's kind (translate.cpp `mask_step` /
+    `mask_kinds`, up to 1,213 programs recompiled: ask first, rule 7); the service rechecks linked
+    variants (translate_cmd.cpp); then remove `6f86/9299`, `c031/9299` from `prebuild-skip.txt`.
+  - Still to do: the vertex-pipeline sweep (`8789/7e86`, `8fde80d5…`), compute `a2fc80d5…`, the
+    27 linked variants in their pipelines, a prototype of the fix with its `pairtest.py`. Its
+    scripts (`pairtest.py`, `rgatest.py`, `sweep.py`, ...) and repros are kept in
+    `C:\Project Americas\research\amd-crashes\` (not in the repository: the repros come from
+    the game's shaders).
 
 **Tools:** the world frame is now described and dumped in full (no length limit; every target):
 `AMERICAS_TRACE_FRAMES=<frame>` makes a later frame one too (run 0413 stopped before 2800). RGD captures a GPU hang even when the game's error is 0x887a0007 (reset); its output is
