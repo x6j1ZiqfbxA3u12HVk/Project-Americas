@@ -12,6 +12,7 @@
 #include "core/text.h"
 #include "host/system.h"
 #include "runtime/d3d12x/host.h"
+#include "runtime/d3d12x/pipeline_cache.h"
 #include "runtime/log.h"
 #include "shader/translate.h"
 #include "tools/am-shaders/survey.h"
@@ -66,26 +67,31 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   }
 
   logf("compile: %s", mode.c_str());
+  const fs::path failures_file = logs / "compile-failures.txt";
   progress.set_activity("starting");
   // 1. Shaders: what the game's pipelines use (with `all`, every program).
   progress.set_phase(std::string("step 1 of 3: shaders (console programs translated to HLSL, then DXIL) for ") +
                      (mode == "all" ? "every program" : "the programs the game's pipelines use"));
   tools::precompile(pack, runtime, dxil, mode == "all");
+  progress.write_failures(failures_file);
   progress.dashboard(true);
   // 2. Compute pipelines: those runs waited for, then those they dispatched (`all`: then the rest).
   progress.set_phase("step 2 of 3: compute pipelines (the driver compiles each into GPU code; those runs waited for first)");
-  progress.set_activity("compute pipelines: finding those already in the driver's cache");
+  progress.set_activity("compute pipelines: reading the list");
   failed += d3d12x::prebuild_compute_pipelines(mode == "all" ? "all" : "wanted", cache_w);
+  progress.write_failures(failures_file);
   progress.dashboard(true);
   // 3. Graphics and mesh pipelines runs made.
   progress.set_phase("step 3 of 3: graphics and mesh pipelines (each pair of programs with its draw states, as runs made them)");
   progress.set_activity("graphics and mesh pipelines: reading those runs made");
   failed += d3d12x::prebuild_graphics_pipelines(cache_w);
+  const size_t failures = progress.write_failures(failures_file);
   progress.set_phase("finished");
-  progress.set_activity("finished: every shader and pipeline is made; this window can be closed");
+  progress.set_activity(failures ? "finished: " + std::to_string(failures) + " items failed (logs\\compile-failures.txt); this window can be closed"
+                                 : "finished: every shader and pipeline is made; this window can be closed");
   progress.dashboard(true);
-  progress.line("compile: finished (logs\\compile.log has every item)");
-  logf("compile: finished, %d failed", failed);
+  progress.line("compile: finished (logs\\compile.log has every item, logs\\compile-failures.txt every failure)");
+  logf("compile: finished, %zu failed (%d by the steps' own count)", failures, failed);
   return 0;
 }
 
@@ -120,9 +126,7 @@ std::vector<std::string> unfinished(const fs::path& log) {
 void add_to_skip_list(const fs::path& cache, const std::string& item) {
   std::string name = item;
   if (name.rfind("graphics ", 0) != 0 && name.rfind("mesh ", 0) != 0) name = name.substr(0, name.find(' '));  // "marker part 2"
-  std::error_code ec;
-  fs::create_directories(cache / "d3d12", ec);
-  std::ofstream(cache / "d3d12" / "prebuild-skip.txt", std::ios::app) << name << '\n';
+  d3d12x::add_to_skip_list(cache, name);  // with the time: it stands while its programs are unchanged
   logf("compile: %s goes on the skip list (the compiler crashed on it, or it ran out of memory)", name.c_str());
   std::printf("compile: %s goes on the skip list (the compiler crashed on it, or it ran out of memory)\n", name.c_str());
 }

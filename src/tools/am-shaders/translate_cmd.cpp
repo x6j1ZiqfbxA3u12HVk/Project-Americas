@@ -884,12 +884,19 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   std::mutex lock;
   std::ofstream failures(out_dir / L"failures.tsv", std::ios::app);
   const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+  std::mutex pass1_lock;
+  std::vector<std::pair<std::string, std::string>> pass1_failures;
+  std::atomic<bool> in_pass2{false};
   const auto fail = [&](const std::string& marker, shader::HwStage stage, std::string why) {
     for (char& ch : why) {
       if (ch == '\n' || ch == '\t') ch = ' ';
     }
     failures << marker << '\t' << shader::hw_stage_name(stage) << '\t' << why << '\n';
     ++failed;
+    if (!in_pass2) {  // the first pass (translation): listed on the progress view once the total is known
+      std::lock_guard g(pass1_lock);
+      pass1_failures.emplace_back(std::string(shader::hw_stage_name(stage)) + " " + marker, why);
+    }
   };
   {
     Workers pass1(threads, [&] {
@@ -978,8 +985,11 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   std::fflush(stdout);
   core::Progress& progress = core::Progress::get();
   progress.set_activity("");
-  progress.add_total(core::Progress::kShaders, jobs.size() + skipped.load() + reused.load() + failed.load());
-  progress.skip(core::Progress::kShaders, skipped.load() + reused.load() + failed.load());
+  // Built before: the DXIL there already, or reused from the same source compiled earlier.
+  progress.add_total(core::Progress::kShaders, jobs.size() + skipped.load() + reused.load());
+  progress.built_before(core::Progress::kShaders, skipped.load() + reused.load());
+  for (const auto& [what, why] : pass1_failures) progress.failed_item(core::Progress::kShaders, what, why);
+  in_pass2 = true;
   progress.update(true);
   const auto start = std::chrono::steady_clock::now();
   std::atomic<size_t> hlsl_done{0};
@@ -993,7 +1003,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           std::string error;
           const auto shader = load(files[j.file], error);
           if (!shader) {
-            progress.end(item, false);
+            progress.end(item, core::Progress::kFailed, "its container could not be read: " + error);
             continue;
           }
           const shader::NativeBlob& b = shader->shader.blobs[j.blob];
@@ -1005,7 +1015,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           std::lock_guard<std::mutex> g(lock);
           if (!c.ok) {
             for (const auto& [m, stage] : j.markers) fail(m, stage, "DXC: " + dxc_error(c.messages));
-            progress.end(item, false);
+            progress.end(item, core::Progress::kFailed, "DXC: " + dxc_error(c.messages));
             continue;
           }
           const auto write = [&](const fs::path& f) {
@@ -1022,7 +1032,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           const double left = hlsl_done ? elapsed * static_cast<double>(hlsl_total - hlsl_done) / static_cast<double>(hlsl_done) : 0;
           (void)took;
           (void)left;
-          progress.end(item, true);
+          progress.end(item, core::Progress::kCompiled);
         }
       });
   }

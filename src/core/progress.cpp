@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -23,6 +24,13 @@ void to_stdout(const std::string& line) {
   std::fflush(stdout);
 }
 
+// The console window's width in columns (0: not a console).
+int console_width() {
+  CONSOLE_SCREEN_BUFFER_INFO info{};
+  if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) return 0;
+  return info.srWindow.Right - info.srWindow.Left + 1;
+}
+
 }  // namespace
 
 struct Progress::State {
@@ -30,9 +38,8 @@ struct Progress::State {
   Sink sink = &to_stdout;
   bool dashboard = false;
   struct Count {
-    // done = compiled + cached + failed + skipped. Cached: finished in under a second (the
-    // driver or a cache had it); compiled: took longer (really compiled).
-    size_t total = 0, done = 0, failed = 0, skipped = 0, compiled = 0, cached = 0;
+    // done = compiled + before + failed.
+    size_t total = 0, done = 0, compiled = 0, before = 0, failed = 0, fresh = 0;
     std::deque<Clock::time_point> recent;  // when items finished (the last two minutes)
   };
   Count kinds[kKinds];
@@ -45,10 +52,15 @@ struct Progress::State {
   };
   std::map<uint64_t, Running> running;
   uint64_t next_id = 1;
-  std::vector<std::string> notes;  // lines shown above the dashboard (the last few)
+  std::vector<std::string> notes;  // lines shown above the dashboard (since the last draw)
   std::string activity, phase;
   int workers = 0;
-  std::deque<std::string> finished;  // the last items done: what, result, time
+  std::deque<std::string> finished;  // the last items done: what, how, time
+  struct Failure {
+    Kind kind;
+    std::string what, why;
+  };
+  std::vector<Failure> failures;
   bool ticking = false;
   int drawn_rows = 0;
 };
@@ -87,6 +99,19 @@ void Progress::set_activity(const std::string& text) {
   update(true);
 }
 
+void Progress::set_phase(const std::string& text) {
+  {
+    std::lock_guard g(s().lock);
+    s().phase = text;
+  }
+  update(true);
+}
+
+void Progress::set_workers(int n) {
+  std::lock_guard g(s().lock);
+  s().workers = n;
+}
+
 void Progress::use_dashboard(bool on) {
   std::lock_guard g(s().lock);
   s().dashboard = on;
@@ -111,12 +136,23 @@ void Progress::use_dashboard(bool on) {
 
 void Progress::set_total(Kind k, size_t total) {
   std::lock_guard g(s().lock);
-  s().kinds[k].total = total;
+  s().kinds[k].total = std::max(total, s().kinds[k].done);
 }
 
 void Progress::add_total(Kind k, size_t more) {
   std::lock_guard g(s().lock);
   s().kinds[k].total += more;
+}
+
+void Progress::drop(Kind k, size_t items) {
+  std::lock_guard g(s().lock);
+  State::Count& c = s().kinds[k];
+  c.total = std::max(c.total > items ? c.total - items : 0, c.done);
+}
+
+void Progress::set_new(Kind k, size_t items) {
+  std::lock_guard g(s().lock);
+  s().kinds[k].fresh = items;
 }
 
 uint64_t Progress::begin(Kind k, const std::string& what, uint64_t bytes) {
@@ -127,7 +163,7 @@ uint64_t Progress::begin(Kind k, const std::string& what, uint64_t bytes) {
   return id;
 }
 
-void Progress::end(uint64_t id, bool ok) {
+void Progress::end(uint64_t id, Result result, const std::string& why) {
   State& st = s();
   {
     std::lock_guard g(st.lock);
@@ -136,10 +172,19 @@ void Progress::end(uint64_t id, bool ok) {
     State::Count& c = st.kinds[it->second.kind];
     const Clock::time_point now = Clock::now();
     const double took = std::chrono::duration<double>(now - it->second.since).count();
-    if (!ok) ++c.failed;
-    else if (took >= 1.0) ++c.compiled;
-    else ++c.cached;
-    st.finished.push_back(it->second.what + (ok ? took >= 1.0 ? " compiled in " + duration_text(took) : " found" : " FAILED"));
+    std::string how;
+    if (result == kCompiled) {
+      ++c.compiled;
+      how = " compiled in " + duration_text(took);
+    } else if (result == kBuiltBefore) {
+      ++c.before;
+      how = " built before";
+    } else {
+      ++c.failed;
+      how = " FAILED";
+      st.failures.push_back({it->second.kind, it->second.what, why});
+    }
+    st.finished.push_back(it->second.what + how);
     if (st.finished.size() > 3) st.finished.pop_front();
     st.running.erase(it);
     ++c.done;
@@ -149,25 +194,25 @@ void Progress::end(uint64_t id, bool ok) {
   update(false);
 }
 
-void Progress::skip(Kind k, size_t items) {
+void Progress::built_before(Kind k, size_t items) {
   State& st = s();
   std::lock_guard g(st.lock);
   st.kinds[k].done += items;
-  st.kinds[k].skipped += items;
+  st.kinds[k].before += items;
   st.kinds[k].total = std::max(st.kinds[k].total, st.kinds[k].done);
 }
 
-void Progress::set_phase(const std::string& text) {
+void Progress::failed_item(Kind k, const std::string& what, const std::string& why) {
+  State& st = s();
   {
-    std::lock_guard g(s().lock);
-    s().phase = text;
+    std::lock_guard g(st.lock);
+    State::Count& c = st.kinds[k];
+    ++c.done;
+    ++c.failed;
+    c.total = std::max(c.total, c.done);
+    st.failures.push_back({k, what, why});
   }
-  update(true);
-}
-
-void Progress::set_workers(int n) {
-  std::lock_guard g(s().lock);
-  s().workers = n;
+  update(false);
 }
 
 size_t Progress::done(Kind k) const {
@@ -183,6 +228,14 @@ size_t Progress::total(Kind k) const {
   return s().kinds[k].total;
 }
 
+size_t Progress::write_failures(const std::filesystem::path& file) const {
+  std::lock_guard g(s().lock);
+  std::ofstream out(file, std::ios::binary);
+  out << "# Every item the compile did not make, with its reason (kind, item, reason).\n";
+  for (const State::Failure& f : s().failures) out << kind_name(f.kind) << '\t' << f.what << '\t' << f.why << '\n';
+  return s().failures.size();
+}
+
 void Progress::update(bool force) {
   bool board;
   {
@@ -195,7 +248,7 @@ void Progress::update(bool force) {
 
 namespace {
 
-// Items left of a kind and its time left from the last two minutes' rate (negative: not known).
+// Time left of a kind from the last two minutes' rate (negative: not known).
 double seconds_left(std::deque<Clock::time_point>& recent, size_t left, Clock::time_point now, Clock::time_point started) {
   while (!recent.empty() && now - recent.front() > std::chrono::minutes(2)) recent.pop_front();
   if (!left) return 0;
@@ -220,7 +273,7 @@ std::string now_text(const std::map<uint64_t, Progress::State::Running>& running
     if (rs[k]->bytes) text += " (" + size_text(rs[k]->bytes) + ")";
     text += " " + duration_text(std::chrono::duration<double>(now - rs[k]->since).count());
   }
-  if (rs.size() > shown) text += " | +" + std::to_string(rs.size() - shown) + " more";
+  if (rs.size() > shown) text += " | +" + std::to_string(rs.size() - shown);
   return text.empty() ? "nothing" : text;
 }
 
@@ -245,9 +298,8 @@ void Progress::report(bool force) {
       const double t = seconds_left(c.recent, left, now, st.started);
       if (t < 0) unknown = true;
       else worst += t;
-      char one[128];
-      std::snprintf(one, sizeof one, " %s %zu of %zu%s;", kind_name(static_cast<Kind>(k)), c.done, c.total,
-                    c.failed ? (" (" + std::to_string(c.failed) + " failed)").c_str() : "");
+      char one[160];
+      std::snprintf(one, sizeof one, " %s %zu of %zu (%zu new, %zu failed);", kind_name(static_cast<Kind>(k)), c.done, c.total, c.compiled, c.failed);
       text += one;
     }
     text += " now: " + now_text(st.running, now, 2);
@@ -265,56 +317,64 @@ void Progress::dashboard(bool force) {
     const Clock::time_point now = Clock::now();
     if (!force && now - st.last_draw < std::chrono::seconds(1)) return;
     st.last_draw = now;
-    const int width = 24;
-    char row[256];
-    // Back to the dashboard's first row, then each row cleared and written.
-    if (st.drawn_rows) out += "\x1b[" + std::to_string(st.drawn_rows) + "F";
+    // Each row cut to the window (one column spare): a row that wraps takes two lines, and the
+    // redraw, which goes back by rows, then left copies of the first rows behind.
+    const int width = console_width();
+    const size_t cols = width > 1 ? static_cast<size_t>(width - 1) : 4096;
+    if (st.drawn_rows) out += "\x1b[" + std::to_string(st.drawn_rows) + "F";  // back to the board's first row
     int rows = 0;
-    const auto put = [&](const std::string& text) {
+    const auto put = [&](std::string text) {
+      if (text.size() > cols) text.resize(cols);
       out += "\x1b[2K" + text + "\n";
       ++rows;
     };
-    const int notes_shown = static_cast<int>(st.notes.size());
     for (const std::string& n : st.notes) put(n);
+    const int notes_shown = rows;
     st.notes.clear();
-    put("Project Americas: compiling shaders and pipelines            " +
-        duration_text(std::chrono::duration<double>(now - st.started).count()) + " so far" +
-        (st.workers ? ", " + std::to_string(st.running.size()) + " of " + std::to_string(st.workers) + " threads busy" : std::string()));
-    if (!st.phase.empty()) put("  " + st.phase);
-    size_t all_done = 0, all_total = 0, all_failed = 0;
+    put("Project Americas: compiling shaders and pipelines   " + duration_text(std::chrono::duration<double>(now - st.started).count()) +
+        " so far" + (st.workers ? ", " + std::to_string(st.running.size()) + " of " + std::to_string(st.workers) + " threads busy" : std::string()));
+    put(st.phase.empty() ? std::string() : "  " + st.phase);
+    char row[256];
+    std::snprintf(row, sizeof row, "  %-20s %-26s %13s %7s %7s %7s  %s", "", "", "done", "new", "before", "failed", "time left");
+    put(row);
+    size_t all_done = 0, all_total = 0, all_new = 0, all_before = 0, all_failed = 0;
     double all_left = 0;
     bool all_unknown = false;
+    std::string fresh;
     for (int k = 0; k < kKinds; ++k) {
       State::Count& c = st.kinds[k];
       const size_t left = c.total > c.done ? c.total - c.done : 0;
       const double t = seconds_left(c.recent, left, now, st.started);
       bool active = false;
       for (const auto& [id, r] : st.running) active = active || r.kind == k;
-      std::string when = !c.total ? "nothing to do" : !left ? "done" : t >= 0 ? "about " + duration_text(t) : active ? "starting" : "waiting";
+      const std::string when = !c.total ? "nothing to do" : !left ? "done" : t >= 0 ? duration_text(t) : active ? "starting" : "waiting";
       if (t < 0 && left) all_unknown = true;
       else all_left += t;
-      std::snprintf(row, sizeof row, "  %-20s %s %6zu of %6zu %3.0f %%  %5zu failed  %s", kind_name(static_cast<Kind>(k)),
-                    bar(c.done, c.total, width).c_str(), c.done, c.total,
-                    c.total ? 100.0 * static_cast<double>(c.done) / static_cast<double>(c.total) : 100.0, c.failed, when.c_str());
+      char counts[32];
+      std::snprintf(counts, sizeof counts, "%zu/%zu", c.done, c.total);
+      std::snprintf(row, sizeof row, "  %-20s %s %13s %7zu %7zu %7zu  %s", kind_name(static_cast<Kind>(k)), bar(c.done, c.total, 24).c_str(),
+                    counts, c.compiled, c.before, c.failed, when.c_str());
       put(row);
-      // What the done ones were: really compiled, found (the driver's or our cache), skipped.
-      if (c.done) {
-        std::snprintf(row, sizeof row, "  %-20s   compiled %zu, found in a cache %zu, skipped %zu, failed %zu", "", c.compiled, c.cached,
-                      c.skipped, c.failed);
-        put(row);
-      }
       all_done += c.done;
       all_total += c.total;
+      all_new += c.compiled;
+      all_before += c.before;
       all_failed += c.failed;
+      if (c.fresh) fresh += (fresh.empty() ? "" : ", ") + std::string(kind_name(static_cast<Kind>(k))) + " " + std::to_string(c.fresh);
     }
-    std::snprintf(row, sizeof row, "  %-20s %s %6zu of %6zu %3.0f %%  %5zu failed  %s", "total", bar(all_done, all_total, width).c_str(), all_done,
-                  all_total, all_total ? 100.0 * static_cast<double>(all_done) / static_cast<double>(all_total) : 100.0, all_failed,
-                  all_done >= all_total ? "done" : all_unknown ? "time left not known yet" : ("about " + duration_text(all_left) + " left").c_str());
+    char counts[32];
+    std::snprintf(counts, sizeof counts, "%zu/%zu", all_done, all_total);
+    std::snprintf(row, sizeof row, "  %-20s %s %13s %7zu %7zu %7zu  %s", "total", bar(all_done, all_total, 24).c_str(), counts, all_new,
+                  all_before, all_failed, all_done >= all_total ? "done" : all_unknown ? "not known yet" : duration_text(all_left).c_str());
     put(row);
-    put("  now: " + (st.running.empty() && !st.activity.empty() ? st.activity : now_text(st.running, now, 3)));
+    put("  new since the last compile: " + (fresh.empty() ? std::string("none known") : fresh + " (built first)"));
+    put("  now:  " + (st.running.empty() && !st.activity.empty() ? st.activity : now_text(st.running, now, 3)));
     std::string last;
     for (auto it = st.finished.rbegin(); it != st.finished.rend(); ++it) last += (last.empty() ? "" : " | ") + *it;
     put("  last: " + (last.empty() ? std::string("nothing yet") : last));
+    put(st.failures.empty() ? "  failed: none"
+                            : "  failed: " + std::to_string(st.failures.size()) + ", each with its reason in logs\\compile-failures.txt; last: " +
+                                  st.failures.back().what + " (" + st.failures.back().why + ")");
     // Only the board's own rows are redrawn next time (the notes printed above it stay).
     st.drawn_rows = rows - notes_shown;
   }

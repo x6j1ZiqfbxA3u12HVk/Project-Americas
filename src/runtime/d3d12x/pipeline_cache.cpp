@@ -12,7 +12,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -178,6 +182,13 @@ ID3D12PipelineState* guarded_make(Make& make, bool* crashed) {
   }
 }
 
+thread_local PipelineResult t_last;
+// Sets this thread's last result and passes the pipeline on.
+ID3D12PipelineState* outcome(ID3D12PipelineState* pso, PipelineOutcome o, HRESULT hr = S_OK) {
+  t_last = {o, hr};
+  return pso;
+}
+
 // Pipelines the driver's compiler crashed on (cache\d3d12\compiler-crashes.txt, by their library
 // names): never handed to it again, in this run or later ones.
 struct Crashes {
@@ -327,20 +338,22 @@ ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_
     ID3D12PipelineState* pso = nullptr;
     if (ID3D12PipelineLibrary* lib = library(); lib && SUCCEEDED(lib->LoadComputePipeline(name.c_str(), &desc, IID_PPV_ARGS(&pso)))) {
       ++c.loaded;
-      return pso;
+      return outcome(pso, PipelineOutcome::kBuiltBefore);
     }
   }
-  if (compiler_crashed_on(name)) return nullptr;
+  if (compiler_crashed_on(name)) return outcome(nullptr, PipelineOutcome::kOnCrashList);
+  HRESULT hr = E_FAIL;
   ID3D12PipelineState* pso = compile("compute", desc.CS.BytecodeLength, [&] {
     ID3D12PipelineState* p = nullptr;
-    return SUCCEEDED(gpu->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&p))) ? p : nullptr;
+    hr = gpu->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&p));
+    return SUCCEEDED(hr) ? p : nullptr;
   });
   if (g_compiler_crashed) note_compiler_crash("compute", name);
   if (pso) {
     ++c.made;
     store(name, pso);
   }
-  return pso;
+  return outcome(pso, pso ? PipelineOutcome::kCompiled : g_compiler_crashed ? PipelineOutcome::kCrashed : PipelineOutcome::kFailed, hr);
 }
 
 ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT* result) {
@@ -370,7 +383,7 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
     if (SUCCEEDED(got)) {
       ++c.loaded;
       if (result) *result = S_OK;
-      return pso;
+      return outcome(pso, PipelineOutcome::kBuiltBefore);
     }
     if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
       logf("gpu: library miss (0x%08lx): graphics %s, GS %zu bytes", static_cast<unsigned long>(got), narrow(name).substr(0, 16).c_str(),
@@ -394,7 +407,7 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
     }
   }
   HRESULT hr = E_FAIL;
-  if (compiler_crashed_on(name)) return nullptr;
+  if (compiler_crashed_on(name)) return outcome(nullptr, PipelineOutcome::kOnCrashList);
   ID3D12PipelineState* pso = compile("graphics", desc.VS.BytecodeLength + desc.PS.BytecodeLength + desc.GS.BytecodeLength, [&] {
     ID3D12PipelineState* p = nullptr;
     hr = gpu->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&p));
@@ -406,7 +419,7 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
     ++c.made;
     store(name, pso);
   }
-  return pso;
+  return outcome(pso, pso ? PipelineOutcome::kCompiled : g_compiler_crashed ? PipelineOutcome::kCrashed : PipelineOutcome::kFailed, hr);
 }
 
 ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
@@ -427,14 +440,14 @@ ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELI
     if (SUCCEEDED(got)) {
       ++c.loaded;
       if (result) *result = S_OK;
-      return pso;
+      return outcome(pso, PipelineOutcome::kBuiltBefore);
     }
     if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
       logf("gpu: library miss (0x%08lx): %s %s", static_cast<unsigned long>(got), kind, narrow(name).substr(0, 16).c_str());
     }
   }
   HRESULT hr = E_FAIL;
-  if (compiler_crashed_on(name)) return nullptr;
+  if (compiler_crashed_on(name)) return outcome(nullptr, PipelineOutcome::kOnCrashList);
   ID3D12PipelineState* pso = compile(kind, code_bytes, [&] {
     ID3D12PipelineState* p = nullptr;
     hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(&p));
@@ -446,7 +459,91 @@ ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELI
     ++c.made;
     store(name, pso);
   }
-  return pso;
+  return outcome(pso, pso ? PipelineOutcome::kCompiled : g_compiler_crashed ? PipelineOutcome::kCrashed : PipelineOutcome::kFailed, hr);
+}
+
+PipelineResult last_pipeline_result() { return t_last; }
+
+namespace {
+// The programs a skip-list name names: the first 16 hex digits of each.
+std::vector<std::string> named_programs(const std::string& name) {
+  std::vector<std::string> out;
+  size_t at = 0;
+  while (at < name.size()) {
+    size_t end = name.find(' ', at);
+    if (end == std::string::npos) end = name.size();
+    const std::string word = name.substr(at, end - at);
+    if (word.size() >= 16 && word.find_first_not_of("0123456789abcdef") == std::string::npos) out.push_back(word.substr(0, 16));
+    at = end + 1;
+  }
+  return out;
+}
+int64_t unix_now() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+}  // namespace
+
+std::set<std::string> skip_list(const fs::path& cache) {
+  struct Entry {
+    std::string name;
+    int64_t when = 0;
+  };
+  std::vector<Entry> entries;
+  {
+    std::ifstream in(cache / "d3d12" / "prebuild-skip.txt");
+    for (std::string l; std::getline(in, l);) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      if (l.empty()) continue;
+      const size_t tab = l.find('\t');
+      entries.push_back({l.substr(0, tab), tab == std::string::npos ? 0 : std::atoll(l.c_str() + tab + 1)});
+    }
+  }
+  std::set<std::string> out;
+  if (entries.empty()) return out;
+  // The newest DXIL of each program the entries name (one look through the directory).
+  std::map<std::string, int64_t> newest;
+  for (const Entry& e : entries) {
+    for (const std::string& p : named_programs(e.name)) newest[p] = -1;
+  }
+  std::error_code ec;
+  const fs::path dxil = cache / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
+  for (const auto& f : fs::directory_iterator(dxil, ec)) {
+    const std::string file = f.path().filename().string();
+    if (file.size() < 16) continue;
+    const auto it = newest.find(file.substr(0, 16));
+    if (it == newest.end()) continue;
+    const auto when = std::chrono::clock_cast<std::chrono::system_clock>(f.last_write_time(ec));
+    it->second = std::max<int64_t>(it->second, std::chrono::duration_cast<std::chrono::seconds>(when.time_since_epoch()).count());
+  }
+  size_t retried = 0;
+  for (const Entry& e : entries) {
+    bool stands = e.when > 0;
+    for (const std::string& p : named_programs(e.name)) stands = stands && newest[p] >= 0 && newest[p] <= e.when;
+    if (stands) out.insert(e.name);
+    else ++retried;
+  }
+  static std::atomic<bool> told{false};
+  if (!told.exchange(true)) {
+    logf("skip list: %zu entries stand, %zu tried again (their programs changed since, or the entry kept no time)", out.size(), retried);
+  }
+  return out;
+}
+
+void add_to_skip_list(const fs::path& cache, const std::string& name) {
+  std::error_code ec;
+  fs::create_directories(cache / "d3d12", ec);
+  std::ofstream(cache / "d3d12" / "prebuild-skip.txt", std::ios::app) << name << '\t' << unix_now() << '\n';
+}
+
+std::string pipeline_result_text(const PipelineResult& r) {
+  char hr[16];
+  std::snprintf(hr, sizeof hr, "0x%08lx", static_cast<unsigned long>(r.hr));
+  switch (r.outcome) {
+    case PipelineOutcome::kBuiltBefore: return "built before (in the pipeline library)";
+    case PipelineOutcome::kCompiled: return "compiled now";
+    case PipelineOutcome::kOnCrashList: return "not tried: AMD's compiler crashed on it before (cache\\d3d12\\compiler-crashes.txt)";
+    case PipelineOutcome::kCrashed: return "AMD's compiler crashed on it now (added to compiler-crashes.txt)";
+    case PipelineOutcome::kFailed: return std::string("D3D12 refused it (") + hr + ")";
+    default: return "not built (its programs are missing)";
+  }
 }
 
 void set_pipeline_cache_dir(const fs::path& dir) { cache_dir_override() = dir; }

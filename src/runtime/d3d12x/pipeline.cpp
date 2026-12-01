@@ -181,20 +181,14 @@ std::string recipe_name(const GraphicsRecipe& r) {
          (r.ps.empty() ? std::string("-") : r.ps.substr(0, 16));
 }
 
-// Whether AMD's compiler crashed on this pipeline in a prebuild (cache\d3d12\prebuild-skip.txt,
-// written by the prebuild script): made in a game run it would end the game the same way
-// (amdxc64.dll, an access violation), so it is not made and its draws are skipped.
+// Whether AMD's compiler crashed on this pipeline in a compile (cache\d3d12\prebuild-skip.txt,
+// written by americas --compile; an entry stands while its programs are unchanged): made in a
+// game run it would end the game the same way (amdxc64.dll, an access violation), so it is not
+// made and its draws are skipped.
 bool compiler_crashes_on(const GraphicsRecipe& r) {
   static const std::set<std::string> skip = [] {
-    std::set<std::string> s;
     TitleProcess* p = process();
-    if (!p || p->cache_dir().empty()) return s;
-    std::ifstream in(p->cache_dir() / "d3d12" / "prebuild-skip.txt");
-    for (std::string l; std::getline(in, l);) {
-      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
-      if (l.rfind("graphics ", 0) == 0 || l.rfind("mesh ", 0) == 0) s.insert(l);
-    }
-    return s;
+    return !p || p->cache_dir().empty() ? std::set<std::string>{} : skip_list(p->cache_dir());
   }();
   if (skip.empty() || !skip.count(recipe_name(r))) return false;
   static std::atomic<int> told{0};
@@ -500,6 +494,12 @@ void make_host_compute(PipelineState* p, present::HostGpu* gpu, bool large_lane)
 // translation with the translated root signature); dispatches wait until it is there. A
 // pipeline a dispatch waits for is queued again at the front (the job that runs second finds it
 // tried and does nothing).
+// How the pipeline just made on this thread came out, for the progress view.
+core::Progress::Result progress_result(const void* pso) {
+  if (!pso) return core::Progress::kFailed;
+  return last_pipeline_result().outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore : core::Progress::kCompiled;
+}
+
 void queue_host_compute(PipelineState* p, bool front) {
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || p->compute_marker.empty()) return;
@@ -508,13 +508,17 @@ void queue_host_compute(PipelineState* p, bool front) {
   core::Progress::get().add_total(core::Progress::kCompute, 1);  // the game console's progress line
   pipeline_maker().add([p, gpu] {
     if (p->compute_tried.exchange(true)) {
-      core::Progress::get().skip(core::Progress::kCompute);
+      core::Progress::get().drop(core::Progress::kCompute);  // made by an earlier request: not an item
       release(p);
       return;
     }
     const uint64_t item = core::Progress::get().begin(core::Progress::kCompute, "CS " + p->compute_marker.substr(0, 16), 0);
     make_host_compute(p, gpu, false);
-    core::Progress::get().end(item, true);
+    const PipelineResult r = last_pipeline_result();
+    core::Progress::get().end(item, r.outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore
+                                   : r.outcome == PipelineOutcome::kCompiled  ? core::Progress::kCompiled
+                                                                              : core::Progress::kFailed,
+                              pipeline_result_text(r));
   }, front);
 }
 
@@ -1449,7 +1453,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     HRESULT hr = E_FAIL;
     const uint64_t item = core::Progress::get().begin(core::Progress::kMesh, what, job->ms.size() + job->ps.size());
     pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr));  // from the library, or compiled
-    core::Progress::get().end(item, pso != nullptr);
+    core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
       // Its programs, for d3d12x_mesh_pipeline_from_files (which says D3D12's reason).
@@ -1629,7 +1633,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     const uint64_t item = core::Progress::get().begin(core::Progress::kGraphics, what, job->d.VS.BytecodeLength + job->d.PS.BytecodeLength);
     pso.Attach(make_host_graphics_pipeline(job->d, "a DeserializeGraphicsPipelineStateX pipeline"));
-    core::Progress::get().end(item, pso != nullptr);
+    core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
     {
       std::lock_guard g(cp->lock);
       cp->made[job->key] = pso;
@@ -1847,6 +1851,19 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   const std::filesystem::path dir = base / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
   const std::vector<GraphicsRecipe> recipes = read_graphics_recipes(base / "d3d12" / "graphics-recipes.bin");
   logf("prebuild: %zu graphics pipelines runs made", recipes.size());
+  // Runs append the recipes they make: those past the count the last finished compile saw are new
+  // since then, and built first.
+  const std::filesystem::path seen_file = base / "d3d12" / "last-compile-recipes.txt";
+  size_t seen = 0;
+  {
+    std::ifstream in(seen_file);
+    in >> seen;
+  }
+  if (seen > recipes.size()) seen = 0;  // (the recipe file was made anew: none known)
+  std::vector<size_t> order;
+  order.reserve(recipes.size());
+  for (size_t k = seen; k < recipes.size(); ++k) order.push_back(k);
+  for (size_t k = 0; k < seen; ++k) order.push_back(k);
   const auto read = [&](const std::string& m) {
     std::ifstream in(dir / (m + ".dxil"), std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -1856,9 +1873,9 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   // One driver compile a hardware thread: each runs on one thread, and graphics programs (well
   // under 1 MiB of DXIL) take well under a gigabyte each; half the threads left the CPU half idle.
   // AMERICAS_PREBUILD_JOBS sets another count.
-  int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 2, 16);
+  int workers = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
   if (char text[8] = {}; GetEnvironmentVariableA("AMERICAS_PREBUILD_JOBS", text, sizeof text)) {
-    workers = std::clamp(std::atoi(text), 1, 16);
+    workers = std::max(1, std::atoi(text));
   }
   core::Progress::get().set_workers(workers);
   logf("prebuild: %d at a time", workers);
@@ -1874,7 +1891,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
     }
     return s;
   };
-  const std::set<std::string> skip = lines_of(base / "d3d12" / "prebuild-skip.txt");
+  const std::set<std::string> skip = skip_list(base);  // (entries whose programs changed are tried again)
   std::set<std::string> only;
   char only_file[1024] = {};
   const bool only_listed = GetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only_file, sizeof only_file) != 0;
@@ -1889,6 +1906,14 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
     }
     board.set_total(core::Progress::kGraphics, graphics);
     board.set_total(core::Progress::kMesh, mesh);
+    size_t new_graphics = 0, new_mesh = 0;
+    for (size_t k = seen; k < recipes.size(); ++k) {
+      if (only_listed && !only.count(recipe_name(recipes[k]))) continue;
+      ++(recipes[k].mesh ? new_mesh : new_graphics);
+    }
+    board.set_new(core::Progress::kGraphics, new_graphics);
+    board.set_new(core::Progress::kMesh, new_mesh);
+    logf("prebuild: %zu graphics and %zu mesh pipelines new since the last compile (built first)", new_graphics, new_mesh);
   }
   // Progress, every 5 s: how many of the pipelines are done, how many the driver had to compile
   // (the others were in its cache: found in well under a second), and the time left estimated
@@ -1920,14 +1945,14 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   };
   const auto work = [&] {
     for (size_t at; (at = next.fetch_add(1)) < recipes.size(); progress(false)) {
-      const GraphicsRecipe& r = recipes[at];
+      const GraphicsRecipe& r = recipes[order[at]];
       const std::string name = recipe_name(r);
       if (!only_listed || only.count(name)) ++done;
       if (only_listed && !only.count(name)) continue;
       const core::Progress::Kind kind = r.mesh ? core::Progress::kMesh : core::Progress::kGraphics;
       if (skip.count(name)) {
         ++skipped;
-        board.skip(kind);
+        board.failed_item(kind, name, "not tried: AMD's compiler crashed or ran out of memory on it before (prebuild-skip.txt)");
         continue;
       }
       const std::vector<uint8_t> vs = r.vs.empty() ? std::vector<uint8_t>{} : read(r.vs);
@@ -1935,7 +1960,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
       const std::vector<uint8_t> ms = r.ms.empty() ? std::vector<uint8_t>{} : read(r.ms);
       if ((!r.vs.empty() && vs.empty()) || (!r.ps.empty() && ps.empty()) || (!r.ms.empty() && ms.empty())) {
         ++waiting;  // a program that did not translate or compile: none to build with
-        board.end(board.begin(kind, name + " (a program missing)", 0), false);
+        board.failed_item(kind, name, "a program of it is missing (did not translate or compile: see failures.tsv)");
         continue;
       }
       const std::string& what = name;
@@ -1955,7 +1980,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         const std::vector<uint8_t> gs = vs.empty() ? std::vector<uint8_t>{} : geometry_shader(vs, ps, r.rect_list, gs_failed);
         if (gs_failed) {
           ++failed;
-          board.end(item, false);
+          board.end(item, core::Progress::kFailed, "its geometry shader (rect lists) could not be made");
           continue;
         }
         if (!gs.empty()) d.GS = {gs.data(), gs.size()};
@@ -1964,7 +1989,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         d.InputLayout = {elements.empty() ? nullptr : elements.data(), static_cast<UINT>(elements.size())};
         pso = make_host_graphics_pipeline(d, "a prebuilt pipeline");
       }
-      board.end(item, pso != nullptr);
+      board.end(item, progress_result(pso), pipeline_result_text(last_pipeline_result()));
       const ULONGLONG took = GetTickCount64() - t0;
       if (took >= 1000) {  // the driver compiled it (a pipeline in its cache is found in milliseconds)
         ++compiled;
@@ -1984,8 +2009,10 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   work();
   for (std::thread& t : others) t.join();
   progress(true);
-  logf("prebuild: graphics done, %d failed, %d wait for programs not compiled yet, %d skipped (the compiler crashed on them)",
-       failed.load(), waiting.load(), skipped.load());
+  logf("prebuild: graphics done, %d failed, %d with a program missing, %d not tried (on prebuild-skip.txt)", failed.load(), waiting.load(),
+       skipped.load());
+  // Every recipe up to here has been through a compile: the next one builds those after it first.
+  if (!only_listed) std::ofstream(seen_file) << recipes.size() << '\n';
   return failed.load();
 }
 

@@ -234,11 +234,11 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
       at = comma + 1;
     }
   }
-  // Programs a prebuild was ended on (the caller's memory cap): skipped.
+  // Programs a compile crashed or ran out of memory on (prebuild-skip.txt; its compute lines are
+  // a marker alone, the others name a graphics or mesh pipeline): not tried, counted as failed.
   std::set<std::string> skip;
-  {
-    std::ifstream in(std::filesystem::path(cache) / "d3d12" / "prebuild-skip.txt");
-    for (std::string m; in >> m;) skip.insert(m);
+  for (const std::string& s : skip_list(std::filesystem::path(cache))) {
+    if (s.find(' ') == std::string::npos) skip.insert(s);
   }
   logf("prebuild: %zu programs (%zu on the skip list)", list.size(), skip.size());
   core::Progress& progress = core::Progress::get();
@@ -252,7 +252,9 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     logf("prebuild: building %s", what.c_str());  // the program a cap ended the prebuild on
     const uint64_t item = progress.begin(core::Progress::kCompute, "CS " + what, code.size());
     ID3D12PipelineState* pso = cached_compute_pipeline(d);
-    progress.end(item, pso != nullptr);
+    const PipelineResult r = last_pipeline_result();
+    progress.end(item, !pso ? core::Progress::kFailed : r.outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore : core::Progress::kCompiled,
+                 pipeline_result_text(r));
     logf("prebuild: %s (%zu KiB of DXIL): %s in %.0f s", what.c_str(), code.size() >> 10, pso ? "built (or found)" : "FAILED",
          (GetTickCount64() - t0) / 1000.0);
     if (!pso) {
@@ -273,7 +275,7 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
     for (size_t at; (at = next.fetch_add(1)) < list.size();) {
       const std::string& m = list[at];
       if (skip.count(m)) {
-        progress.skip(core::Progress::kCompute);
+        progress.failed_item(core::Progress::kCompute, "CS " + m, "not tried: a compile crashed or ran out of memory on it before (prebuild-skip.txt)");
         continue;
       }
       // A program installed in parts: each part, as make_host_split makes them.
@@ -286,18 +288,22 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
         // Each part is a pipeline of its own: the total counted the program once, so its other
         // parts are added (done went past the total, "102 %", without this).
         if (parts > 1) progress.add_total(core::Progress::kCompute, parts - 1);
-        if (parts == 0) progress.skip(core::Progress::kCompute);
+        if (parts == 0) progress.failed_item(core::Progress::kCompute, "CS " + m, "its .split file names no parts");
         for (uint32_t i = 0; i < parts; ++i) {
           const std::vector<uint8_t> code = read(dir / (m + ".part" + std::to_string(i) + ".dxil"));
           if (code.empty()) {
             logf("prebuild: %s lacks part %u", m.c_str(), i);
             ++failed;
-            progress.end(progress.begin(core::Progress::kCompute, "CS " + m + " part " + std::to_string(i) + " (no DXIL)", 0), false);
-            progress.skip(core::Progress::kCompute, parts - i - 1);  // the parts after it are not tried
+            progress.failed_item(core::Progress::kCompute, "CS " + m + " part " + std::to_string(i), "its DXIL is missing");
+            for (uint32_t k = i + 1; k < parts; ++k) {
+              progress.failed_item(core::Progress::kCompute, "CS " + m + " part " + std::to_string(k), "not tried: an earlier part of it failed");
+            }
             break;
           }
           if (!build(m + " part " + std::to_string(i), split_root, code)) {
-            progress.skip(core::Progress::kCompute, parts - i - 1);
+            for (uint32_t k = i + 1; k < parts; ++k) {
+              progress.failed_item(core::Progress::kCompute, "CS " + m + " part " + std::to_string(k), "not tried: an earlier part of it failed");
+            }
             break;
           }
         }
@@ -306,11 +312,11 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
       const std::vector<uint8_t> code = read(dir / (m + ".dxil"));
       if (code.empty()) {
         logf("prebuild: %s: no DXIL", m.c_str());
-        progress.end(progress.begin(core::Progress::kCompute, "CS " + m + " (no DXIL)", 0), false);
+        progress.failed_item(core::Progress::kCompute, "CS " + m, "no DXIL (the program did not translate or compile: see failures.tsv)");
         continue;
       }
-      if (!compute(code)) {  // a graphics program
-        progress.skip(core::Progress::kCompute);
+      if (!compute(code)) {  // a graphics program in the list: not a compute pipeline at all
+        progress.drop(core::Progress::kCompute);
         continue;
       }
       build(m, root, code);

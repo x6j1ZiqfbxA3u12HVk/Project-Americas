@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <filesystem>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -36,5 +37,23 @@ void set_pipeline_cache_dir(const std::filesystem::path& dir);
 void set_compile_slots(int slots);
 // "pipelines loaded from the library N, compiled M", for the frame summary.
 std::string pipeline_cache_counts();
+
+// cache\d3d12\prebuild-skip.txt: what a compile crashed on or ran out of memory on, one a line,
+// "<name><TAB><unix seconds>" (names: "graphics <VS16> / <PS16>", "mesh <MS16> / <PS16>", or a
+// compute program's marker). An entry stands only while the DXIL of every program it names is
+// older than it: a program translated anew (a translator fix) is tried again, and if it still
+// crashes it is listed again. Entries without a time (older lists) are tried again once.
+std::set<std::string> skip_list(const std::filesystem::path& cache);
+void add_to_skip_list(const std::filesystem::path& cache, const std::string& name);
+
+// What the last cached_*_pipeline call on this thread did: for the compile's progress view.
+enum class PipelineOutcome { kNone, kBuiltBefore, kCompiled, kOnCrashList, kCrashed, kFailed };
+struct PipelineResult {
+  PipelineOutcome outcome = PipelineOutcome::kNone;
+  HRESULT hr = S_OK;
+};
+PipelineResult last_pipeline_result();
+// Its reason in words (for a failed one): "AMD's compiler crashed on it before (...)", "D3D12 refused it (0x...)".
+std::string pipeline_result_text(const PipelineResult& r);
 
 }  // namespace am::rt::d3d12x
