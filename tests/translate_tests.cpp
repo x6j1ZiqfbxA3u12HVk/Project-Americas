@@ -1116,6 +1116,38 @@ TEST_CASE(translate_pixel_shader_linked_to_packed_mesh_outputs) {
   if (!cp.ok) std::printf("    %s: %s\n", ours ? "ours" : "DXC", cp.messages.substr(0, 1500).c_str());
 }
 
+// A 64-bit image atomic (image_atomic_umax with dmask:0x3, as the world's visibility-buffer
+// pixel programs write depth and id together into a 32_32 target): one 64-bit atomic on the
+// texture's R32G32_UINT view with both registers, not a 32-bit one on the low dword. Compiled
+// by DXC.
+TEST_CASE(translate_image_atomic_64) {
+  const std::vector<uint32_t> code = {
+      0xF05C1308, 0x00030307,  // image_atomic_umax v[3:4], v[7:8], s[12:19] dmask:0x3 dim:2D
+      0xbf810000,              // s_endpgm
+  };
+  TranslateInput in;
+  in.code = code;
+  in.stage = HwStage::Cs;
+  in.vgprs = 12;
+  in.cs_rsrc2 = (20u << 1) | (1u << 7);
+  in.cs_threads[0] = 64;
+  const Translation t = translate(in, Binding::Test);
+  CHECK(t.ok);
+  if (!t.ok) {
+    std::printf("    not translated: %s\n", t.failure.c_str());
+    return;
+  }
+  CHECK(t.hlsl.find("am_atomic64_2d(im") != std::string::npos && t.hlsl.find("7u, am_u64(v[3], v[4])") != std::string::npos);
+  std::string why;
+  if (!am::host::dxc_available(&why)) {
+    std::printf("    skipped compile: %s\n", why.c_str());
+    return;
+  }
+  const am::host::CompileResult cp = am::host::compile_hlsl(t.hlsl, t.entry, t.profile);
+  CHECK(cp.ok);
+  if (!cp.ok) std::printf("    DXC: %s\n", cp.messages.substr(0, 1500).c_str());
+}
+
 // A mesh program with more lanes (128) than vertices and primitives (64): lanes past the counts
 // export nothing, and a primitive naming a vertex no lane writes (past 64) is culled, as the host
 // would otherwise read a vertex nothing set (the world's meshes faulted the GPU so). Compiled by DXC.

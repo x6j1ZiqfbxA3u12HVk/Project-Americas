@@ -130,6 +130,7 @@ struct Ctx {
   // shader reads an output the mesh program never writes.
   std::vector<uint8_t> mesh_written;
   bool uses_lod = false;     // image_get_lod: the level-of-detail helpers
+  bool uses_atomic64 = false;  // 64-bit image atomics (DMASK 3; 15 for cmpswap): their helpers
   bool uses_typed = false;   // typed buffer loads: kTypedHelpers (only then, so other programs' source stays the same)
   // The V#s (first SGPR) buffer_load_format reads: their base, range and format parameters are
   // computed where the V# is written (am_tb<r>), not again at every load (a giant program has
@@ -692,6 +693,20 @@ bool image(Ctx& c, const ImgOp& op) {
     }
     case ImgKind::Atomic: {
       if (dim != 0 && dim != 1 && dim != 2 && dim != 5) return c.fail(name + " (dimension)");
+      // DMASK 3 (15 for cmpswap): a 64-bit atomic on two-dword texels (32_32 formats: the world's
+      // visibility buffer takes the max of depth and id together). Done as one 64-bit atomic on
+      // the texture's R32G32_UINT view; as a 32-bit one it took the low dword alone, and AMD's
+      // hardware faulted on 32-bit atomics through that 64-bit view.
+      if (dmask == 3 || (op.atomic == 1 && dmask == 15)) {
+        c.uses_atomic64 = true;
+        const bool cmpx = op.atomic == 1;
+        c.touch_v(vd + (cmpx ? 3 : 1));
+        const std::string x = "am_u64(v[" + num(vd) + "], v[" + num(vd + 1) + "])";
+        const std::string cmpv = cmpx ? "am_u64(v[" + num(vd + 2) + "], v[" + num(vd + 3) + "])" : "uint64_t(0)";
+        c.line("  if (AM_ACT) { uint64_t o = am_atomic64_" + suffix + "(im, " + ico + ", " + num(op.atomic) + "u, " + x + ", " + cmpv + ");" +
+               (c.f(Field::GLC) ? " v[" + num(vd) + "] = uint(o); v[" + num(vd + 1) + "] = uint(o >> 32);" : "") + " }");
+        break;
+      }
       c.touch_v(vd + (op.atomic == 1 ? 1 : 0));
       const std::string cmpv = op.atomic == 1 ? "v[" + num(vd + 1) + "]" : "0u";
       c.line("  if (AM_ACT) { uint o = am_atomic_" + suffix + "(im, " + ico + ", " + num(op.atomic) + "u, v[" + num(vd) + "], " +
@@ -2957,6 +2972,37 @@ uint am_atomic_3d(AmImage im, int4 c, uint op, uint x, uint cmp) {
 }
 )";
 
+// 64-bit image atomics (am_atomic's numbering; the texture's R32G32_UINT view): the value before.
+const char* kAtomic64Helpers = R"(
+#define AM_IMG_ATOMIC64(r) \
+  if (op == 0u) InterlockedExchange(r, x, o); else if (op == 1u) InterlockedCompareExchange(r, cmp, x, o); \
+  else if (op == 2u) InterlockedAdd(r, x, o); else if (op == 3u) InterlockedAdd(r, uint64_t(0) - x, o); \
+  else if (op == 5u) InterlockedMin(r, x, o); else if (op == 7u) InterlockedMax(r, x, o); \
+  else if (op == 8u) InterlockedAnd(r, x, o); else if (op == 9u) InterlockedOr(r, x, o); else InterlockedXor(r, x, o);
+#define AM_IMG_ATOMIC64_S(r) { int64_t so = 0; if (op == 4u) InterlockedMin(r, int64_t(x), so); else InterlockedMax(r, int64_t(x), so); o = uint64_t(so); }
+#define AM_ATOMIC64_BODY(T, at) \
+  if (op == 4u || op == 6u) { T<int64_t> t = ResourceDescriptorHeap[im.uav]; AM_IMG_ATOMIC64_S(t[at]) } \
+  else { T<uint64_t> t = ResourceDescriptorHeap[im.uav]; AM_IMG_ATOMIC64(t[at]) }
+uint64_t am_atomic64_1d(AmImage im, int4 c, uint op, uint64_t x, uint64_t cmp) {
+  uint64_t o = 0;
+  if ((im.flags & (AM_VALID | 8u)) != (AM_VALID | 8u)) return o;
+  if (AM_ARR(im)) { AM_ATOMIC64_BODY(RWTexture1DArray, uint2(c.xy)) } else { AM_ATOMIC64_BODY(RWTexture1D, uint(c.x)) }
+  return o;
+}
+uint64_t am_atomic64_2d(AmImage im, int4 c, uint op, uint64_t x, uint64_t cmp) {
+  uint64_t o = 0;
+  if ((im.flags & (AM_VALID | 8u)) != (AM_VALID | 8u)) return o;
+  if (AM_ARR(im)) { AM_ATOMIC64_BODY(RWTexture2DArray, uint3(c.xyz)) } else { AM_ATOMIC64_BODY(RWTexture2D, uint2(c.xy)) }
+  return o;
+}
+uint64_t am_atomic64_3d(AmImage im, int4 c, uint op, uint64_t x, uint64_t cmp) {
+  uint64_t o = 0;
+  if ((im.flags & (AM_VALID | 8u)) != (AM_VALID | 8u)) return o;
+  AM_ATOMIC64_BODY(RWTexture3D, uint3(c.xyz))
+  return o;
+}
+)";
+
 const char* kBufferHelpers = R"(
 // A V#: base address (48 bits), stride (14 bits), records; returns the address and how many
 // bytes from it are in bounds (raw buffers: stride 0 counts bytes).
@@ -4087,6 +4133,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
     h += kImageHelpers;
     if (c.uses_lod) h += kLodHelpers;
     h += kImageHelpers2;
+    if (c.uses_atomic64) h += kAtomic64Helpers;
   }
   h += "\nstruct AmIn {\n";
   if (!vs) h += "  float4 am_pos : SV_Position;\n";
@@ -5005,6 +5052,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
     h += kImageHelpers;
     if (c.uses_lod) h += kLodHelpers;
     h += kImageHelpers2;
+    if (c.uses_atomic64) h += kAtomic64Helpers;
   }
   h += lane_macros(c.wave64, c.lane);
   if (c.uses_lds || in.lds_bytes) h += "groupshared uint am_lds[" + num(std::max<uint32_t>(in.lds_bytes / 4, 1)) + "];\n";
