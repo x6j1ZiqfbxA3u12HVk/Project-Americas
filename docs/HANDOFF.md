@@ -285,11 +285,21 @@ proposal unless marked done here. Strike items off here as they land.
     flow idiom sends them to the masks form; (B) 27 stale linked pixel variants (`<ps>~<ms>.dxil`,
     still with `isHelperLane`) the service never rechecks; (C) lanes-form pixel `43f3`,
     unfinished. 18 of the 23 entries in `compiler-crashes.txt` name DXIL that no longer exists.
-  - Proposed, not made: resolve those conflicts by the reader's kind (translate.cpp `mask_step` /
-    `mask_kinds`, up to 1,213 programs recompiled: ask first, rule 7); the service rechecks linked
-    variants (translate_cmd.cpp); then remove `6f86/9299`, `c031/9299` from `prebuild-skip.txt`.
-  - Still to do: the vertex-pipeline sweep (`8789/7e86`, `8fde80d5…`), compute `a2fc80d5…`, the
-    27 linked variants in their pipelines, a prototype of the fix with its `pairtest.py`. Its
+  - **Done (ce1b87f, 2026-12-01 evening):** A: a conflict read as a number, not written in its
+    block, is a number from the block's start (`mask_step` names the registers, `mask_kinds`
+    forces them); masks-form programs 1,213 -> 429 (PS 626 -> 59), all 11 pixel programs now
+    lanes. B: `americas --compile` re-translates every program and every linked one and compiles
+    what changed (76 of 92 linked were stale); the service's stale scan includes linked ones.
+  - **Still crashing after both (live compile 1201-2150):** `c031/9299~c031` and `c031/e087~c031`
+    (and with them 0324/9202~, 40d2/1060~, 7773/78ce~, 9bb8/dc47~ so far): AMD's compiler takes an
+    access violation in amdxc64 (reproduced: `AM_PIPELINE_MS`/`AM_PIPELINE_PS` +
+    `AMERICAS_D3D12_DEBUG=1`, `am_tests d3d12x_mesh_pipeline_from_files`), with the pixel program
+    now in the lanes form: the research's cause C family (uniform early `return` / spin-guard
+    returns inside nested structured loops). These were the research's "8 refused" too: they are
+    crashes, caught by `guarded_make`. Next: bisect `9299~c031` with `pairtest.py` (needs the
+    linked HLSL: `am-shaders translate` does not take a `<ps>~<ms>` name yet; add that), then
+    try spin guards as a flag + `break` to one exit instead of `return`.
+  - Still to do: the vertex-pipeline sweep (`8789/7e86`, `8fde80d5…`), compute `a2fc80d5…`. Its
     scripts (`pairtest.py`, `rgatest.py`, `sweep.py`, ...) and repros are kept in
     `C:\Project Americas\research\amd-crashes\` (not in the repository: the repros come from
     the game's shaders).
@@ -299,7 +309,18 @@ proposal unless marked done here. Strike items off here as they land.
 buffered until the end. Bulk Python scans of the bundles: a process pool over all cores (75 s for
 568k files).
 
-**Shader service:** stopped (start it when not testing: ~7,700 stale programs and 8 large ones).
+**Compiling (2026-12-01 evening, commits 77b9f24..8c7d174):** `scripts\prebuild.ps1` runs
+`americas --compile` (supervised worker; dashboard: done / new / built before / failed per kind,
+every failure with its reason in `logs\compile-failures.txt`). Shaders, compute, graphics and mesh
+pipelines run together (core/compile_state): a pipeline is built as soon as its programs are
+compiled, in the order runs asked for things (`cache\d3d12\requests.txt`, written by runs from now
+on), one slot pool for DXC and the driver. `prebuild-skip.txt` entries carry a time and are retried
+once their programs change. AMD's compiler can also **hang** on a pipeline (seen 12+ minutes on
+three old-DXIL ones): the supervisor does not catch hangs yet. Old compiles no program refers to
+were deleted from `dxil\by-source` (35,667 files, 5.9 GiB; the user's request). AMD's own
+`%LOCALAPPDATA%\AMD\DxcCache` (5.9 GB) is the driver's; left alone.
+
+**Shader service:** stopped. `americas --compile` now also refreshes stale programs.
 
 **Installed diagnostic variants:** none (all restored; originals of probed programs are
 backed up only in the session scratchpad).
