@@ -216,7 +216,11 @@ missing would give exactly this. The "made in all" figures in the memory line ar
    `2b5625a5f4840473`, `ecf4a7c829a0fc77`); speed. **The user flags mesh program `c03180d5a211ff03`**
    (pixel programs `e08780d56869ff03` and `929980d5e939ff03`): "not made (AMD's compiler crashed on
    it in a prebuild; its draws are skipped)", used several times a frame: likely visible geometry
-   missing. Find why AMD's compiler crashes on it (RGA on its DXIL) and fix the translation.
+   missing. Lead: translate.cpp's `initial_exec` comment says c031/9299 crashed on
+   `IsHelperLane` next to `WaveReadLaneAt` and builds in the coverage form; today's c031 HLSL has
+   no IsHelperLane (lanes form, 356 KiB, 5 WaveReadLaneAt, 2 am_first_on). A crashed pipeline is
+   listed in `cache\d3d12\compiler-crashes.txt` (by hash) and never retried, so its entry is
+   likely stale: retry these pipelines (remove their entries or prebuild them again) before RGA.
 6. Hardware note: masks-form pixel programs need shader model 6.7 (the device check asks for 6.6).
 
 **Tools:** the world frame is now described and dumped in full (no length limit; every target):
