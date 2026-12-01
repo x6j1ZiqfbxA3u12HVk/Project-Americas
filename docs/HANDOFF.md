@@ -201,8 +201,11 @@ missing would give exactly this. The "made in all" figures in the memory line ar
    tracker as private data; D3D12 releases it with the resource). It covers what goes through
    `count_host_memory` (textures, targets, target copies, the bindings' buffers). Still to add:
    the resources made in `gpu_memory.cpp` (windows, lazy-pool copies), `device.cpp`, `list.cpp`.
-   Run once to the world and read `alive:` against DXGI's GPU local / shared figures; then free
-   what should not stay (the console has 13.5 GB unified; we hold ~20 GiB in video + shared).
+   **Run 1201-0436 (`vram-live`, step 30):** GPU local 14.2 of 14.6 GiB, shared 6.1; counted
+   alive only ~6.5 GiB (targets 1,189 = 4.0 GiB, textures 3,301 = 1.8 GiB, buffers 456 MiB,
+   target copies 218 MiB). So **~8 GiB of video memory is in uncounted resources**
+   (gpu_memory.cpp's windows and lazy-pool copies first, then device.cpp, list.cpp): count those
+   next, then free what should not stay; textures are being dropped to make room for them.
 2. Then check the lighting pass's inputs: which textures its programs read that were not made
    (the bindings log "not made now"); with them present the HDR target should light up.
 3. The spiky meshes (vertex positions in some mesh programs).
