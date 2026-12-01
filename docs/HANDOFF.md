@@ -185,7 +185,7 @@ characters, street, buildings and a crane; shadow depth maps full), but **the sc
   fault; Windows watchdog dump). Fixed; it was the only program with a 32-bit cmpswap (old DXIL
   in `cache\shaders\bench\cmpswap32-before`). Test `translate_image_atomic_cmpswap_widths`.
 
-**The black screen (run 1201-0413, `logsun-1201-0413-full-frame-dump.txt`, 86 targets dumped):**
+**The black screen (run 1201-0413, `logs\run-1201-0413-full-frame-dump.txt`, 86 targets dumped):**
 the world frame's G-buffer is full (list 28: 9.4M pixels; targets 07/09 hold the scene) and the
 shadow maps are full, but the HDR lighting target (2560x1440 f10 `#3c58`, target 45) is all black,
 and so is everything after it (tone-mapped f24 targets ~0.4% lit, the 3840x2160 outputs black).
