@@ -126,6 +126,21 @@ struct GpuMemory {
   // AMERICAS_LAZY_COPY_MB sets a ceiling of their own if one is ever wanted (unset: none).
   static constexpr uint64_t kLazyReserve = uint64_t{512} << 20;
   uint64_t lazy_bytes = 0;
+  // Room in the GPU's shared (system) memory for a copy the card's own memory has no room for:
+  // DXGI's shared budget, less the same reserve. A chunk the GPU maps must read what the title
+  // wrote: refused, it read zeros, and a shader looping until a count it read (the world's
+  // shadow cascades) never ended: the GPU timed out at the world's start in every run.
+  uint64_t lazy_system_bytes = 0;
+  bool lazy_system_room(uint64_t bytes) {
+    present::HostGpu* gpu = present::host_gpu();
+    ComPtr<IDXGIAdapter3> a3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO shared{};
+    if (!gpu || !gpu->adapter || FAILED(gpu->adapter.As(&a3)) ||
+        FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared)) || !shared.Budget) {
+      return false;
+    }
+    return shared.CurrentUsage + kLazyReserve + bytes <= shared.Budget;
+  }
   bool lazy_room(uint64_t bytes, uint64_t* free_bytes) {
     static const uint64_t ceiling = [] {
       char text[24] = {};
@@ -163,10 +178,12 @@ struct GpuMemory {
     c.pages = std::min(kLazyChunkPages, lazy_pages - first);
     const uint64_t bytes = c.pages * kPage, offset = first * kPage;
     uint64_t free_bytes = 0;
-    if (!lazy_room(bytes, &free_bytes)) {
+    const bool in_video = lazy_room(bytes, &free_bytes);
+    const bool in_system = !in_video && lazy_system_room(bytes);
+    if (!in_video && !in_system) {
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
-        logf("gpu memory: lazy pool chunk %llu has no video memory copy: the card has %s free (copies so far %s)",
+        logf("gpu memory: lazy pool chunk %llu has no copy: the card has %s free, its shared memory no room either (copies so far %s)",
              static_cast<unsigned long long>(chunk), format_bytes(free_bytes).c_str(), format_bytes(lazy_bytes).c_str());
       }
       c.retry_at = GetTickCount64() + 1000;  // asked again in a second: there may be room then
@@ -174,8 +191,14 @@ struct GpuMemory {
     }
     c.mirror = static_cast<const uint8_t*>(
         MapViewOfFile(lazy_section, FILE_MAP_READ, static_cast<DWORD>(offset >> 32), static_cast<DWORD>(offset), bytes));
+    // In the card's memory, or (no room there) in system memory the GPU reads over the bus.
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (in_system) {
+      hp.Type = D3D12_HEAP_TYPE_CUSTOM;
+      hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+      hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    }
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     if (!c.mirror || FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
@@ -186,8 +209,8 @@ struct GpuMemory {
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu memory: no video memory copy of lazy pool chunk %llu", static_cast<unsigned long long>(chunk));
       return c.window;
     }
-    c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk)).c_str());
-    lazy_bytes += bytes;
+    c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk) + (in_system ? " (system memory)" : "")).c_str());
+    (in_system ? lazy_system_bytes : lazy_bytes) += bytes;
     Window w;
     w.base = reinterpret_cast<uint64_t>(c.mirror);  // not a title address
     w.size = bytes;
@@ -198,8 +221,8 @@ struct GpuMemory {
     for (uint64_t k = 0; k < c.pages; ++k) mark_lazy(c, chunk, k);
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 256) {
-      logf("gpu memory: window %u over lazy pool chunk %llu, in video memory (%llu chunks): GPU 0x%llx, view 0x%llx", c.window,
-           static_cast<unsigned long long>(chunk), static_cast<unsigned long long>(lazy_chunks.size()),
+      logf("gpu memory: window %u over lazy pool chunk %llu, in %s memory (%llu chunks): GPU 0x%llx, view 0x%llx", c.window,
+           static_cast<unsigned long long>(chunk), in_system ? "system" : "video", static_cast<unsigned long long>(lazy_chunks.size()),
            static_cast<unsigned long long>(c.vram->GetGPUVirtualAddress()), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.mirror)));
     }
     return c.window;

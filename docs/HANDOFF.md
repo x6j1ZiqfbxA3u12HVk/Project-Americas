@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~01:45.*
+*As of 2026-12-01 ~02:10.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world and starts the intro;
 2D and the intro video draw. The 3D world has never drawn: the GPU hangs at the world's start
@@ -162,6 +162,8 @@ never name in what we produce, never run its executables.
 * Cleanup (~12.9 GB) of old translator versions, old DXIL, sources and archives (see PLAN).
 * DRED names every Dispatch, ExecuteIndirect and DispatchMesh in its report, by the recording's
   debug name (`am list N`; DRED gives a reset list's address as 0 and kept no marker texts here).
+* Lazy pool chunks the card's memory has no room for get their copy in system memory the GPU
+  reads over the bus (a custom heap, sized by DXGI's shared budget) instead of reading zeros.
 * Host textures are checked against the video memory budget DXGI reports before each is made
   (one that does not fit waits; the oldest go). Bursts went 1 GiB over the budget at the world's
   start before.
@@ -177,18 +179,21 @@ never name in what we produce, never run its executables.
   program `24ea…` (skipped in run 0133, still hung); 41b8 alone (skipped in run 0052, the GPU hung
   later anyway, `0x887a0007`). With GPU-based validation on 41b8's lists (run 0059, debug layer on)
   there was no hang and no validation error, but the run was far slower.
-* Checked and not a cause: texture view dimensions. Textures from title memory are bound only
-  as 2D (1D, 3D, cube and array T#s are never in the table: their reads give zeros), and the GPU's
-  own 3D and cube textures get views of their kind (`add_texture`); a 1D read such as 41b8's
-  misses. (An earlier session's cube-through-2D-view page fault was this kind of bug, fixed.)
+* Checked and not a cause: texture view dimensions (title-memory textures are bound only as
+  2D; the GPU's own 3D and cube textures get views of their kind); zeros from lazy chunks
+  without a copy (run 0155 had none, still hung); 41b8's mesh program's image reads (a variant
+  with them off, run 0146, still hung there); the wave size (AMD's compiler runs these mesh
+  programs wave64: RGA's ISA, `s_and_saveexec_b64`, `exec_hi`; `[WaveSize]` is not allowed on
+  mesh shaders). With 41b8's pixel program's images off (run 0158) the GPU hung earlier, at a
+  barrier after another mesh pipeline, `29755f6e3c773fcc`, and a dispatch of `178680d5…`.
+* So the hang moves between mesh pipelines and draws (earlier draws of 41b8 in the same list
+  finish); DRED's arrow is only the first unfinished operation, later ones may be running.
 
 **Next steps, in order:**
-1. Find which access of 41b8's mesh program (`f40880d5…`) faults: a diagnostic variant of it
-   (rule 7) that records its buffer windows, view and sampler indices and image flags to the debug
-   buffer (`AMERICAS_DEBUG_BUFFER=1`) before each access, or bypasses one kind of access at a time
-   (images, typed buffer loads, raw loads) to bisect; one run each, while the user is away.
-2. Read an `AMD_WATCHDOG` live dump (`C:\Windows\LiveKernelReports\AMD_WATCHDOG`) for the hung
-   engine's state if cdb's `!analyze` gives more than the engine timeout.
+1. Capture the hang with AMD's Radeon GPU Detective (RGD, GPUOpen; with the Radeon Developer
+   Panel's crash analysis on): its report names the shader, wave and instruction in flight at the
+   timeout or fault, which DRED cannot. Log the download in PLAN's local tools.
+2. Then fix that instruction's translation (rule 3: SDK docs, then the reference).
 3. Mesh dispatches over 65,535 groups: split into several dispatches with a group offset (we skip
    them now; the console runs them, SDK docs).
 4. As before: the reference's GPU write-back for the lazy copies; the masks-form programs AMD's
