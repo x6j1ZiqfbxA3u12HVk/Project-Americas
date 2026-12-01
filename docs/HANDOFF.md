@@ -208,13 +208,18 @@ never name in what we produce, never run its executables.
   down) and the null view; every slot between held whatever the memory held. A program that
   reaches an unwritten slot gets a garbage descriptor: loads at addresses no resource ever had,
   as in every run's fault. All slots now start as the null view (gpu_memory.cpp `start`).
+* **Run 1201-0223 (`logs\run-1201-0223-null-heap.txt`) with that: still lost, same place** (DRED:
+  DispatchMesh of mesh pipeline `b78ad45280868cde`, 8 groups; page fault at `0x52856a405000`,
+  again an address no resource has). So unwritten heap slots were not the cause (the change
+  stays: it is correct initialisation).
 
 **Next steps, in order:**
-0. Run the world (`scripts\run-game.ps1 -Name null-heap`; the GPU hang freezes the display for
-   seconds, so only with the user away or agreeing). If the hang is gone, find which program
-   reached an unwritten slot (it now reads zeros: wrong, not fatal) with `AMERICAS_SLOT_CHECK=1`
-   and the debug buffer. If it still hangs, step 1.
-1. Re-parse with registers (done, see above; for a new capture): `rgd.exe --parse logsgd\world-start.rgd -o <txt> --raw-gpr-data -e
+1. The fault addresses are random and far above every resource: look for 64-bit addresses built
+   in the mesh programs from title data and used without going through the page table (root
+   views in the mesh root signature have no bounds check: the binding table u0 / any root UAV
+   indexed by a title value), and at descriptors the CPU rewrites while the GPU may still read
+   them (texture view slots reused by `allocate_view` while earlier work is in flight).
+   Re-parse with registers (done for the 0207 capture, see above; for a new capture): `rgd.exe --parse logsgd\world-start.rgd -o <txt> --raw-gpr-data -e
    --all-disassembly --all-resources` (slow, ~minutes): the faulting waves' s[40:51] give the
    descriptor's base and which slot. Then find what freed or replaced that window's buffer
    (windows in gpu_memory.cpp; lazy chunk copies; windows over title allocations, e.g.
