@@ -46,6 +46,11 @@ std::string pipeline_cache_counts();
 std::set<std::string> skip_list(const std::filesystem::path& cache);
 void add_to_skip_list(const std::filesystem::path& cache, const std::string& name);
 
+// Called after a crash of the driver's compiler was caught (and the pipeline listed in
+// compiler-crashes.txt): the driver may hold locks from the crashed thread, so a compile's worker
+// ends there and the supervisor starts a new one.
+void set_after_compiler_crash(void (*after)());
+
 // What the last cached_*_pipeline call on this thread did: for the compile's progress view.
 enum class PipelineOutcome { kNone, kBuiltBefore, kCompiled, kOnCrashList, kCrashed, kFailed };
 struct PipelineResult {

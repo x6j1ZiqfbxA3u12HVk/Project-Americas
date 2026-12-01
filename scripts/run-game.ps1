@@ -14,7 +14,10 @@ param(
   [switch]$NoDred                               # DRED off (it is on by default: a lost device names its work)
 )
 $ErrorActionPreference = 'Stop'
-if (Get-Process americas -ErrorAction SilentlyContinue) {
+# One game run at a time; a compile (americas --compile, scripts\prebuild.ps1) may run beside it
+# (they then share the CPU, and the run is slower).
+$games = @(Get-CimInstance Win32_Process -Filter "Name='americas.exe'" | Where-Object { $_.CommandLine -notlike '*--compile*' })
+if ($games.Count) {
   throw 'a game run is still going: end it first (Stop-Process -Name americas); one run at a time'
 }
 $root = 'C:\Project Americas'

@@ -1952,7 +1952,16 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
       const std::string name = recipe_name(r);
       if (only_listed && !only.count(name)) return true;
       const core::Progress::Kind kind = r.mesh ? core::Progress::kMesh : core::Progress::kGraphics;
-      for (const std::string* program : {&r.vs, &r.ps, &r.ms}) {
+      // A mesh recipe with the plain pixel program while a linked one (inputs laid out as the
+      // mesh program writes its packed outputs) exists: recorded before runs linked them. Runs
+      // make it with the linked one now, so the compile does too (the plain one is refused by
+      // D3D12: E_INVALIDARG, the signatures do not match).
+      std::string ps_name = r.ps;
+      if (r.mesh && !r.ps.empty() && r.ps.find('~') == std::string::npos) {
+        std::error_code ec;
+        if (std::filesystem::exists(dir / (r.ps + "~" + r.ms + ".dxil"), ec)) ps_name = r.ps + "~" + r.ms;
+      }
+      for (const std::string* program : std::initializer_list<const std::string*>{&r.vs, &ps_name, &r.ms}) {
         if (program->empty()) continue;
         std::string why;
         const core::ProgramState state = core::program_state(*program, &why);
@@ -1970,7 +1979,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         return true;
       }
       const std::vector<uint8_t> vs = r.vs.empty() ? std::vector<uint8_t>{} : read(r.vs);
-      const std::vector<uint8_t> ps = r.ps.empty() ? std::vector<uint8_t>{} : read(r.ps);
+      const std::vector<uint8_t> ps = ps_name.empty() ? std::vector<uint8_t>{} : read(ps_name);
       const std::vector<uint8_t> ms = r.ms.empty() ? std::vector<uint8_t>{} : read(r.ms);
       if ((!r.vs.empty() && vs.empty()) || (!r.ps.empty() && ps.empty()) || (!r.ms.empty() && ms.empty())) {
         ++waiting;  // a program that did not translate or compile: none to build with

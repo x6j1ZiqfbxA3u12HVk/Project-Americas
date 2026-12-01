@@ -32,6 +32,17 @@ constexpr const char* kOneEnv = "AMERICAS_COMPILE_ONE";
 
 void log_sink(const std::string& line) { log_line(line); }
 
+// The worker's exit code after a caught crash of the driver's compiler: start a new worker.
+constexpr DWORD kRestart = 4;
+fs::path g_failures_file;
+void after_compiler_crash() {
+  d3d12x::save_pipeline_cache();
+  if (!g_failures_file.empty()) core::Progress::get().write_failures(g_failures_file);
+  logf("compile: the driver's compiler crashed (the pipeline is on compiler-crashes.txt): this worker ends, a new one goes on");
+  std::fflush(stdout);
+  TerminateProcess(GetCurrentProcess(), kRestart);
+}
+
 std::string env(const char* name) {
   char text[2048] = {};
   const DWORD n = GetEnvironmentVariableA(name, text, sizeof text);
@@ -72,6 +83,8 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
 
   logf("compile: %s", mode.c_str());
   const fs::path failures_file = logs / "compile-failures.txt";
+  g_failures_file = failures_file;
+  d3d12x::set_after_compiler_crash(&after_compiler_crash);
   progress.set_activity("starting");
   // The order the game asked for things, across kinds (requests.txt): pipelines in that order,
   // and each program at the place of the first pipeline that uses it.
@@ -171,7 +184,7 @@ void add_to_skip_list(const fs::path& cache, const std::string& item) {
 
 // Runs the worker (this executable, the same arguments) and waits; true when it finished. Its
 // private memory past the PC's physical memory ends it (`killed`).
-bool run_worker(const std::string& one, bool& killed) {
+bool run_worker(const std::string& one, bool& killed, DWORD* exit_code = nullptr) {
   killed = false;
   wchar_t exe[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -200,6 +213,7 @@ bool run_worker(const std::string& one, bool& killed) {
   DWORD code = 1;
   GetExitCodeProcess(pi.hProcess, &code);
   CloseHandle(pi.hProcess);
+  if (exit_code) *exit_code = code;
   return !killed && (code == 0 || (!one.empty() && code == 1));  // alone: a failed build is not a crash
 }
 
@@ -208,7 +222,13 @@ int supervise(const fs::path& cache, const fs::path& logs) {  // the worker gets
   const fs::path worker_log = logs / "compile.log";
   for (int round = 0; round < 1000; ++round) {
     bool killed = false;
-    if (run_worker("", killed)) return 0;
+    DWORD code = 0;
+    if (run_worker("", killed, &code)) return 0;
+    if (!killed && code == kRestart) {  // a caught compiler crash: the next worker goes on
+      std::printf("\ncompile: the driver's compiler crashed on a pipeline (now on compiler-crashes.txt); a new worker goes on\n");
+      logf("compile: a worker ended after a compiler crash; starting a new one");
+      continue;
+    }
     std::vector<std::string> suspects = unfinished(worker_log);
     std::printf("\ncompile: the worker %s; %zu items were being built\n", killed ? "used more memory than the PC has" : "crashed",
                 suspects.size());

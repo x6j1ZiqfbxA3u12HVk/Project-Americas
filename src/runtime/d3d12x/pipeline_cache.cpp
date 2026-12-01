@@ -218,14 +218,22 @@ bool compiler_crashed_on(const std::wstring& name) {
   return c.names.count(name) != 0;
 }
 
+std::atomic<void (*)()> g_after_crash{nullptr};
+
 void note_compiler_crash(const char* what, const std::wstring& name) {
   logf("gpu: the driver's compiler crashed on a %s pipeline (%s): not made, its draws skipped; not tried again", what,
        narrow(name).substr(0, 16).c_str());
-  if (name.empty()) return;
-  Crashes& c = crashes();
-  std::lock_guard g(c.lock);
-  if (!c.names.insert(name).second) return;
-  if (const fs::path f = compiler_crashes_file(); !f.empty()) std::wofstream(f, std::ios::app) << name << L"\n";
+  if (!name.empty()) {
+    Crashes& c = crashes();
+    std::lock_guard g(c.lock);
+    if (c.names.insert(name).second) {
+      if (const fs::path f = compiler_crashes_file(); !f.empty()) std::wofstream(f, std::ios::app) << name << L"\n";
+    }
+  }
+  // The crash is caught, but the driver's compiler may still hold its own locks from the thread
+  // that crashed: later compiles in this process then wait forever (seen: every pipeline after a
+  // crash hung at no CPU). A compile ends its worker here (the caller's handler) and starts anew.
+  if (void (*after)() = g_after_crash.load()) after();
 }
 
 template <typename Make>
@@ -459,6 +467,8 @@ ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELI
 }
 
 PipelineResult last_pipeline_result() { return t_last; }
+
+void set_after_compiler_crash(void (*after)()) { g_after_crash = after; }
 
 namespace {
 // The programs a skip-list name names: the first 16 hex digits of each.
