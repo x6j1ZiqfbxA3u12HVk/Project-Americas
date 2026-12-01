@@ -197,8 +197,24 @@ never name in what we produce, never run its executables.
   (a freed window buffer, or a slot holding something else). Pixel waves also faulted on
   image_load/image_atomic_max/image_sample_lz 3D in the same pipeline (PSO 0x6c58baf19d72db0).
 
+* **The register parse (`logs\rgd\world-start-full.txt`, 350 MB, done) shows every descriptor the
+  faulting waves hold is a valid window or texture** (bases 0x20d3c0000 the pool, 0x3e69c0000 the
+  2.1 GiB window, lazy chunks, a 3D R8 80x45x64 and a 2560x1440 R32G32 target), all inside
+  resources RGD lists; the odd-looking s[68:71] values are EXEC masks (register reuse). The
+  fault VA 0x6700bec000 lies ~16x above every resource the run ever had (highest end
+  0x6ed440000). So the faulting access used a descriptor no live wave still holds.
+* **Found and changed (2026-12-01 ~02:20, built, unit tests pass, not yet run in the game):** our
+  shader-visible heap (65,536 slots) wrote only slot 0, the windows (1 up), texture views (top
+  down) and the null view; every slot between held whatever the memory held. A program that
+  reaches an unwritten slot gets a garbage descriptor: loads at addresses no resource ever had,
+  as in every run's fault. All slots now start as the null view (gpu_memory.cpp `start`).
+
 **Next steps, in order:**
-1. Re-parse with registers: `rgd.exe --parse logsgd\world-start.rgd -o <txt> --raw-gpr-data -e
+0. Run the world (`scripts\run-game.ps1 -Name null-heap`; the GPU hang freezes the display for
+   seconds, so only with the user away or agreeing). If the hang is gone, find which program
+   reached an unwritten slot (it now reads zeros: wrong, not fatal) with `AMERICAS_SLOT_CHECK=1`
+   and the debug buffer. If it still hangs, step 1.
+1. Re-parse with registers (done, see above; for a new capture): `rgd.exe --parse logsgd\world-start.rgd -o <txt> --raw-gpr-data -e
    --all-disassembly --all-resources` (slow, ~minutes): the faulting waves' s[40:51] give the
    descriptor's base and which slot. Then find what freed or replaced that window's buffer
    (windows in gpu_memory.cpp; lazy chunk copies; windows over title allocations, e.g.

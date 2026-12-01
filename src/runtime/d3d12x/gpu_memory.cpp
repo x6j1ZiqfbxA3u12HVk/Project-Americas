@@ -311,9 +311,17 @@ struct GpuMemory {
       nv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
       nv.Buffer.NumElements = 1;
       nv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+      // Every slot starts as the null view, not only the top one: a shader-visible heap's slots
+      // hold whatever the memory held until written, and a translated program that reaches a
+      // slot no window or texture view was written to (between the windows, which grow from 1 up,
+      // and the texture views, from the top down) read a descriptor of garbage: its loads went
+      // to addresses no resource ever had (the world-start GPU page faults).
       D3D12_CPU_DESCRIPTOR_HANDLE at = heap->GetCPUDescriptorHandleForHeapStart();
-      at.ptr += SIZE_T{shader::kNullMemoryView} * step;
-      device->CreateUnorderedAccessView(nullptr, nullptr, &nv, at);
+      for (uint32_t k = 1; k < kHeapSize; ++k) {
+        D3D12_CPU_DESCRIPTOR_HANDLE slot = at;
+        slot.ptr += SIZE_T{k} * step;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &nv, slot);
+      }
     }
     set_live(0, true);
     set_live(shader::kNullMemoryView, true);
