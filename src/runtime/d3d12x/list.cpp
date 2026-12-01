@@ -1427,6 +1427,14 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   if (!pso || !rs) {
     ++g_draws_skipped;
     note_skip(!pso ? "draw: no host pipeline (not made yet, failed, or the compiler crashed on it)" : "draw: no root signature");
+    {
+      // Each pipeline whose draws are skipped, named once.
+      static std::mutex told_lock;
+      static std::set<std::string> told;
+      const std::string what = describe_pipeline(h.pipeline);
+      std::lock_guard g(told_lock);
+      if (told.size() < 128 && told.insert(what).second) logf("gpu: draws skipped, %s: %s", !pso ? "no host pipeline" : "no root signature", what.c_str());
+    }
     return;
   }
   if (!h.bound || h.mesh_bound) {

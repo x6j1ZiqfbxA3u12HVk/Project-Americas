@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~15:40 (the user asked for work through the night and day, across sessions).*
+*As of 2026-12-01 ~19:05 (the user asked for work through the night and day, across sessions).*
 
 **Where the game is:** boots, menus by script, the world loads and runs without losing the GPU
 (64-bit image atomics, helper lanes and 32-bit cmpswaps fixed earlier tonight; old DXIL of those
@@ -179,68 +179,58 @@ still missing** (HDR target mostly 0, a lit horizon strip and some magenta garba
   copies into depth memory, views made before a depth texture; the indirect trace names draws
   that drew).
 
-**The lighting, where it stands (runs 1201-1313..1526).** The world is lit in two ways per
-128x128 tile (20x12 tiles): (1) light raster passes, one per material class (`AMERICAS_WATCH_DRAW`
-shows the class in VS s10): 720 vertices x 1 instance when the class is on screen, 0 instances
-otherwise (the per-class records at a table like `0xde9677ed0`, 16 bytes a class); the shared VS
-`7c7580d5...` keeps a tile when its class bit is set in a 20x12 R32_UINT mask **and bit 0 of a
-20x12 R8_UINT mask is clear**; (2) **compute lighting** for the tiles whose R8 bit 0 is set:
-`2de780d5...` and `be0880d5...`, each an ExecuteIndirect dispatch.
-* Both masks are written correctly (dumped: class bits like `0x20000081`; the R8 mask is 1 in
-  every tile, 3 in some). So every world tile goes to the compute path.
-* **The compute lighting runs with 0 groups** (`AMERICAS_WATCH_INDIRECT=2de780d5+be0880d5`:
-  (0,1,1)): its group count (`26e680d5...`) reads tile count 0 from a 13-entry R32 buffer at
-  `0xDE702EEB0`, which nothing writes. Its appender `2dcd80d5...` (320x180) handles **class 6
-  only**: it goes on only for 16x16 tiles whose 160x90 class mask (`0x104EA90000`) has bit 6, and
-  no sampled tile has it (bisect probe: every wave leaves at its first test). So this count may be
-  right for the scene; `163680d5...` is the sibling for another class.
-* **Open question: who should light the world tiles.** The 20x12 R8 mask has bit 0 in every
-  tile, which keeps every light raster pass off them. A variant of the light VS ignoring that mask
-  made the passes draw world tiles, but the light target still lit only a horizon band (rows
-  ~470-569, run 1535), also with the depth test forced to "always". Next: find the writer of the
-  R8 mask (a 20x12 R8_UINT UAV at about `0x104EA50000`) and what its bit 0 means; and why the
-  light pixel shaders output 0 off the horizon band (their inputs: G-buffer, shadow maps, the
-  `s[11]` scale).
-* **Shadow maps (fixed, 2nd commit of the day):** the light shaders read the cascades and the
-  point-light cubes through title-built T#s. Three faults: several depth textures sit at one
-  address (768x768x6, 1024x1024x3, 2048x2048) and the lookup took whichever was placed last
-  (`gpu_texture_at_sized` now takes the T#'s size); a depth texture's T# was bound to its colour
-  twin, which only shaders write (the drawn shadow depth never reached it: reads now come from
-  the depth texture, writes still go to the twin, `read_depth_itself`); and a 2D view of an array
-  texture is invalid in D3D12 (array textures now get array views of slice 0). Not yet seen to
-  light the world (the frame dumped in run 1547 was a transition frame with an empty G-buffer).
-* Caveat: the final screenshots in these runs are the intro's credits over black; that sequence
-  may be black by design for a while. Judge the lighting by the light target (f10) and the
-  tone-mapped f24 targets of a frame whose G-buffer is filled, not by the screenshot alone.
-* Fixed on the way (this commit): a title-built T# of a GPU-written texture in its own format and
-  size binds that texture (it was made from stale title memory); GPU-written colour 2D textures
-  are created **castable** to every format of their texel size (relaxed format casting,
-  `CreateCommittedResource3`), so views in another format (R9G9B9E5 over the lighting's R32_UINT)
-  read the texture itself instead of a copy that only refreshed after draws (never after compute
-  writes). Arrays and 3D textures are left as before (castable ones gave the debug layer
-  "ViewDimension incompatible" errors).
-* Ray tracing stays a stand-in (every ray misses), so it does not darken the world.
+**The lighting, where it stands (runs 1201-1752..1847).**
+* **Fixed this evening:** a T# the title builds for a GPU-written texture before the GPU's first
+  write to it now makes and binds that texture (it was made from title memory and kept: the
+  lighting's R9G9B9E5 views of its R32_UINT results read zeros at every size); 1D GPU textures are
+  2D textures of one row on the host (shaders use 2D T#s; the 4096x1 and 16x1 tables read zeros).
+  After both, no texture is made from title memory over a GPU texture any more (log line
+  "a texture from title memory over GPU texture" is the check), the light target went from ~10% to
+  ~42% non-black and its peaks from 0.007 to ~1.0, and the tone-mapped 2560x1440 targets show
+  depth/fog structure instead of a flat grey.
+* **What the light passes do (settled with probes):** per material class two pipelines
+  (variant 1 and 2) draw all 240 tiles; the VS keeps a tile when its class bit is set in the
+  20x12 R32_UINT mask and the R8 mask's bit `(s23 >> 4) & 31` is clear. The R8 mask is 1 in every
+  tile and 3 in some: variant 2 lights those tiles (variant-2 PS probes ran on world pixels with
+  the right class depth). So the passes and masks work. The compute light passes
+  (`2de780d5...`, `be0880d5...`) get 0 groups because no tile has class 6 in this scene.
+* **Open: the world is still very dark.** The variant-2 light PS of class 7 output exactly 0 on
+  sampled top-of-screen pixels, where its 8 G-buffer/depth loads all read 0 (sky?); a sample at
+  (960,760) also read 0 from every G-buffer texture and depth 0 while the class plane said 7
+  there. Those samples were taken BEFORE the two fixes above; redo them now. Its scale `s[11]`
+  (first dwords of a buffer at table+672) is 1.0, not the cause.
+* **The final 4K image:** the title's last passes upscale the tone-mapped 2560x1440 R10G10B10A2
+  target to 3840x2160 (`5c2f80d5...`, full screen) and composite the UI (`b2e880d5...`, the
+  credits box only). The upscale runs but its five samples of its input T# (2560x1440 format 50,
+  mode 27, bound to the GPU's own texture: `AMERICAS_WATCH_TSHARP=2560x1440f24`) read 0, so
+  the 4K image is black behind the UI. Next: which R10G10B10A2 target the tone mapping writes vs
+  which one the upscale reads (frame list + `AMERICAS_WATCH_TSHARP`), in one run. A bypass that
+  showed the last R10G10B10A2 target drawn instead showed a bloom buffer (removed).
+* **The user's direction (2026-12-01 evening):** short runs only; stop a run as soon as the
+  screenshots answer the question.
+* Shadow maps, castable textures, depth T#s: as in the commits of the day (see git log).
 
-**New diagnostics:** `AMERICAS_WATCH_WRITES=<hex>` (with `AMERICAS_DEBUG_BUFFER=1`): after every
-GPU command the 64 bytes there are copied into the debug buffer; the commands after which they
-changed are logged (0: the first watched ExecuteIndirect's arguments). `AMERICAS_WATCH_INDIRECT=
-<text>+<text>` (with `AMERICAS_INDIRECT_TRACE=1`): every ExecuteIndirect of those pipelines with
-its first record. `AMERICAS_WATCH_DRAW` also logs the watched ExecuteIndirects' argument
-addresses. `AMERICAS_DUMP_TARGETS` also dumps every UAV texture of up to 512 texels with its raw
-values. Probe variants this session were written with `am_atomic(2u, 0xFF00003FFFC0, 1u, 0u)` as a
-slot counter (each invocation its own debug slot): see the scratchpad scripts' pattern.
+**New diagnostics this evening:** `AMERICAS_WATCH_TEXTURE=<hex | WxHfF>` (with the debug
+buffer): a GPU texture's first texels after every command; changes are told per list, but lists
+run in parts that interleave, so the named command is only a hint. `AMERICAS_WATCH_TSHARP=WxHfF`:
+how T#s of that size and format are bound. Skipped draws name their pipeline once
+("draws skipped"). Script captures of 10-bit images are saved too. Probe pattern: a slot counter
+`am_atomic(2u, 0xFF00003FFFC0, 1u, 0u)` and a position filter; scripts in the session scratchpad.
 
 **Next steps, in order:**
-1. **Who lights the world tiles** (the open question just above): the R8 mask's writer and the
-   light pixel shaders' zero output off the horizon band, on a frame whose G-buffer is filled.
-2. The main depth (format 19, flags 0x1800006) also gets a UAV (view format 41, R32_FLOAT): a
+1. **The upscale's input:** match the tone-mapping's R10G10B10A2 target with the upscale's T#
+   (one short run), then fix what differs.
+2. **The dark world:** redo the light PS input probe (G-buffer loads at world pixels) now that
+   GPU textures read first are bound; if the G-buffer still reads 0, log those T#s' bindings
+   (`AMERICAS_WATCH_TSHARP` with their size and format).
+3. The main depth (format 19, flags 0x1800006) also gets a UAV (view format 41, R32_FLOAT): a
    compute writes its depth plane. Not twinned yet; needs "written since" tracking.
-3. The magenta garbage at the bottom of the HDR target, the spiky meshes.
-4. Mesh program `c03180d5a211ff03` "not made", mesh dispatches over 65,535 groups, the lazy
+4. The magenta garbage at the bottom of the HDR target, the spiky meshes.
+5. Mesh program `c03180d5a211ff03` "not made", mesh dispatches over 65,535 groups, the lazy
    copies' GPU write-back, speed (see the research).
-5. **The lanes form's pixel shaders may have the helper-lane loop too** (`am_first_on`): ~11,400
+6. **The lanes form's pixel shaders may have the helper-lane loop too** (`am_first_on`): ~11,400
    recompiles: ask the user first.
-6. **User rule (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4, no ReBAR).
+7. **User rule (2026-12-01): build for this PC first** (i7-7700K, RX 9060 XT RDNA4, no ReBAR).
 
 **Research done, not acted on yet (2026-12-01; read the report before starting its work).**
 Three reports, each ranked, each with files/functions, gain and risk. Each item is still a

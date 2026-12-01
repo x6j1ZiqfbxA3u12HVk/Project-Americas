@@ -178,13 +178,23 @@ HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* plane
       uint32_t shot = 0;
       script_on_frame();                                 // AMERICAS_SCRIPT's "next" watches frames
       const bool scripted = script_wants_capture(shot);  // AMERICAS_SCRIPT's "capture"
-      const bool capture = (capture_wanted(frame) || scripted) &&
-                           (shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_B8G8R8A8_UNORM);
+      const bool capture = (capture_wanted(frame) || scripted) && (shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                                                                    shown_as == DXGI_FORMAT_R10G10B10A2_UNORM);
       std::vector<uint8_t> pixels;
       if (present::Presenter* p = presenter()) shown = p->present(image, capture ? &pixels : nullptr);
+      if (capture && shown && shown_as == DXGI_FORMAT_R10G10B10A2_UNORM) {  // to RGBA8 for the BMP
+        for (size_t at = 0; at + 4 <= pixels.size(); at += 4) {
+          uint32_t v = 0;
+          std::memcpy(&v, pixels.data() + at, 4);
+          pixels[at] = static_cast<uint8_t>((v & 0x3FF) >> 2);
+          pixels[at + 1] = static_cast<uint8_t>(((v >> 10) & 0x3FF) >> 2);
+          pixels[at + 2] = static_cast<uint8_t>(((v >> 20) & 0x3FF) >> 2);
+          pixels[at + 3] = 255;
+        }
+      }
       if (capture && shown) {
         save_bmp(scripted ? "script-" + std::to_string(shot) : "frame-" + std::to_string(frame), pixels, width, height,
-                 shown_as == DXGI_FORMAT_R8G8B8A8_UNORM);
+                 shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_R10G10B10A2_UNORM);
         if (scripted) logf("script: saved script-%u.bmp (frame %llu)", shot, static_cast<unsigned long long>(frame));
       }
     }

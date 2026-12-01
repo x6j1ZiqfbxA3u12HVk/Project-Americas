@@ -1775,6 +1775,29 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   // The same view again: kept, unless this one is writable and that one is not (a depth
   // texture's T#, made first by a read view, then by the UAV that binds its twin: the console's
   // T# is the same for both).
+  // AMERICAS_WATCH_TSHARP=<width>x<height>f<format> (diagnosis): how T#s of that size and format
+  // are bound (the host texture given, the GPU textures at their address).
+  {
+    static const std::string watch = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_WATCH_TSHARP", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    if (!watch.empty() && watch == std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(format)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
+        const void* gpu = gpu_texture_at_sized(address, width, height);
+        const void* any = gpu_texture_at(address);
+        D3D12_RESOURCE_DESC gd{};
+        if (gpu) resource_memory(gpu, &gd, nullptr);
+        logf("gpu: watched T# at 0x%llx (%ux%u format %u, type %u, mode %u): host %p; GPU texture of its size #%04llx (format %u, flags 0x%x, its host %p), "
+             "latest there #%04llx; words %08x %08x %08x %08x",
+             static_cast<unsigned long long>(address), width, height, format, words[3] >> 28, (words[3] >> 20) & 31, static_cast<void*>(host),
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gpu) >> 4) & 0xFFFF), gd.Format, gd.Flags,
+             static_cast<void*>(gpu ? host_texture(gpu, false) : nullptr), static_cast<unsigned long long>((reinterpret_cast<uint64_t>(any) >> 4) & 0xFFFF),
+             words[0], words[1], words[2], words[3]);
+      }
+    }
+  }
   const bool writable = host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   for (auto it = b->images.begin(); it != b->images.end(); ++it) {
     if (!std::equal(it->words, it->words + 8, words)) continue;
