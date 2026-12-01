@@ -201,7 +201,7 @@ missing would give exactly this. The "made in all" figures in the memory line ar
    tracker as private data; D3D12 releases it with the resource). It covers what goes through
    `count_host_memory` (textures, targets, target copies, the bindings' buffers). Still to add:
    the resources made in `gpu_memory.cpp` (windows, lazy-pool copies), `device.cpp`, `list.cpp`.
-   **Run 1201-0436 (`vram-live`, step 30):** GPU local 14.2 of 14.6 GiB, shared 6.1; counted
+   **Run 1201-0429 (`logs\run-1201-0429-vram-live.txt`, step 30):** GPU local 14.2 of 14.6 GiB, shared 6.1; counted
    alive only ~6.5 GiB (targets 1,189 = 4.0 GiB, textures 3,301 = 1.8 GiB, buffers 456 MiB,
    target copies 218 MiB). So **~8 GiB of video memory is in uncounted resources**
    (gpu_memory.cpp's windows and lazy-pool copies first, then device.cpp, list.cpp): count those
@@ -213,7 +213,10 @@ missing would give exactly this. The "made in all" figures in the memory line ar
    without helper lanes; changing it recompiles ~11,400 programs: ask the user first.
 5. As before: mesh dispatches over 65,535 groups (split them); the lazy copies' GPU write-back;
    the pipelines AMD's compiler crashes on (`cache\d3d12\compiler-crashes.txt`, new:
-   `2b5625a5f4840473`, `ecf4a7c829a0fc77`); speed.
+   `2b5625a5f4840473`, `ecf4a7c829a0fc77`); speed. **The user flags mesh program `c03180d5a211ff03`**
+   (pixel programs `e08780d56869ff03` and `929980d5e939ff03`): "not made (AMD's compiler crashed on
+   it in a prebuild; its draws are skipped)", used several times a frame: likely visible geometry
+   missing. Find why AMD's compiler crashes on it (RGA on its DXIL) and fix the translation.
 6. Hardware note: masks-form pixel programs need shader model 6.7 (the device check asks for 6.6).
 
 **Tools:** the world frame is now described and dumped in full (no length limit; every target):
