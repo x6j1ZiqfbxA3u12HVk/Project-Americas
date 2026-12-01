@@ -226,6 +226,20 @@ how T#s of that size and format are bound. Skipped draws name their pipeline onc
 ("draws skipped"). Script captures of 10-bit images are saved too. Probe pattern: a slot counter
 `am_atomic(2u, 0xFF00003FFFC0, 1u, 0u)` and a position filter; scripts in the session scratchpad.
 
+* **Pipelines at the world's start (fixed in part, c52dda0):** the world asks for ~1,000 new
+  pipelines at once; they were made on 2 fixed threads each (graphics/mesh and compute), so
+  4,000-6,000 mesh draws and ~600 draws were skipped while they queued, and the dumped world
+  frame (about 30 frames in) was missing geometry. The makers now use every CPU thread (below
+  normal priority). Also run `scripts\prebuild.ps1 -What graphics` after runs that noted new
+  pipelines ("for the next prebuild"): the library then has them from the first frame. Judge a
+  world frame only once "skipped so far" stops growing.
+* **Texture uploads (measured, not changed yet):** the GPU already detiles textures from title
+  memory it reads directly (`gpu_uploads_on`); per 5 s about 300 MB are new textures, 200-800 MB
+  are marked by GPU writes or page mappings (streaming), 150-250 MB by the CPU's checksum "live
+  check". Ideas: DirectStorage requests write straight into the destination texture (the
+  destination is known at the request), and fewer checksum rounds. Measure the CPU cost first
+  (`AMERICAS_SAMPLE=10`).
+
 **Next steps, in order:**
 1. **The dark world:** the light target averages ~0.0004. With ring probes, in one run: the
    variant-2 light PS's inputs and outputs at world pixels, its light-loop terms, and the fog
