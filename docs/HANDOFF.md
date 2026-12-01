@@ -197,6 +197,11 @@ depth test "equal" (depth writes off, stencil off; blend 0xe1010101 = additive O
   reads a per-tile class bitmask with `image_load` (T# from the table at s[14:15]), ANDs it with
   the pass's class bit and drops the vertex when 0, then sets z = class x 0x37800080.
 
+* **Run 1201-0753:** a VS variant with every class bit set (mask ignored) made the light passes
+  draw (HDR target 12% lit, but only a horizon strip and garbage at the bottom; the world area
+  stays dark): the mask is one cause, and something more (G-buffer inputs or light data) remains.
+  The variant is restored.
+
 **Next steps, in order:**
 1. **The per-tile class bitmask the light VS reads is likely zero.** Find which texture it is (the
    VS's T# at s[14:15]: `AMERICAS_WATCH_PROGRAM` does compute only; read the VS HLSL
