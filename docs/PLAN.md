@@ -1160,6 +1160,7 @@ slots), then the GPU back end.
 | Tool | Version, source | Use | Note |
 |---|---|---|---|
 | WinDbg (cdb.exe) | 1.2611.4001.0, winget `Microsoft.WinDbg` (system app, user approved) | Kernel crash dumps: `cdb -z <dmp> -y srv*C:\Project Americas\symbols*https://msdl.microsoft.com/download/symbols -c "!analyze -v; q"` | cdb is in the package's `amd64` folder |
+| Radeon Developer Tool Suite (`rdts\RadeonDeveloperToolSuite-2026-10-02-1872`) | 2026-10-02 build 1872, gpuopen.com/rdts-windows (zip in `downloads\rdts`) | GPU hang capture: `RadeonDeveloperPanelCLI.exe -m crash -p americas --rgd-enhanced --rgd-text-summary --rgd-collect-sgprs --rgd-collect-vgprs --rgd-cli-path <its folder> -o logs\rgd\<name>.rgd`, started before the game; `rgd.exe --parse <file.rgd> -o <report.txt>` | Also RGP, RMV, RGA. Windows event tracing for resource names needs its `AddUserToGroup.bat` as Administrator (not done) |
 | capstone (Python) | 5.0.9, pip into `tools\py` | x86-64 disassembly of game code (`sys.path` to `tools\py`) | |
 | `amd-isa-xml\amdgpu_isa_rdna2.xml` | AMD machine-readable GPU ISA, 2026-08-06 release, gpuopen.com | The source for the RDNA 2 decoder tables: 1,153 instructions in every RDNA 2 encoding | MIT licence: generated tables that are committed must carry AMD's copyright notice |
 | `downloads\amd-rdna2-isa\*.pdf` | AMD RDNA 2 ISA reference guide (Nov 2020), docs.amd.com | Reading the instruction semantics | AMD's terms forbid copying or redistributing it: local reference only |

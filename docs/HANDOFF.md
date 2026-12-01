@@ -151,7 +151,7 @@ never name in what we produce, never run its executables.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-01 ~02:10.*
+*As of 2026-12-01 ~02:20.*
 
 **Where the game is:** it boots, runs the menus by script, loads the world and starts the intro;
 2D and the intro video draw. The 3D world has never drawn: the GPU hangs at the world's start
@@ -189,11 +189,22 @@ never name in what we produce, never run its executables.
 * So the hang moves between mesh pipelines and draws (earlier draws of 41b8 in the same list
   finish); DRED's arrow is only the first unfinished operation, later ones may be running.
 
+* **RGD captured the hang (run 1201-0207, `logsgd\world-start.rgd`, report
+  `logsgd\world-start.txt`):** a **page fault** at `0x6700bec000` (no resource there) in a
+  mesh program's raw buffer loads (`buffer_load_b32/b64/b96/b128 ... offen`) whose descriptors
+  come from our heap: page-table entry -> window index (0xFFFF when 0) -> `s_load_b128` of the
+  heap slot at index*32. So a **window slot's descriptor points at memory that is gone**
+  (a freed window buffer, or a slot holding something else). Pixel waves also faulted on
+  image_load/image_atomic_max/image_sample_lz 3D in the same pipeline (PSO 0x6c58baf19d72db0).
+
 **Next steps, in order:**
-1. Capture the hang with AMD's Radeon GPU Detective (RGD, GPUOpen; with the Radeon Developer
-   Panel's crash analysis on): its report names the shader, wave and instruction in flight at the
-   timeout or fault, which DRED cannot. Log the download in PLAN's local tools.
-2. Then fix that instruction's translation (rule 3: SDK docs, then the reference).
+1. Re-parse with registers: `rgd.exe --parse logsgd\world-start.rgd -o <txt> --raw-gpr-data -e
+   --all-disassembly --all-resources` (slow, ~minutes): the faulting waves' s[40:51] give the
+   descriptor's base and which slot. Then find what freed or replaced that window's buffer
+   (windows in gpu_memory.cpp; lazy chunk copies; windows over title allocations, e.g.
+   "window 84 over the allocation at 0x100330000"). Run `toolsdts\...\scripts\AddUserToGroup.bat`
+   as Administrator (ask the user) so RGD records resource names and the VA timeline.
+2. Fix that lifetime; capture again with RGD (PLAN, local tools) to confirm.
 3. Mesh dispatches over 65,535 groups: split into several dispatches with a group offset (we skip
    them now; the console runs them, SDK docs).
 4. As before: the reference's GPU write-back for the lazy copies; the masks-form programs AMD's
