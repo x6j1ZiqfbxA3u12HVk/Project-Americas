@@ -162,15 +162,16 @@ Boots, menus by script, world loads and runs without losing the GPU (run
 this exposed is fixed (lazy pages read before their upload).
 
 ### Do this next, in order
-1. **Why the picture is so dark: check the exposure chain first.** In run 0211's dump the light
-   target (0xdda540000) is lit on 52 % of pixels at mean ~0.0003, which may be right if the HDR
-   image is pre-exposed. But **the exposure-like targets are all zero**: two `UAV 1x1 f41`
-   (R32_FLOAT, `#c7b4`, `#c758`) and the histogram-like `UAV 32x4 / 64x4 / 128x4 f42` (R32_UINT),
-   plus `UAV 20x23 f42` tiles. The dump is taken at the frame's end, so a histogram the game clears
-   after use would also read 0: find the compute programs that write those (`AMERICAS_WATCH_PROGRAM`
-   on the dispatches before the tone map, or read the tone-map program's HLSL: the pass writing the
-   3840x2160 f28 output) and check their values mid-frame. 32-bit image atomics translate right
-   (translate.cpp `ImgKind::Atomic`, dmask 1).
+1. **Why the picture is so dark: first dump a frame that shows the world.** The automatic dump
+   ("the world frame": two frames after the first frame with over 100 lists) caught frames
+   without the world in run 0211 (G-buffer targets 05-09 and the main depth all zero, the tone-
+   mapped image a flat grey ~0.18) and in run 0148's frame 2700 (no HDR target at all). Their
+   zero exposure/histogram targets (`UAV 1x1 f41`, `UAV 32x4/64x4/128x4 f42`) prove nothing for
+   that reason. Pick the frame from a screenshot that shows the world (`logs\script-N.bmp` at
+   steps 25-30; `AMERICAS_TRACE_FRAMES=<frame>` dumps that one) and read along the chain: HDR
+   light target (0xdda540000), the tone map (writes the 2560x1440 f24 targets), the bicubic
+   upscale to 3840x2160 (`5c2f80d5…`, not the tone map). Then the exposure inputs if the tone
+   map's input is right and its output dark.
 2. **Motion vectors** (target at 0x1051f10000, R16G16F): now one constant everywhere (-888.889,
    run 0211); was +-65504 before. A formula fed constant inputs (matrices or a position): find the
    writer among the G-buffer pipelines with 6 targets (`f29 f28 f28 f28 f34 f28`).
