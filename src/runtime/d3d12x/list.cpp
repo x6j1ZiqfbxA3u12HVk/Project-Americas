@@ -1675,6 +1675,66 @@ void clear_uav(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
 
 // A draw, when its pipeline has a host pipeline: the translated root signature and heaps, the
 // image binding table, each stage's user data, the draw.
+// The frame lab's "count <text>" (replay.cpp): in the next replay, each draw of a pipeline whose
+// description holds the text gets an occlusion query (samples that passed depth and stencil) and
+// a pipeline-statistics query (vertex and pixel shader runs), resolved into a readback buffer and
+// logged per draw by report_draw_counts: whether a pass draws pixels at all.
+struct DrawCounts {
+  static constexpr UINT kMax = 4096;
+  std::mutex lock;
+  std::string text;
+  bool armed = false;
+  ComPtr<ID3D12QueryHeap> occlusion, stats;
+  ComPtr<ID3D12Resource> back;  // occlusion results (8 bytes each), then the statistics
+  std::vector<std::string> names;
+};
+DrawCounts& draw_counts() {
+  static DrawCounts* const d = new DrawCounts;
+  return *d;
+}
+
+// A counted draw's query index, or -1 (not armed, not matching, or full).
+int count_begin(ID3D12GraphicsCommandList* list, const void* pipeline, const std::string& what) {
+  DrawCounts& d = draw_counts();
+  std::lock_guard g(d.lock);
+  if (!d.armed || !d.occlusion || d.names.size() >= DrawCounts::kMax) return -1;
+  const std::string name = describe_pipeline(pipeline);
+  if (name.find(d.text) == std::string::npos) return -1;
+  const UINT i = static_cast<UINT>(d.names.size());
+  d.names.push_back(what + " " + name.substr(0, 140));
+  list->BeginQuery(d.occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, i);
+  list->BeginQuery(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
+  return static_cast<int>(i);
+}
+
+void count_end(ID3D12GraphicsCommandList* list, int i) {
+  if (i < 0) return;
+  DrawCounts& d = draw_counts();
+  const UINT k = static_cast<UINT>(i);
+  list->EndQuery(d.occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, k);
+  list->EndQuery(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, k);
+  list->ResolveQueryData(d.occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, k, 1, d.back.Get(), uint64_t{k} * 8);
+  list->ResolveQueryData(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, k, 1, d.back.Get(),
+                         uint64_t{DrawCounts::kMax} * 8 + uint64_t{k} * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+}
+
+// Title memory as the GPU sees it (through its own page mappings: pool pages the title maps for
+// the GPU alone are not at that address for the CPU), `size` bytes at `at`; false if any is not.
+bool read_as_gpu(void* to, uint64_t at, size_t size) {
+  auto* out = static_cast<uint8_t*>(to);
+  while (size) {
+    uint64_t run = 0;
+    const void* from = gpu_bytes_at(at, &run);
+    if (!from || !run) return false;
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(size, run));
+    if (!guarded_copy(out, from, n)) return false;
+    out += n;
+    at += n;
+    size -= n;
+  }
+  return true;
+}
+
 // AMERICAS_WATCH_PIXEL's state (below): set again by the frame lab (watch_pixel_program).
 std::mutex g_watch_pixel_lock;
 std::string g_watch_pixel;
@@ -1758,7 +1818,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
           bool table_read = false;
           for (const size_t bytes : {size_t{6144}, size_t{2048}, size_t{512}, size_t{256}}) {
             std::fill(words.begin(), words.end(), 0u);
-            table_read = guarded_copy(words.data(), reinterpret_cast<const void*>(table), bytes);
+            table_read = read_as_gpu(words.data(), table, bytes) || guarded_copy(words.data(), reinterpret_cast<const void*>(table), bytes);
             if (table_read) break;
           }
           if (!table_read) continue;
@@ -1770,7 +1830,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
             const uint64_t base = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
             if ((v[3] >> 30) != 0 || (v[3] & 0xFFFu) != 0xFACu || !v[2] || base < 0x10000000) continue;  // not a V#
             float f[16] = {};
-            const bool read = guarded_copy(f, reinterpret_cast<const void*>(base), sizeof f);
+            const bool read = read_as_gpu(f, base, sizeof f) || guarded_copy(f, reinterpret_cast<const void*>(base), sizeof f);
             bool zero = true;
             for (const float x : f) zero = zero && x == 0.0f;
             std::snprintf(t, sizeof t, "\n      +%u V# 0x%llx (%u records, stride %u):", d * 4, static_cast<unsigned long long>(base), v[2],
@@ -1833,18 +1893,22 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   }
   const int64_t timed = timing_begin(list, [&] { return std::string(indirect ? "draw (indirect) " : "draw ") + describe_pipeline(h.pipeline).substr(0, 100); });
   if (indirect) {
+    const int counted = count_begin(list, h.pipeline, "indirect draw");
     list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    count_end(list, counted);
     timing_end(list, timed);
     ++g_draws_run;
     return;
   }
   script_on_draw(h.pipeline, [&] { return describe_pipeline(h.pipeline); }, c.a[0] | (c.a[1] << 32));  // a scripted step may wait for it
+  const int counted = count_begin(list, h.pipeline, "draw(" + std::to_string(c.a[0]) + " x " + std::to_string(c.a[1]) + ")");
   if (c.op == kDrawIndexedInstanced) {
     list->DrawIndexedInstanced(static_cast<UINT>(c.a[0]), static_cast<UINT>(c.a[1]), static_cast<UINT>(c.a[2]),
                                static_cast<INT>(c.a[3]), static_cast<UINT>(c.a[4]));
   } else {
     list->DrawInstanced(static_cast<UINT>(c.a[0]), static_cast<UINT>(c.a[1]), static_cast<UINT>(c.a[2]), static_cast<UINT>(c.a[3]));
   }
+  count_end(list, counted);
   timing_end(list, timed);
   ++g_draws_run;
 }
@@ -1988,7 +2052,9 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
   }
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
+  const int counted = count_begin(list, h.pipeline, "mesh(" + std::to_string(groups) + " groups)");
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
+  count_end(list, counted);
   timing_end(list, timed);
   ++g_draws_run;
 }
@@ -4565,7 +4631,7 @@ Piece piece_of(const Recording& r, const Part& part, bool counted) {
 
 void submit_pieces(const std::vector<Piece>& pieces) {
   for (const Piece& p : pieces) {
-    if (p.rec && p.from == 0) replay_note_list(*p.rec);  // AMERICAS_REPLAY: the frame lab's capture (a list's first part)
+    if (p.rec) replay_note_piece(*p.rec, p.from);  // AMERICAS_REPLAY: the frame lab's capture (each part, in order)
   }
   present::HostGpu* gpu = present::host_gpu();
   std::vector<ID3D12CommandList*> host_lists;
@@ -5174,6 +5240,59 @@ void watch_pixel_program(const std::string& text) {
 
 void report_debug_buffer_now() { report_debug_buffer(); }
 
+bool arm_draw_counts(const std::string& text) {
+  DrawCounts& d = draw_counts();
+  std::lock_guard g(d.lock);
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu) return false;
+  if (!d.occlusion) {
+    D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_OCCLUSION, DrawCounts::kMax, 0};
+    D3D12_QUERY_HEAP_DESC s{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, DrawCounts::kMax, 0};
+    D3D12_HEAP_PROPERTIES rb{};
+    rb.Type = D3D12_HEAP_TYPE_READBACK;
+    const uint64_t bytes = uint64_t{DrawCounts::kMax} * (8 + sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+    D3D12_RESOURCE_DESC b{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                          D3D12_RESOURCE_FLAG_NONE};
+    if (FAILED(gpu->device->CreateQueryHeap(&q, IID_PPV_ARGS(&d.occlusion))) || FAILED(gpu->device->CreateQueryHeap(&s, IID_PPV_ARGS(&d.stats))) ||
+        FAILED(gpu->device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(&d.back)))) {
+      d.occlusion.Reset();
+      return false;
+    }
+  }
+  d.text = text;
+  d.names.clear();
+  d.armed = true;
+  return true;
+}
+
+// After a replay (the GPU idle): each counted draw's results, in the order drawn; disarms.
+void report_draw_counts() {
+  DrawCounts& d = draw_counts();
+  std::lock_guard g(d.lock);
+  if (!d.armed) return;
+  d.armed = false;
+  const uint8_t* p = nullptr;
+  if (!d.back || FAILED(d.back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p))))) return;
+  uint64_t none = 0;
+  for (size_t i = 0; i < d.names.size(); ++i) {
+    uint64_t samples = 0;
+    D3D12_QUERY_DATA_PIPELINE_STATISTICS s{};
+    std::memcpy(&samples, p + i * 8, 8);
+    std::memcpy(&s, p + uint64_t{DrawCounts::kMax} * 8 + i * sizeof s, sizeof s);
+    none += samples == 0;
+    if (i < 400) {
+      logf("lab count %zu: samples passed %llu, VS runs %llu, primitives %llu -> rasterized %llu, PS runs %llu: %s", i,
+           static_cast<unsigned long long>(samples), static_cast<unsigned long long>(s.VSInvocations),
+           static_cast<unsigned long long>(s.CInvocations), static_cast<unsigned long long>(s.CPrimitives),
+           static_cast<unsigned long long>(s.PSInvocations), d.names[i].c_str());
+    }
+  }
+  const D3D12_RANGE nothing{0, 0};
+  d.back->Unmap(0, &nothing);
+  logf("lab: %zu draws counted, %llu of them passed no sample", d.names.size(), static_cast<unsigned long long>(none));
+}
+
 void note_recording_targets(const Recording& r) {
   for (const Command& c : r.commands) {
     if (c.op == kSetRenderTargets) describe_targets(r, c);
@@ -5181,9 +5300,12 @@ void note_recording_targets(const Recording& r) {
 }
 
 // Each recording translated again into a list of ours (made once, reset each time), command by
-// command as the title recorded it, closed and submitted in order. The title stands still meanwhile
-// (its render thread is in the lab), so what the commands name is alive.
-void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, std::vector<void*>& lists) {
+// command as the title recorded it, and closed; then their parts (cut at their memory-value waits)
+// submitted in the order the frame submitted them (`steps`: recording, the part's first command),
+// so work another queue's list waited for comes before it, as in the frame. The title stands still
+// meanwhile (its render thread is in the lab), so what the commands name is alive.
+void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
+                       std::vector<void*>& lists) {
   for (size_t i = 0; i < recordings.size(); ++i) {
     if (lists.size() <= i) lists.push_back(make_object<CommandList>(list_kind()));
     auto* l = static_cast<CommandList*>(lists[i]);
@@ -5196,7 +5318,49 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
       forward(l, l->rec.commands.back());
     }
     list_close(l);
-    submit_lists(1, &lists[i]);
+  }
+  const bool gpu = present::host_gpu() != nullptr;
+  std::vector<std::vector<bool>> sent(recordings.size());
+  const auto submit_part = [&](size_t i, uint32_t from) {
+    auto* l = static_cast<CommandList*>(lists[i]);
+    HostList& h = l->host;
+    std::vector<bool>& done = sent[i];
+    done.resize(h.parts.size() + 1);
+    for (size_t k = 0; k < h.parts.size(); ++k) {
+      if (h.parts[k].from != from || done[k]) continue;
+      done[k] = true;
+      submit_pieces({piece_of(l->rec, h.parts[k], from == 0)});
+      return;
+    }
+    if (h.part_from == from && !done.back()) {  // the part after its last wait
+      done.back() = true;
+      Piece p;
+      p.rec = &l->rec;
+      p.from = h.part_from;
+      p.counted = h.parts.empty();
+      if (gpu && h.ready) {
+        p.host = h.list.Get();
+        p.allocator_fence = &h.allocators[h.current].fence;
+        p.dispatched = &h.dispatched;
+      }
+      submit_pieces({p});
+    }
+  };
+  for (const auto& [i, from] : steps) {
+    if (i < recordings.size()) submit_part(i, from);
+  }
+  // Parts the frame did not submit (its lists' later parts went after its present): in order now.
+  for (size_t i = 0; i < recordings.size(); ++i) {
+    auto* l = static_cast<CommandList*>(lists[i]);
+    HostList& h = l->host;
+    for (const Part& part : h.parts) submit_part(i, part.from);
+    submit_part(i, h.part_from);
+    h.ready = false;
+    for (Part& part : h.parts) {
+      if (!part.host) continue;
+      std::lock_guard g(g_spare_lock);
+      h.spare.push_back(std::move(part.host));
+    }
   }
 }
 

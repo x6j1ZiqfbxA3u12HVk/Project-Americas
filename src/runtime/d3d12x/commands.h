@@ -145,13 +145,14 @@ size_t submit_list_work_parts(const std::shared_ptr<ListWork>& w);
 // Work not done, by reason: counted and logged with the frame summaries (list.cpp).
 void note_skip(const char* what);
 // The frame lab (AMERICAS_REPLAY, replay.cpp): a list's recording as its first part is submitted
-// (kept while the lab's frame is captured); the frame summary's world frame (UINT64_MAX before);
+// and each part's submission, in order (kept while the lab's frame is captured); the frame summary's world frame (UINT64_MAX before);
 // a recording's render targets noted for the target dump; recordings translated and submitted
 // again, in order, through lists of the lab's own.
-void replay_note_list(const Recording& r);
+void replay_note_piece(const Recording& r, uint32_t from);
 uint64_t world_frame_number();
 void note_recording_targets(const Recording& r);
-void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, std::vector<void*>& lists);
+void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
+                       std::vector<void*>& lists);
 // At a present: whether this is the frame the lab captured (AMERICAS_REPLAY); then the lab runs
 // (replay.cpp) until told to resume, showing each replay through `show` (a picture's name, or null).
 bool replay_lab_due();
@@ -159,6 +160,10 @@ bool replay_lab_due();
 // (AMERICAS_DEBUG_BUFFER's slots now).
 void watch_pixel_program(const std::string& text);
 void report_debug_buffer_now();
+// The lab's "count <text>": queries around the matching draws of the next replay (list.cpp), then
+// their results logged ("lab count N:").
+bool arm_draw_counts(const std::string& text);
+void report_draw_counts();
 void replay_lab(const std::function<void(const char* shot)>& show);
 // AMERICAS_DUMP_TARGETS (target_dump.cpp): a render target of the world frame being described,
 // and, once that frame is presented, all of them read back and saved.

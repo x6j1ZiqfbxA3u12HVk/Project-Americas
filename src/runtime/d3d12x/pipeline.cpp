@@ -107,6 +107,9 @@ struct PipelineState;
 // Every pipeline object alive (the frame lab's reload: forget_pipelines_of).
 std::mutex g_all_pipelines_lock;
 std::set<PipelineState*> g_all_pipelines;
+// The frame lab's depth-always text (set_lab_depth_always, lab_depth_override).
+std::mutex g_lab_depth_lock;
+std::string g_lab_depth_always;
 
 struct PipelineState : Object {
   const char* made_by = "";
@@ -607,6 +610,29 @@ size_t forget_pipelines_of(const std::string& prefix) {
       p->compute_tried = false;
       p->compute_urgent = false;
     }
+    ++n;
+  }
+  return n;
+}
+
+// The lab's depth-always: set (or cleared with ""), and the pipelines it names (old and new)
+// forget what was made of them.
+size_t set_lab_depth_always(const std::string& text) {
+  std::string before;
+  {
+    std::lock_guard g(g_lab_depth_lock);
+    before = g_lab_depth_always;
+    g_lab_depth_always = text;
+  }
+  size_t n = 0;
+  std::lock_guard all(g_all_pipelines_lock);
+  for (PipelineState* p : g_all_pipelines) {
+    if (!p->console) continue;
+    const std::string name = describe_pipeline(p);
+    const bool named = (!text.empty() && name.find(text) != std::string::npos) || (!before.empty() && name.find(before) != std::string::npos);
+    if (!named) continue;
+    std::lock_guard g(p->console->lock);
+    p->console->made.clear();
     ++n;
   }
   return n;
@@ -1225,6 +1251,18 @@ D3D12_STENCIL_OP stencil_op(uint32_t v) {
 D3D12_COMPARISON_FUNC compare_of(uint32_t v) { return static_cast<D3D12_COMPARISON_FUNC>((v & 7) + 1); }
 
 // A console pipeline's depth-stencil state for a draw with `depth` bound (off without one).
+// The frame lab's "depth-always <text>" (replay.cpp): pipelines whose description holds the text
+// are made with the depth test "always" (to tell whether a pass draws nothing because of it).
+void lab_depth_override(PipelineState* owner, D3D12_DEPTH_STENCIL_DESC& d) {
+  std::string text;
+  {
+    std::lock_guard g(g_lab_depth_lock);
+    text = g_lab_depth_always;
+  }
+  if (text.empty() || describe_pipeline(owner).find(text) == std::string::npos) return;
+  d.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+}
+
 D3D12_DEPTH_STENCIL_DESC depth_stencil_of(const ConsolePipeline& c, DXGI_FORMAT depth) {
   D3D12_DEPTH_STENCIL_DESC d{};
   d.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
@@ -1530,6 +1568,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   s.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
                        D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
   s.DepthStencilState = depth_stencil_of(c, depth);
+  lab_depth_override(owner, s.DepthStencilState);
   s.NumRenderTargets = static_cast<UINT>(key.size() - 2);
   for (size_t k = 0; k + 2 < key.size(); ++k) s.RTVFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
   s.DSVFormat = depth;
@@ -1714,6 +1753,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     }
   }
   d.DepthStencilState = depth_stencil_of(c, depth);
+  lab_depth_override(owner, d.DepthStencilState);
   if (debug_ps.empty() && debug_vs.empty()) {  // for the next prebuild
     recipe.states = d;
     recipe.elements = c.elements;

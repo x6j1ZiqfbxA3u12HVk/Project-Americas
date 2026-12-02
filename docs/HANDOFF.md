@@ -85,7 +85,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Tests | `cmd /c "C:\Project Americas\build\release\bin\am_tests.exe 2>nul"` (all must pass; `am_tests.exe <name fragment>` runs some). `ctest --preset release` also runs the fixture loader |
 | Game run | `powershell -NoProfile -File scripts\run-game.ps1 -Name <what it tests> [-Minutes 15] [-MemoryMiB 32768] [-Set AMERICAS_X=1,AMERICAS_Y=2] [-Menus] [-StopWhen <regex> [-StopCount N]] [-StopAtStorage 130000]`: **ends itself** at N log lines matching the regex, or at that many storage requests (default 130,000: well into the world, the user's limit), whichever comes first (`scripts\stop-run-when.ps1`). Always pass `-StopWhen` with the line the run is for |
 | Stop a run | `Stop-Process -Name americas` (its log is kept anyway) |
-| **Frame lab** (GPU experiments without a run each) | start a run with `-StopAtStorage 0 -Set AMERICAS_REPLAY=world+10[,AMERICAS_DEBUG_BUFFER=1]`; at that frame the game freezes; then `powershell -NoProfile -File scripts\lab.ps1 <command> [...]`: `frame [n]` (the frame re-translated and submitted, ~1.4 s), `shot <name>` (logs\lab\<name>.bmp), `dump` (every target, logs\lab\dump-k), `reload <marker prefix>` (after installing a variant's DXIL in the cache), `watch <text>` (the pixel probe on the next replay), `debug` (debug-buffer slots), `set NAME=VALUE`, `resume`, `quit`. src\runtime\d3d12x\replay.cpp |
+| **Frame lab** (GPU experiments without a run each) | start a run with `-StopAtStorage 0 -Set AMERICAS_REPLAY=world+10[,AMERICAS_DEBUG_BUFFER=1]`; at that frame the game freezes; then `powershell -NoProfile -File scripts\lab.ps1 <command> [...]`: `frame [n]` (the frame re-translated and submitted, ~1.4 s), `shot <name>` (logs\lab\<name>.bmp), `dump` (every target, logs\lab\dump-k), `reload <marker prefix>` (after installing a variant's DXIL in the cache), `count <text>` (occlusion + statistics per matching draw), `depth-always <text>` / `depth-normal`, `watch <text>` (the pixel probe on the next replay), `debug` (debug-buffer slots), `set NAME=VALUE`, `resume`, `quit`. src\runtime\d3d12x\replay.cpp |
 | Shader service | `powershell -NoProfile -File scripts\shader-service.ps1` (start) / `-Stop` / `-Status` |
 | Compile everything | `powershell -NoProfile -File scripts\prebuild.ps1` (`americas --compile`: shaders, compute, graphics and mesh pipelines in one program, live view; `-What all`: every program) |
 | Stacks of a hung game | `python -I scripts\stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map"` |
@@ -164,9 +164,9 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~06:15. Nothing runs (the shader service stopped). All code is committed and
+*As of 2026-12-02 ~06:30. Nothing runs (the shader service stopped). All code is committed and
 built (release); tests pass (143). Runs this session: 1202-0416 (wait-chain), 0426
-(live-hash-unlocked), 0435 (lux-factor-page), 0446, 0459, 0514, 0527 (lighting probes), 0554 and 0603 (frame lab). Installed diagnostic variants: none (the light PS variant was restored).*
+(live-hash-unlocked), 0435 (lux-factor-page), 0446, 0459, 0514, 0527 (lighting probes), 0554, 0603, 0613, 0620 (frame lab). Installed diagnostic variants: none (the light PS variant was restored).*
 
 ### Runs: few and short (user, 2026-12-02, angry: "the majority of time")
 Every run ends itself (`-StopWhen` / `-StopAtStorage 130000`, section 2). **GPU experiments go
@@ -278,7 +278,25 @@ SHAPE mixer or WASAPI output yet (PLAN.md 5.8, milestone M5): every voice is sil
    Table s9 was not dumped (its read failed): **next, the V# at s9+128 (the program's constant
    buffer, `s_load_dwordx4 s[80:83]` from s[10:11]+128) and its floats**: the sun's colour and
    intensity should be there. Check the probe reads 256 bytes there.
-   **Frame lab session (run 1202-0603), the strongest lead so far:** the light PS `ecfa80d5…`
+   **ROOT CAUSE FOUND (frame lab, run 1202-0620): the light passes' depth test "equal" fails for
+   ~99.6 % of their pixels.** Lab `count 03fe3564417dfff7` (ordered replay): every light draw runs
+   its 720 vertices (the game's own frames agree: AMERICAS_INDIRECT_TRACE, all "720 1 0, count
+   1"), classes with tiles rasterize them and run the PS ~600,000 times, but only ~2,000 samples
+   pass (e.g. 671,744 PS runs, 2,592 samples). `depth-always 03fe3564417dfff7` makes every PS
+   run pass and light lands on the surfaces (picture mean 24 -> 38; logs\lab\base-vs-always.png).
+   Clue for why: the light passes' depth (D16S8, host D24_UNORM_S8_UINT) holds 1.0 on 91 % of
+   pixels and 0 on 9 % in a lab dump, not the plane values class x 0x37800080 (all tiny): the plane
+   pass (list.cpp record_plane_pass, run at each SetRenderTargets that binds a depth with a twin)
+   is overwritten after it (a depth clear between the bind and the draws?), writes nothing, or
+   runs before the twin is written. **Next:** list the light list's commands between its
+   SetRenderTargets and the light draws (clears, waits; the frame summary of a world frame, or a
+   lab probe), and move the plane pass to just before the first draw that tests the depth after
+   any clear/wait (or redo it after a depth clear). victory does the same pass
+   (`crates\victory-gpu\src\host.rs` PLANE_STEPS) with D24 and says the floats match: rounding is
+   not the first suspect. Then check in the lab: `count` (samples ~= PS runs) and `shot`.
+   The earlier unordered replays gave "VS runs 0" for most light draws: an artifact, fixed (the
+   lab now submits parts in the frame's order).
+   **Frame lab session (run 1202-0603):** the light PS `ecfa80d5…`
    replaced by a variant writing a constant 50 to its light output (then also never discarding)
    changed **nothing** in the picture (mean difference 0.01 of 255): its pixels never reach the
    frame. Its maths and constants are therefore not (yet) the cause. Not decided: (a) no fragments

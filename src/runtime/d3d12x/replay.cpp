@@ -4,7 +4,9 @@
 //
 // AMERICAS_REPLAY=world+N (N frames after the frame summary's world frame) or a frame number: the
 // recordings of every list submitted for that frame are kept (deep copies, as each list's first
-// part goes to the host GPU: list.cpp submit_pieces), and at that frame's present the title's
+// part goes to the host GPU: list.cpp submit_pieces) with the order its parts were submitted in
+// (a replay keeps it: work another queue's list waited for comes first), and at that frame's
+// present the title's
 // render thread stays in the lab. The title's other threads then wait for it (it holds the title's
 // own lock) or for work it would send; ours go on (uploads, pipeline makers, the window).
 //
@@ -18,6 +20,11 @@
 //                      AMERICAS_DUMP_TARGETS)
 //   reload <prefix>    pipelines with a program whose marker starts so make it again from its DXIL in
 //                      the cache (am-shaders translate a variant into the cache first)
+//   count <text>       a replay with an occlusion and a pipeline-statistics query around each draw
+//                      of pipelines whose description holds the text ("lab count N:" lines: samples
+//                      that passed depth and stencil, vertex and pixel shader runs)
+//   depth-always <text> pipelines whose description holds the text drawn with the depth test
+//                      "always" from the next replay; depth-normal undoes it
 //   watch <text>       the next replay's first 4 draws of pipelines whose description holds the
 //                      text: their pixel program's tables and buffers (AMERICAS_WATCH_PIXEL)
 //   debug              AMERICAS_DEBUG_BUFFER's slots as the last replay left them (for a probe
@@ -26,8 +33,8 @@
 //   resume             the title goes on (the lab does not come back)
 //   quit               the process ends
 //
-// Differences from the title's frame: the memory-value waits between the frame's lists are not
-// held (the captured memory has their values already); what the frame left in its own targets and
+// Differences from the title's frame: the memory-value waits are not checked (the parts go in the
+// order the frame sent them, which met them); what the frame left in its own targets and
 // buffers (history, the light-scale factor) is the start of the next replay. The reference's
 // recorder writes a frame to disk instead (ref\jaxe-main\docs\replay.md); this one needs no copy
 // of the GPU's memory, and the title must be running.
@@ -41,6 +48,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -55,12 +63,15 @@
 
 namespace am::rt::d3d12x {
 
-size_t forget_pipelines_of(const std::string& prefix);  // pipeline.cpp
+size_t forget_pipelines_of(const std::string& prefix);     // pipeline.cpp
+size_t set_lab_depth_always(const std::string& text);      // pipeline.cpp
 
 namespace {
 
 std::mutex g_lock;
 std::vector<std::shared_ptr<Recording>> g_frame;  // the captured frame's lists, in submission order
+std::vector<std::pair<size_t, uint32_t>> g_steps;  // its parts as submitted: list, the part's first command
+std::map<const Recording*, size_t> g_index;        // the list each recording last copied is
 uint64_t g_commands = 0;
 std::atomic<bool> g_ran{false};  // one lab a process
 
@@ -124,12 +135,17 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 
 }  // namespace
 
-void replay_note_list(const Recording& r) {
+void replay_note_piece(const Recording& r, uint32_t from) {
   if (!capturing()) return;
-  auto copy = std::make_shared<Recording>(r);
   std::lock_guard g(g_lock);
-  g_commands += copy->commands.size();
-  g_frame.push_back(std::move(copy));
+  if (from == 0 || !g_index.count(&r)) {
+    // A list's first part (or a later one of a list whose first went before the frame): its
+    // recording, whole (closed: parts go only once the list is).
+    g_index[&r] = g_frame.size();
+    g_commands += r.commands.size();
+    g_frame.push_back(std::make_shared<Recording>(r));
+  }
+  g_steps.emplace_back(g_index[&r], from);
 }
 
 bool replay_lab_due() { return capturing(); }
@@ -138,15 +154,17 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   if (g_ran.exchange(true)) return;
   present::HostGpu* gpu = present::host_gpu();
   std::vector<std::shared_ptr<Recording>> frame;
+  std::vector<std::pair<size_t, uint32_t>> steps;
   {
     std::lock_guard g(g_lock);
     frame = g_frame;
+    steps = g_steps;
   }
   const std::filesystem::path dir = lab_dir(), file = dir / "do.txt";
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, reload <marker prefix>, watch <text>, debug, set NAME=VALUE, resume, quit",
+       "<name>, dump, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, set NAME=VALUE, resume, quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -155,7 +173,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   // A replay: the frame's lists translated and submitted again, then waited for.
   const auto replay = [&](double* cpu_ms, double* all_ms) {
     const auto t0 = std::chrono::steady_clock::now();
-    replay_recordings(frame, lists);
+    replay_recordings(frame, steps, lists);
     *cpu_ms = ms_since(t0);
     if (gpu) gpu->wait_idle();
     *all_ms = ms_since(t0);
@@ -199,6 +217,23 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         words >> prefix;
         if (gpu) gpu->wait_idle();
         logf("lab: %zu pipelines with a program %s... are made again at their next use", forget_pipelines_of(prefix), prefix.c_str());
+      } else if (what == "count") {
+        std::string text;
+        words >> text;
+        if (!arm_draw_counts(text)) {
+          logf("lab: count: no query heaps");
+          continue;
+        }
+        double cpu = 0, all = 0;
+        replay(&cpu, &all);
+        report_draw_counts();
+        show(nullptr);
+      } else if (what == "depth-always" || what == "depth-normal") {
+        std::string text;
+        if (what == "depth-always") words >> text;
+        if (gpu) gpu->wait_idle();
+        logf("lab: depth test %s for pipelines with \"%s\": %zu made again at their next use", text.empty() ? "as the title has it" : "always",
+             text.c_str(), set_lab_depth_always(text));
       } else if (what == "watch") {
         std::string text;
         words >> text;
