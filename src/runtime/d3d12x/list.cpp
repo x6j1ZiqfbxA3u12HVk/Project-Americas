@@ -1067,12 +1067,20 @@ bool ambient_after(const std::string& marker) {
   return resolves.count(marker) != 0;
 }
 
-float ambient_share() {
-  static const float share = [] {
-    char text[32] = {};
-    return GetEnvironmentVariableA("AMERICAS_AMBIENT", text, sizeof text) ? static_cast<float>(std::atof(text)) : 1.0f;
-  }();
-  return share;
+// AMERICAS_AMBIENT: "<share>" (of the image's own lit mean), or "constant:<level>": every texel at
+// least that light (all channels), so every surface shows its own colour, evenly lit, while the
+// sun's term is missing (the reference has the same switch: victory ambient.rs). Read at each
+// use (a few times a frame), so the frame lab's "set" changes it.
+float ambient_share(float* flat = nullptr) {
+  char text[32] = {};
+  if (flat) *flat = 0.0f;
+  if (!GetEnvironmentVariableA("AMERICAS_AMBIENT", text, sizeof text)) return 1.0f;
+  if (std::strncmp(text, "constant:", 9) == 0) {
+    const float level = static_cast<float>(std::atof(text + 9));
+    if (flat) *flat = level;
+    return level > 0.0f ? 1.0f : 0.0f;
+  }
+  return static_cast<float>(std::atof(text));
 }
 
 struct AmbientPass {
@@ -1095,8 +1103,8 @@ AmbientPass* ambient_pass() {
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return nullptr;
   static const char* const kHlsl = R"hlsl(
-#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=5, b0)"
-cbuffer am_pass : register(b0) { uint am_image; uint am_sums; uint am_width; uint am_height; float am_share; };
+#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=6, b0)"
+cbuffer am_pass : register(b0) { uint am_image; uint am_sums; uint am_width; uint am_height; float am_share; float am_flat; };
 float3 am_unpack(uint v) {
   return float3(v & 511u, (v >> 9) & 511u, (v >> 18) & 511u) * exp2(float(v >> 27) - 24.0f);
 }
@@ -1138,8 +1146,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
   if (at.x >= am_width || at.y >= am_height) return;
   RWTexture2D<uint> light = ResourceDescriptorHeap[am_image];
   RWByteAddressBuffer sums = ResourceDescriptorHeap[am_sums];
-  const float3 least = asfloat(sums.Load3(0)) * am_share;
-  light[at.xy] = am_pack(max(am_unpack(light[at.xy]), least));
+  const float3 least = am_flat > 0.0f ? float3(am_flat, am_flat, am_flat) : asfloat(sums.Load3(0)) * am_share;
+  float3 now = am_unpack(light[at.xy]);
+  if (any(now != now)) now = 0.0f;  // a NaN would win max() on some hardware and spread
+  light[at.xy] = am_pack(max(now, least));
 }
 )hlsl";
   const host::CompileResult mean = host::compile_hlsl(kHlsl, "mean", "cs_6_6");
@@ -1223,13 +1233,15 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
     view = v.second;
   }
   set_heaps(h, list);
-  const float share = ambient_share();
-  uint32_t constants[5] = {view, pass->sums_view, static_cast<uint32_t>(hd.Width), hd.Height, 0};
+  float flat = 0.0f;
+  const float share = ambient_share(&flat);
+  uint32_t constants[6] = {view, pass->sums_view, static_cast<uint32_t>(hd.Width), hd.Height, 0, 0};
   std::memcpy(&constants[4], &share, sizeof share);
+  std::memcpy(&constants[5], &flat, sizeof flat);
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   list->SetComputeRootSignature(pass->root.Get());
-  list->SetComputeRoot32BitConstants(0, 5, constants, 0);
+  list->SetComputeRoot32BitConstants(0, 6, constants, 0);
   list->SetPipelineState(pass->mean.Get());
   list->Dispatch(1, 1, 1);
   list->ResourceBarrier(1, &uav);
@@ -1256,6 +1268,8 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
     list->ResourceBarrier(1, &move);
   }
 }
+
+void watch_compute(const HostList& h, const uint32_t* cs);  // below, with the pixel watch
 
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
@@ -1421,6 +1435,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   } else {
     user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_ALL, h.compute_args, h.compute_constants, cs, kUserDataConstants, 0, h.heap_address);
   }
+  watch_compute(h, cs);
   // AMERICAS_WATCH_PROGRAM=<marker prefix> (diagnosis): that program's user data and the first 64
   // bytes at the address in its first two (s[0..1], as its loads take it), as the CPU sees them at
   // recording, for its first 16 dispatches.
@@ -1742,6 +1757,99 @@ bool g_watch_pixel_read = false, g_watch_pixel_all = false;
 std::atomic<uint64_t> g_watch_pixel_seen{0};
 std::atomic<int> g_watch_pixel_told{0};
 
+// The watch's tables (AMERICAS_WATCH_PIXEL, the lab's "watch"): of a program's 16 user SGPRs from
+// `first`, each that looks like a 32-bit table address: its first 64 dwords (programs load
+// constants straight from their tables) and the buffer descriptors (V#s) in its first 6 KiB with
+// the first 24 floats of the buffer each names, or "all zero".
+void log_program_tables(const uint32_t* regs, uint32_t first) {
+  std::vector<std::string> memory;
+  for (uint32_t k = first; k < kUserDataConstants && k < first + 16; ++k) {
+    const uint64_t table = regs[k];
+    if (table < 0x10000) continue;
+    std::vector<uint32_t> words(1536);
+    // As much as can be read (the table may end where its memory does).
+    bool table_read = false;
+    for (const size_t bytes : {size_t{6144}, size_t{2048}, size_t{512}, size_t{256}}) {
+      std::fill(words.begin(), words.end(), 0u);
+      table_read = read_as_gpu(words.data(), table, bytes) || guarded_copy(words.data(), reinterpret_cast<const void*>(table), bytes);
+      if (table_read) break;
+    }
+    if (!table_read) {
+      logf("gpu:   table s%u = 0x%llx: not readable", k, static_cast<unsigned long long>(table));
+      continue;
+    }
+    logf("gpu:   table s%u = 0x%llx:", k, static_cast<unsigned long long>(table));
+    for (uint32_t d = 0; d < 64; d += 8) {
+      char row[160];
+      float f[8];
+      std::memcpy(f, words.data() + d, sizeof f);
+      std::snprintf(row, sizeof row, "gpu:     s%u+%u: %08x %08x %08x %08x %08x %08x %08x %08x (%g %g %g %g %g %g %g %g)", k, d * 4, words[d],
+                    words[d + 1], words[d + 2], words[d + 3], words[d + 4], words[d + 5], words[d + 6], words[d + 7], f[0], f[1], f[2], f[3], f[4], f[5],
+                    f[6], f[7]);
+      logf("%s", row);
+    }
+    char t[96];
+    for (uint32_t d = 0; d + 3 < 1536; d += 4) {
+      const uint32_t* v = words.data() + d;
+      const uint64_t base = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
+      // Not a V#. (Title memory starts low: the light PS's constant buffer is at 0xf3bf960.)
+      if ((v[3] >> 30) != 0 || (v[3] & 0xFFFu) != 0xFACu || !v[2] || base < 0x10000) continue;
+      float f[24] = {};
+      const bool read = read_as_gpu(f, base, sizeof f) || guarded_copy(f, reinterpret_cast<const void*>(base), sizeof f);
+      bool zero = true;
+      for (const float x : f) zero = zero && x == 0.0f;
+      std::string line;
+      std::snprintf(t, sizeof t, "gpu:     s%u+%u V# 0x%llx (%u records, stride %u):", k, d * 4, static_cast<unsigned long long>(base), v[2],
+                    (v[1] >> 16) & 0x3FFFu);
+      line = t;
+      if (!read || zero) {
+        line += read ? " all zero" : " not readable";
+      } else {
+        for (const float x : f) {
+          std::snprintf(t, sizeof t, " %g", x);
+          line += t;
+        }
+      }
+      memory.push_back(std::move(line));
+    }
+    for (const std::string& line : memory) logf("%s", line.c_str());
+    memory.clear();
+  }
+}
+
+// The watch (AMERICAS_WATCH_PIXEL / the lab's "watch <text>") on compute programs too: a dispatch
+// whose pipeline's description holds the text logs its user SGPRs (from s0) and their tables,
+// at most 4 dispatches per "watch" (the 64x64x64 colour-grading table's builder, 90d680d5...,
+// reads only buffers and tables).
+std::atomic<int> g_watch_compute_told{0};
+std::atomic<bool> g_watch_lab{false};  // the lab's "watch" was given (watch_pixel_program)
+void watch_compute(const HostList& h, const uint32_t* cs) {
+  // Nothing to do in a run without the watch: no lock per dispatch.
+  static const bool from_start = GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", nullptr, 0) != 0;
+  if (!from_start && !g_watch_lab.load(std::memory_order_relaxed)) return;
+  std::string watch;
+  {
+    std::lock_guard g(g_watch_pixel_lock);
+    if (!g_watch_pixel_read) {
+      char text[64] = {};
+      if (GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", text, sizeof text)) g_watch_pixel = text;
+      g_watch_pixel_read = true;
+    }
+    watch = g_watch_pixel;
+  }
+  if (watch.empty() || g_watch_compute_told.load(std::memory_order_relaxed) >= 4) return;
+  const std::string what = describe_pipeline(h.pipeline);
+  if (what.find(watch) == std::string::npos || g_watch_compute_told.fetch_add(1, std::memory_order_relaxed) >= 4) return;
+  std::string regs;
+  for (uint32_t k = 0; k < kUserDataConstants && k < 16; ++k) {
+    char t[16];
+    std::snprintf(t, sizeof t, " %08x", cs[k]);
+    regs += t;
+  }
+  logf("gpu: watched compute program %s: user SGPRs%s", what.substr(0, 160).c_str(), regs.c_str());
+  log_program_tables(cs, 0);
+}
+
 void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   const void* rs_object = nullptr;
   ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
@@ -1804,7 +1912,6 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
         // One log line per V# (a log line holds 2,048 characters: one line for all of them ended
         // at the table's +480, before the light PS's scale V#s at +672 and +5696).
         std::string regs;
-        std::vector<std::string> memory;
         for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
           char t[16];
           std::snprintf(t, sizeof t, " %08x", ps[k]);
@@ -1812,52 +1919,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
         }
         logf("gpu: watched pixel program (draw %llu of it) %s: user SGPRs%s", static_cast<unsigned long long>(n + 1),
              describe_pipeline(h.pipeline).substr(0, 160).c_str(), regs.c_str());
-        // Each user SGPR that looks like a 32-bit table address (the light PS copies s9 to s10 and
-        // zeroes s9: two 32-bit tables, at s8 and s9): the buffer descriptors (V#s) in its first
-        // 6 KiB and the first 16 floats of the buffer each names, or "all zero".
-        for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
-          const uint64_t table = ps[k];
-          if (table < 0x10000) continue;
-          std::vector<uint32_t> words(1536);
-          // As much as can be read (the table may end where its memory does).
-          bool table_read = false;
-          for (const size_t bytes : {size_t{6144}, size_t{2048}, size_t{512}, size_t{256}}) {
-            std::fill(words.begin(), words.end(), 0u);
-            table_read = read_as_gpu(words.data(), table, bytes) || guarded_copy(words.data(), reinterpret_cast<const void*>(table), bytes);
-            if (table_read) break;
-          }
-          if (!table_read) {
-            logf("gpu:   table s%u = 0x%llx: not readable", k, static_cast<unsigned long long>(table));
-            continue;
-          }
-          logf("gpu:   table s%u = 0x%llx:", k, static_cast<unsigned long long>(table));
-          char t[96];
-          for (uint32_t d = 0; d + 3 < 1536; d += 4) {
-            const uint32_t* v = words.data() + d;
-            const uint64_t base = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
-            // Not a V#. (Title memory starts low: the light PS's constant buffer is at 0xf3bf960.)
-            if ((v[3] >> 30) != 0 || (v[3] & 0xFFFu) != 0xFACu || !v[2] || base < 0x10000) continue;
-            float f[24] = {};
-            const bool read = read_as_gpu(f, base, sizeof f) || guarded_copy(f, reinterpret_cast<const void*>(base), sizeof f);
-            bool zero = true;
-            for (const float x : f) zero = zero && x == 0.0f;
-            std::string line;
-            std::snprintf(t, sizeof t, "gpu:     s%u+%u V# 0x%llx (%u records, stride %u):", k, d * 4, static_cast<unsigned long long>(base), v[2],
-                          (v[1] >> 16) & 0x3FFFu);
-            line = t;
-            if (!read || zero) {
-              line += read ? " all zero" : " not readable";
-            } else {
-              for (const float x : f) {
-                std::snprintf(t, sizeof t, " %g", x);
-                line += t;
-              }
-            }
-            memory.push_back(std::move(line));
-          }
-          for (const std::string& line : memory) logf("%s", line.c_str());
-          memory.clear();
-        }
+        log_program_tables(ps, kUserDataFirst);
       }
     }
   }
@@ -5246,6 +5308,8 @@ void watch_pixel_program(const std::string& text) {
   g_watch_pixel_all = true;  // its next draws, from the first
   g_watch_pixel_seen = 0;
   g_watch_pixel_told = 0;
+  g_watch_compute_told = 0;
+  g_watch_lab = true;
 }
 
 void report_debug_buffer_now() { report_debug_buffer(); }

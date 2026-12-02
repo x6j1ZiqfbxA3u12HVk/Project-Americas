@@ -12,6 +12,9 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   zero <k>              site k's image read as one the table lacks (reads 0)
   set <a-b> <v>         image reads at sites a..b return v in every channel (bisect a term)
   clamp <max>           its first output's colour: NaN, infinite and negative to 0, at most max
+  ident3d [which]       3D samples (all, or e.g. 3) return their coordinate (a grading table left out)
+  probe3d <k> [z]       3D sample k reads its table at the pixel's screen position, depth z (0.5),
+                        and the first output shows that: a slice of the table
   restore               the original back in the cache
 
 Variants live in C:\\Project Americas\\logs\\lab\\variants\\<marker>\\ (the original: original.dxil).
@@ -107,6 +110,43 @@ def main():
             pieces.append(" r = %s;" % value)
             prev = end
         src = "".join(pieces) + src[prev:]
+    elif how == "ident3d":
+        # Every 3D sample returns its own coordinate: a colour-grading table taken out (identity).
+        # Optional: which of them (0-based, file order, e.g. "1,3"); all by default.
+        call = "float4 rf = am_sample_3d(im, sm, cc, 0.0f);"
+        which = ranges(args[0]) if args else None
+        pieces, prev, k = [], 0, 0
+        while True:
+            at = src.find(call, prev)
+            if at < 0:
+                break
+            pieces.append(src[prev:at + len(call)])
+            if which is None or k in which:
+                pieces.append(" rf = float4(cc, 1.0f);")
+            prev, k = at + len(call), k + 1
+        src = "".join(pieces) + src[prev:]
+        print("3D samples:", k, "made identity:", sorted(which) if which is not None else "all")
+    elif how == "probe3d":
+        # 3D sample k reads the table at the pixel's screen position instead (x, y across the
+        # screen, z = the given depth, 0.5 by default), and the first output shows it: a slice
+        # of the table to look at (shot) and measure (stats).
+        k_want, depth = int(args[0]), (args[1] if len(args) > 1 else "0.5")
+        call = "float4 rf = am_sample_3d(im, sm, cc, 0.0f);"
+        at, k = -1, -1
+        while k < k_want:
+            at = src.find(call, at + 1)
+            if at < 0:
+                sys.exit("there is no 3D sample %d" % k_want)
+            k += 1
+        probe = (" rf = am_sample_3d(im, sm, float3(am_in.am_pos.x / 2560.0f, am_in.am_pos.y / 1440.0f, %s), 0.0f);"
+                 " am_probe = rf; am_probed = true;" % depth)
+        src = src[:at + len(call)] + probe + src[at + len(call):]
+        src = src.replace("void am_body(AmIn am_in, inout AmOut am_o) {",
+                          "static float4 am_probe = 0.0f; static bool am_probed = false;\n"
+                          "void am_body(AmIn am_in, inout AmOut am_o) {", 1)
+        if src.count(OUT0) != 1:
+            sys.exit("its first output is not written in the expected form")
+        src = src.replace(OUT0, OUT0[:-1] + " if (am_probed) am_o.o0 = float4(am_probe.rgb, 1.0f); }")
     elif how == "clamp":
         if src.count(OUT0) != 1:
             sys.exit("its first output is not written in the expected form")
