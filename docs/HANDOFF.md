@@ -162,7 +162,22 @@ Start there: `grep -rn "<concept>" ref\<that folder>\crates` (for example `Execu
 `page table`, `mesh`, `physical`, `CopyPageMappings`).
 
 **The console SDK docs** (`tools\gdkx-docs`, `gdkx-headers`): read to match behaviour; never copy,
-never run its executables; name the page you used.
+never run its executables; name the page you used. The public Xbox docs are also searchable by
+meaning through the `xbox-docs` MCP server (`.mcp.json`, https://docs.xbox.com/mcp: tools
+`search_xbox_game_development`, `query_docs_filesystem_xbox_game_development`; public pages only,
+including the D3D12.X reference; the local SDK docs stay the primary source).
+
+**New reference (2026-12-02): `ref\Xiaohu-Victory-Nvidia-v1.9.14`** (a VIctory fork for 12 GB NVIDIA
+cards, `docsindings.md`, `docsork-ray-tracing.md`, `FORK.md`). Worth reading for: device losses
+that were page faults "in a texture made and shown in the last tenth of a second" (`VICTORY_SHOW_AFTER`:
+a slot shows a new texture only after the submission with its upload finished,
+`cratesictory-gpu\src\descriptor\host.rs`); texture eviction that keeps textures a table showed
+recently (a texture drawn through a table every frame never asks again, so its last use looks old;
+`resource.rs` `slot_evict`, off in their tuned profile); and **ray tracing**: the title's indirect
+light and the shadows of its lamps and sun are ray traced in compute code with the hardware
+instructions `image_bvh64_intersect_ray` / `image_bvh_intersect_ray` and a builder of 52 programs;
+with `VICTORY_BVH_BUILDER=1` rooms get their indirect light (~40 ms a frame). Ours answers those
+instructions "no hit" and our builder hangs the GPU: the way to the missing light.
 
 ## 4. State and next steps (replace this section every session)
 
@@ -318,7 +333,13 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    no held or still-recording list began before it (oldest_held_list_epoch for why 1/2, plus the
    epochs of lists being recorded) blocked releases: "3.7 GiB on its way out", video memory 14.9 of
    13.9 GiB, shared 6.9 of 7.3 GiB, and the AMD driver hung for good (run 2046: the user had to
-   reboot). Reverted. **Next:** make lists keep the textures they name alive themselves (a
+   reboot). Reverted. Our DRED page-fault reports name **no** allocation, live or recently freed, at
+the address (maybe AMD leaves those lists empty). The new reference's equivalent losses were faults in
+a texture made and shown within the last tenth of a second (its fix `VICTORY_SHOW_AFTER`: a new
+texture's slot shows only once its upload's submission finished); our drops throw out textures shown
+through the table every frame (their `last_use` is set only when the CPU names them), which are then
+made again at once: test that path first (protect textures the table showed recently, as
+`slot_evict` does; table entries of new textures only after their upload ran). **Then:** make lists keep the textures they name alive themselves (a
    per-host-list list of ComPtr references released with its allocator's fence, as D3D12 expects)
    instead of a global hold; find those sites (grep host textures recorded into host lists outside
    the binding table); then one live run with `-StopWhen "device was lost"` while the user is

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "xbox-docs": {
+      "type": "http",
+      "url": "https://docs.xbox.com/mcp"
+    }
+  }
+}
