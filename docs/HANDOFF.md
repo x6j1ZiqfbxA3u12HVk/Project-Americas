@@ -223,6 +223,26 @@ SHAPE mixer or WASAPI output yet (PLAN.md 5.8, milestone M5): every voice is sil
    reads `CS_CacheScreenSpaceRadiance`, compute `a7f080d58395...`, which our runs never dispatch:
    find why); ours (`AMERICAS_AMBIENT`) is a flat first version. User's choice (2026-12-02): a
    finer stand-in, not the console's builder, once the direct light is right.
+   **Compared with the references (2026-12-02, user's request):** xcl-main (generic layer, no
+   title-specific lighting code; its GPU reads title memory directly, `gpu/uma.rs`), victory
+   (`ref\RAZDA4A-XEN-source\...`) and jaxe-main (same upstream as victory). Ruled out here: the
+   ray instruction (ours answers "no hit", lit), skipped dispatches (only the structure builder's),
+   shadow maps (drawn), the light-scale factor (above), and jaxe's black-light trap (R9G9B9E5
+   views of the R32_UINT textures the lighting's compute writes, filled from unwritten title
+   memory: jaxe `crates\jaxe-gpu\src\resource.rs` `alias_of`; ours aliases them, and our check
+   "a texture from title memory over GPU texture" logs none). **Census of textures shaders read
+   but we never made** (run 1202-0459, bindings.cpp `report_not_made`, every 5 s): no arrays or
+   cubes; **four 3D volumes from title memory**: 33x33x33 R16G16B16A16_FLOAT at 0xbc5799000
+   (read ~1,000 times / 5 s: a sky/cloud table or the colour-grading volume), 32^3 R8 (6 mips),
+   32^3 R10G10B10A2, 128^3 BC5 (8 mips); all mode 5 (4 KiB S). texture_from_descriptor makes 2D
+   only. **To make them:** 3D textures in S and D modes are *thick* (3D blocks over several depth
+   slices; victory `crates\victory-formats\src\texture.rs`, `thick`, BLOCK_256_3D/BLOCK_1K_3D,
+   from addrlib's GFX10 equations): our layout.cpp is thin only. Add the thick layout and detile,
+   then type 10 in texture_from_descriptor with a Texture3D view. Also the 2D BC1/BC7 T#s missed
+   once or twice each (streaming). The upstream translator fixes victory lists
+   (`docs\upstream-sync-analysis.md`: v_med3 with -0 and denormals, cube-face coordinates and
+   v_mul_legacy_f32 flushing denormals, 64-bit compares on AMD, a loop to a no-output end is not a
+   discard) are worth checking against ours, though none explains a uniform 1000x.
    **Video memory:** Task Manager in the world: dedicated 12.8 of 16 GB, shared ~5-6 of 8 GB, the
    3D engine ~0 %, a copy engine 13 %: over the budget the OS pages allocations between video and
    system memory (copy engine traffic, submissions waiting on residency). Measure with

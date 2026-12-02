@@ -649,6 +649,47 @@ struct Bindings {
   std::vector<std::pair<D3D12_SAMPLER_DESC, uint32_t>> sampler_slots;  // the host samplers made, by heap slot
 
   // Reads the misses the GPU queued last time: samplers are added; unknown images are counted.
+  // The T#s shaders used that no texture was made for (they read zeros): how many times each was
+  // seen missing. Every 5 s a census by kind (type, first mip, slices), with examples: only plain
+  // 2D textures of one slice from mip 0 are made from title memory (texture_from_descriptor);
+  // arrays, cubes, 3D textures and views from a later mip are not (the dark world, 2026-12-02).
+  std::map<std::array<uint32_t, 8>, uint64_t> not_made;
+  uint64_t not_made_logged_at = 0;
+  int not_made_lines = 0;
+  void report_not_made() {
+    const uint64_t now = GetTickCount64();
+    if (not_made.empty() || now - not_made_logged_at < 5000 || not_made_lines >= 40) return;
+    not_made_logged_at = now;
+    ++not_made_lines;
+    static const char* const kTypes[16] = {"buffer", "?1", "?2", "?3", "?4", "?5", "?6", "?7",
+                                           "1D", "2D", "3D", "cube", "1D array", "2D array", "2D MSAA", "2D MSAA array"};
+    std::map<std::string, std::pair<uint64_t, uint64_t>> kinds;  // kind -> (distinct T#s, times missed)
+    for (const auto& [w, n] : not_made) {
+      const uint32_t type = w[3] >> 28, base = (w[3] >> 12) & 15;
+      const uint32_t slices = (w[4] & 0x1FFF) + 1;
+      const std::string kind = std::string(kTypes[type]) + (base ? ", from mip " + std::to_string(base) : "") +
+                               (type != 10 && slices > 1 ? ", " + std::to_string(slices) + " slices" : "");
+      auto& k = kinds[kind];
+      ++k.first;
+      k.second += n;
+    }
+    std::string text;
+    for (const auto& [kind, c] : kinds) text += " [" + kind + ": " + std::to_string(c.first) + " T#s, missed " + std::to_string(c.second) + "x]";
+    logf("gpu: textures shaders read but we never made (they read zeros), %zu T#s:%s", not_made.size(), text.c_str());
+    // The most missed, decoded.
+    std::vector<std::pair<uint64_t, const std::array<uint32_t, 8>*>> most;
+    for (const auto& [w, n] : not_made) most.push_back({n, &w});
+    std::sort(most.begin(), most.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t k = 0; k < most.size() && k < (not_made_lines <= 2 ? 24u : 8u); ++k) {
+      const auto& w = *most[k].second;
+      const uint64_t address = (uint64_t{w[0]} | (uint64_t{w[1] & 0xFF} << 32)) << 8;
+      logf("gpu:   not made: %s %ux%u x%u, format %u, mips %u-%u, mode %u, at 0x%llx: missed %llux (T# %08x %08x %08x %08x %08x %08x %08x %08x)",
+           kTypes[w[3] >> 28], ((((w[2] & 0x3FFF) << 2) | (w[1] >> 30)) + 1), ((w[2] >> 14) & 0xFFFF) + 1, (w[4] & 0x1FFF) + 1,
+           (w[1] >> 20) & 0x1FF, (w[3] >> 12) & 15, (w[3] >> 16) & 15, (w[3] >> 20) & 31, static_cast<unsigned long long>(address),
+           static_cast<unsigned long long>(most[k].first), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+  }
+
   void take_misses() {
     if (readback_state != Readback::in_flight || !present::host_gpu()->done(readback_fence)) return;
     readback_state = Readback::idle;
@@ -691,11 +732,17 @@ struct Bindings {
                r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], static_cast<unsigned long long>(frames),
                last.empty() ? " never given back before" : last.c_str());
         }
-      } else if (r[0] == 1 && unknown_images.fetch_add(1) < 8) {
-        logf("gpu: a shader used a texture we did not make (T# %08x %08x %08x %08x %08x %08x %08x %08x)", r[4], r[5], r[6], r[7],
-             r[8], r[9], r[10], r[11]);
+      } else if (r[0] == 1) {
+        if (unknown_images.fetch_add(1) < 8) {
+          logf("gpu: a shader used a texture we did not make (T# %08x %08x %08x %08x %08x %08x %08x %08x)", r[4], r[5], r[6], r[7],
+               r[8], r[9], r[10], r[11]);
+        }
+        std::array<uint32_t, 8> key;
+        std::copy(r + 4, r + 12, key.begin());
+        ++not_made[key];
       }
     }
+    report_not_made();
     D3D12_RANGE none{0, 0};
     readback->Unmap(0, &none);
   }
