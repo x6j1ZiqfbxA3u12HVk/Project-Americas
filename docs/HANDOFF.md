@@ -162,6 +162,23 @@ Boots, menus by script, world loads and runs without losing the GPU (run
 this exposed is fixed (lazy pages read before their upload).
 
 ### Do this next, in order
+0. **The frame rate (0-1 fps; Task Manager: 3D 0 %, compute 0 %, copy ~22 %): the GPU starves.**
+   Found 2026-12-02 ~03:00 (runs 1202-0243, 0252 `hold-stacks`):
+   * The four console compute queues hold lists whose memory-value wait (fence values like 2245 at
+     0xd843802a8) is written by a graphics-queue list **the game executes only when our hold is
+     broken** (by the 2 s let-go, `AMERICAS_LIST_WAIT_MS`, or by the present forcing held work).
+     So the dependency runs through the game's CPU: GPU-side waits alone (research item 2,
+     phase C) would turn the stall into a GPU hang. With `AMERICAS_LIST_WAIT_MS=60000` frames
+     still advance (~0.3 fps): the present breaks the holds every frame.
+   * Three stack captures 30 s apart (`scripts\stacks.py`) show our threads **waiting, not
+     working**, at the same spots: three upload workers in `Bindings::fill_upload` (+0x4a6: its
+     copies out of title memory, which fault pages in), two pipeline makers in
+     `make_host_compute` (+0x257), a thread in `ValueWriter::add` (list.cpp), the game's submitting
+     thread in `queue_op` (waiting for a console queue's lock). Next: find the lock or wait they
+     share (likely title memory's page-fault lock, the pipeline cache lock or a compile slot) and
+     which thread holds it; then decide the queue rewrite (research item 2) with that known.
+   * The in-game "compiling: compute pipelines N of M (0 new)" line counts pipelines made from the
+     library, not compiles: rename it.
 1. **Why the picture is so dark: the ray-traced indirect light is missing (likely cause, found
    2026-12-02).** Run 1202-0220 dumped a real world frame (`AMERICAS_TRACE_FRAMES=2260`; the
    automatic "world frame" dump catches loading frames, as in runs 0211 and 0148): G-buffer full,
@@ -191,6 +208,15 @@ this exposed is fixed (lazy pages read before their upload).
    time left is far too high now.
 5. The rest of the 4,389 programs the position fix changed compile later with a full
    `prebuild.ps1` when the user is away (ask first: large).
+
+### The ambient stand-in (2026-12-02, first version, on by default)
+`AMERICAS_AMBIENT=<share>` (unset: 1; 0: off), list.cpp `record_ambient`: right after the screen
+probes' resolve (`CS_ScreenProbes_TemporalResolve_*`, six markers in `ambient_after`; the world
+runs `388080d5…`), the diffuse light it wrote (R9G9B9E5 in an R32_UINT image, descriptor at dword
+176 of root parameter 1's table, 2560x1440, two images alternating) is raised to `share` times the
+mean of its lit texels. First run (plain mean) changed little; the lit-texel mean is not yet seen
+in a run (the log line `ambient stand-in: lit texels' mean` every 64 passes says its scale). The
+reference's finer estimate: ref\RAZDA4A-XEN-source\...ictory-gpu\srcmbient.rs.
 
 ### Fixed this session (2026-12-02, after the position fix)
 * **Draws skipped while pipelines were made** (pipeline.cpp `console_host_pipeline` /

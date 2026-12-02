@@ -1046,6 +1046,217 @@ uint64_t spill_table(const uint32_t* dwords, uint32_t count) {
   return reinterpret_cast<uint64_t>(at);
 }
 
+// A stand-in for the indirect light the game traces rays for (AMERICAS_AMBIENT=<share>; unset:
+// 1, 0: off). With the console's ray-tracing structure builder off (AMERICAS_BVH_BUILDER) its rays
+// find nothing, and its screen probes' resolve (CS_ScreenProbes_TemporalResolve_*) leaves the sky's
+// light outdoors and none indoors: the world was dark and flat (run 1202-0220). Right after that
+// program, the diffuse light it wrote (R9G9B9E5 bits in a 32-bit integer image, its descriptor at
+// dword 176 of root parameter 1's table) is raised to at least `share` times its own mean over the
+// image. The reference does the same at the same place with a finer estimate from the frame
+// (ref\RAZDA4A-XEN-source\...\victory-gpu\src\ambient.rs: the light visible surfaces send out,
+// averaged in cells, as harmonics); this is a first, flat one.
+bool ambient_after(const std::string& marker) {
+  static const std::set<std::string> resolves{
+      "185f80d5699bff03d96e4af2a0c180d57d17ff039e2d6661",  // _a911b49c
+      "388080d512d5fe03b629ef959db580d50625fe03041d9297",  // _ReflectiveCaustics_a911b49c (the world's)
+      "478480d5ef23fe03d4a115f6765c80d5f6f5ff0391fc26be",  // _757be8ff
+      "144080d5f375fe038effc28317b680d53d3fff030a03ad78",  // _ReflectiveCaustics_757be8ff
+      "d61880d5aa85fe032df8bc26080080d5c487ff03b7dfbd50",  // _CB_a1c765aa
+      "939b80d51fa1fe0300495767a61080d5f2fffe03643352f0",  // _CB_ReflectiveCaustics_a1c765aa
+  };
+  return resolves.count(marker) != 0;
+}
+
+float ambient_share() {
+  static const float share = [] {
+    char text[32] = {};
+    return GetEnvironmentVariableA("AMERICAS_AMBIENT", text, sizeof text) ? static_cast<float>(std::atof(text)) : 1.0f;
+  }();
+  return share;
+}
+
+struct AmbientPass {
+  std::mutex lock;
+  bool tried = false;
+  ComPtr<ID3D12RootSignature> root;
+  ComPtr<ID3D12PipelineState> mean, raise;
+  ComPtr<ID3D12Resource> sums;  // the mean of the lit texels (rgb) and their share (a), written by `mean`
+  ComPtr<ID3D12Resource> back;  // a readback copy of `sums`, logged now and then
+  uint64_t passes = 0;
+  uint32_t sums_view = 0;
+  std::map<ID3D12Resource*, std::pair<ComPtr<ID3D12Resource>, uint32_t>> views;  // the images' R32_UINT views
+};
+
+AmbientPass* ambient_pass() {
+  static AmbientPass pass;
+  std::lock_guard g(pass.lock);
+  if (pass.tried) return pass.raise ? &pass : nullptr;
+  pass.tried = true;
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu) return nullptr;
+  static const char* const kHlsl = R"hlsl(
+#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=5, b0)"
+cbuffer am_pass : register(b0) { uint am_image; uint am_sums; uint am_width; uint am_height; float am_share; };
+float3 am_unpack(uint v) {
+  return float3(v & 511u, (v >> 9) & 511u, (v >> 18) & 511u) * exp2(float(v >> 27) - 24.0f);
+}
+uint am_pack(float3 c) {
+  c = clamp(c, 0.0f, 65408.0f);
+  const float top = max(c.r, max(c.g, c.b));
+  int e = max(-16, int(floor(log2(max(top, 1e-30f))))) + 16;
+  float step = exp2(float(e - 24));
+  if (floor(top / step + 0.5f) >= 512.0f) { e += 1; step *= 2.0f; }
+  const uint3 m = min(uint3(floor(c / step + 0.5f)), 511u);
+  return m.r | (m.g << 9) | (m.b << 18) | (uint(clamp(e, 0, 31)) << 27);
+}
+groupshared float4 am_part[1024];
+[RootSignature(RS)]
+[numthreads(1024, 1, 1)]
+void mean(uint i : SV_GroupIndex) {
+  RWTexture2D<uint> light = ResourceDescriptorHeap[am_image];
+  // The mean of the texels that hold light (outdoors: the sky's), and how many do.
+  float4 sum = 0.0f;
+  const uint texels = am_width * am_height;
+  for (uint at = i; at < texels; at += 1024u) {
+    const float3 c = am_unpack(light[uint2(at % am_width, at / am_width)]);
+    if (all(c == c) && max(c.r, max(c.g, c.b)) > 0.0f) sum += float4(c, 1.0f);
+  }
+  am_part[i] = sum;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint half_ = 512u; half_ > 0u; half_ >>= 1) {
+    if (i < half_) am_part[i] += am_part[i + half_];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (i == 0u) {
+    RWByteAddressBuffer sums = ResourceDescriptorHeap[am_sums];
+    sums.Store4(0, asuint(float4(am_part[0].rgb / max(am_part[0].a, 1.0f), am_part[0].a / float(max(texels, 1u)))));
+  }
+}
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void raise(uint3 at : SV_DispatchThreadID) {
+  if (at.x >= am_width || at.y >= am_height) return;
+  RWTexture2D<uint> light = ResourceDescriptorHeap[am_image];
+  RWByteAddressBuffer sums = ResourceDescriptorHeap[am_sums];
+  const float3 least = asfloat(sums.Load3(0)) * am_share;
+  light[at.xy] = am_pack(max(am_unpack(light[at.xy]), least));
+}
+)hlsl";
+  const host::CompileResult mean = host::compile_hlsl(kHlsl, "mean", "cs_6_6");
+  const host::CompileResult raise = host::compile_hlsl(kHlsl, "raise", "cs_6_6");
+  if (!mean.ok || !raise.ok) {
+    logf("gpu: the ambient stand-in does not compile: %s", (mean.ok ? raise : mean).messages.substr(0, 300).c_str());
+    return nullptr;
+  }
+  if (FAILED(gpu->device->CreateRootSignature(0, raise.dxil.data(), raise.dxil.size(), IID_PPV_ARGS(&pass.root)))) return nullptr;
+  for (auto [code, pso] : {std::pair{&mean, std::addressof(pass.mean)}, std::pair{&raise, std::addressof(pass.raise)}}) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = pass.root.Get();
+    d.CS = {code->dxil.data(), code->dxil.size()};
+    if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(pso->GetAddressOf())))) return nullptr;
+  }
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC b{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+  if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  IID_PPV_ARGS(&pass.sums)))) {
+    return nullptr;
+  }
+  D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+  if (!(pass.sums_view = allocate_view_slot(&handle))) return nullptr;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+  u.Format = DXGI_FORMAT_R32_TYPELESS;
+  u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+  u.Buffer.NumElements = 64;
+  u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+  gpu->device->CreateUnorderedAccessView(pass.sums.Get(), nullptr, &u, handle);
+  D3D12_HEAP_PROPERTIES rb{};
+  rb.Type = D3D12_HEAP_TYPE_READBACK;
+  gpu->device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pass.back));
+  logf("gpu: ambient stand-in on (AMERICAS_AMBIENT share %.2f)", ambient_share());
+  return &pass;
+}
+
+// After a dispatch of the screen probes' resolve: the stand-in on the image it wrote.
+void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
+  if (ambient_share() <= 0.0f || !h.compute_args[1]) return;
+  AmbientPass* pass = ambient_pass();
+  if (!pass) return;
+  static std::atomic<int> told{0};
+  // The light image's descriptor: dword 176 of root parameter 1's table (title memory).
+  uint64_t bytes = 0;
+  const auto* words = static_cast<const uint32_t*>(gpu_bytes_at(h.compute_args[1] + 176 * 4, &bytes));
+  uint32_t t[8] = {};
+  if (!words || bytes < sizeof t) {
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: ambient stand-in: the light image's descriptor is not readable");
+    return;
+  }
+  std::memcpy(t, words, sizeof t);
+  const uint64_t address = (uint64_t{t[0]} | (uint64_t{t[1] & 0xFF} << 32)) << 8;
+  D3D12_RESOURCE_DESC desc{};
+  ID3D12Resource* image = host_texture_at(address, &desc);
+  if (!image) {
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: ambient stand-in: no host texture at 0x%llx", static_cast<unsigned long long>(address));
+    return;
+  }
+  const D3D12_RESOURCE_DESC hd = image->GetDesc();
+  if (hd.Format != DXGI_FORMAT_R32_UINT && hd.Format != DXGI_FORMAT_R32_TYPELESS) {
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: ambient stand-in: the light image at 0x%llx is format %u, not R32", static_cast<unsigned long long>(address), hd.Format);
+    return;
+  }
+  uint32_t view = 0;
+  {
+    std::lock_guard g(pass->lock);
+    auto& v = pass->views[image];
+    if (!v.second) {
+      D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+      if (!(v.second = allocate_view_slot(&handle))) return;
+      D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+      u.Format = DXGI_FORMAT_R32_UINT;
+      u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      present::host_gpu()->device->CreateUnorderedAccessView(image, nullptr, &u, handle);
+      v.first = image;
+      logf("gpu: ambient stand-in on the light image %llux%u at 0x%llx", static_cast<unsigned long long>(hd.Width), hd.Height,
+           static_cast<unsigned long long>(address));
+    }
+    view = v.second;
+  }
+  set_heaps(h, list);
+  const float share = ambient_share();
+  uint32_t constants[5] = {view, pass->sums_view, static_cast<uint32_t>(hd.Width), hd.Height, 0};
+  std::memcpy(&constants[4], &share, sizeof share);
+  D3D12_RESOURCE_BARRIER uav{};
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  list->SetComputeRootSignature(pass->root.Get());
+  list->SetComputeRoot32BitConstants(0, 5, constants, 0);
+  list->SetPipelineState(pass->mean.Get());
+  list->Dispatch(1, 1, 1);
+  list->ResourceBarrier(1, &uav);
+  list->SetPipelineState(pass->raise.Get());
+  list->Dispatch(static_cast<UINT>((hd.Width + 7) / 8), (hd.Height + 7) / 8, 1);
+  list->ResourceBarrier(1, &uav);
+  h.compute_bound = false;  // the next program binds its own root signature again
+  // Every 64th pass: what the last one found (read back from an earlier copy), and a new copy.
+  if (pass->back && (pass->passes++ % 64) == 0) {
+    float* got = nullptr;
+    const D3D12_RANGE some{0, 16};
+    if (pass->passes > 1 && SUCCEEDED(pass->back->Map(0, &some, reinterpret_cast<void**>(&got)))) {
+      logf("gpu: ambient stand-in: lit texels' mean %.6f %.6f %.6f, %.1f %% of the image lit (pass %llu)", got[0], got[1], got[2],
+           100.0 * got[3], static_cast<unsigned long long>(pass->passes));
+      const D3D12_RANGE none{0, 0};
+      pass->back->Unmap(0, &none);
+    }
+    D3D12_RESOURCE_BARRIER move{};
+    move.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    move.Transition = {pass->sums.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &move);
+    list->CopyBufferRegion(pass->back.Get(), 0, pass->sums.Get(), 0, 16);
+    std::swap(move.Transition.StateBefore, move.Transition.StateAfter);
+    list->ResourceBarrier(1, &move);
+  }
+}
+
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
@@ -1331,6 +1542,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   list->ResourceBarrier(1, &b);
   timing_end(list, timed);
   ++g_dispatches_run;
+  if (ambient_after(compute_marker_of(h.pipeline))) record_ambient(h, list);
 }
 
 // ClearUnorderedAccessViewUint / Float (view GPU handle, view CPU handle, resource, values,
