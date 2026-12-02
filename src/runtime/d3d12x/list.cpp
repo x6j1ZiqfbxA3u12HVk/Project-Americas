@@ -1428,6 +1428,26 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     char text[64] = {};
     return GetEnvironmentVariableA("AMERICAS_WATCH_PROGRAM", text, sizeof text) ? std::string(text) : std::string();
   }();
+  // The light-scale factor (ComputeLuxCompressionInfo, ff6780d5...: its table at s5, the output
+  // buffer's V# at byte 96 of it; it writes factor, 1/factor, x, 1/x there for the next frame's
+  // lighting): watched for CPU writes that would copy its page again over the GPU's value
+  // (watch_gpu_output), with the CPU's bytes there at the first dispatches. AMERICAS_WATCH_LUX=1.
+  static const bool watch_lux = GetEnvironmentVariableA("AMERICAS_WATCH_LUX", nullptr, 0) != 0;
+  if (watch_lux && compute_marker_of(h.pipeline).rfind("ff6780d5b7fdfe03", 0) == 0) {
+    uint32_t v[4] = {};
+    guarded_copy(v, reinterpret_cast<const void*>(uint64_t{cs[5]} + 96), sizeof v);
+    const uint64_t out = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
+    if (out) watch_gpu_output(out, "the light-scale factor");
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 12) {
+      float cpu[4] = {};
+      if (out) guarded_copy(cpu, reinterpret_cast<const void*>(out), sizeof cpu);
+      logf("gpu: light-scale factor program: table 0x%x, output 0x%llx (V# %08x %08x %08x %08x); the CPU's bytes there: %g %g %g %g; "
+           "the GPU sees it %s",
+           cs[5], static_cast<unsigned long long>(out), v[0], v[1], v[2], v[3], cpu[0], cpu[1], cpu[2], cpu[3],
+           !out ? "-" : gpu_sees(out, 16) ? "in title memory itself" : gpu_maps(out, 16) ? "in a lazy-pool copy (CPU writes to its page copy it again)" : "not mapped");
+    }
+  }
   if (!watched.empty() && compute_marker_of(h.pipeline).rfind(watched, 0) == 0) {
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -4449,15 +4469,18 @@ void submit_pieces(const std::vector<Piece>& pieces) {
     collect_writes(*p.rec, writes, p.from, p.to);
     if (gpu && p.host) host_lists.push_back(p.host);
   }
-  if (host_lists.empty()) {
-    if (!writes.empty()) value_writer().add(0, std::move(writes));  // nothing runs on the host: in order, now
-    return;
-  }
   // The upkeep runs ahead of the title's lists: the page table's changes, textures whose memory
   // the title wrote before submitting, the binding table. It is made and submitted under one
   // lock, so the GPU runs upkeeps in the order they were made and its tables only move forward
-  // (several threads submit: the title's queues, held queues' thread).
+  // (several threads submit: the title's queues, held queues' thread). The value writes go to the
+  // writer under it too, so they land in submission order: added after the lock, a thread's
+  // older writes could land after another's newer ones (2244 over 2245 at the same address).
   static std::mutex order;
+  if (host_lists.empty()) {
+    std::lock_guard in_order(order);
+    if (!writes.empty()) value_writer().add(0, std::move(writes));  // nothing runs on the host: in order, now
+    return;
+  }
   const bool traced = frame_traced();
   LARGE_INTEGER t0{}, t1{}, t2{}, t3{};
   if (traced) QueryPerformanceCounter(&t0);
@@ -4484,8 +4507,9 @@ void submit_pieces(const std::vector<Piece>& pieces) {
     page_table_submitted(done, uploads);
     bindings_submitted(done, uploads);
   }
-  in_order.unlock();
+  if (!writes.empty()) value_writer().add(done, std::move(writes));
   g_last_submitted.store(done, std::memory_order_release);
+  in_order.unlock();
   {
     std::vector<std::string> programs;
     for (const Piece& p : pieces) {
@@ -4496,7 +4520,6 @@ void submit_pieces(const std::vector<Piece>& pieces) {
     }
     note_submitted(done, std::move(programs));
   }
-  if (!writes.empty()) value_writer().add(done, std::move(writes));
   for (const Piece& p : pieces) {
     if (p.host && p.allocator_fence) p.allocator_fence->store(done);
   }

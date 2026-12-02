@@ -1125,41 +1125,57 @@ struct Bindings {
     // submission (and the storage threads' writes, which wait for the lock) for seconds: a frame
     // every 4-6 s with the GPU idle.
     //
-    // First the hot ones: changed at one of their last kHotChecks checks (a video's planes, a
-    // glyph atlas being filled), every one of them at every submission, up to kHotBytes. Taken
-    // in turn with the rest, a video's frame buffers (9 planes, 36 MiB, in turn with hundreds of
-    // new textures while the world loads) were often seen changed only after the frame drew
-    // them: a buffer showed the frame it held three frames before, the picture stepping back and
-    // forth.
-    const size_t n = textures.size();
-    uint64_t hot_budget = kHotBytes;
-    for (Texture& t : textures) {
-      if (t.dirty || t.watched || !t.resource || t.quiet >= kHotChecks || t.size > hot_budget) continue;
-      hot_budget -= t.size;
-      if (checksum_of(t.address, t.size) != t.checksum) {
+    // The live textures' checksums, taken by pick_live and hashed without the lock
+    // (upkeep_for_submission): a texture changed or dropped meanwhile is left for a later check.
+    for (const Watched& w : live_picks) {
+      if (w.index >= textures.size() || textures[w.index].address != w.address || textures[w.index].size != w.size) continue;
+      Texture& t = textures[w.index];
+      if (t.dirty || t.watched || !t.resource || t.checksum != w.checksum) continue;
+      if (w.now != w.checksum) {
         t.mark_whole();
         t.why = kWhyLive;
         t.quiet = 0;
       } else {
         ++t.quiet;
       }
+    }
+    live_picks.clear();
+  }
+
+  // Under the lock, before the upkeep: the live textures to hash at this submission (hashed
+  // without the lock, then applied by check_live). Hashed under it, up to 160 MiB a submission
+  // held the lock ~4 ms each time, and the title's threads making views waited for it (a game
+  // render thread 28 % in bind_texture_view's lock, run 1202-0416).
+  //
+  // First the hot ones: changed at one of their last kHotChecks checks (a video's planes, a
+  // glyph atlas being filled), every one of them at every submission, up to kHotBytes. Taken
+  // in turn with the rest, a video's frame buffers (9 planes, 36 MiB, in turn with hundreds of
+  // new textures while the world loads) were often seen changed only after the frame drew
+  // them: a buffer showed the frame it held three frames before, the picture stepping back and
+  // forth.
+  std::vector<Watched> live_picks;
+  void pick_live(std::vector<Watched>& picks) {
+    picks.clear();
+    const size_t n = textures.size();
+    uint64_t hot_budget = kHotBytes;
+    for (size_t i = 0; i < n; ++i) {
+      const Texture& t = textures[i];
+      if (t.dirty || t.watched || !t.resource || t.quiet >= kHotChecks || t.size > hot_budget) continue;
+      hot_budget -= t.size;
+      picks.push_back({i, t.address, t.size, t.checksum, 0});
     }
     uint64_t budget = kLiveBytes;
     size_t visited = 0;
     for (; visited < n && budget; ++visited) {
-      Texture& t = textures[(live_next + visited) % n];
+      const size_t i = (live_next + visited) % n;
+      const Texture& t = textures[i];
       if (t.dirty || t.watched || !t.resource || t.quiet > kLiveRounds || t.quiet < kHotChecks) continue;
       budget -= std::min(t.size, budget);
-      if (checksum_of(t.address, t.size) != t.checksum) {
-        t.mark_whole();
-        t.why = kWhyLive;
-        t.quiet = 0;
-      } else {
-        ++t.quiet;
-      }
+      picks.push_back({i, t.address, t.size, t.checksum, 0});
     }
     live_next = n ? (live_next + visited) % n : 0;
   }
+  void set_live_picks(std::vector<Watched>&& picks) { live_picks = std::move(picks); }
   // Uploads by what marked them (kWhy*), logged every 5 s with the textures uploaded most.
   uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
   uint64_t why_logged_at = 0;
@@ -2440,19 +2456,32 @@ ID3D12CommandList* upkeep_for_submission() {
     Bindings* b = ready();
     if (!b || !(list = b->begin_upkeep())) return nullptr;
   }
-  LARGE_INTEGER t0{}, t1{};
+  LARGE_INTEGER t0{}, t1{}, t2{};
   const bool traced = frame_traced();
   if (traced) QueryPerformanceCounter(&t0);
   flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
+  if (traced) QueryPerformanceCounter(&t2);
+  // The live textures' checksums, without the lock (applied in end_upkeep's check_live).
+  static std::vector<Bindings::Watched> picks;  // the upkeep runs under submit_pieces' order lock: one at a time
+  {
+    std::lock_guard g(bindings().lock);
+    Bindings* b = ready();
+    if (b) b->pick_live(picks);
+  }
+  for (Bindings::Watched& w : picks) w.now = checksum_of(w.address, w.size);
   if (traced) {
     QueryPerformanceCounter(&t1);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
-    trace_frame_event("upkeep: page table %.3f ms", 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart));
+    const auto ms = [&](LARGE_INTEGER a, LARGE_INTEGER b) { return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart); };
+    trace_frame_event("upkeep: page table %.3f ms, live hash %.3f ms (%zu textures, without the bindings' lock)", ms(t0, t2), ms(t2, t1), picks.size());
   }
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
-  return b ? b->end_upkeep(list) : nullptr;
+  if (!b) return nullptr;
+  b->set_live_picks(std::move(picks));
+  picks = {};
+  return b->end_upkeep(list);
 }
 
 void bindings_submitted(uint64_t fence_value, const void* list) {

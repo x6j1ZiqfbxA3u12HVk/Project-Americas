@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
@@ -34,6 +35,7 @@
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/object.h"
+#include "runtime/hle/wait_trace.h"
 #include "runtime/log.h"
 #include "runtime/memory/title_memory.h"
 
@@ -93,7 +95,10 @@ struct Fence : Object {
         }
       }
     }
-    for (HANDLE e : ready) SetEvent(e);
+    for (HANDLE e : ready) {
+      hle::wait_trace_note_set(e, "d3d12x: a fence reaching its value");
+      SetEvent(e);
+    }
   }
 };
 
@@ -110,6 +115,12 @@ const volatile uint64_t* WINAPI fence_value_address(Fence* self) {
 
 HRESULT WINAPI fence_set_event_on_completion(Fence* self, UINT64 value, HANDLE event) {
   trace(self, 9, "SetEventOnCompletion", value, reinterpret_cast<uint64_t>(event), 0);
+  if (event && hle::wait_trace_on()) {
+    char what[96];
+    std::snprintf(what, sizeof what, "fence %p value %llu (signalled by queue type %u)", static_cast<void*>(self),
+                  static_cast<unsigned long long>(value), self->signaller.load());
+    hle::wait_trace_note_purpose(event, what);
+  }
   {
     std::lock_guard g(self->lock);
     if (self->value < value) {
@@ -122,7 +133,10 @@ HRESULT WINAPI fence_set_event_on_completion(Fence* self, UINT64 value, HANDLE e
       return S_OK;
     }
   }
-  if (event) SetEvent(event);
+  if (event) {
+    hle::wait_trace_note_set(event, "d3d12x: SetEventOnCompletion, value already reached");
+    SetEvent(event);
+  }
   return S_OK;
 }
 

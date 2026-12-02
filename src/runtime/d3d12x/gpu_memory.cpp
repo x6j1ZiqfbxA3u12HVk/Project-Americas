@@ -1024,8 +1024,39 @@ void lazy_pool_pages_written(const int64_t* codes, uint64_t count) {
   }
 }
 
+namespace {
+std::atomic<uint64_t> g_watched_output{0};
+const char* g_watched_what = "";
+bool page_table_maps(uint64_t address, uint64_t size, bool lazy_too);
+void read_guarded(const void* from, void* to, size_t size) {
+  __try {
+    std::memcpy(to, from, size);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    std::memset(to, 0, size);
+  }
+}
+}  // namespace
+
+void watch_gpu_output(uint64_t address, const char* what) {
+  g_watched_what = what;
+  g_watched_output.store(address, std::memory_order_relaxed);
+}
+
 void lazy_pool_range_written(uint64_t address, uint64_t size) {
   if (!size || (address >> kAddressBits)) return;
+  if (const uint64_t watched = g_watched_output.load(std::memory_order_relaxed);
+      watched && watched / kPage >= address / kPage && watched / kPage <= (address + size - 1) / kPage) {
+    static std::atomic<int> told{0};
+    const bool lazy = page_table_maps(watched, 16, true) && !page_table_maps(watched, 16, false);
+    if (told.fetch_add(1, std::memory_order_relaxed) < 24) {
+      float cpu[4] = {};
+      read_guarded(reinterpret_cast<const void*>(watched), cpu, sizeof cpu);
+      logf("gpu memory: the CPU wrote 0x%llx+%llu, in the page of %s at 0x%llx (%s): its page is copied again from CPU memory, which "
+           "holds %g %g %g %g there",
+           static_cast<unsigned long long>(address), static_cast<unsigned long long>(size), g_watched_what, static_cast<unsigned long long>(watched),
+           lazy ? "a lazy-pool copy: the GPU's value is replaced" : "not a lazy-pool copy", cpu[0], cpu[1], cpu[2], cpu[3]);
+    }
+  }
   {
     GpuMemory& m = memory();
     std::lock_guard g(m.lock);

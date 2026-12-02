@@ -94,6 +94,11 @@ bool gpu_sees(uint64_t address, uint64_t size);
 // at the next page-table flush.
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count);
 void lazy_pool_range_written(uint64_t address, uint64_t size);
+// Diagnosis (the dark picture): an address a GPU program writes each frame for the next frame's
+// GPU work (the light-scale factor of ComputeLuxCompressionInfo). A CPU write to its 64 KiB page
+// re-uploads the whole lazy-pool page from CPU memory, which would replace the GPU's value with
+// the CPU's stale one: logged when it happens (lazy_pool_range_written).
+void watch_gpu_output(uint64_t address, const char* what);
 // Whether the page table maps [address, address + size) for the GPU's own work, lazy-pool copies
 // included (gpu_sees leaves them out: their CPU side may be newer).
 bool gpu_maps(uint64_t address, uint64_t size);
