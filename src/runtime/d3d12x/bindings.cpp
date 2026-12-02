@@ -1908,6 +1908,11 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
   const uint32_t width = (((w[2] & 0x3FFF) << 2) | (w[1] >> 30)) + 1, height = ((w[2] >> 14) & 0xFFFF) + 1;
   // The DXGI format with this image format; channels swapped (z y x w) means B8G8R8A8.
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  // One of our own T#s (view_format_code: 256 + the DXGI format, for a format without a console
+  // code) whose view the table lacks: its format is known exactly. Taken as not made, they read
+  // zeros: ~13,900 reads a run (run 1202-0823: the deferred lights' 1x1 R8G8B8A8_UINT, A8_UNORM
+  // masks, the R9G9B9E5 views of two 3D R32_UINT volumes the GPU writes).
+  if (image >= 256) format = static_cast<DXGI_FORMAT>(image - 256);
   for (uint32_t f = 1; f < 120 && !format; ++f) {
     const DXGI_FORMAT d = static_cast<DXGI_FORMAT>(f);
     if (typed_member(d) == d && image_format(f) == image) format = d;  // a typed format, not its typeless family's
@@ -2213,8 +2218,10 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       add_texture(b, resource, view, address, words, target, layout);
       return;
     }
-    // Not of a depth target: D3D12 copies depth only into depth of its own format.
-    if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
+    // Not of a depth target: D3D12 copies depth only into depth of its own format. 2D only (the
+    // copy is a 2D texture).
+    if (td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
         a.block == 1 && c.block == 1 && td.Format != resource.Format && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
       D3D12_RESOURCE_DESC cd{};
       cd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;

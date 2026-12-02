@@ -147,6 +147,14 @@ def main():
         if src.count(OUT0) != 1:
             sys.exit("its first output is not written in the expected form")
         src = src.replace(OUT0, OUT0[:-1] + " if (am_probed) am_o.o0 = float4(am_probe.rgb, 1.0f); }")
+    elif how == "ftz":
+        # Float compares with zero (the legacy multiply's `x == 0.0f`, v_cmp with 0) as the console
+        # reads them: a denormal is zero (exponent bits zero), whatever the host's denormal mode
+        # (the reference: victory emit/lower.rs legacy_mul / ftz).
+        pat = re.compile(r"(\(-asfloat\([^()]*\)\)|asfloat\([^()]*\)) == 0\.0f")
+        src, n = pat.subn(r"am_fz(\1)", src)
+        src = src.replace("void am_body(", "bool am_fz(float f) { return (asuint(f) & 0x7F800000u) == 0u; }\nvoid am_body(", 1)
+        print("compares with zero made denormal-aware:", n)
     elif how == "clamp":
         if src.count(OUT0) != 1:
             sys.exit("its first output is not written in the expected form")
