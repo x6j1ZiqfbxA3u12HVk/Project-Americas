@@ -87,6 +87,12 @@ struct TranslateInput {
   // program a crashed pipeline uses is listed in current-form.txt and takes today's form), so
   // the change compiles again only what needs it, not the ~4,500 pixel programs it touches.
   bool entry_wqm_quad_reads = false;
+  // The form from before 2026-12-02 09:00 for the legacy multiply (v_mul_legacy_f32,
+  // v_fma_legacy_f32): its zero test `x == 0.0f`, which a denormal fails on the host (today's
+  // form tests the exponent bits: a denormal counts as zero, as RDNA 2 flushes it). Most programs
+  // use it; a refresh keeps DXIL made from this form, and only programs listed in
+  // current-form.txt (the deferred lights' that wrote NaNs) take today's form.
+  bool legacy_mul_plain_zero = false;
   // Split mode (compute programs in the goto form whose group is one wave): the program as about
   // this many compute programs ("parts": runs of its blocks in reverse postorder, cut where few
   // branches cross, and before every block dozens of branches reach), for programs too large

@@ -1005,8 +1005,15 @@ const std::unordered_map<std::string, Handler>& table() {
     // with `A == 0.0f` a denormal times an infinity gave infinities and NaNs (the deferred lights:
     // ~11,600 NaN texels a frame, peaks 65,504; frame lab, run 1202-0836). The reference does
     // the same (victory emit/lower.rs legacy_mul, upstream 704d25eddb).
-    float_binary(t, "v_mul_legacy_f32",
-                 "select(or((asuint(A) & 0x7F800000u) == 0u, (asuint(B) & 0x7F800000u) == 0u), 0.0f, A * B)");
+    t["v_mul_legacy_f32"] = [](Ctx& c) {
+      if (!vector_form(c)) return false;
+      const std::string a = fsrc(c, 0), b = fsrc(c, 1);
+      const char* body = c.input && c.input->legacy_mul_plain_zero
+                             ? "select(or(A == 0.0f, B == 0.0f), 0.0f, A * B)"  // the older form (TranslateInput)
+                             : "select(or((asuint(A) & 0x7F800000u) == 0u, (asuint(B) & 0x7F800000u) == 0u), 0.0f, A * B)";
+      c.vwrite(vop_dst(c), fresult(c, fill(body, a, b)));
+      return true;
+    };
     float_binary(t, "v_max_f32", "max(A, B)");
     float_binary(t, "v_min_f32", "min(A, B)");
     float_binary(t, "v_ldexp_f32", "ldexp(A, float(asint(B)))");
@@ -1026,8 +1033,15 @@ const std::unordered_map<std::string, Handler>& table() {
     float_unary(t, "v_rndne_f32", "round(X)");
     float_ternary(t, "v_fma_f32", "mad(A, B, C)");
     float_ternary(t, "v_mad_f32", "mad(A, B, C)");
-    float_ternary(t, "v_fma_legacy_f32",
-                  "(select(or((asuint(A) & 0x7F800000u) == 0u, (asuint(B) & 0x7F800000u) == 0u), 0.0f, A * B) + C)");
+    t["v_fma_legacy_f32"] = [](Ctx& c) {
+      if (!vector_form(c) || !is_vop3(*c.in)) return c.fail(std::string(c.in->info->name));
+      const std::string a = fsrc(c, 0), b = fsrc(c, 1), d = fsrc(c, 2);
+      const char* body = c.input && c.input->legacy_mul_plain_zero
+                             ? "(select(or(A == 0.0f, B == 0.0f), 0.0f, A * B) + C)"  // the older form (TranslateInput)
+                             : "(select(or((asuint(A) & 0x7F800000u) == 0u, (asuint(B) & 0x7F800000u) == 0u), 0.0f, A * B) + C)";
+      c.vwrite(vop_dst(c), fresult(c, fill(body, a, b, d)));
+      return true;
+    };
     float_ternary(t, "v_max3_f32", "max(A, max(B, C))");
     float_ternary(t, "v_min3_f32", "min(A, min(B, C))");
     float_ternary(t, "v_med3_f32", "max(min(A, B), min(max(A, B), C))");
