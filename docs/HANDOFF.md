@@ -218,19 +218,34 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
   named by a T#, or written). Run 1118 went to 14.8 of 14.6 GiB briefly without trouble.
 
 ### Do this next, in order
-1. **Frame rate, CPU side** (run 1147's trace and samples, map kept): 90 submissions in 2.7 s, each
-   with an upkeep of 10-60 ms on the submitting thread: texture upload filling (10-35 ms; 238 ms
-   once, `begin` 154 ms: making upload buffers), live hashing (5-18 ms), page table (up to 10 ms),
-   table (3-4 ms). The 7 `UploadWorkers` sit idle: fill on them, off the submitting thread, and keep
-   upload memory in rings (research item 4). The render thread waits 33 % in the game for fences
-   (held queues: research items 2 and 5, GPU-side waits and value writes) and 22 % in
-   `FramePacer::wait` (check whether the game waits twice a frame on one event type: each wait then
-   waits for a new interval).
-2. **Frame rate, GPU side:** ~400 ms of GPU time a world frame (lab), the GPU busy 31-43 % live.
-   Biggest: `bef880d5` (~27 ms, 99 global loads: each goes through the page table and a non-uniform
-   descriptor: the reference binds such bases as root views per dispatch, `root_memory` in its
-   lower.rs), `786280d5` (now structured: measure again), a draw `6a39311d…` (~17 ms), `24ea80d5`
-   (in parts, ~14 ms), `15fb80d5`, `052680d5`, `868f80d5` (~12-15 ms each).
+1. **Decision for the user: the GPU's memory path (a full recompile).** ~400 ms of GPU time a world
+   frame (lab), the GPU busy only 31-43 % live. RGA (`tools\rga-2.15`, `-s dx12 -c gfx1200
+   --cs-blob <dxil> --rs-bin <rs>`; a root signature for our compute binding: RootFlags heap
+   directly indexed, RootConstants 20 at b0, UAV u0, RootConstants 4 at b1, UAV u3) on the hottest
+   programs: `bef880d5` 120 VGPRs (console 71), ISA 93 KB (console 20 KB), **243 waterfall loops**
+   (`v_readfirstlane` + `v_cmpx_eq` + `s_and_not1_wrexec` + `s_cbranch_execnz`: one per memory
+   access, because `am_load` reads the page table, then indexes the descriptor heap with a
+   non-uniform index); `786280d5` 192 VGPRs, ISA 169 KB (console 18 KB); `868f80d5` 256 VGPRs and
+   7 KB of scratch spills, ISA 343 KB (console 35 KB). The way out: one reserved (tiled) buffer over
+   the title's GPU addresses, the console's page mappings as its tile mappings (research item 12;
+   tiled resources tier 4 here, 47 address bits): every access one load at the address, no page
+   table, no waterfall. It changes `kRuntimeBinding` (every program's prelude): every program
+   recompiles (days). Ask the user before starting; prototype on one program in the lab first
+   (lab-variant `current` with a changed prelude).
+2. **Frame rate, CPU side** (runs 1147, 1209: traces, samples, maps kept): ~100 submissions in
+   2.7 s, upkeeps of 10-230 ms on the submitting thread. Since 1f70d70 (buffers not zeroed) the
+   upkeep's `begin` is ~5 ms. What is left, run 1209: live hash 804 ms in all (max 205 ms),
+   fill 440 ms (one of 146 ms for 2.2 MiB: ~15 MB/s), table (3-26 ms), page table (up to 22 ms),
+   and ~200 ms not in any of the timed parts once. Lead (not proven): hashing and detiling read
+   title memory the title never wrote, and the fault handler commits such pages on reads too
+   (title_memory.cpp `commit_on_fault`), a fault a page. Tried and reverted: skipping ranges
+   `VirtualQuery` calls uncommitted: views of one section disagree, so UI textures were missed and
+   the menu script went astray (run 1217). A correct test needs TitleMemory's own bitmap
+   (`committed_`, per section page) and proof that every writer (DirectStorage `write_pages`
+   included) sets it. The render thread waits 33 % in the game for fences (research items 2 and
+   5). `SetFrameIntervalX(8235, 3, 0)`: per the SDK's frame-scheduling page the period (3) is how
+   far the CPU may run ahead of the GPU (2 frames); our pacer ignores it (no throttle against the
+   GPU), which costs nothing at today's frame rate.
 3. **Brightness:** with the game's grading, dark scenes are near black. The exposure target (1x1
    R32G32B32A32F at 0xde826f000, (0.5 -1 -1 0)) is drawn by PS `b0b580d5e7b3ff03…` (pipeline
    blocks 918c2fa1…, words `03ffb3e7d7f2d5fe`): it loads one value (the averaged log luminance?),
