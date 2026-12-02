@@ -1675,6 +1675,13 @@ void clear_uav(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
 
 // A draw, when its pipeline has a host pipeline: the translated root signature and heaps, the
 // image binding table, each stage's user data, the draw.
+// AMERICAS_WATCH_PIXEL's state (below): set again by the frame lab (watch_pixel_program).
+std::mutex g_watch_pixel_lock;
+std::string g_watch_pixel;
+bool g_watch_pixel_read = false, g_watch_pixel_all = false;
+std::atomic<uint64_t> g_watch_pixel_seen{0};
+std::atomic<int> g_watch_pixel_told{0};
+
 void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   const void* rs_object = nullptr;
   ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
@@ -1716,15 +1723,24 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     // names title memory (a table or constants: high word under 0x10000), its first 32 floats as
     // the CPU sees them. Logged at the 1st, 50th, 500th, then every 2000th matching draw (the world's
     // light passes come thousands of draws in), at most 16 times.
-    static const std::string watch = [] {
-      char text[64] = {};
-      return GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", text, sizeof text) ? std::string(text) : std::string();
-    }();
-    static std::atomic<uint64_t> seen{0};
-    static std::atomic<int> told{0};
+    // The frame lab's "watch <text>" sets it again (watch_pixel_program): then its first 4 draws.
+    std::string watch;
+    bool all = false;
+    {
+      std::lock_guard g(g_watch_pixel_lock);
+      if (!g_watch_pixel_read) {
+        char text[64] = {};
+        if (GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", text, sizeof text)) g_watch_pixel = text;
+        g_watch_pixel_read = true;
+      }
+      watch = g_watch_pixel;
+      all = g_watch_pixel_all;
+    }
+    std::atomic<uint64_t>& seen = g_watch_pixel_seen;
+    std::atomic<int>& told = g_watch_pixel_told;
     if (!watch.empty() && told.load(std::memory_order_relaxed) < 16 && describe_pipeline(h.pipeline).find(watch) != std::string::npos) {
       const uint64_t n = seen.fetch_add(1, std::memory_order_relaxed);
-      if ((n == 0 || n == 49 || n == 499 || (n + 1) % 2000 == 0) && told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      if ((all || n == 0 || n == 49 || n == 499 || (n + 1) % 2000 == 0) && told.fetch_add(1, std::memory_order_relaxed) < (all ? 4 : 16)) {
         std::string regs, memory;
         for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
           char t[16];
@@ -1736,12 +1752,16 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
         // 6 KiB and the first 16 floats of the buffer each names, or "all zero".
         for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
           const uint64_t table = ps[k];
-          if (table < 0x10000000) continue;
+          if (table < 0x10000) continue;
           std::vector<uint32_t> words(1536);
-          if (!guarded_copy(words.data(), reinterpret_cast<const void*>(table), 6144) &&
-              !guarded_copy(words.data(), reinterpret_cast<const void*>(table), 2048)) {
-            continue;
+          // As much as can be read (the table may end where its memory does).
+          bool table_read = false;
+          for (const size_t bytes : {size_t{6144}, size_t{2048}, size_t{512}, size_t{256}}) {
+            std::fill(words.begin(), words.end(), 0u);
+            table_read = guarded_copy(words.data(), reinterpret_cast<const void*>(table), bytes);
+            if (table_read) break;
           }
+          if (!table_read) continue;
           char t[96];
           std::snprintf(t, sizeof t, "\n    table s%u = 0x%llx:", k, static_cast<unsigned long long>(table));
           memory += t;
@@ -4544,6 +4564,9 @@ Piece piece_of(const Recording& r, const Part& part, bool counted) {
 }
 
 void submit_pieces(const std::vector<Piece>& pieces) {
+  for (const Piece& p : pieces) {
+    if (p.rec && p.from == 0) replay_note_list(*p.rec);  // AMERICAS_REPLAY: the frame lab's capture (a list's first part)
+  }
   present::HostGpu* gpu = present::host_gpu();
   std::vector<ID3D12CommandList*> host_lists;
   std::vector<ValueWrite> writes;
@@ -5134,6 +5157,47 @@ HRESULT create_command_list(const uint32_t* desc, Object* allocator, Object* pip
   l->allocator = allocator;
   *out = l;
   return S_OK;
+}
+
+// ---- the frame lab (replay.cpp) ----
+
+uint64_t world_frame_number() { return g_world_summary.load(std::memory_order_relaxed); }
+
+void watch_pixel_program(const std::string& text) {
+  std::lock_guard g(g_watch_pixel_lock);
+  g_watch_pixel = text;
+  g_watch_pixel_read = true;
+  g_watch_pixel_all = true;  // its next draws, from the first
+  g_watch_pixel_seen = 0;
+  g_watch_pixel_told = 0;
+}
+
+void report_debug_buffer_now() { report_debug_buffer(); }
+
+void note_recording_targets(const Recording& r) {
+  for (const Command& c : r.commands) {
+    if (c.op == kSetRenderTargets) describe_targets(r, c);
+  }
+}
+
+// Each recording translated again into a list of ours (made once, reset each time), command by
+// command as the title recorded it, closed and submitted in order. The title stands still meanwhile
+// (its render thread is in the lab), so what the commands name is alive.
+void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, std::vector<void*>& lists) {
+  for (size_t i = 0; i < recordings.size(); ++i) {
+    if (lists.size() <= i) lists.push_back(make_object<CommandList>(list_kind()));
+    auto* l = static_cast<CommandList*>(lists[i]);
+    list_reset(l, nullptr, nullptr);
+    const Recording& r = *recordings[i];
+    l->rec.data = r.data;
+    l->rec.commands.reserve(r.commands.size());
+    for (const Command& c : r.commands) {
+      l->rec.commands.push_back(c);
+      forward(l, l->rec.commands.back());
+    }
+    list_close(l);
+    submit_lists(1, &lists[i]);
+  }
 }
 
 }  // namespace am::rt::d3d12x

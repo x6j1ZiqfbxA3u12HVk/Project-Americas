@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -38,9 +39,12 @@ struct Target {
 std::mutex g_lock;
 std::vector<Target> g_targets;
 
+std::atomic<bool> g_forced{false};  // the frame lab's "dump" (force_target_dumps)
+std::string g_forced_dir;           // and where its pictures go
+
 bool dump_wanted() {
   static const bool on = GetEnvironmentVariableA("AMERICAS_DUMP_TARGETS", nullptr, 0) != 0;
-  return on;
+  return on || g_forced.load(std::memory_order_relaxed);
 }
 
 float half_to_float(uint16_t h) {
@@ -166,6 +170,11 @@ void save(const std::filesystem::path& file, const std::vector<uint8_t>& rgb, ui
 }
 
 }  // namespace
+
+void force_target_dumps(bool on, const std::string& dir) {
+  g_forced_dir = on ? dir : std::string();
+  g_forced = on;
+}
 
 void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::string& label) {
   if (!dump_wanted() || !resource) return;
@@ -326,7 +335,8 @@ void dump_frame_targets() {
     const double pixels = static_cast<double>(w) * h;
     char name[96];
     std::snprintf(name, sizeof name, "target-%02d-%ux%u-f%u.bmp", n, w, h, static_cast<unsigned>(f));
-    save(proc->logs_dir() / name, rgb, w, h);
+    const std::filesystem::path dir = g_forced_dir.empty() ? proc->logs_dir() : std::filesystem::path(g_forced_dir);
+    save(dir / name, rgb, w, h);
     logf("targets: %s (%s): %.1f%% of pixels not black; means %.4f %.4f %.4f %.4f, peaks %.3f %.3f %.3f %.3f", name, t.label.c_str(),
          100.0 * lit / pixels, sum[0] / pixels, sum[1] / pixels, sum[2] / pixels, sum[3] / pixels, peak[0], peak[1], peak[2], peak[3]);
   }

@@ -132,12 +132,10 @@ void count_frame(bool shown) {
 
 }  // namespace
 
-HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* planes_in, const void* /*parameters*/) {
-  const auto* planes = static_cast<const PlaneParameters*>(planes_in);
-  trace(self, 32, "PresentX", plane_count, reinterpret_cast<uint64_t>(planes_in), 0);
-  trace_frame_event("present %llu begins", static_cast<unsigned long long>(frames_presented() + 1));
-  run_held_queues_for_present();  // the image is drawn by what the queues still hold
-  trace_frame_event("present: what the queues held is submitted");
+// The plane the title presents, shown in the window (and saved as a picture when asked); whether
+// it was shown. `lab_shot`: the frame lab's replay of it (replay.cpp), saved under that name, the
+// frame counters and the menu script left alone.
+static bool show_planes(UINT plane_count, const PlaneParameters* planes, const char* lab_shot) {
   bool shown = false;
   if (plane_count && planes && planes[0].resource_count && planes[0].resources) {
     const PlaneParameters& plane = planes[0];
@@ -173,12 +171,12 @@ HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* plane
              plane.color_space);
       }
       static std::atomic<uint64_t> presented{0};
-      const uint64_t frame = ++presented;
+      const uint64_t frame = lab_shot ? presented.load() : ++presented;
       const DXGI_FORMAT shown_as = present::swap_chain_format(image.format);
       uint32_t shot = 0;
-      script_on_frame();                                 // AMERICAS_SCRIPT's "next" watches frames
-      const bool scripted = script_wants_capture(shot);  // AMERICAS_SCRIPT's "capture"
-      const bool capture = (capture_wanted(frame) || scripted) && (shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_B8G8R8A8_UNORM ||
+      if (!lab_shot) script_on_frame();                                 // AMERICAS_SCRIPT's "next" watches frames
+      const bool scripted = !lab_shot && script_wants_capture(shot);  // AMERICAS_SCRIPT's "capture"
+      const bool capture = (lab_shot || capture_wanted(frame) || scripted) && (shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                                                     shown_as == DXGI_FORMAT_R10G10B10A2_UNORM);
       std::vector<uint8_t> pixels;
       if (present::Presenter* p = presenter()) shown = p->present(image, capture ? &pixels : nullptr);
@@ -193,13 +191,28 @@ HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* plane
         }
       }
       if (capture && shown) {
-        save_bmp(scripted ? "script-" + std::to_string(shot) : "frame-" + std::to_string(frame), pixels, width, height,
+        save_bmp(lab_shot ? std::string(lab_shot) : scripted ? "script-" + std::to_string(shot) : "frame-" + std::to_string(frame), pixels, width, height,
                  shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_R10G10B10A2_UNORM);
         if (scripted) logf("script: saved script-%u.bmp (frame %llu)", shot, static_cast<unsigned long long>(frame));
       }
     }
   }
+  return shown;
+}
+
+HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* planes_in, const void* /*parameters*/) {
+  const auto* planes = static_cast<const PlaneParameters*>(planes_in);
+  trace(self, 32, "PresentX", plane_count, reinterpret_cast<uint64_t>(planes_in), 0);
+  trace_frame_event("present %llu begins", static_cast<unsigned long long>(frames_presented() + 1));
+  run_held_queues_for_present();  // the image is drawn by what the queues still hold
+  trace_frame_event("present: what the queues held is submitted");
+  const bool shown = show_planes(plane_count, planes, nullptr);
   count_frame(shown);
+  // AMERICAS_REPLAY: at the frame captured, the title stands still here (its render thread holds
+  // the title's own lock) while the frame lab replays that frame on request.
+  if (replay_lab_due()) {
+    replay_lab([plane_count, planes](const char* shot) { show_planes(plane_count, planes, shot); });
+  }
   frame_present();
   return S_OK;
 }

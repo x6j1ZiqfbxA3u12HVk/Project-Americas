@@ -1,0 +1,234 @@
+// The frame lab: one world frame replayed on request while the title stands still, so a GPU
+// experiment costs seconds, not a game run (the user, 2026-12-02: the menus and loading take ~5 min
+// of every run).
+//
+// AMERICAS_REPLAY=world+N (N frames after the frame summary's world frame) or a frame number: the
+// recordings of every list submitted for that frame are kept (deep copies, as each list's first
+// part goes to the host GPU: list.cpp submit_pieces), and at that frame's present the title's
+// render thread stays in the lab. The title's other threads then wait for it (it holds the title's
+// own lock) or for work it would send; ours go on (uploads, pipeline makers, the window).
+//
+// The lab reads commands from logs\lab\do.txt (one a line; the file is taken once its size stays
+// the same for a quarter of a second, then deleted) and answers in the log ("lab:"):
+//   frame [n]          the captured frame translated and submitted again n times (1), then shown
+//                      in the window; CPU and GPU time logged
+//   shot <name>        the last replay's picture saved as logs\lab\<name>.bmp
+//   dump               a replay, then every render target the frame binds saved as
+//                      logs\lab\dump-<k>\target-*.bmp with its channels' means (as
+//                      AMERICAS_DUMP_TARGETS)
+//   reload <prefix>    pipelines with a program whose marker starts so make it again from its DXIL in
+//                      the cache (am-shaders translate a variant into the cache first)
+//   watch <text>       the next replay's first 4 draws of pipelines whose description holds the
+//                      text: their pixel program's tables and buffers (AMERICAS_WATCH_PIXEL)
+//   debug              AMERICAS_DEBUG_BUFFER's slots as the last replay left them (for a probe
+//                      variant of a program installed in the cache, then "reload")
+//   set NAME=VALUE     an environment switch (only those read at each use take it)
+//   resume             the title goes on (the lab does not come back)
+//   quit               the process ends
+//
+// Differences from the title's frame: the memory-value waits between the frame's lists are not
+// held (the captured memory has their values already); what the frame left in its own targets and
+// buffers (history, the light-scale factor) is the start of the next replay. The reference's
+// recorder writes a frame to disk instead (ref\jaxe-main\docs\replay.md); this one needs no copy
+// of the GPU's memory, and the title must be running.
+
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "runtime/d3d12x/commands.h"
+#include "runtime/d3d12x/d3d12x.h"
+#include "runtime/log.h"
+#include "runtime/present/host_gpu.h"
+#include "runtime/process.h"
+
+namespace am::rt::d3d12x {
+
+size_t forget_pipelines_of(const std::string& prefix);  // pipeline.cpp
+
+namespace {
+
+std::mutex g_lock;
+std::vector<std::shared_ptr<Recording>> g_frame;  // the captured frame's lists, in submission order
+uint64_t g_commands = 0;
+std::atomic<bool> g_ran{false};  // one lab a process
+
+// The frame to capture: its present's number (frames_presented() after it), UINT64_MAX while not
+// known (world+N before the world) or not asked.
+uint64_t target_frame() {
+  static uint64_t after_world = UINT64_MAX, fixed = UINT64_MAX;
+  static const bool asked = [] {
+    char text[32] = {};
+    if (!GetEnvironmentVariableA("AMERICAS_REPLAY", text, sizeof text)) return false;
+    if (std::strncmp(text, "world+", 6) == 0) after_world = std::strtoull(text + 6, nullptr, 10);
+    else fixed = std::strtoull(text, nullptr, 10);
+    logf("lab: the frame lab is on (AMERICAS_REPLAY=%s)", text);
+    return true;
+  }();
+  if (!asked) return UINT64_MAX;
+  if (fixed != UINT64_MAX) return fixed;
+  const uint64_t world = world_frame_number();
+  return world == UINT64_MAX ? UINT64_MAX : world + after_world;
+}
+
+// The frame now being recorded is the one to capture (its present is the next).
+bool capturing() {
+  if (g_ran.load(std::memory_order_relaxed)) return false;
+  const uint64_t t = target_frame();
+  return t != UINT64_MAX && frames_presented() + 1 == t;
+}
+
+std::filesystem::path lab_dir() {
+  TitleProcess* p = process();
+  std::filesystem::path d = p ? p->logs_dir() / "lab" : std::filesystem::path("lab");
+  std::error_code e;
+  std::filesystem::create_directories(d, e);
+  return d;
+}
+
+// The command file's lines once it is written whole (its size unchanged for 250 ms); empty when
+// there is none. The file is deleted.
+std::vector<std::string> take_commands(const std::filesystem::path& file) {
+  std::error_code e;
+  if (!std::filesystem::exists(file, e)) return {};
+  const auto first = std::filesystem::file_size(file, e);
+  Sleep(250);
+  if (e || std::filesystem::file_size(file, e) != first || e) return {};
+  std::vector<std::string> lines;
+  {
+    std::ifstream in(file);
+    std::string line;
+    while (std::getline(in, line)) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      if (!line.empty()) lines.push_back(line);
+    }
+  }
+  std::filesystem::remove(file, e);
+  return lines;
+}
+
+double ms_since(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
+}  // namespace
+
+void replay_note_list(const Recording& r) {
+  if (!capturing()) return;
+  auto copy = std::make_shared<Recording>(r);
+  std::lock_guard g(g_lock);
+  g_commands += copy->commands.size();
+  g_frame.push_back(std::move(copy));
+}
+
+bool replay_lab_due() { return capturing(); }
+
+void replay_lab(const std::function<void(const char* shot)>& show) {
+  if (g_ran.exchange(true)) return;
+  present::HostGpu* gpu = present::host_gpu();
+  std::vector<std::shared_ptr<Recording>> frame;
+  {
+    std::lock_guard g(g_lock);
+    frame = g_frame;
+  }
+  const std::filesystem::path dir = lab_dir(), file = dir / "do.txt";
+  std::error_code e;
+  std::filesystem::remove(file, e);
+  logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
+       "<name>, dump, reload <marker prefix>, watch <text>, debug, set NAME=VALUE, resume, quit",
+       static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
+       file.string().c_str());
+  if (gpu) gpu->wait_idle();
+  std::vector<void*> lists;
+  int dumps = 0;
+  // A replay: the frame's lists translated and submitted again, then waited for.
+  const auto replay = [&](double* cpu_ms, double* all_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    replay_recordings(frame, lists);
+    *cpu_ms = ms_since(t0);
+    if (gpu) gpu->wait_idle();
+    *all_ms = ms_since(t0);
+  };
+  for (;;) {
+    Sleep(250);
+    for (const std::string& line : take_commands(file)) {
+      std::istringstream words(line);
+      std::string what;
+      words >> what;
+      if (what == "frame") {
+        int n = 1;
+        words >> n;
+        n = std::max(n, 1);
+        for (int k = 0; k < n; ++k) {
+          double cpu = 0, all = 0;
+          replay(&cpu, &all);
+          show(nullptr);
+          logf("lab: frame replayed (%d of %d): translated and submitted in %.1f ms, done on the GPU after %.1f ms", k + 1, n, cpu, all);
+        }
+      } else if (what == "shot") {
+        std::string name;
+        words >> name;
+        if (name.empty()) name = "shot";
+        const std::string shot = "lab/" + name;
+        show(shot.c_str());
+        logf("lab: picture saved as logs\\%s.bmp", shot.c_str());
+      } else if (what == "dump") {
+        const std::filesystem::path to = dir / ("dump-" + std::to_string(++dumps));
+        std::filesystem::create_directories(to, e);
+        force_target_dumps(true, to.string());
+        for (const auto& r : frame) note_recording_targets(*r);
+        double cpu = 0, all = 0;
+        replay(&cpu, &all);
+        dump_frame_targets();
+        force_target_dumps(false);
+        show(nullptr);
+        logf("lab: frame replayed and its targets saved in %s (%.1f ms)", to.string().c_str(), all);
+      } else if (what == "reload") {
+        std::string prefix;
+        words >> prefix;
+        if (gpu) gpu->wait_idle();
+        logf("lab: %zu pipelines with a program %s... are made again at their next use", forget_pipelines_of(prefix), prefix.c_str());
+      } else if (what == "watch") {
+        std::string text;
+        words >> text;
+        watch_pixel_program(text);
+        logf("lab: the next replay's first 4 draws of pipelines with \"%s\" are watched (AMERICAS_WATCH_PIXEL)", text.c_str());
+      } else if (what == "debug") {
+        report_debug_buffer_now();
+        logf("lab: debug buffer reported (AMERICAS_DEBUG_BUFFER=1 at the start makes it)");
+      } else if (what == "set") {
+        std::string pair;
+        words >> pair;
+        const size_t eq = pair.find('=');
+        if (eq == std::string::npos) {
+          logf("lab: set NAME=VALUE, not \"%s\"", pair.c_str());
+        } else {
+          SetEnvironmentVariableA(pair.substr(0, eq).c_str(), pair.substr(eq + 1).c_str());
+          logf("lab: %s set (switches read once keep their first value)", pair.c_str());
+        }
+      } else if (what == "resume") {
+        logf("lab: the title goes on");
+        return;
+      } else if (what == "quit") {
+        logf("lab: quit");
+        Sleep(500);  // the log is written by a thread of its own
+        TerminateProcess(GetCurrentProcess(), 0);
+      } else {
+        logf("lab: not a command: %s", line.c_str());
+      }
+    }
+  }
+}
+
+}  // namespace am::rt::d3d12x

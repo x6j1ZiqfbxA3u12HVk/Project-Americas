@@ -23,6 +23,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -143,12 +144,30 @@ size_t submit_list_work_parts(const std::shared_ptr<ListWork>& w);
 // and go to the host GPU together at flush_part_batch (end_part_batch flushes and stops).
 // Work not done, by reason: counted and logged with the frame summaries (list.cpp).
 void note_skip(const char* what);
+// The frame lab (AMERICAS_REPLAY, replay.cpp): a list's recording as its first part is submitted
+// (kept while the lab's frame is captured); the frame summary's world frame (UINT64_MAX before);
+// a recording's render targets noted for the target dump; recordings translated and submitted
+// again, in order, through lists of the lab's own.
+void replay_note_list(const Recording& r);
+uint64_t world_frame_number();
+void note_recording_targets(const Recording& r);
+void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, std::vector<void*>& lists);
+// At a present: whether this is the frame the lab captured (AMERICAS_REPLAY); then the lab runs
+// (replay.cpp) until told to resume, showing each replay through `show` (a picture's name, or null).
+bool replay_lab_due();
+// The lab's "watch <text>" (AMERICAS_WATCH_PIXEL again, its next 4 draws) and "debug"
+// (AMERICAS_DEBUG_BUFFER's slots now).
+void watch_pixel_program(const std::string& text);
+void report_debug_buffer_now();
+void replay_lab(const std::function<void(const char* shot)>& show);
 // AMERICAS_DUMP_TARGETS (target_dump.cpp): a render target of the world frame being described,
 // and, once that frame is presented, all of them read back and saved.
 void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::string& label);
 // AMERICAS_DUMP_TARGETS: a small texture shaders write, read back with every dump (its values logged).
 void note_uav_texture(ID3D12Resource* resource, DXGI_FORMAT format, const std::string& label);
 void dump_frame_targets();
+// The frame lab's "dump": targets noted and dumped without AMERICAS_DUMP_TARGETS, into `dir`.
+void force_target_dumps(bool on, const std::string& dir = {});
 std::string skip_counts();
 
 void begin_part_batch();

@@ -103,6 +103,11 @@ struct StreamHost {
   bool done = false;  // made, or never can be (a stage we do not translate, stages that do not link)
 };
 
+struct PipelineState;
+// Every pipeline object alive (the frame lab's reload: forget_pipelines_of).
+std::mutex g_all_pipelines_lock;
+std::set<PipelineState*> g_all_pipelines;
+
 struct PipelineState : Object {
   const char* made_by = "";
   std::unique_ptr<StreamHost> stream;  // stream pipelines (slot 86) until their host pipeline is made
@@ -127,6 +132,8 @@ struct PipelineState : Object {
 
   ~PipelineState() {
     if (root_signature) release(root_signature);
+    std::lock_guard g(g_all_pipelines_lock);
+    g_all_pipelines.erase(this);
   }
 };
 
@@ -215,6 +222,10 @@ void save_once(const std::string& name, const uint8_t* bytes, size_t size) {
 
 PipelineState* new_pipeline(const char* made_by, Object* root_signature) {
   auto* p = make_object<PipelineState>(pipeline_kind());
+  {
+    std::lock_guard all(g_all_pipelines_lock);
+    g_all_pipelines.insert(p);
+  }
   p->made_by = made_by;
   if (root_signature && is_object(root_signature)) {
     p->root_signature = root_signature;
@@ -570,6 +581,35 @@ bool pipeline_is_mesh(const void* object) {
 std::string compute_marker_of(const void* object) {
   Object* o = object_of_kind(object, pipeline_kind());
   return o && static_cast<const PipelineState*>(o)->compute ? static_cast<const PipelineState*>(o)->compute_marker : std::string();
+}
+
+// The frame lab's reload (replay.cpp): pipelines with a program whose marker starts with `prefix`
+// forget what was made of them, so their next use loads the program's DXIL again (the GPU idle).
+size_t forget_pipelines_of(const std::string& prefix) {
+  if (prefix.empty()) return 0;
+  size_t n = 0;
+  std::lock_guard all(g_all_pipelines_lock);
+  for (PipelineState* p : g_all_pipelines) {
+    bool uses = p->compute_marker.rfind(prefix, 0) == 0;
+    if (p->console) {
+      for (const std::string& m : p->console->markers) uses = uses || m.rfind(prefix, 0) == 0;
+    }
+    if (!uses) continue;
+    if (p->console) {
+      std::lock_guard g(p->console->lock);
+      p->console->made.clear();  // variants being made stay queued
+    }
+    if (p->compute) {
+      p->host_compute.store(nullptr, std::memory_order_release);
+      p->host.Reset();
+      p->compute_missing_at = 0;
+      p->compute_done = false;
+      p->compute_tried = false;
+      p->compute_urgent = false;
+    }
+    ++n;
+  }
+  return n;
 }
 
 std::string describe_pipeline(const void* object) {
