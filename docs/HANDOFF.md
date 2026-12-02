@@ -87,7 +87,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Stop a run | `Stop-Process -Name americas` (its log is kept anyway) |
 | **Frame lab** (GPU experiments without a run each) | start a run with `-StopAtStorage 0 -Set AMERICAS_REPLAY=storage:95000[,AMERICAS_DEBUG_BUFFER=1]` (the first world frame after 95,000 storage requests; menus and fades are skipped); at that frame the game freezes; then `powershell -NoProfile -File scripts\lab.ps1 <command> [...]`: `frame [n]` (the frame re-translated and submitted, ~1.4 s), `shot <name>` (logs\lab\<name>.bmp), `dump` (every target, logs\lab\dump-k), `stats <texts>` (one replay; only the statistics of targets whose label holds one of the comma-separated texts, e.g. `0xdda540000,1x1`: means and peaks of finite texels, NaN / infinite / negative counts, a 1x1 target's values; `stats 0x` = all, no pictures), `reload <marker prefix>` (after installing a variant's DXIL in the cache), `count <text>` (occlusion + statistics per matching draw), `depth-always <text>` / `depth-normal`, `watch <text>` (the pixel probe on the next replay), `debug` (debug-buffer slots), `set NAME=VALUE`, `resume [n]` (with n: the title runs n frames, then the lab captures that frame: for a captured UI or fade frame, and after variants that left NaNs in the frame's history), `quit`. src\runtime\d3d12x\replay.cpp |
 | Pictures by numbers | `python -I scripts\picture-stats.py <bmp> [...]` (mean, colourfulness, grey/dark/bright shares; look at a picture only when numbers cannot answer); `run-game.ps1 -CaptureAtStorage 60000,95000` takes pictures at storage counts |
-| Lab program variants | `python -I scripts\lab-variant.py <48-digit marker> list \| scale <f> \| const <v> \| misses <a-b> [skip] \| zero <k> \| set <a-b> <v> \| clamp <max> \| ftz \| ident3d [k] \| probe3d <k> [z] \| spinprobe [limit] \| current \| plainzero \| restore` (compute programs too): a pixel program translated, its HLSL changed (output scaled, constant or clamped with NaNs to 0; image reads the binding table lacks read 1 at chosen sites; one site's image made missing; image reads at chosen sites return v), compiled with the SDK's dxc and installed over the cache's DXIL; then lab `reload <8 digits>`, `frame`, `frame`, `shot`. **Always `restore` before the run ends** |
+| Lab program variants | `python -I scripts\lab-variant.py <48-digit marker> list \| scale <f> \| const <v> \| misses <a-b> [skip] \| zero <k> \| set <a-b> <v> \| clamp <max> \| ftz \| ident3d [k] \| probe3d <k> [z] \| spinprobe [limit] \| current \| plainzero \| uniformwin \| restore` (compute programs too): a pixel program translated, its HLSL changed (output scaled, constant or clamped with NaNs to 0; image reads the binding table lacks read 1 at chosen sites; one site's image made missing; image reads at chosen sites return v), compiled with the SDK's dxc and installed over the cache's DXIL; then lab `reload <8 digits>`, `frame`, `frame`, `shot`. **Always `restore` before the run ends** |
 | Shader service | `powershell -NoProfile -File scripts\shader-service.ps1` (start) / `-Stop` / `-Status` |
 | Compile everything | `powershell -NoProfile -File scripts\prebuild.ps1` (`americas --compile`: shaders, compute, graphics and mesh pipelines in one program, live view; `-What all`: every program) |
 | Stacks of a hung game | `python -I scripts\stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map"` |
@@ -230,8 +230,12 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    the title's GPU addresses, the console's page mappings as its tile mappings (research item 12;
    tiled resources tier 4 here, 47 address bits): every access one load at the address, no page
    table, no waterfall. It changes `kRuntimeBinding` (every program's prelude): every program
-   recompiles (days). Ask the user before starting; prototype on one program in the lab first
-   (lab-variant `current` with a changed prelude).
+   recompiles (days). Ask the user before starting. Measured so far (lab, run 1314, frame at
+   122k): `lab-variant.py <marker> uniformwin` (timing only: the first lane's window, no
+   waterfall) on `bef880d5` took all 243 waterfalls and 12 % of its code out, and the frame's GPU
+   time from ~660 to ~630 ms against `current` built the same way (noise ~±30 ms). Note: the
+   SDK's dxc (lab-variant) makes these programs ~75 ms a frame slower than the service's build in
+   the cache (575 ms): compare variants only with `current`.
 2. **Frame rate, CPU side** (runs 1147, 1209: traces, samples, maps kept): ~100 submissions in
    2.7 s, upkeeps of 10-230 ms on the submitting thread. Since 1f70d70 (buffers not zeroed) the
    upkeep's `begin` is ~5 ms. What is left, run 1209: live hash 804 ms in all (max 205 ms),
@@ -299,6 +303,8 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
   `IsHelperLane` with wave reads, and on lane masks (EXEC) computed across lanes (quad reads,
   lane reads, ballots: the s_wqm crashes of 2026-12-02); a crashed pipeline is listed and is
   retried only when its DXIL changes.
+* **After reverting source, rebuild before the next run:** run 1239 ran a reverted change still in
+  the DLL (git checkout does not relink) and cost a 30-minute run.
 * **Recompiles:** a change of form that keeps programs' meaning must not recompile programs that
   are not failing (user): give the old form an input flag the refresh accepts (section 4).
 * **The launcher never uses `thread_local`** (its TLS block is the title's); console objects never

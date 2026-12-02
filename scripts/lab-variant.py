@@ -18,6 +18,7 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   spinprobe [limit]     compute, dispatcher form: the runaway guard at <limit> passes (65536),
                         stops counted in debug slot 0, their blocks (pc) in slots 1-32
   current               today's translation unchanged (a translator change, tried before a recompile)
+  uniformwin            timing only: memory accesses take the first lane's window (no waterfall)
   plainzero             the legacy multiply's older zero test (x == 0.0f) instead of today's
                         (exponent bits); compute programs too (cs_6_6)
   restore               the original back in the cache
@@ -183,6 +184,13 @@ def main():
             print("loops probed:", n)
         # Slot 40: the threads that started (so a quiet slot 0 means the program ran and no thread spun).
         src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(0u, 0xFFu) + 160u, 1u, 0u);", 1)
+    elif how == "uniformwin":
+        # Timing only (results may be wrong where a wave's lanes use different windows): the memory
+        # helpers take the first lane's window (WaveReadLaneFirst) instead of the non-uniform index
+        # (a waterfall loop an access): how much of a program's GPU time the page-table path costs.
+        n = src.count("NonUniformResourceIndex(am_win(e))")
+        src = src.replace("NonUniformResourceIndex(am_win(e))", "WaveReadLaneFirst(am_win(e))")
+        print("memory accesses made uniform:", n)
     elif how == "current":
         # Today's translation as it is (a translator change tried in the lab before a recompile):
         # translated again with the am-shaders build there is now.
