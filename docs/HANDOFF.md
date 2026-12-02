@@ -236,6 +236,18 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    time from ~660 to ~630 ms against `current` built the same way (noise ~±30 ms). Note: the
    SDK's dxc (lab-variant) makes these programs ~75 ms a frame slower than the service's build in
    the cache (575 ms): compare variants only with `current`.
+   **The gap to the furthest reference** (RAZDA4A-XEN stage38 `docs\WAVE13-FPS.md`, written
+   2026-11-28): ~31 fps native in the city on this same card (RX 9060 XT), CPU-bound, the GPU
+   ~15 % busy, i.e. a few ms of GPU work a frame against our ~400-600 ms. Its memory path is like
+   ours (a page directory, `lower.rs` `memory`: entry, then the host copy's view by number), so
+   the page table is not the whole gap. Its translator emits DXIL itself and keeps SGPRs as wave
+   values (uniform descriptors, no waterfall, a VGPR count near the console's); ours makes every
+   SGPR a per-thread value ("lanes as threads", the user's rule: memory translate-not-emulate),
+   which is where the registers (120-256 against 71-115) and the code size (4.5-10x) come from.
+   A decision for the user, with these numbers: where the translator may keep wave-uniform values
+   uniform (scalar code proven uniform: user data, loaded constants, loop counters), while masks
+   stay per-lane bools. Its own CPU list (section 3 of that file: `HEAP_RECHECK=0`, a pipeline
+   wait budget, thread counts, in-place constants, GPU detile) is the next CPU-side reading.
 2. **Frame rate, CPU side** (runs 1147, 1209: traces, samples, maps kept): ~100 submissions in
    2.7 s, upkeeps of 10-230 ms on the submitting thread. Since 1f70d70 (buffers not zeroed) the
    upkeep's `begin` is ~5 ms. What is left, run 1209: live hash 804 ms in all (max 205 ms),
