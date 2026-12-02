@@ -63,6 +63,10 @@
 #include "runtime/present/host_gpu.h"
 #include "runtime/process.h"
 
+namespace am::rt::storage {
+uint64_t requests_made();  // dstorage.cpp
+}
+
 namespace am::rt::d3d12x {
 
 size_t forget_pipelines_of(const std::string& prefix);     // pipeline.cpp
@@ -87,17 +91,28 @@ uint64_t g_skipped = 0;
 // The frame to capture: its present's number (frames_presented() after it), UINT64_MAX while not
 // known (world+N before the world) or not asked.
 uint64_t target_frame() {
-  static uint64_t after_world = UINT64_MAX, fixed = UINT64_MAX;
+  static uint64_t after_world = UINT64_MAX, fixed = UINT64_MAX, storage_after = UINT64_MAX;
   static const bool asked = [] {
     char text[32] = {};
     if (!GetEnvironmentVariableA("AMERICAS_REPLAY", text, sizeof text)) return false;
     if (std::strncmp(text, "world+", 6) == 0) after_world = std::strtoull(text + 6, nullptr, 10);
+    else if (std::strncmp(text, "storage:", 8) == 0) storage_after = std::strtoull(text + 8, nullptr, 10);
     else fixed = std::strtoull(text, nullptr, 10);
     logf("lab: the frame lab is on (AMERICAS_REPLAY=%s)", text);
     return true;
   }();
   if (!asked) return UINT64_MAX;
   if (const uint64_t again = g_again.load(std::memory_order_relaxed); again != UINT64_MAX) return again;
+  // AMERICAS_REPLAY=storage:<N>: the first world frame once the game has made N storage requests
+  // (the user: ~100,000-130,000 is in the world, past the opening credits; world+N frames
+  // stopped in the credits, under UI).
+  if (storage_after != UINT64_MAX) {
+    if (storage::requests_made() < storage_after) return UINT64_MAX;
+    // The next frame, whole (this one may be half recorded already).
+    uint64_t none = UINT64_MAX;
+    g_again.compare_exchange_strong(none, frames_presented() + 2);
+    return g_again.load(std::memory_order_relaxed);
+  }
   if (fixed != UINT64_MAX) return fixed;
   const uint64_t world = world_frame_number();
   return world == UINT64_MAX ? UINT64_MAX : world + after_world;

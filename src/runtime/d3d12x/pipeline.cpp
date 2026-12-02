@@ -362,13 +362,29 @@ struct MadeCompute {
   std::shared_ptr<HostSplit> split;  // a program run in parts: pso is part 0
   HRESULT hr = E_FAIL;
 };
+// One per program and process (pipelines of one program share it). The frame lab's "reload"
+// forgets those of its prefix (forget_made_compute): kept, a variant installed in the cache was
+// never made and the lab's compute experiments ran the original (runs 1202-0757, 0814).
+std::mutex g_made_compute_lock;
+std::map<std::string, std::shared_ptr<MadeCompute>> g_made_compute;
 std::shared_ptr<MadeCompute> made_compute(const std::string& marker) {
-  static std::mutex lock;
-  static std::map<std::string, std::shared_ptr<MadeCompute>> made;
-  std::lock_guard g(lock);
-  auto& m = made[marker];
+  std::lock_guard g(g_made_compute_lock);
+  auto& m = g_made_compute[marker];
   if (!m) m = std::make_shared<MadeCompute>();
   return m;
+}
+size_t forget_made_compute(const std::string& prefix) {
+  std::lock_guard g(g_made_compute_lock);
+  size_t n = 0;
+  for (auto it = g_made_compute.begin(); it != g_made_compute.end();) {
+    if (it->first.rfind(prefix, 0) == 0) {
+      it = g_made_compute.erase(it);  // pipelines holding its pso keep it until they are made again
+      ++n;
+    } else {
+      ++it;
+    }
+  }
+  return n;
 }
 
 // A compute pipeline's host pipeline: its program's precompiled translation (by marker) with the
@@ -590,6 +606,7 @@ std::string compute_marker_of(const void* object) {
 // forget what was made of them, so their next use loads the program's DXIL again (the GPU idle).
 size_t forget_pipelines_of(const std::string& prefix) {
   if (prefix.empty()) return 0;
+  forget_made_compute(prefix);
   size_t n = 0;
   std::lock_guard all(g_all_pipelines_lock);
   for (PipelineState* p : g_all_pipelines) {
