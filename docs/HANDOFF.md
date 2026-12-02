@@ -152,8 +152,8 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~02:30. Nothing runs. All code is committed and built (release); tests pass
-(143).*
+*As of 2026-12-02 ~04:00. Nothing runs. All code is committed and built (release); tests pass
+(143). The user: no more test runs without a real change to measure (20 runs this session).*
 
 ### Where the game is
 Boots, menus by script, world loads and runs without losing the GPU (run
@@ -163,21 +163,39 @@ Boots, menus by script, world loads and runs without losing the GPU (run
 this exposed is fixed (lazy pages read before their upload).
 
 ### Do this next, in order
-0. **The frame rate (0-1 fps; Task Manager: 3D 0 %, compute 0 %, copy ~22 %): the GPU starves.**
-   Found 2026-12-02 ~03:00 (runs 1202-0243, 0252 `hold-stacks`):
-   * The four console compute queues hold lists whose memory-value wait (fence values like 2245 at
-     0xd843802a8) is written by a graphics-queue list **the game executes only when our hold is
-     broken** (by the 2 s let-go, `AMERICAS_LIST_WAIT_MS`, or by the present forcing held work).
-     So the dependency runs through the game's CPU: GPU-side waits alone (research item 2,
-     phase C) would turn the stall into a GPU hang. With `AMERICAS_LIST_WAIT_MS=60000` frames
-     still advance (~0.3 fps): the present breaks the holds every frame.
-   * Three stack captures 30 s apart (`scripts\stacks.py`) show our threads **waiting, not
-     working**, at the same spots: three upload workers in `Bindings::fill_upload` (+0x4a6: its
-     copies out of title memory, which fault pages in), two pipeline makers in
-     `make_host_compute` (+0x257), a thread in `ValueWriter::add` (list.cpp), the game's submitting
-     thread in `queue_op` (waiting for a console queue's lock). Next: find the lock or wait they
-     share (likely title memory's page-fault lock, the pipeline cache lock or a compile slot) and
-     which thread holds it; then decide the queue rewrite (research item 2) with that known.
+0. **The frame rate (world ~1 fps; Task Manager: 3D 0 %, compute 0 %, copy ~22 %).** What is
+   known (runs 1202-0243 to 0347; read logs with `scripts\analyze-run.py <log>`):
+   * **Fixed: the upkeep before each submission** (97c218c). A world frame's timeline (run 0315,
+     `AMERICAS_TRACE_FRAMES`) spent 7.1 of 10.1 s there: a committed upload buffer per texture
+     (559 ms for 647), releases on the submitting thread (up to 499 ms), lazy copies on one thread
+     (500 ms). Now one upload buffer per upkeep, releases on a thread, copies on every worker:
+     "begin" 0.19 ms, reclaim ~0. World frames are **still ~1 fps**: the upkeep was not the limit.
+   * **What remains: waiting, not work.** In the world, CPU threads and the GPU are both mostly
+     idle (sampler: no thread over 5 of 1,206 samples running). The four console compute queues
+     hold lists whose memory-value waits (values like 2245 at 0xd8437f..., comparison 7 = GREATER_EQUAL,
+     right per the SDK page `id3d12graphicscommandlist_wait32bitvaluex.md`) are written by
+     graphics-queue lists **the game executes only after our hold breaks** (the present forcing
+     held work, or the 2 s let-go `AMERICAS_LIST_WAIT_MS`). Behind each held list the compute
+     queue has 3+ frames of later work and signals queued. The game does not wait on our fence
+     events (no `SetEventOnCompletion` wait over 250 ms: queue.cpp logs them now); it most likely
+     polls a fence's value in memory (`GetGpuAddressX`) for a compute queue's signal that is held
+     behind that list: a cycle through the game's CPU that the console would not have.
+     **Unresolved: what the console does differently.** Candidates to check in the code (not with
+     runs): (a) value writes landing out of order (our `ValueWriter` writes bottom-of-pipe values on
+     the CPU after the host fence; an older value landing after a newer one leaves 2244 over
+     2245); (b) top-of-pipe writes (`Write32BitValueTopOfPipeX`) done late as bottom-of-pipe;
+     (c) a console `Signal` or write that the console performs when the list is *executed*, which
+     we only do when it is *submitted* (held lists submit nothing). The trace's per-list
+     "value N recorded ... executed ... submitted" lines (list.cpp, the let-go log) are the data.
+   * **The rewrite the user asked for** (research `docs\research\vram-and-amd-features.md` item 2,
+     phases A-E, and item 5): the console's queues on host queues (direct + one compute queue per
+     console compute queue), console fence signals and memory-value writes done by the GPU
+     (`WriteBufferImmediate` into title memory it sees, in list order), waits on the GPU
+     (`ID3D12CommandQueue::Wait` on host fences) where the writer is submitted. Only safe once the
+     cycle above is understood: a GPU wait on a value the game submits only later hangs the GPU.
+   * Tools added this session: `AMERICAS_TRACE_FRAMES=world+N` (N frames after the world's frame:
+     the world's frame number moves between runs), the title's long fence waits logged,
+     `scripts\analyze-run.py` (threads, queue chains, timeline, skips, DRED, targets).
    * The in-game "compiling: compute pipelines N of M (0 new)" line counts pipelines made from the
      library, not compiles: rename it.
 1. **Why the picture is so dark: the ray-traced indirect light is missing (likely cause, found
@@ -186,7 +204,7 @@ this exposed is fixed (lazy pages read before their upload).
    depth 33 %, HDR light target (0xdda540000) 70 % lit at mean ~0.0007, peaks 0.02-0.09; the tone
    map (pixel `1dd680d5…`, writes 2560x1440 f24) gives mean 0.08, max ~0.23; the 4K output the
    same. The reference explains it (ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main,
-   `cratesictory-gpu\srcmbient.rs` and `lightprobe.rs`): the game lights its scene with
+   `ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main\crates\victory-gpu\src\ambient.rs` and `lightprobe.rs`): the game lights its scene with
    indirect light from ray-traced screen probes; with the ray-tracing structure builder off (ours
    is off: `AMERICAS_BVH_BUILDER`, it hung the GPU; 26,334 dispatches skipped a run) the rays find
    nothing and `CS_ScreenProbes_TemporalResolve_*` leaves only the sky's light outdoors, black
@@ -217,7 +235,7 @@ runs `388080d5…`), the diffuse light it wrote (R9G9B9E5 in an R32_UINT image, 
 176 of root parameter 1's table, 2560x1440, two images alternating) is raised to `share` times the
 mean of its lit texels. First run (plain mean) changed little; the lit-texel mean is not yet seen
 in a run (the log line `ambient stand-in: lit texels' mean` every 64 passes says its scale). The
-reference's finer estimate: ref\RAZDA4A-XEN-source\...ictory-gpu\srcmbient.rs.
+reference's finer estimate: ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main\crates\victory-gpu\src\ambient.rs.
 
 ### Fixed this session (2026-12-02, after the position fix)
 * **Draws skipped while pipelines were made** (pipeline.cpp `console_host_pipeline` /
