@@ -6,9 +6,10 @@
 #   powershell -NoProfile -File scripts\lab.ps1 "watch 03ff2773239608fd" frame
 #   powershell -NoProfile -File scripts\lab.ps1 dump "shot before" "reload ecfa80d5" frame "shot after"
 #   powershell -NoProfile -File scripts\lab.ps1 quit
+[CmdletBinding(PositionalBinding = $false)]
 param(
   [Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)][string[]]$Commands,
-  [int]$Seconds = 300
+  [int]$Seconds = 300  # by name only
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Project Americas'

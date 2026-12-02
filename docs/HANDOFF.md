@@ -164,9 +164,9 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~05:40. Nothing runs (the shader service stopped). All code is committed and
+*As of 2026-12-02 ~06:15. Nothing runs (the shader service stopped). All code is committed and
 built (release); tests pass (143). Runs this session: 1202-0416 (wait-chain), 0426
-(live-hash-unlocked), 0435 (lux-factor-page), 0446, 0459, 0514, 0527 (lighting probes).*
+(live-hash-unlocked), 0435 (lux-factor-page), 0446, 0459, 0514, 0527 (lighting probes), 0554 and 0603 (frame lab). Installed diagnostic variants: none (the light PS variant was restored).*
 
 ### Runs: few and short (user, 2026-12-02, angry: "the majority of time")
 Every run ends itself (`-StopWhen` / `-StopAtStorage 130000`, section 2). **GPU experiments go
@@ -278,6 +278,25 @@ SHAPE mixer or WASAPI output yet (PLAN.md 5.8, milestone M5): every voice is sil
    Table s9 was not dumped (its read failed): **next, the V# at s9+128 (the program's constant
    buffer, `s_load_dwordx4 s[80:83]` from s[10:11]+128) and its floats**: the sun's colour and
    intensity should be there. Check the probe reads 256 bytes there.
+   **Frame lab session (run 1202-0603), the strongest lead so far:** the light PS `ecfa80d5…`
+   replaced by a variant writing a constant 50 to its light output (then also never discarding)
+   changed **nothing** in the picture (mean difference 0.01 of 255): its pixels never reach the
+   frame. Its maths and constants are therefore not (yet) the cause. Not decided: (a) no fragments
+   at all for the light pipelines (depth "equal" against the plane pass, the stencil, the tile
+   rectangles of the VSs 7c7580d5 = words `03fe3564417dfff7`, and the two others `03ff5729ab54591b`,
+   `03fe35553d466c5b`), or (b) this PS covers a class with no pixels in that frame (254 pipelines
+   draw with the HDR f10 target bound; each light class has its own PS). In the same replay's
+   dump the main 2560x1440 depth (f20 at 0x128c00000) was 0 everywhere at the frame's end, the
+   D16S8 class twin (f118) 91 % set. **Next lab run (needs C++ first):** per-draw pixel counts for
+   the light pipelines in a replay (pipeline statistics, world_frame_recording() true during
+   lab replays), a lab override "depth-always <text>" (pipelines whose description holds the text
+   rebuilt with DepthFunc ALWAYS: light appears = the depth-equal test is what fails), and the
+   pixel probe reading tables through the GPU's page mappings (gpu_bytes_at: the light PS's
+   second table, at s9, is not readable by the CPU at its address: GPU-only pool mapping). Probe
+   variants: translate with `am-shaders translate <marker> --raw <dir>`, edit the HLSL, compile
+   with the Windows SDK's dxc (`-E main -T ps_6_6 -HV 2021 -O3`), back up the cache's .dxil,
+   copy the variant over it, lab `reload <marker>`, `frame` twice (the first replay compiles it),
+   then restore the original and `reload` again.
    **The world's colourless picture (user):** surfaces show no colour because no light reaches
    them; what shows is the grey-blue fog/sky (output mean 0.14 0.14 0.155) and black silhouettes. The upstream translator fixes victory lists
    (`docs\upstream-sync-analysis.md`: v_med3 with -0 and denormals, cube-face coordinates and
