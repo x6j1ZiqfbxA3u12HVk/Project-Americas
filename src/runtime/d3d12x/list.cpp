@@ -1972,7 +1972,47 @@ void watch_compute(const HostList& h, const uint32_t* cs) {
   log_program_tables(cs, 0);
 }
 
+// AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): draws (mesh and others) of pipelines whose
+// description holds one of the texts are skipped (counted). Read again at most twice a second,
+// so the frame lab's `set AMERICAS_SKIP_DRAWS=...` bisects a frame's draws in its replays (the
+// spiky character: which pipeline draws it).
+bool skip_draws_of(const void* pipeline) {
+  static std::mutex lock;
+  static std::vector<std::string> texts;
+  static uint64_t read_at = 0;
+  std::vector<std::string> now;
+  {
+    std::lock_guard g(lock);
+    const uint64_t tick = GetTickCount64();
+    if (!read_at || tick - read_at >= 500) {
+      read_at = tick;
+      texts.clear();
+      char text[1024] = {};
+      const DWORD n = GetEnvironmentVariableA("AMERICAS_SKIP_DRAWS", text, sizeof text);
+      const std::string all = n && n < sizeof text ? std::string(text, n) : std::string();
+      for (size_t at = 0; at < all.size();) {
+        size_t end = all.find(',', at);
+        if (end == std::string::npos) end = all.size();
+        if (end > at) texts.push_back(all.substr(at, end - at));
+        at = end + 1;
+      }
+    }
+    if (texts.empty()) return false;
+    now = texts;
+  }
+  const std::string described = describe_pipeline(pipeline);
+  for (const std::string& t : now) {
+    if (described.find(t) != std::string::npos) return true;
+  }
+  return false;
+}
+
 void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
+  if (skip_draws_of(h.pipeline)) {
+    ++g_draws_skipped;
+    note_skip("draw: skipped by AMERICAS_SKIP_DRAWS");
+    return;
+  }
   const void* rs_object = nullptr;
   ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
   const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object);
@@ -2136,25 +2176,12 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     }
     return;
   }
-  // AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): mesh draws of pipelines whose description holds one
-  // of them are skipped (counted), to tell a fault in their programs from one elsewhere.
-  static const std::string skip_draws = [] {
-    char text[1024] = {};
-    const DWORD n = GetEnvironmentVariableA("AMERICAS_SKIP_DRAWS", text, sizeof text);
-    return n && n < sizeof text ? std::string(text, n) : std::string();
-  }();
-  if (!skip_draws.empty()) {
-    const std::string described = describe_pipeline(h.pipeline);
-    for (size_t at = 0; at < skip_draws.size();) {
-      size_t end = skip_draws.find(',', at);
-      if (end == std::string::npos) end = skip_draws.size();
-      if (end > at && described.find(skip_draws.substr(at, end - at)) != std::string::npos) {
-        ++g_draws_skipped;
-        note_skip("mesh draw: skipped by AMERICAS_SKIP_DRAWS");
-        return;
-      }
-      at = end + 1;
-    }
+  // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
+  // elsewhere, and to bisect a frame's draws in the lab.
+  if (skip_draws_of(h.pipeline)) {
+    ++g_draws_skipped;
+    note_skip("mesh draw: skipped by AMERICAS_SKIP_DRAWS");
+    return;
   }
   // AMERICAS_D3D12_GBV=<text>,...: a list drawing a mesh pipeline whose description (its blocks
   // name, its programs' containers) holds one of them is validated on the GPU.

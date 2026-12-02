@@ -292,7 +292,15 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    ~250 after the legacy-multiply fix): find the writer (the 180 light PSs have today's form).
 5. Watch: run 1131 hung once at `868f80d5`'s ExecuteIndirect while the filter's structured form still
    split its barrier; 868f80d5 then ran 20+ frames cleanly with a spin probe (lab 1138).
-6. Motion vectors (0x1051790000: -888.889, ±65,504, NaNs); spiky meshes; the "AMDV" pseudo-T#.
+6. **Spiky meshes:** the characters' upper bodies (hair, tops) stretch into large black triangles
+   (lab 1118 frame at 95k, lab 1548 frame 2001 at 95k + `resume 40`: two people on a grey street).
+   `AMERICAS_SKIP_DRAWS` now covers all draws and is read again twice a second (lab `set`), but
+   bisecting by it (texts like `7:`, a hash's last digit before its colon: `set` takes one word,
+   no spaces) failed: skipping draws breaks what the frame carries between replays (exposure,
+   history), so every later replay went dark. Bisect with one skip set per fresh capture (`resume
+   5` between steps), or find the character's pipelines another way (the G-buffer targets of
+   `dump`: target-08 f28 holds the spike at 187 against 127 around it).
+7. Motion vectors (0x1051790000: -888.889, ±65,504, NaNs); the "AMDV" pseudo-T#.
 
 ### Other open items
 * Structured-form programs with a barrier inside a loop of lane-mask branches would split a wave
