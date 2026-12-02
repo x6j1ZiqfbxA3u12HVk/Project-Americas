@@ -204,18 +204,29 @@ SHAPE mixer or WASAPI output yet (PLAN.md 5.8, milestone M5): every voice is sil
    `AMERICAS_WATCH_LUX=1`. The program: `factor = s1 + (s0 - s1) * sqrt(saturate((lum - s2) /
    (s3 - s2)))` from the luminance image's texel (0,0), with its constants at byte 64 of a table;
    it stores factor, 1/factor, s10, 1/s10 (V# at byte 96 of its table at user dword s5). **Our
-   values: factor 16 at the first frame, then 1 every frame** (0.125 and 8 in the last two). Next:
-   find whether 1 is the low or high end of [s1, s0] (log the constants at byte 64/80 of the
-   table at s[4..5] = table+160) and what the luminance input holds: if our luminance is ~0 the
-   factor stays at one end and every lighting program of the next frame scales light by it (the
-   reference reads the same: ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main
-   `crates\victory-gpu\src\lightprobe.rs`, LUX_IN (root 1, dword 8) and LUX_OUT (dword 24);
-   its recorded values are not in its docs). Then the earlier lead: the ray-traced indirect light
-   is missing (the structure builder is off, `AMERICAS_BVH_BUILDER`); the reference's stand-in is
-   `crates\victory-gpu\src\ambient.rs`; ours (`AMERICAS_AMBIENT`) is a flat first version.
-   **Choose with the user:** run the console's structure builder (real ray tracing; the RX 9060 XT
-   has DXR) or a finer stand-in. Run 0426 dumped a world frame's targets (`logs\target-*.bmp`,
-   with `AMERICAS_DUMP_TARGETS=1`); not looked at yet.
+   values: factor 16 at the first frame, then 1 every frame.** Its constants (run 0446, the same
+   switch): high 256, low 1, luminance floor 0.1, ceiling 300, last 8; its input is a 5x1
+   R32G32B32A32 host texture at 0xde82bc000. So factor 1 = the scene's measured luminance is at or
+   under 0.1, the bottom of the game's own range (daylight would be tens to hundreds). **The factor
+   is a symptom, not the cause: the game measures an almost unlit scene.** Factor 1 is no
+   compression; it darkens nothing.
+   **The real lead: the direct light (the sun and lamps) is ~1000x too weak.** Run 0426's world
+   frame dump: the HDR light target (f10, 0xdda540000) mean 0.0005, peak 0.016; the tone-mapped
+   output a flat ~0.13 everywhere (sky and fog only: the user's screenshot shows silhouettes on a
+   grey sky). The shadow maps (1024/2048 D16 at 0xe30.../0xe33...) do get content. A better
+   ambient stand-in cannot fix this (it scales with the frame's own light). Next: follow the sun
+   term through the deferred light pass (the plane pass and per-tile light PS `ecfa80d5...`, the
+   light classes): its constants (sun colour/intensity in a constant buffer the CPU writes), the
+   shadow lookup's result, and what it adds to 0xdda540000. Compare with the reference's notes on
+   the light passes before guessing. Later: the ray-traced indirect light (structure builder off,
+   `AMERICAS_BVH_BUILDER`); the reference's stand-in is `crates\victory-gpu\src\ambient.rs` (it
+   reads `CS_CacheScreenSpaceRadiance`, compute `a7f080d58395...`, which our runs never dispatch:
+   find why); ours (`AMERICAS_AMBIENT`) is a flat first version. User's choice (2026-12-02): a
+   finer stand-in, not the console's builder, once the direct light is right.
+   **Video memory:** Task Manager in the world: dedicated 12.8 of 16 GB, shared ~5-6 of 8 GB, the
+   3D engine ~0 %, a copy engine 13 %: over the budget the OS pages allocations between video and
+   system memory (copy engine traffic, submissions waiting on residency). Measure with
+   the `memory:` log line and PIX/GPUView before blaming it.
 2. **Motion vectors** (target at 0x1051f10000, R16G16F): one constant everywhere (-888.889). Find
    the writer among the G-buffer pipelines with 6 targets (`f29 f28 f28 f28 f34 f28`).
 3. Light passes checked and right: classification into the D16S8 depth twin, the plane pass,

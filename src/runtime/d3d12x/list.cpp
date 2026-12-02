@@ -1446,6 +1446,29 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
            "the GPU sees it %s",
            cs[5], static_cast<unsigned long long>(out), v[0], v[1], v[2], v[3], cpu[0], cpu[1], cpu[2], cpu[3],
            !out ? "-" : gpu_sees(out, 16) ? "in title memory itself" : gpu_maps(out, 16) ? "in a lazy-pool copy (CPU writes to its page copy it again)" : "not mapped");
+      // Its constants: the table's 4 dwords at byte 160 point (low 48 bits) at a block whose
+      // floats at +64 are high, low, the luminance's floor and ceiling (factor = low + (high -
+      // low) * sqrt(saturate((lum - floor) / (ceiling - floor)))), at +80 the last pair's value.
+      // Its input: the luminance image's T# at byte 32 (texel 0,0).
+      uint32_t p[4] = {}, t[8] = {};
+      float k[5] = {};
+      guarded_copy(p, reinterpret_cast<const void*>(uint64_t{cs[5]} + 160), sizeof p);
+      const uint64_t block = p[0] | (uint64_t{p[1] & 0xFFFFu} << 32);
+      if (block) {
+        guarded_copy(k, reinterpret_cast<const void*>(block + 64), 4 * sizeof(float));
+        guarded_copy(&k[4], reinterpret_cast<const void*>(block + 80), sizeof(float));
+      }
+      guarded_copy(t, reinterpret_cast<const void*>(uint64_t{cs[5]} + 32), sizeof t);
+      const uint64_t image = (uint64_t{t[0]} | (uint64_t{t[1] & 0xFF} << 32)) << 8;
+      D3D12_RESOURCE_DESC d{};
+      ID3D12Resource* host = image ? host_texture_at(image, &d) : nullptr;
+      float cpu_lum[4] = {};
+      if (image) guarded_copy(cpu_lum, reinterpret_cast<const void*>(image), sizeof cpu_lum);
+      logf("gpu: light-scale factor constants at 0x%llx: high %g, low %g, luminance floor %g, ceiling %g, last %g; luminance image at "
+           "0x%llx (T# %08x %08x %08x %08x): host texture %s (%llux%u format %u); title memory there: %g %g %g %g",
+           static_cast<unsigned long long>(block), k[0], k[1], k[2], k[3], k[4], static_cast<unsigned long long>(image), t[0], t[1], t[2],
+           t[3], host ? "yes" : "none", static_cast<unsigned long long>(d.Width), d.Height, d.Format, cpu_lum[0], cpu_lum[1], cpu_lum[2],
+           cpu_lum[3]);
     }
   }
   if (!watched.empty() && compute_marker_of(h.pipeline).rfind(watched, 0) == 0) {
