@@ -151,41 +151,48 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~01:50. Nothing runs. All code is committed and built (release); tests pass
+*As of 2026-12-02 ~02:30. Nothing runs. All code is committed and built (release); tests pass
 (143).*
 
 ### Where the game is
-Boots, menus by script, world loads and runs without losing the GPU. **The world now shows on
-screen** (run `logs\run-1202-0135-position-fix.txt`, its screenshot kept as
-`logs\first-world-picture-1202-0135.png`): a figure in silhouette, buildings, sky and horizon,
-**very dark and grey**, spiky meshes. The position fix (below) works: the HDR light target at
-0xdda540000 went from 0 % to 56 % of pixels lit (peaks 0.98 0.70 0.48), but its mean is tiny
-(0.0003-0.0006): the light is there and far too weak.
+Boots, menus by script, world loads and runs without losing the GPU (run
+`logs\run-1202-0211-fresh-pages-first.txt`). **The world shows on screen, very dark and flat**
+(`logs\first-world-picture-1202-0135.png`). Since this session: **draws are no longer skipped**
+(2 in that run, was ~3,000: pipelines the library holds are taken at once), and a GPU fault that
+this exposed is fixed (lazy pages read before their upload).
 
 ### Do this next, in order
-1. **Why the world is so dark.** The light target is lit but ~1000x too dim on average. Check:
-   the light passes' inputs that are still wrong, **the motion-vector target at 0x1051f10000 still
-   holds +-65504** (mean -817/-1058; was -11664 before the fix: better, not right): the G-buffer
-   shaders still read something wrong (another system value? `SPI_PS_INPUT_ENA` vs `ADDR`, the
-   ancillary/barycentric VGPRs left 0); the exposure (1x1 targets, `UAV 1x1 f10` holds 1024 in
-   blue); and an older lead (2026-12-01): the light draws use a depth-stencil of the console's
-   format 118, `D16_UNORM_S8_UINT` (SDK header `d3d12_xs.h`), made on the host as D24S8
-   (formats.cpp `host_format`) and empty in every dump: if the console fills its planes from a
-   compute pass or copy, ours never sees it, and a stencil-tested light draw draws nothing. Our
-   `format_size` gives 118-120 2 bytes a texel; the reference (victory-gpu `resource.rs`
-   `element`) lays them out as two planes, 3 bytes. SDK docs (`SPI_PS_INPUT_*` pages) first,
-   then the reference's `io.rs` PS_VGPRS.
-2. **Draws skipped for want of a pipeline:** run 0135 skipped 2,825 mesh draws and 560 draws
-   ("no host pipeline: not made yet, failed, or the compiler crashed on it") although the
-   driver compiled only 6 pipelines in-game and 1,697 came from the library. Log which pipelines
-   these are (their description, once each) and why they are not made.
-3. **The compile's own list of what is built** (user, 2026-12-02): the compile asks the driver for
-   every state variant every time (9,635 for the 732 pipelines a test used); built ones come
-   back in milliseconds but the board cannot tell beforehand, so its time left is far too high
-   (it said 2 h 32 min; it took ~25 min). Keep a record of the variants written to the library
-   (a key per variant: program keys + states), count only the others as work, build them first.
-4. The rest of the 4,389 programs the position fix changed (those no test used) compile later
-   with a full `prebuild.ps1` when the user is away (ask first: large).
+1. **Why the picture is so dark: check the exposure chain first.** In run 0211's dump the light
+   target (0xdda540000) is lit on 52 % of pixels at mean ~0.0003, which may be right if the HDR
+   image is pre-exposed. But **the exposure-like targets are all zero**: two `UAV 1x1 f41`
+   (R32_FLOAT, `#c7b4`, `#c758`) and the histogram-like `UAV 32x4 / 64x4 / 128x4 f42` (R32_UINT),
+   plus `UAV 20x23 f42` tiles. The dump is taken at the frame's end, so a histogram the game clears
+   after use would also read 0: find the compute programs that write those (`AMERICAS_WATCH_PROGRAM`
+   on the dispatches before the tone map, or read the tone-map program's HLSL: the pass writing the
+   3840x2160 f28 output) and check their values mid-frame. 32-bit image atomics translate right
+   (translate.cpp `ImgKind::Atomic`, dmask 1).
+2. **Motion vectors** (target at 0x1051f10000, R16G16F): now one constant everywhere (-888.889,
+   run 0211); was +-65504 before. A formula fed constant inputs (matrices or a position): find the
+   writer among the G-buffer pipelines with 6 targets (`f29 f28 f28 f28 f34 f28`).
+3. Light passes checked and right: classification into the D16S8 depth twin (classes 0-31, 65535
+   sky), the plane pass (steps times 0x37800080, as the reference's `PLANE_STEPS`), viewports
+   2560x1440 0..1, depth "equal", stencil off, the vertex program emits a rectangle per tile whose
+   mask holds the class (`7c7580d5…`).
+4. The compile's own list of what is built (user, 2026-12-02): keep a record of the state
+   variants written to the library, count only the others as work, build them first; the board's
+   time left is far too high now.
+5. The rest of the 4,389 programs the position fix changed compile later with a full
+   `prebuild.ps1` when the user is away (ask first: large).
+
+### Fixed this session (2026-12-02, after the position fix)
+* **Draws skipped while pipelines were made** (pipeline.cpp `console_host_pipeline` /
+  `console_mesh_pipeline`): a pipeline the library holds is taken at once on the drawing thread
+  (`set_library_only`), only misses are queued. Skipped draws log their pipeline once with the
+  reason (`pipeline_wait_reason`).
+* **GPU page fault in the world's first frames** (runs 0201, 0206): lazy pages that just got a tile
+  were uploaded at most 96 MiB a submission and read before their upload (a reused tile holds
+  another page's bytes). Fresh pages now all go in the submission that maps them
+  (gpu_memory.cpp `take_lazy`, `record_lazy_copies` in chunk-sized upload buffers).
 
 ### The compile, changed 2026-12-02 (this session)
 * `prebuild.ps1` starts it through `conhost.exe`: Windows 11 hands new consoles to a Windows
