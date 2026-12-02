@@ -166,11 +166,13 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~12:00 (session still going: the user asked for work through the night and
+*As of 2026-12-02 ~16:05 (session still going: the user asked for work through the night and
 day). No game or compile runs; the shader service is stopped. All code is committed and built
 (release); tests pass (145). The cache is prebuilt for `-What used` (0 failed). Installed
-diagnostic variants: none (every lab variant restored). Runs this session: 1202-1010 to 1147
-(lab runs at storage 95,000 and 122,000; live run 1147 to 130,000 storage in 4 minutes).*
+diagnostic variants: none (every lab variant restored; lab-variant work folders hold copies
+only). Runs this session: 1202-1010 to 1548 (lab runs at storage 95,000 and 122,000; live runs
+reach 130,000 storage in ~4 minutes). The user decided (16:00): both GPU redesigns prototype
+only; results below.*
 
 ### Runs and the frame lab
 Few, short runs; GPU experiments in the frame lab (section 2). `AMERICAS_REPLAY=storage:95000`
