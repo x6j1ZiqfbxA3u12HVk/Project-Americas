@@ -653,6 +653,7 @@ ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_D
   HRESULT hr = E_FAIL;
   ID3D12PipelineState* pso = cached_graphics_pipeline(desc, &hr);  // from the library, or compiled
   if (pso) hr = S_OK;
+  if (!pso && library_only()) return nullptr;  // not in the library: made elsewhere, not refused
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
     logf("gpu: host pipeline for %s: %s (0x%08lx)", what, SUCCEEDED(hr) ? "made" : "refused", static_cast<unsigned long>(hr));

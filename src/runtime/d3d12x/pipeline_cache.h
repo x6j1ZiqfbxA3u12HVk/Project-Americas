@@ -29,6 +29,10 @@ ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELI
 std::string canonical_states(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d);
 // Writes the library to disk if pipelines were stored since the last save.
 void save_pipeline_cache();
+// On the calling thread while on: cached_*_pipeline gives what the library holds and nothing
+// else (nullptr on a miss; nothing compiled). Draws take a pipeline the library holds at once.
+void set_library_only(bool on);
+bool library_only();
 // The cache folder (the one holding d3d12\host-pipelines.bin) when no title process gives it:
 // for building pipelines ahead of a run (the prebuild test).
 void set_pipeline_cache_dir(const std::filesystem::path& dir);

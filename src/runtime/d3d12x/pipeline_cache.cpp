@@ -360,6 +360,10 @@ ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_
   return outcome(pso, pso ? PipelineOutcome::kCompiled : g_compiler_crashed ? PipelineOutcome::kCrashed : PipelineOutcome::kFailed, hr);
 }
 
+thread_local bool t_library_only = false;
+void set_library_only(bool on) { t_library_only = on; }
+bool library_only() { return t_library_only; }
+
 ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT* result) {
   present::HostGpu* gpu = present::host_gpu();
   if (result) *result = E_FAIL;
@@ -410,6 +414,7 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
       }
     }
   }
+  if (t_library_only) return nullptr;  // (set_library_only: a miss is made elsewhere)
   HRESULT hr = E_FAIL;
   if (compiler_crashed_on(name)) return outcome(nullptr, PipelineOutcome::kOnCrashList);
   ID3D12PipelineState* pso = compile("graphics", desc.VS.BytecodeLength + desc.PS.BytecodeLength + desc.GS.BytecodeLength, [&] {
@@ -450,6 +455,7 @@ ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELI
       logf("gpu: library miss (0x%08lx): %s %s", static_cast<unsigned long>(got), kind, narrow(name).substr(0, 16).c_str());
     }
   }
+  if (t_library_only) return nullptr;  // (set_library_only: a miss is made elsewhere)
   HRESULT hr = E_FAIL;
   if (compiler_crashed_on(name)) return outcome(nullptr, PipelineOutcome::kOnCrashList);
   ID3D12PipelineState* pso = compile(kind, code_bytes, [&] {

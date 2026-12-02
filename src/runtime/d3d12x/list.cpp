@@ -1433,7 +1433,10 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
       static std::set<std::string> told;
       const std::string what = describe_pipeline(h.pipeline);
       std::lock_guard g(told_lock);
-      if (told.size() < 128 && told.insert(what).second) logf("gpu: draws skipped, %s: %s", !pso ? "no host pipeline" : "no root signature", what.c_str());
+      if (told.size() < 128 && told.insert(what).second) {
+        logf("gpu: draws skipped, %s: %s (%s)", !pso ? "no host pipeline" : "no root signature", what.c_str(),
+             !pso ? pipeline_wait_reason(h.pipeline).c_str() : "");
+      }
     }
     return;
   }
@@ -1523,6 +1526,17 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     ++g_draws_skipped;
     note_skip(!pso ? "mesh draw: no host pipeline (not made yet, failed, or the compiler crashed on it)"
                    : "mesh draw: no root signature or not a mesh pipeline");
+    {
+      // Each pipeline whose mesh draws are skipped, named once, with why.
+      static std::mutex told_lock;
+      static std::set<std::string> told;
+      const std::string what = describe_pipeline(h.pipeline);
+      std::lock_guard g(told_lock);
+      if (told.size() < 128 && told.insert(what).second) {
+        logf("gpu: mesh draws skipped, %s: %s (%s)", !pso ? "no host pipeline" : "no root signature or not a mesh pipeline", what.c_str(),
+             !pso ? pipeline_wait_reason(h.pipeline).c_str() : "");
+      }
+    }
     return;
   }
   // AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): mesh draws of pipelines whose description holds one

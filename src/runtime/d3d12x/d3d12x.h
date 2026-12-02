@@ -89,6 +89,9 @@ bool command_signature_shape(const void* object, uint32_t* stride, uint32_t* fir
 HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, const GUID* riid, void** out);
 // "how it was made, then each shader's stage and hash" (logs).
 std::string describe_pipeline(const void* pipeline);
+// Why a graphics or mesh pipeline has no host pipeline now (for the log of skipped draws): a
+// program not compiled yet (named), a stage we do not make, being made, refused, ...
+std::string pipeline_wait_reason(const void* pipeline);
 // Its depth-stencil state as the host draws with it (for the log); empty for none of ours.
 std::string describe_depth_state(const void* pipeline);
 // A compute pipeline's program marker ("" for others).

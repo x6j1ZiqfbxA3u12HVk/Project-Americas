@@ -666,6 +666,47 @@ void make_stream_host(PipelineState* p) {
   p->host.Attach(make_host_graphics_pipeline(host, "a stream pipeline"));
 }
 
+std::string pipeline_wait_reason(const void* object) {
+  Object* o = object_of_kind(object, pipeline_kind());
+  if (!o) return "not a pipeline of ours";
+  auto* p = static_cast<PipelineState*>(o);
+  const auto missing = [](const std::vector<std::string>& markers) {
+    std::string names;
+    for (const std::string& m : markers) {
+      std::vector<uint8_t> code;
+      if (!m.empty() && !load_precompiled(m, code)) names += (names.empty() ? "" : ", ") + m;
+    }
+    return names;
+  };
+  if (p->compute) return "a compute pipeline";
+  if (p->stream) {
+    std::lock_guard g(p->stream->lock);
+    if (p->host) return "made";
+    std::vector<std::string> markers;
+    for (const Shader& s : p->shaders) markers.push_back(program_marker(s.bytecode, s.stage));
+    const std::string names = missing(markers);
+    if (!names.empty()) return "its programs not compiled yet: " + names;
+    return p->stream->done ? "refused (a stage we do not translate, stages that do not link, or the driver refused it)"
+                           : "being made, or its programs found since the last try";
+  }
+  if (p->host) return "made";
+  if (!p->console) return "no description kept";
+  ConsolePipeline& c = *p->console;
+  std::lock_guard g(c.lock);
+  if (c.failed) {
+    return c.layout_ok || c.mesh ? "not made: a stage we do not make (amplification, geometry, a vertex and a mesh program together)"
+                                 : "not made: its vertex input layout could not be read";
+  }
+  const std::string names = missing(c.markers);
+  if (!names.empty()) return "its programs not compiled yet: " + names;
+  if (!c.making.empty()) return "being made (" + std::to_string(c.making.size()) + " variants queued)";
+  size_t refused = 0;
+  for (const auto& [key, pso] : c.made) refused += !pso;
+  if (refused) return std::to_string(refused) + " of " + std::to_string(c.made.size()) +
+                      " variants refused (the driver refused it, or it is on the compiler-crash list)";
+  return "no variant for these target formats yet";
+}
+
 ID3D12PipelineState* host_pipeline(const void* object, const void** root_signature, const DXGI_FORMAT* targets,
                                    uint32_t target_count, DXGI_FORMAT depth, bool rect_list) {
   Object* o = object_of_kind(object, pipeline_kind());
@@ -1442,6 +1483,18 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     c.made[key] = nullptr;
     return nullptr;
   }
+  // From the library at once when it holds it (milliseconds, on the drawing thread): queued, its
+  // draws were skipped until a maker thread came to it (~3,000 draws in the world's first frames,
+  // run 1202-0148). Only a miss is queued for the driver.
+  {
+    set_library_only(true);
+    ID3D12PipelineState* held = make_host_mesh_pipeline(job->ms, job->ps, job->states, nullptr);
+    set_library_only(false);
+    if (held) {
+      c.made[key].Attach(held);
+      return held;
+    }
+  }
   c.making.insert(key);
   add_ref(owner);  // kept alive until its pipeline is made
   ConsolePipeline* cp = &c;
@@ -1623,6 +1676,15 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   job->d.PS = job->ps.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{job->ps.data(), job->ps.size()};
   job->d.GS = job->gs.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{job->gs.data(), job->gs.size()};
   job->d.InputLayout = {job->elements.empty() ? nullptr : job->elements.data(), static_cast<UINT>(job->elements.size())};
+  {  // from the library at once when it holds it (as for mesh pipelines above)
+    set_library_only(true);
+    ID3D12PipelineState* held = make_host_graphics_pipeline(job->d, "a DeserializeGraphicsPipelineStateX pipeline");
+    set_library_only(false);
+    if (held) {
+      c.made[key].Attach(held);
+      return held;
+    }
+  }
   c.making.insert(key);
   add_ref(owner);  // kept alive until its pipeline is made
   ConsolePipeline* cp = &c;
