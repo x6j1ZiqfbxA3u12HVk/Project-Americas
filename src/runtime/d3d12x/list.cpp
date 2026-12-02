@@ -4860,6 +4860,9 @@ uint64_t frames_presented() { return g_frames_presented.load(std::memory_order_r
 
 // "auto": from 20 frames after the first wait let go (the world's frames).
 std::atomic<uint64_t> g_trace_from{UINT64_MAX};
+// AMERICAS_TRACE_FRAMES=world+N: N frames after the world's (the frame summary's world frame, the
+// 30th frame of over 100 lists): its frame number moves between runs with the loading time.
+std::atomic<uint64_t> g_trace_after_world{UINT64_MAX};
 
 void start_frame_trace_soon() {
   frame_traced();  // reads the setting
@@ -4871,7 +4874,12 @@ bool frame_traced() {
   static const bool asked = [] {
     char text[24] = {};
     if (!GetEnvironmentVariableA("AMERICAS_TRACE_FRAMES", text, sizeof text)) return false;
-    g_trace_from = std::strcmp(text, "auto") == 0 ? UINT64_MAX - 1 : std::strtoull(text, nullptr, 10);
+    if (std::strncmp(text, "world+", 6) == 0) {
+      g_trace_after_world = std::strtoull(text + 6, nullptr, 10);
+      g_trace_from = UINT64_MAX - 1;  // set when the world comes
+    } else {
+      g_trace_from = std::strcmp(text, "auto") == 0 ? UINT64_MAX - 1 : std::strtoull(text, nullptr, 10);
+    }
     return true;
   }();
   if (!asked) return false;
@@ -4985,7 +4993,11 @@ void frame_present() {
   }
   // The world's frames have 150-250 lists; the last loading screens already over 100.
   static uint32_t busy_frames = 0;
-  if (f.lists > 100 && ++busy_frames == 30 && g_world_summary.load(std::memory_order_relaxed) == UINT64_MAX) g_world_summary = f.frame + 2;
+  if (f.lists > 100 && ++busy_frames == 30 && g_world_summary.load(std::memory_order_relaxed) == UINT64_MAX) {
+    g_world_summary = f.frame + 2;
+    frame_traced();  // reads AMERICAS_TRACE_FRAMES
+    if (const uint64_t after = g_trace_after_world.load(); after != UINT64_MAX) g_trace_from = f.frame + 2 + after;
+  }
   f.lists = f.commands = 0;
   std::memset(f.counts, 0, sizeof f.counts);
   f.clears.clear();
