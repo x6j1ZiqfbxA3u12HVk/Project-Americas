@@ -196,10 +196,11 @@ struct GpuMemory {
     *free_bytes = local.Budget > used ? local.Budget - used : 0;
     return bytes <= *free_bytes;
   }
-  void mark_lazy(LazyChunk& c, uint64_t chunk, uint64_t page) {
-    if (page >= c.pages || c.dirty[page]) return;
-    c.dirty[page] = 1;
-    if (c.dirty_count++ == 0) dirty_chunks.push_back(chunk);
+  // A page to upload: 1 written by the CPU since its upload, 2 just given a tile (take_lazy).
+  void mark_lazy(LazyChunk& c, uint64_t chunk, uint64_t page, bool fresh = false) {
+    if (page >= c.pages || c.dirty[page] >= (fresh ? 2 : 1)) return;
+    if (!c.dirty[page] && c.dirty_count++ == 0) dirty_chunks.push_back(chunk);
+    c.dirty[page] = fresh ? 2 : 1;
   }
   uint32_t lazy_window(uint64_t chunk) {
     if (auto it = lazy_chunks.find(chunk); it != lazy_chunks.end()) {
@@ -361,7 +362,7 @@ struct GpuMemory {
       Group& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
       g.at.push_back({page, 0, 0, 0});
       g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
-      mark_lazy(c, w->second, page);  // its bytes, before work that reads it
+      mark_lazy(c, w->second, page, true);  // its bytes, before work that reads it
     }
     if (!left.empty()) {
       std::lock_guard p(pending_lock);
@@ -383,19 +384,34 @@ struct GpuMemory {
   std::vector<LazyCopy> take_lazy() {
     std::vector<LazyCopy> plan;
     uint64_t bytes = 0;
-    while (!dirty_chunks.empty() && bytes + kPage <= kLazyUploadBytes) {
-      const uint64_t chunk = dirty_chunks.front();
+    const auto take = [&](LazyChunk& c, uint64_t k) {
+      c.dirty[k] = 0;
+      --c.dirty_count;
+      if (c.tile[k] < 0) return;  // no memory behind it: uploaded when it gets a tile
+      plan.push_back({c.vram, c.mirror + k * kPage, k * kPage});
+      bytes += kPage;
+    };
+    // Every page that just got a tile, whatever their bytes: work in this submission may read
+    // them, and a tile taken over from another page still holds that page's bytes. Capped like
+    // the rest, they were read before their upload: once the world's draws ran from its first
+    // frame (pipelines from the library at once), garbage meshlet data faulted the GPU (runs
+    // 1202-0201 and 0206).
+    for (const uint64_t chunk : dirty_chunks) {
       LazyChunk& c = lazy_chunks[chunk];
-      for (uint64_t k = 0; k < c.pages && bytes + kPage <= kLazyUploadBytes; ++k) {
-        if (!c.dirty[k]) continue;
-        c.dirty[k] = 0;
-        --c.dirty_count;
-        if (c.tile[k] < 0) continue;  // no memory behind it: uploaded when it gets a tile
-        plan.push_back({c.vram, c.mirror + k * kPage, k * kPage});
-        bytes += kPage;
+      for (uint64_t k = 0; k < c.pages; ++k) {
+        if (c.dirty[k] == 2) take(c, k);
       }
-      if (!c.dirty_count) dirty_chunks.erase(dirty_chunks.begin());
     }
+    // Then pages the CPU wrote since their upload (their copy holds the page's older bytes), up to
+    // kLazyUploadBytes more: time per submission.
+    const uint64_t fresh = bytes;
+    for (size_t at = 0; at < dirty_chunks.size() && bytes - fresh + kPage <= kLazyUploadBytes; ++at) {
+      LazyChunk& c = lazy_chunks[dirty_chunks[at]];
+      for (uint64_t k = 0; k < c.pages && bytes - fresh + kPage <= kLazyUploadBytes; ++k) {
+        if (c.dirty[k] == 1) take(c, k);
+      }
+    }
+    std::erase_if(dirty_chunks, [this](uint64_t chunk) { return lazy_chunks[chunk].dirty_count == 0; });
     lazy_uploaded += bytes;
     return plan;
   }
@@ -1063,6 +1079,15 @@ namespace {
 void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMemory::LazyCopy>& plan) {
   present::HostGpu* gpu = present::host_gpu();
   if (plan.empty() || !gpu) return;
+  // In upload buffers of a chunk's size at most (the world's first frames take gigabytes at once).
+  if (plan.size() > GpuMemory::kLazyChunkPages) {
+    for (size_t at = 0; at < plan.size(); at += GpuMemory::kLazyChunkPages) {
+      const size_t end = std::min(plan.size(), at + static_cast<size_t>(GpuMemory::kLazyChunkPages));
+      record_lazy_copies(list, std::vector<GpuMemory::LazyCopy>(plan.begin() + static_cast<std::ptrdiff_t>(at),
+                                                                plan.begin() + static_cast<std::ptrdiff_t>(end)));
+    }
+    return;
+  }
   const uint64_t bytes = plan.size() * kPage;
   D3D12_HEAP_PROPERTIES hp{};
   hp.Type = D3D12_HEAP_TYPE_UPLOAD;
