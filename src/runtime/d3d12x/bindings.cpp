@@ -2646,7 +2646,10 @@ ID3D12CommandList* upkeep_for_submission() {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     const auto ms = [&](LARGE_INTEGER a, LARGE_INTEGER b) { return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart); };
-    trace_frame_event("upkeep: page table %.3f ms, live hash %.3f ms (%zu textures, without the bindings' lock)", ms(t0, t2), ms(t2, t1), picks.size());
+    uint64_t bytes = 0;
+    for (const Bindings::Watched& w : picks) bytes += w.size;
+    trace_frame_event("upkeep: page table %.3f ms, live hash %.3f ms (%zu textures, %s; without the bindings' lock)", ms(t0, t2), ms(t2, t1),
+                      picks.size(), format_bytes(bytes).c_str());
   }
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();

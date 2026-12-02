@@ -252,13 +252,17 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    2.7 s, upkeeps of 10-230 ms on the submitting thread. Since 1f70d70 (buffers not zeroed) the
    upkeep's `begin` is ~5 ms. What is left, run 1209: live hash 804 ms in all (max 205 ms),
    fill 440 ms (one of 146 ms for 2.2 MiB: ~15 MB/s), table (3-26 ms), page table (up to 22 ms),
-   and ~200 ms not in any of the timed parts once. Lead (not proven): hashing and detiling read
-   title memory the title never wrote, and the fault handler commits such pages on reads too
-   (title_memory.cpp `commit_on_fault`), a fault a page. Tried and reverted: skipping ranges
-   `VirtualQuery` calls uncommitted: views of one section disagree, so UI textures were missed and
-   the menu script went astray (run 1217). A correct test needs TitleMemory's own bitmap
-   (`committed_`, per section page) and proof that every writer (DirectStorage `write_pages`
-   included) sets it. The render thread waits 33 % in the game for fences (research items 2 and
+   and ~200 ms not in any of the timed parts once. Since then (runs 1326-1522): the live hash
+   is ~12 ms for its 160 MiB (memory speed) in run 1522; its spikes of 130-400 ms in other runs
+   are not untouched pages (a test that skipped pages TitleMemory never committed skipped 672 KiB
+   of 160 MiB, and spikes stayed: reverted), and spread over the upload workers it got slower
+   (1,521 ms, reverted). The largest upkeeps now are streaming bursts: fill 211 ms for 227 MiB
+   (CPU detiling ~1 GB/s: move detiling to the GPU, research item 3/"GPU detile"), `begin` 50-74
+   ms for large upload buffers (a persistent upload ring, research item 4), arming write watches
+   205 ms once, texture misses 22-43 ms. (Also tried and reverted: skipping ranges `VirtualQuery`
+   calls uncommitted: views of one section disagree, the menu script went astray, run 1217.)
+   A stale shader service from 11:38 ran beside runs until 15:20; run 1337 hung at start then
+   (cause not known; stop the service before runs, rule 6). The render thread waits 33 % in the game for fences (research items 2 and
    5). `SetFrameIntervalX(8235, 3, 0)`: per the SDK's frame-scheduling page the period (3) is how
    far the CPU may run ahead of the GPU (2 frames); our pacer ignores it (no throttle against the
    GPU), which costs nothing at today's frame rate.
