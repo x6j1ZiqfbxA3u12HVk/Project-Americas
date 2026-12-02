@@ -280,7 +280,10 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    205 ms once, texture misses 22-43 ms. (Also tried and reverted: skipping ranges `VirtualQuery`
    calls uncommitted: views of one section disagree, the menu script went astray, run 1217.)
    A stale shader service from 11:38 ran beside runs until 15:20; run 1337 hung at start then
-   (cause not known; stop the service before runs, rule 6). The render thread waits 33 % in the game for fences (research items 2 and
+   (cause not known; stop the service before runs, rule 6). **Then (run 1624): upload and staging
+   pools sized by DXGI's budget, at most two buffers a size** (no 256 MiB cap; all of the budget
+   took the lazy pool's tiles' memory in run 1619): upkeeps 825 ms in all over the trace (max
+   52 ms; was ~3 s, max 230-400 ms), presents 313 and 270 ms apart (were 0.7-1.6 s). The render thread waits 33 % in the game for fences (research items 2 and
    5). `SetFrameIntervalX(8235, 3, 0)`: per the SDK's frame-scheduling page the period (3) is how
    far the CPU may run ahead of the GPU (2 frames); our pacer ignores it (no throttle against the
    GPU), which costs nothing at today's frame rate.
@@ -292,8 +295,17 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    the sun (step 2 of the last session: the screen shadow mask 0x109c450000, the class PSs' reads).
 4. NaNs in the light target: 8,600-46,000 texels a frame in this session's lab frames (expected
    ~250 after the legacy-multiply fix): find the writer (the 180 light PSs have today's form).
-5. Watch: run 1131 hung once at `868f80d5`'s ExecuteIndirect while the filter's structured form still
-   split its barrier; 868f80d5 then ran 20+ frames cleanly with a spin probe (lab 1138).
+5. **Device lost at compute `868f80d5` (runs 1131, 1602, 1624):** not a hang but a timeout. GPU
+   timing (run 1624) logged single calls of 4.4-4.8 s; the device is lost when one runs longer
+   (the indirect dispatch had 4,080 groups that time; in most frames its arguments are 0 groups).
+   The program is one loop over nearly all its code (0x340-0x8688) with nested loops whose counts
+   follow the scene's data (probe interpolation: a 4-entry index table, 2x2x2 corner offsets).
+   Ours: 256 VGPRs, 7 KB of scratch spills a thread, 343 KB of ISA (console: 112 VGPRs, 35 KB);
+   through our own compiler (AM_SHADERS_OURS=1) 5 KB of spills, the same otherwise. Its scalar
+   code-table reads are off again (they read 0, as before 11:27; `reads_own_code`), but that was
+   not the cause (run 1624 hung without). Ways out: make this program fast (registers: the same
+   question as decision 1), or split large dispatches (a group offset in every compute program:
+   a full recompile), or a longer GPU timeout (Windows `TdrDelay`: the user's system setting).
 6. **Spiky meshes:** the characters' upper bodies (hair, tops) stretch into large black triangles
    (lab 1118 frame at 95k, lab 1548 frame 2001 at 95k + `resume 40`: two people on a grey street).
    `AMERICAS_SKIP_DRAWS` now covers all draws and is read again twice a second (lab `set`), but

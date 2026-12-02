@@ -15,6 +15,10 @@
 #include "shader/rdna2.h"
 
 namespace am::shader {
+
+// The SGPRs an instruction writes, as (first, count) (below).
+void sgpr_writes(const rdna2::Instruction& insn, bool wave64, std::vector<std::pair<uint32_t, uint32_t>>& out);
+
 namespace {
 
 namespace rd = rdna2;
@@ -3355,12 +3359,18 @@ uint4 am_sload4_c(uint64_t a) {
 }
 
 // Whether the program reads its own code as data: an s_getpc_b64 whose register no s_setpc_b64
-// in the next four instructions jumps through (a far jump's, which the scan resolves). Its
-// vector and scalar loads may read the table (the grading builder: v_add_co_u32 into a global
-// load's address; the filter 786280d5: scalar adds and scalar loads of pixel offsets -2..2).
-// (The GPU hang at the filter, first blamed on its table, was a barrier its dispatcher form split:
-// dispatch, runs 1202-1010 to 1118.)
-bool reads_own_code(std::span<const uint32_t> code, const rd::ProgramScan& scan) {
+// in the next four instructions jumps through (a far jump's, which the scan resolves), and whose
+// address only vector instructions use after the `s_add_u32 / s_addc_u32` that make it (the
+// grading builder: v_add_co_u32 into a global load's address).
+// Not (yet) programs that use the address in scalar code too (scalar adds, scalar loads from it:
+// they read 0 there, as before 2026-12-02 11:27). With their tables, compute 868f80d5 (a probe
+// interpolation: an index read as int(constant at +0x4B0) into a 4-entry permutation table, then
+// 2x2x2 corner offsets) hung the GPU at its ExecuteIndirect in 2 of ~8 runs (1131, 1602), in the
+// rare frames its dispatch has groups (DRED: arguments 0 1 1 in others); reading 0 it ran in every
+// run before. The filter 786280d5 (pixel offsets -2..2) also ran with 0. HANDOFF section 4.
+bool reads_own_code(std::span<const uint32_t> code, const rd::ProgramScan& scan, bool wave64) {
+  bool any = false;
+  std::vector<std::pair<uint32_t, uint32_t>> written;
   for (size_t k = 0; k < scan.starts.size(); ++k) {
     rd::Instruction get;
     if (rd::decode(code, scan.starts[k], get) != rd::DecodeStatus::Ok || !get.info) continue;
@@ -3372,9 +3382,36 @@ bool reads_own_code(std::span<const uint32_t> code, const rd::ProgramScan& scan)
       if (rd::decode(code, scan.starts[j], x) != rd::DecodeStatus::Ok || !x.info) break;
       jump = std::string_view(x.info->name) == "s_setpc_b64" && x.field(Field::SSRC0) == d;
     }
-    if (!jump) return true;
+    if (jump) continue;
+    any = true;
+    // Scalar instructions after the add pair that read the pair (in code order, until the pair is
+    // written again): a scalar use of the address.
+    for (size_t j = k + 3; j < scan.starts.size(); ++j) {
+      rd::Instruction x;
+      if (rd::decode(code, scan.starts[j], x) != rd::DecodeStatus::Ok || !x.info) continue;
+      const std::string_view n = x.info->name;
+      bool reads = false;
+      if (n.starts_with("s_load_") || n.starts_with("s_buffer_load_") || n.starts_with("s_store_")) {
+        const uint32_t base = x.field(Field::SBASE) * 2;
+        reads = base == d || base == d + 1;
+      } else if (n.starts_with("s_")) {
+        for (int i = 0; i < x.info->operand_count && !reads; ++i) {
+          const rd::OperandInfo& op = x.info->operands[i];
+          if (op.flags & rd::kOut) continue;
+          if (op.field == rd::Field::SSRC0 || op.field == rd::Field::SSRC1) {
+            const uint32_t r = x.field(op.field);
+            reads = r == d || r == d + 1;
+          }
+        }
+      }
+      if (reads) return false;
+      sgpr_writes(x, wave64, written);
+      bool over = false;
+      for (const auto& [first, count] : written) over = over || (first <= d + 1 && d < first + count);
+      if (over) break;
+    }
   }
-  return false;
+  return any;
 }
 
 }  // namespace
@@ -5089,7 +5126,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   }
   Ctx c;
   c.input = &in;
-  c.code_data = reads_own_code(in.code, scan);
+  c.code_data = reads_own_code(in.code, scan, !in.wave32);
   for (const uint32_t at : scan.starts) {
     rd::Instruction insn;
     if (rd::decode(in.code, at, insn) == rd::DecodeStatus::Ok) c.code_first = std::max<uint32_t>(c.code_first, at + insn.dwords);

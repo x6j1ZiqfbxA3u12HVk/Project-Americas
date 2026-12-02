@@ -1448,8 +1448,9 @@ TEST_CASE(translate_backward_far_jumps) {
 }
 
 // A program that reads a constant table after its instructions through s_getpc_b64 (the
-// colour-grading builder 90d680d5's curve segments): its vector loads read the code, and its
-// scalar loads too (the filter 786280d5's pixel offsets).
+// colour-grading builder 90d680d5's curve segments): its vector loads read the code. A program
+// that also uses the address in scalar code is not served (translate.cpp reads_own_code: 868f80d5
+// hung the GPU with its table): its loads read memory there, as before (0 in the tests).
 TEST_CASE(translate_reads_own_code) {
   std::vector<uint32_t> code = {
       0xBE841F00,              // s_getpc_b64 s[4:5]            (4)
@@ -1481,7 +1482,7 @@ TEST_CASE(translate_reads_own_code) {
   if (s.ran) {
     bool ok = true;
     for (uint32_t l = 0; l < 64 && ok; ++l) {
-      ok = s.v(l, 3) == 0x11111111u * ((l & 3) + 1) && s.v(l, 4) == 0x22222222u;
+      ok = s.v(l, 3) == 0u && s.v(l, 4) == 0u;
       if (!ok) std::printf("    lane %u: v3 %08x v4 %08x\n", l, s.v(l, 3), s.v(l, 4));
     }
     CHECK(ok);

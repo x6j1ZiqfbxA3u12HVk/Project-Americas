@@ -185,6 +185,17 @@ def main():
             print("loops probed:", n)
         # Slot 40: the threads that started (so a quiet slot 0 means the program ran and no thread spun).
         src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(0u, 0xFFu) + 160u, 1u, 0u);", 1)
+    elif how == "probesgpr":
+        # After each write of SGPR <r>: debug slot 2 the largest value (as bits), slot 3 the
+        # writes, slot 4 the writes whose value read as a float and made an integer is <lo> or more
+        # (868f80d5: s68 is a table index that must stay under 4), slot 5 the last such value.
+        reg, lo = int(args[0]), args[1] if len(args) > 1 else "4"
+        tail = ("{ uint64_t am_db = am_u64(0u, 0xFFu); uint am_x = s[%d]; am_atomic(7u, am_db + 8u, am_x, 0u); "
+                "am_atomic(2u, am_db + 12u, 1u, 0u); if (int(asfloat(am_x)) >= %s) { am_atomic(2u, am_db + 16u, 1u, 0u); "
+                "am_store(am_db + 20u, am_x); } }" % (reg, lo))
+        pat = re.compile(r"(s\[%d\] = [^;]*;)" % reg)
+        src, n = pat.subn(lambda m: m.group(1) + " " + tail, src)
+        print("writes of s[%d] probed: %d" % (reg, n))
     elif how == "flatmem":
         # Not for running (wrong results): every memory access skips the page table and uses one
         # fixed view: RGA's registers and code size for a flat memory path (an upper bound).

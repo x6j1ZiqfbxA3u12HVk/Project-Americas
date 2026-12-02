@@ -507,8 +507,7 @@ struct Bindings {
   std::vector<Retired> retired;
   // Upload buffers the GPU is done with, by size (powers of two from 64 KiB), to be used again:
   // making one per texture upload (a committed resource each) cost more than the upload itself.
-  // At most kUploadPoolBytes kept.
-  static constexpr uint64_t kUploadPoolBytes = uint64_t{256} << 20;
+  // Kept while their memory is within DXGI's budget (recycle).
   std::multimap<uint64_t, ComPtr<ID3D12Resource>> upload_pool;
   uint64_t upload_pool_bytes = 0;
 
@@ -539,21 +538,56 @@ struct Bindings {
     return buffer(rounded, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true);
   }
 
-  // A retired buffer the GPU is done with: kept for upload_buffer if it is a pooled upload buffer.
+  // Whether the memory segment (local: staging buffers; non-local: upload buffers) is within
+  // DXGI's budget, less a small reserve (AMERICAS_POOL_RESERVE_MB, 256 by default): the pools
+  // keep what the GPU is done with while it is, and let go of all of it when it is not.
+  // (Before 2026-12-02: at most 256 MiB a pool, a fixed cap: a burst's 256 MiB upload buffer was
+  // made again for each burst, 50-74 ms of an upkeep, run 1202-1522; HANDOFF rule 4.)
+  static bool within_budget(DXGI_MEMORY_SEGMENT_GROUP group) {
+    static const uint64_t reserve = [] {
+      char text[16] = {};
+      const uint64_t mb = GetEnvironmentVariableA("AMERICAS_POOL_RESERVE_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 256;
+      return mb << 20;
+    }();
+    present::HostGpu* gpu = present::host_gpu();
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (!gpu || !gpu->adapter || FAILED(gpu->adapter.As(&a3)) || FAILED(a3->QueryVideoMemoryInfo(0, group, &info)) || !info.Budget) {
+      return false;
+    }
+    return info.CurrentUsage + reserve <= info.Budget;
+  }
+  // A retired buffer the GPU is done with: kept for upload_buffer / staging_buffer, at most two of
+  // a size (what the upkeeps use again: a burst's buffer, and the one before it), while its memory
+  // is within budget (within_budget); else released with the rest of its pool. Keeping all of it
+  // up to the budget took the memory the lazy pool's tiles needed ("no room for more lazy-pool
+  // tiles", run 1202-1619).
+  static constexpr size_t kKeptPerSize = 2;
   void recycle(ComPtr<ID3D12Resource>& r) {
     if (!r) return;
     const D3D12_RESOURCE_DESC d = r->GetDesc();
     D3D12_HEAP_PROPERTIES hp{};
     if (FAILED(r->GetHeapProperties(&hp, nullptr))) return;
     const uint64_t w = d.Width;
+    if (w < (uint64_t{64} << 10) || (w & (w - 1))) return;
     if (hp.Type == D3D12_HEAP_TYPE_DEFAULT && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-      if (w < (uint64_t{64} << 10) || (w & (w - 1)) || staging_pool_bytes + w > kUploadPoolBytes) return;
+      if (!within_budget(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)) {
+        staging_pool.clear();
+        staging_pool_bytes = 0;
+        return;
+      }
+      if (staging_pool.count(w) >= kKeptPerSize) return;
       staging_pool.emplace(w, std::move(r));
       staging_pool_bytes += w;
       return;
     }
     if (hp.Type != D3D12_HEAP_TYPE_UPLOAD) return;
-    if (w < (uint64_t{64} << 10) || (w & (w - 1)) || upload_pool_bytes + w > kUploadPoolBytes) return;
+    if (!within_budget(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) {
+      upload_pool.clear();
+      upload_pool_bytes = 0;
+      return;
+    }
+    if (upload_pool.count(w) >= kKeptPerSize) return;
     upload_pool.emplace(w, std::move(r));
     upload_pool_bytes += w;
   }
