@@ -786,7 +786,8 @@ TEST_CASE(translate_structured_control_flow) {
   CHECK(ok);
 }
 
-// Two ways into one loop: not reducible, so the dispatcher runs it.
+// Two ways into one loop: not reducible; node splitting (a copy of the block entered from outside)
+// makes it structured, with the same results.
 TEST_CASE(translate_irreducible_control_flow) {
   const std::vector<uint32_t> code = {
       0xBE810380,  // s_mov_b32 s1, 0
@@ -801,7 +802,7 @@ TEST_CASE(translate_irreducible_control_flow) {
       0xBF810000,  // s_endpgm
   };
   const Result in_at_b = run(code, {0});
-  CHECK(!in_at_b.structured);
+  CHECK(in_at_b.structured);
   if (in_at_b.ran) CHECK(in_at_b.s(1) == 11);
   const Result in_at_a = run(code, {1});
   if (in_at_a.ran) CHECK(in_at_a.s(1) == 12);

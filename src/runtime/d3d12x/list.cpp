@@ -1272,15 +1272,16 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
 void watch_compute(const HostList& h, const uint32_t* cs);  // below, with the pixel watch
 bool read_as_gpu(void* to, uint64_t at, size_t size);  // below
 
-// A stand-in for the game's colour grading (AMERICAS_GRADING: unset or "identity": on; "game":
-// the game's own). The tone map (PS 1dd680d5...) takes every colour through a 64x64x64
-// R16G16B16A16F table that a compute pass builds each frame (90d680d5..., dispatch(4,4,64), the
-// table's T# at byte 32 of the table at its user SGPR s5). Ours held 0.2031 in every texel (frame
-// lab, runs 1202-0736 and 0757: a slice of it on screen was flat), so every picture was one
-// grey-blue; why is not known yet (the builder reads only constants: its step 1/63 is right in
-// title memory). Right after that pass, the table is overwritten with the identity (each texel
-// its own coordinate: (i + 0.5) / size), so colours go through as they are (lab: the same as
-// making that lookup the identity: the colours came back).
+// A stand-in for the game's colour grading (AMERICAS_GRADING=identity: on; unset or "game": the
+// game's own, the default since 2026-12-02). The tone map (PS 1dd680d5...) takes every colour
+// through a 64x64x64 R16G16B16A16F table that a compute pass builds each frame (90d680d5...,
+// dispatch(4,4,64), the table's T# at byte 32 of the table at its user SGPR s5). Ours held 0.2031
+// in every texel (runs 1202-0736 and 0757), so every picture was one grey-blue: the builder reads
+// its tone curve's segment coefficients from a table after its own code (s_getpc_b64), and read
+// title memory near address 0 instead (translate.cpp code_table). With that fixed, a slice of the
+// game's table on screen is a smooth graded ramp (lab, run 1202-1138, probe3d). The stand-in,
+// right after that pass, overwrites the table with the identity (each texel its own coordinate:
+// (i + 0.5) / size), so colours go through as they are.
 struct GradingPass {
   std::mutex lock;
   bool tried = false;
@@ -1291,8 +1292,8 @@ struct GradingPass {
 
 bool grading_standin_on() {
   char text[32] = {};
-  if (!GetEnvironmentVariableA("AMERICAS_GRADING", text, sizeof text)) return true;
-  return _stricmp(text, "game") != 0;
+  if (!GetEnvironmentVariableA("AMERICAS_GRADING", text, sizeof text)) return false;
+  return _stricmp(text, "identity") == 0;
 }
 
 GradingPass* grading_pass() {
@@ -1323,7 +1324,7 @@ void identity(uint3 at : SV_DispatchThreadID) {
   d.pRootSignature = pass.root.Get();
   d.CS = {cs.dxil.data(), cs.dxil.size()};
   if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pass.pso)))) return nullptr;
-  logf("gpu: grading stand-in on (AMERICAS_GRADING=game: the game's own table)");
+  logf("gpu: grading stand-in on (AMERICAS_GRADING=identity; unset: the game's own table)");
   return &pass;
 }
 

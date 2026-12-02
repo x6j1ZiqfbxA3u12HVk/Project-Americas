@@ -115,6 +115,7 @@ struct Translation {
   bool structured = false;           // nested ifs and loops (else one loop over a switch)
   bool lanes = false;                // lanes as threads (else the wave's masks: see translate.cpp)
   int nested_depth = 0;              // the nested structured form's bracket depth (chains past 200)
+  uint32_t split_blocks = 0;         // blocks copied to make an irreducible CFG reducible (node splitting)
   // Split mode: each part's HLSL (part 0 starts the program; `hlsl` stays the whole program),
   // the scratch bytes a thread group needs, and where in a group's block its LDS copy starts.
   std::vector<std::string> parts;

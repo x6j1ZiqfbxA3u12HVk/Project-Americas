@@ -3425,6 +3425,10 @@ class Structurer {
  public:
   explicit Structurer(const std::vector<CfgBlock>& blocks, bool chains = false) : b_(blocks), chains_(chains) {}
 
+  // After run() failed on an irreducible edge: its blocks (indices), else -1.
+  int bad_from() const { return bad_from_; }
+  int bad_to() const { return bad_to_; }
+
   // False if the CFG is not reducible (or not what we expect); the caller then dispatches.
   bool run(std::string& out, bool& uses_br) {
     const int n = static_cast<int>(b_.size());
@@ -3503,7 +3507,11 @@ class Structurer {
       if (rpo_[i] < 0) continue;
       for (int s : succ_[i]) {
         if (rpo_[s] <= rpo_[i]) {
-          if (!dominates(s, i)) return false;
+          if (!dominates(s, i)) {
+            bad_from_ = i;  // an edge back into a loop it does not enter by its header
+            bad_to_ = s;
+            return false;
+          }
           header_[s] = true;
         } else {
           ++forward_in[s];
@@ -3532,6 +3540,7 @@ class Structurer {
     bool unwound = false;  // a branch passes out through it: check am_br after it
   };
 
+  int bad_from_ = -1, bad_to_ = -1;
   bool dominates(int a, int b) const {
     for (int x = b;; x = idom_[x]) {
       if (x == a) return true;
@@ -5354,6 +5363,14 @@ Translation translate(const TranslateInput& in, Binding binding) {
   if (!tr.unsupported.empty()) return tr;
   std::string body;
   bool uses_br = false;
+  bool has_barrier = false;  // s_barrier anywhere (dispatch, node splitting below)
+  for (const uint32_t at : scan.starts) {
+    rd::Instruction insn;
+    if (rd::decode(in.code, at, insn) == rd::DecodeStatus::Ok && insn.info && std::string_view(insn.info->name) == "s_barrier") {
+      has_barrier = true;
+      break;
+    }
+  }
   // The goto form keeps the console's control flow; an irreducible one takes the other forms.
   const bool goto_form = in.goto_form && reducible(blocks);
   if (goto_form) {
@@ -5361,6 +5378,50 @@ Translation translate(const TranslateInput& in, Binding binding) {
     tr.structured = true;
   } else {
     tr.structured = Structurer(blocks).run(body, uses_br);
+    // An irreducible CFG (a loop entered other than by its header: the filter 786280d5's main loop
+    // is entered at 0x490 and 0x4ac while its back edges go to 0x480) is made reducible by node
+    // splitting: the edge's target gets a copy of its own for that predecessor, until the
+    // structurer takes it, at most doubling the code. Otherwise the dispatcher form ran it, one
+    // block a pass with every thread on its own pc (the filter: 30 ms of the world frame's ~400 ms
+    // of GPU time, run 1202-1118). Programs that cannot be split so keep the original blocks.
+    // With a barrier, its branches on lane masks take the wave's test, as in the dispatcher form
+    // (dispatch): structured per thread, a loop holding the barrier split the wave there (868f80d5,
+    // run 1202-1131: the GPU hung).
+    if (!tr.structured) {
+      std::vector<CfgBlock> split = blocks;
+      if (has_barrier) {
+        for (CfgBlock& b : split) {
+          if (!b.wave_cond.empty()) b.cond = b.wave_cond;
+        }
+      }
+      size_t bytes = 0, added = 0;
+      for (const CfgBlock& b : blocks) bytes += b.code.size();
+      uint32_t copies = 0;
+      for (int round = 0; round < 256; ++round) {
+        Structurer s(split);
+        std::string out;
+        bool br = false;
+        if (s.run(out, br)) {
+          blocks = std::move(split);
+          body = std::move(out);
+          uses_br = br;
+          tr.structured = true;
+          tr.split_blocks = copies;
+          break;
+        }
+        const int from = s.bad_from(), to = s.bad_to();
+        if (from < 0 || to < 0) break;
+        CfgBlock copy = split[static_cast<size_t>(to)];
+        added += copy.code.size();
+        if (added > bytes) break;
+        const uint32_t old = copy.start;
+        copy.start = 0x40000000u + copies++;  // not a dword of the code
+        CfgBlock& f = split[static_cast<size_t>(from)];
+        if ((f.end == CfgBlock::Fall || f.end == CfgBlock::Cond) && f.next == old) f.next = copy.start;
+        if ((f.end == CfgBlock::Jump || f.end == CfgBlock::Cond) && f.target == old) f.target = copy.start;
+        split.push_back(std::move(copy));
+      }
+    }
   }
   // DXC refuses more than 256 nested brackets: structured code nested deeper (programs with
   // many far jumps) is made again with chains (see the Structurer), and only if that is still
@@ -5386,17 +5447,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
       uses_br = false;
     }
   }
-  if (!tr.structured) {
-    bool barrier = false;
-    for (const uint32_t at : scan.starts) {
-      rd::Instruction insn;
-      if (rd::decode(in.code, at, insn) == rd::DecodeStatus::Ok && insn.info && std::string_view(insn.info->name) == "s_barrier") {
-        barrier = true;
-        break;
-      }
-    }
-    body = dispatch(blocks, barrier);
-  }
+  if (!tr.structured) body = dispatch(blocks, has_barrier);
 
   const uint32_t nv = std::max<uint32_t>({c.max_vgpr, in.vgprs ? in.vgprs : 1u, 4u});
   tr.vgpr_count = nv;

@@ -165,12 +165,22 @@ def main():
         # 65536), so a thread that spins stops long before the driver's 2 s timeout, and each stop
         # is counted in AMERICAS_DEBUG_BUFFER slot 0 with the block it was in (its pc) in slots
         # 1-32 (the 32 latest, by stop count): lab `debug` shows them.
+        # Structured form: each loop's guard (`if (++am_spins > AM_SPIN_LIMIT) return;`) instead, and
+        # slots 1-32 get the loop's number (in file order) that stopped.
         limit = args[0] if args else "65536"
         guard = "if (++am_spins > AM_DISPATCH_LIMIT) return;"
-        if src.count(guard) != 1:
-            sys.exit("not a dispatcher-form program (no single runaway guard)")
-        src = src.replace(guard, "if (++am_spins > %su) { uint64_t am_db = am_u64(0u, 0xFFu); uint am_k = am_atomic(2u, am_db, 1u, 0u); "
-                                 "am_store(am_db + uint64_t(4u * (1u + (am_k & 31u))), pc); return; }" % limit)
+        stop = ("if (++am_spins > %su) { uint64_t am_db = am_u64(0u, 0xFFu); uint am_k = am_atomic(2u, am_db, 1u, 0u); "
+                "am_store(am_db + uint64_t(4u * (1u + (am_k & 31u))), %s); return; }")
+        if src.count(guard) == 1:
+            src = src.replace(guard, stop % (limit, "pc"))
+        else:
+            loop_guard = "if (++am_spins > AM_SPIN_LIMIT) return;"
+            n = src.count(loop_guard)
+            if not n:
+                sys.exit("no runaway guard to probe")
+            for k in range(n):
+                src = src.replace(loop_guard, stop % (limit, "%du" % k), 1)
+            print("loops probed:", n)
         # Slot 40: the threads that started (so a quiet slot 0 means the program ran and no thread spun).
         src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(0u, 0xFFu) + 160u, 1u, 0u);", 1)
     elif how == "current":
