@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 
 #include <string>
 
@@ -73,6 +74,9 @@ void bindings_submitted(uint64_t fence_value, const void* list);
 // Makes the threads that fill texture uploads, once; called at device creation, where no lock of
 // ours is held (a thread's start runs the title's thread-start code).
 void start_upload_workers();
+// Runs f(0) ... f(n - 1) on the upload workers and the calling thread (the submitting thread's
+// upkeep: one caller at a time).
+void run_on_upload_workers(size_t n, const std::function<void(size_t)>& f);
 // The table (root UAV u0 of translated programs; made on first use) and the shader-visible
 // sampler heap.
 D3D12_GPU_VIRTUAL_ADDRESS bindings_table();

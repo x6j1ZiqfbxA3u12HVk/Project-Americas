@@ -54,17 +54,39 @@ struct Fence : Object {
     while (was < v && !issued.compare_exchange_weak(was, v)) {
     }
   }
-  std::vector<std::pair<uint64_t, HANDLE>> waits;  // events to set when the value is reached
+  // Events to set when the value is reached; when each was asked for, and the value issued then.
+  struct EventWait {
+    uint64_t value;
+    HANDLE event;
+    uint64_t since;
+    uint64_t issued_then;
+  };
+  std::vector<EventWait> waits;
+  std::atomic<uint32_t> signaller{UINT32_MAX};  // the type of the console queue that last signals it (0 direct, 2 compute, 3 copy)
 
   void signal(uint64_t v) {
     issue(v);
     std::vector<HANDLE> ready;
+    const uint64_t now = GetTickCount64();
     {
       std::lock_guard g(lock);
       value = v;
       for (auto it = waits.begin(); it != waits.end();) {
-        if (it->first <= v) {
-          ready.push_back(it->second);
+        if (it->value <= v) {
+          ready.push_back(it->event);
+          // The title's long waits for a fence (its CPU blocked on our queues): which fence, which
+          // value, the queue that signals it, and whether that signal was issued when it asked.
+          if (now - it->since >= 250) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
+              const uint32_t q = signaller.load();
+              logf("d3d12x: the title waited %llu ms for fence %p to reach %llu (signalled by a %s queue; reached %llu now; when it asked, "
+                   "issued %llu%s)",
+                   static_cast<unsigned long long>(now - it->since), static_cast<void*>(this), static_cast<unsigned long long>(it->value),
+                   q == 0 ? "direct" : q == 2 ? "compute" : q == 3 ? "copy" : "CPU (Signal)", static_cast<unsigned long long>(v),
+                   static_cast<unsigned long long>(it->issued_then), it->issued_then >= it->value ? ": the signal was issued, behind work" : ": no signal issued yet");
+            }
+          }
           it = waits.erase(it);
         } else {
           ++it;
@@ -96,7 +118,7 @@ HRESULT WINAPI fence_set_event_on_completion(Fence* self, UINT64 value, HANDLE e
                         static_cast<unsigned long long>(self->issued.load()));
       // Not reached yet: the event is set when something signals the value. A null event asks
       // to block until then; in the null back end nothing is pending, so it returns at once.
-      if (event) self->waits.emplace_back(value, event);
+      if (event) self->waits.push_back({value, event, GetTickCount64(), self->issued.load()});
       return S_OK;
     }
   }
@@ -471,6 +493,7 @@ HRESULT WINAPI queue_signal(Queue* self, Object* fence, UINT64 value) {
   op.kind = QueueOp::kSignal;
   op.fence = static_cast<Fence*>(f);
   op.value = value;
+  op.fence->signaller = self->desc[0];
   queue_op(self, std::move(op));
   return S_OK;
 }

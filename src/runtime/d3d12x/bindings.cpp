@@ -384,7 +384,9 @@ struct UploadWorkers {
   void start() {
     std::lock_guard g(lock);
     if (workers) return;
-    workers = std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 2, 8) - 1;
+    // Every hardware thread but the caller's: these copies are on the submission's critical path
+    // (half the threads, a fixed fraction, left the world's uploads to 4 of 8).
+    workers = std::max<unsigned>(std::thread::hardware_concurrency(), 2) - 1;
     for (size_t k = 0; k < workers; ++k) {
       std::thread([this] {
         size_t seen = 0;
@@ -783,12 +785,16 @@ struct Bindings {
     std::vector<UINT64> row_bytes;
     bool hash = false;  // not watched: its checksum is taken while it is read
     bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
+    bool shared = false;  // in the upkeep's one upload buffer (fp's offsets): mapped and retired once, not by this upload
     std::vector<UINT> which;  // gpu: the subresources uploaded (those over the dirty range)
   };
 
   // gpu: its footprints placed in the upkeep's staging buffer from *staging_end on (moved past
   // them), no upload buffer of its own.
-  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr) {
+  // cpu_end: its footprints placed in the upkeep's one upload buffer from *cpu_end on (moved past
+  // them), made and mapped once for all (a committed buffer an upload cost ~0.9 ms each: 559 ms of
+  // one world upkeep for 647 textures, run 1202-0315).
+  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr) {
     t.dirty = false;
     // Watched before it is read: a write from here on is seen.
     static const bool watch = GetEnvironmentVariableA("AMERICAS_NO_WRITE_WATCH", nullptr, 0) == 0;
@@ -823,6 +829,18 @@ struct Bindings {
       t.dirty_hi = UINT64_MAX;
       *staging_end = at;
       u.gpu = true;
+      return true;
+    }
+    if (cpu_end) {
+      const uint64_t base = align_up(*cpu_end, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+      device->GetCopyableFootprints(&hd, 0, u.subs, base, u.fp.data(), u.rows.data(), u.row_bytes.data(), &total);
+      uint64_t end = base;
+      for (UINT k = 0; k < u.subs; ++k) {
+        const auto& f = u.fp[k];
+        end = std::max<uint64_t>(end, f.Offset + uint64_t{f.Footprint.RowPitch} * u.rows[k] * std::max<UINT>(f.Footprint.Depth, 1));
+      }
+      *cpu_end = end;
+      u.shared = true;
       return true;
     }
     device->GetCopyableFootprints(&hd, 0, u.subs, 0, u.fp.data(), u.rows.data(), u.row_bytes.data(), &total);
@@ -891,7 +909,7 @@ struct Bindings {
 
   void end_upload(ID3D12GraphicsCommandList* list, Upload& u) {
     if (!u.up) return;
-    u.up->Unmap(0, nullptr);
+    if (!u.shared) u.up->Unmap(0, nullptr);
     Texture& t = *u.t;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -906,6 +924,10 @@ struct Bindings {
     }
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     list->ResourceBarrier(1, &b);
+    if (u.shared) {
+      u.up.Reset();  // the upkeep retires the shared buffer once
+      return;
+    }
     const uint64_t up_bytes = u.up->GetDesc().Width;
     retired.push_back({kPending, recording, std::move(u.up), up_bytes});
   }
@@ -1188,12 +1210,44 @@ struct Bindings {
   };
   std::vector<UploadList> upload_lists;
 
+  // Resources the GPU is done with, released on a thread of their own: releasing a committed
+  // resource takes ~0.2 ms in the driver, and the upkeep released thousands on the submitting
+  // thread (reclaim 193-499 ms of a world upkeep, run 1202-0315).
+  static void release_later(std::vector<ComPtr<ID3D12Resource>>&& dead) {
+    if (dead.empty()) return;
+    static std::mutex lock;
+    static std::condition_variable wake;
+    static std::vector<ComPtr<ID3D12Resource>> queue;
+    static std::once_flag started;
+    std::call_once(started, [] {
+      std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+          std::vector<ComPtr<ID3D12Resource>> now;
+          {
+            std::unique_lock g(lock);
+            wake.wait(g, [] { return !queue.empty(); });
+            now.swap(queue);
+          }
+          now.clear();  // the releases, off the submitting thread
+        }
+      }).detach();
+    });
+    {
+      std::lock_guard g(lock);
+      for (auto& r : dead) queue.push_back(std::move(r));
+    }
+    wake.notify_one();
+  }
+
   // Lets go of the buffers the GPU is done with; logs the ones waiting as they grow.
   void reclaim() {
     present::HostGpu* gpu = present::host_gpu();
-    std::erase_if(retired, [this, gpu](Retired& r) {
+    std::vector<ComPtr<ID3D12Resource>> dead;
+    std::erase_if(retired, [this, gpu, &dead](Retired& r) {
       if (r.fence == kPending || !gpu->done(r.fence)) return false;
       recycle(r.resource);
+      if (r.resource) dead.push_back(std::move(r.resource));  // not kept for reuse: released on its own thread
       return true;
     });
     std::erase_if(version_uploads, [this, gpu](const VersionUpload& v) {
@@ -1222,6 +1276,7 @@ struct Bindings {
           release_view_slot(it->view);
           if (slot_check()) released[it->view] = {it->address, it->frame, frames, it->why};
         }
+        if (it->resource) dead.push_back(std::move(it->resource));
         it = evicted.erase(it);
       } else {
         ++it;
@@ -1238,6 +1293,7 @@ struct Bindings {
            static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pending));
       told *= 2;
     }
+    release_later(std::move(dead));
   }
 
   // The upkeep list of a submission, open (begin_upkeep), then filled and closed (end_upkeep):
@@ -1302,7 +1358,7 @@ struct Bindings {
     // And at most kUploadPerSubmission of them in one upkeep: each is read and detiled on the CPU
     // under the lock, and the submission waits for it.
     // On the GPU (gpu_uploads_on) the CPU only takes checksums: kGpuUploadPerSubmission.
-    uint64_t this_upkeep = 0, staging_end = 0;
+    uint64_t this_upkeep = 0, staging_end = 0, cpu_end = 0;
     size_t uploaded = 0;
     std::vector<Upload> uploads;
     const bool on_gpu = gpu_uploads_on() && table;
@@ -1314,19 +1370,38 @@ struct Bindings {
         continue;
       }
       Upload& up = uploads.emplace_back();
-      const uint64_t staging_before = staging_end;
-      if (!begin_upload(tex, up, on_gpu && gpu_sees(tex.address, tex.size), &staging_end)) {
+      const uint64_t staging_before = staging_end, cpu_before = cpu_end;
+      if (!begin_upload(tex, up, on_gpu && gpu_sees(tex.address, tex.size), &staging_end, &cpu_end)) {
         uploads.pop_back();
         continue;
       }
       this_upkeep += tex.size;
-      in_flight += up.gpu ? staging_end - staging_before : up.up->GetDesc().Width;
+      in_flight += up.gpu ? staging_end - staging_before : cpu_end - cpu_before;
       ++uploaded;
       why_uploads[tex.why] += 1;
       why_bytes[tex.why] += tex.size;
       ++tex.uploads_lately;
     }
     log_upload_reasons();
+    // The upkeep's one upload buffer for the uploads read on the CPU, mapped once.
+    ComPtr<ID3D12Resource> shared;
+    if (cpu_end) {
+      uint8_t* mapped = nullptr;
+      shared = upload_buffer(cpu_end);
+      if (!shared || FAILED(shared->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
+        shared.Reset();
+        for (Upload& each : uploads) {
+          if (each.shared) each.t->mark_whole();  // tried again at the next upkeep
+        }
+        std::erase_if(uploads, [](const Upload& each) { return each.shared; });
+      } else {
+        for (Upload& each : uploads) {
+          if (!each.shared) continue;
+          each.up = shared;
+          each.p = mapped;
+        }
+      }
+    }
     LARGE_INTEGER u0{}, u1{};
     if (traced) QueryPerformanceCounter(&u0);
     fill_uploads(uploads);
@@ -1344,6 +1419,11 @@ struct Bindings {
       }
     }
     for (Upload& each : uploads) end_upload(list, each);
+    if (shared) {
+      shared->Unmap(0, nullptr);
+      const uint64_t bytes = shared->GetDesc().Width;
+      retired.push_back({kPending, recording, std::move(shared), bytes});
+    }
     if (traced) QueryPerformanceCounter(&t[5]);
     if (deferred) {
       ++uploads_deferred;
@@ -2518,6 +2598,7 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
 }
 
 void start_upload_workers() { upload_workers().start(); }
+void run_on_upload_workers(size_t n, const std::function<void(size_t)>& f) { upload_workers().run(n, f); }
 
 void bindings_frame_ended() {
   std::lock_guard g(bindings().lock);

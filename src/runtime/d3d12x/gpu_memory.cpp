@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/text.h"
+#include "runtime/d3d12x/bindings.h"
 #include "runtime/log.h"
 #include "shader/translate.h"
 #include "runtime/memory/title_memory.h"
@@ -1104,10 +1105,17 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   ID3D12Resource* open = nullptr;  // the copy in COPY_DEST now
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  // The pages' bytes on every upload worker (a world start's first upkeep copied hundreds of MiB
+  // here on one thread: 500 ms, run 1202-0315); pages the title has not touched are not committed
+  // in the section and read as zeros.
+  constexpr size_t kBatch = 16;
+  run_on_upload_workers((plan.size() + kBatch - 1) / kBatch, [&](size_t b) {
+    for (size_t k = b * kBatch; k < std::min(plan.size(), (b + 1) * kBatch); ++k) {
+      if (!GpuMemory::copy_guarded(p + k * kPage, plan[k].from, kPage)) std::memset(p + k * kPage, 0, kPage);
+    }
+  });
   for (size_t k = 0; k < plan.size(); ++k) {
     const GpuMemory::LazyCopy& c = plan[k];
-    // Pages the title has not touched are not committed in the section: they read as zeros.
-    if (!GpuMemory::copy_guarded(p + k * kPage, c.from, kPage)) std::memset(p + k * kPage, 0, kPage);
     if (c.vram.Get() != open) {
       if (open) {
         b.Transition = {open, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
