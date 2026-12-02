@@ -23,6 +23,7 @@ add_library(am_runtime STATIC
   memory/write_watch.cpp
   hle/audio.cpp
   hle/malloc_trace.cpp
+  hle/wait_trace.cpp
   hle/audio_streams.cpp
   hle/d3d12x.cpp
   d3d12x/bindings.cpp

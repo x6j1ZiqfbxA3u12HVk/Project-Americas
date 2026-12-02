@@ -159,7 +159,7 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~04:00. Nothing runs. All code is committed and built (release); tests pass
+*As of 2026-12-02 ~04:20. Nothing runs. All code is committed and built (release); tests pass
 (143). The user: no more test runs without a real change to measure (20 runs this session).*
 
 ### Where the game is
@@ -201,7 +201,8 @@ this exposed is fixed (lazy pages read before their upload).
      mostly waits; the game's main thread spends 42 % in `game+0x56a0d`, which is
      `WaitForSingleObject(handle, INFINITE)` (an indirect call, edx = 0xFFFFFFFF; others at
      `game+0x22511f` / `0x221957f` call the import at 0x146793b20 the same way). **Next: name that
-     handle.** Wrap the game's `WaitForSingleObject(Ex)` / `WaitForMultipleObjects(Ex)` in our
+     handle**: `AMERICAS_TRACE_WAITS=200` is built for it (hle/wait_trace.cpp, untested in a run; if its
+     lines do not appear the game's waits are routed elsewhere: check loader routes). Wrap the game's `WaitForSingleObject(Ex)` / `WaitForMultipleObjects(Ex)` in our
      loader's import resolution and log every wait over 200 ms with the handle and what we know of
      it (an event of a fence's `SetEventOnCompletion`, a storage completion, a semaphore, the
      game's own); the frame-rate cause is whatever the main thread waits for there.
