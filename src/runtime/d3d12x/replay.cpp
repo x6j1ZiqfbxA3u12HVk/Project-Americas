@@ -30,7 +30,9 @@
 //   debug              AMERICAS_DEBUG_BUFFER's slots as the last replay left them (for a probe
 //                      variant of a program installed in the cache, then "reload")
 //   set NAME=VALUE     an environment switch (only those read at each use take it)
-//   resume             the title goes on (the lab does not come back)
+//   resume [n]         the title goes on; with n, for n frames, then the lab captures again
+//   stats <texts>      a replay, then the statistics of the targets whose label holds one of the
+//                      comma-separated texts (NaN / infinite / negative counts; 1x1 values), no pictures
 //   quit               the process ends
 //
 // Differences from the title's frame: the memory-value waits are not checked (the parts go in the
@@ -73,7 +75,8 @@ std::vector<std::shared_ptr<Recording>> g_frame;  // the captured frame's lists,
 std::vector<std::pair<size_t, uint32_t>> g_steps;  // its parts as submitted: list, the part's first command
 std::map<const Recording*, size_t> g_index;        // the list each recording last copied is
 uint64_t g_commands = 0;
-std::atomic<bool> g_ran{false};  // one lab a process
+std::atomic<bool> g_ran{false};  // the lab ran (again only after "resume <n>")
+std::atomic<uint64_t> g_again{UINT64_MAX};  // "resume <n>": the frame to capture next
 
 // The frame to capture: its present's number (frames_presented() after it), UINT64_MAX while not
 // known (world+N before the world) or not asked.
@@ -88,6 +91,7 @@ uint64_t target_frame() {
     return true;
   }();
   if (!asked) return UINT64_MAX;
+  if (const uint64_t again = g_again.load(std::memory_order_relaxed); again != UINT64_MAX) return again;
   if (fixed != UINT64_MAX) return fixed;
   const uint64_t world = world_frame_number();
   return world == UINT64_MAX ? UINT64_MAX : world + after_world;
@@ -164,7 +168,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, set NAME=VALUE, resume, quit",
+       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, set NAME=VALUE, resume [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -212,6 +216,19 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         force_target_dumps(false);
         show(nullptr);
         logf("lab: frame replayed and its targets saved in %s (%.1f ms)", to.string().c_str(), all);
+      } else if (what == "stats") {
+        // One replay; the statistics (and NaN / infinite / negative counts) of the targets whose
+        // label holds one of the comma-separated texts (e.g. "0xdda540000,1x1"), no pictures.
+        std::string only;
+        words >> only;
+        force_target_dumps(true, dir.string(), only.empty() ? std::string("0x") : only);
+        for (const auto& r : frame) note_recording_targets(*r);
+        double cpu = 0, all = 0;
+        replay(&cpu, &all);
+        dump_frame_targets();
+        force_target_dumps(false);
+        show(nullptr);
+        logf("lab: stats of targets with \"%s\" logged (%.1f ms)", only.c_str(), all);
       } else if (what == "reload") {
         std::string prefix;
         words >> prefix;
@@ -253,7 +270,26 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
           logf("lab: %s set (switches read once keep their first value)", pair.c_str());
         }
       } else if (what == "resume") {
-        logf("lab: the title goes on");
+        // "resume <n>": the title goes on for n frames, then the lab captures that frame and
+        // stays in it again (a captured frame that shows nothing to measure, a fade or a cut,
+        // costs a minute, not a run). Without n the lab does not come back.
+        uint64_t n = 0;
+        words >> n;
+        if (n) {
+          {
+            std::lock_guard g(g_lock);
+            g_frame.clear();
+            g_steps.clear();
+            g_index.clear();
+            g_commands = 0;
+          }
+          g_again = frames_presented() + n + 1;
+          logf("lab: the title goes on for %llu frames, then the lab captures frame %llu", static_cast<unsigned long long>(n),
+               static_cast<unsigned long long>(g_again.load()));
+          g_ran = false;
+        } else {
+          logf("lab: the title goes on");
+        }
         return;
       } else if (what == "quit") {
         logf("lab: quit");

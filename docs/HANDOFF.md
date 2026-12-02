@@ -85,8 +85,8 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Tests | `cmd /c "C:\Project Americas\build\release\bin\am_tests.exe 2>nul"` (all must pass; `am_tests.exe <name fragment>` runs some). `ctest --preset release` also runs the fixture loader |
 | Game run | `powershell -NoProfile -File scripts\run-game.ps1 -Name <what it tests> [-Minutes 15] [-MemoryMiB 32768] [-Set AMERICAS_X=1,AMERICAS_Y=2] [-Menus] [-StopWhen <regex> [-StopCount N]] [-StopAtStorage 130000]`: **ends itself** at N log lines matching the regex, or at that many storage requests (default 130,000: well into the world, the user's limit), whichever comes first (`scripts\stop-run-when.ps1`). Always pass `-StopWhen` with the line the run is for |
 | Stop a run | `Stop-Process -Name americas` (its log is kept anyway) |
-| **Frame lab** (GPU experiments without a run each) | start a run with `-StopAtStorage 0 -Set AMERICAS_REPLAY=world+10[,AMERICAS_DEBUG_BUFFER=1]`; at that frame the game freezes; then `powershell -NoProfile -File scripts\lab.ps1 <command> [...]`: `frame [n]` (the frame re-translated and submitted, ~1.4 s), `shot <name>` (logs\lab\<name>.bmp), `dump` (every target, logs\lab\dump-k), `reload <marker prefix>` (after installing a variant's DXIL in the cache), `count <text>` (occlusion + statistics per matching draw), `depth-always <text>` / `depth-normal`, `watch <text>` (the pixel probe on the next replay), `debug` (debug-buffer slots), `set NAME=VALUE`, `resume`, `quit`. src\runtime\d3d12x\replay.cpp |
-| Lab program variants | `python -I scripts\lab-variant.py <48-digit marker> list \| scale <f> \| const <v> \| misses <a-b> [skip] \| zero <k> \| restore`: a pixel program translated, its HLSL changed (output scaled or constant; image reads the binding table lacks read 1 at chosen sites; one site's image made missing), compiled with the SDK's dxc and installed over the cache's DXIL; then lab `reload <8 digits>`, `frame`, `frame`, `shot`. **Always `restore` before the run ends** |
+| **Frame lab** (GPU experiments without a run each) | start a run with `-StopAtStorage 0 -Set AMERICAS_REPLAY=world+10[,AMERICAS_DEBUG_BUFFER=1]`; at that frame the game freezes; then `powershell -NoProfile -File scripts\lab.ps1 <command> [...]`: `frame [n]` (the frame re-translated and submitted, ~1.4 s), `shot <name>` (logs\lab\<name>.bmp), `dump` (every target, logs\lab\dump-k), `stats <texts>` (one replay; only the statistics of targets whose label holds one of the comma-separated texts, e.g. `0xdda540000,1x1`: means and peaks of finite texels, NaN / infinite / negative counts, a 1x1 target's values; `stats 0x` = all, no pictures), `reload <marker prefix>` (after installing a variant's DXIL in the cache), `count <text>` (occlusion + statistics per matching draw), `depth-always <text>` / `depth-normal`, `watch <text>` (the pixel probe on the next replay), `debug` (debug-buffer slots), `set NAME=VALUE`, `resume [n]` (with n: the title runs n frames, then the lab captures that frame: for a captured UI or fade frame, and after variants that left NaNs in the frame's history), `quit`. src\runtime\d3d12x\replay.cpp |
+| Lab program variants | `python -I scripts\lab-variant.py <48-digit marker> list \| scale <f> \| const <v> \| misses <a-b> [skip] \| zero <k> \| set <a-b> <v> \| clamp <max> \| restore`: a pixel program translated, its HLSL changed (output scaled, constant or clamped with NaNs to 0; image reads the binding table lacks read 1 at chosen sites; one site's image made missing; image reads at chosen sites return v), compiled with the SDK's dxc and installed over the cache's DXIL; then lab `reload <8 digits>`, `frame`, `frame`, `shot`. **Always `restore` before the run ends** |
 | Shader service | `powershell -NoProfile -File scripts\shader-service.ps1` (start) / `-Stop` / `-Status` |
 | Compile everything | `powershell -NoProfile -File scripts\prebuild.ps1` (`americas --compile`: shaders, compute, graphics and mesh pipelines in one program, live view; `-What all`: every program) |
 | Stacks of a hung game | `python -I scripts\stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map"` |
@@ -165,9 +165,10 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~07:30. Nothing runs (game and shader service stopped). All code is committed and
+*As of 2026-12-02 ~07:45. Nothing runs (game and shader service stopped). All code is committed and
 built (release); tests pass (144). Runs this session: 1202-0642 (lab-light-scale), 0658
-(lab-stencil-view). Installed diagnostic variants: none (every lab variant was restored; the
+(lab-stencil-view), 0713 (lab-colour: captured a UI frame, flat grey with black bars, ended), 0720
+(lab-colour-2). Installed diagnostic variants: none (every lab variant was restored; the
 originals of `ecfa80d5…`, `195280d5…`, `31dd80d5…` checked byte for byte against the cache).*
 
 ### Runs: few and short (user, 2026-12-02, angry: "the majority of time")
@@ -178,7 +179,10 @@ a new run; switches read once at start keep their value; the frame's own history
 between replays (the exposure adapts: the picture's mean went 24 -> 33 over replays of one frame,
 run 0658); **replays are not fully deterministic**: in run 0658 the camera view changed between
 replays (shots `nostencil`, `fixed2`, `fixed-10` show three views), so A/B comparisons need shots
-taken back to back and checked by eye; `count` showed "VS runs 0" for light classes absent from
+taken back to back and checked by eye. **A variant that writes NaNs or huge values poisons the
+frame's history**: in run 0720 the light target's NaN count went 6,600 -> 400,000 after `set 52`
+and 65,504s stayed after `set 7-8`, with the original program back; take a fresh frame with
+`resume 5` after such a variant and measure the original again first (`stats`). `count` showed "VS runs 0" for light classes absent from
 that frame (their indirect count is 0). Run 1202-0514 crashed at 9 min (the game's fixed pool at
 0x148fe1078 full, assert at game+0x1fa88e4): not looked into.
 
@@ -220,22 +224,34 @@ has no XMA decoder, SHAPE mixer or WASAPI output yet: PLAN.md 5.8, M5).
   takes any over 0x10000 and logs one line per V# (a log line holds 2,048 characters).
 
 ### Do this next, in order
-1. **The colourless picture (user: "still not a single trace of colour").** What is known: the
-   G-buffer has colour (2560x1440 f28 at 0x1055390000: means 0.76 0.39 0.43); the light target now
-   has warm light (R > G > B) on 42-58 % of pixels; the output is a flat grey-blue (fog/sky). Look
-   at, in a lab run with dumps after one replay: (a) the HDR light target's **hot pixels and
-   negative values** (peaks 3008, and means went negative, -0.048, after 12 replays in run 0658):
-   NaNs or negatives poison the blur/bloom chain and the luminance the exposure is measured from;
-   find the writer (`count` per pass, or a variant clamping the light PS's output); (b) the
-   **fog/air** passes (the reference names `CS_AccumulateLocalLightInscatteringVolume`; its notes
-   say without ray tracing the probes give the sky's light everywhere, "a brown veil"): what share
-   of the final colour is in-scattering, e.g. a variant zeroing it; (c) the **exposure**
-   (`PS_CalculateExposure`, 1x1 targets; the reference measured a fixed -5.5 in its frames:
-   victory `crates\victory-gpu\src\lightprobe.rs`) and the lux factor now that the scene is lit;
-   (d) the colour grading volume (33^3 R16G16B16A16 at 0xbc5799000, made since last session).
-   Then the indirect light stand-in (`AMERICAS_AMBIENT`, list.cpp `record_ambient`; the reference's
-   finer one: `crates\victory-gpu\src\ambient.rs`; user's choice: a finer stand-in, not the
-   console's structure builder).
+1. **The colourless picture (user: "still not a single trace of colour").** Measured in run 0720
+   (`stats 0x`, world frame 2001, a road): the HDR scene (2560x1440 f10 at 0x106d360000) mean
+   0.0006 0.0007 0.0008; the light target (0xdda540000) mean ~0.0008 with 1,600-6,600 NaN texels
+   and a few hot ones (peak 637-956); the log-luminance target (320x180 R16F at 0xde91a0000) mean
+   -12.5 (2^-12.5); the final picture (R10G10B10A2 at 0x10995e0000) 0.11 0.11 0.13, flat (peaks
+   0.21): fog/sky colour over a nearly unlit scene. 1x1 R32G32B32A32 at 0xde826f000 (exposure's):
+   (1.84 0.88 0.80 0) in run 0720 and (46.3 5.53 5.53 0) in 0713 (46.3 = 2^5.53). Other NaN
+   writers: motion vectors (0x1051790000: 42,592 NaN, 11,151 infinite) and a 160x90 f10 at
+   0x1061f90000 (153 NaN, 12,197 negative).
+   **Bisected in the big class PS `195280d5…`** (`lab-variant.py set`, measured with
+   `stats 0xdda540000`; baseline 0.0008, stable over 3 replays): forcing image reads 9-14, 15-31
+   or 36-50 to 1 or to 0 changed nothing; **sites 51-54 to 1 raised the light 13x** (0.0108): the
+   last reads, the ambient/indirect terms (T#s at s8+4224: 256x256 R16G16B16A16F at 0xddcea0000;
+   s8+1824 / s8+4032: the 2560x1440 screen-probe light images at 0xe22200000 / 0xe1cdd1000, the
+   ones the ambient stand-in raises; s8+4288: 2560x1440 R10G10B10A2 at 0x1036740000). So the
+   class PS's light is mostly its indirect part, and no single read in 9-50 gates a sun term.
+   Not yet settled (results after `set 52` were poisoned, see the lab notes): site 5 (s8+3968,
+   2560x1440 one 32-bit channel at 0x109c450000, read at the pixel: a screen shadow mask?) to 0
+   doubled the light in a fresh frame (0.0002 -> 0.0004), to 1 did nothing. **Next:** (a) find where
+   the sun is added: which passes write 0xdda540000 or 0x106d360000 besides the 60 class draws
+   (the frame summary of a world frame; a `count` on a full-screen pass), and what writes
+   0x109c450000; (b) the NaN writers (clamp variants: `lab-variant.py clamp`, then `resume 5`);
+   (c) the fog/air share (`CS_AccumulateLocalLightInscatteringVolume`; the reference's notes: no
+   rays, the probes give the sky's light everywhere, "a brown veil"); (d) the exposure (the
+   reference measured a fixed -5.5: victory `crates\victory-gpu\src\lightprobe.rs`). Then the
+   indirect stand-in (`AMERICAS_AMBIENT`, list.cpp `record_ambient`; the reference's finer one:
+   `crates\victory-gpu\src\ambient.rs`; user's choice: a finer stand-in, not the console's
+   structure builder).
 2. **The frame rate (world frames 0.8-4.3 s apart).** The game's main threads wait at
    `game+0x56a0d` on a game lock (counter + semaphore pool: acquire `game+0x6180`, release
    `game+0x6380`) whose holder is in our layer ~1 s (`AMERICAS_TRACE_WAITS=200`,

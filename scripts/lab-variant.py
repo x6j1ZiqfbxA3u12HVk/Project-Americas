@@ -10,6 +10,8 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   misses <a-b> [skip]   image reads (sites a..b, but not those in skip, e.g. 3-7,12) of images or
                         samplers the binding table lacks read 1 instead of 0
   zero <k>              site k's image read as one the table lacks (reads 0)
+  set <a-b> <v>         image reads at sites a..b return v in every channel (bisect a term)
+  clamp <max>           its first output's colour: NaN, infinite and negative to 0, at most max
   restore               the original back in the cache
 
 Variants live in C:\\Project Americas\\logs\\lab\\variants\\<marker>\\ (the original: original.dxil).
@@ -90,6 +92,27 @@ def main():
             src = src.replace("if ((im.flags & AM_VALID) == 0u) return AM_NONE;",
                               "if ((im.flags & AM_VALID) == 0u) return ((im.flags & 0x20000000u) != 0u) ? "
                               "uint4(0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u) : AM_NONE;")
+    elif how == "set":
+        # Each chosen site's result (its `uint4 r = ...;`) replaced by the value in every channel.
+        lo, _, hi = args[0].partition("-")
+        chosen = set(range(int(lo), int(hi or lo) + 1))
+        value = "asuint(float4(%s, %s, %s, %s))" % ((args[1],) * 4)
+        pieces, prev = [], 0
+        for k, m in enumerate(sites):
+            if k not in chosen:
+                continue
+            at = src.index("uint4 r = ", m.end())
+            end = src.index(";", at) + 1
+            pieces.append(src[prev:end])
+            pieces.append(" r = %s;" % value)
+            prev = end
+        src = "".join(pieces) + src[prev:]
+    elif how == "clamp":
+        if src.count(OUT0) != 1:
+            sys.exit("its first output is not written in the expected form")
+        fix = (" am_o.o0.xyz = select(isfinite(am_o.o0.xyz), clamp(am_o.o0.xyz, 0.0f, %s), float3(0.0f, 0.0f, 0.0f)); }"
+               % args[0])
+        src = src.replace(OUT0, OUT0[:-1] + fix)
     else:
         sys.exit(__doc__)
     name = "-".join([how] + args).replace(",", "_")

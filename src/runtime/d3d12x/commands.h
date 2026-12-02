@@ -172,7 +172,7 @@ void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::st
 void note_uav_texture(ID3D12Resource* resource, DXGI_FORMAT format, const std::string& label);
 void dump_frame_targets();
 // The frame lab's "dump": targets noted and dumped without AMERICAS_DUMP_TARGETS, into `dir`.
-void force_target_dumps(bool on, const std::string& dir = {});
+void force_target_dumps(bool on, const std::string& dir = {}, const std::string& only = {});
 std::string skip_counts();
 
 void begin_part_batch();

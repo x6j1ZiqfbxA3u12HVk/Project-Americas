@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -41,6 +42,7 @@ std::vector<Target> g_targets;
 
 std::atomic<bool> g_forced{false};  // the frame lab's "dump" (force_target_dumps)
 std::string g_forced_dir;           // and where its pictures go
+std::string g_only;                 // the lab's "stats <text>": only targets whose label holds it, no pictures
 
 bool dump_wanted() {
   static const bool on = GetEnvironmentVariableA("AMERICAS_DUMP_TARGETS", nullptr, 0) != 0;
@@ -51,7 +53,7 @@ float half_to_float(uint16_t h) {
   const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
   float v;
   if (e == 0) v = std::ldexp(static_cast<float>(m), -24);
-  else if (e == 31) v = m ? 0.0f : 65504.0f;
+  else if (e == 31) v = m ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();  // counted apart
   else v = std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
   return s ? -v : v;
 }
@@ -78,6 +80,15 @@ bool texel(DXGI_FORMAT f, const uint8_t* p, float out[4], uint32_t& channels) {
       channels = 4;
       return true;
     }
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+      std::memcpy(out, p, 16);
+      channels = 4;
+      return true;
+    case DXGI_FORMAT_R32G32_FLOAT:
+      std::memcpy(out, p, 8);
+      out[2] = out[3] = 0;
+      channels = 2;
+      return true;
     case DXGI_FORMAT_R16G16_FLOAT: {
       uint16_t h[2];
       std::memcpy(h, p, 4);
@@ -171,8 +182,9 @@ void save(const std::filesystem::path& file, const std::vector<uint8_t>& rgb, ui
 
 }  // namespace
 
-void force_target_dumps(bool on, const std::string& dir) {
+void force_target_dumps(bool on, const std::string& dir, const std::string& only) {
   g_forced_dir = on ? dir : std::string();
+  g_only = on ? only : std::string();
   g_forced = on;
 }
 
@@ -213,6 +225,16 @@ void dump_frame_targets() {
   int n = 0;
   for (const Target& t : targets) {
     ++n;
+    if (!g_only.empty()) {  // comma-separated texts: a target whose label holds any of them
+      bool match = false;
+      for (size_t at = 0; at <= g_only.size() && !match;) {
+        const size_t end = std::min(g_only.find(',', at), g_only.size());
+        const std::string part = g_only.substr(at, end - at);
+        match = !part.empty() && t.label.find(part) != std::string::npos;
+        at = end + 1;
+      }
+      if (!match) continue;
+    }
     const D3D12_RESOURCE_DESC d = t.resource->GetDesc();
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1) continue;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -258,7 +280,7 @@ void dump_frame_targets() {
     const uint32_t eb = bytes_of(f);
     std::vector<uint8_t> rgb(uint64_t{w} * h * 3);
     double sum[4] = {}, peak[4] = {};
-    uint64_t lit = 0;
+    uint64_t lit = 0, nans = 0, infs = 0, negatives = 0;
     uint32_t channels = 4;
     for (uint32_t y = 0; y < h; ++y) {
       const uint8_t* row = p + fp.Offset + uint64_t{y} * fp.Footprint.RowPitch;
@@ -268,6 +290,18 @@ void dump_frame_targets() {
         if (!texel(f, at, v, channels)) {
           for (uint32_t k = 0; k < 4 && k < eb; ++k) v[k] = at[k] / 255.0f;
           channels = std::min<uint32_t>(eb, 4);
+        }
+        // NaNs, infinities and negative colours are counted (texels with any in their colour
+        // channels) and left out of the means and peaks: they poison blurs and the exposure.
+        bool nan = false, inf = false, negative = false;
+        for (uint32_t k = 0; k < channels && k < 3; ++k) {
+          nan = nan || std::isnan(v[k]);
+          inf = inf || std::isinf(v[k]);
+          negative = negative || v[k] < 0.0f;
+        }
+        nans += nan, infs += inf, negatives += negative;
+        for (float& c : v) {
+          if (!std::isfinite(c)) c = 0.0f;
         }
         bool any = false;
         for (uint32_t k = 0; k < channels && k < 3; ++k) any = any || v[k] != 0.0f;
@@ -298,7 +332,8 @@ void dump_frame_targets() {
           texel(f, row + uint64_t{x} * eb, v, ch);
           uint8_t* o = rgb.data() + (uint64_t{y} * w + x) * 3;
           for (int k = 0; k < 3; ++k) {
-            const float c = ch == 1 ? v[0] : (k < static_cast<int>(ch) ? v[k] : 0.0f);
+            float c = ch == 1 ? v[0] : (k < static_cast<int>(ch) ? v[k] : 0.0f);
+            if (!std::isfinite(c)) c = 0.0f;
             o[k] = static_cast<uint8_t>(std::sqrt(std::clamp(c / static_cast<float>(peak_rgb), 0.0f, 1.0f)) * 255.0f);
           }
         }
@@ -331,14 +366,32 @@ void dump_frame_targets() {
         logf("targets: %s row %u:%s", t.label.c_str(), y, text.c_str());
       }
     }
+    if (uint64_t{w} * h <= 16) {
+      // A tiny target (the exposure's 1x1 ones): its texels as values.
+      std::string text;
+      for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+          float v[4] = {};
+          uint32_t ch = 4;
+          if (!texel(f, p + fp.Offset + uint64_t{y} * fp.Footprint.RowPitch + uint64_t{x} * eb, v, ch)) continue;
+          char one[96];
+          std::snprintf(one, sizeof one, " (%g %g %g %g)", v[0], v[1], v[2], v[3]);
+          text += one;
+        }
+      }
+      logf("targets: %s values:%s", t.label.c_str(), text.c_str());
+    }
     back->Unmap(0, nullptr);
     const double pixels = static_cast<double>(w) * h;
     char name[96];
     std::snprintf(name, sizeof name, "target-%02d-%ux%u-f%u.bmp", n, w, h, static_cast<unsigned>(f));
     const std::filesystem::path dir = g_forced_dir.empty() ? proc->logs_dir() : std::filesystem::path(g_forced_dir);
-    save(dir / name, rgb, w, h);
-    logf("targets: %s (%s): %.1f%% of pixels not black; means %.4f %.4f %.4f %.4f, peaks %.3f %.3f %.3f %.3f", name, t.label.c_str(),
-         100.0 * lit / pixels, sum[0] / pixels, sum[1] / pixels, sum[2] / pixels, sum[3] / pixels, peak[0], peak[1], peak[2], peak[3]);
+    if (g_only.empty()) save(dir / name, rgb, w, h);
+    logf("targets: %s (%s): %.1f%% of pixels not black; means %.4f %.4f %.4f %.4f, peaks %.3f %.3f %.3f %.3f; NaN %llu, infinite %llu, "
+         "negative %llu",
+         name, t.label.c_str(), 100.0 * lit / pixels, sum[0] / pixels, sum[1] / pixels, sum[2] / pixels, sum[3] / pixels, peak[0], peak[1],
+         peak[2], peak[3], static_cast<unsigned long long>(nans), static_cast<unsigned long long>(infs),
+         static_cast<unsigned long long>(negatives));
   }
 }
 
