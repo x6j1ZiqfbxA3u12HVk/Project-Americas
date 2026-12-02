@@ -185,6 +185,24 @@ def main():
             print("loops probed:", n)
         # Slot 40: the threads that started (so a quiet slot 0 means the program ran and no thread spun).
         src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(0u, 0xFFu) + 160u, 1u, 0u);", 1)
+    elif how == "passprobe":
+        # Where a structured-form program's time goes, by loop passes (AMERICAS_DEBUG_BUFFER):
+        # dword 0 the threads stopped at <cap> passes (default 1000); dwords 16+k (slot 1) the
+        # threads whose passes reached 2^k; dwords 64+loop (slots 4-5) the threads past 1,024 passes
+        # by the loop they were in (file order); dword 40 the threads that started.
+        cap = args[0] if args else "1000"
+        loop_guard = "if (++am_spins > AM_SPIN_LIMIT) return;"
+        n = src.count(loop_guard)
+        if not n:
+            sys.exit("no loop guard to probe")
+        probe = ("{ ++am_spins; if ((am_spins & (am_spins - 1u)) == 0u) { uint am_k = firstbithigh(am_spins); "
+                 "am_atomic(2u, am_u64(64u + 4u * am_k, 0xFFu), 1u, 0u); "
+                 "if (am_k >= 10u) am_atomic(2u, am_u64(256u + 4u * %du, 0xFFu), 1u, 0u); } "
+                 "if (am_spins > %su) { am_atomic(2u, am_u64(0u, 0xFFu), 1u, 0u); return; } }")
+        for k in range(n):
+            src = src.replace(loop_guard, probe % (k, cap), 1)
+        src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(160u, 0xFFu), 1u, 0u);", 1)
+        print("loops probed:", n)
     elif how == "probesgpr":
         # After each write of SGPR <r>: debug slot 2 the largest value (as bits), slot 3 the
         # writes, slot 4 the writes whose value read as a float and made an integer is <lo> or more

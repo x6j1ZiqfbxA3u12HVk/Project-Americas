@@ -332,6 +332,21 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    parts are cut only between commands, `cut_at_wait`), and then the performance work (decision 1);
    if a runaway: the loop's exit (decode as in the notes below). Meanwhile live runs survive with
    the family skipped (`AMERICAS_SKIP_PROGRAMS=…;…`, `;` between prefixes).
+   **Measured 21:20-21:30 (labs 2120, 2123; lab-variant `passprobe <cap>`, new: per-thread loop
+   passes as a power-of-two histogram in the debug buffer, slot 0 the threads stopped at the cap):
+   with only `868f80d5` of the family running, capped at 1,000 passes a thread, the replay took
+   18.9 s and the device was lost; capped at **0** (every thread returns at its first loop: the
+   program does nearly nothing) the device **was still lost** a few frames later (frame 2076, a
+   reset, DRED empty). **So `868f80d5` is not the culprit either**: something else running at that
+   point of the world load is. DRED's stop points so far: `03fe9fb9ee85357e` (program
+   `c1f780d5b99ffe037e3585eed58080d5eeb5ff0367a145b8`, an indirect dispatch, not in the family,
+   run 2120), `03ff7b56921d7c83` (`250a80d5…`), `03fed30c6bc93116` (`63fa80d5…`),
+   `03fe5366d958f307` (`19a880d5…`), `03ff532a5094daaf` (`c0e980d5…`). **Next:** skip by groups
+   (`AMERICAS_SKIP_PROGRAMS`, `;`-separated, re-read twice a second) starting with `c1f780d5` and
+   the programs dispatched right after the family in the frame summary, in live runs that end on
+   "device was lost"; `868f80d5` can run (original form).
+   Note: "compute pipeline for X ... made" is logged only for builds over 2 s or failures, so its
+   absence says nothing (probe-step waited on it in vain once).
    **Never again:** a release that waits for held lists without bound (run 2046 froze the PC:
    3.7 GiB never freed). Kept from this session (harmless, matching the new reference): textures
    the budget drops are released 2 frames later; one dropped within 60 s and asked again is made
