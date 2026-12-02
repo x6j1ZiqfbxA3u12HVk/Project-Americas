@@ -162,16 +162,23 @@ Boots, menus by script, world loads and runs without losing the GPU (run
 this exposed is fixed (lazy pages read before their upload).
 
 ### Do this next, in order
-1. **Why the picture is so dark: first dump a frame that shows the world.** The automatic dump
-   ("the world frame": two frames after the first frame with over 100 lists) caught frames
-   without the world in run 0211 (G-buffer targets 05-09 and the main depth all zero, the tone-
-   mapped image a flat grey ~0.18) and in run 0148's frame 2700 (no HDR target at all). Their
-   zero exposure/histogram targets (`UAV 1x1 f41`, `UAV 32x4/64x4/128x4 f42`) prove nothing for
-   that reason. Pick the frame from a screenshot that shows the world (`logs\script-N.bmp` at
-   steps 25-30; `AMERICAS_TRACE_FRAMES=<frame>` dumps that one) and read along the chain: HDR
-   light target (0xdda540000), the tone map (writes the 2560x1440 f24 targets), the bicubic
-   upscale to 3840x2160 (`5c2f80d5…`, not the tone map). Then the exposure inputs if the tone
-   map's input is right and its output dark.
+1. **Why the picture is so dark: the ray-traced indirect light is missing (likely cause, found
+   2026-12-02).** Run 1202-0220 dumped a real world frame (`AMERICAS_TRACE_FRAMES=2260`; the
+   automatic "world frame" dump catches loading frames, as in runs 0211 and 0148): G-buffer full,
+   depth 33 %, HDR light target (0xdda540000) 70 % lit at mean ~0.0007, peaks 0.02-0.09; the tone
+   map (pixel `1dd680d5…`, writes 2560x1440 f24) gives mean 0.08, max ~0.23; the 4K output the
+   same. The reference explains it (ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main,
+   `cratesictory-gpu\srcmbient.rs` and `lightprobe.rs`): the game lights its scene with
+   indirect light from ray-traced screen probes; with the ray-tracing structure builder off (ours
+   is off: `AMERICAS_BVH_BUILDER`, it hung the GPU; 26,334 dispatches skipped a run) the rays find
+   nothing and `CS_ScreenProbes_TemporalResolve_*` leaves only the sky's light outdoors, black
+   indoors. The reference puts a stand-in after that program (the light visible surfaces send
+   out, averaged in 64x36 cells, as first-order harmonics at 160x90 points; `VICTORY_AMBIENT`).
+   Its notes also say: exposure is fixed by the game in those scenes (-5.5,
+   `PS_CalculateExposure`), and `ComputeLuxCompressionInfo` writes a light-scale factor to title
+   memory each frame that the next frame's lighting reads. **Choose with the user:** make the
+   console's structure builder run (real ray tracing; the RX 9060 XT has DXR) or a stand-in like
+   the reference's (own code). SDK docs first (ray tracing pages under `tools\gdkx-docs`).
 2. **Motion vectors** (target at 0x1051f10000, R16G16F): now one constant everywhere (-888.889,
    run 0211); was +-65504 before. A formula fed constant inputs (matrices or a position): find the
    writer among the G-buffer pipelines with 6 targets (`f29 f28 f28 f28 f34 f28`).
