@@ -521,7 +521,7 @@ struct Bindings {
       upload_pool_bytes -= rounded;
       return r;
     }
-    return buffer(rounded, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+    return buffer(rounded, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, true);
   }
 
   // The GPU uploads' staging buffers (video memory the upload program writes), pooled the same way.
@@ -536,7 +536,7 @@ struct Bindings {
       staging_pool_bytes -= rounded;
       return r;
     }
-    return buffer(rounded, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    return buffer(rounded, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true);
   }
 
   // A retired buffer the GPU is done with: kept for upload_buffer if it is a pooled upload buffer.
@@ -625,13 +625,18 @@ struct Bindings {
     return true;
   }
 
-  ComPtr<ID3D12Resource> buffer(uint64_t size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags) {
+  // `fresh`: every byte is written before it is read (upload and staging buffers): not zeroed
+  // (CREATE_NOT_ZEROED). Zeroed, a 128 MiB upload buffer cost ~90 ms of an upkeep on the
+  // submitting thread (run 1202-1200: "begin 92 ms" of 139; research vram-and-amd-features item 4).
+  ComPtr<ID3D12Resource> buffer(uint64_t size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags,
+                                bool fresh = false) {
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = type;
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
     ComPtr<ID3D12Resource> r;
-    device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, state, nullptr, IID_PPV_ARGS(&r));
+    device->CreateCommittedResource(&hp, fresh ? D3D12_HEAP_FLAG_CREATE_NOT_ZEROED : D3D12_HEAP_FLAG_NONE, &bd, state, nullptr,
+                                    IID_PPV_ARGS(&r));
     if (r) count_host_memory(HostMemoryKind::Buffer, r.Get());
     if (!r) {
       static std::atomic<int> told{0};
@@ -877,14 +882,25 @@ struct Bindings {
   // cpu_end: its footprints placed in the upkeep's one upload buffer from *cpu_end on (moved past
   // them), made and mapped once for all (a committed buffer an upload cost ~0.9 ms each: 559 ms of
   // one world upkeep for 647 textures, run 1202-0315).
+  // The upkeep's time in begin_upload arming write watches (traced frames: the "begin" split).
+  double begin_watch_ms = 0.0;
   bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr) {
     t.dirty = false;
     // Watched before it is read: a write from here on is seen.
     static const bool watch = GetEnvironmentVariableA("AMERICAS_NO_WRITE_WATCH", nullptr, 0) == 0;
+    LARGE_INTEGER w0{}, w1{};
+    const bool traced = frame_traced();
+    if (traced) QueryPerformanceCounter(&w0);
     t.watch_ranges.clear();
     t.watched = watch && gpu_write_ranges(t.address, t.size, t.watch_ranges) &&
                 std::all_of(t.watch_ranges.begin(), t.watch_ranges.end(),
                             [](const auto& r) { return mem::watch_writes(r.first, r.second - r.first); });
+    if (traced) {
+      QueryPerformanceCounter(&w1);
+      LARGE_INTEGER f;
+      QueryPerformanceFrequency(&f);
+      begin_watch_ms += 1000.0 * static_cast<double>(w1.QuadPart - w0.QuadPart) / static_cast<double>(f.QuadPart);
+    }
     t.checksum = 0;
     u.hash = !t.watched;
     u.t = &t;
@@ -1558,9 +1574,10 @@ struct Bindings {
         return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart);
       };
       trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, misses %.3f (%zu textures made), live check %.3f, uploads %.3f (%zu, %s; %zu wait; "
-                        "begin %.3f, fill %.3f, record %.3f), table %.3f",
+                        "begin %.3f (write watches %.3f), fill %.3f, record %.3f), table %.3f",
                         ms(0, 1), ms(1, 2), ms(2, 3), textures.size() - std::min(textures.size(), textures_before), ms(3, 4), ms(4, 5), uploaded,
-                        format_bytes(this_upkeep).c_str(), deferred, span(t[4], u0), span(u0, u1), span(u1, t[5]), ms(5, 6));
+                        format_bytes(this_upkeep).c_str(), deferred, span(t[4], u0), begin_watch_ms, span(u0, u1), span(u1, t[5]), ms(5, 6));
+      begin_watch_ms = 0.0;
     }
     if (FAILED(list->Close())) {
       u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep

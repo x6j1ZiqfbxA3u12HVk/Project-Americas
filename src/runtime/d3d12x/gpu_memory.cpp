@@ -713,7 +713,8 @@ struct GpuMemory {
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                            D3D12_RESOURCE_FLAG_NONE};
     ComPtr<ID3D12Resource> upload;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+    // Every byte is written below: not zeroed (CREATE_NOT_ZEROED).
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                IID_PPV_ARGS(&upload)))) {
       return;
     }
@@ -1127,7 +1128,8 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
                          D3D12_RESOURCE_FLAG_NONE};
   ComPtr<ID3D12Resource> upload;
   uint8_t* p = nullptr;
-  if (FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+  // Every page is copied in below: not zeroed (CREATE_NOT_ZEROED).
+  if (FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                   IID_PPV_ARGS(&upload))) ||
       FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p)))) {
     return;
