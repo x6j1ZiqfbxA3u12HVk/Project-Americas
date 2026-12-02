@@ -168,10 +168,10 @@ meaning through the `xbox-docs` MCP server (`.mcp.json`, https://docs.xbox.com/m
 including the D3D12.X reference; the local SDK docs stay the primary source).
 
 **New reference (2026-12-02): `ref\Xiaohu-Victory-Nvidia-v1.9.14`** (a VIctory fork for 12 GB NVIDIA
-cards, `docsindings.md`, `docsork-ray-tracing.md`, `FORK.md`). Worth reading for: device losses
+cards, `docs\findings.md`, `docs\fork-ray-tracing.md`, `FORK.md`). Worth reading for: device losses
 that were page faults "in a texture made and shown in the last tenth of a second" (`VICTORY_SHOW_AFTER`:
 a slot shows a new texture only after the submission with its upload finished,
-`cratesictory-gpu\src\descriptor\host.rs`); texture eviction that keeps textures a table showed
+`crates\victory-gpu\src\descriptor\host.rs`); texture eviction that keeps textures a table showed
 recently (a texture drawn through a table every frame never asks again, so its last use looks old;
 `resource.rs` `slot_evict`, off in their tuned profile); and **ray tracing**: the title's indirect
 light and the shadows of its lamps and sun are ray traced in compute code with the hardware
