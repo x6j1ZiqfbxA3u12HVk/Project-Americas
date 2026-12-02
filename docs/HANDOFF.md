@@ -194,6 +194,17 @@ this exposed is fixed (lazy pages read before their upload).
      (c) a console `Signal` or write that the console performs when the list is *executed*, which
      we only do when it is *submitted* (held lists submit nothing). The trace's per-list
      "value N recorded ... executed ... submitted" lines (list.cpp, the let-go log) are the data.
+   * **Run 1202-0356 (`intake-bundle`, world+10 trace, sampler, dumps):** a game thread no longer
+     waits for a busy console queue's lock (queue.cpp `intake`, committed): it was seen 8 times
+     ("the title waits for its lock"), but **frames are still 2.5-4.2 s apart** (one gap of 86 s).
+     Upkeep 6.6 s of 110 s traced. The sampler (`scriptsnalyze-run.py`, section 1): every thread
+     mostly waits; the game's main thread spends 42 % in `game+0x56a0d`, which is
+     `WaitForSingleObject(handle, INFINITE)` (an indirect call, edx = 0xFFFFFFFF; others at
+     `game+0x22511f` / `0x221957f` call the import at 0x146793b20 the same way). **Next: name that
+     handle.** Wrap the game's `WaitForSingleObject(Ex)` / `WaitForMultipleObjects(Ex)` in our
+     loader's import resolution and log every wait over 200 ms with the handle and what we know of
+     it (an event of a fence's `SetEventOnCompletion`, a storage completion, a semaphore, the
+     game's own); the frame-rate cause is whatever the main thread waits for there.
    * **The rewrite the user asked for** (research `docs\research\vram-and-amd-features.md` item 2,
      phases A-E, and item 5): the console's queues on host queues (direct + one compute queue per
      console compute queue), console fence signals and memory-value writes done by the GPU

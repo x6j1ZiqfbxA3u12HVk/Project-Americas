@@ -173,7 +173,23 @@ struct Queue : Object {
   uint32_t desc[8] = {};
   std::mutex lock;
   std::deque<QueueOp> held;  // work behind a wait not met yet, in order
+  // The title's ops that came while `lock` was busy (the held thread submitting this queue's
+  // parts, upkeep and all): they go behind `held` without the title waiting for the lock. The
+  // title's thread waited up to seconds there, so the list another queue's held wait needed was
+  // not executed until the hold broke: the world at ~1 fps with the GPU idle (run 1202-0315,
+  // "the title waits for its lock"). Moved into `held` (intake_into_held) by whoever takes `lock`.
+  std::mutex intake_lock;
+  std::deque<QueueOp> intake;
 };
+
+// The queue's intake into its held work, in order (its `lock` held).
+void intake_into_held(Queue* q) {
+  std::lock_guard g(q->intake_lock);
+  while (!q->intake.empty()) {
+    q->held.push_back(std::move(q->intake.front()));
+    q->intake.pop_front();
+  }
+}
 
 std::atomic<uint64_t> g_queue_holds{0};  // ops held behind a wait (for the log)
 
@@ -331,18 +347,26 @@ void run_held_queues() {
       {
         std::lock_guard g(q->lock);
         t_locked_queue = q;
+        intake_into_held(q);
         begin_part_batch();
         while (!q->held.empty() && run_op(q->held.front())) {
           release_op(q->held.front(), true);
           q->held.pop_front();
         }
         end_part_batch();  // before the lock goes: the queue's later work comes after it
+        intake_into_held(q);  // what came meanwhile: run at the next pass
         t_locked_queue = nullptr;
         empty = q->held.empty();
       }
       if (empty) {
+        // Not while its intake holds ops that came after the pass (they would wait for nobody).
         std::lock_guard g(g_held_lock);
-        if (g_held.erase(q)) release(q);
+        bool intake_empty;
+        {
+          std::lock_guard i(q->intake_lock);
+          intake_empty = q->intake.empty();
+        }
+        if (intake_empty && g_held.erase(q)) release(q);
       }
     }
   }
@@ -384,6 +408,7 @@ bool run_held_once(const std::vector<Queue*>& queues) {
     for (Queue* q : queues) {
       std::lock_guard g(q->lock);
       t_locked_queue = q;
+      intake_into_held(q);
       begin_part_batch();
       while (!q->held.empty() && run_op(q->held.front())) {
         release_op(q->held.front(), true);
@@ -447,18 +472,35 @@ namespace {
 
 // A queue's next op from the title: run at once when the queue holds nothing and it can run,
 // else held (in order) for run_held_queues.
+// Makes `q` known to the held thread (and starts it).
+void note_held(Queue* q) {
+  static std::once_flag started;
+  std::call_once(started, [] { std::thread(run_held_queues).detach(); });
+  std::lock_guard h(g_held_lock);
+  if (g_held.insert(q).second) add_ref(q);
+  g_held_changed = true;
+  g_held_wake.notify_one();
+}
+
 void queue_op(Queue* q, QueueOp op) {
-  std::unique_lock g(q->lock, std::defer_lock);
-  if (frame_traced()) {
-    if (!g.try_lock()) {
-      trace_frame_event("queue %p: the title waits for its lock", static_cast<void*>(q));
-      g.lock();
-      trace_frame_event("queue %p: lock taken", static_cast<void*>(q));
+  std::unique_lock g(q->lock, std::try_to_lock);
+  if (!g.owns_lock()) {
+    // Busy: the op goes behind the queue's work through its intake, and the title goes on.
+    trace_frame_event("queue %p (type %u): %s: into the intake (the queue is busy)", static_cast<void*>(q), q->desc[0],
+                      op.kind == QueueOp::kExecute ? "execute" : op.kind == QueueOp::kSignal ? "signal" : "wait");
+    for (void* l : op.lists) op.works.push_back(take_list_work(l));
+    op.lists.clear();
+    if (op.fence) add_ref(op.fence);
+    {
+      std::lock_guard i(q->intake_lock);
+      q->intake.push_back(std::move(op));
     }
-  } else {
-    g.lock();
+    ++g_queue_holds;
+    note_held(q);
+    return;
   }
   t_locked_queue = q;
+  intake_into_held(q);  // what came while the queue was busy goes first
   const bool was_held = !q->held.empty();
   const size_t lists = op.lists.size();
   const auto kind = op.kind;
@@ -477,12 +519,7 @@ void queue_op(Queue* q, QueueOp op) {
   if (op.fence) add_ref(op.fence);
   q->held.push_back(std::move(op));
   ++g_queue_holds;
-  static std::once_flag started;
-  std::call_once(started, [] { std::thread(run_held_queues).detach(); });
-  std::lock_guard h(g_held_lock);
-  if (g_held.insert(q).second) add_ref(q);
-  g_held_changed = true;
-  g_held_wake.notify_one();
+  note_held(q);
 }
 
 HRESULT WINAPI queue_signal(Queue* self, Object* fence, UINT64 value) {
