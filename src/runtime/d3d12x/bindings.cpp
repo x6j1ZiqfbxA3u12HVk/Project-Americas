@@ -2058,6 +2058,14 @@ namespace {
 // until `bytes` are freed, never one used this frame. Their memory is freed once the GPU is past
 // them (reclaim); a shader that still uses one asks for it again. The count dropped.
 size_t drop_least_used(Bindings* b, uint64_t bytes) {
+  // AMERICAS_TEXTURE_DROPS=0 (diagnosis): none dropped (a texture that does not fit is still not
+  // made). Every lost device of runs 1202-1624 to 2006 was a GPU page fault shortly after a batch
+  // of these drops; this tells whether they are the cause.
+  static const bool off = [] {
+    char text[8] = {};
+    return GetEnvironmentVariableA("AMERICAS_TEXTURE_DROPS", text, sizeof text) && text[0] == '0';
+  }();
+  if (off) return 0;
   std::vector<size_t> order(b->textures.size());
   for (size_t k = 0; k < order.size(); ++k) order[k] = k;
   std::stable_sort(order.begin(), order.end(), [b](size_t x, size_t y) { return b->textures[x].last_use < b->textures[y].last_use; });

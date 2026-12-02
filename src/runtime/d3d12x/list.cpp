@@ -1405,7 +1405,8 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       char text[1024] = {};
       if (GetEnvironmentVariableA("AMERICAS_SKIP_PROGRAMS", text, sizeof text)) {
         for (const char* p = text; *p;) {
-          const char* comma = std::strchr(p, ',');
+          // `,` or `;` between prefixes (run-game.ps1's -Set splits its own list on commas).
+          const char* comma = std::strpbrk(p, ",;");
           const std::string one(p, comma ? comma : p + std::strlen(p));
           if (!one.empty()) skip_list.push_back(one);
           if (!comma) break;

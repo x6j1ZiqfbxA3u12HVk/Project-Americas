@@ -166,7 +166,7 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~16:05 (session still going: the user asked for work through the night and
+*As of 2026-12-02 ~21:00 (step 0 below is the current state; the rest is from ~16:05; the user asked for work through the night and
 day). No game or compile runs; the shader service is stopped. All code is committed and built
 (release); tests pass (145). The cache is prebuilt for `-What used` (0 failed). Installed
 diagnostic variants: none (every lab variant restored; lab-variant work folders hold copies
@@ -295,33 +295,39 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    the sun (step 2 of the last session: the screen shadow mask 0x109c450000, the class PSs' reads).
 4. NaNs in the light target: 8,600-46,000 texels a frame in this session's lab frames (expected
    ~250 after the legacy-multiply fix): find the writer (the 180 light PSs have today's form).
-0. **START HERE (state at ~20:00, 2026-12-02).** Last session's uncommitted-then-committed work:
-   (a) **The probe family loses the device** (runs 1131-1951): ~11 compute programs (wave32,
-   VGPRs 112, SGPRs 101, 8.6-10k dwords; list in `shader/translate.h` `kSlicedPrograms`) are
-   dispatched indirectly one after another; run 1945's indirect trace shows **one group (1x1x1)
-   running past the 8 s TDR**: a loop that does not end in our translation, not too much work.
-   Their outer loop counts s80 to 12 (0x8680-0x8688 in 868f80d5); the inner one runs until
-   `s56 == s67` (0x8674), s67 = 1 << ff1(s56) (0x1508), and loops back to 0x3b8 where `v36 = v72;
-   s56 = readfirstlane(v36)`; but v72's last writes before the back edge are float ops (v_rcp
-   0x82cc, v_exp 0x837c), so the exit is not understood yet: decode that path again (branch
-   targets, exec at 0x3b8, which lane readfirstlane reads) and check the HLSL of the loop. The
-   wave32 OR reduction before it (0x35c-0x398) translates right (new test
-   `translate_wave32_or_reduction`). Stopgaps in place (only these programs): their dispatches
-   run in 16 slices (list.cpp dispatch; root constants 18/19), and `AM_SPIN_LIMIT` is 20,000 for
-   them (translate.cpp, STOPGAP comment). **After the build: prebuild `-What used`, then a
-   15-minute live run (`-StopAtStorage 0 -Minutes 15 -Set AMERICAS_GPU_TIMING=1,...`) to see the
-   device is no longer lost.** Remove the stopgaps once the loop is fixed.
-   (b) **Lazy-pool write watch (new, not yet tested in a run):** the title's CPU writes into
-   lazy-pool pages never reached their video-memory copies (only storage writes did), the likely
-   cause of the **spiky characters (hair, tops)**; every view of each uploaded page is now
-   watched (`TitleMemory::views_of_pages`, `mem::watch_view_writes`, gpu_memory.cpp
-   `record_lazy_copies`; `AMERICAS_LAZY_WATCH=0` off). The reference had the same bug and fix
-   (VIctory-Belobug-AMD `watch.rs`: "parts of moving vehicles left behind and stretched").
-   Check the characters at storage 95000 + `resume 40` in the lab.
-   (c) Upload/staging pools by DXGI's budget, two buffers a size: upkeeps ~825 ms/trace (was
-   ~3 s), presents ~270-310 ms apart. Code tables only for vector uses (scalar ones read 0).
-   Next after these: the motion vectors (smearing), the NaNs in the light, then lighting.
-5. **Device lost at compute `868f80d5` (runs 1131, 1602, 1624):** not a hang but a timeout. GPU
+0. **START HERE (state at ~21:00, 2026-12-02; the PC was rebooted after run 2046 hung the driver).**
+   **The lost devices are GPU page faults after texture drops, not the probe family.** Every lost
+   device of runs 1202-1624, 1945, 1951, 2006 and the labs 2012/2016/2026 is a DRED page fault at a
+   host video-memory address (0x83a…-0x872…: no window over title memory covers them), each shortly
+   after a batch of "least recently used textures dropped" (bindings.cpp `drop_least_used`, the
+   budget). DRED's stop point lands on the probe family (`868f80d5` = words `03fe0b156cd63374`, its
+   4,080-group indirect dispatch, and the programs after it) because they sample the most textures,
+   not because they loop: capped at 300 passes a thread (lab-variant `spinprobe 300`) it still hung,
+   all its loops are guarded, it has no barriers, and with only it enabled in a frame with its work
+   (lab 2026, frame 2197) DRED said: at its op, page fault. Run 2038 with `AMERICAS_TEXTURE_DROPS=0`
+   (new switch, drops off): **no lost device** past the old crash point, but textures then piled up
+   in system memory until the run's 32 GiB commit cap (storage requests failed with error 1455,
+   ERROR_COMMITMENT_LIMIT) and the game crashed (null read at game+0x4e8b302). So the drops are
+   needed and their release frees something the GPU still reads.
+   **What is not yet known: which reference outlives the drop.** Releases: budget drops (why 2) go
+   once the GPU ran a table version without them plus one fence (reclaim); all work is on one host
+   queue (present::HostGpu), so the fence covers what was submitted. Candidates: host lists that
+   name a title texture directly (texel copies `gpu_copy_texels`, uploads, plane/target paths)
+   recorded or held before the drop and submitted after the release; a view slot reused while an
+   older table still names it. **A tried fix made it worse:** holding every drop's release until
+   no held or still-recording list began before it (oldest_held_list_epoch for why 1/2, plus the
+   epochs of lists being recorded) blocked releases: "3.7 GiB on its way out", video memory 14.9 of
+   13.9 GiB, shared 6.9 of 7.3 GiB, and the AMD driver hung for good (run 2046: the user had to
+   reboot). Reverted. **Next:** make lists keep the textures they name alive themselves (a
+   per-host-list list of ComPtr references released with its allocator's fence, as D3D12 expects)
+   instead of a global hold; find those sites (grep host textures recorded into host lists outside
+   the binding table); then one live run with `-StopWhen "device was lost"` while the user is
+   away or agrees, watching "on its way out" (it must stay small). The probe family's stopgaps
+   (16 slices, AM_SPIN_LIMIT 20,000) treat a symptom: remove them once the page faults are gone
+   (they changed those 10 programs' translation; a prebuild then).
+   Also new: `AMERICAS_SKIP_PROGRAMS` takes `;` between prefixes (run-game's -Set splits on
+   commas). The lazy-pool write watch (spiky characters) is still untested.
+5. **(Superseded by step 0: the lost devices are page faults after texture drops.)** Device lost at compute `868f80d5` (runs 1131, 1602, 1624): first read as a timeout. GPU
    timing (run 1624) logged single calls of 4.4-4.8 s; the device is lost when one runs longer
    (the indirect dispatch had 4,080 groups that time; in most frames its arguments are 0 groups).
    The program is one loop over nearly all its code (0x340-0x8688) with nested loops whose counts
