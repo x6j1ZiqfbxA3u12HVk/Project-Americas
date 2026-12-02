@@ -251,8 +251,13 @@ void Progress::update(bool force) {
     std::lock_guard g(s().lock);
     board = s().dashboard;
   }
-  if (board) dashboard(force);
-  else report(force);
+  // The board redraws on its own once a second (use_dashboard's thread); items ending do not
+  // redraw it as well: a Windows Terminal tab took 12 % of the CPU redrawing it (2026-12-02).
+  if (board) {
+    if (force) dashboard(true);
+  } else {
+    report(force);
+  }
 }
 
 namespace {

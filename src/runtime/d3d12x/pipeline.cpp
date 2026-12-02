@@ -1971,12 +1971,19 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
   // compiles; a pipeline with one of those is built once that program is written.
   board.set_activity("graphics and mesh pipelines: waiting for the shaders step to look at every program");
   core::wait_programs_known();
-  // One recipe: false while a program of it is still to come.
-  const auto handle = [&](size_t index) -> bool {
+  // Pipelines whose programs are being built in another slot: AMD's driver compiles a set of
+  // programs once and the other pipelines with them wait in the driver for that compile, holding
+  // their slots (2 of 8 threads idle, 2026-12-02). Such a pipeline is set aside (kBusy) and the
+  // slot takes the next one; set aside, it comes last, found in the driver's cache by then.
+  std::mutex building_lock;
+  std::set<std::string> building;
+  enum Handled { kHandled, kPending, kBusy };
+  // One recipe: kPending while a program of it is still to come.
+  const auto handle = [&](size_t index) -> Handled {
     {
       const GraphicsRecipe& r = recipes[index];
       const std::string name = recipe_name(r);
-      if (only_listed && !only.count(name)) return true;
+      if (only_listed && !only.count(name)) return kHandled;
       const core::Progress::Kind kind = r.mesh ? core::Progress::kMesh : core::Progress::kGraphics;
       // A mesh recipe with the plain pixel program while a linked one (inputs laid out as the
       // mesh program writes its packed outputs) exists: recorded before runs linked them. Runs
@@ -1991,18 +1998,32 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         if (program->empty()) continue;
         std::string why;
         const core::ProgramState state = core::program_state(*program, &why);
-        if (state == core::ProgramState::kPending) return false;
+        if (state == core::ProgramState::kPending) return kPending;
         if (state == core::ProgramState::kFailed) {
           ++done;
           board.failed_item(kind, name, "its program " + program->substr(0, 16) + " did not compile: " + why);
-          return true;
+          return kHandled;
         }
       }
+      const std::string programs = r.vs + "|" + ps_name + "|" + r.ms;
+      {
+        std::lock_guard g(building_lock);
+        if (!building.insert(programs).second) return kBusy;
+      }
+      struct Built {
+        std::mutex& lock;
+        std::set<std::string>& set;
+        const std::string& key;
+        ~Built() {
+          std::lock_guard g(lock);
+          set.erase(key);
+        }
+      } built{building_lock, building, programs};
       ++done;
       if (skip.count(name)) {
         ++skipped;
         board.failed_item(kind, name, "not tried: AMD's compiler crashed or ran out of memory on it before (prebuild-skip.txt)");
-        return true;
+        return kHandled;
       }
       const std::vector<uint8_t> vs = r.vs.empty() ? std::vector<uint8_t>{} : read(r.vs);
       const std::vector<uint8_t> ps = ps_name.empty() ? std::vector<uint8_t>{} : read(ps_name);
@@ -2010,7 +2031,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
       if ((!r.vs.empty() && vs.empty()) || (!r.ps.empty() && ps.empty()) || (!r.ms.empty() && ms.empty())) {
         ++waiting;  // a program that did not translate or compile: none to build with
         board.failed_item(kind, name, "a program of it is missing (did not translate or compile: see failures.tsv)");
-        return true;
+        return kHandled;
       }
       const std::string& what = name;
       const ULONGLONG t0 = GetTickCount64();
@@ -2030,7 +2051,7 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         if (gs_failed) {
           ++failed;
           board.end(item, core::Progress::kFailed, "its geometry shader (rect lists) could not be made");
-          return true;
+          return kHandled;
         }
         if (!gs.empty()) d.GS = {gs.data(), gs.size()};
         std::vector<D3D12_INPUT_ELEMENT_DESC> elements = r.elements;
@@ -2052,11 +2073,11 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         if (last_pipeline_result().outcome == PipelineOutcome::kOnCrashList) {
           note_current_form(dir, {r.vs, ps_name, r.ms});
         }
-        return true;
+        return kHandled;
       }
       save_pipeline_cache();
       pso->Release();
-      return true;
+      return kHandled;
     }
   };
   // The recipes in order (new ones first); what waits for a program is taken again as programs
@@ -2071,13 +2092,35 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
     asked[order[at]] = o == core::kUnrequested ? core::kUnrequested + static_cast<int64_t>(at) : o;
   }
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return asked[a] < asked[b]; });
+  std::deque<size_t> busy;  // set aside: their programs were being built in another slot
   const auto work = [&] {
     for (size_t at; (at = next.fetch_add(1)) < recipes.size(); progress(false)) {
       core::set_current_order(asked[order[at]]);
-      if (!handle(order[at])) {
+      const Handled h = handle(order[at]);
+      if (h != kHandled) {
         std::lock_guard g(held_lock);
-        held.push_back(order[at]);
+        (h == kBusy ? busy : held).push_back(order[at]);
       }
+    }
+    for (;;) {
+      size_t index;
+      {
+        std::lock_guard g(held_lock);
+        if (busy.empty()) break;
+        index = busy.front();
+        busy.pop_front();
+      }
+      core::set_current_order(asked[index]);
+      const Handled h = handle(index);
+      if (h == kHandled) {
+        progress(false);
+        continue;
+      }
+      {
+        std::lock_guard g(held_lock);
+        (h == kBusy ? busy : held).push_back(index);
+      }
+      if (h == kBusy) Sleep(20);  // its programs still being built in another slot
     }
     uint64_t seen = 0;
     for (;;) {
@@ -2089,8 +2132,15 @@ int prebuild_graphics_pipelines(const std::wstring& cache) {
         held.pop_front();
       }
       core::set_current_order(asked[index]);
-      if (handle(index)) {
+      const Handled h = handle(index);
+      if (h == kHandled) {
         progress(false);
+        continue;
+      }
+      if (h == kBusy) {  // (a held pipeline now ready, its programs being built in another slot)
+        Sleep(20);
+        std::lock_guard g(held_lock);
+        held.push_back(index);
         continue;
       }
       {

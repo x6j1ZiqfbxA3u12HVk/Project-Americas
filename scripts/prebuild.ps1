@@ -16,5 +16,8 @@ param([string]$What = 'wanted')
 $arguments = @('--compile')
 if ($What -eq 'all') { $arguments += 'all' }
 if ($What -eq 'used') { $arguments += 'used' }
-Start-Process -FilePath 'C:\Project Americas\build\release\bin\americas.exe' -ArgumentList $arguments -WorkingDirectory 'C:\Project Americas'
+# A classic console window (conhost), not a Windows Terminal tab (Windows 11 hands new consoles to
+# Terminal): a Terminal tab took 12 % of the CPU drawing the live view (2026-12-02).
+$exe = 'C:\Project Americas\build\release\bin\americas.exe'
+Start-Process -FilePath conhost.exe -ArgumentList ("`"$exe`" " + ($arguments -join ' ')) -WorkingDirectory 'C:\Project Americas'
 "started americas $($arguments -join ' ') in its own window (logs\compile.log)"

@@ -151,34 +151,54 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~00:35. Nothing runs (the `record-used` run was stopped after its dump;
-its log is `logs\run-1202-0023-record-used.txt`). No compile runs. All code is
-committed and built (release); tests pass (143).*
-
-### Do this next, in order (the user wants it done right away)
-1. ~~Record what a run uses~~ done: the `record-used` run (stopped after its world dump) wrote
-   `C:\Project Americas\cache\d3d12\used.txt`: 1,585 entries (854 compute programs, 363 graphics
-   and 368 mesh pipelines), first-use order.
-2. `powershell -NoProfile -File scripts\prebuild.ps1 -What used`: compiles only what that run used
-   (new mode, see below), in its order. It recompiles the used pixel programs that changed with the
-   position fix (only those) and rebuilds their pipelines. Watch `logs\compile.log` /
-   `logs\compile-failures.txt` (written when a step ends).
-3. One short test run: `powershell -NoProfile -File scripts\run-game.ps1 -Name position-fix
-   -Minutes 10 -Set AMERICAS_DUMP_TARGETS=1`. Stop it after `targets: reading back` + ~30 s.
-   Check: the HDR light target (2560x1440 RGBA16F at 0xdda540000; the dump names it
-   `target-NN-2560x1440-f10.bmp`, the one at that address) must be lit on surfaces, not only the
-   sky; target at 0x1051f10000 (R16G16F motion vectors) must hold small values, not +-65504.
-4. Then update this section and commit. The rest of the 4,389 changed programs (those no test used)
-   compile later with a full `prebuild.ps1` when the user is away (ask first: large).
+*As of 2026-12-02 ~01:50. Nothing runs. All code is committed and built (release); tests pass
+(143).*
 
 ### Where the game is
-Boots, menus by script, world loads and runs without losing the GPU. G-buffer and shadow maps
-draw. **The dark screen's cause is found and fixed in code (not yet seen in a run).**
+Boots, menus by script, world loads and runs without losing the GPU. **The world now shows on
+screen** (run `logs\run-1202-0135-position-fix.txt`, its screenshot kept as
+`logs\first-world-picture-1202-0135.png`): a figure in silhouette, buildings, sky and horizon,
+**very dark and grey**, spiky meshes. The position fix (below) works: the HDR light target at
+0xdda540000 went from 0 % to 56 % of pixels lit (peaks 0.98 0.70 0.48), but its mean is tiny
+(0.0003-0.0006): the light is there and far too weak.
+
+### Do this next, in order
+1. **Why the world is so dark.** The light target is lit but ~1000x too dim on average. Check:
+   the light passes' inputs that are still wrong, **the motion-vector target at 0x1051f10000 still
+   holds +-65504** (mean -817/-1058; was -11664 before the fix: better, not right): the G-buffer
+   shaders still read something wrong (another system value? `SPI_PS_INPUT_ENA` vs `ADDR`, the
+   ancillary/barycentric VGPRs left 0); the exposure (1x1 targets, `UAV 1x1 f10` holds 1024 in
+   blue); and an older lead (2026-12-01): the light draws use a depth-stencil of the console's
+   format 118, `D16_UNORM_S8_UINT` (SDK header `d3d12_xs.h`), made on the host as D24S8
+   (formats.cpp `host_format`) and empty in every dump: if the console fills its planes from a
+   compute pass or copy, ours never sees it, and a stencil-tested light draw draws nothing. Our
+   `format_size` gives 118-120 2 bytes a texel; the reference (victory-gpu `resource.rs`
+   `element`) lays them out as two planes, 3 bytes. SDK docs (`SPI_PS_INPUT_*` pages) first,
+   then the reference's `io.rs` PS_VGPRS.
+2. **Draws skipped for want of a pipeline:** run 0135 skipped 2,825 mesh draws and 560 draws
+   ("no host pipeline: not made yet, failed, or the compiler crashed on it") although the
+   driver compiled only 6 pipelines in-game and 1,697 came from the library. Log which pipelines
+   these are (their description, once each) and why they are not made.
+3. **The compile's own list of what is built** (user, 2026-12-02): the compile asks the driver for
+   every state variant every time (9,635 for the 732 pipelines a test used); built ones come
+   back in milliseconds but the board cannot tell beforehand, so its time left is far too high
+   (it said 2 h 32 min; it took ~25 min). Keep a record of the variants written to the library
+   (a key per variant: program keys + states), count only the others as work, build them first.
+4. The rest of the 4,389 programs the position fix changed (those no test used) compile later
+   with a full `prebuild.ps1` when the user is away (ask first: large).
+
+### The compile, changed 2026-12-02 (this session)
+* `prebuild.ps1` starts it through `conhost.exe`: Windows 11 hands new consoles to a Windows
+  Terminal tab, and that tab took 12 % of the CPU (a full thread) drawing the live board.
+* The board redraws once a second only (progress.cpp `update`); items ending no longer redraw it.
+* **All 8 threads busy:** pipelines that share a set of programs with one being built are set
+  aside (`kBusy`, pipeline.cpp prebuild `handle`/`work`) and the slot takes the next item; CPU
+  load went from 80 % to 100 %. `-What used` then took ~25 min: 0 failed.
 
 ### What the user asked for, in order (open)
 1. ~~Fix every compile failure~~ done 2026-12-02.
-2. **Dark screen: fixed in code; needs steps 2-3 above.**
-3. ~~Compile only what a test uses~~ built today (`--compile used`); first use is step 2 above.
+2. **Dark screen: the world shows now, far too dark** (step 1 above).
+3. ~~Compile only what a test uses~~ done (`--compile used`, used once: 0 failed).
 4. Merge the shader service (`am-shaders serve`) into the compile code ("one compiler for
    everything"). Notes below.
 5. Video memory: count the ~8 GiB not yet counted live, then free what should not stay.
