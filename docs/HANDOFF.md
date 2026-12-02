@@ -305,7 +305,8 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    code-table reads are off again (they read 0, as before 11:27; `reads_own_code`), but that was
    not the cause (run 1624 hung without). Ways out: make this program fast (registers: the same
    question as decision 1), or split large dispatches (a group offset in every compute program:
-   a full recompile), or a longer GPU timeout (Windows `TdrDelay`: the user's system setting).
+   a full recompile). Not a longer GPU timeout: `TdrDelay` is already 8 s on this PC (read
+   2026-12-02), so those calls sometimes pass 8 s.
 6. **Spiky meshes:** the characters' upper bodies (hair, tops) stretch into large black triangles
    (lab 1118 frame at 95k, lab 1548 frame 2001 at 95k + `resume 40`: two people on a grey street).
    `AMERICAS_SKIP_DRAWS` now covers all draws and is read again twice a second (lab `set`), but
