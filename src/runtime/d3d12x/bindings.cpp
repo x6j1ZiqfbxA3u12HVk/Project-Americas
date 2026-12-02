@@ -1882,6 +1882,18 @@ uint32_t image_format(uint32_t dxgi) {
   }
 }
 
+// The format field of a T# we write for a view: the console's image format, or for a format
+// without one, 256 + the DXGI format (the field has 9 bits; the console's codes are under 256,
+// and texture_from_descriptor never takes these). The binding table keys images by their whole
+// T#: with 0 for every such format, a depth-stencil texture's depth view (R32_FLOAT_X8X24) and
+// stencil view (X32_TYPELESS_G8X24_UINT) had the same T#, one of them was lost, and the
+// deferred lights' read of the stencil plane (each pixel's material class and flags, `.y`) got
+// zeros: no light reached any surface (frame lab, run 1202-0642).
+uint32_t view_format_code(uint32_t dxgi) {
+  const uint32_t code = image_format(dxgi);
+  return code ? code : 256u + (dxgi & 0xFFu);
+}
+
 namespace {
 
 // The texture an RDNA 2 image descriptor (T#) describes, from its first mip: 2D of one slice, or 3D
@@ -1953,7 +1965,7 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   words[0] = static_cast<uint32_t>(address >> 8);
   words[1] = static_cast<uint32_t>(address >> 40) & 0xFF;
-  words[1] |= (image_format(format) & 0x1FF) << 20;
+  words[1] |= (view_format_code(format) & 0x1FF) << 20;
   words[1] |= ((width - 1) & 3) << 30;
   words[2] = ((width - 1) >> 2) & 0x3FFF;
   words[2] |= ((height - 1) & 0xFFFF) << 14;

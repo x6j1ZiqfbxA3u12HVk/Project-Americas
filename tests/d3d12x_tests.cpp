@@ -165,6 +165,16 @@ TEST_CASE(d3d12x_resource_allocation_info) {
   CHECK(info.SizeInBytes == 32768 && info.Alignment == 4096);
 }
 
+TEST_CASE(d3d12x_view_format_codes_distinct) {
+  // The depth and stencil views of one depth-stencil texture get T#s that differ (the binding
+  // table keys images by T#); formats with a console code keep it.
+  CHECK(view_format_code(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) != view_format_code(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT));
+  CHECK(view_format_code(DXGI_FORMAT_R24_UNORM_X8_TYPELESS) != view_format_code(DXGI_FORMAT_X24_TYPELESS_G8_UINT));
+  CHECK(view_format_code(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) >= 256 && view_format_code(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) < 512);
+  CHECK(view_format_code(DXGI_FORMAT_R32_FLOAT) == image_format(DXGI_FORMAT_R32_FLOAT));
+  CHECK(view_format_code(DXGI_FORMAT_BC7_UNORM) == 181);
+}
+
 TEST_CASE(d3d12x_texture_layouts) {
   // The game's back buffer: 64 KiB blocks of 128 x 128 texels, 30 x 17 of them.
   D3D12_RESOURCE_DESC d{};

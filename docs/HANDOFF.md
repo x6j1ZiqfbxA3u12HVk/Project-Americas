@@ -86,6 +86,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Game run | `powershell -NoProfile -File scripts\run-game.ps1 -Name <what it tests> [-Minutes 15] [-MemoryMiB 32768] [-Set AMERICAS_X=1,AMERICAS_Y=2] [-Menus] [-StopWhen <regex> [-StopCount N]] [-StopAtStorage 130000]`: **ends itself** at N log lines matching the regex, or at that many storage requests (default 130,000: well into the world, the user's limit), whichever comes first (`scripts\stop-run-when.ps1`). Always pass `-StopWhen` with the line the run is for |
 | Stop a run | `Stop-Process -Name americas` (its log is kept anyway) |
 | **Frame lab** (GPU experiments without a run each) | start a run with `-StopAtStorage 0 -Set AMERICAS_REPLAY=world+10[,AMERICAS_DEBUG_BUFFER=1]`; at that frame the game freezes; then `powershell -NoProfile -File scripts\lab.ps1 <command> [...]`: `frame [n]` (the frame re-translated and submitted, ~1.4 s), `shot <name>` (logs\lab\<name>.bmp), `dump` (every target, logs\lab\dump-k), `reload <marker prefix>` (after installing a variant's DXIL in the cache), `count <text>` (occlusion + statistics per matching draw), `depth-always <text>` / `depth-normal`, `watch <text>` (the pixel probe on the next replay), `debug` (debug-buffer slots), `set NAME=VALUE`, `resume`, `quit`. src\runtime\d3d12x\replay.cpp |
+| Lab program variants | `python -I scripts\lab-variant.py <48-digit marker> list \| scale <f> \| const <v> \| misses <a-b> [skip] \| zero <k> \| restore`: a pixel program translated, its HLSL changed (output scaled or constant; image reads the binding table lacks read 1 at chosen sites; one site's image made missing), compiled with the SDK's dxc and installed over the cache's DXIL; then lab `reload <8 digits>`, `frame`, `frame`, `shot`. **Always `restore` before the run ends** |
 | Shader service | `powershell -NoProfile -File scripts\shader-service.ps1` (start) / `-Stop` / `-Status` |
 | Compile everything | `powershell -NoProfile -File scripts\prebuild.ps1` (`americas --compile`: shaders, compute, graphics and mesh pipelines in one program, live view; `-What all`: every program) |
 | Stacks of a hung game | `python -I scripts\stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map"` |
@@ -164,272 +165,152 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~06:30. Nothing runs (the shader service stopped). All code is committed and
-built (release); tests pass (143). Runs this session: 1202-0416 (wait-chain), 0426
-(live-hash-unlocked), 0435 (lux-factor-page), 0446, 0459, 0514, 0527 (lighting probes), 0554, 0603, 0613, 0620 (frame lab). Installed diagnostic variants: none (the light PS variant was restored).*
+*As of 2026-12-02 ~07:30. Nothing runs (game and shader service stopped). All code is committed and
+built (release); tests pass (144). Runs this session: 1202-0642 (lab-light-scale), 0658
+(lab-stencil-view). Installed diagnostic variants: none (every lab variant was restored; the
+originals of `ecfa80d5…`, `195280d5…`, `31dd80d5…` checked byte for byte against the cache).*
 
 ### Runs: few and short (user, 2026-12-02, angry: "the majority of time")
 Every run ends itself (`-StopWhen` / `-StopAtStorage 130000`, section 2). **GPU experiments go
-through the frame lab** (section 2): one run to the world, then each experiment is a lab command
-(a replay of the world frame takes ~1.4 s: 1,398 ms of it our CPU translation, 30 ms the GPU;
-run 1202-0554: 230 lists, 50,562 commands, the replayed picture is the world's). Built inside the
-process, not to disk as the references' recorders (`ref\jaxe-main\docs\replay.md`): it needs no
-copy of the GPU's memory. Limits: C++ changes still need a new run; switches read once at start
-keep their value; the frame's own history (temporal targets) carries over between replays; the
-memory-value waits between its lists are not held. The translation time (1.4 s for one frame's
-lists, the GPU 30 ms) is also the frame rate's CPU side: measure it here.
-Run 1202-0514 crashed at 9 min: the game's fixed pool at 0x148fe1078 full (assert at
-game+0x1fa88e4, then a null read at game+0x5290e15); not seen before. Probably something the game
-frees once the GPU is past it, piling up at ~1 fps; not looked into.
-
-### Pipelines made while the game runs (user: "should have been compiled beforehand")
-* The in-game line said "compiling: compute pipelines 1013 of 1014 (0 new)": those came from the
-  pipeline library (no compile). It now reads "pipelines being made: ... (N from the library, K
-  compiled now, F failed)" (core/progress.cpp).
-* Variants not in the library (new state combinations: 2 mesh pipelines in run 0527) are compiled
-  then; their draws were skipped meanwhile ("mesh draws skipped ... being made"). Now a draw waits
-  for its queued pipeline up to `AMERICAS_PIPELINE_WAIT_MS` (3000 ms; pipeline.cpp host_pipeline,
-  `made_signal`), logged "a draw waited N ms for its pipeline". Not tested in a run yet. Compiled
-  variants are kept in the library, so the next run loads them.
+through the frame lab** (section 2): one run to the world (~5 min), then each experiment is a lab
+command; program experiments with `scripts\lab-variant.py` (section 2). Lab limits: C++ changes need
+a new run; switches read once at start keep their value; the frame's own history carries over
+between replays (the exposure adapts: the picture's mean went 24 -> 33 over replays of one frame,
+run 0658); **replays are not fully deterministic**: in run 0658 the camera view changed between
+replays (shots `nostencil`, `fixed2`, `fixed-10` show three views), so A/B comparisons need shots
+taken back to back and checked by eye; `count` showed "VS runs 0" for light classes absent from
+that frame (their indirect count is 0). Run 1202-0514 crashed at 9 min (the game's fixed pool at
+0x148fe1078 full, assert at game+0x1fa88e4): not looked into.
 
 ### Where the game is
-Boots, menus by script, world loads and runs without losing the GPU. The world shows, very dark
-and flat (`logs\first-world-picture-1202-0135.png`). **No audio**: not the frame rate. The audio
-hardware layer (hle\audio.cpp, AcpHal/XApu/XDsp) acknowledges commands but has no XMA decoder,
-SHAPE mixer or WASAPI output yet (PLAN.md 5.8, milestone M5): every voice is silent.
+Boots, menus by script, world loads and runs without losing the GPU. **The direct light now
+reaches the surfaces** (fixed this session, below), but the picture is still dark and colourless:
+grey-blue fog and sky over grey shapes (`logs\lab\fixed-10-small.png`). **No audio** (hle\audio.cpp
+has no XMA decoder, SHAPE mixer or WASAPI output yet: PLAN.md 5.8, M5).
+
+### Fixed this session: the deferred lights read no stencil (the dark world's main cause)
+* **The depth test was never the problem.** Last session's "99.6 % of the light passes' samples fail
+  depth equal" was a misreading: the tiled lighting draws every tile once per material class it
+  holds, and depth "equal" against the class plane keeps that class's pixels only. Summed over all
+  60 light draws, the samples passed are the screen: 3,686,399 of 2560x1440 = 3,686,400 in run
+  0642 (each pixel once), 2,468,079 (67 %, the rest sky) in 0658. The plane pass is right.
+* **Found with lab variants (run 0642):** the two big light classes' pixel programs
+  (`195280d5834fff0338b825ca6e2080d567fdff0300df98d5` = words `03ff4f83ca25b838`,
+  `31dd80d5406bff037f1a52bb5c3780d5653fff037b22c74e` = `03ff6b40bb521a7f`): light x1000 raised the
+  picture's mean 0.4 -> 8; "image reads the table lacks read 1" did the same; bisected over the 61
+  image reads (`lab-variant.py misses`), only site 2 mattered: `am_load_2d` of the T# at table
+  s8+1728 taking `.y`, the stencil of the D32S8 depth at 0x128c00000 (resource format 19). The
+  reference says the same of these views: the lighting takes each pixel's material class and its
+  "inside a room" bit from the stencil plane (victory `crates\victory-gpu\src\descriptor\host.rs`,
+  the "shader view of a depth-stencil texture" note).
+* **Cause:** we write the T#s of the title's views ourselves (bindings.cpp `bind_texture_view`) and
+  the binding table keys images by the whole T#. `image_format` had no code for
+  R32_FLOAT_X8X24_TYPELESS (21) or X32_TYPELESS_G8X24_UINT (22), so the depth view and the stencil
+  view of one texture got the same T# (format 0), and one of them was lost: the stencil read got 0.
+  **Fix:** `view_format_code` (bindings.cpp): formats without a console code get 256 + the DXGI
+  format (the field has 9 bits; `texture_from_descriptor` never takes these). Run 0658 logs both
+  views bound to the depth texture ("view 21" and "view 22"); the HDR light target 0xdda540000
+  went from mean ~0.000-0.002 (all earlier runs) to 0.0127 0.0079 0.0023 with surfaces lit
+  (`logs\lab\fixed-small.png`). Test `d3d12x_view_format_codes_distinct`. No recompile.
+* The light PS's inputs, read in run 0642 (lab `watch 03ff2773239608fd` and a read of the frozen
+  process's memory): its output is scaled by dword 1 of the buffer at table s8+672 = the lux
+  factor's output `1 1 8 0.125` (factor 1, so no darkening there); its constant buffer (V# at
+  s9+128) is at 0xf3bf960: screen size 2560 1440, sun direction (-0.69 -0.47 0.55), values like
+  33,321 / 13,204 / 4,220 (sun intensities). The pixel probe skipped V#s under 0x10000000; it now
+  takes any over 0x10000 and logs one line per V# (a log line holds 2,048 characters).
 
 ### Do this next, in order
-0. **The frame rate (world frames 0.8-4.3 s apart; were 2.5-4.2 s).** Found with the new wait
-   chains (`AMERICAS_TRACE_WAITS=200`, hle\wait_trace.cpp: who released what a wait waited for,
-   and what that thread waited for before, three links): the game's main threads (render thread
-   and two others) wait at `game+0x56a0d` on **a game lock**: a counter + a pool of semaphores
-   (`game+0x6180` acquire, `game+0x6380` release, the wait loop `game+0x569f0`, semaphores made at
-   `game+0x166245a`). Its holder keeps it ~1 s ("waited 93 ms at game+0x56a0d, ending 1016 ms
-   before the release"); the CPU and GPU are idle otherwise. While holding it, the holders are in
-   **our layer** (run 0426, `scripts\analyze-run.py <log> --sections threads --full`):
-   * the submissions' upkeep: 10.6 s of 42 s traced (run 0426; 4.8 of 34 s in 0416, the world's
-     streaming varies): texture uploads 4.8 s (filling upload buffers 2.6 s), the table 0.54 s,
-     misses 0.4 s, all under the bindings lock and on the submitting (title's) thread. **Next:**
-     fill the upload buffers on the `UploadWorkers` (7 threads, idle 98 %) and without the
-     bindings lock (pick under it, copy without it, record under it, as the live hash now does).
-   * `FramePacer::wait` (frame.cpp) 18 % of the render thread: WaitFrameEventX for several event
-     types a frame, each waiting up to one 33 ms interval. Check the SDK page on
-     WaitFrameEventX/ScheduleFrameEventX (offsets) before changing it.
-   * the present running what queues hold (`run_held_queues_for_present`) 7 %.
-   * view creation waiting for the bindings lock (`bind_texture_view`): 28 % of a render thread in
-     0416, 11 % in 0426 after the live-texture hashing left the lock (committed).
-   * Also the game's update thread polls an event with `WaitForSingleObject(h, 0)` + `Sleep(1)`
-     (`game+0x23cf716`, the handle at 0x14a210cf8): the game's own frame handshake.
-   Fixed this session: the value writer takes each submission's writes under the submission order
-   lock (writes could land out of order across threads); the bindings' live hash off the lock.
-   Still open from before: the queue rewrite (research `docs\research\vram-and-amd-features.md`
-   item 2, phases A-E): console queues on host queues, signals and memory-value writes done by the
-   GPU in list order, waits on the GPU. The in-game "compiling: compute pipelines N of M (0 new)"
-   line counts pipelines made from the library, not compiles: rename it.
-1. **The dark picture.** Checked and ruled out this session: the light-scale factor of
-   `ComputeLuxCompressionInfo_5b8554dd` (compute `ff6780d5b7fdfe03...`, container `71d4ef03...`;
-   the Smooth form is container `0b9cab88...`) is written by the GPU straight into title memory the
-   CPU shares (not a lazy-pool copy, so no CPU write re-uploads over it): run 0435,
-   `AMERICAS_WATCH_LUX=1`. The program: `factor = s1 + (s0 - s1) * sqrt(saturate((lum - s2) /
-   (s3 - s2)))` from the luminance image's texel (0,0), with its constants at byte 64 of a table;
-   it stores factor, 1/factor, s10, 1/s10 (V# at byte 96 of its table at user dword s5). **Our
-   values: factor 16 at the first frame, then 1 every frame.** Its constants (run 0446, the same
-   switch): high 256, low 1, luminance floor 0.1, ceiling 300, last 8; its input is a 5x1
-   R32G32B32A32 host texture at 0xde82bc000. So factor 1 = the scene's measured luminance is at or
-   under 0.1, the bottom of the game's own range (daylight would be tens to hundreds). **The factor
-   is a symptom, not the cause: the game measures an almost unlit scene.** Factor 1 is no
-   compression; it darkens nothing.
-   **The real lead: the direct light (the sun and lamps) is ~1000x too weak.** Run 0426's world
-   frame dump: the HDR light target (f10, 0xdda540000) mean 0.0005, peak 0.016; the tone-mapped
-   output a flat ~0.13 everywhere (sky and fog only: the user's screenshot shows silhouettes on a
-   grey sky). The shadow maps (1024/2048 D16 at 0xe30.../0xe33...) do get content. A better
-   ambient stand-in cannot fix this (it scales with the frame's own light). Next: follow the sun
-   term through the deferred light pass (the plane pass and per-tile light PS `ecfa80d5...`, the
-   light classes): its constants (sun colour/intensity in a constant buffer the CPU writes), the
-   shadow lookup's result, and what it adds to 0xdda540000. Compare with the reference's notes on
-   the light passes before guessing. Later: the ray-traced indirect light (structure builder off,
-   `AMERICAS_BVH_BUILDER`); the reference's stand-in is `crates\victory-gpu\src\ambient.rs` (it
-   reads `CS_CacheScreenSpaceRadiance`, compute `a7f080d58395...`, which our runs never dispatch:
-   find why); ours (`AMERICAS_AMBIENT`) is a flat first version. User's choice (2026-12-02): a
-   finer stand-in, not the console's builder, once the direct light is right.
-   **Compared with the references (2026-12-02, user's request):** xcl-main (generic layer, no
-   title-specific lighting code; its GPU reads title memory directly, `gpu/uma.rs`), victory
-   (`ref\RAZDA4A-XEN-source\...`) and jaxe-main (same upstream as victory). Ruled out here: the
-   ray instruction (ours answers "no hit", lit), skipped dispatches (only the structure builder's),
-   shadow maps (drawn), the light-scale factor (above), and jaxe's black-light trap (R9G9B9E5
-   views of the R32_UINT textures the lighting's compute writes, filled from unwritten title
-   memory: jaxe `crates\jaxe-gpu\src\resource.rs` `alias_of`; ours aliases them, and our check
-   "a texture from title memory over GPU texture" logs none). **Census of textures shaders read
-   but we never made** (run 1202-0459, bindings.cpp `report_not_made`, every 5 s): no arrays or
-   cubes; **four 3D volumes from title memory**: 33x33x33 R16G16B16A16_FLOAT at 0xbc5799000
-   (read ~1,000 times / 5 s: a sky/cloud table or the colour-grading volume), 32^3 R8 (6 mips),
-   32^3 R10G10B10A2, 128^3 BC5 (8 mips); all mode 5 (4 KiB S). **Done (run 1202-0514):** 3D
-   textures in SW_4KB_S from title memory are made, laid out thick as addrlib's SW_4K_S3
-   (`tools\downloads\addrlib-gfx10`: gfx10addrlib.cpp uses S3 for a 3D SW_4KB_S; the patterns
-   NIBBLE01 29-33 / NIBBLE2 131-135; layout.cpp `texture_layout_thick`, bindings.cpp
-   `offset_4k_s3`, CPU upload path); mips in the thick mip tail are left out (reads clamp to the
-   smallest made). The census then shows no 3D misses. **The picture did not change** (HDR light
-   mean 0.0002-0.0005): not the cause. Still missed: ~30 2D BC1/BC7 T#s once or twice each.
-   **The light PS's inputs (run 1202-0527, `AMERICAS_WATCH_PIXEL=03ff2773239608fd`):** two 32-bit
-   tables (user s8, and s9 which the program moves to s10 and zeroes s9). Table s8 holds V#s of
-   structured buffers: +288 130 lights x 324 bytes (colours like 0.149 0.304 0.420, 0.369 0.528
-   0.633), +256 1 x 20 (0.05, 8465.65: near and far), +32 64 x 64 (0.02 0.012 0.007 0.25 ...),
-   +160 895,654 x 48 (unit vectors), +96 and +192 NaNs (memory not written yet or not floats).
-   Table s9 was not dumped (its read failed): **next, the V# at s9+128 (the program's constant
-   buffer, `s_load_dwordx4 s[80:83]` from s[10:11]+128) and its floats**: the sun's colour and
-   intensity should be there. Check the probe reads 256 bytes there.
-   **ROOT CAUSE FOUND (frame lab, run 1202-0620): the light passes' depth test "equal" fails for
-   ~99.6 % of their pixels.** Lab `count 03fe3564417dfff7` (ordered replay): every light draw runs
-   its 720 vertices (the game's own frames agree: AMERICAS_INDIRECT_TRACE, all "720 1 0, count
-   1"), classes with tiles rasterize them and run the PS ~600,000 times, but only ~2,000 samples
-   pass (e.g. 671,744 PS runs, 2,592 samples). `depth-always 03fe3564417dfff7` makes every PS
-   run pass and light lands on the surfaces (picture mean 24 -> 38; logs\lab\base-vs-always.png).
-   Clue for why: the light passes' depth (D16S8, host D24_UNORM_S8_UINT) holds 1.0 on 91 % of
-   pixels and 0 on 9 % in a lab dump, not the plane values class x 0x37800080 (all tiny): the plane
-   pass (list.cpp record_plane_pass, run at each SetRenderTargets that binds a depth with a twin)
-   is overwritten after it (a depth clear between the bind and the draws?), writes nothing, or
-   runs before the twin is written. **Next:** list the light list's commands between its
-   SetRenderTargets and the light draws (clears, waits; the frame summary of a world frame, or a
-   lab probe), and move the plane pass to just before the first draw that tests the depth after
-   any clear/wait (or redo it after a depth clear). victory does the same pass
-   (`crates\victory-gpu\src\host.rs` PLANE_STEPS) with D24 and says the floats match: rounding is
-   not the first suspect. Then check in the lab: `count` (samples ~= PS runs) and `shot`.
-   The earlier unordered replays gave "VS runs 0" for most light draws: an artifact, fixed (the
-   lab now submits parts in the frame's order).
-   **Frame lab session (run 1202-0603):** the light PS `ecfa80d5…`
-   replaced by a variant writing a constant 50 to its light output (then also never discarding)
-   changed **nothing** in the picture (mean difference 0.01 of 255): its pixels never reach the
-   frame. Its maths and constants are therefore not (yet) the cause. Not decided: (a) no fragments
-   at all for the light pipelines (depth "equal" against the plane pass, the stencil, the tile
-   rectangles of the VSs 7c7580d5 = words `03fe3564417dfff7`, and the two others `03ff5729ab54591b`,
-   `03fe35553d466c5b`), or (b) this PS covers a class with no pixels in that frame (254 pipelines
-   draw with the HDR f10 target bound; each light class has its own PS). In the same replay's
-   dump the main 2560x1440 depth (f20 at 0x128c00000) was 0 everywhere at the frame's end, the
-   D16S8 class twin (f118) 91 % set. **Next lab run (needs C++ first):** per-draw pixel counts for
-   the light pipelines in a replay (pipeline statistics, world_frame_recording() true during
-   lab replays), a lab override "depth-always <text>" (pipelines whose description holds the text
-   rebuilt with DepthFunc ALWAYS: light appears = the depth-equal test is what fails), and the
-   pixel probe reading tables through the GPU's page mappings (gpu_bytes_at: the light PS's
-   second table, at s9, is not readable by the CPU at its address: GPU-only pool mapping). Probe
-   variants: translate with `am-shaders translate <marker> --raw <dir>`, edit the HLSL, compile
-   with the Windows SDK's dxc (`-E main -T ps_6_6 -HV 2021 -O3`), back up the cache's .dxil,
-   copy the variant over it, lab `reload <marker>`, `frame` twice (the first replay compiles it),
-   then restore the original and `reload` again.
-   **The world's colourless picture (user):** surfaces show no colour because no light reaches
-   them; what shows is the grey-blue fog/sky (output mean 0.14 0.14 0.155) and black silhouettes. The upstream translator fixes victory lists
-   (`docs\upstream-sync-analysis.md`: v_med3 with -0 and denormals, cube-face coordinates and
-   v_mul_legacy_f32 flushing denormals, 64-bit compares on AMD, a loop to a no-output end is not a
-   discard) are worth checking against ours, though none explains a uniform 1000x.
-   **Video memory:** Task Manager in the world: dedicated 12.8 of 16 GB, shared ~5-6 of 8 GB, the
-   3D engine ~0 %, a copy engine 13 %: over the budget the OS pages allocations between video and
-   system memory (copy engine traffic, submissions waiting on residency). Measure with
-   the `memory:` log line and PIX/GPUView before blaming it.
-2. **Motion vectors** (target at 0x1051f10000, R16G16F): one constant everywhere (-888.889). Find
-   the writer among the G-buffer pipelines with 6 targets (`f29 f28 f28 f28 f34 f28`).
-3. Light passes checked and right: classification into the D16S8 depth twin, the plane pass,
-   viewports, depth "equal", the per-tile rectangles (`7c7580d5…`).
-4. The compile's own list of what is built (user): record the state variants written to the
-   library, count only the others as work, build them first.
-5. The rest of the 4,389 programs the position fix changed compile later with a full
-   `prebuild.ps1` when the user is away (ask first: large).
+1. **The colourless picture (user: "still not a single trace of colour").** What is known: the
+   G-buffer has colour (2560x1440 f28 at 0x1055390000: means 0.76 0.39 0.43); the light target now
+   has warm light (R > G > B) on 42-58 % of pixels; the output is a flat grey-blue (fog/sky). Look
+   at, in a lab run with dumps after one replay: (a) the HDR light target's **hot pixels and
+   negative values** (peaks 3008, and means went negative, -0.048, after 12 replays in run 0658):
+   NaNs or negatives poison the blur/bloom chain and the luminance the exposure is measured from;
+   find the writer (`count` per pass, or a variant clamping the light PS's output); (b) the
+   **fog/air** passes (the reference names `CS_AccumulateLocalLightInscatteringVolume`; its notes
+   say without ray tracing the probes give the sky's light everywhere, "a brown veil"): what share
+   of the final colour is in-scattering, e.g. a variant zeroing it; (c) the **exposure**
+   (`PS_CalculateExposure`, 1x1 targets; the reference measured a fixed -5.5 in its frames:
+   victory `crates\victory-gpu\src\lightprobe.rs`) and the lux factor now that the scene is lit;
+   (d) the colour grading volume (33^3 R16G16B16A16 at 0xbc5799000, made since last session).
+   Then the indirect light stand-in (`AMERICAS_AMBIENT`, list.cpp `record_ambient`; the reference's
+   finer one: `crates\victory-gpu\src\ambient.rs`; user's choice: a finer stand-in, not the
+   console's structure builder).
+2. **The frame rate (world frames 0.8-4.3 s apart).** The game's main threads wait at
+   `game+0x56a0d` on a game lock (counter + semaphore pool: acquire `game+0x6180`, release
+   `game+0x6380`) whose holder is in our layer ~1 s (`AMERICAS_TRACE_WAITS=200`,
+   `scripts\analyze-run.py <log> --sections threads --full`): texture uploads 4.8 s of 42 s traced
+   (filling upload buffers 2.6 s) under the bindings lock on the submitting thread. **Next:** fill
+   the upload buffers on the `UploadWorkers` (7 threads, idle 98 %) without the bindings lock (pick
+   under it, copy without it, record under it). Also `FramePacer::wait` (frame.cpp) 18 % of the
+   render thread (read the SDK page on WaitFrameEventX/ScheduleFrameEventX first); the present
+   running held queues 7 %; `bind_texture_view` waiting for the bindings lock 11 %. The game's
+   update thread polls `WaitForSingleObject(h, 0)` + `Sleep(1)` (`game+0x23cf716`). Still open: the
+   queue rewrite (`docs\research\vram-and-amd-features.md` item 2, phases A-E).
+3. **Motion vectors** (target at 0x1051790000/0x1051f10000, R16G16F): one constant (-888.889) or
+   +-65504 overflow. Find the writer among the G-buffer pipelines with 6 targets.
+4. **Other formats without a console code** now get distinct T#s too (any view of the same memory
+   in two such formats used to collide): watch the census (`textures shaders read but we never
+   made`) for new misses. Its constant entry "buffer 1x1 at 0x56444d4100" (T# words start
+   0x56444d41, "AMDV" in ASCII) is not a T#: find which program reads a T# from that memory.
+5. Pipelines made while the game runs: a draw now waits up to `AMERICAS_PIPELINE_WAIT_MS` (3000)
+   for its queued pipeline ("a draw waited N ms for its pipeline"): not yet seen in a run log.
+6. The compile's own list of what is built (user): record the state variants written to the
+   library, count only the others as work, build them first. The rest of the 4,389 programs the
+   position fix changed: a full `prebuild.ps1` when the user is away (ask first: large).
 
-### The ambient stand-in (2026-12-02, first version, on by default)
-`AMERICAS_AMBIENT=<share>` (unset: 1; 0: off), list.cpp `record_ambient`: right after the screen
-probes' resolve (`CS_ScreenProbes_TemporalResolve_*`, six markers in `ambient_after`; the world
-runs `388080d5…`), the diffuse light it wrote (R9G9B9E5 in an R32_UINT image, descriptor at dword
-176 of root parameter 1's table, 2560x1440, two images alternating) is raised to `share` times the
-mean of its lit texels. First run (plain mean) changed little; the lit-texel mean is not yet seen
-in a run (the log line `ambient stand-in: lit texels' mean` every 64 passes says its scale). The
-reference's finer estimate: ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main\crates\victory-gpu\src\ambient.rs.
+### The ambient stand-in (first version, on by default)
+`AMERICAS_AMBIENT=<share>` (unset: 1; 0: off), list.cpp `record_ambient`: after the screen probes'
+resolve (`CS_ScreenProbes_TemporalResolve_*`, six markers in `ambient_after`), the diffuse light it
+wrote (R9G9B9E5 in an R32_UINT image, descriptor at dword 176 of root parameter 1's table) is raised
+to `share` times the mean of its lit texels (log line `ambient stand-in: lit texels' mean` every 64
+passes). Judge it again now that the direct light arrives.
 
-### Fixed this session (2026-12-02, after the position fix)
-* **Draws skipped while pipelines were made** (pipeline.cpp `console_host_pipeline` /
-  `console_mesh_pipeline`): a pipeline the library holds is taken at once on the drawing thread
-  (`set_library_only`), only misses are queued. Skipped draws log their pipeline once with the
-  reason (`pipeline_wait_reason`).
-* **GPU page fault in the world's first frames** (runs 0201, 0206): lazy pages that just got a tile
-  were uploaded at most 96 MiB a submission and read before their upload (a reused tile holds
-  another page's bytes). Fresh pages now all go in the submission that maps them
-  (gpu_memory.cpp `take_lazy`, `record_lazy_copies` in chunk-sized upload buffers).
+### Earlier facts still true
+* The pixel system VGPRs (position, front face, coverage) are filled from `SPI_PS_INPUT_ADDR`
+  (translate.cpp `ps_system_vgprs`; the reference: VIctory-7900XTX `crates\victory-shader\src\io.rs`).
+* 3D textures in SW_4KB_S from title memory are made, laid out thick as addrlib's SW_4K_S3.
+* The light-scale factor of `ComputeLuxCompressionInfo` (compute `ff6780d5b7fdfe03…`) is
+  `s1 + (s0 - s1) * sqrt(saturate((lum - s2) / (s3 - s2)))`; constants high 256, low 1, floor 0.1,
+  ceiling 300; it was 1 while the scene was unlit.
+* Ruled out for the dark world: the ray instruction (answers "no hit", lit), skipped dispatches
+  (only the structure builder's), shadow maps (drawn), jaxe's R9G9B9E5 black-light trap (ours
+  aliases them).
+* Video memory in the world: dedicated 12.8 of 16 GB, shared ~5-6 of 8 GB (Task Manager); measure
+  with the `memory:` line and PIX/GPUView before blaming it.
 
-### The compile, changed 2026-12-02 (this session)
-* `prebuild.ps1` starts it through `conhost.exe`: Windows 11 hands new consoles to a Windows
-  Terminal tab, and that tab took 12 % of the CPU (a full thread) drawing the live board.
-* The board redraws once a second only (progress.cpp `update`); items ending no longer redraw it.
-* **All 8 threads busy:** pipelines that share a set of programs with one being built are set
-  aside (`kBusy`, pipeline.cpp prebuild `handle`/`work`) and the slot takes the next item; CPU
-  load went from 80 % to 100 %. `-What used` then took ~25 min: 0 failed.
+### The compile (`scripts\prebuild.ps1` = `americas --compile [all | used]`)
+* Supervisor + worker (runtime/compile.cpp); shaders, compute, graphics, mesh in one slot pool;
+  started through `conhost.exe`; the board redraws once a second; pipelines sharing programs with
+  one being built are set aside (`kBusy`) so all 8 threads work. Worker exit codes 4 (AMD crash
+  caught) and 5 (current-form.txt grew). `--compile used` takes `cache\d3d12\used.txt` (written each
+  run: `pipeline <recipe>` / `compute <marker>`, first-use order). Display bug: "16 of 8 threads".
+* The in-game line "pipelines being made: ... (N from the library, K compiled now, F failed)"
+  (core/progress.cpp).
 
 ### What the user asked for, in order (open)
 1. ~~Fix every compile failure~~ done 2026-12-02.
-2. **Dark screen: the world shows now, far too dark** (step 1 above).
-3. ~~Compile only what a test uses~~ done (`--compile used`, used once: 0 failed).
+2. **Dark screen: the world shows, too dark and colourless** (step 1 above; the main cause fixed).
+3. ~~Compile only what a test uses~~ done.
 4. Merge the shader service (`am-shaders serve`) into the compile code ("one compiler for
-   everything"). Notes below.
+   everything"): both in `src\tools\am-shaders\translate_cmd.cpp` (`precompile` ~400 lines, `serve`
+   ~700) with duplicated mapping, linked programs, stale checks, DXC and failures.tsv; serve writes
+   via `.tmp` + rename, retries transient DXC errors, defers >1 MiB compiles when RAM is short,
+   records `guarded.txt`; **demand mode compiles only missing programs, not stale ones**. Plan: one
+   `ProgramCompiler` for both.
 5. Video memory: count the ~8 GiB not yet counted live, then free what should not stay.
 6. Rule: **build for this PC first** (i7-7700K, RX 9060 XT RDNA4, 16 GB, no ReBAR).
 7. Rule: **a fix must not recompile programs that were not failing; ask before any large
    recompile** (memory `no-mass-recompiles`).
 
-### The dark world: cause and fix (2026-12-02)
-* **Cause:** the translator never filled a pixel shader's system-value VGPRs. Per bit of
-  `SPI_PS_INPUT_ADDR` (stage data E + 0x134, E = record + 0x54) the hardware places barycentrics
-  (bits 0-6: 2,2,2,3,2,2,2 VGPRs), line stipple (7), position x y z w (8-11), front face (12),
-  ancillary (13), sample coverage (14), fixed-point position (15) in the first VGPRs; ours were 0.
-  The deferred light shaders find their pixel from v[pos x], v[pos y]: every pixel read G-buffer
-  texel (0,0) (sky), so surfaces got no light. Proof: ring probe of light PS
-  `ecfa80d57327ff03fd089623ff9c80d583c1ff0381b3c2ce` (run 1201-2351): 16 pixels across the screen,
-  identical loads, load coordinates (0,0). The G-buffer shaders read position too: motion vectors
-  overflowed (target at 0x1051f10000, +-65504).
-* **Fix:** `NativeProgram::ps_input_addr` (console_program) -> `TranslateInput::ps_input_addr`;
-  `ps_system_vgprs` (translate.cpp) finds the system VGPRs a program reads before writing them
-  (address order); the entry fills them: position from `SV_Position` (x y z w), front face
-  `SV_IsFrontFace` as 1.0/0, coverage, fixed-point position (x bits 0-15, y 16-31). Ancillary,
-  line stipple and barycentric VGPRs stay 0 (v_interp reads attributes itself). Matches the
-  reference: ref\VIctory-7900XTX-main crates\victory-shader\src\io.rs (PS_VGPRS) and
-  emit\lower.rs (`Input::Position(c)` = SV_Position column c). 4,389 programs change (user
-  approved); a full compile was stopped after ~340 of them for the `used` approach.
-* Other facts: tile classification and masks work; light passes draw 720 vertices (240 tiles);
-  dim float targets are now saved scaled to their peak (target_dump.cpp), so weak light shows;
-  a 16-pixel dot grid in the sky is a separate small issue.
-
-### `americas --compile used` (new, 2026-12-02)
-* The runtime writes `cache\d3d12\used.txt` each run (started anew): `pipeline <recipe name>` for
-  every graphics/mesh pipeline made (note_graphics_recipe), `compute <marker>` for every compute
-  program dispatched (note_dispatched); each once, first-use order (`note_used`, host_pipeline.cpp).
-* `--compile used` (runtime/compile.cpp): those pipelines only (AMERICAS_PREBUILD_ONLY list in
-  `logs\compile-used-pipelines.txt`), those compute programs, and their programs (vs, ps, ms, linked
-  `<ps>~<ms>`) via `precompile(..., only)`; priority = used.txt order. `prebuild.ps1 -What used`.
-* Untested so far (built, tests pass). If the counts look wrong, check the "compile: used:" log line.
-
-### The compile (`scripts\prebuild.ps1` = `americas --compile [all | used]`)
-* Supervisor + worker (runtime/compile.cpp); shaders, compute, graphics, mesh together; one slot
-  pool; worker exit codes 4 (AMD crash caught: new worker) and 5 (current-form.txt grew).
-  `logs\compile.log` starts anew per worker. Pipelines are compiled because AMD's driver makes
-  RDNA4 code per pipeline (programs + states); built beforehand they come from its cache.
-* Display bug: "16 of 8 threads busy".
-
-### Merging the shader service into the compile code: notes
-* Both in `src\tools\am-shaders\translate_cmd.cpp`: `precompile` (~400 lines), `serve` (~700).
-  Duplicated: mapping, linked programs, stale checks, by-source reuse, DXC, writing `.dxil`/`.src`,
-  failures.tsv. Differences: serve writes via `.tmp` + rename, retries transient DXC errors, defers
-  >1 MiB compiles when RAM is short, refuses dispatcher-form >1 MiB programs, records
-  `guarded.txt`, adds `-o3` to large keys, can use our compiler (`AM_SHADERS_OURS`); precompile
-  dedupes by source key and reports to core::Progress. **Demand mode compiles only missing
-  programs, not stale ones** (a stale program a run uses keeps its old DXIL): fix when merging.
-* Plan: one `ProgramCompiler` used by both; the service's console shows the core::Progress view.
-
 ### Other open items
 * Lanes-form helper-lane waterfall (`am_first_on`): ~11,400 recompiles: ask first.
 * Mesh dispatches over 65,535 groups; spiky meshes; lazy copies' write-back; speed.
 * Masks-form pixel programs need SM 6.7 (`[WaveOpsIncludeHelperLanes]`).
-* `AMERICAS_WATCH_TSHARP` by address logged nothing (those T#s bind by another path); reverted.
 * Stale backup `dxil\rt6\235180d5...orig.dxil` (11-30) next to its real program: harmless.
+* Research files outside the repository: `C:\Project Americas\research\amd-crashes\`.
 
-### Research files (outside the repository)
-`C:\Project Americas\research\amd-crashes\` (1201-shrink, 1202).
-
-**Installed diagnostic variants:** none (the light PS probe was restored from its backup).
+**Installed diagnostic variants:** none.
 
 ## 5. Lessons (durable)
 
@@ -468,3 +349,9 @@ reference's finer estimate: ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-m
   waits on our locks there).
 * **Logging never blocks on the console** (its own thread since df13e5b): a console that stops
   reading froze whole runs before.
+* **The binding table keys images by their whole T#**, and we write the T#s of the title's views
+  ourselves: two different views must never get the same words (a depth view and a stencil view
+  with format 0 did, and the world was unlit for days). A shader's read of a missing image or
+  sampler reads 0, silently: test with `lab-variant.py misses` before theorising.
+* **Tiled deferred lighting rejects most samples by design** (each tile drawn once per class,
+  depth "equal" picks the class): judge it by the samples passed summed over all its draws.

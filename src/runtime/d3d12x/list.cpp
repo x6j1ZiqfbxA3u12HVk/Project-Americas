@@ -1801,12 +1801,17 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     if (!watch.empty() && told.load(std::memory_order_relaxed) < 16 && describe_pipeline(h.pipeline).find(watch) != std::string::npos) {
       const uint64_t n = seen.fetch_add(1, std::memory_order_relaxed);
       if ((all || n == 0 || n == 49 || n == 499 || (n + 1) % 2000 == 0) && told.fetch_add(1, std::memory_order_relaxed) < (all ? 4 : 16)) {
-        std::string regs, memory;
+        // One log line per V# (a log line holds 2,048 characters: one line for all of them ended
+        // at the table's +480, before the light PS's scale V#s at +672 and +5696).
+        std::string regs;
+        std::vector<std::string> memory;
         for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
           char t[16];
           std::snprintf(t, sizeof t, " %08x", ps[k]);
           regs += t;
         }
+        logf("gpu: watched pixel program (draw %llu of it) %s: user SGPRs%s", static_cast<unsigned long long>(n + 1),
+             describe_pipeline(h.pipeline).substr(0, 160).c_str(), regs.c_str());
         // Each user SGPR that looks like a 32-bit table address (the light PS copies s9 to s10 and
         // zeroes s9: two 32-bit tables, at s8 and s9): the buffer descriptors (V#s) in its first
         // 6 KiB and the first 16 floats of the buffer each names, or "all zero".
@@ -1821,33 +1826,38 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
             table_read = read_as_gpu(words.data(), table, bytes) || guarded_copy(words.data(), reinterpret_cast<const void*>(table), bytes);
             if (table_read) break;
           }
-          if (!table_read) continue;
+          if (!table_read) {
+            logf("gpu:   table s%u = 0x%llx: not readable", k, static_cast<unsigned long long>(table));
+            continue;
+          }
+          logf("gpu:   table s%u = 0x%llx:", k, static_cast<unsigned long long>(table));
           char t[96];
-          std::snprintf(t, sizeof t, "\n    table s%u = 0x%llx:", k, static_cast<unsigned long long>(table));
-          memory += t;
           for (uint32_t d = 0; d + 3 < 1536; d += 4) {
             const uint32_t* v = words.data() + d;
             const uint64_t base = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
-            if ((v[3] >> 30) != 0 || (v[3] & 0xFFFu) != 0xFACu || !v[2] || base < 0x10000000) continue;  // not a V#
-            float f[16] = {};
+            // Not a V#. (Title memory starts low: the light PS's constant buffer is at 0xf3bf960.)
+            if ((v[3] >> 30) != 0 || (v[3] & 0xFFFu) != 0xFACu || !v[2] || base < 0x10000) continue;
+            float f[24] = {};
             const bool read = read_as_gpu(f, base, sizeof f) || guarded_copy(f, reinterpret_cast<const void*>(base), sizeof f);
             bool zero = true;
             for (const float x : f) zero = zero && x == 0.0f;
-            std::snprintf(t, sizeof t, "\n      +%u V# 0x%llx (%u records, stride %u):", d * 4, static_cast<unsigned long long>(base), v[2],
+            std::string line;
+            std::snprintf(t, sizeof t, "gpu:     s%u+%u V# 0x%llx (%u records, stride %u):", k, d * 4, static_cast<unsigned long long>(base), v[2],
                           (v[1] >> 16) & 0x3FFFu);
-            memory += t;
+            line = t;
             if (!read || zero) {
-              memory += read ? " all zero" : " not readable";
-              continue;
+              line += read ? " all zero" : " not readable";
+            } else {
+              for (const float x : f) {
+                std::snprintf(t, sizeof t, " %g", x);
+                line += t;
+              }
             }
-            for (const float x : f) {
-              std::snprintf(t, sizeof t, " %g", x);
-              memory += t;
-            }
+            memory.push_back(std::move(line));
           }
+          for (const std::string& line : memory) logf("%s", line.c_str());
+          memory.clear();
         }
-        logf("gpu: watched pixel program (draw %llu of it) %s: user SGPRs%s%s", static_cast<unsigned long long>(n + 1),
-             describe_pipeline(h.pipeline).substr(0, 160).c_str(), regs.c_str(), memory.c_str());
       }
     }
   }

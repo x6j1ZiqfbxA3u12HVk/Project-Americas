@@ -86,6 +86,9 @@ ID3D12DescriptorHeap* sampler_heap();
 
 // An RDNA 2 image descriptor's GPU format for a DXGI format (0 when we have none).
 uint32_t image_format(uint32_t dxgi_format);
+// The format field of the T#s we write for views: image_format, or 256 + the DXGI format when
+// there is none (distinct T#s for every view format: the binding table keys images by T#).
+uint32_t view_format_code(uint32_t dxgi_format);
 
 // (Diagnosis) The T#s made so far whose memory starts in [at, at + size): logged.
 void bindings_report_views_in(uint64_t at, uint64_t size, const char* what);
