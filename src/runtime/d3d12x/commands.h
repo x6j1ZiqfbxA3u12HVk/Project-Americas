@@ -156,6 +156,9 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
 // At a present: whether this is the frame the lab captured (AMERICAS_REPLAY); then the lab runs
 // (replay.cpp) until told to resume, showing each replay through `show` (a picture's name, or null).
 bool replay_lab_due();
+// The frame lab is capturing the frame being recorded; a draw of the world's tiled lighting in it.
+bool replay_capturing();
+void replay_note_world_draw();
 // The lab's "watch <text>" (AMERICAS_WATCH_PIXEL again, its next 4 draws) and "debug"
 // (AMERICAS_DEBUG_BUFFER's slots now).
 void watch_pixel_program(const std::string& text);

@@ -1270,6 +1270,114 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
 }
 
 void watch_compute(const HostList& h, const uint32_t* cs);  // below, with the pixel watch
+bool read_as_gpu(void* to, uint64_t at, size_t size);  // below
+
+// A stand-in for the game's colour grading (AMERICAS_GRADING: unset or "identity": on; "game":
+// the game's own). The tone map (PS 1dd680d5...) takes every colour through a 64x64x64
+// R16G16B16A16F table that a compute pass builds each frame (90d680d5..., dispatch(4,4,64), the
+// table's T# at byte 32 of the table at its user SGPR s5). Ours held 0.2031 in every texel (frame
+// lab, runs 1202-0736 and 0757: a slice of it on screen was flat), so every picture was one
+// grey-blue; why is not known yet (the builder reads only constants: its step 1/63 is right in
+// title memory). Right after that pass, the table is overwritten with the identity (each texel
+// its own coordinate: (i + 0.5) / size), so colours go through as they are (lab: the same as
+// making that lookup the identity: the colours came back).
+struct GradingPass {
+  std::mutex lock;
+  bool tried = false;
+  ComPtr<ID3D12RootSignature> root;
+  ComPtr<ID3D12PipelineState> pso;
+  std::map<ID3D12Resource*, uint32_t> views;
+};
+
+bool grading_standin_on() {
+  char text[32] = {};
+  if (!GetEnvironmentVariableA("AMERICAS_GRADING", text, sizeof text)) return true;
+  return _stricmp(text, "game") != 0;
+}
+
+GradingPass* grading_pass() {
+  static GradingPass pass;
+  std::lock_guard g(pass.lock);
+  if (pass.tried) return pass.pso ? &pass : nullptr;
+  pass.tried = true;
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu) return nullptr;
+  static const char* const kHlsl = R"hlsl(
+#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=4, b0)"
+cbuffer am_pass : register(b0) { uint am_table; uint am_w; uint am_h; uint am_d; };
+[RootSignature(RS)]
+[numthreads(4, 4, 4)]
+void identity(uint3 at : SV_DispatchThreadID) {
+  if (at.x >= am_w || at.y >= am_h || at.z >= am_d) return;
+  RWTexture3D<float4> table = ResourceDescriptorHeap[am_table];
+  table[at] = float4((float3(at) + 0.5f) / float3(am_w, am_h, am_d), 1.0f);
+}
+)hlsl";
+  const host::CompileResult cs = host::compile_hlsl(kHlsl, "identity", "cs_6_6");
+  if (!cs.ok) {
+    logf("gpu: the grading stand-in does not compile: %s", cs.messages.substr(0, 300).c_str());
+    return nullptr;
+  }
+  if (FAILED(gpu->device->CreateRootSignature(0, cs.dxil.data(), cs.dxil.size(), IID_PPV_ARGS(&pass.root)))) return nullptr;
+  D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+  d.pRootSignature = pass.root.Get();
+  d.CS = {cs.dxil.data(), cs.dxil.size()};
+  if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pass.pso)))) return nullptr;
+  logf("gpu: grading stand-in on (AMERICAS_GRADING=game: the game's own table)");
+  return &pass;
+}
+
+void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const uint32_t* cs) {
+  static const std::string kBuilder = "90d680d59a4dfe037639cd7ca6e180d5b39bff0386991acb";
+  if (compute_marker_of(h.pipeline) != kBuilder || !grading_standin_on()) return;
+  GradingPass* pass = grading_pass();
+  if (!pass) return;
+  static std::atomic<int> told{0};
+  uint32_t t[8] = {};
+  if (!read_as_gpu(t, uint64_t{cs[5]} + 32, sizeof t) && !guarded_copy(t, reinterpret_cast<const void*>(uint64_t{cs[5]} + 32), sizeof t)) {
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: grading stand-in: the table's T# is not readable");
+    return;
+  }
+  const uint64_t address = (uint64_t{t[0]} | (uint64_t{t[1] & 0xFF} << 32)) << 8;
+  D3D12_RESOURCE_DESC desc{};
+  ID3D12Resource* table = host_texture_at(address, &desc);
+  if (!table || table->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+      !(table->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+      logf("gpu: grading stand-in: no writable 3D host texture at 0x%llx", static_cast<unsigned long long>(address));
+    }
+    return;
+  }
+  const D3D12_RESOURCE_DESC hd = table->GetDesc();
+  uint32_t view = 0;
+  {
+    std::lock_guard g(pass->lock);
+    uint32_t& v = pass->views[table];
+    if (!v) {
+      D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+      if (!(v = allocate_view_slot(&handle))) return;
+      D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+      u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+      u.Texture3D = {0, 0, UINT_MAX};
+      present::host_gpu()->device->CreateUnorderedAccessView(table, nullptr, &u, handle);
+      logf("gpu: grading stand-in on the table %llux%ux%u at 0x%llx", static_cast<unsigned long long>(hd.Width), hd.Height,
+           hd.DepthOrArraySize, static_cast<unsigned long long>(address));
+    }
+    view = v;
+  }
+  set_heaps(h, list);
+  const uint32_t constants[4] = {view, static_cast<uint32_t>(hd.Width), hd.Height, hd.DepthOrArraySize};
+  list->SetComputeRootSignature(pass->root.Get());
+  list->SetComputeRoot32BitConstants(0, 4, constants, 0);
+  list->SetPipelineState(pass->pso.Get());
+  list->Dispatch((static_cast<UINT>(hd.Width) + 3) / 4, (hd.Height + 3) / 4, (hd.DepthOrArraySize + 3) / 4);
+  D3D12_RESOURCE_BARRIER uav{};
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  list->ResourceBarrier(1, &uav);
+  h.compute_bound = false;  // the next program binds its own root signature again
+}
+
 
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
@@ -1601,6 +1709,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   timing_end(list, timed);
   ++g_dispatches_run;
   if (ambient_after(compute_marker_of(h.pipeline))) record_ambient(h, list);
+  record_grading_standin(h, list, cs);
 }
 
 // ClearUnorderedAccessViewUint / Float (view GPU handle, view CPU handle, resource, values,
@@ -1870,6 +1979,9 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     }
     return;
   }
+  // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
+  // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
+  if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
   if (!h.bound || h.mesh_bound) {
     const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
     if (!table) {

@@ -77,6 +77,12 @@ std::map<const Recording*, size_t> g_index;        // the list each recording la
 uint64_t g_commands = 0;
 std::atomic<bool> g_ran{false};  // the lab ran (again only after "resume <n>")
 std::atomic<uint64_t> g_again{UINT64_MAX};  // "resume <n>": the frame to capture next
+// Whether the frame being captured drew the world (its tiled lighting: list.cpp notes the light
+// tiles' draws). A frame without it (a menu, a fade, a loading screen) is let go and the next
+// one captured, so the lab never freezes on UI (user, 2026-12-02). AMERICAS_REPLAY_ANY=1 takes
+// any frame.
+std::atomic<bool> g_world_seen{false};
+uint64_t g_skipped = 0;
 
 // The frame to capture: its present's number (frames_presented() after it), UINT64_MAX while not
 // known (world+N before the world) or not asked.
@@ -152,7 +158,32 @@ void replay_note_piece(const Recording& r, uint32_t from) {
   g_steps.emplace_back(g_index[&r], from);
 }
 
-bool replay_lab_due() { return capturing(); }
+bool replay_capturing() { return capturing(); }
+
+void replay_note_world_draw() {
+  if (capturing()) g_world_seen.store(true, std::memory_order_relaxed);
+}
+
+bool replay_lab_due() {
+  if (!capturing()) return false;
+  static const bool any = GetEnvironmentVariableA("AMERICAS_REPLAY_ANY", nullptr, 0) != 0;
+  if (any || g_world_seen.load(std::memory_order_relaxed)) return true;
+  // Not a world frame: the next one is captured instead (this present is frame
+  // frames_presented() + 1).
+  {
+    std::lock_guard g(g_lock);
+    g_frame.clear();
+    g_steps.clear();
+    g_index.clear();
+    g_commands = 0;
+  }
+  g_again = frames_presented() + 2;
+  if (g_skipped++ % 20 == 0) {
+    logf("lab: frame %llu draws no world (a menu, a fade or a loading screen): the lab takes the next one (%llu let go so far)",
+         static_cast<unsigned long long>(frames_presented() + 1), static_cast<unsigned long long>(g_skipped));
+  }
+  return false;
+}
 
 void replay_lab(const std::function<void(const char* shot)>& show) {
   if (g_ran.exchange(true)) return;
@@ -283,6 +314,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
             g_index.clear();
             g_commands = 0;
           }
+          g_world_seen = false;
           g_again = frames_presented() + n + 1;
           logf("lab: the title goes on for %llu frames, then the lab captures frame %llu", static_cast<unsigned long long>(n),
                static_cast<unsigned long long>(g_again.load()));
