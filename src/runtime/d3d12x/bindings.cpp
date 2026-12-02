@@ -313,7 +313,13 @@ struct Texture {
   // The frame (Bindings::frames) it was last made, named again by a T# (a view of it, a miss) or
   // written: the budget drops the least recently used first (drop_least_used).
   uint64_t last_use = 0;
+  // Made again within kProtectMs of being dropped (a shader still read it: a texture read through
+  // the table every frame is never named again, so its last_use looks old although it is on
+  // screen): the budget does not drop it before this tick (GetTickCount64). As the reference's
+  // `slot_evict` (ref\Xiaohu-Victory-Nvidia-v1.9.14, resource.rs PROTECT_MS).
+  uint64_t protect_until = 0;
 };
+constexpr uint64_t kProtectMs = 60000;
 
 // A quick checksum of title memory (0 when it cannot be read). Not every write to a texture's
 // memory passes through a path we see (the CPU, DirectStorage into physical pages), so the
@@ -624,6 +630,11 @@ struct Bindings {
     uint64_t bytes = 0;    // its memory (the budget check counts what is on its way out)
   };
   std::vector<Evicted> evicted;
+  // When the budget last dropped a texture at each title address (a texture made there again
+  // within kProtectMs is kept), and how many came back that way.
+  std::unordered_map<uint64_t, uint64_t> dropped_at;
+  uint64_t remade_after_drop = 0;
+  uint64_t remade_over_budget = 0;  // of those, made although over the budget
   // Slots given back, by slot: what they held (AMERICAS_SLOT_CHECK's reports).
   struct Released {
     uint64_t address = 0, dropped = 0, released = 0;  // frames
@@ -1432,7 +1443,10 @@ struct Bindings {
       // for every texture held ~12,000 dropped ones at the world load, frames seconds apart there,
       // and ran the process into its memory cap.)
       const bool by_table_only = it->why == 1 || it->why == 2;
-      const bool unnamed = by_table_only || (frames >= it->frame + 3 && oldest_held > it->epoch);
+      // Textures dropped by the table also wait 2 frames: bounded (frames always come), unlike a
+      // wait for held lists, which once never ended (run 1202-2046: 3.7 GiB never freed, the
+      // driver hung). The lost devices of runs 1624-2026 were page faults shortly after drops.
+      const bool unnamed = by_table_only ? frames >= it->frame + 2 : (frames >= it->frame + 3 && oldest_held > it->epoch);
       if (!it->fence && version_done >= it->version && unnamed) {
         if (!signalled) signalled = gpu->signal();  // one fence for all that go now
         it->fence = signalled;
@@ -2076,8 +2090,14 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
     if (freed >= bytes) break;
     Texture& old = b->textures[k];
     if (old.last_use >= b->frames) break;  // the rest are in use now
+    if (old.protect_until > GetTickCount64()) continue;  // came back after a drop: in use
     const uint32_t view_index = old.view;
     std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
+      const uint64_t now = GetTickCount64();
+      std::erase_if(b->dropped_at, [now](const auto& d) { return now - d.second >= kProtectMs; });
+    }
+    b->dropped_at[old.address] = GetTickCount64();
     b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, old.size});
     freed += old.size;
     gone[k] = true;
@@ -2420,13 +2440,30 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       }
       const uint64_t over = local.CurrentUsage + layout.size - local.Budget;
       const size_t drop = leaving < over ? drop_least_used(b, over - leaving) : 0;
-      const uint64_t n = ++b->budget_refusals;
-      if (n <= 8 || n % 1000 == 0) {
-        logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu least recently used dropped, %s on its way out",
-             format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
-             static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
+      // One the budget dropped within kProtectMs and a shader asks for again is in use (read
+      // through the table every frame, so its last_use looked old): made now anyway, the room
+      // taken from others, and kept (protect_until). Refused, the probe programs read zeros
+      // for good and their data-driven loops ran for seconds: the device timed out or page
+      // faulted (runs 1202-1624 to 2109; with drops off, run 2038, 868f80d5 took 0.26 s a call
+      // instead of 4.4-5 s).
+      const auto dropped = b->dropped_at.find(address);
+      const bool in_use = dropped != b->dropped_at.end() && GetTickCount64() - dropped->second < kProtectMs;
+      if (in_use) {
+        const uint64_t n = ++b->remade_over_budget;
+        if (n <= 4 || n % 500 == 0) {
+          logf("bindings: video memory %s of %s: a %s texture dropped lately and asked for again is made anyway (%llu so far)",
+               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
+               static_cast<unsigned long long>(n));
+        }
+      } else {
+        const uint64_t n = ++b->budget_refusals;
+        if (n <= 8 || n % 1000 == 0) {
+          logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu least recently used dropped, %s on its way out",
+               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
+               static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
+        }
+        return;
       }
-      return;
     }
   }
   // Room ahead of the card's budget: with the GPU's local memory past 95 % of DXGI's budget (other
@@ -2549,6 +2586,18 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   b->images.push_back(ib);
   t.view = index;
   t.last_use = b->frames;
+  if (auto d = b->dropped_at.find(address); d != b->dropped_at.end()) {
+    const uint64_t now = GetTickCount64();
+    if (now - d->second < kProtectMs) {
+      t.protect_until = now + kProtectMs;
+      const uint64_t n = ++b->remade_after_drop;
+      if (n <= 4 || n % 500 == 0) {
+        logf("bindings: a texture dropped %llu ms ago was asked for again (%llu so far): kept for %llu s", static_cast<unsigned long long>(now - d->second),
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(kProtectMs / 1000));
+      }
+    }
+    b->dropped_at.erase(d);
+  }
   b->textures.push_back(std::move(t));
   b->table_dirty = true;
   static std::atomic<int> logged{0};

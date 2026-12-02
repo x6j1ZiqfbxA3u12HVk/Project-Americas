@@ -181,7 +181,7 @@ instructions "no hit" and our builder hangs the GPU: the way to the missing ligh
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~21:00 (step 0 below is the current state; the rest is from ~16:05; the user asked for work through the night and
+*As of 2026-12-02 ~21:30 (step 0 below is the current state; the rest is from ~16:05; the user asked for work through the night and
 day). No game or compile runs; the shader service is stopped. All code is committed and built
 (release); tests pass (145). The cache is prebuilt for `-What used` (0 failed). Installed
 diagnostic variants: none (every lab variant restored; lab-variant work folders hold copies
@@ -310,44 +310,33 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    the sun (step 2 of the last session: the screen shadow mask 0x109c450000, the class PSs' reads).
 4. NaNs in the light target: 8,600-46,000 texels a frame in this session's lab frames (expected
    ~250 after the legacy-multiply fix): find the writer (the 180 light PSs have today's form).
-0. **START HERE (state at ~21:00, 2026-12-02; the PC was rebooted after run 2046 hung the driver).**
-   **The lost devices are GPU page faults after texture drops, not the probe family.** Every lost
-   device of runs 1202-1624, 1945, 1951, 2006 and the labs 2012/2016/2026 is a DRED page fault at a
-   host video-memory address (0x83a…-0x872…: no window over title memory covers them), each shortly
-   after a batch of "least recently used textures dropped" (bindings.cpp `drop_least_used`, the
-   budget). DRED's stop point lands on the probe family (`868f80d5` = words `03fe0b156cd63374`, its
-   4,080-group indirect dispatch, and the programs after it) because they sample the most textures,
-   not because they loop: capped at 300 passes a thread (lab-variant `spinprobe 300`) it still hung,
-   all its loops are guarded, it has no barriers, and with only it enabled in a frame with its work
-   (lab 2026, frame 2197) DRED said: at its op, page fault. Run 2038 with `AMERICAS_TEXTURE_DROPS=0`
-   (new switch, drops off): **no lost device** past the old crash point, but textures then piled up
-   in system memory until the run's 32 GiB commit cap (storage requests failed with error 1455,
-   ERROR_COMMITMENT_LIMIT) and the game crashed (null read at game+0x4e8b302). So the drops are
-   needed and their release frees something the GPU still reads.
-   **What is not yet known: which reference outlives the drop.** Releases: budget drops (why 2) go
-   once the GPU ran a table version without them plus one fence (reclaim); all work is on one host
-   queue (present::HostGpu), so the fence covers what was submitted. Candidates: host lists that
-   name a title texture directly (texel copies `gpu_copy_texels`, uploads, plane/target paths)
-   recorded or held before the drop and submitted after the release; a view slot reused while an
-   older table still names it. **A tried fix made it worse:** holding every drop's release until
-   no held or still-recording list began before it (oldest_held_list_epoch for why 1/2, plus the
-   epochs of lists being recorded) blocked releases: "3.7 GiB on its way out", video memory 14.9 of
-   13.9 GiB, shared 6.9 of 7.3 GiB, and the AMD driver hung for good (run 2046: the user had to
-   reboot). Reverted. Our DRED page-fault reports name **no** allocation, live or recently freed, at
-the address (maybe AMD leaves those lists empty). The new reference's equivalent losses were faults in
-a texture made and shown within the last tenth of a second (its fix `VICTORY_SHOW_AFTER`: a new
-texture's slot shows only once its upload's submission finished); our drops throw out textures shown
-through the table every frame (their `last_use` is set only when the CPU names them), which are then
-made again at once: test that path first (protect textures the table showed recently, as
-`slot_evict` does; table entries of new textures only after their upload ran). **Then:** make lists keep the textures they name alive themselves (a
-   per-host-list list of ComPtr references released with its allocator's fence, as D3D12 expects)
-   instead of a global hold; find those sites (grep host textures recorded into host lists outside
-   the binding table); then one live run with `-StopWhen "device was lost"` while the user is
-   away or agrees, watching "on its way out" (it must stay small). The probe family's stopgaps
-   (16 slices, AM_SPIN_LIMIT 20,000) treat a symptom: remove them once the page faults are gone
-   (they changed those 10 programs' translation; a prebuild then).
-   Also new: `AMERICAS_SKIP_PROGRAMS` takes `;` between prefixes (run-game's -Set splits on
-   commas). The lazy-pool write watch (spiky characters) is still untested.
+0. **START HERE (state at ~21:30, 2026-12-02).** **The device is lost at ~95,000-96,000 storage
+   requests in every live run** (runs 1624-2115), the same point of the world load, where the probe
+   programs (`868f80d5…` and the family in `kSlicedPrograms`, plus `250a80d5…`) get real work (an
+   indirect dispatch of 4,080 groups). DRED reports either a page fault (no allocation named, live
+   or freed) or a hang, its stop point always in that family's chain. **Ruled out this session**
+   (each with a run): the texture budget's drops as the cause (protection of re-asked textures and a
+   2-frame release delay, run 2109: lost; textures dropped lately and asked again even over the
+   budget, run 2115: none was ever asked again, lost); the probe program's own loops (capped at 300
+   passes a thread, lab 2016: lost); barriers (it has none). **What fits:** with drops off (run 2038)
+   video memory went over the budget, ~24,000 textures were refused, the probe programs read zeros
+   and took 0.26 s a call, and no device was lost; with their textures present they take 4.4-5 s a
+   call, sometimes more, and Windows resets the GPU when one packet runs past 8 s (TdrDelay). Our
+   16 slices are in **one** host list (one packet). **Not settled:** the earlier indirect trace showed
+   one group (1x1x1) past 8 s (a runaway?) while the cap at 300 passes did not help (slowness?).
+   **Next, in order:** (1) per-group evidence: a lab frame with the work (storage:95000 with
+   `AMERICAS_SKIP_PROGRAMS=<family>` to get there, then enable them; see the method in run 2026's
+   steps: `set`, wait > 0.5 s, then `frame`), with `AMERICAS_GPU_TIMING` and the indirect trace, and a
+   spinprobe variant that also writes each group's pass count to the debug buffer; (2) if it is
+   slowness: submit each slice as its own packet (a host-list cut inside one console command; today
+   parts are cut only between commands, `cut_at_wait`), and then the performance work (decision 1);
+   if a runaway: the loop's exit (decode as in the notes below). Meanwhile live runs survive with
+   the family skipped (`AMERICAS_SKIP_PROGRAMS=…;…`, `;` between prefixes).
+   **Never again:** a release that waits for held lists without bound (run 2046 froze the PC:
+   3.7 GiB never freed). Kept from this session (harmless, matching the new reference): textures
+   the budget drops are released 2 frames later; one dropped within 60 s and asked again is made
+   even over the budget and kept 60 s (`kProtectMs`); `AMERICAS_TEXTURE_DROPS=0` turns drops off.
+   The lazy-pool write watch (spiky characters) is still untested.
 5. **(Superseded by step 0: the lost devices are page faults after texture drops.)** Device lost at compute `868f80d5` (runs 1131, 1602, 1624): first read as a timeout. GPU
    timing (run 1624) logged single calls of 4.4-4.8 s; the device is lost when one runs longer
    (the indirect dispatch had 4,080 groups that time; in most frames its arguments are 0 groups).
