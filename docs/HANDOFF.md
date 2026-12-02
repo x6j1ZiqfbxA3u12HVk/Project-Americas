@@ -51,7 +51,7 @@ agent's preference.
    not work** (the follow-up hypotheses' switches, logs, traces, dumps, samplers, a fix behind a
    switch), so a failed first idea does not cost another run. Before starting one, write down what
    it must answer and what you will do for each outcome. Read the log with
-   `scriptsnalyze-run.py` and offline data first; never start a run to check one small thing.
+   `scripts\analyze-run.py` and offline data first; never start a run to check one small thing.
    Stop it as soon as it has answered (the log is kept automatically). One game at a time. Never
    leave a game running at the end of a session.
    Heavy jobs (long runs, prebuilds, bulk shader compiles) only when the user is away or agrees.
@@ -159,91 +159,69 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~04:20. Nothing runs. All code is committed and built (release); tests pass
-(143). The user: no more test runs without a real change to measure (20 runs this session).*
+*As of 2026-12-02 ~04:45. Nothing runs (the shader service stopped). All code is committed and
+built (release); tests pass (143). Runs this session: 1202-0416 (wait-chain), 0426
+(live-hash-unlocked), 0435 (lux-factor-page).*
 
 ### Where the game is
-Boots, menus by script, world loads and runs without losing the GPU (run
-`logs\run-1202-0211-fresh-pages-first.txt`). **The world shows on screen, very dark and flat**
-(`logs\first-world-picture-1202-0135.png`). Since this session: **draws are no longer skipped**
-(2 in that run, was ~3,000: pipelines the library holds are taken at once), and a GPU fault that
-this exposed is fixed (lazy pages read before their upload).
+Boots, menus by script, world loads and runs without losing the GPU. The world shows, very dark
+and flat (`logs\first-world-picture-1202-0135.png`). **No audio**: not the frame rate. The audio
+hardware layer (hle\audio.cpp, AcpHal/XApu/XDsp) acknowledges commands but has no XMA decoder,
+SHAPE mixer or WASAPI output yet (PLAN.md 5.8, milestone M5): every voice is silent.
 
 ### Do this next, in order
-0. **The frame rate (world ~1 fps; Task Manager: 3D 0 %, compute 0 %, copy ~22 %).** What is
-   known (runs 1202-0243 to 0347; read logs with `scripts\analyze-run.py <log>`):
-   * **Fixed: the upkeep before each submission** (97c218c). A world frame's timeline (run 0315,
-     `AMERICAS_TRACE_FRAMES`) spent 7.1 of 10.1 s there: a committed upload buffer per texture
-     (559 ms for 647), releases on the submitting thread (up to 499 ms), lazy copies on one thread
-     (500 ms). Now one upload buffer per upkeep, releases on a thread, copies on every worker:
-     "begin" 0.19 ms, reclaim ~0. World frames are **still ~1 fps**: the upkeep was not the limit.
-   * **What remains: waiting, not work.** In the world, CPU threads and the GPU are both mostly
-     idle (sampler: no thread over 5 of 1,206 samples running). The four console compute queues
-     hold lists whose memory-value waits (values like 2245 at 0xd8437f..., comparison 7 = GREATER_EQUAL,
-     right per the SDK page `id3d12graphicscommandlist_wait32bitvaluex.md`) are written by
-     graphics-queue lists **the game executes only after our hold breaks** (the present forcing
-     held work, or the 2 s let-go `AMERICAS_LIST_WAIT_MS`). Behind each held list the compute
-     queue has 3+ frames of later work and signals queued. The game does not wait on our fence
-     events (no `SetEventOnCompletion` wait over 250 ms: queue.cpp logs them now); it most likely
-     polls a fence's value in memory (`GetGpuAddressX`) for a compute queue's signal that is held
-     behind that list: a cycle through the game's CPU that the console would not have.
-     **Unresolved: what the console does differently.** Candidates to check in the code (not with
-     runs): (a) value writes landing out of order (our `ValueWriter` writes bottom-of-pipe values on
-     the CPU after the host fence; an older value landing after a newer one leaves 2244 over
-     2245); (b) top-of-pipe writes (`Write32BitValueTopOfPipeX`) done late as bottom-of-pipe;
-     (c) a console `Signal` or write that the console performs when the list is *executed*, which
-     we only do when it is *submitted* (held lists submit nothing). The trace's per-list
-     "value N recorded ... executed ... submitted" lines (list.cpp, the let-go log) are the data.
-   * **Run 1202-0356 (`intake-bundle`, world+10 trace, sampler, dumps):** a game thread no longer
-     waits for a busy console queue's lock (queue.cpp `intake`, committed): it was seen 8 times
-     ("the title waits for its lock"), but **frames are still 2.5-4.2 s apart** (one gap of 86 s).
-     Upkeep 6.6 s of 110 s traced. The sampler (`scriptsnalyze-run.py`, section 1): every thread
-     mostly waits; the game's main thread spends 42 % in `game+0x56a0d`, which is
-     `WaitForSingleObject(handle, INFINITE)` (an indirect call, edx = 0xFFFFFFFF; others at
-     `game+0x22511f` / `0x221957f` call the import at 0x146793b20 the same way). **Next: name that
-     handle**: `AMERICAS_TRACE_WAITS=200` is built for it (hle/wait_trace.cpp, untested in a run; if its
-     lines do not appear the game's waits are routed elsewhere: check loader routes). Wrap the game's `WaitForSingleObject(Ex)` / `WaitForMultipleObjects(Ex)` in our
-     loader's import resolution and log every wait over 200 ms with the handle and what we know of
-     it (an event of a fence's `SetEventOnCompletion`, a storage completion, a semaphore, the
-     game's own); the frame-rate cause is whatever the main thread waits for there.
-   * **The rewrite the user asked for** (research `docs\research\vram-and-amd-features.md` item 2,
-     phases A-E, and item 5): the console's queues on host queues (direct + one compute queue per
-     console compute queue), console fence signals and memory-value writes done by the GPU
-     (`WriteBufferImmediate` into title memory it sees, in list order), waits on the GPU
-     (`ID3D12CommandQueue::Wait` on host fences) where the writer is submitted. Only safe once the
-     cycle above is understood: a GPU wait on a value the game submits only later hangs the GPU.
-   * Tools added this session: `AMERICAS_TRACE_FRAMES=world+N` (N frames after the world's frame:
-     the world's frame number moves between runs), the title's long fence waits logged,
-     `scripts\analyze-run.py` (threads, queue chains, timeline, skips, DRED, targets).
-   * The in-game "compiling: compute pipelines N of M (0 new)" line counts pipelines made from the
-     library, not compiles: rename it.
-1. **Why the picture is so dark: the ray-traced indirect light is missing (likely cause, found
-   2026-12-02).** Run 1202-0220 dumped a real world frame (`AMERICAS_TRACE_FRAMES=2260`; the
-   automatic "world frame" dump catches loading frames, as in runs 0211 and 0148): G-buffer full,
-   depth 33 %, HDR light target (0xdda540000) 70 % lit at mean ~0.0007, peaks 0.02-0.09; the tone
-   map (pixel `1dd680d5…`, writes 2560x1440 f24) gives mean 0.08, max ~0.23; the 4K output the
-   same. The reference explains it (ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main,
-   `ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main\crates\victory-gpu\src\ambient.rs` and `lightprobe.rs`): the game lights its scene with
-   indirect light from ray-traced screen probes; with the ray-tracing structure builder off (ours
-   is off: `AMERICAS_BVH_BUILDER`, it hung the GPU; 26,334 dispatches skipped a run) the rays find
-   nothing and `CS_ScreenProbes_TemporalResolve_*` leaves only the sky's light outdoors, black
-   indoors. The reference puts a stand-in after that program (the light visible surfaces send
-   out, averaged in 64x36 cells, as first-order harmonics at 160x90 points; `VICTORY_AMBIENT`).
-   Its notes also say: exposure is fixed by the game in those scenes (-5.5,
-   `PS_CalculateExposure`), and `ComputeLuxCompressionInfo` writes a light-scale factor to title
-   memory each frame that the next frame's lighting reads. **Choose with the user:** make the
-   console's structure builder run (real ray tracing; the RX 9060 XT has DXR) or a stand-in like
-   the reference's (own code). SDK docs first (ray tracing pages under `tools\gdkx-docs`).
-2. **Motion vectors** (target at 0x1051f10000, R16G16F): now one constant everywhere (-888.889,
-   run 0211); was +-65504 before. A formula fed constant inputs (matrices or a position): find the
-   writer among the G-buffer pipelines with 6 targets (`f29 f28 f28 f28 f34 f28`).
-3. Light passes checked and right: classification into the D16S8 depth twin (classes 0-31, 65535
-   sky), the plane pass (steps times 0x37800080, as the reference's `PLANE_STEPS`), viewports
-   2560x1440 0..1, depth "equal", stencil off, the vertex program emits a rectangle per tile whose
-   mask holds the class (`7c7580d5…`).
-4. The compile's own list of what is built (user, 2026-12-02): keep a record of the state
-   variants written to the library, count only the others as work, build them first; the board's
-   time left is far too high now.
+0. **The frame rate (world frames 0.8-4.3 s apart; were 2.5-4.2 s).** Found with the new wait
+   chains (`AMERICAS_TRACE_WAITS=200`, hle\wait_trace.cpp: who released what a wait waited for,
+   and what that thread waited for before, three links): the game's main threads (render thread
+   and two others) wait at `game+0x56a0d` on **a game lock**: a counter + a pool of semaphores
+   (`game+0x6180` acquire, `game+0x6380` release, the wait loop `game+0x569f0`, semaphores made at
+   `game+0x166245a`). Its holder keeps it ~1 s ("waited 93 ms at game+0x56a0d, ending 1016 ms
+   before the release"); the CPU and GPU are idle otherwise. While holding it, the holders are in
+   **our layer** (run 0426, `scripts\analyze-run.py <log> --sections threads --full`):
+   * the submissions' upkeep: 10.6 s of 42 s traced (run 0426; 4.8 of 34 s in 0416, the world's
+     streaming varies): texture uploads 4.8 s (filling upload buffers 2.6 s), the table 0.54 s,
+     misses 0.4 s, all under the bindings lock and on the submitting (title's) thread. **Next:**
+     fill the upload buffers on the `UploadWorkers` (7 threads, idle 98 %) and without the
+     bindings lock (pick under it, copy without it, record under it, as the live hash now does).
+   * `FramePacer::wait` (frame.cpp) 18 % of the render thread: WaitFrameEventX for several event
+     types a frame, each waiting up to one 33 ms interval. Check the SDK page on
+     WaitFrameEventX/ScheduleFrameEventX (offsets) before changing it.
+   * the present running what queues hold (`run_held_queues_for_present`) 7 %.
+   * view creation waiting for the bindings lock (`bind_texture_view`): 28 % of a render thread in
+     0416, 11 % in 0426 after the live-texture hashing left the lock (committed).
+   * Also the game's update thread polls an event with `WaitForSingleObject(h, 0)` + `Sleep(1)`
+     (`game+0x23cf716`, the handle at 0x14a210cf8): the game's own frame handshake.
+   Fixed this session: the value writer takes each submission's writes under the submission order
+   lock (writes could land out of order across threads); the bindings' live hash off the lock.
+   Still open from before: the queue rewrite (research `docs\research\vram-and-amd-features.md`
+   item 2, phases A-E): console queues on host queues, signals and memory-value writes done by the
+   GPU in list order, waits on the GPU. The in-game "compiling: compute pipelines N of M (0 new)"
+   line counts pipelines made from the library, not compiles: rename it.
+1. **The dark picture.** Checked and ruled out this session: the light-scale factor of
+   `ComputeLuxCompressionInfo_5b8554dd` (compute `ff6780d5b7fdfe03...`, container `71d4ef03...`;
+   the Smooth form is container `0b9cab88...`) is written by the GPU straight into title memory the
+   CPU shares (not a lazy-pool copy, so no CPU write re-uploads over it): run 0435,
+   `AMERICAS_WATCH_LUX=1`. The program: `factor = s1 + (s0 - s1) * sqrt(saturate((lum - s2) /
+   (s3 - s2)))` from the luminance image's texel (0,0), with its constants at byte 64 of a table;
+   it stores factor, 1/factor, s10, 1/s10 (V# at byte 96 of its table at user dword s5). **Our
+   values: factor 16 at the first frame, then 1 every frame** (0.125 and 8 in the last two). Next:
+   find whether 1 is the low or high end of [s1, s0] (log the constants at byte 64/80 of the
+   table at s[4..5] = table+160) and what the luminance input holds: if our luminance is ~0 the
+   factor stays at one end and every lighting program of the next frame scales light by it (the
+   reference reads the same: ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-main
+   `crates\victory-gpu\src\lightprobe.rs`, LUX_IN (root 1, dword 8) and LUX_OUT (dword 24);
+   its recorded values are not in its docs). Then the earlier lead: the ray-traced indirect light
+   is missing (the structure builder is off, `AMERICAS_BVH_BUILDER`); the reference's stand-in is
+   `crates\victory-gpu\src\ambient.rs`; ours (`AMERICAS_AMBIENT`) is a flat first version.
+   **Choose with the user:** run the console's structure builder (real ray tracing; the RX 9060 XT
+   has DXR) or a finer stand-in. Run 0426 dumped a world frame's targets (`logs\target-*.bmp`,
+   with `AMERICAS_DUMP_TARGETS=1`); not looked at yet.
+2. **Motion vectors** (target at 0x1051f10000, R16G16F): one constant everywhere (-888.889). Find
+   the writer among the G-buffer pipelines with 6 targets (`f29 f28 f28 f28 f34 f28`).
+3. Light passes checked and right: classification into the D16S8 depth twin, the plane pass,
+   viewports, depth "equal", the per-tile rectangles (`7c7580d5…`).
+4. The compile's own list of what is built (user): record the state variants written to the
+   library, count only the others as work, build them first.
 5. The rest of the 4,389 programs the position fix changed compile later with a full
    `prebuild.ps1` when the user is away (ask first: large).
 
@@ -315,22 +293,6 @@ reference's finer estimate: ref\RAZDA4A-XEN-source\RAZDA4A-XEN-release-stage38-m
   `logs\compile-used-pipelines.txt`), those compute programs, and their programs (vs, ps, ms, linked
   `<ps>~<ms>`) via `precompile(..., only)`; priority = used.txt order. `prebuild.ps1 -What used`.
 * Untested so far (built, tests pass). If the counts look wrong, check the "compile: used:" log line.
-
-### Power cut (2026-12-01 ~23:50)
-* Zero bytes in `dxil\rt6\wanted-first.txt` (150) and `d3d12\requests.txt` (102): cleaned (backups
-  in the old session's scratchpad). All other cache list files were scanned: clean. Code now takes
-  only 48-hex names from those lists (host_pipeline.cpp) and the dashboard prints control
-  characters as '?' (progress.cpp `printable`); the zeros had made one fake "CS" failure and broke
-  the dashboard rows ("failed: 1" repeated).
-
-### Compile failures (fixed 2026-12-02)
-* 3 D3D12 refusals (blending on integer targets): `legal_blend`.
-* 12 AMD compiler crashes (cross-lane whole-quad masks used as EXEC): `s_wqm` of the entry mask or
-  of a live mask is every lane on (`Ctx::entry_mask`, `Ctx::live_masks`). Only crashed pipelines'
-  programs take that form (`dxil\rt6\current-form.txt`, written by the pipeline step; worker exit
-  code 5 = one more round); others keep the older, equivalent form
-  (`TranslateInput::entry_wqm_quad_reads`, `older_form_matches`). Reuse this pattern for any form
-  change that is not a correctness fix for every program.
 
 ### The compile (`scripts\prebuild.ps1` = `americas --compile [all | used]`)
 * Supervisor + worker (runtime/compile.cpp); shaders, compute, graphics, mesh together; one slot
