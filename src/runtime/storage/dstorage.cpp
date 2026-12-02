@@ -688,4 +688,7 @@ void add_storage(std::vector<hle::Function>& out) {
   out.push_back(hle::Function{"xcrdapi.dll", "DStorageGetFactory", reinterpret_cast<void*>(&my_DStorageGetFactory)});
 }
 
+// The storage requests made so far (AMERICAS_SCRIPT's "storage <N>" waits for a count).
+uint64_t requests_made() { return g_requests.load(std::memory_order_relaxed); }
+
 }  // namespace am::rt::storage

@@ -14,7 +14,9 @@ param(
   [switch]$NoDred,                              # DRED off (it is on by default: a lost device names its work)
   [string]$StopWhen = '',                       # end the run once its log has this many lines matching (regex) ...
   [int]$StopCount = 1,                          # ... (scripts\stop-run-when.ps1)
-  [int]$StopAtStorage = 130000                  # or once this many storage requests were made (the world is in by then; 0: off)
+  [int]$StopAtStorage = 130000,                 # or once this many storage requests were made (the world is in by then; 0: off)
+  [int[]]$CaptureAtStorage = @()                # pictures (logs\script-N.bmp) at these storage counts, not every 30 s:
+                                                # the menu script up to its first capture, then `storage N` + `capture` each
 )
 $ErrorActionPreference = 'Stop'
 # One game run at a time; a compile (americas --compile, scripts\prebuild.ps1) may run beside it
@@ -28,7 +30,20 @@ $stamp = Get-Date -Format 'MMdd-HHmm'
 $safe = ($Name -replace '[^A-Za-z0-9_-]', '-')
 $keep = "$root\logs\run-$stamp-$safe.txt"
 $lines = @('@echo off', "title Project Americas: $safe", "cd /d `"$root`"")
-if (-not $Menus) { $lines += "set AMERICAS_SCRIPT=@$root\scripts-run\to-world.txt" }
+if (-not $Menus) {
+  $script = "$root\scripts-run\to-world.txt"
+  if ($CaptureAtStorage.Count) {
+    # The menus as to-world.txt goes through them, then a picture at each storage count (judge them
+    # with scripts\picture-stats.py: numbers, not the pictures themselves).
+    $menu = @()
+    foreach ($l in (Get-Content $script)) { if ($l -match '^\s*capture') { break }; $menu += $l }
+    foreach ($n in ($CaptureAtStorage | Sort-Object)) { $menu += "storage $n"; $menu += 'capture' }
+    New-Item -ItemType Directory -Force "$root\tools\runs" | Out-Null
+    $script = "$root\tools\runs\script-$stamp-$safe.txt"
+    Set-Content -Path $script -Value $menu -Encoding ASCII
+  }
+  $lines += "set AMERICAS_SCRIPT=@$script"
+}
 if (-not $NoDred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
 foreach ($item in $Set) {
   foreach ($s in ($item -split ',')) {

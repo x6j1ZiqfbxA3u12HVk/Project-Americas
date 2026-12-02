@@ -17,6 +17,9 @@
 #include "runtime/log.h"
 
 namespace am::rt {
+namespace storage {
+uint64_t requests_made();  // dstorage.cpp
+}
 namespace {
 
 // The stand-in pad's buttons, as GameInput numbers them.
@@ -35,7 +38,7 @@ uint32_t button_of(const std::string& word) {
 }
 
 struct Step {
-  enum Kind { Tap, Wait, Log, Draw, Capture, Trace, Quit, Settle } kind = Wait;
+  enum Kind { Tap, Wait, Log, Draw, Capture, Trace, Quit, Settle, Storage } kind = Wait;
   uint32_t button = 0;  // Tap
   int count = 1;        // Tap: how many times; with `until`, until the condition holds
   bool until = false;   // Tap until a Log or Draw condition
@@ -78,6 +81,11 @@ bool parse(const std::string& line, Step& step) {
   if (!_stricmp(word.c_str(), "trace")) {
     step.kind = Step::Trace;
     return true;
+  }
+  if (!_stricmp(word.c_str(), "storage")) {  // "storage <N>": until the game has made N storage requests
+    step.kind = Step::Storage;
+    step.count = std::atoi(rest.c_str());
+    return step.count > 0;
   }
   if (!_stricmp(word.c_str(), "quit")) {
     step.kind = Step::Quit;
@@ -289,6 +297,10 @@ struct Script {
           while (capture) Sleep(10);
           break;
         case Step::Trace: tracing = true; break;
+        case Step::Storage:
+          while (storage::requests_made() < static_cast<uint64_t>(s.count)) Sleep(250);
+          logf("script: %d storage requests reached", s.count);
+          break;
         case Step::Quit:
           logf("script: quit");
           Sleep(200);
