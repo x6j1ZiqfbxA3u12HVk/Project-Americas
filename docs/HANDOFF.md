@@ -85,6 +85,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Tests | `cmd /c "C:\Project Americas\build\release\bin\am_tests.exe 2>nul"` (all must pass; `am_tests.exe <name fragment>` runs some). `ctest --preset release` also runs the fixture loader |
 | Game run | `powershell -NoProfile -File scripts\run-game.ps1 -Name <what it tests> [-Minutes 15] [-MemoryMiB 32768] [-Set AMERICAS_X=1,AMERICAS_Y=2] [-Menus] [-StopWhen <regex> [-StopCount N]] [-StopAtStorage 130000]`: **ends itself** at N log lines matching the regex, or at that many storage requests (default 130,000: well into the world, the user's limit), whichever comes first (`scripts\stop-run-when.ps1`). Always pass `-StopWhen` with the line the run is for |
 | Stop a run | `Stop-Process -Name americas` (its log is kept anyway) |
+| **Frame lab** (GPU experiments without a run each) | start a run with `-StopAtStorage 0 -Set AMERICAS_REPLAY=world+10[,AMERICAS_DEBUG_BUFFER=1]`; at that frame the game freezes; then `powershell -NoProfile -File scripts\lab.ps1 <command> [...]`: `frame [n]` (the frame re-translated and submitted, ~1.4 s), `shot <name>` (logs\lab\<name>.bmp), `dump` (every target, logs\lab\dump-k), `reload <marker prefix>` (after installing a variant's DXIL in the cache), `watch <text>` (the pixel probe on the next replay), `debug` (debug-buffer slots), `set NAME=VALUE`, `resume`, `quit`. src\runtime\d3d12x\replay.cpp |
 | Shader service | `powershell -NoProfile -File scripts\shader-service.ps1` (start) / `-Stop` / `-Status` |
 | Compile everything | `powershell -NoProfile -File scripts\prebuild.ps1` (`americas --compile`: shaders, compute, graphics and mesh pipelines in one program, live view; `-What all`: every program) |
 | Stacks of a hung game | `python -I scripts\stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map"` |
@@ -168,10 +169,15 @@ built (release); tests pass (143). Runs this session: 1202-0416 (wait-chain), 04
 (live-hash-unlocked), 0435 (lux-factor-page), 0446, 0459, 0514, 0527 (lighting probes).*
 
 ### Runs: few and short (user, 2026-12-02, angry: "the majority of time")
-Every run ends itself (`-StopWhen` / `-StopAtStorage 130000`, section 2). The menus and loading
-take ~5 min of each run: **the next tool to build is a frame capture and offline replay** (one
-world frame's GPU work saved once, replayed in seconds for each lighting experiment; the
-references have one: `ref\jaxe-main\docs\replay.md`, victory `docs\replay.md`; read them, own code).
+Every run ends itself (`-StopWhen` / `-StopAtStorage 130000`, section 2). **GPU experiments go
+through the frame lab** (section 2): one run to the world, then each experiment is a lab command
+(a replay of the world frame takes ~1.4 s: 1,398 ms of it our CPU translation, 30 ms the GPU;
+run 1202-0554: 230 lists, 50,562 commands, the replayed picture is the world's). Built inside the
+process, not to disk as the references' recorders (`ref\jaxe-main\docs\replay.md`): it needs no
+copy of the GPU's memory. Limits: C++ changes still need a new run; switches read once at start
+keep their value; the frame's own history (temporal targets) carries over between replays; the
+memory-value waits between its lists are not held. The translation time (1.4 s for one frame's
+lists, the GPU 30 ms) is also the frame rate's CPU side: measure it here.
 Run 1202-0514 crashed at 9 min: the game's fixed pool at 0x148fe1078 full (assert at
 game+0x1fa88e4, then a null read at game+0x5290e15); not seen before. Probably something the game
 frees once the GPU is past it, piling up at ~1 fps; not looked into.
