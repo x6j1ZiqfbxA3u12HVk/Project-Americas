@@ -337,14 +337,26 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    with only `868f80d5` of the family running, capped at 1,000 passes a thread, the replay took
    18.9 s and the device was lost; capped at **0** (every thread returns at its first loop: the
    program does nearly nothing) the device **was still lost** a few frames later (frame 2076, a
-   reset, DRED empty). **So `868f80d5` is not the culprit either**: something else running at that
-   point of the world load is. DRED's stop points so far: `03fe9fb9ee85357e` (program
-   `c1f780d5b99ffe037e3585eed58080d5eeb5ff0367a145b8`, an indirect dispatch, not in the family,
-   run 2120), `03ff7b56921d7c83` (`250a80d5…`), `03fed30c6bc93116` (`63fa80d5…`),
-   `03fe5366d958f307` (`19a880d5…`), `03ff532a5094daaf` (`c0e980d5…`). **Next:** skip by groups
-   (`AMERICAS_SKIP_PROGRAMS`, `;`-separated, re-read twice a second) starting with `c1f780d5` and
-   the programs dispatched right after the family in the frame summary, in live runs that end on
-   "device was lost"; `868f80d5` can run (original form).
+   reset, DRED empty).
+   **Settled 21:38-22:00 by live bisection (`AMERICAS_SKIP_PROGRAMS`, each run to 130,000 storage
+   or a lost device): the culprit is `868f80d5150bfe037433d66cbbfb80d5c867ff037def54ec` alone.**
+   The 16 programs in DRED's chains (from 868f80d5's op to each stop point + 12, runs 1624-2120)
+   all skipped: run 2140 reached 130,000, no lost device (the user saw the sky for the first time).
+   Then: first 8 skipped (2144) survived; `250a80d5;6d7780d5;868f80d5;63fa80d5` skipped (2148)
+   survived; `250a80d5;6d7780d5` skipped (2152) lost at 95,000; **only `868f80d5` skipped (2155)
+   reached 130,000**. So lab 2123's "lost at cap 0" means the fault is in an access *outside* its
+   loops (or before the first loop test), not slowness and not a runaway loop; DRED said page
+   fault for it (lab 2026). **Next:** decode 868f80d5's memory accesses that run before/outside
+   its loops (buffer loads/stores with computed addresses, scalar loads from descriptors, image
+   ops on T#s built at run time) and check each against the console SDK docs and the reference
+   (a missing bounds check / range in a buffer view, an address our translation computes wrongly);
+   a lab `probe3d`-style variant that writes each access's address to the debug buffer instead of
+   doing it. Until fixed, live runs survive with `AMERICAS_SKIP_PROGRAMS=868f80d5150bfe03`.
+   Also seen in these runs: video memory stays at the budget (14.1 of 13.9 GiB) with thousands of
+   textures "not made now" and "0 least recently used dropped": the budget no longer frees
+   anything there (look at why `drop_least_used` finds nothing: protection, in-use marks).
+   Stop-pattern slip: `[2-9][0-9.]* GiB on its way out` matches the "4" of "1.4 GiB"; use
+   `" [3-9]\.[0-9] GiB on its way out| [1-9][0-9]\.[0-9] GiB on its way out"`.
    Note: "compute pipeline for X ... made" is logged only for builds over 2 s or failures, so its
    absence says nothing (probe-step waited on it in vain once).
    **Never again:** a release that waits for held lists without bound (run 2046 froze the PC:
