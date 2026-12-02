@@ -45,8 +45,15 @@ agent's preference.
 5. **Fix, do not hide.** Between runs, root-cause and fix what the last run skipped or failed
    (pipelines not made, draws/dispatches/copies skipped, storage failures). A guard that keeps a
    run alive is not a fix; diagnostic switches stay off by default.
-6. **Short, targeted game runs.** One question per run. Stop it as soon as it has answered (the log
-   is kept automatically). One game at a time. Never leave a game running at the end of a session.
+6. **Bundle every game run (user, 2026-12-02: "90 % of the time we just wait on runs").** A run
+   costs ~10 minutes, so each one must answer as much as it can: put in it every fix and
+   diagnostic the current question needs **and those the next step needs if the first idea does
+   not work** (the follow-up hypotheses' switches, logs, traces, dumps, samplers, a fix behind a
+   switch), so a failed first idea does not cost another run. Before starting one, write down what
+   it must answer and what you will do for each outcome. Read the log with
+   `scriptsnalyze-run.py` and offline data first; never start a run to check one small thing.
+   Stop it as soon as it has answered (the log is kept automatically). One game at a time. Never
+   leave a game running at the end of a session.
    Heavy jobs (long runs, prebuilds, bulk shader compiles) only when the user is away or agrees.
    The shader service stays off during measured runs (a run starts it in demand mode itself).
 7. **Do not break the shader cache.** `C:\Project Americas\cache\shaders\dxil\rt6` holds ~20,000
