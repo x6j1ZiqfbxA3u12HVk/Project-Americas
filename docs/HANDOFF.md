@@ -257,7 +257,12 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    are what keeps the vector code small. Not pursued further in this form. Prototype 2 (the
    memory path) is next: note that HLSL raw views reach 4 GiB from a binding (32-bit offsets) and
    the title's GPU addresses span ~70 GB, so even a tiled buffer needs a small descriptor array
-   indexed by the address's high bits (a waterfall that in practice runs once). Its own CPU list (section 3 of that file: `HEAP_RECHECK=0`, a pipeline
+   indexed by the address's high bits (a waterfall that in practice runs once). Its upper bound
+   (lab-variant `flatmem`: no page table, one fixed view; RGA only, results wrong): bef880d5 ISA
+   94 to 59 KB (-38 %), waterfalls 243 to 1; 786280d5 169 to 156 KB; 868f80d5 343 to 305 KB;
+   registers unchanged (120/192/256, 868f80d5 still spills 7 KB). So the memory path pays off for
+   memory-heavy programs, and the register pressure (the console's VGPRs plus a per-thread copy of
+   each SGPR) is what limits the others: their occupancy is 4-6 waves a SIMD at best. Its own CPU list (section 3 of that file: `HEAP_RECHECK=0`, a pipeline
    wait budget, thread counts, in-place constants, GPU detile) is the next CPU-side reading.
 2. **Frame rate, CPU side** (runs 1147, 1209: traces, samples, maps kept): ~100 submissions in
    2.7 s, upkeeps of 10-230 ms on the submitting thread. Since 1f70d70 (buffers not zeroed) the

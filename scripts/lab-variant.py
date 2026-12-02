@@ -185,6 +185,12 @@ def main():
             print("loops probed:", n)
         # Slot 40: the threads that started (so a quiet slot 0 means the program ran and no thread spun).
         src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(0u, 0xFFu) + 160u, 1u, 0u);", 1)
+    elif how == "flatmem":
+        # Not for running (wrong results): every memory access skips the page table and uses one
+        # fixed view: RGA's registers and code size for a flat memory path (an upper bound).
+        n = src.count("uint e = am_entry(a);")
+        src = src.replace("uint e = am_entry(a);", "uint e = 0x00010000u;")
+        print("memory accesses made flat:", n)
     elif how == "uniformwin":
         # Timing only (results may be wrong where a wave's lanes use different windows): the memory
         # helpers take the first lane's window (WaveReadLaneFirst) instead of the non-uniform index
