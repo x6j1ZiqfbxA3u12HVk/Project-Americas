@@ -244,9 +244,20 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    values (uniform descriptors, no waterfall, a VGPR count near the console's); ours makes every
    SGPR a per-thread value ("lanes as threads", the user's rule: memory translate-not-emulate),
    which is where the registers (120-256 against 71-115) and the code size (4.5-10x) come from.
-   A decision for the user, with these numbers: where the translator may keep wave-uniform values
-   uniform (scalar code proven uniform: user data, loaded constants, loop counters), while masks
-   stay per-lane bools. Its own CPU list (section 3 of that file: `HEAP_RECHECK=0`, a pipeline
+   **User's decision (2026-12-02): both redesigns prototype only** (lab, a few programs, no mass
+   recompile; memory gpu-redesign-prototype-only). Prototype 1, wave-uniform scalars
+   (`TranslateInput::uniform_scalars`, off; `AM_SHADERS_UNIFORM=1` on `am-shaders translate`,
+   lab-variant `uniform`): lane-mask branches take the wave's test, scalar loads the first lane's
+   address, every number-kind SGPR write is `WaveReadLaneFirst`. RGA, same compiler as `current`:
+   **worse** (bef880d5 VGPRs 120 to 192, ISA 94 to 147 KB, waterfalls 243 to 274; 786280d5
+   ISA 169 to 206 KB; 868f80d5 343 to 479 KB, scratch 7.3 to 8.7 KB). Why: in our per-thread
+   structured form, inside a lane-mask `if` the compiler knows the lane is on and folds every
+   `select(AM_ACT, ...)` away; with the wave's branches those guards stay (HLSL +4 %, ISA +56 %),
+   and the waterfalls (vector memory) are untouched. With lanes as threads, per-lane branches
+   are what keeps the vector code small. Not pursued further in this form. Prototype 2 (the
+   memory path) is next: note that HLSL raw views reach 4 GiB from a binding (32-bit offsets) and
+   the title's GPU addresses span ~70 GB, so even a tiled buffer needs a small descriptor array
+   indexed by the address's high bits (a waterfall that in practice runs once). Its own CPU list (section 3 of that file: `HEAP_RECHECK=0`, a pipeline
    wait budget, thread counts, in-place constants, GPU detile) is the next CPU-side reading.
 2. **Frame rate, CPU side** (runs 1147, 1209: traces, samples, maps kept): ~100 submissions in
    2.7 s, upkeeps of 10-230 ms on the submitting thread. Since 1f70d70 (buffers not zeroed) the

@@ -18,6 +18,7 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   spinprobe [limit]     compute, dispatcher form: the runaway guard at <limit> passes (65536),
                         stops counted in debug slot 0, their blocks (pc) in slots 1-32
   current               today's translation unchanged (a translator change, tried before a recompile)
+  uniform               prototype: today's translation with the wave's scalars kept uniform
   uniformwin            timing only: memory accesses take the first lane's window (no waterfall)
   plainzero             the legacy multiply's older zero test (x == 0.0f) instead of today's
                         (exponent bits); compute programs too (cs_6_6)
@@ -191,11 +192,15 @@ def main():
         n = src.count("NonUniformResourceIndex(am_win(e))")
         src = src.replace("NonUniformResourceIndex(am_win(e))", "WaveReadLaneFirst(am_win(e))")
         print("memory accesses made uniform:", n)
-    elif how == "current":
+    elif how in ("current", "uniform"):
         # Today's translation as it is (a translator change tried in the lab before a recompile):
-        # translated again with the am-shaders build there is now.
+        # translated again with the am-shaders build there is now. `uniform`: with the wave's
+        # scalars kept uniform (AM_SHADERS_UNIFORM, a prototype: TranslateInput::uniform_scalars).
         os.remove(hlsl)
-        subprocess.run([TOOL, "translate", marker, "--raw", work], check=True)
+        env = dict(os.environ)
+        if how == "uniform":
+            env["AM_SHADERS_UNIFORM"] = "1"
+        subprocess.run([TOOL, "translate", marker, "--raw", work], check=True, env=env)
         src = open(hlsl).read()
     elif how == "plainzero":
         # The legacy multiply's older zero test (`x == 0.0f`: a denormal is not zero), today's form

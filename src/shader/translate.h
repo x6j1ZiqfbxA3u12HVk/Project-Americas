@@ -93,6 +93,12 @@ struct TranslateInput {
   // use it; a refresh keeps DXIL made from this form, and only programs listed in
   // current-form.txt (the deferred lights' that wrote NaNs) take today's form.
   bool legacy_mul_plain_zero = false;
+  // Prototype (user, 2026-12-02: measured in the lab first, no recompile of the cache): with
+  // lanes as threads, branches on lane masks take the wave's test as the console does (so every
+  // thread of a wave takes one path, and a scalar's value is the same in all of them), and scalar
+  // loads take the first lane's address: the compiler keeps them, and what is computed from
+  // them, in scalar registers. Off, the output is unchanged.
+  bool uniform_scalars = false;
   // Split mode (compute programs in the goto form whose group is one wave): the program as about
   // this many compute programs ("parts": runs of its blocks in reverse postorder, cut where few
   // branches cross, and before every block dozens of branches reach), for programs too large

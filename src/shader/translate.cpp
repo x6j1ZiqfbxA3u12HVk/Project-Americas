@@ -1911,7 +1911,12 @@ const std::unordered_map<std::string, Handler>& table() {
                                            : "am_u64(s[" + num(base) + "], s[" + num(base + 1) + "])") +
                                    " + uint64_t(int64_t(" + std::to_string(imm) + "))" +
                                    (so == 125 ? std::string() : " + uint64_t(" + c.src(so) + ")");
-          c.line("{ uint64_t p = " + addr + ";");
+          if (c.lane && c.input && c.input->uniform_scalars) {
+            // The address is the wave's (SGPRs): the first lane's, so the compiler knows it.
+            c.line("{ uint64_t p0 = " + addr + "; uint64_t p = am_u64(WaveReadLaneFirst(uint(p0)), WaveReadLaneFirst(uint(p0 >> 32)));");
+          } else {
+            c.line("{ uint64_t p = " + addr + ";");
+          }
           // A program reading its own code (code_table): its address loads may read the code.
           const std::string k = c.code_data && !buffer ? "_c" : "";
           if (n == 1) {
@@ -5311,7 +5316,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
           const bool zero = name == "s_cbranch_scc0" || name == "s_cbranch_vccz" || name == "s_cbranch_execz";
           wave_cond = std::string(zero ? "WaveActiveAllTrue(" : "WaveActiveAnyTrue(") + cond + ")";
         }
-        if (in.goto_form) cond = wave_cond;
+        if (in.goto_form || in.uniform_scalars) cond = wave_cond;
       }
       if (ok) {
         blk.target = static_cast<uint32_t>(target);
@@ -5349,6 +5354,18 @@ Translation translate(const TranslateInput& in, Binding binding) {
       }
     }
     forget_written(c, insn);
+    // Prototype (TranslateInput::uniform_scalars): each SGPR this instruction wrote that holds a
+    // number (not a lane mask) is the wave's: the first lane's, so the compiler knows it is uniform
+    // and keeps it, and what follows from it, in scalar registers.
+    if (in.uniform_scalars && c.lane && !(flags & (rd::kBranch | rd::kTerminator))) {
+      std::vector<std::pair<uint32_t, uint32_t>> written;
+      sgpr_writes(insn, c.wave64, written);
+      for (const auto& [first, count] : written) {
+        for (uint32_t r = first; r < first + count && r < 106; ++r) {
+          if (kinds[r] == kNum) blk.code += "      s[" + num(r) + "] = WaveReadLaneFirst(s[" + num(r) + "]);\n";
+        }
+      }
+    }
     if (!c.typed_vs.empty()) {
       std::vector<std::pair<uint32_t, uint32_t>> written;
       sgpr_writes(insn, c.wave64, written);

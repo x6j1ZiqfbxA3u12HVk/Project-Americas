@@ -185,6 +185,9 @@ int translate(const std::string& wanted, const fs::path& pack_dir, const fs::pat
           }
           tin.goto_form = ours && !nested;
           tin.any_depth = nested;
+          // AM_SHADERS_UNIFORM=1 (prototype, user 2026-12-02: lab only, no recompile): the wave's
+          // scalars kept uniform (TranslateInput::uniform_scalars).
+          tin.uniform_scalars = GetEnvironmentVariableA("AM_SHADERS_UNIFORM", nullptr, 0) != 0;
           // AM_SHADERS_SPLIT=<parts> (with AM_SHADERS_OURS=1): also the program in parts
           // (split mode), each written as <marker>.part<n>.hlsl / .dxil.
           char split_text[16] = {};
