@@ -3358,6 +3358,19 @@ uint4 am_sload4_c(uint64_t a) {
   return out;
 }
 
+// The program's marker: its first 24 bytes as hex (the cache's names, the runtime's markers).
+std::string code_marker(std::span<const uint32_t> code) {
+  std::string marker;
+  for (size_t k = 0; k < 6 && k < code.size(); ++k) {
+    for (int b = 0; b < 4; ++b) {
+      char x[3];
+      std::snprintf(x, sizeof x, "%02x", (code[k] >> (8 * b)) & 0xFFu);
+      marker += x;
+    }
+  }
+  return marker;
+}
+
 // Whether the program reads its own code as data: an s_getpc_b64 whose register no s_setpc_b64
 // in the next four instructions jumps through (a far jump's, which the scan resolves), and whose
 // address only vector instructions use after the `s_add_u32 / s_addc_u32` that make it (the
@@ -5511,6 +5524,12 @@ Translation translate(const TranslateInput& in, Binding binding) {
   std::string h;
   h += "// Translated by Project Americas' shader translator, version " + num(kTranslatorVersion) + ".\n";
   h += kHelpers;
+  // STOPGAP (not a fix), the probe family (sliced_program): a single group of these looped past
+  // the GPU timeout (8 s here) in our translation, and the device was lost every few minutes
+  // (runs 1202-1131 to 1951; the cause is not found yet: HANDOFF section 4). Their loops run at
+  // most 12 x 32 passes on the console, so a guard of 20,000 passes ends only a runaway one, in
+  // milliseconds. Only these programs change.
+  if (sliced_program(code_marker(in.code))) h += "#undef AM_SPIN_LIMIT\n#define AM_SPIN_LIMIT 20000u\n";
   h += "#define AM_NULL_VIEW " + num(kNullMemoryView) + "u\n";
   h += binding == Binding::Runtime ? kRuntimeBinding : kTestBinding;
   if (c.code_data) h += code_table(in.code, c.code_first);
@@ -5573,6 +5592,10 @@ Translation translate(const TranslateInput& in, Binding binding) {
   if (!mesh) {
     h += "\n[numthreads(" + num(tx) + ", " + num(ty) + ", " + num(tz) + ")]\n[WaveSize(" + num(tr.wave_size) + ")]\n";
     h += "void main(uint3 am_tid : SV_GroupThreadID, uint3 am_gid : SV_GroupID, uint am_flat : SV_GroupIndex) {\n";
+    // A program the runtime runs in slices (sliced_program): a group runs in its slice only.
+    if (sliced_program(code_marker(in.code)) && binding == Binding::Runtime && in.split_parts < 2 && user <= 18) {
+      h += "  if (am_user[4].z > 1u && (am_gid.x + am_gid.y + am_gid.z) % am_user[4].z != am_user[4].w) return;\n";
+    }
   }
   const size_t at_sig = h.size();
   h += "  uint s[128];\n  uint v[" + num(nv) + "];\n" + (c.uses_movrel ? "  const uint am_nv = " + num(nv) + "u;\n" : std::string()) + " ";

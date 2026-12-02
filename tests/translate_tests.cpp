@@ -41,12 +41,13 @@ struct Result {
 
 // One wave64 group of 64 threads (rsrc2: 2 user SGPRs, group id x), or as given.
 Result run(const std::vector<uint32_t>& code, std::vector<uint32_t> user = {}, std::vector<uint32_t> memory = {},
-           uint64_t base = 0, uint32_t rsrc2 = (2u << 1) | (1u << 7), const am::test::ImageSetup* images = nullptr) {
+           uint64_t base = 0, uint32_t rsrc2 = (2u << 1) | (1u << 7), const am::test::ImageSetup* images = nullptr,
+           bool wave32 = false) {
   Result r;
   TranslateInput in;
   in.code = code;
   in.stage = HwStage::Cs;
-  in.wave32 = false;
+  in.wave32 = wave32;
   in.vgprs = 12;
   in.lds_bytes = 16384;
   in.cs_rsrc2 = rsrc2;
@@ -1487,6 +1488,38 @@ TEST_CASE(translate_reads_own_code) {
     }
     CHECK(ok);
   }
+}
+
+// A wave32 wave-wide OR, as the probe programs (868f80d5 0x35c-0x398) make it: every lane on
+// (s_or_saveexec), the lanes that were off give 0 (v_cndmask on the saved mask), three DPP8 ORs
+// within 8 lanes, a row mirror, v_permlanex16 from the other row's lane 0, v_readlane of lane 0.
+// Lanes 0-15 on, each with its own bit: the OR is 0xffff in both waves of the group.
+TEST_CASE(translate_wave32_or_reduction) {
+  const Result r = run(
+      {
+          0x7E4A0281,              // v_mov_b32 v37, 1
+          0x34484B00,              // v_lshlrev_b32 v36, v0, v37              (1 << lane)
+          0xBEFE03FF, 0x0000FFFF,  // s_mov_b32 exec_lo, 0xffff               (lanes 0-15 on)
+          0xBE813DC1,              // s_or_saveexec_b32 s1, -1
+          0xD5010002, 0x00064880,  // v_cndmask_b32 v2, 0, v36, s1
+          0x380404E9, 0xDE54C102,  // v_or_b32_dpp v2, v2, v2 dpp8
+          0x380404E9, 0x93601202,  // v_or_b32_dpp v2, v2, v2 dpp8
+          0x380404E9, 0x00092402,  // v_or_b32_dpp v2, v2, v2 dpp8
+          0x380404FA, 0xFF094002,  // v_or_b32_dpp v2, v2, v2 row_mirror
+          0xD7780003, 0x02010102,  // v_permlanex16_b32 v3, v2, 0, 0
+          0x38040503,              // v_or_b32 v2, v3, v2
+          0xD7600002, 0x00010102,  // v_readlane_b32 s2, v2, 0
+          0x7E080202,              // v_mov_b32 v4, s2
+          0xBF810000,              // s_endpgm
+      },
+      {}, {}, 0, (2u << 1) | (1u << 7), nullptr, true);
+  if (!r.ran) return;
+  bool ok = true;
+  for (uint32_t l = 0; l < 64 && ok; ++l) {
+    ok = r.v(l, 4) == 0xFFFFu;
+    if (!ok) std::printf("    lane %u: v4 %08x (v2 %08x v3 %08x)\n", l, r.v(l, 4), r.v(l, 2), r.v(l, 3));
+  }
+  CHECK(ok);
 }
 
 // Packed math with an inline constant (both halves read it) and v_pack_b32_f16's op_sel and neg.

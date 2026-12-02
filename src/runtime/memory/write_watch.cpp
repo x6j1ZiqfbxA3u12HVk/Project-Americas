@@ -56,16 +56,27 @@ LONG CALLBACK on_write(EXCEPTION_POINTERS* info) {
 
 }  // namespace
 
-bool watch_writes(uint64_t address, uint64_t size) {
+namespace {
+bool watch(uint64_t address, uint64_t size, bool views);
+}
+
+bool watch_writes(uint64_t address, uint64_t size) { return watch(address, size, false); }
+bool watch_view_writes(uint64_t address, uint64_t size) { return watch(address, size, true); }
+
+namespace {
+
+bool watch(uint64_t address, uint64_t size, bool views) {
   if (!size) return false;
   static std::once_flag once;
   std::call_once(once, [] { AddVectoredExceptionHandler(1, &on_write); });
   const uint64_t asked_first = address / kPage * kPage, asked_end = (address + size + kPage - 1) / kPage * kPage;
   uint64_t first = asked_first, end = asked_end;
-  // Not views of physical pages (the title may write them through another view): title memory's
-  // own map says, before the lock (title memory calls in here under its own lock).
+  // Not views of physical pages (the title may write them through another view) unless the
+  // caller watches all of them: title memory's own map says, before the lock (title memory calls
+  // in here under its own lock).
   const TitleMemory& memory = title_memory();
-  if (memory.in_physical_view(reinterpret_cast<const void*>(first)) || memory.in_physical_view(reinterpret_cast<const void*>(end - 1))) {
+  if (!views &&
+      (memory.in_physical_view(reinterpret_cast<const void*>(first)) || memory.in_physical_view(reinterpret_cast<const void*>(end - 1)))) {
     return false;
   }
   Watches& w = watches();
@@ -100,6 +111,8 @@ bool watch_writes(uint64_t address, uint64_t size) {
   w.ranges[first] = end;
   return true;
 }
+
+}  // namespace
 
 void take_written(std::vector<std::pair<uint64_t, uint64_t>>& out) {
   Watches& w = watches();

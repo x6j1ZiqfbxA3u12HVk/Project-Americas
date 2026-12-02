@@ -1654,9 +1654,22 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       return;
     }
     list->SetPipelineState(pso);
-    list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
     const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (indirect)"; });
-    list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    if (shader::sliced_program(compute_marker_of(h.pipeline))) {
+      // In slices (shader::kSlicedPrograms): the same arguments kSlices times, each slice's
+      // groups running, the others returning at once.
+      uint32_t sliced[kUserDataConstants];
+      std::memcpy(sliced, cs, sizeof sliced);
+      for (uint32_t k = 0; k < shader::kSlices; ++k) {
+        sliced[18] = shader::kSlices;
+        sliced[19] = k;
+        list->SetComputeRoot32BitConstants(0, kUserDataConstants, sliced, 0);
+        list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+      }
+    } else {
+      list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
+      list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    }
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     list->ResourceBarrier(1, &b);
@@ -1713,9 +1726,20 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     return;
   }
   list->SetPipelineState(pso);
-  list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
   const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16); });
-  list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
+  if (shader::sliced_program(compute_marker_of(h.pipeline))) {
+    uint32_t sliced[kUserDataConstants];
+    std::memcpy(sliced, cs, sizeof sliced);
+    for (uint32_t k = 0; k < shader::kSlices; ++k) {
+      sliced[18] = shader::kSlices;
+      sliced[19] = k;
+      list->SetComputeRoot32BitConstants(0, kUserDataConstants, sliced, 0);
+      list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
+    }
+  } else {
+    list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
+    list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
+  }
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   list->ResourceBarrier(1, &b);

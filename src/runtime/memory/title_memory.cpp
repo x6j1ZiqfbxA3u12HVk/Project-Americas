@@ -592,6 +592,24 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind) {
   return commit_page(at, *v, page);
 }
 
+void TitleMemory::views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+  out.clear();
+  if (indices.empty()) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& [at, v] : views_) {
+    const uint64_t pages = v.size / kPage;
+    auto it = std::lower_bound(indices.begin(), indices.end(), v.first);
+    for (; it != indices.end() && *it < v.first + pages; ++it) {
+      const uint64_t from = at + (*it - v.first) * kPage;
+      if (!out.empty() && out.back().second == from) {
+        out.back().second += kPage;
+      } else {
+        out.emplace_back(from, from + kPage);
+      }
+    }
+  }
+}
+
 bool TitleMemory::commit_range(const void* address, uint64_t size) {
   const uint64_t a = reinterpret_cast<uint64_t>(address);
   if (!size || a + size <= views_low_.load(std::memory_order_relaxed) ||

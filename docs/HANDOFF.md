@@ -295,6 +295,32 @@ back). Live run 1147 at 125,000 storage (day street): mean 49 44 35, colourfulne
    the sun (step 2 of the last session: the screen shadow mask 0x109c450000, the class PSs' reads).
 4. NaNs in the light target: 8,600-46,000 texels a frame in this session's lab frames (expected
    ~250 after the legacy-multiply fix): find the writer (the 180 light PSs have today's form).
+0. **START HERE (state at ~20:00, 2026-12-02).** Last session's uncommitted-then-committed work:
+   (a) **The probe family loses the device** (runs 1131-1951): ~11 compute programs (wave32,
+   VGPRs 112, SGPRs 101, 8.6-10k dwords; list in `shader/translate.h` `kSlicedPrograms`) are
+   dispatched indirectly one after another; run 1945's indirect trace shows **one group (1x1x1)
+   running past the 8 s TDR**: a loop that does not end in our translation, not too much work.
+   Their outer loop counts s80 to 12 (0x8680-0x8688 in 868f80d5); the inner one runs until
+   `s56 == s67` (0x8674), s67 = 1 << ff1(s56) (0x1508), and loops back to 0x3b8 where `v36 = v72;
+   s56 = readfirstlane(v36)`; but v72's last writes before the back edge are float ops (v_rcp
+   0x82cc, v_exp 0x837c), so the exit is not understood yet: decode that path again (branch
+   targets, exec at 0x3b8, which lane readfirstlane reads) and check the HLSL of the loop. The
+   wave32 OR reduction before it (0x35c-0x398) translates right (new test
+   `translate_wave32_or_reduction`). Stopgaps in place (only these programs): their dispatches
+   run in 16 slices (list.cpp dispatch; root constants 18/19), and `AM_SPIN_LIMIT` is 20,000 for
+   them (translate.cpp, STOPGAP comment). **After the build: prebuild `-What used`, then a
+   15-minute live run (`-StopAtStorage 0 -Minutes 15 -Set AMERICAS_GPU_TIMING=1,...`) to see the
+   device is no longer lost.** Remove the stopgaps once the loop is fixed.
+   (b) **Lazy-pool write watch (new, not yet tested in a run):** the title's CPU writes into
+   lazy-pool pages never reached their video-memory copies (only storage writes did), the likely
+   cause of the **spiky characters (hair, tops)**; every view of each uploaded page is now
+   watched (`TitleMemory::views_of_pages`, `mem::watch_view_writes`, gpu_memory.cpp
+   `record_lazy_copies`; `AMERICAS_LAZY_WATCH=0` off). The reference had the same bug and fix
+   (VIctory-Belobug-AMD `watch.rs`: "parts of moving vehicles left behind and stretched").
+   Check the characters at storage 95000 + `resume 40` in the lab.
+   (c) Upload/staging pools by DXGI's budget, two buffers a size: upkeeps ~825 ms/trace (was
+   ~3 s), presents ~270-310 ms apart. Code tables only for vector uses (scalar ones read 0).
+   Next after these: the motion vectors (smearing), the NaNs in the light, then lighting.
 5. **Device lost at compute `868f80d5` (runs 1131, 1602, 1624):** not a hang but a timeout. GPU
    timing (run 1624) logged single calls of 4.4-4.8 s; the device is lost when one runs longer
    (the indirect dispatch had 4,080 groups that time; in most frames its arguments are 0 groups).

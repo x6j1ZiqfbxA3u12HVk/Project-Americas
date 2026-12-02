@@ -20,6 +20,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "shader/console_program.h"
@@ -50,6 +51,31 @@ struct StageOutput {
 // A mesh program's outputs are declared at their own widths (packed) when as float4s they would
 // pass D3D12's 32 KiB of mesh outputs: more than this many rows a vertex.
 constexpr size_t kMeshFloat4Rows = 16;
+
+// Compute programs whose dispatches the runtime runs in slices (list.cpp dispatch): kSlices
+// dispatches in a row, each with its slice in root constants 18 and 19 (am_user[4].z, .w: a
+// console compute program has at most 16 user dwords); a group runs in the slice of
+// (x + y + z) mod kSlices and returns at once in the others. One dispatch's groups may run in any
+// order, so in a row is one of the console's own; between dispatches Windows can preempt, so no
+// single one passes the GPU timeout. 868f80d5 (probe interpolation, a loop over most of its code
+// whose counts follow the scene): single calls of 4-8+ s lost the device (runs 1202-1131, 1602,
+// 1624; TdrDelay is 8 s here), then its sibling 898680d5 (run 1936). The family: compute,
+// wave32, VGPRs 112, SGPRs 101, 8,600-10,000 dwords, dispatched indirectly one after another
+// (DRED's breadcrumbs, run 1936); ours use all 256 VGPRs and spill ~7 KB. Only these programs
+// change.
+inline constexpr std::string_view kSlicedPrograms[] = {
+    "868f80d5150bfe037433d66cbbfb80d5c867ff037def54ec", "898680d5fd49ff0376d7dc06e95d80d599cfff03dff17470",
+    "a64780d53751ff0307a5380fa5f180d5ba21ff03c503d3ea", "682580d5ee69ff033d7c206ee40580d52151fe030d07abb8",
+    "19a880d56653fe0307f358d9cfc280d59d23ff038fce65ec", "c0e980d52a53ff03afda9450032280d540adff03652e8524",
+    "a5ae80d507c1ff03ab60a01eeafc80d58df5fe030ed5e012", "389c80d5a1c5ff034ae4fc617b1880d58c7dff030ec9b56e",
+    "e7d380d58677fe0348900737021e80d52df3fe03c0e6ad82", "63fa80d50cd3fe031631c96b180180d529a7fe03cc96482c"};
+inline constexpr uint32_t kSlices = 16;
+inline bool sliced_program(std::string_view marker) {
+  for (const std::string_view m : kSlicedPrograms) {
+    if (m == marker) return true;
+  }
+  return false;
+}
 
 struct TranslateInput {
   std::span<const uint32_t> code;

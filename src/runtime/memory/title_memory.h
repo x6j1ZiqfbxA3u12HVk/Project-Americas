@@ -93,6 +93,10 @@ class TitleMemory {
   bool commit_range(const void* address, uint64_t size);
   // Whether `address` is in a view of physical pages, and the protection its pages get.
   bool in_physical_view(const void* address, uint32_t* protection = nullptr) const;
+  // Every address at which the title sees the pool pages `indices` (sorted, unique), as
+  // [first, end) ranges, consecutive pages merged: all the views of each page (the title may
+  // write a page through any of them).
+  void views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const;
 
   MemoryStats stats() const;
 

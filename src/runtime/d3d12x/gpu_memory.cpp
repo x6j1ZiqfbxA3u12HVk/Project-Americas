@@ -260,6 +260,7 @@ struct GpuMemory {
     ComPtr<ID3D12Resource> vram;  // the chunk's copy
     const uint8_t* from;          // the page in the chunk's read-only view
     uint64_t to;                  // its offset in the copy
+    uint64_t index = 0;           // its page in the pool (title memory's page index)
   };
   // Another heap of tiles: in video memory while the card has room, else in system memory.
   bool grow_tiles() {
@@ -385,11 +386,11 @@ struct GpuMemory {
   std::vector<LazyCopy> take_lazy() {
     std::vector<LazyCopy> plan;
     uint64_t bytes = 0;
-    const auto take = [&](LazyChunk& c, uint64_t k) {
+    const auto take = [&](LazyChunk& c, uint64_t chunk, uint64_t k) {
       c.dirty[k] = 0;
       --c.dirty_count;
       if (c.tile[k] < 0) return;  // no memory behind it: uploaded when it gets a tile
-      plan.push_back({c.vram, c.mirror + k * kPage, k * kPage});
+      plan.push_back({c.vram, c.mirror + k * kPage, k * kPage, chunk * kLazyChunkPages + k});
       bytes += kPage;
     };
     // Every page that just got a tile, whatever their bytes: work in this submission may read
@@ -400,7 +401,7 @@ struct GpuMemory {
     for (const uint64_t chunk : dirty_chunks) {
       LazyChunk& c = lazy_chunks[chunk];
       for (uint64_t k = 0; k < c.pages; ++k) {
-        if (c.dirty[k] == 2) take(c, k);
+        if (c.dirty[k] == 2) take(c, chunk, k);
       }
     }
     // Then pages the CPU wrote since their upload (their copy holds the page's older bytes), up to
@@ -409,7 +410,7 @@ struct GpuMemory {
     for (size_t at = 0; at < dirty_chunks.size() && bytes - fresh + kPage <= kLazyUploadBytes; ++at) {
       LazyChunk& c = lazy_chunks[dirty_chunks[at]];
       for (uint64_t k = 0; k < c.pages && bytes - fresh + kPage <= kLazyUploadBytes; ++k) {
-        if (c.dirty[k] == 1) take(c, k);
+        if (c.dirty[k] == 1) take(c, dirty_chunks[at], k);
       }
     }
     std::erase_if(dirty_chunks, [this](uint64_t chunk) { return lazy_chunks[chunk].dirty_count == 0; });
@@ -1141,6 +1142,27 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   // The pages' bytes on every upload worker (a world start's first upkeep copied hundreds of MiB
   // here on one thread: 500 ms, run 1202-0315); pages the title has not touched are not committed
   // in the section and read as zeros.
+  // Before the bytes are read: every view of these pages is watched (read-only until written), so
+  // a write of the title's after this copy marks the page to be copied again (check_live hands
+  // the written ranges to lazy_pool_range_written). Without it only storage writes and our own
+  // copies reached the copy: what the title's CPU wrote into the lazy pool itself (characters'
+  // hair and clothes, rewritten each frame) stayed as first copied, and those meshes stretched
+  // into spikes (the reference's lesson: VIctory-Belobug-AMD watch.rs, "parts of moving vehicles
+  // left behind and stretched": guard every view of a page). AMERICAS_LAZY_WATCH=0 turns it off.
+  static const bool watch_lazy = [] {
+    char text[8] = {};
+    return !(GetEnvironmentVariableA("AMERICAS_LAZY_WATCH", text, sizeof text) && text[0] == '0');
+  }();
+  if (watch_lazy) {
+    std::vector<uint64_t> indices;
+    indices.reserve(plan.size());
+    for (const GpuMemory::LazyCopy& c : plan) indices.push_back(c.index);
+    std::sort(indices.begin(), indices.end());
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    std::vector<std::pair<uint64_t, uint64_t>> views;
+    mem::title_memory().views_of_pages(indices, views);
+    for (const auto& [first, end] : views) mem::watch_view_writes(first, end - first);
+  }
   constexpr size_t kBatch = 16;
   run_on_upload_workers((plan.size() + kBatch - 1) / kBatch, [&](size_t b) {
     for (size_t k = b * kBatch; k < std::min(plan.size(), (b + 1) * kBatch); ++k) {
