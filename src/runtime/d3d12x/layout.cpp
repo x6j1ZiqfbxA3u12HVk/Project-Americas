@@ -73,6 +73,61 @@ uint32_t swizzle_mode_of(const D3D12_RESOURCE_DESC& d) {
   return suggest_swizzle_mode(d);
 }
 
+// A 3D texture in SW_4KB_S: thick, as AMD's address library lays it out for GFX10
+// (gfx10addrlib.cpp ComputeSurfaceInfoMacroTiled, GetMaxNumMipsInTail; the block shapes are those
+// of its SW_4K_S3 patterns, see bindings.cpp): 4 KiB blocks of 16x16x16 elements of 1 byte down to
+// 4x8x8 of 16 bytes; mips stored whole from the smallest up, after the mip tail's block, which holds
+// the mips no wider than a block and no higher than half of one (at most 5 of them). Mips in the
+// tail are left out (`mips` is the count above it); a chain all in the tail is not laid out.
+static bool texture_layout_thick(const D3D12_RESOURCE_DESC& d, const FormatSize& f, TextureLayout& out) {
+  static constexpr uint32_t kBlock[5][3] = {{16, 16, 16}, {8, 16, 16}, {8, 16, 8}, {8, 8, 8}, {4, 8, 8}};
+  const int lg = std::countr_zero(f.bytes);
+  if (lg > 4 || !std::has_single_bit(f.bytes)) return false;
+  const uint32_t bw = kBlock[lg][0], bh = kBlock[lg][1], bd = kBlock[lg][2];
+  out.thick = true;
+  out.block_bytes = static_cast<uint32_t>(k4K);
+  out.block_width = bw;
+  out.block_height = bh;
+  out.block_depth = bd;
+  out.layers = 1;
+  const uint32_t w0 = static_cast<uint32_t>((d.Width + f.block - 1) / f.block), h0 = (d.Height + f.block - 1) / f.block;
+  const uint32_t d0 = std::max<uint32_t>(d.DepthOrArraySize, 1);
+  const uint32_t total = mip_count(d);
+  constexpr uint32_t kMaxInTail = 5;  // GetMaxNumMipsInTail for a 4 KiB thick block
+  uint32_t first_tail = total;
+  for (uint32_t m = 0; total > 1 && m < total; ++m) {
+    if (std::max(w0 >> m, 1u) <= bw && std::max(h0 >> m, 1u) <= bh / 2 && total - m <= kMaxInTail) {
+      first_tail = m;
+      break;
+    }
+  }
+  if (first_tail == 0) return false;
+  uint64_t at = 0, chain_slice = 0;
+  if (first_tail < total) {
+    at = k4K * align_up(std::max(d0 >> first_tail, 1u), bd) / bd;
+    chain_slice += k4K / bd;
+  }
+  std::vector<SubresourceLayout> chain(first_tail);
+  for (int m = static_cast<int>(first_tail) - 1; m >= 0; --m) {
+    SubresourceLayout& s = chain[m];
+    s.width_elements = std::max(w0 >> m, 1u);
+    s.rows = std::max(h0 >> m, 1u);
+    s.depth = std::max(d0 >> m, 1u);
+    s.row_pitch = static_cast<uint32_t>(align_up(s.width_elements, bw) * f.bytes);
+    s.padded_rows = static_cast<uint32_t>(align_up(s.rows, bh));
+    s.offset = at;
+    s.size = uint64_t{s.row_pitch} * s.padded_rows * align_up(s.depth, bd);
+    at += s.size;
+    chain_slice += uint64_t{s.row_pitch} * s.padded_rows;
+  }
+  out.mips = first_tail;
+  out.first_tail_mip = first_tail;
+  out.subresources = std::move(chain);
+  out.alignment = k4K;
+  out.size = align_up(std::max(chain_slice * align_up(d0, bd), at), k4K);
+  return true;
+}
+
 static bool texture_layout_one(const D3D12_RESOURCE_DESC& d, TextureLayout& out) {
   if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
       d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
@@ -87,6 +142,9 @@ static bool texture_layout_one(const D3D12_RESOURCE_DESC& d, TextureLayout& out)
   // Elements of a size that is not a power of two (96-bit formats) only exist linear.
   if (!std::has_single_bit(f.bytes)) out.swizzle_mode = 0;
   const bool linear = out.swizzle_mode == 0;
+  if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && out.swizzle_mode == 5 && d.SampleDesc.Count <= 1) {
+    return texture_layout_thick(d, f, out);
+  }
   out.block_bytes = swizzle_block_bytes(out.swizzle_mode);
   if (!linear) {
     const uint32_t n = std::countr_zero(out.block_bytes) - std::countr_zero(f.bytes);

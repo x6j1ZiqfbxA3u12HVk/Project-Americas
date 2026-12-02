@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <type_traits>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -87,6 +88,7 @@ struct ConsolePipeline {
   uint64_t retry_at = 0;
   std::map<std::vector<uint32_t>, Microsoft::WRL::ComPtr<ID3D12PipelineState>> made;
   std::set<std::vector<uint32_t>> making;  // queued on the graphics pipeline maker
+  std::condition_variable made_signal;      // a variant left `making` (made or failed)
 };
 
 // A stream pipeline's host description, kept while its shaders are not all precompiled: draws
@@ -720,7 +722,33 @@ ID3D12PipelineState* host_pipeline(const void* object, const void** root_signatu
     return p->host.Get();
   }
   if (p->host) return p->host.Get();
-  return p->console ? console_host_pipeline(p, *p->console, targets, target_count, depth, rect_list) : nullptr;
+  if (!p->console) return nullptr;
+  if (ID3D12PipelineState* made = console_host_pipeline(p, *p->console, targets, target_count, depth, rect_list)) return made;
+  // Queued for the driver (not in the pipeline library): the draw waits for it, up to
+  // AMERICAS_PIPELINE_WAIT_MS (3000 ms; 0: no wait), instead of being skipped (the user,
+  // 2026-12-02: "mesh draws skipped ... being made" every run). Not made on the drawing thread: a
+  // compile there (often seconds) stalled the title's recording threads past its watchdog.
+  static const uint64_t wait_ms = [] {
+    char text[16] = {};
+    return GetEnvironmentVariableA("AMERICAS_PIPELINE_WAIT_MS", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 3000ull;
+  }();
+  if (!wait_ms) return nullptr;
+  ConsolePipeline& c = *p->console;
+  std::vector<uint32_t> key(targets, targets + std::min<uint32_t>(target_count, 8));
+  key.push_back(rect_list);
+  key.push_back(depth);
+  std::unique_lock g(c.lock);
+  if (!c.making.count(key)) return nullptr;  // not queued: failed, or its programs not compiled yet
+  const uint64_t from = GetTickCount64();
+  c.made_signal.wait_for(g, std::chrono::milliseconds(wait_ms), [&] { return !c.making.count(key); });
+  const auto it = c.made.find(key);
+  ID3D12PipelineState* made = it != c.made.end() ? it->second.Get() : nullptr;
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
+    logf("gpu: a draw waited %llu ms for its pipeline to be made: %s (%s)", static_cast<unsigned long long>(GetTickCount64() - from),
+         made ? "drawn" : "still being made, skipped", describe_pipeline(p).substr(0, 120).c_str());
+  }
+  return made;
 }
 
 const std::vector<UserSlot>* compute_user_layout(const void* object) {
@@ -1522,6 +1550,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
       cp->made[job->key] = pso;
       cp->making.erase(job->key);
     }
+    cp->made_signal.notify_all();
     release(owner);
   });
   return nullptr;
@@ -1700,6 +1729,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
       cp->made[job->key] = pso;
       cp->making.erase(job->key);
     }
+    cp->made_signal.notify_all();
     release(owner);
   });
   return nullptr;

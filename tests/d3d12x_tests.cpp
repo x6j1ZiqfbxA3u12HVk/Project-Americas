@@ -245,6 +245,30 @@ TEST_CASE(d3d12x_texture_layouts) {
   CHECK(t.first_tail_mip == 3 && t.size == 1408 * 1024);
   CHECK(t.subresources[2].offset == 65536 && t.subresources[1].offset == 2 * 65536 && t.subresources[0].offset == 6 * 65536);
 
+  // 3D textures in SW_4KB_S are thick (addrlib's SW_4K_S3): the world's 33^3 RGBA16F volume, 8x8x8
+  // blocks of 8-byte elements, one mip: 40 x 40 x 40 elements, 125 blocks.
+  D3D12_RESOURCE_DESC v{};
+  v.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  v.Width = 33;
+  v.Height = 33;
+  v.DepthOrArraySize = 33;
+  v.MipLevels = 1;
+  v.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  v.SampleDesc.Count = 1;
+  v.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | 5);
+  CHECK(texture_layout(v, t));
+  CHECK(t.thick && t.block_width == 8 && t.block_height == 8 && t.block_depth == 8 && t.mips == 1);
+  CHECK(t.size == 125 * 4096 && t.subresources[0].offset == 0 && t.subresources[0].depth == 33 && t.subresources[0].padded_rows == 40);
+  // 32^3 R8, 6 mips: 16x16x16 blocks; mips 2-5 (8 wide and less, no higher than 8) are in the tail
+  // (5 at most), whose block comes first; then mip 1 (one block), then mip 0 (8 blocks).
+  v.Width = v.Height = 32;
+  v.DepthOrArraySize = 32;
+  v.MipLevels = 6;
+  v.Format = DXGI_FORMAT_R8_UNORM;
+  CHECK(texture_layout(v, t));
+  CHECK(t.thick && t.block_width == 16 && t.block_depth == 16 && t.mips == 2 && t.subresources.size() == 2);
+  CHECK(t.subresources[1].offset == 4096 && t.subresources[0].offset == 8192 && t.subresources[0].size == 32768);
+
   // XG: a suggestion fills the Layout field; the computer copies linear rows into the layout.
   D3D12_RESOURCE_DESC small_tex{};
   small_tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;

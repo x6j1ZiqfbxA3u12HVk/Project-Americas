@@ -1711,6 +1711,67 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_VERTEX, h.args, h.constants, vs, kUserDataConstants, kUserDataFirst, h.heap_address);
   user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
   {
+    // AMERICAS_WATCH_PIXEL=<text in the pipeline's description, e.g. the light PS's marker prefix>
+    // (diagnosis, the dark world): the pixel program's user SGPRs, and at each pair of them that
+    // names title memory (a table or constants: high word under 0x10000), its first 32 floats as
+    // the CPU sees them. Logged at the 1st, 50th, 500th, then every 2000th matching draw (the world's
+    // light passes come thousands of draws in), at most 16 times.
+    static const std::string watch = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    static std::atomic<uint64_t> seen{0};
+    static std::atomic<int> told{0};
+    if (!watch.empty() && told.load(std::memory_order_relaxed) < 16 && describe_pipeline(h.pipeline).find(watch) != std::string::npos) {
+      const uint64_t n = seen.fetch_add(1, std::memory_order_relaxed);
+      if ((n == 0 || n == 49 || n == 499 || (n + 1) % 2000 == 0) && told.fetch_add(1, std::memory_order_relaxed) < 16) {
+        std::string regs, memory;
+        for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
+          char t[16];
+          std::snprintf(t, sizeof t, " %08x", ps[k]);
+          regs += t;
+        }
+        // Each user SGPR that looks like a 32-bit table address (the light PS copies s9 to s10 and
+        // zeroes s9: two 32-bit tables, at s8 and s9): the buffer descriptors (V#s) in its first
+        // 6 KiB and the first 16 floats of the buffer each names, or "all zero".
+        for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
+          const uint64_t table = ps[k];
+          if (table < 0x10000000) continue;
+          std::vector<uint32_t> words(1536);
+          if (!guarded_copy(words.data(), reinterpret_cast<const void*>(table), 6144) &&
+              !guarded_copy(words.data(), reinterpret_cast<const void*>(table), 2048)) {
+            continue;
+          }
+          char t[96];
+          std::snprintf(t, sizeof t, "\n    table s%u = 0x%llx:", k, static_cast<unsigned long long>(table));
+          memory += t;
+          for (uint32_t d = 0; d + 3 < 1536; d += 4) {
+            const uint32_t* v = words.data() + d;
+            const uint64_t base = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
+            if ((v[3] >> 30) != 0 || (v[3] & 0xFFFu) != 0xFACu || !v[2] || base < 0x10000000) continue;  // not a V#
+            float f[16] = {};
+            const bool read = guarded_copy(f, reinterpret_cast<const void*>(base), sizeof f);
+            bool zero = true;
+            for (const float x : f) zero = zero && x == 0.0f;
+            std::snprintf(t, sizeof t, "\n      +%u V# 0x%llx (%u records, stride %u):", d * 4, static_cast<unsigned long long>(base), v[2],
+                          (v[1] >> 16) & 0x3FFFu);
+            memory += t;
+            if (!read || zero) {
+              memory += read ? " all zero" : " not readable";
+              continue;
+            }
+            for (const float x : f) {
+              std::snprintf(t, sizeof t, " %g", x);
+              memory += t;
+            }
+          }
+        }
+        logf("gpu: watched pixel program (draw %llu of it) %s: user SGPRs%s%s", static_cast<unsigned long long>(n + 1),
+             describe_pipeline(h.pipeline).substr(0, 160).c_str(), regs.c_str(), memory.c_str());
+      }
+    }
+  }
+  {
     // AMERICAS_WATCH_DRAW=<text in the pipeline's description> (diagnosis): the vertex program's
     // user SGPRs s8-s19 at its first draws, and the root parameters they come from (type,
     // visibility, constants given).

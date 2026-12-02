@@ -302,7 +302,9 @@ void Progress::report(bool force) {
     const Clock::time_point now = Clock::now();
     if (!force && (st.running.empty() || now - st.last_report < std::chrono::seconds(3))) return;
     st.last_report = now;
-    text = "compiling:";
+    // Most of what is counted here comes from the pipeline library in milliseconds (no compile):
+    // said as such, so a line of "N of M" does not read as compiling (the user, 2026-12-02).
+    text = "pipelines being made:";
     double worst = 0;
     bool unknown = false;
     for (int k = 0; k < kKinds; ++k) {
@@ -313,7 +315,9 @@ void Progress::report(bool force) {
       if (t < 0) unknown = true;
       else worst += t;
       char one[160];
-      std::snprintf(one, sizeof one, " %s %zu of %zu (%zu new, %zu failed);", kind_name(static_cast<Kind>(k)), c.done, c.total, c.compiled, c.failed);
+      const size_t from_library = c.done > c.compiled + c.failed ? c.done - c.compiled - c.failed : 0;
+      std::snprintf(one, sizeof one, " %s %zu of %zu (%zu from the library, %zu compiled now, %zu failed);", kind_name(static_cast<Kind>(k)), c.done,
+                    c.total, from_library, c.compiled, c.failed);
       text += one;
     }
     text += " now: " + now_text(st.running, now, 2);

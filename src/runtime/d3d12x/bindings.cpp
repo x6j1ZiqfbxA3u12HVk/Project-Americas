@@ -102,6 +102,36 @@ constexpr const char* kPattern4kS[5] = {
     "z0z1z2z3y0y1x0x1y2x2y3x3",  // 16 bytes
 };
 
+// SW_4KB_S on a 3D texture: the thick SW_4K_S3 patterns (gfx10SwizzlePattern.h NIBBLE01 29-33,
+// NIBBLE2 131-135; the same with and without RB+), by element size; '-' bits are the byte within
+// the element. Blocks of 16x16x16 (1 byte) to 4x8x8 (16 bytes) elements (layout.cpp).
+constexpr const char* kPattern4kS3[5] = {
+    "x0x1z0y0z1y1x2z2y2x3z3y3",  // 1 byte
+    "--x0z0y0z1y1x1z2y2x2z3y3",  // 2 bytes
+    "----x0y0z0y1x1z1y2x2z2y3",  // 4 bytes
+    "------x0z0y0x1z1y1x2z2y2",  // 8 bytes
+    "--------z0y0x0z1y1x1z2y2",  // 16 bytes
+};
+
+// The byte offset of element (x, y, z) in a thick 3D mip `pitch` elements wide and `rows` high
+// (both whole blocks): blocks in x, then y, then z order.
+uint64_t offset_4k_s3(int log2_bytes, uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t rows) {
+  const char* pat = kPattern4kS3[log2_bytes];
+  uint32_t in_block = 0, xbits = 0, ybits = 0, zbits = 0;
+  for (int bit = 0; bit < 12; ++bit) {
+    const char axis = pat[2 * bit];
+    if (axis == '-') continue;
+    const uint32_t n = static_cast<uint32_t>(pat[2 * bit + 1] - '0');
+    const uint32_t v = axis == 'x' ? x : axis == 'y' ? y : z;
+    in_block |= ((v >> n) & 1u) << bit;
+    uint32_t& bits = axis == 'x' ? xbits : axis == 'y' ? ybits : zbits;
+    bits = std::max(bits, n + 1);
+  }
+  const uint32_t bw = 1u << xbits, bh = 1u << ybits, bd = 1u << zbits;
+  const uint64_t across = (pitch + bw - 1) / bw, down = (rows + bh - 1) / bh;
+  return (((uint64_t{z / bd} * down + y / bh) * across + x / bw) << 12) + in_block;
+}
+
 int element_log2(uint32_t bytes) {
   for (int k = 0; k < 5; ++k) {
     if (bytes == (1u << k)) return k;
@@ -778,6 +808,9 @@ struct Bindings {
     uint64_t address = 0;
     TextureLayout layout;
     if (!texture_from_descriptor(words, desc, address) || !texture_layout(desc, layout)) return false;
+    // A thick volume's mips in its tail are not laid out: the texture has the mips above it (reads
+    // of smaller mips clamp to the smallest made).
+    if (layout.thick && layout.mips < desc.MipLevels) desc.MipLevels = static_cast<UINT16>(layout.mips);
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = desc.Format;
     // A T# of a depth texture's depth plane (its memory's start, the plane's size): its colour
@@ -913,6 +946,23 @@ struct Bindings {
     for (UINT k = 0; k < u.subs; ++k) {
       const SubresourceLayout& s = t.layout.subresources[k];
       const uint64_t bytes = std::min<uint64_t>(row_bytes[k], s.row_pitch);
+      if (t.layout.thick && log2_bytes >= 0) {
+        // A thick 3D mip: its blocks, then each element from its place in its 3D block.
+        const uint64_t size = s.size;
+        tiled.resize(size);
+        read_gpu(t.address + s.offset, tiled.data(), size);
+        const uint32_t eb = t.layout.element_bytes, pitch = s.row_pitch / eb;
+        for (UINT z = 0; z < fp[k].Footprint.Depth && z < s.depth; ++z) {
+          for (UINT y = 0; y < rows[k] && y < s.rows; ++y) {
+            uint8_t* row = p + fp[k].Offset + (uint64_t{z} * rows[k] + y) * fp[k].Footprint.RowPitch;
+            for (uint32_t x = 0; x < s.width_elements && (x + 1) * eb <= row_bytes[k]; ++x) {
+              const uint64_t at = offset_4k_s3(log2_bytes, x, y, z, pitch, s.padded_rows);
+              if (at + eb <= size) std::memcpy(row + uint64_t{x} * eb, tiled.data() + at, eb);
+            }
+          }
+        }
+        continue;
+      }
       if (s.in_tail && fp[k].Footprint.Depth == 1) {
         // In the mip tail: the tail block, the mip from (tail_x, tail_y) of it (in the 4 KiB
         // standard order, or row by row in the block for the modes we keep linear).
@@ -1434,7 +1484,7 @@ struct Bindings {
       }
       Upload& up = uploads.emplace_back();
       const uint64_t staging_before = staging_end, cpu_before = cpu_end;
-      if (!begin_upload(tex, up, on_gpu && gpu_sees(tex.address, tex.size), &staging_end, &cpu_end)) {
+      if (!begin_upload(tex, up, on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size), &staging_end, &cpu_end)) {
         uploads.pop_back();
         continue;
       }
@@ -1834,11 +1884,14 @@ uint32_t image_format(uint32_t dxgi) {
 
 namespace {
 
-// The texture an RDNA 2 image descriptor (T#) describes: 2D, one slice, from its first mip.
+// The texture an RDNA 2 image descriptor (T#) describes, from its first mip: 2D of one slice, or 3D
+// in SW_4KB_S (a thick layout, layout.cpp; depth in dword 4 minus 1). The census of textures not
+// made (report_not_made) found the world reading four such volumes from title memory as zeros.
 bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uint64_t& address) {
   const uint32_t type = w[3] >> 28, base_level = (w[3] >> 12) & 15, last_level = (w[3] >> 16) & 15;
   const uint32_t image = (w[1] >> 20) & 0x1FF, mode = (w[3] >> 20) & 31, depth = w[4] & 0x1FFF;
-  if (type != 9 || base_level || depth) return false;  // 2D, whole chain, one slice: the rest later
+  const bool volume = type == 10 && mode == 5;
+  if ((type != 9 && !volume) || base_level || (depth && !volume)) return false;  // arrays, cubes, other volumes: later
   address = (uint64_t{w[0]} | (uint64_t{w[1] & 0xFF} << 32)) << 8;
   const uint32_t width = (((w[2] & 0x3FFF) << 2) | (w[1] >> 30)) + 1, height = ((w[2] >> 14) & 0xFFFF) + 1;
   // The DXGI format with this image format; channels swapped (z y x w) means B8G8R8A8.
@@ -1852,10 +1905,10 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
   if (swapped && format == DXGI_FORMAT_R8G8B8A8_UNORM) format = DXGI_FORMAT_B8G8R8A8_UNORM;
   if (swapped && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   desc = {};
-  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   desc.Width = width;
   desc.Height = height;
-  desc.DepthOrArraySize = 1;
+  desc.DepthOrArraySize = static_cast<UINT16>(volume ? depth + 1 : 1);
   desc.MipLevels = static_cast<UINT16>(last_level + 1);
   desc.Format = format;
   desc.SampleDesc.Count = 1;
@@ -2350,11 +2403,12 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   t.size = layout.size;
   t.layout = layout;
   t.desc = resource;
+  const bool volume = resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
   D3D12_RESOURCE_DESC hd{};
-  hd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  hd.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   hd.Width = width;
   hd.Height = height;
-  hd.DepthOrArraySize = 1;
+  hd.DepthOrArraySize = volume ? resource.DepthOrArraySize : 1;
   hd.MipLevels = static_cast<UINT16>(mips);
   hd.Format = static_cast<DXGI_FORMAT>(host_format(resource.Format));
   hd.SampleDesc.Count = 1;
@@ -2374,6 +2428,16 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (!host_view_desc(b->device.Get(), resource.Format, v, mips, image_flags)) {
     release_view_slot(index);
     return;
+  }
+  if (volume) {
+    // The shaders read a 3D T# through a 3D view (translate.cpp's image helpers).
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    v.Texture3D = {0, mips, 0.0f};
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      logf("gpu: a 3D texture from title memory: %ux%ux%u, %u mips, format %u, at 0x%s (thick, %ux%ux%u blocks)", width, height,
+           resource.DepthOrArraySize, mips, format, hex(address).c_str(), layout.block_width, layout.block_height, layout.block_depth);
+    }
   }
   b->device->CreateShaderResourceView(t.resource.Get(), &v, slot);
   shader::ImageBinding ib;

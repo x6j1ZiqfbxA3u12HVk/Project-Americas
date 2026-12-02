@@ -11,7 +11,10 @@ param(
   [int]$MemoryMiB = 32768,                      # the commit cap (the PC's commit limit is 64 GiB)
   [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too)
   [switch]$Menus,                               # no menu script: the game waits in its menus
-  [switch]$NoDred                               # DRED off (it is on by default: a lost device names its work)
+  [switch]$NoDred,                              # DRED off (it is on by default: a lost device names its work)
+  [string]$StopWhen = '',                       # end the run once its log has this many lines matching (regex) ...
+  [int]$StopCount = 1,                          # ... (scripts\stop-run-when.ps1)
+  [int]$StopAtStorage = 130000                  # or once this many storage requests were made (the world is in by then; 0: off)
 )
 $ErrorActionPreference = 'Stop'
 # One game run at a time; a compile (americas --compile, scripts\prebuild.ps1) may run beside it
@@ -52,4 +55,11 @@ Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
 # A classic console window (conhost), not a Windows Terminal tab: two runs' tabs stopped reading the
 # game's output and hung (the game's logging no longer waits for the console, but the tab was dead).
 Start-Process -FilePath conhost.exe -ArgumentList "cmd.exe /c `"$cmd`"" -WorkingDirectory $root
-"started $stamp '$safe' ($Minutes min, $MemoryMiB MiB, switches: $($Set -join ',')); log kept as $keep when it ends"
+# Runs end as soon as they have answered (HANDOFF rule 6): at -StopWhen's lines, or at
+# -StopAtStorage storage requests (the user, 2026-12-02: ~130,000 is well into the world).
+if ($StopWhen -or $StopAtStorage -gt 0) {
+  $watch = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\stop-run-when.ps1`"", '-Count', $StopCount, '-Storage', $StopAtStorage)
+  if ($StopWhen) { $watch += @('-Pattern', "`"$StopWhen`"") }
+  Start-Process -FilePath powershell.exe -ArgumentList $watch -WindowStyle Hidden
+}
+"started $stamp '$safe' ($Minutes min, $MemoryMiB MiB, switches: $($Set -join ',')); ends at: $(if ($StopWhen) { "$StopCount x '$StopWhen' or " })$(if ($StopAtStorage) { "$StopAtStorage storage requests or " })$Minutes min; log kept as $keep when it ends"

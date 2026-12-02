@@ -83,7 +83,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 |---|---|
 | Build | `. .\scripts\env.ps1; cmake --build --preset release` (PowerShell; first time: `cmake --preset release`) |
 | Tests | `cmd /c "C:\Project Americas\build\release\bin\am_tests.exe 2>nul"` (all must pass; `am_tests.exe <name fragment>` runs some). `ctest --preset release` also runs the fixture loader |
-| Game run | `powershell -NoProfile -File scripts\run-game.ps1 -Name <what it tests> [-Minutes 15] [-MemoryMiB 32768] [-Set AMERICAS_X=1,AMERICAS_Y=2] [-Menus]` |
+| Game run | `powershell -NoProfile -File scripts\run-game.ps1 -Name <what it tests> [-Minutes 15] [-MemoryMiB 32768] [-Set AMERICAS_X=1,AMERICAS_Y=2] [-Menus] [-StopWhen <regex> [-StopCount N]] [-StopAtStorage 130000]`: **ends itself** at N log lines matching the regex, or at that many storage requests (default 130,000: well into the world, the user's limit), whichever comes first (`scripts\stop-run-when.ps1`). Always pass `-StopWhen` with the line the run is for |
 | Stop a run | `Stop-Process -Name americas` (its log is kept anyway) |
 | Shader service | `powershell -NoProfile -File scripts\shader-service.ps1` (start) / `-Stop` / `-Status` |
 | Compile everything | `powershell -NoProfile -File scripts\prebuild.ps1` (`americas --compile`: shaders, compute, graphics and mesh pipelines in one program, live view; `-What all`: every program) |
@@ -123,6 +123,10 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_BVH_BUILDER=1` | runs the console's ray-tracing structure builder (off: it hangs the GPU) |
 | `AMERICAS_LIST_WAIT_MS`, `AMERICAS_WAIT_FORCE=0` | list-wait let-go time; the present's forced run of held work off |
 | `AMERICAS_OUTPUT_SIZE=WxH` | the window's swap chain size (default 1280x720; the game still renders 4K) |
+| `AMERICAS_TRACE_WAITS=<ms>` | the title's kernel waits over that long, who released them and what that thread waited for before (`wait:`) |
+| `AMERICAS_WATCH_LUX=1` | the light-scale factor program's output, constants and input |
+| `AMERICAS_WATCH_PIXEL=<text>` | for draws whose pipeline description holds the text (a program's two marker words, e.g. `03ff2773239608fd` for the light PS `ecfa80d5…`): the PS user SGPRs and, per 32-bit table among them, each V# and its buffer's first floats |
+| `AMERICAS_PIPELINE_WAIT_MS` | how long a draw waits for its pipeline being made (default 3000; 0: skipped at once, as before) |
 
 Others exist (`grep -rhoE "\"AMERICAS_[A-Z0-9_]+\"" src`); each is commented where it is read.
 
@@ -159,9 +163,28 @@ never run its executables; name the page you used.
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-02 ~04:45. Nothing runs (the shader service stopped). All code is committed and
+*As of 2026-12-02 ~05:40. Nothing runs (the shader service stopped). All code is committed and
 built (release); tests pass (143). Runs this session: 1202-0416 (wait-chain), 0426
-(live-hash-unlocked), 0435 (lux-factor-page).*
+(live-hash-unlocked), 0435 (lux-factor-page), 0446, 0459, 0514, 0527 (lighting probes).*
+
+### Runs: few and short (user, 2026-12-02, angry: "the majority of time")
+Every run ends itself (`-StopWhen` / `-StopAtStorage 130000`, section 2). The menus and loading
+take ~5 min of each run: **the next tool to build is a frame capture and offline replay** (one
+world frame's GPU work saved once, replayed in seconds for each lighting experiment; the
+references have one: `ref\jaxe-main\docs\replay.md`, victory `docs\replay.md`; read them, own code).
+Run 1202-0514 crashed at 9 min: the game's fixed pool at 0x148fe1078 full (assert at
+game+0x1fa88e4, then a null read at game+0x5290e15); not seen before. Probably something the game
+frees once the GPU is past it, piling up at ~1 fps; not looked into.
+
+### Pipelines made while the game runs (user: "should have been compiled beforehand")
+* The in-game line said "compiling: compute pipelines 1013 of 1014 (0 new)": those came from the
+  pipeline library (no compile). It now reads "pipelines being made: ... (N from the library, K
+  compiled now, F failed)" (core/progress.cpp).
+* Variants not in the library (new state combinations: 2 mesh pipelines in run 0527) are compiled
+  then; their draws were skipped meanwhile ("mesh draws skipped ... being made"). Now a draw waits
+  for its queued pipeline up to `AMERICAS_PIPELINE_WAIT_MS` (3000 ms; pipeline.cpp host_pipeline,
+  `made_signal`), logged "a draw waited N ms for its pipeline". Not tested in a run yet. Compiled
+  variants are kept in the library, so the next run loads them.
 
 ### Where the game is
 Boots, menus by script, world loads and runs without losing the GPU. The world shows, very dark
@@ -234,12 +257,23 @@ SHAPE mixer or WASAPI output yet (PLAN.md 5.8, milestone M5): every voice is sil
    but we never made** (run 1202-0459, bindings.cpp `report_not_made`, every 5 s): no arrays or
    cubes; **four 3D volumes from title memory**: 33x33x33 R16G16B16A16_FLOAT at 0xbc5799000
    (read ~1,000 times / 5 s: a sky/cloud table or the colour-grading volume), 32^3 R8 (6 mips),
-   32^3 R10G10B10A2, 128^3 BC5 (8 mips); all mode 5 (4 KiB S). texture_from_descriptor makes 2D
-   only. **To make them:** 3D textures in S and D modes are *thick* (3D blocks over several depth
-   slices; victory `crates\victory-formats\src\texture.rs`, `thick`, BLOCK_256_3D/BLOCK_1K_3D,
-   from addrlib's GFX10 equations): our layout.cpp is thin only. Add the thick layout and detile,
-   then type 10 in texture_from_descriptor with a Texture3D view. Also the 2D BC1/BC7 T#s missed
-   once or twice each (streaming). The upstream translator fixes victory lists
+   32^3 R10G10B10A2, 128^3 BC5 (8 mips); all mode 5 (4 KiB S). **Done (run 1202-0514):** 3D
+   textures in SW_4KB_S from title memory are made, laid out thick as addrlib's SW_4K_S3
+   (`tools\downloads\addrlib-gfx10`: gfx10addrlib.cpp uses S3 for a 3D SW_4KB_S; the patterns
+   NIBBLE01 29-33 / NIBBLE2 131-135; layout.cpp `texture_layout_thick`, bindings.cpp
+   `offset_4k_s3`, CPU upload path); mips in the thick mip tail are left out (reads clamp to the
+   smallest made). The census then shows no 3D misses. **The picture did not change** (HDR light
+   mean 0.0002-0.0005): not the cause. Still missed: ~30 2D BC1/BC7 T#s once or twice each.
+   **The light PS's inputs (run 1202-0527, `AMERICAS_WATCH_PIXEL=03ff2773239608fd`):** two 32-bit
+   tables (user s8, and s9 which the program moves to s10 and zeroes s9). Table s8 holds V#s of
+   structured buffers: +288 130 lights x 324 bytes (colours like 0.149 0.304 0.420, 0.369 0.528
+   0.633), +256 1 x 20 (0.05, 8465.65: near and far), +32 64 x 64 (0.02 0.012 0.007 0.25 ...),
+   +160 895,654 x 48 (unit vectors), +96 and +192 NaNs (memory not written yet or not floats).
+   Table s9 was not dumped (its read failed): **next, the V# at s9+128 (the program's constant
+   buffer, `s_load_dwordx4 s[80:83]` from s[10:11]+128) and its floats**: the sun's colour and
+   intensity should be there. Check the probe reads 256 bytes there.
+   **The world's colourless picture (user):** surfaces show no colour because no light reaches
+   them; what shows is the grey-blue fog/sky (output mean 0.14 0.14 0.155) and black silhouettes. The upstream translator fixes victory lists
    (`docs\upstream-sync-analysis.md`: v_med3 with -0 and denormals, cube-face coordinates and
    v_mul_legacy_f32 flushing denormals, 64-bit compares on AMD, a loop to a no-output end is not a
    discard) are worth checking against ours, though none explains a uniform 1000x.
