@@ -15,6 +15,11 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   ident3d [which]       3D samples (all, or e.g. 3) return their coordinate (a grading table left out)
   probe3d <k> [z]       3D sample k reads its table at the pixel's screen position, depth z (0.5),
                         and the first output shows that: a slice of the table
+  spinprobe [limit]     compute, dispatcher form: the runaway guard at <limit> passes (65536),
+                        stops counted in debug slot 0, their blocks (pc) in slots 1-32
+  current               today's translation unchanged (a translator change, tried before a recompile)
+  plainzero             the legacy multiply's older zero test (x == 0.0f) instead of today's
+                        (exponent bits); compute programs too (cs_6_6)
   restore               the original back in the cache
 
 Variants live in C:\\Project Americas\\logs\\lab\\variants\\<marker>\\ (the original: original.dxil).
@@ -155,6 +160,31 @@ def main():
         src, n = pat.subn(r"am_fz(\1)", src)
         src = src.replace("void am_body(", "bool am_fz(float f) { return (asuint(f) & 0x7F800000u) == 0u; }\nvoid am_body(", 1)
         print("compares with zero made denormal-aware:", n)
+    elif how == "spinprobe":
+        # A dispatcher-form program's runaway guard lowered to <limit> passes a thread (default
+        # 65536), so a thread that spins stops long before the driver's 2 s timeout, and each stop
+        # is counted in AMERICAS_DEBUG_BUFFER slot 0 with the block it was in (its pc) in slots
+        # 1-32 (the 32 latest, by stop count): lab `debug` shows them.
+        limit = args[0] if args else "65536"
+        guard = "if (++am_spins > AM_DISPATCH_LIMIT) return;"
+        if src.count(guard) != 1:
+            sys.exit("not a dispatcher-form program (no single runaway guard)")
+        src = src.replace(guard, "if (++am_spins > %su) { uint64_t am_db = am_u64(0u, 0xFFu); uint am_k = am_atomic(2u, am_db, 1u, 0u); "
+                                 "am_store(am_db + uint64_t(4u * (1u + (am_k & 31u))), pc); return; }" % limit)
+        # Slot 40: the threads that started (so a quiet slot 0 means the program ran and no thread spun).
+        src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(0u, 0xFFu) + 160u, 1u, 0u);", 1)
+    elif how == "current":
+        # Today's translation as it is (a translator change tried in the lab before a recompile):
+        # translated again with the am-shaders build there is now.
+        os.remove(hlsl)
+        subprocess.run([TOOL, "translate", marker, "--raw", work], check=True)
+        src = open(hlsl).read()
+    elif how == "plainzero":
+        # The legacy multiply's older zero test (`x == 0.0f`: a denormal is not zero), today's form
+        # (the exponent bits) undone: whether a program's change of form changes what it does.
+        pat = re.compile(r"\(asuint\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\) & 0x7F800000u\) == 0u")
+        src, n = pat.subn(r"\1 == 0.0f", src)
+        print("legacy multiply zero tests made plain:", n)
     elif how == "clamp":
         if src.count(OUT0) != 1:
             sys.exit("its first output is not written in the expected form")
@@ -166,7 +196,9 @@ def main():
     name = "-".join([how] + args).replace(",", "_")
     out = os.path.join(work, name + ".hlsl")
     open(out, "w").write(src)
-    subprocess.run([dxc(), "-E", "main", "-T", "ps_6_6", "-HV", "2021", "-O3", "-Wno-parentheses-equality",
+    # A compute program (numthreads) compiles as one; pixel programs as before.
+    profile = "cs_6_6" if "[numthreads(" in src else "ps_6_6"
+    subprocess.run([dxc(), "-E", "main", "-T", profile, "-HV", "2021", "-O3", "-Wno-parentheses-equality",
                     "-Fo", out[:-5] + ".dxil", out], check=True)
     shutil.copyfile(out[:-5] + ".dxil", cached)
     print("installed", name, "for", marker, "- now: lab.ps1 \"reload %s\" frame frame \"shot %s\"" % (marker[:8], name))

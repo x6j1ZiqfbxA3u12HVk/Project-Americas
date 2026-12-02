@@ -310,6 +310,9 @@ struct Texture {
   bool watched = false;
   std::vector<std::pair<uint64_t, uint64_t>> watch_ranges;
   uint32_t view = 0;  // its view slot (the table's srv index)
+  // The frame (Bindings::frames) it was last made, named again by a T# (a view of it, a miss) or
+  // written: the budget drops the least recently used first (drop_least_used).
+  uint64_t last_use = 0;
 };
 
 // A quick checksum of title memory (0 when it cannot be read). Not every write to a texture's
@@ -1603,6 +1606,7 @@ struct Bindings {
         if (it->first >= w.end + largest) break;
         if (t.address < w.end && w.address < t.address + t.size) {
           t.mark_range(w.address, w.end);
+          t.last_use = frames;
           t.why = w.live ? kWhyGpuWrite : kWhyCopy;
           if (w.live) t.quiet = 0;
         }
@@ -1999,6 +2003,37 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
 namespace {
 
 // Under the bindings' lock: the table entry for `words`, with its host texture (or `host`'s own).
+// Drops the least recently used textures (Texture::last_use; the oldest made first among equals)
+// until `bytes` are freed, never one used this frame. Their memory is freed once the GPU is past
+// them (reclaim); a shader that still uses one asks for it again. The count dropped.
+size_t drop_least_used(Bindings* b, uint64_t bytes) {
+  std::vector<size_t> order(b->textures.size());
+  for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+  std::stable_sort(order.begin(), order.end(), [b](size_t x, size_t y) { return b->textures[x].last_use < b->textures[y].last_use; });
+  std::vector<bool> gone(b->textures.size(), false);
+  uint64_t freed = 0;
+  size_t drop = 0;
+  for (const size_t k : order) {
+    if (freed >= bytes) break;
+    Texture& old = b->textures[k];
+    if (old.last_use >= b->frames) break;  // the rest are in use now
+    const uint32_t view_index = old.view;
+    std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, old.size});
+    freed += old.size;
+    gone[k] = true;
+    ++drop;
+  }
+  if (drop) {
+    ++g_drop_epoch;
+    size_t k = 0;
+    std::erase_if(b->textures, [&](const Texture&) { return gone[k++]; });
+    b->budget_drops += drop;
+    b->table_dirty = true;
+  }
+  return drop;
+}
+
 void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
                  const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout) {
   const uint32_t format = view.Format ? view.Format : resource.Format;
@@ -2033,7 +2068,16 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   const bool writable = host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   for (auto it = b->images.begin(); it != b->images.end(); ++it) {
     if (!std::equal(it->words, it->words + 8, words)) continue;
-    if (!writable || (it->flags & shader::kImageHasUav)) return;
+    if (!writable || (it->flags & shader::kImageHasUav)) {
+      // Named again (a view made of it, or a miss): in use.
+      for (Texture& t : b->textures) {
+        if (t.view == it->srv) {
+          t.last_use = b->frames;
+          break;
+        }
+      }
+      return;
+    }
     b->images.erase(it);  // its views stay allocated (rare)
     b->table_dirty = true;
     break;
@@ -2316,38 +2360,23 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         if (e.resource) leaving += e.bytes;
       }
       const uint64_t over = local.CurrentUsage + layout.size - local.Budget;
-      size_t drop = 0;
-      uint64_t freed = 0;
-      while (leaving + freed < over && drop < b->textures.size()) freed += b->textures[drop++].size;
-      for (size_t k = 0; k < drop; ++k) {
-        Texture& old = b->textures[k];
-        const uint32_t view_index = old.view;
-        std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, old.size});
-      }
-      if (drop) {
-        ++g_drop_epoch;
-        b->textures.erase(b->textures.begin(), b->textures.begin() + static_cast<std::ptrdiff_t>(drop));
-        b->budget_drops += drop;
-        b->table_dirty = true;
-      }
+      const size_t drop = leaving < over ? drop_least_used(b, over - leaving) : 0;
       const uint64_t n = ++b->budget_refusals;
       if (n <= 8 || n % 1000 == 0) {
-        logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu oldest dropped, %s on its way out",
+        logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu least recently used dropped, %s on its way out",
              format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
              static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
       }
       return;
     }
   }
-  // A budget for our copies of the title's textures: they are a second copy of title memory,
-  // and on a 16 GB PC the title's own pages and unbounded copies did not fit (video memory
-  // counts toward the process's commit). The textures' own bytes are what is budgeted: a quarter
-  // of the GPU's local budget (AMERICAS_TEXTURE_BUDGET_MB another), or, at most once a second,
-  // when the GPU's local memory is 95 % used. Then the oldest tenth of the textures is dropped
-  // (as below); a shader that still uses one asks for it again. (Budgeting all the GPU's memory
-  // at 60 %, title memory and targets alone were over it in the world: the textures in use were
-  // dropped and made again without end, 100,000 of them in a few minutes.)
+  // Room ahead of the card's budget: with the GPU's local memory past 95 % of DXGI's budget (other
+  // allocations, the targets and the lazy copies, come without this check), at most once a
+  // second, the least recently used textures go until it is back under (drop_least_used).
+  // AMERICAS_TEXTURE_BUDGET_MB (a setting, none by default): our textures' bytes kept under it.
+  // (Before 2026-12-02: a quarter of the budget for textures by default, and the oldest tenth of
+  // them dropped each time: 7,152 drops of textures in use by run 1202-1010's world, each made
+  // and uploaded again; research\vram-and-amd-features.md item 3, HANDOFF rule 4.)
   if (++b->made_since_check >= 32) {
     b->made_since_check = 0;
     present::HostGpu* gpu = present::host_gpu();
@@ -2357,35 +2386,30 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       char text[16] = {};
       return GetEnvironmentVariableA("AMERICAS_TEXTURE_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) << 20 : 0ull;
     }();
-    static uint64_t last_full_drop = 0;
-    uint64_t texture_bytes = 0;
-    for (const Texture& t : b->textures) texture_bytes += t.size;
+    static uint64_t last_drop = 0;
     const uint64_t now = GetTickCount64();
-    bool over = false;
-    if (gpu && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
-      const uint64_t cap = asked ? asked : local.Budget / 4;
-      over = texture_bytes > cap;
-      if (!over && local.CurrentUsage > local.Budget / 20 * 19 && now - last_full_drop >= 1000) {
-        over = true;
-        last_full_drop = now;
-      }
+    uint64_t need = 0;
+    if (asked) {
+      uint64_t texture_bytes = 0;
+      for (const Texture& t : b->textures) texture_bytes += t.size;
+      if (texture_bytes > asked) need = texture_bytes - asked;
     }
-    if (over && b->textures.size() > 64) {
-      const size_t drop = b->textures.size() / 10;
-      for (size_t k = 0; k < drop; ++k) {
-        Texture& old = b->textures[k];
-        const uint32_t view_index = old.view;
-        std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-        b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, old.size});
+    if (gpu && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+        local.CurrentUsage > local.Budget / 20 * 19 && now - last_drop >= 1000) {
+      uint64_t leaving = 0;
+      for (const auto& e : b->evicted) {
+        if (e.resource) leaving += e.bytes;
       }
-      ++g_drop_epoch;
-      b->textures.erase(b->textures.begin(), b->textures.begin() + static_cast<std::ptrdiff_t>(drop));
-      b->budget_drops += drop;
-      b->table_dirty = true;
+      const uint64_t over = local.CurrentUsage - local.Budget / 20 * 19;
+      if (over > leaving) need = std::max(need, over - leaving);
+      last_drop = now;
+    }
+    if (need) {
+      const size_t drop = drop_least_used(b, need);
       static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-        logf("bindings: video memory %s of %s: the oldest %zu textures dropped", format_bytes(local.CurrentUsage).c_str(),
-             format_bytes(local.Budget).c_str(), drop);
+      if (drop && told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        logf("bindings: video memory %s of %s: %zu least recently used textures dropped (%s needed)", format_bytes(local.CurrentUsage).c_str(),
+             format_bytes(local.Budget).c_str(), drop, format_bytes(need).c_str());
       }
     }
   }
@@ -2465,6 +2489,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   ib.flags = image_flags;
   b->images.push_back(ib);
   t.view = index;
+  t.last_use = b->frames;
   b->textures.push_back(std::move(t));
   b->table_dirty = true;
   static std::atomic<int> logged{0};

@@ -137,6 +137,8 @@ struct Ctx {
   // 3,281 loads of one V# that is written 7 times).
   std::set<uint32_t> typed_vs;
   bool uses_movrel = false;  // v_movrel*: am_nv bounds the indexed VGPRs
+  bool code_data = false;    // the program reads its own code as data (code_table)
+  uint32_t code_first = 0;   // and the dword its instructions end at: the table's start
   // Descriptor lookups still valid in this block, by first SGPR (T#s, S#s), and every one made.
   std::set<uint32_t> live_images, live_samplers, image_vars, sampler_vars;
   // Forgets the lookups whose registers [lo, hi] may have changed.
@@ -1698,9 +1700,11 @@ const std::unordered_map<std::string, Handler>& table() {
       c.line(c.sdst(c.f(Field::SDST)) + " = 0u;");
       return true;
     };
-    // Program counters: our code starts at address 0.
+    // Program counters: our code starts at address 0; in a program that reads its own code as
+    // data, tagged so its loads read the code (code_table).
     t["s_getpc_b64"] = [](Ctx& c) {
-      c.set_s64(c.f(Field::SDST), "uint64_t(" + num(uint64_t{c.next} * 4) + ")");
+      const std::string at = "uint64_t(" + num(uint64_t{c.next} * 4) + ")";
+      c.set_s64(c.f(Field::SDST), c.code_data ? "(uint64_t(AM_CODE_HI) << 32 | " + at + ")" : at);
       return true;
     };
     for (const char* name : {"s_waitcnt", "s_nop", "s_inst_prefetch", "s_setprio", "s_waitcnt_vscnt", "s_waitcnt_lgkmcnt",
@@ -1908,13 +1912,15 @@ const std::unordered_map<std::string, Handler>& table() {
                                    " + uint64_t(int64_t(" + std::to_string(imm) + "))" +
                                    (so == 125 ? std::string() : " + uint64_t(" + c.src(so) + ")");
           c.line("{ uint64_t p = " + addr + ";");
+          // A program reading its own code (code_table): its address loads may read the code.
+          const std::string k = c.code_data && !buffer ? "_c" : "";
           if (n == 1) {
-            c.line("  " + c.sdst(d) + " = am_sload(p);");
+            c.line("  " + c.sdst(d) + " = am_sload" + k + "(p);");
           } else if (n == 2) {
-            c.line("  uint2 q = am_sload2(p); " + c.sdst(d) + " = q.x; " + c.sdst(d + 1) + " = q.y;");
+            c.line("  uint2 q = am_sload2" + k + "(p); " + c.sdst(d) + " = q.x; " + c.sdst(d + 1) + " = q.y;");
           } else {
             for (int g = 0; g < n; g += 4) {
-              c.line("  { uint4 q = am_sload4(p + " + num(4 * g) + "); " + c.sdst(d + g) + " = q.x; " + c.sdst(d + g + 1) + " = q.y; " +
+              c.line("  { uint4 q = am_sload4" + k + "(p + " + num(4 * g) + "); " + c.sdst(d + g) + " = q.x; " + c.sdst(d + g + 1) + " = q.y; " +
                      c.sdst(d + g + 2) + " = q.z; " + c.sdst(d + g + 3) + " = q.w; }");
             }
           }
@@ -2015,7 +2021,7 @@ const std::unordered_map<std::string, Handler>& table() {
           } else {
             static const char* const kLoad[] = {"am_load", "am_load2", "am_load3", "am_load4"};
             static const char* const kType[] = {"uint", "uint2", "uint3", "uint4"};
-            c.line("  " + std::string(kType[n - 1]) + " q = " + kLoad[n - 1] + "(p);");
+            c.line("  " + std::string(kType[n - 1]) + " q = " + kLoad[n - 1] + (c.code_data ? "_c" : "") + "(p);");
             std::vector<std::pair<uint32_t, std::string>> w;
             for (int k = 0; k < n; ++k) w.emplace_back(vd + k, n > 1 ? "q[" + num(k) + "]" : std::string("q"));
             c.vwrites(w);
@@ -2081,7 +2087,7 @@ const std::unordered_map<std::string, Handler>& table() {
           if (g.store) {
             c.line("  am_store_masked(p & ~uint64_t(3), (v[" + num(vd) + "] & " + g.expr + ") << sh, " + g.expr + " << sh);");
           } else {
-            c.line("  uint x = am_load(p & ~uint64_t(3)) >> sh; v[" + num(vd) + "] = " + g.expr + ";");
+            c.line("  uint x = am_load" + std::string(c.code_data ? "_c" : "") + "(p & ~uint64_t(3)) >> sh; v[" + num(vd) + "] = " + g.expr + ";");
           }
           c.line("}");
           return true;
@@ -3287,6 +3293,85 @@ std::string format_table() {
   return out + "};\n";
 }
 
+// A program that reads its own code as data (Ctx::code_data): `s_getpc_b64 sX; s_add_u32 sX,
+// sX, k; ...` then a global or scalar load from sX (the console compiler appends constant
+// tables, e.g. a tone curve's segment coefficients, after the instructions). On the console the
+// program counter is the code's GPU address; ours is the offset in the code, tagged in its high
+// dword with AM_CODE_HI (no title address has those bits), and every memory load of such a
+// program reads the code's dwords (am_code, the whole program) where the address is tagged.
+// Without this the colour-grading builder 90d680d5 read title memory near address 0 for its
+// curve, and every texel of its 64x64x64 table came out the same grey. Not branches: selects
+// (the window lookup of a tagged address reads the null view). The reference does the same in
+// its own way (RAZDA4A-XEN stage38, victory-shader emit/lower.rs `code_dword`: the dwords from
+// the table's first byte on as a constant array).
+constexpr uint32_t kCodeHi = 0xC0DE0000u;
+
+// The table is the code's dwords from `first` (where the instructions end) on: a few dozen dwords
+// for the grading builder. The whole program as the table (3,248 dwords there), and every load
+// of the program checking it, made AMD's compiler run out of memory on the changed programs.
+// Only the program's global and scalar address loads read it (_c helpers); buffer loads never.
+std::string code_table(std::span<const uint32_t> code, uint32_t first) {
+  first = std::min<uint32_t>(first, static_cast<uint32_t>(code.size()));
+  const size_t n = std::max<size_t>(code.size() - first, 1);
+  std::string out = "#define AM_CODE_HI " + hex32(kCodeHi) + "\nstatic const uint am_code[" + num(static_cast<uint32_t>(n)) + "] = {";
+  for (size_t i = 0; i < n; ++i) {
+    if (i) out += i % 16 ? ", " : ",\n  ";
+    out += hex32(first + i < code.size() ? code[first + i] : 0u);
+  }
+  out += "};\n";
+  // An address below the table (into the instructions) reads its first dword.
+  out += "uint am_codew(uint64_t a) { return am_code[uint(clamp(int(uint(a) >> 2) - " + num(first) + ", 0, " +
+         num(static_cast<uint32_t>(n - 1)) + "))]; }\n";
+  out += R"(bool am_incode(uint64_t a) { return uint(a >> 32) == AM_CODE_HI; }
+uint am_load_c(uint64_t a) { uint x = am_load(a); return select(am_incode(a), am_codew(a), x); }
+uint2 am_load2_c(uint64_t a) {
+  uint2 x = am_load2(a); bool k = am_incode(a);
+  return uint2(select(k, am_codew(a), x.x), select(k, am_codew(a + 4), x.y));
+}
+uint3 am_load3_c(uint64_t a) {
+  uint3 x = am_load3(a); bool k = am_incode(a);
+  return uint3(select(k, am_codew(a), x.x), select(k, am_codew(a + 4), x.y), select(k, am_codew(a + 8), x.z));
+}
+uint4 am_load4_c(uint64_t a) {
+  uint4 x = am_load4(a); bool k = am_incode(a);
+  return uint4(select(k, am_codew(a), x.x), select(k, am_codew(a + 4), x.y), select(k, am_codew(a + 8), x.z), select(k, am_codew(a + 12), x.w));
+}
+uint am_sload_c(uint64_t a) { uint x = am_sload(a); return select(am_incode(a), am_codew(a), x); }
+uint2 am_sload2_c(uint64_t a) {
+  uint2 x = am_sload2(a); bool k = am_incode(a);
+  return uint2(select(k, am_codew(a), x.x), select(k, am_codew(a + 4), x.y));
+}
+uint4 am_sload4_c(uint64_t a) {
+  uint4 x = am_sload4(a); bool k = am_incode(a);
+  return uint4(select(k, am_codew(a), x.x), select(k, am_codew(a + 4), x.y), select(k, am_codew(a + 8), x.z), select(k, am_codew(a + 12), x.w));
+}
+)";
+  return out;
+}
+
+// Whether the program reads its own code as data: an s_getpc_b64 whose register no s_setpc_b64
+// in the next four instructions jumps through (a far jump's, which the scan resolves). Its
+// vector and scalar loads may read the table (the grading builder: v_add_co_u32 into a global
+// load's address; the filter 786280d5: scalar adds and scalar loads of pixel offsets -2..2).
+// (The GPU hang at the filter, first blamed on its table, was a barrier its dispatcher form split:
+// dispatch, runs 1202-1010 to 1118.)
+bool reads_own_code(std::span<const uint32_t> code, const rd::ProgramScan& scan) {
+  for (size_t k = 0; k < scan.starts.size(); ++k) {
+    rd::Instruction get;
+    if (rd::decode(code, scan.starts[k], get) != rd::DecodeStatus::Ok || !get.info) continue;
+    if (std::string_view(get.info->name) != "s_getpc_b64") continue;
+    const uint32_t d = get.field(Field::SDST);
+    bool jump = false;
+    for (size_t j = k + 1; j < scan.starts.size() && j <= k + 4 && !jump; ++j) {
+      rd::Instruction x;
+      if (rd::decode(code, scan.starts[j], x) != rd::DecodeStatus::Ok || !x.info) break;
+      jump = std::string_view(x.info->name) == "s_setpc_b64" && x.field(Field::SSRC0) == d;
+    }
+    if (!jump) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 
@@ -3298,6 +3383,10 @@ struct CfgBlock {
   std::string code;
   enum End : uint8_t { Fall, Jump, Cond, Stop } end = Fall;
   std::string cond;    // Cond: the branch is taken when this holds
+  // And the same decided for the wave, as the console does where the test is of a lane mask (a
+  // zero test when it holds in every lane, a non-zero one in any): the dispatcher form takes it
+  // in a program with a barrier (dispatch).
+  std::string wave_cond;
   uint32_t target = 0; // Jump, Cond: the branch's target (dword)
   uint32_t next = 0;   // Fall, Cond: the dword after the block
 };
@@ -3727,7 +3816,15 @@ std::string gotos(const std::vector<CfgBlock>& blocks) {
   return body;
 }
 
-std::string dispatch(const std::vector<CfgBlock>& blocks) {
+// `barrier`: the program has s_barrier. Each thread runs its own pc here, and a branch on a lane
+// mask taken per lane splits a wave: its threads then reach the barrier on different passes, the
+// wave arrives there more than once and the group waits forever (compute 786280d5, a filter that
+// fills an LDS tile in a loop of lane-mask tests, then a barrier: it hung the GPU at the world's
+// first frame once the light passes fed it real data, runs 1202-1010 to 1111). The console
+// branches on the wave (a loop goes on while any lane needs it; the others idle with EXEC off),
+// so with a barrier the branches take the wave's test (CfgBlock::wave_cond) and the wave keeps
+// together. Programs without one are unchanged.
+std::string dispatch(const std::vector<CfgBlock>& blocks, bool barrier) {
   std::string body;
   for (const CfgBlock& b : blocks) {
     body += "    case " + num(b.start) + "u:\n" + b.code;
@@ -3735,7 +3832,7 @@ std::string dispatch(const std::vector<CfgBlock>& blocks) {
       case CfgBlock::Fall: body += "      pc = " + num(b.next) + "u; break;\n"; break;
       case CfgBlock::Jump: body += "      pc = " + num(b.target) + "u; break;\n"; break;
       case CfgBlock::Cond:
-        body += "      if (" + b.cond + ") { pc = " + num(b.target) + "u; break; }\n";
+        body += "      if (" + (barrier && !b.wave_cond.empty() ? b.wave_cond : b.cond) + ") { pc = " + num(b.target) + "u; break; }\n";
         body += "      pc = " + num(b.next) + "u; break;\n";
         break;
       case CfgBlock::Stop: break;
@@ -4291,6 +4388,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   h += kHelpers;
   h += "#define AM_NULL_VIEW " + num(kNullMemoryView) + "u\n";
   h += binding == Binding::Runtime ? kRuntimeBinding : kTestBinding;
+  if (c.code_data) h += code_table(in.code, c.code_first);
   h += format_table();
   h += kBufferHelpers;
   if (c.uses_typed) h += std::string(binding == Binding::Runtime ? kTypedRuntime : kTypedTest) + kTypedHelpers;
@@ -4977,6 +5075,11 @@ Translation translate(const TranslateInput& in, Binding binding) {
   }
   Ctx c;
   c.input = &in;
+  c.code_data = reads_own_code(in.code, scan);
+  for (const uint32_t at : scan.starts) {
+    rd::Instruction insn;
+    if (rd::decode(in.code, at, insn) == rd::DecodeStatus::Ok) c.code_first = std::max<uint32_t>(c.code_first, at + insn.dwords);
+  }
   if (mesh) {
     // The output components the program's exports write (Ctx::mesh_written).
     c.mesh_written.assign(in.outputs.size(), 0);
@@ -5188,15 +5291,18 @@ Translation translate(const TranslateInput& in, Binding binding) {
       // 568 predecessors) in tens of GB. A test of a number (SCC from a scalar compare, VCC
       // holding a number) is the same in every lane: it stays as it is, so what the branch says
       // stays known after it.
-      if (ok && in.goto_form && c.lane && name != "s_branch") {
+      // The dispatcher form takes the wave's test too in a program with a barrier (wave_cond).
+      std::string wave_cond = cond;
+      if (ok && c.lane && name != "s_branch") {
         const bool scc = name == "s_cbranch_scc0" || name == "s_cbranch_scc1";
         const bool vcc = name == "s_cbranch_vccz" || name == "s_cbranch_vccnz";
         const bool vcc_number = ((c.mt[106] | (c.wave64 ? c.mt[107] : 0)) & kNum) != 0;
         const bool wave = scc ? scc_kind != SccKind::Num : vcc ? !vcc_number : true;
         if (wave) {
           const bool zero = name == "s_cbranch_scc0" || name == "s_cbranch_vccz" || name == "s_cbranch_execz";
-          cond = std::string(zero ? "WaveActiveAllTrue(" : "WaveActiveAnyTrue(") + cond + ")";
+          wave_cond = std::string(zero ? "WaveActiveAllTrue(" : "WaveActiveAnyTrue(") + cond + ")";
         }
+        if (in.goto_form) cond = wave_cond;
       }
       if (ok) {
         blk.target = static_cast<uint32_t>(target);
@@ -5205,6 +5311,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
         else {
           blk.end = CfgBlock::Cond;
           blk.cond = cond;
+          blk.wave_cond = wave_cond;
         }
       }
     } else {
@@ -5279,7 +5386,17 @@ Translation translate(const TranslateInput& in, Binding binding) {
       uses_br = false;
     }
   }
-  if (!tr.structured) body = dispatch(blocks);
+  if (!tr.structured) {
+    bool barrier = false;
+    for (const uint32_t at : scan.starts) {
+      rd::Instruction insn;
+      if (rd::decode(in.code, at, insn) == rd::DecodeStatus::Ok && insn.info && std::string_view(insn.info->name) == "s_barrier") {
+        barrier = true;
+        break;
+      }
+    }
+    body = dispatch(blocks, barrier);
+  }
 
   const uint32_t nv = std::max<uint32_t>({c.max_vgpr, in.vgprs ? in.vgprs : 1u, 4u});
   tr.vgpr_count = nv;
@@ -5291,6 +5408,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   h += kHelpers;
   h += "#define AM_NULL_VIEW " + num(kNullMemoryView) + "u\n";
   h += binding == Binding::Runtime ? kRuntimeBinding : kTestBinding;
+  if (c.code_data) h += code_table(in.code, c.code_first);
   h += format_table();
   h += kBufferHelpers;
   if (c.uses_typed) h += std::string(binding == Binding::Runtime ? kTypedRuntime : kTypedTest) + kTypedHelpers;

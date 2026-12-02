@@ -1388,20 +1388,32 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     return;
   }
   // AMERICAS_SKIP_PROGRAMS=<marker prefix>,... (diagnosis): dispatches of those programs are
-  // skipped (to tell whether one is what a lost device stopped at).
-  static const std::vector<std::string> skip_programs = [] {
-    std::vector<std::string> out;
-    char text[1024] = {};
-    if (!GetEnvironmentVariableA("AMERICAS_SKIP_PROGRAMS", text, sizeof text)) return out;
-    for (const char* p = text; *p;) {
-      const char* comma = std::strchr(p, ',');
-      const std::string one(p, comma ? comma : p + std::strlen(p));
-      if (!one.empty()) out.push_back(one);
-      if (!comma) break;
-      p = comma + 1;
+  // skipped (to tell whether one is what a lost device stopped at). Read again at most twice a
+  // second, so the frame lab's `set AMERICAS_SKIP_PROGRAMS=` runs them again in its replays (a run
+  // that hangs at one gets to its frame with it skipped, then the lab tries it).
+  static std::mutex skip_lock;
+  static std::vector<std::string> skip_list;
+  static uint64_t skip_read = 0;
+  std::vector<std::string> skip_programs;
+  {
+    std::lock_guard g(skip_lock);
+    const uint64_t now = GetTickCount64();
+    if (!skip_read || now - skip_read >= 500) {
+      skip_read = now;
+      skip_list.clear();
+      char text[1024] = {};
+      if (GetEnvironmentVariableA("AMERICAS_SKIP_PROGRAMS", text, sizeof text)) {
+        for (const char* p = text; *p;) {
+          const char* comma = std::strchr(p, ',');
+          const std::string one(p, comma ? comma : p + std::strlen(p));
+          if (!one.empty()) skip_list.push_back(one);
+          if (!comma) break;
+          p = comma + 1;
+        }
+      }
     }
-    return out;
-  }();
+    if (!skip_list.empty()) skip_programs = skip_list;
+  }
   if (!skip_programs.empty()) {
     const std::string marker = compute_marker_of(h.pipeline);
     for (const std::string& s : skip_programs) {

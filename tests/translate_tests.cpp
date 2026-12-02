@@ -1446,6 +1446,47 @@ TEST_CASE(translate_backward_far_jumps) {
   CHECK(ok);
 }
 
+// A program that reads a constant table after its instructions through s_getpc_b64 (the
+// colour-grading builder 90d680d5's curve segments): its vector loads read the code, and its
+// scalar loads too (the filter 786280d5's pixel offsets).
+TEST_CASE(translate_reads_own_code) {
+  std::vector<uint32_t> code = {
+      0xBE841F00,              // s_getpc_b64 s[4:5]            (4)
+      0x8004FF04, 0x00000034,  // s_add_u32 s4, s4, 52          -> 56: the table
+      0x82058005,              // s_addc_u32 s5, s5, 0
+      0x36020083,              // v_and_b32_e32 v1, 3, v0
+      0x34020282,              // v_lshlrev_b32_e32 v1, 2, v1
+      0xDC308000, 0x03040001,  // global_load_dword v3, v1, s[4:5]
+      0xBF800000,              // s_nop 0   (scalar form: s_load_dword s6, s[4:5], 0x4 ...)
+      0xBF800000,              // s_nop 0
+      0xBF8CC07F,              // s_waitcnt lgkmcnt(0)
+      0xBF8C3F70,              // s_waitcnt vmcnt(0)
+      0x7E080206,              // v_mov_b32_e32 v4, s6
+      0xBF810000,              // s_endpgm
+      0x11111111, 0x22222222, 0x33333333, 0x44444444,  // the table (dword 14)
+  };
+  const Result r = run(code);
+  if (r.ran) {
+    bool ok = true;
+    for (uint32_t l = 0; l < 64 && ok; ++l) {
+      ok = r.v(l, 3) == 0x11111111u * ((l & 3) + 1);
+      if (!ok) std::printf("    lane %u: v3 %08x\n", l, r.v(l, 3));
+    }
+    CHECK(ok);
+  }
+  code[8] = 0xF4000182;  // s_load_dword s6, s[4:5], 0x4
+  code[9] = 0xFA000004;
+  const Result s = run(code);
+  if (s.ran) {
+    bool ok = true;
+    for (uint32_t l = 0; l < 64 && ok; ++l) {
+      ok = s.v(l, 3) == 0x11111111u * ((l & 3) + 1) && s.v(l, 4) == 0x22222222u;
+      if (!ok) std::printf("    lane %u: v3 %08x v4 %08x\n", l, s.v(l, 3), s.v(l, 4));
+    }
+    CHECK(ok);
+  }
+}
+
 // Packed math with an inline constant (both halves read it) and v_pack_b32_f16's op_sel and neg.
 TEST_CASE(translate_packed_constants_and_pack) {
   const Result r = run({

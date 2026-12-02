@@ -29,6 +29,9 @@ $root = 'C:\Project Americas'
 $stamp = Get-Date -Format 'MMdd-HHmm'
 $safe = ($Name -replace '[^A-Za-z0-9_-]', '-')
 $keep = "$root\logs\run-$stamp-$safe.txt"
+# The map of the build that runs, beside the kept log (analyze-run.py names addresses with it even
+# after later builds).
+Copy-Item -Force "$root\build\release\bin\americas_rt.map" "$keep.map" -ErrorAction SilentlyContinue
 $lines = @('@echo off', "title Project Americas: $safe", "cd /d `"$root`"")
 if (-not $Menus) {
   $script = "$root\scripts-run\to-world.txt"
