@@ -3222,7 +3222,7 @@ void timing_frame() {
 // slots; the CPU can still read them after the device is lost, and the device-lost report lists
 // the latest (DRED's markers name each call's slot). A slot the GPU never reached keeps 0xEE bytes.
 struct IndirectTrace {
-  static constexpr uint32_t kSlots = 4096, kSlotBytes = 64, kRecordBytes = 48;
+  static constexpr uint32_t kSlots = 65536, kSlotBytes = 64, kRecordBytes = 48;
   ComPtr<ID3D12Resource> buffer;
   uint8_t* p = nullptr;
   std::mutex lock;

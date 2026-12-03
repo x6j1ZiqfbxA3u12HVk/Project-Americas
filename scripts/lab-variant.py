@@ -9,7 +9,8 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   const <v>             its first output's colour = v
   misses <a-b> [skip]   image reads (sites a..b, but not those in skip, e.g. 3-7,12) of images or
                         samplers the binding table lacks read 1 instead of 0
-  zero <k>              site k's image read as one the table lacks (reads 0)
+  zero <a-b> [skip]     image reads at sites a..b (not those in skip) as ones the table lacks
+                        (read 0, no descriptor touched)
   set <a-b> <v>         image reads at sites a..b return v in every channel (bisect a term)
   clamp <max>           its first output's colour: NaN, infinite and negative to 0, at most max
   ident3d [which]       3D samples (all, or e.g. 3) return their coordinate (a grading table left out)
@@ -17,6 +18,8 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
                         and the first output shows that: a slice of the table
   spinprobe [limit]     compute, dispatcher form: the runaway guard at <limit> passes (65536),
                         stops counted in debug slot 0, their blocks (pc) in slots 1-32
+  returnat <n>          compute: every thread returns before main's n-th top-level memory access
+                        (0: at once; `loop`: before its first loop); bisects which access faults (live runs too)
   current               today's translation unchanged (a translator change, tried before a recompile)
   uniform               prototype: today's translation with the wave's scalars kept uniform
   uniformwin            timing only: memory accesses take the first lane's window (no waterfall)
@@ -60,13 +63,27 @@ def main():
     os.makedirs(work, exist_ok=True)
     cached = os.path.join(CACHE, marker + ".dxil")
     original = os.path.join(work, "original.dxil")
-    if not os.path.exists(original):
+    hlsl = os.path.join(work, marker + ".hlsl")
+    # The cache's program is the original unless it is one of our variants: a program translated
+    # again since (a translator change, a recompile) is the new original, and the base HLSL is
+    # translated again. (Kept once only, an 11:38 original was restored over 868f80d5's 20:04
+    # sliced translation: every later run ran it unsliced, 16 times the work; 2026-12-03.)
+    data = open(cached, "rb").read()
+    plain = (original, os.path.join(work, marker + ".dxil"))  # not variants
+    ours = [f for f in glob.glob(os.path.join(work, "*.dxil"))
+            if os.path.normcase(f) not in map(os.path.normcase, plain) and open(f, "rb").read() == data]
+    if os.path.exists(original) and open(original, "rb").read() == data:
+        ours = [original]
+    if not ours:
+        if os.path.exists(original) and open(original, "rb").read() != data:
+            print("the cache has a newer translation than the kept original: it is the original now")
+            if os.path.exists(hlsl):
+                os.remove(hlsl)
         shutil.copyfile(cached, original)
     if how == "restore":
         shutil.copyfile(original, cached)
         print("restored", marker)
         return
-    hlsl = os.path.join(work, marker + ".hlsl")
     if not os.path.exists(hlsl):
         subprocess.run([TOOL, "translate", marker, "--raw", work], check=True)
     src = open(hlsl).read()
@@ -87,7 +104,9 @@ def main():
             chosen = set(range(int(lo), int(hi or lo) + 1)) - ranges(args[1] if len(args) > 1 else "")
             mark = " im.flags |= 0x20000000u;"
         else:
-            chosen = {int(args[0])}
+            # One site, or a range with exceptions like misses (e.g. 7-50 29): no descriptor used.
+            lo, _, hi = args[0].partition("-")
+            chosen = set(range(int(lo), int(hi or lo) + 1)) - ranges(args[1] if len(args) > 1 else "")
             mark = " im.flags = 0u;"
         pieces, prev = [], 0
         for k, m in enumerate(sites):
@@ -214,6 +233,21 @@ def main():
         pat = re.compile(r"(s\[%d\] = [^;]*;)" % reg)
         src, n = pat.subn(lambda m: m.group(1) + " " + tail, src)
         print("writes of s[%d] probed: %d" % (reg, n))
+    elif how == "returnat":
+        # Compute: every thread returns before main's <n>-th memory access (scalar or buffer load,
+        # image bind) in file order; 0 = at the start (the program does nothing). Bisects which
+        # access of a program faults (868f80d5: the lost devices, 2026-12-02), in live runs too.
+        # `loop`: before main's first top-level loop.
+        n = args[0] if args else "0"
+        start = src.index("uint am_br = 0u;") + len("uint am_br = 0u;")
+        sites = [m.start() for m in re.finditer(r"\n  (\{ uint64_t p|am_im_\d+ = am_image|\{ uint4 rs)", src[start:])]
+        if n == "loop":
+            at = start + src[start:].index("\n  [loop]")
+        else:
+            n = int(n)
+            at = start if n == 0 else start + sites[n - 1]
+        src = src[:at] + "\n  if (am_br == 0u) return;" + src[at:]
+        print("return before access", n, "of", len(sites), "in main")
     elif how == "flatmem":
         # Not for running (wrong results): every memory access skips the page table and uses one
         # fixed view: RGA's registers and code size for a flat memory path (an upper bound).
@@ -231,12 +265,14 @@ def main():
         # Today's translation as it is (a translator change tried in the lab before a recompile):
         # translated again with the am-shaders build there is now. `uniform`: with the wave's
         # scalars kept uniform (AM_SHADERS_UNIFORM, a prototype: TranslateInput::uniform_scalars).
-        os.remove(hlsl)
+        # Translated into a folder of its own: the base HLSL here stays today's plain form.
         env = dict(os.environ)
         if how == "uniform":
             env["AM_SHADERS_UNIFORM"] = "1"
-        subprocess.run([TOOL, "translate", marker, "--raw", work], check=True, env=env)
-        src = open(hlsl).read()
+        side = os.path.join(work, how + "-translation")
+        os.makedirs(side, exist_ok=True)
+        subprocess.run([TOOL, "translate", marker, "--raw", side], check=True, env=env)
+        src = open(os.path.join(side, marker + ".hlsl")).read()
     elif how == "plainzero":
         # The legacy multiply's older zero test (`x == 0.0f`: a denormal is not zero), today's form
         # (the exponent bits) undone: whether a program's change of form changes what it does.

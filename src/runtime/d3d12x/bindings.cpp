@@ -1443,10 +1443,13 @@ struct Bindings {
       // for every texture held ~12,000 dropped ones at the world load, frames seconds apart there,
       // and ran the process into its memory cap.)
       const bool by_table_only = it->why == 1 || it->why == 2;
-      // Textures dropped by the table also wait 2 frames: bounded (frames always come), unlike a
-      // wait for held lists, which once never ended (run 1202-2046: 3.7 GiB never freed, the
-      // driver hung). The lost devices of runs 1624-2026 were page faults shortly after drops.
-      const bool unnamed = by_table_only ? frames >= it->frame + 2 : (frames >= it->frame + 3 && oldest_held > it->epoch);
+      // No frame wait for those: at the world load frames are seconds apart, and a 2-frame wait
+      // (tried 2026-12-02) kept ~600 MiB "on its way out" while the budget refused new textures
+      // (it counts what is leaving) and video memory spilled into shared memory until the run's
+      // commit cap (run 1202-2243). The lost devices it was meant for were 868f80d5 running past
+      // the GPU timeout (5 s a call), not releases. Never a wait for held lists without bound
+      // either (run 1202-2046: 3.7 GiB never freed, the driver hung).
+      const bool unnamed = by_table_only || (frames >= it->frame + 3 && oldest_held > it->epoch);
       if (!it->fence && version_done >= it->version && unnamed) {
         if (!signalled) signalled = gpu->signal();  // one fence for all that go now
         it->fence = signalled;
@@ -2435,8 +2438,14 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
         local.CurrentUsage + layout.size > local.Budget) {
       uint64_t leaving = 0;
+      // What is on its way out, by why (1-2: reached only through the table; else named by lists)
+      // and by what it waits for: the table version, the frames/held lists, or its fence.
+      uint64_t by_table = 0, by_lists = 0, wait_version = 0, wait_named = 0, wait_fence = 0;
       for (const auto& e : b->evicted) {
-        if (e.resource) leaving += e.bytes;
+        if (!e.resource) continue;
+        leaving += e.bytes;
+        (e.why == 1 || e.why == 2 ? by_table : by_lists) += e.bytes;
+        (e.fence ? wait_fence : b->version_done < e.version ? wait_version : wait_named) += e.bytes;
       }
       const uint64_t over = local.CurrentUsage + layout.size - local.Budget;
       const size_t drop = leaving < over ? drop_least_used(b, over - leaving) : 0;
@@ -2461,6 +2470,12 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
           logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu least recently used dropped, %s on its way out",
                format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
                static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
+          logf("bindings: on its way out: %s through the table, %s named by lists; waiting for the table version %s, frames or held lists %s, "
+               "the fence %s (table version %llu done of %llu, frame %llu, oldest held list epoch %llu)",
+               format_bytes(by_table).c_str(), format_bytes(by_lists).c_str(), format_bytes(wait_version).c_str(),
+               format_bytes(wait_named).c_str(), format_bytes(wait_fence).c_str(), static_cast<unsigned long long>(b->version_done),
+               static_cast<unsigned long long>(b->table_version), static_cast<unsigned long long>(b->frames),
+               static_cast<unsigned long long>(oldest_held_list_epoch()));
         }
         return;
       }
