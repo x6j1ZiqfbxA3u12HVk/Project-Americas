@@ -173,6 +173,12 @@ class ViewHeap {
     return {start_.ptr + SIZE_T{slot} * stride_};
   }
   void give_back(D3D12_CPU_DESCRIPTOR_HANDLE h) { free_.push_back(static_cast<UINT>((h.ptr - start_.ptr) / stride_)); }
+  void reset() {  // a reattach: made again on the new device at the next take
+    heap_.Reset();
+    start_ = {};
+    stride_ = next_ = 0;
+    free_.clear();
+  }
 
  private:
   D3D12_DESCRIPTOR_HEAP_TYPE type_;
@@ -194,9 +200,28 @@ struct Host {
   // Textures of resources the title released, kept until the GPU work submitted before is done.
 };
 
+void forget_host_targets();
+
 Host& host() {
-  static Host* const h = new Host;
+  static Host* const h = [] {
+    present::on_gpu_reattach(15, &forget_host_targets);
+    return new Host;
+  }();
   return *h;
+}
+
+// A reattach (no GpuUse scope open): every target and twin was made on the lost device, and
+// their views too. All are let go; each is made again at its next use (the title draws its
+// targets again each frame), as at the start.
+void forget_host_targets() {
+  Host& h = host();
+  std::lock_guard g(h.lock);
+  h.textures.clear();
+  h.twins.clear();
+  h.rtvs.clear();
+  h.dsvs.clear();
+  h.rtv_heap.reset();
+  h.dsv_heap.reset();
 }
 
 }  // namespace
@@ -207,7 +232,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   Host& h = host();
   std::lock_guard g(h.lock);
   if (auto it = h.textures.find(console_resource); it != h.textures.end()) return it->second.Get();
-  if (!create) return nullptr;
+  if (!create || present::gpu_lost()) return nullptr;  // in a loss, not made (nor remembered as failed)
   D3D12_RESOURCE_DESC d{};
   uint64_t address = 0;
   if (!resource_memory(console_resource, &d, &address)) return nullptr;
@@ -356,7 +381,7 @@ ID3D12Resource* host_depth_twin(const void* console_resource, bool create) {
   Host& h = host();
   std::lock_guard g(h.lock);
   if (auto it = h.twins.find(console_resource); it != h.twins.end()) return it->second.Get();
-  if (!create) return nullptr;
+  if (!create || present::gpu_lost()) return nullptr;
   D3D12_RESOURCE_DESC d = depth->GetDesc();
   if (!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return nullptr;
   switch (d.Format) {

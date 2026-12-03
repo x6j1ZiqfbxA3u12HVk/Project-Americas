@@ -223,7 +223,11 @@ void save_once(const std::string& name, const uint8_t* bytes, size_t size) {
   out.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(size));
 }
 
+void forget_host_pipelines();
+
 PipelineState* new_pipeline(const char* made_by, Object* root_signature) {
+  static std::once_flag registered;
+  std::call_once(registered, [] { present::on_gpu_reattach(20, &forget_host_pipelines); });
   auto* p = make_object<PipelineState>(pipeline_kind());
   {
     std::lock_guard all(g_all_pipelines_lock);
@@ -317,7 +321,16 @@ class PipelineMaker {
               next = std::move(jobs_.front());
               jobs_.pop_front();
             }
-            next();
+            // On the current device: a reattach waits for a job under way (and forgets what it
+            // made); a job taken while the device is lost waits for the new one.
+            for (;;) {
+              present::GpuUse use;
+              if (use.ok() || !present::gpu_lost()) {
+                next();
+                break;
+              }
+              Sleep(20);
+            }
           }
         }).detach();
       }
@@ -631,6 +644,45 @@ size_t forget_pipelines_of(const std::string& prefix) {
   }
   return n;
 }
+
+// A reattach (no GpuUse scope open, so no job is making one and no list is recording): every
+// host pipeline was made on the lost device. All are forgotten, as the frame lab's reload forgets
+// some (forget_pipelines_of): each is made again on the new device at its next use, from the
+// pipeline library (written to disk at the reattach, so the new device's holds them) or compiled.
+namespace {
+void forget_host_pipelines() {
+  {
+    std::lock_guard g(g_made_compute_lock);
+    g_made_compute.clear();
+  }
+  size_t n = 0;
+  std::lock_guard all(g_all_pipelines_lock);
+  for (PipelineState* p : g_all_pipelines) {
+    if (p->stream) {
+      std::lock_guard g(p->stream->lock);
+      p->host.Reset();
+      p->stream->done = false;
+      p->stream->retry_at = 0;
+    }
+    if (p->console) {
+      std::lock_guard g(p->console->lock);
+      p->console->made.clear();  // variants queued stay queued: made on the new device
+    }
+    if (p->compute) {
+      p->host_compute.store(nullptr, std::memory_order_release);
+      p->host.Reset();
+      p->split.reset();
+      p->compute_missing_at = 0;
+      p->compute_wait_since = 0;
+      p->compute_done = false;
+      p->compute_tried = false;
+      p->compute_urgent = false;
+    }
+    ++n;
+  }
+  logf("gpu: %zu pipelines forget their host pipelines (made again on the new device as they are used)", n);
+}
+}  // namespace
 
 // The lab's depth-always: set (or cleared with ""), and the pipelines it names (old and new)
 // forget what was made of them.

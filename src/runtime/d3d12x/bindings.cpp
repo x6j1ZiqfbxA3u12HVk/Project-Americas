@@ -234,7 +234,8 @@ void am_upload_texels(uint3 id : SV_DispatchThreadID) {
 }
 
 ID3D12PipelineState* upload_texels_pipeline() {
-  static ID3D12PipelineState* const made = []() -> ID3D12PipelineState* {
+  static present::OncePerDevice<ID3D12PipelineState*> once;
+  return once.get([]() -> ID3D12PipelineState* {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_split_root_signature();
     if (!gpu || !root) return nullptr;
@@ -248,10 +249,9 @@ ID3D12PipelineState* upload_texels_pipeline() {
     d.CS = {r.dxil.data(), r.dxil.size()};
     ID3D12PipelineState* pso = nullptr;
     if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
-    logf("gpu: textures are uploaded on the GPU");
+    if (present::gpu_generation() == 0) logf("gpu: textures are uploaded on the GPU");
     return pso;
-  }();
-  return made;
+  });
 }
 
 // AMERICAS_CPU_UPLOADS=1 (diagnosis): textures read and detiled on the CPU, as before.
@@ -477,9 +477,12 @@ UploadWorkers& upload_workers() {
   return *w;
 }
 
+void forget_bindings();  // a reattach (Bindings::forget)
+
 struct Bindings {
   std::mutex lock;
   bool started = false, usable = false;
+  bool lost = false;  // a reattach forgot the host objects (forget): made again at the next ready()
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12DescriptorHeap> samplers;
   UINT sampler_step = 0, next_sampler = 0;
@@ -659,15 +662,72 @@ struct Bindings {
 
   bool start() {
     started = true;
+    if (!make_device_objects()) return false;
+    usable = true;
+    present::on_gpu_reattach(10, &forget_bindings);
+    std::thread([this] { watch(); }).detach();
+    return true;
+  }
+  bool make_device_objects() {
     present::HostGpu* gpu = present::host_gpu();
     if (!gpu) return false;
     device = gpu->device;
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&samplers)))) return false;
     sampler_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    usable = true;
-    std::thread([this] { watch(); }).detach();
     return true;
+  }
+
+  // A reattach, under the lock (no GpuUse scope open): every host object here was made on the
+  // lost device and is let go. Textures are made again from title memory as shaders miss them
+  // (their T#s come back through the misses, as at the start), samplers the same way, the table
+  // at its next use; their view slots went with the GPU memory's heap (it forgets after us).
+  void forget() {
+    samplers.Reset();
+    sampler_slots.clear();
+    next_sampler = 0;
+    sampler_bindings.clear();
+    images.clear();
+    textures.clear();
+    target_copies.clear();
+    host_views.clear();
+    table.Reset();
+    upload.Reset();
+    readback.Reset();
+    header_upload.Reset();
+    outgrown.clear();
+    outgrown_emptied = 0;
+    zeros.Reset();
+    table_bytes = 0;
+    misses_at = misses_capacity = 0;
+    readback_state = Readback::idle;
+    readback_fence = 0;
+    readback_list = nullptr;
+    retired.clear();
+    upload_pool.clear();
+    upload_pool_bytes = 0;
+    staging_pool.clear();
+    staging_pool_bytes = 0;
+    version_uploads.clear();
+    version_done = table_version;
+    evicted.clear();
+    released.clear();
+    upload_lists.clear();
+    live_picks.clear();
+    held_gpu_writes.clear();
+    table_dirty = true;
+    slots_uploaded = UINT64_MAX;
+    recording = nullptr;
+    device.Reset();
+    g_table_address.store(0, std::memory_order_release);
+    usable = false;
+    lost = true;
+  }
+  // The first ready() after the reattach: the device objects again.
+  void renew() {
+    lost = false;
+    usable = make_device_objects();
+    logf("bindings: %s on the new device (textures come back as shaders ask for them)", usable ? "made again" : "NOT made again");
   }
 
   // `fresh`: every byte is written before it is read (upload and staging buffers): not zeroed
@@ -1818,7 +1878,13 @@ Bindings& bindings() {
 Bindings* ready() {
   Bindings& b = bindings();
   if (!b.started) b.start();
+  else if (b.lost && !present::gpu_lost()) b.renew();
   return b.usable ? &b : nullptr;
+}
+
+void forget_bindings() {
+  std::lock_guard g(bindings().lock);
+  bindings().forget();
 }
 
 }  // namespace
@@ -2801,12 +2867,20 @@ size_t bindings_sampler_count() {
 }
 
 ID3D12DescriptorHeap* sampler_heap() {
-  static std::atomic<ID3D12DescriptorHeap*> made{nullptr};  // made once, never replaced
-  if (ID3D12DescriptorHeap* h = made.load(std::memory_order_acquire)) return h;
+  // Made once per device (a reattach makes another: Bindings::renew).
+  static std::atomic<ID3D12DescriptorHeap*> made{nullptr};
+  static std::atomic<uint32_t> made_for{0};  // its device generation + 1
+  const uint32_t now = present::gpu_generation() + 1;
+  if (made_for.load(std::memory_order_acquire) == now) {
+    if (ID3D12DescriptorHeap* h = made.load(std::memory_order_acquire)) return h;
+  }
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
   ID3D12DescriptorHeap* h = b ? b->samplers.Get() : nullptr;
-  if (h) made.store(h, std::memory_order_release);
+  if (h) {
+    made.store(h, std::memory_order_release);
+    made_for.store(now, std::memory_order_release);
+  }
   return h;
 }
 

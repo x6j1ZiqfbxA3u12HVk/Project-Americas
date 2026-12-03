@@ -80,11 +80,38 @@ class GpuUse {
 uint32_t gpu_generation();
 // A loss is known and the new device not made yet: host work is skipped.
 bool gpu_lost();
+// Whether a lost device is replaced (AMERICAS_REATTACH, above): else a loss is for good.
+bool gpu_reattach_on();
+void set_gpu_reattach(bool on);  // tests: on or off whatever AMERICAS_REATTACH says
 // Where a loss is seen (a submission, a present): the report, then a reattach (once per device).
 void note_gpu_lost(ID3D12Device* device);
 // What a part of the back end forgets at a reattach: its host objects (released or abandoned),
 // to be made again on the new device as they are needed. Called with no GpuUse scope open.
 void on_gpu_reattach(int order, void (*forget)());
+
+// A host object made once per device (a fixed pipeline, a root signature): made on first use and
+// again on first use after a reattach. The one made for an older device is abandoned, not
+// released (lists recorded with it may still be referenced while the reattach completes).
+template <class T>
+class OncePerDevice {
+ public:
+  template <class Make>
+  T get(Make&& make) {
+    const uint32_t now = gpu_generation() + 1;
+    if (made_.load(std::memory_order_acquire) == now) return value_;
+    std::lock_guard<std::mutex> guard(lock_);
+    if (made_.load(std::memory_order_relaxed) != now) {
+      value_ = make();
+      made_.store(now, std::memory_order_release);
+    }
+    return value_;
+  }
+
+ private:
+  std::mutex lock_;
+  std::atomic<uint32_t> made_{0};
+  T value_{};
+};
 
 // AMERICAS_D3D12_DRED: D3D12's device-removed data (breadcrumbs, page faults) is kept, and
 // written to the log when the device is lost.

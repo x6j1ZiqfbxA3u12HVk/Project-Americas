@@ -370,7 +370,7 @@ PipelineStats* pipeline_stats() {
     logf("gpu: pipeline statistics on (%s)", p->mesh ? "with mesh statistics" : "without mesh statistics");
     return p;
   }();
-  return made;
+  return present::gpu_generation() == 0 ? made : nullptr;  // diagnosis: the first device only
 }
 
 void stats_begin(HostList& h, const std::string& name) {
@@ -842,9 +842,17 @@ ID3D12Resource* split_scratch(uint64_t bytes, ID3D12Resource** predicate) {
   static Microsoft::WRL::ComPtr<ID3D12Resource> scratch, pred;
   static std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;  // smaller ones, lists may still use them
   static uint64_t have = 0;
+  static uint32_t made_for = 0;  // the device generation they are on
   std::lock_guard g(lock);
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return nullptr;
+  if (made_for != present::gpu_generation()) {  // a reattach: made again on the new device
+    scratch.Reset();
+    pred.Reset();
+    retired.clear();
+    have = 0;
+    made_for = present::gpu_generation();
+  }
   const auto make = [&](uint64_t size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -910,7 +918,8 @@ struct SplitReadback {
 };
 
 SplitReadback& split_readback() {
-  static SplitReadback* const r = [] {
+  static present::OncePerDevice<SplitReadback*> once;  // a reattach: a new one (the old one abandoned)
+  return *once.get([] {
     auto* x = new SplitReadback;
     present::HostGpu* gpu = present::host_gpu();
     if (!gpu) return x;
@@ -932,8 +941,7 @@ SplitReadback& split_readback() {
     UINT64 f = 0;
     if (gpu->queue && SUCCEEDED(gpu->queue->GetTimestampFrequency(&f))) x->frequency = f;
     return x;
-  }();
-  return *r;
+  });
 }
 
 void read_split_slot(SplitSlot& slot, const uint8_t* flags, uint64_t frequency) {
@@ -1155,13 +1163,26 @@ struct AmbientPass {
   uint64_t passes = 0;
   uint32_t sums_view = 0;
   std::map<ID3D12Resource*, std::pair<ComPtr<ID3D12Resource>, uint32_t>> views;  // the images' R32_UINT views
+  uint32_t made_for = 0;  // the device generation it was made on
 };
 
 AmbientPass* ambient_pass() {
   static AmbientPass pass;
   std::lock_guard g(pass.lock);
+  if (pass.tried && pass.made_for != present::gpu_generation()) {
+    // A reattach: made again on the new device (its view slots went with the old heap).
+    pass.root.Reset();
+    pass.mean.Reset();
+    pass.raise.Reset();
+    pass.sums.Reset();
+    pass.back.Reset();
+    pass.sums_view = 0;
+    pass.views.clear();
+    pass.tried = false;
+  }
   if (pass.tried) return pass.raise ? &pass : nullptr;
   pass.tried = true;
+  pass.made_for = present::gpu_generation();
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return nullptr;
   static const char* const kHlsl = R"hlsl(
@@ -1350,6 +1371,7 @@ struct GradingPass {
   ComPtr<ID3D12RootSignature> root;
   ComPtr<ID3D12PipelineState> pso;
   std::map<ID3D12Resource*, uint32_t> views;
+  uint32_t made_for = 0;  // the device generation it was made on
 };
 
 bool grading_standin_on() {
@@ -1361,8 +1383,15 @@ bool grading_standin_on() {
 GradingPass* grading_pass() {
   static GradingPass pass;
   std::lock_guard g(pass.lock);
+  if (pass.tried && pass.made_for != present::gpu_generation()) {  // a reattach: made again on the new device
+    pass.root.Reset();
+    pass.pso.Reset();
+    pass.views.clear();
+    pass.tried = false;
+  }
   if (pass.tried) return pass.pso ? &pass : nullptr;
   pass.tried = true;
+  pass.made_for = present::gpu_generation();
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return nullptr;
   static const char* const kHlsl = R"hlsl(
@@ -1821,7 +1850,8 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
 std::atomic<uint64_t> g_clears_done{0}, g_clears_skipped{0};
 
 ID3D12PipelineState* fill_pipeline() {
-  static ID3D12PipelineState* const pso = [] () -> ID3D12PipelineState* {
+  static present::OncePerDevice<ID3D12PipelineState*> once;
+  return once.get([]() -> ID3D12PipelineState* {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_root_signature();
     if (!gpu || !root) return nullptr;
@@ -1844,8 +1874,7 @@ void am_fill(uint3 id : SV_DispatchThreadID) {
     ID3D12PipelineState* p = nullptr;
     if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&p)))) return nullptr;
     return p;
-  }();
-  return pso;
+  });
 }
 
 void clear_uav(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Recording& r) {
@@ -1913,8 +1942,8 @@ struct DrawCounts {
   std::vector<std::string> names;
 };
 DrawCounts& draw_counts() {
-  static DrawCounts* const d = new DrawCounts;
-  return *d;
+  static present::OncePerDevice<DrawCounts*> once;  // a reattach: a new one (the old one abandoned)
+  return *once.get([] { return new DrawCounts; });
 }
 
 // A counted draw's query index, or -1 (not armed, not matching, or full).
@@ -2380,7 +2409,8 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
 std::atomic<uint64_t> g_indirect_run{0}, g_indirect_skipped{0};
 
 ID3D12PipelineState* copy_arguments_pipeline() {
-  static ID3D12PipelineState* const pso = []() -> ID3D12PipelineState* {
+  static present::OncePerDevice<ID3D12PipelineState*> once;
+  return once.get([]() -> ID3D12PipelineState* {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_split_root_signature();
     if (!gpu || !root) return nullptr;
@@ -2442,15 +2472,19 @@ void am_copy_arguments(uint3 id : SV_DispatchThreadID) {
     ID3D12PipelineState* p = nullptr;
     if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&p)))) return nullptr;
     return p;
-  }();
-  return pso;
+  });
 }
 
 // The host signature of one argument of `type` (D3D12's numbering) at `stride` bytes.
 ID3D12CommandSignature* host_signature(D3D12_INDIRECT_ARGUMENT_TYPE type, uint32_t stride) {
   static std::mutex lock;
   static std::map<std::pair<int, uint32_t>, ComPtr<ID3D12CommandSignature>> made;
+  static uint32_t made_for = 0;  // the device generation they are on
   std::lock_guard g(lock);
+  if (made_for != present::gpu_generation()) {  // a reattach: made again on the new device
+    made.clear();
+    made_for = present::gpu_generation();
+  }
   auto& s = made[{static_cast<int>(type), stride}];
   if (!s) {
     present::HostGpu* gpu = present::host_gpu();
@@ -2505,7 +2539,8 @@ namespace {
 // sees what the work before it wrote. Each thread writes one dword of the destination (the bytes
 // in range only), striding over the rest.
 ID3D12PipelineState* copy_memory_pipeline() {
-  static ID3D12PipelineState* const pso = []() -> ID3D12PipelineState* {
+  static present::OncePerDevice<ID3D12PipelineState*> once;
+  return once.get([]() -> ID3D12PipelineState* {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_split_root_signature();
     if (!gpu || !root) return nullptr;
@@ -2547,8 +2582,7 @@ void am_copy_memory(uint3 id : SV_DispatchThreadID) {
     ID3D12PipelineState* p = nullptr;
     if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&p)))) return nullptr;
     return p;
-  }();
-  return pso;
+  });
 }
 
 std::atomic<uint64_t> g_gpu_copies{0};
@@ -2646,7 +2680,8 @@ bool gpu_copy_memory(HostList& h, ID3D12GraphicsCommandList* list, uint64_t to, 
 // it did, so no state changes), each element written to title memory as translated programs
 // write it. Views are kept for each source subresource (the host textures stay referenced).
 ID3D12PipelineState* copy_texels_pipeline() {
-  static ID3D12PipelineState* const pso = []() -> ID3D12PipelineState* {
+  static present::OncePerDevice<ID3D12PipelineState*> once;
+  return once.get([]() -> ID3D12PipelineState* {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_split_root_signature();
     if (!gpu || !root) return nullptr;
@@ -2713,8 +2748,7 @@ void am_copy_texels(uint3 id : SV_DispatchThreadID) {
     ID3D12PipelineState* p = nullptr;
     if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&p)))) return nullptr;
     return p;
-  }();
-  return pso;
+  });
 }
 
 // The 32-bit-channel unsigned format of `bytes` an element a view of `format` may take: the
@@ -2783,7 +2817,12 @@ DXGI_FORMAT depth_plane_view(DXGI_FORMAT format, uint32_t plane, uint32_t bytes,
 uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint32_t plane, uint32_t bytes, uint32_t* kind) {
   static std::mutex lock;
   static std::map<std::tuple<ID3D12Resource*, uint32_t, uint32_t, uint32_t>, std::pair<ComPtr<ID3D12Resource>, uint32_t>> views;
+  static uint32_t made_for = 0;  // the device generation they are on
   std::lock_guard g(lock);
+  if (made_for != present::gpu_generation()) {  // a reattach: the view slots went with the old heap
+    views.clear();
+    made_for = present::gpu_generation();
+  }
   const D3D12_RESOURCE_DESC d = texture->GetDesc();
   const bool depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
   *kind = 0;
@@ -2903,9 +2942,16 @@ bool gpu_copy_host_region(HostList& h, ID3D12GraphicsCommandList* list, const Ho
   static ComPtr<ID3D12Resource> scratch;
   static std::vector<ComPtr<ID3D12Resource>> retired;
   static uint64_t have = 0;
+  static uint32_t made_for = 0;  // the device generation it is on
   ID3D12Resource* buffer = nullptr;
   {
     std::lock_guard g(lock);
+    if (made_for != present::gpu_generation()) {  // a reattach: made again on the new device
+      scratch.Reset();
+      retired.clear();
+      have = 0;
+      made_for = present::gpu_generation();
+    }
     if (bytes > have) {
       D3D12_HEAP_PROPERTIES hp{};
       hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -2962,8 +3008,8 @@ struct PlanePass {
 };
 
 PlanePass& plane_pass() {
-  static PlanePass* const p = new PlanePass;
-  return *p;
+  static present::OncePerDevice<PlanePass*> once;  // a reattach: a new one (the old one abandoned)
+  return *once.get([] { return new PlanePass; });
 }
 
 ID3D12PipelineState* plane_pass_pipeline(DXGI_FORMAT depth) {
@@ -3213,7 +3259,7 @@ GpuTiming* gpu_timing() {
     logf("gpu: GPU timing on (%u calls in flight at most; a report every 5 s)", GpuTiming::kPairs);
     return t;
   }();
-  return made;
+  return present::gpu_generation() == 0 ? made : nullptr;  // diagnosis: the first device only
 }
 
 // Opens a timed call in `list` (its name made only when timing is on); -1 without timing.
@@ -3344,7 +3390,7 @@ IndirectTrace* indirect_trace() {
     logf("gpu: indirect trace on (%u slots)", IndirectTrace::kSlots);
     return t;
   }();
-  return made;
+  return present::gpu_generation() == 0 ? made : nullptr;  // diagnosis: the first device only
 }
 
 // Every 5 s with AMERICAS_INDIRECT_TRACE: the ExecuteIndirect calls the GPU ran since, by kind
@@ -3769,7 +3815,7 @@ WatchWrites* watch_writes() {
          static_cast<unsigned long long>(w->address));
     return w;
   }();
-  return made;
+  return present::gpu_generation() == 0 ? made : nullptr;  // diagnosis: the first device only
 }
 
 void watch_writes_from(uint64_t address) {

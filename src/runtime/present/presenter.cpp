@@ -120,10 +120,12 @@ struct Presenter::State {
 
   ComPtr<ID3D12Resource> readback;
   uint64_t readback_size = 0;
+  uint32_t made_for = 0;  // the device generation its objects are on
 
   bool start() {
     gpu = host_gpu();
     if (!gpu) return fail("no D3D12 device");
+    made_for = gpu_generation();
     for (Slot& s : slots) {
       if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.allocator)))) {
         return fail("no command allocator");
@@ -136,6 +138,22 @@ struct Presenter::State {
     list->Close();
     gpu->factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
     return true;
+  }
+
+  // A reattach: everything here was made on the lost device (the swap chain on its queue). Let
+  // go (the swap chain first: a window takes one at a time) and made again by start() and
+  // ensure_swap_chain on the new one.
+  void forget() {
+    swap.Reset();
+    list.Reset();
+    for (Slot& s : slots) s = Slot{};
+    readback.Reset();
+    readback_size = 0;
+    format = DXGI_FORMAT_UNKNOWN;
+    width = height = 0;
+    color_space = ~0u;
+    gpu = nullptr;
+    logf("present: on the new device from frame %llu", static_cast<unsigned long long>(frame));
   }
 
   bool fail(const char* why) {
@@ -214,6 +232,9 @@ bool Presenter::present(const Image& image, std::vector<uint8_t>* capture) {
   State& s = *s_;
   std::lock_guard g(s.lock);
   if (s.failed || !s.window) return false;
+  GpuUse use;  // a reattach waits for the present under way; none starts while the device is lost
+  if (!use.ok()) return false;
+  if (s.gpu && s.made_for != gpu_generation()) s.forget();
   if (!s.gpu && !s.start()) return false;
   const DXGI_FORMAT f = swap_chain_format(image.format);
   const uint32_t pixel = swap_chain_pixel_bytes(f);
@@ -290,7 +311,10 @@ bool Presenter::present(const Image& image, std::vector<uint8_t>* capture) {
   if (FAILED(hr)) {
     logf("present: Present failed (0x%08lx)", static_cast<unsigned long>(hr));
     if (HostGpu* gpu = host_gpu(); gpu && FAILED(gpu->device->GetDeviceRemovedReason())) report_device_removed(gpu->device.Get());
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) s.fail("the device was lost");
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+      if (gpu_reattach_on()) logf("present: the device was lost; frames are shown again once the new device is made");
+      else s.fail("the device was lost");
+    }
     return false;
   }
   if (capture && s.readback) {

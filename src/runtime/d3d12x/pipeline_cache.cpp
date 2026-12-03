@@ -62,11 +62,26 @@ fs::path& cache_dir_override() {
   return *p;
 }
 
-// Under the cache's lock: the library, opened from its file once (or empty).
+void save_locked();
+
+// A reattach: the library was made on the lost device. What it holds is written to its file
+// first (the new device's library opens that), then it is let go; the next use opens it again.
+void forget_library() {
+  Cache& c = cache();
+  std::lock_guard g(c.lock);
+  save_locked();
+  c.library.Reset();
+  c.blob.clear();
+  c.tried = false;
+}
+
+// Under the cache's lock: the library, opened from its file once a device (or empty).
 ID3D12PipelineLibrary* library() {
   Cache& c = cache();
   if (c.tried) return c.library.Get();
   c.tried = true;
+  static std::once_flag registered;
+  std::call_once(registered, [] { present::on_gpu_reattach(30, &forget_library); });
   present::HostGpu* gpu = present::host_gpu();
   TitleProcess* p = process();
   const fs::path cache_dir = !cache_dir_override().empty() ? cache_dir_override() : p ? p->cache_dir() : fs::path();

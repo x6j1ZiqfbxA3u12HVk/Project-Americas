@@ -300,10 +300,19 @@ HostGpu* make(const HostGpu* old) {
     f6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&g->adapter));
   }
   if (!g->adapter) g->factory->EnumAdapters1(0, &g->adapter);
-  if (old) {
+  // The device: an independent one from the device factory, not the process's singleton. With
+  // the singleton (D3D12CreateDevice), a lost device makes D3D12 refuse every new device
+  // (DXGI_ERROR_DEVICE_REMOVED) until all its objects are released; an independent device's loss
+  // does not, so the reattach can make the new one while the lost one's objects are still alive
+  // (both tried on this PC's driver with ID3D12Device5::RemoveDevice, 2026-12-03). The factory
+  // takes the debug layer and DRED as set above (InitializeFromGlobalState). D3D12CreateDevice
+  // where there is no factory (a loss is then for good).
+  HRESULT hr = E_NOINTERFACE;
+  {
     ComPtr<ID3D12DeviceFactory> df;
-    HRESULT hr = D3D12GetInterface(kDeviceFactory, IID_PPV_ARGS(&df));
+    hr = D3D12GetInterface(kDeviceFactory, IID_PPV_ARGS(&df));
     if (SUCCEEDED(hr)) {
+      df->InitializeFromGlobalState();  // may be refused by an older D3D12Core: its defaults then
       df->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
       if (dred_enabled()) {
         ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> d;
@@ -315,15 +324,21 @@ HostGpu* make(const HostGpu* old) {
       }
       hr = df->CreateDevice(g->adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g->device));
     }
+  }
+  if (old) {
     if (FAILED(hr) || !g->device || g->device.Get() == old->device.Get()) {
       logf("gpu: reattach: no new device yet (0x%08lx)", static_cast<unsigned long>(hr));
       return nullptr;
     }
     g->generation = old->generation + 1;
     g->next_ = old->next_;
-  } else if (FAILED(D3D12CreateDevice(g->adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g->device)))) {
-    logf("gpu: no D3D12 device; frames are counted but not drawn");
-    return nullptr;
+  } else if (FAILED(hr) || !g->device) {
+    logf("gpu: no device from the device factory (0x%08lx): the process's own (a lost device is then for good)", static_cast<unsigned long>(hr));
+    g->device.Reset();
+    if (FAILED(D3D12CreateDevice(g->adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g->device)))) {
+      logf("gpu: no D3D12 device; frames are counted but not drawn");
+      return nullptr;
+    }
   }
   if (debug) {
     ComPtr<ID3D12InfoQueue1> q;
@@ -399,12 +414,18 @@ std::vector<Forget> g_forgets;
 
 // AMERICAS_REATTACH=1: on (off by default until every part of the back end forgets its host
 // objects: bindings, pipelines, targets and the presenter still keep the lost device's).
+// -1: not read yet (AMERICAS_REATTACH), else 0 or 1 (set_gpu_reattach: tests).
+std::atomic<int> g_reattach{-1};
+
 bool reattach_wanted() {
-  static const bool on = [] {
+  int on = g_reattach.load(std::memory_order_acquire);
+  if (on < 0) {
     char text[8] = {};
-    return GetEnvironmentVariableA("AMERICAS_REATTACH", text, sizeof text) && text[0] == '1';
-  }();
-  return on;
+    const int from_env = GetEnvironmentVariableA("AMERICAS_REATTACH", text, sizeof text) && text[0] == '1' ? 1 : 0;
+    g_reattach.compare_exchange_strong(on, from_env, std::memory_order_acq_rel);
+    on = g_reattach.load(std::memory_order_acquire);
+  }
+  return on == 1;
 }
 
 // The reattach, on a thread of its own: host work stopped and drained, the back end's host
@@ -477,6 +498,10 @@ GpuUse::~GpuUse() {
 uint32_t gpu_generation() { return g_generation.load(std::memory_order_acquire); }
 
 bool gpu_lost() { return g_lost.load(std::memory_order_acquire); }
+
+bool gpu_reattach_on() { return reattach_wanted(); }
+
+void set_gpu_reattach(bool on) { g_reattach.store(on ? 1 : 0, std::memory_order_release); }
 
 void on_gpu_reattach(int order, void (*forget)()) {
   std::lock_guard g(g_forget_lock);

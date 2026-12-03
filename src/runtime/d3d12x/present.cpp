@@ -23,6 +23,7 @@
 #include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/host.h"
+#include "runtime/present/host_gpu.h"
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/log.h"
@@ -153,8 +154,9 @@ static bool show_planes(UINT plane_count, const PlaneParameters* planes, const c
         height = std::min<uint32_t>(static_cast<uint32_t>(r->bottom) - upper, height - std::min(upper, height));
       }
       present::Image image;
+      present::GpuUse use;  // the target and its present on one device (a reattach waits for both)
       // A target the back end draws into is on the GPU: shown from there. Else the title's memory.
-      image.gpu = host_texture(plane.resources[0], false);
+      image.gpu = use.ok() ? host_texture(plane.resources[0], false) : nullptr;
       image.left = left;
       image.top = upper;
       image.memory = reinterpret_cast<const uint8_t*>(address) + top.offset + uint64_t{upper} * top.row_pitch +
