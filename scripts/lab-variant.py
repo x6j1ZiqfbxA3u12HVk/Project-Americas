@@ -25,6 +25,7 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
                         stops counted in debug slot 0, their blocks (pc) in slots 1-32
   returnat <n>          compute: every thread returns before main's n-th top-level memory access
                         (0: at once; `loop`: before its first loop); bisects which access faults (live runs too)
+  bvhmiss               the ray test answers "no hit" (the old stand-in): A/B of ray tracing on a frame
   storeconst <v>        compute: every 2D image store writes v (alpha 1): does an (indirect)
                         dispatch run at all, and which texels does it write (lab `stats`)
   current               today's translation unchanged (a translator change, tried before a recompile)
@@ -105,6 +106,13 @@ def main():
             sys.exit("its first output is not written in the expected form")
         tail = " am_o.o0.xyz *= %s; }" if how == "scale" else " am_o.o0.xyz = float3(%s, %s, %s); }"
         src = src.replace(OUT0, OUT0[:-1] + (tail % args[0] if how == "scale" else tail % ((args[0],) * 3)))
+    elif how == "bvhmiss":
+        # The ray test answers "no hit" again (the stand-in before 2026-12-03): what the real
+        # test changes, on the same frame.
+        head = "uint4 am_bvh(uint4 t, uint64_t ptr, float extent, float3 o, float3 d, float3 id) {"
+        if src.count(head) != 1:
+            sys.exit("no ray test in this program")
+        src = src.replace(head, head + " return uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);")
     elif how == "storeconst":
         # Compute: every 2D image store writes v (a float, all channels; alpha 1) instead: does the
         # dispatch run, and which texels does it write? (An indirect dispatch of 0 groups shows nothing.)

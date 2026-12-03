@@ -265,10 +265,20 @@ DPP8 and permlanex16 words).
    1203-1715 and 1203-1843: the exposure is the title's own (min = max EV -5.5 from its constants,
    PS 3bb580d5), not a bug; the cell's light comes from one tile class (CS acf580d5, op 3264); the
    three large tile classes before it (4e0280d5, e33f80d5, 856c80d5) write nothing (`lab-variant.py
-   storeconst`: no constant reached any target). The reference fork's `docsork-ray-tracing.md`:
+   storeconst`: no constant reached any target). The reference fork's `docs\fork-ray-tracing.md`:
    without the title's ray-traced indirect light and lamp shadows (`image_bvh*_intersect_ray`, the
-   52 builder programs) everything the sun misses is black. Ours answers "no hit" and the builder
-   hangs: the fix is the builder plus the ray test in DXIL (~64 trace programs to translate again).
+   52 builder programs) everything the sun misses is black.
+   **Done (edee8f8): the ray test itself** (`kBvhHelpers`, from the SDK page "Raytracing hardware
+   design"; GPU test `translate_bvh_intersect`; the 64 programs with the instruction found by
+   `am-shaders uses image_bvh` and recompiled by a normal prebuild). Lab 1203-1857 (the cell door at
+   172,000), A/B with `lab-variant.py bvhmiss` on the 10 ray programs of the frame: the light target
+   0.34/0.13/0.09 with 2,588 NaN texels against 0.46/0.17/0.10 with 207,658 NaN under the old no hit:
+   rays hit, and the NaNs of item 3 were mostly the no-hit answer. Rooms are not lit yet.
+   **Next: the builder** (`AMERICAS_BVH_BUILDER`, off: it hung the GPU in 24ea's rounds). The
+   reference: the static world's structures ship packed ("dehydrated") and are unpacked in place by
+   the builder's DecompressHeader, Box32/Box16Rehydration and LeafRehydration once streamed in; with
+   the builder off our rays walk packed nodes. Its known gaps: compacted sizes read back a frame late
+   (dynamic structures overlap), bounded copies. Find the hang offline first (no forced GPU losses).
 3. **NaNs in the light target** (6 %, 222k texels): one draw, op ~5520 of the frame, the light PS
    `c79d80d5da1bfe03f5e74824da8980d54d3dff0378c7f329` (blocks 91d9de5cd530b8cb); image read 14
    (the R32_UINT target 0x10a1130000, packed 10-bit floats it unpacks itself) makes them (`set 14 0`:
