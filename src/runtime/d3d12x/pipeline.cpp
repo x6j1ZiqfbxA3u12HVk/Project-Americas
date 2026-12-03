@@ -752,6 +752,10 @@ std::string describe_depth_state(const void* object) {
 void make_stream_host(PipelineState* p) {
   StreamHost& s = *p->stream;
   if (s.done || GetTickCount64() < s.retry_at) return;
+  // Often on a title thread (CreatePipelineState): in a GpuUse scope, so a reattach waits for it
+  // and its forget finds what it made; while one is under way, made later (not marked done).
+  present::GpuUse use;
+  if (!use.ok()) return;
   D3D12_GRAPHICS_PIPELINE_STATE_DESC host = s.desc;
   std::vector<std::vector<uint8_t>> dxil;
   bool all = !p->shaders.empty(), missing = false;
@@ -1581,6 +1585,8 @@ struct MeshStream {
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
                                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result) {
   if (result) *result = E_FAIL;
+  present::GpuUse use;  // the root signature and the pipeline on one device (make_host_graphics_pipeline)
+  if (!use.ok()) return nullptr;
   ID3D12RootSignature* root = translated_mesh_root_signature();
   if (!root || ms.empty()) return nullptr;
   MeshStream s{};
@@ -1706,6 +1712,10 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
 
 ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline& c, const DXGI_FORMAT* targets, uint32_t count,
                                            DXGI_FORMAT depth, bool rect_list) {
+  // While a reattach is under way, nothing is looked up, made or refused (the mesh root
+  // signature is missing then: not a failure of the pipeline).
+  present::GpuUse use;
+  if (!use.ok()) return nullptr;
   std::lock_guard g(c.lock);
   if (c.failed) return nullptr;
   if (c.retry_at && GetTickCount64() < c.retry_at) return nullptr;

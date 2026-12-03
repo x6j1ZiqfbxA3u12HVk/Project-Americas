@@ -645,6 +645,10 @@ void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]) 
 }
 
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what) {
+  // The root signature and the pipeline on one device: a reattach waits (its forgets release
+  // the root signature); while one is under way nothing is made (nor refused).
+  present::GpuUse use;
+  if (!use.ok()) return nullptr;
   present::HostGpu* gpu = present::host_gpu();
   ID3D12RootSignature* root = translated_graphics_root_signature();
   if (!gpu || !root) return nullptr;

@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -15,6 +16,25 @@
 namespace am::rt::present {
 
 using Microsoft::WRL::ComPtr;
+
+namespace {
+
+// AMERICAS_LOSE_GPU_EVERY=N (a test of reattach, host_gpu.h): the device is removed after every
+// Nth frame shown (ID3D12Device5::RemoveDevice), as a GPU timeout would; the next submission or
+// present sees the loss.
+void lose_device_for_test(uint64_t frame, ID3D12Device* device) {
+  static const uint64_t every = [] {
+    char text[24] = {};
+    return GetEnvironmentVariableA("AMERICAS_LOSE_GPU_EVERY", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 0ull;
+  }();
+  if (!every || frame % every || !device) return;
+  ComPtr<ID3D12Device5> d5;
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d5)))) return;
+  logf("gpu: AMERICAS_LOSE_GPU_EVERY: the device is removed after frame %llu (a test of reattach)", static_cast<unsigned long long>(frame));
+  d5->RemoveDevice();
+}
+
+}  // namespace
 
 DXGI_FORMAT swap_chain_format(uint32_t format) {
   switch (static_cast<DXGI_FORMAT>(format)) {
@@ -308,6 +328,7 @@ bool Presenter::present(const Image& image, std::vector<uint8_t>* capture) {
   }
   slot.fence_value = s.gpu->signal();
   ++s.frame;
+  lose_device_for_test(s.frame, s.gpu->device.Get());
   if (FAILED(hr)) {
     logf("present: Present failed (0x%08lx)", static_cast<unsigned long>(hr));
     if (HostGpu* gpu = host_gpu(); gpu && FAILED(gpu->device->GetDeviceRemovedReason())) report_device_removed(gpu->device.Get());

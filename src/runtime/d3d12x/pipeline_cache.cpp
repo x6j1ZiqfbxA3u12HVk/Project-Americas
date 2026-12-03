@@ -44,6 +44,7 @@ namespace fs = std::filesystem;
 struct Cache {
   std::mutex lock;
   bool tried = false;
+  uint32_t tried_on = 0;  // the device generation it was opened (or tried) on
   ComPtr<ID3D12PipelineLibrary> library;
   std::vector<uint8_t> blob;  // the library was made from it: kept for the library's life
   fs::path file;
@@ -75,11 +76,19 @@ void forget_library() {
   c.tried = false;
 }
 
-// Under the cache's lock: the library, opened from its file once a device (or empty).
+// Under the cache's lock: the library, opened from its file once a device (or empty). Not while
+// a lost device is replaced: opened on the lost one it would fail, and stay missing on the new
+// one (run 1203-0203: "no pipeline library (0x887a0005)" after a reattach).
 ID3D12PipelineLibrary* library() {
   Cache& c = cache();
-  if (c.tried) return c.library.Get();
+  if (present::gpu_lost()) return nullptr;
+  if (c.tried && c.tried_on == present::gpu_generation()) return c.library.Get();
+  if (c.tried) {  // made for an older device (its forget let it go): opened again
+    c.library.Reset();
+    c.blob.clear();
+  }
   c.tried = true;
+  c.tried_on = present::gpu_generation();
   static std::once_flag registered;
   std::call_once(registered, [] { present::on_gpu_reattach(30, &forget_library); });
   present::HostGpu* gpu = present::host_gpu();
@@ -347,7 +356,11 @@ std::string canonical_states(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
   return out;
 }
 
+// Each in a GpuUse scope (the caller's root signature should be in the caller's): a reattach
+// waits for a pipeline under way; while one is under way, none is made.
 ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) {
+  present::GpuUse use;
+  if (!use.ok()) return outcome(nullptr, PipelineOutcome::kFailed, DXGI_ERROR_DEVICE_REMOVED);
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return nullptr;
   const std::wstring name = name_of("compute", {code_of(desc.CS), bytes_of(desc.NodeMask), bytes_of(desc.Flags)});
@@ -380,8 +393,10 @@ void set_library_only(bool on) { t_library_only = on; }
 bool library_only() { return t_library_only; }
 
 ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT* result) {
+  present::GpuUse use;
+  if (result) *result = use.ok() ? E_FAIL : DXGI_ERROR_DEVICE_REMOVED;
+  if (!use.ok()) return outcome(nullptr, PipelineOutcome::kFailed, DXGI_ERROR_DEVICE_REMOVED);
   present::HostGpu* gpu = present::host_gpu();
-  if (result) *result = E_FAIL;
   if (!gpu) return nullptr;
   // Its states field by field (a prebuild makes the same description from a recipe: padding may
   // differ), its programs and input layout.
@@ -448,8 +463,10 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
 
 ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
                                             const std::vector<std::span<const uint8_t>>& identity, uint64_t code_bytes, HRESULT* result) {
+  present::GpuUse use;
+  if (result) *result = use.ok() ? E_FAIL : DXGI_ERROR_DEVICE_REMOVED;
+  if (!use.ok()) return outcome(nullptr, PipelineOutcome::kFailed, DXGI_ERROR_DEVICE_REMOVED);
   present::HostGpu* gpu = present::host_gpu();
-  if (result) *result = E_FAIL;
   ComPtr<ID3D12Device2> device;
   if (!gpu || FAILED(gpu->device.As(&device))) return nullptr;
   const std::wstring name = name_of(kind, identity);

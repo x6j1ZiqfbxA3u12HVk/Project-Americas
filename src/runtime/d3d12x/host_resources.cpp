@@ -226,13 +226,18 @@ void forget_host_targets() {
 
 }  // namespace
 
+// In a GpuUse scope from before the device is fetched: one fetched before a reattach completed
+// would make the texture on the lost device after its forget (and the new device's lists then
+// use it: an invalid call). While a reattach is under way, none is found or made.
 ID3D12Resource* host_texture(const void* console_resource, bool create) {
+  present::GpuUse use;
+  if (!use.ok()) return nullptr;
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !console_resource) return nullptr;
   Host& h = host();
   std::lock_guard g(h.lock);
   if (auto it = h.textures.find(console_resource); it != h.textures.end()) return it->second.Get();
-  if (!create || present::gpu_lost()) return nullptr;  // in a loss, not made (nor remembered as failed)
+  if (!create) return nullptr;
   D3D12_RESOURCE_DESC d{};
   uint64_t address = 0;
   if (!resource_memory(console_resource, &d, &address)) return nullptr;
@@ -308,6 +313,8 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
+  present::GpuUse use;  // as host_texture
+  if (!use.ok()) return {};
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !texture) return {};
   Host& h = host();
@@ -350,6 +357,8 @@ DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format) {
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
+  present::GpuUse use;  // as host_texture
+  if (!use.ok()) return {};
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !texture) return {};
   Host& h = host();
@@ -374,6 +383,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
 // R16, 32-bit ones R32 (typeless: views pick unorm, uint or float). The plane pass
 // (list.cpp) draws it into the depth plane before the depth texture is used as a target.
 ID3D12Resource* host_depth_twin(const void* console_resource, bool create) {
+  present::GpuUse use;  // as host_texture
+  if (!use.ok()) return nullptr;
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !console_resource) return nullptr;
   ID3D12Resource* depth = host_texture(console_resource, create);
@@ -381,7 +392,7 @@ ID3D12Resource* host_depth_twin(const void* console_resource, bool create) {
   Host& h = host();
   std::lock_guard g(h.lock);
   if (auto it = h.twins.find(console_resource); it != h.twins.end()) return it->second.Get();
-  if (!create || present::gpu_lost()) return nullptr;
+  if (!create) return nullptr;
   D3D12_RESOURCE_DESC d = depth->GetDesc();
   if (!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return nullptr;
   switch (d.Format) {

@@ -1920,72 +1920,95 @@ TEST_CASE(d3d12x_graphics_pipeline_from_files) {
 // memory copy test's work, again). Tests after this one run on the new device.
 TEST_CASE(d3d12x_reattach_after_a_lost_device) {
   using namespace am;
-  rt::present::HostGpu* gpu = rt::present::host_gpu();
-  if (!gpu) return;
+  if (!rt::present::host_gpu()) return;
   const bool was_on = rt::present::gpu_reattach_on();
   rt::present::set_gpu_reattach(true);
   // Made on the first device (each is made again on the new one).
   CHECK(translated_root_signature() && translated_shader_heap() && sampler_heap() && bindings_table());
-  const uint32_t generation = rt::present::gpu_generation();
-  Microsoft::WRL::ComPtr<ID3D12Device5> d5;
-  CHECK(SUCCEEDED(gpu->device.As(&d5)));
-  if (!d5) {
-    rt::present::set_gpu_reattach(was_on);
-    return;
-  }
-  d5->RemoveDevice();
-  CHECK(FAILED(gpu->device->GetDeviceRemovedReason()));
-  gpu->submit(0, nullptr);  // a submission sees the loss and starts the reattach
-  const auto start = std::chrono::steady_clock::now();
-  while (rt::present::gpu_generation() == generation && std::chrono::steady_clock::now() - start < std::chrono::seconds(60)) Sleep(10);
-  CHECK(rt::present::gpu_generation() == generation + 1);
-  CHECK(!rt::present::gpu_lost());
-  rt::present::HostGpu* fresh = rt::present::host_gpu();
-  CHECK(fresh && fresh != gpu && fresh->device.Get() != gpu->device.Get());
-  if (!fresh || fresh == gpu) {
-    rt::present::set_gpu_reattach(was_on);
-    return;
-  }
-  CHECK(SUCCEEDED(fresh->device->GetDeviceRemovedReason()));
-  // The back end's objects are on the new device.
-  const auto on_fresh = [&](ID3D12DeviceChild* child) {
-    Microsoft::WRL::ComPtr<ID3D12Device> owner;
-    return child && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == fresh->device.Get();
-  };
-  CHECK(on_fresh(translated_root_signature()));
-  CHECK(on_fresh(translated_split_root_signature()));
-  CHECK(on_fresh(translated_shader_heap()));
-  CHECK(on_fresh(sampler_heap()));
-  CHECK(bindings_table() != 0);
-  // Title memory copies on the GPU, as d3d12x_memory_copies_run_on_the_gpu_in_order.
-  auto* mem = static_cast<uint8_t*>(rt::mem::allocate_title_range(65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-  CHECK(mem != nullptr);
-  if (mem) {
-    for (int i = 0; i < 65536; ++i) mem[i] = static_cast<uint8_t>(i * 5 + 3);
-    std::vector<uint8_t> before(mem, mem + 65536);
-    CHECK(open_gpu_window(reinterpret_cast<uint64_t>(mem)));
-    const uint64_t base = reinterpret_cast<uint64_t>(mem);
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-    fresh->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
-    fresh->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
-    flush_page_table(list.Get());
-    flush_bindings(list.Get());
-    ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
-    list->SetDescriptorHeaps(2, heaps);
-    CHECK(record_memory_copy(list.Get(), bindings_table(), base + 2001, base + 5, 41, false, 0));
-    CHECK(record_memory_copy(list.Get(), bindings_table(), base + 9002, 0, 12, true, 0x11223344u));
-    list->Close();
-    run_flushed(fresh, list.Get());
+  std::string why;
+  const bool dxc = host::dxc_available(&why);
+  const host::CompileResult vs = dxc ? host::compile_hlsl("float4 main(float4 p : POSITION0) : SV_Position { return p; }", "main", "vs_6_6")
+                                     : host::CompileResult{};
+  const host::CompileResult ps = dxc ? host::compile_hlsl("float4 main() : SV_Target { return 1; }", "main", "ps_6_6") : host::CompileResult{};
+  // Twice: the second loss is of a device made by a reattach (in run 1203-0203 the game's
+  // pipelines made during the first reattach broke the second device).
+  for (int round = 0; round < 2; ++round) {
+    rt::present::HostGpu* gpu = rt::present::host_gpu();
+    const uint32_t generation = rt::present::gpu_generation();
+    Microsoft::WRL::ComPtr<ID3D12Device5> d5;
+    CHECK(gpu && SUCCEEDED(gpu->device.As(&d5)));
+    if (!d5) break;
+    d5->RemoveDevice();
+    CHECK(FAILED(gpu->device->GetDeviceRemovedReason()));
+    gpu->submit(0, nullptr);  // a submission sees the loss and starts the reattach
+    const auto start = std::chrono::steady_clock::now();
+    while (rt::present::gpu_generation() == generation && std::chrono::steady_clock::now() - start < std::chrono::seconds(60)) Sleep(10);
+    CHECK(rt::present::gpu_generation() == generation + 1);
+    CHECK(!rt::present::gpu_lost());
+    rt::present::HostGpu* fresh = rt::present::host_gpu();
+    CHECK(fresh && fresh != gpu && fresh->device.Get() != gpu->device.Get());
+    if (!fresh || fresh == gpu) break;
     CHECK(SUCCEEDED(fresh->device->GetDeviceRemovedReason()));
-    std::vector<uint8_t> want = before;
-    std::memmove(want.data() + 2001, before.data() + 5, 41);
-    const uint8_t pattern[4] = {0x44, 0x33, 0x22, 0x11};
-    for (int i = 0; i < 12; ++i) want[9002 + i] = pattern[i & 3];
-    int wrong = 0;
-    for (int i = 0; i < 65536; ++i) wrong += mem[i] != want[i];
-    CHECK(wrong == 0);
-    VirtualFree(mem, 0, MEM_RELEASE);
+    // The back end's objects are on the new device.
+    const auto on_fresh = [&](ID3D12DeviceChild* child) {
+      Microsoft::WRL::ComPtr<ID3D12Device> owner;
+      return child && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == fresh->device.Get();
+    };
+    CHECK(on_fresh(translated_root_signature()));
+    CHECK(on_fresh(translated_split_root_signature()));
+    CHECK(on_fresh(translated_graphics_root_signature()));
+    CHECK(on_fresh(translated_shader_heap()));
+    CHECK(on_fresh(sampler_heap()));
+    CHECK(bindings_table() != 0);
+    // A graphics pipeline on the new device (the pipeline library opened again on it).
+    if (vs.ok && ps.ok) {
+      D3D12_INPUT_ELEMENT_DESC e{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+      d.VS = {vs.dxil.data(), vs.dxil.size()};
+      d.PS = {ps.dxil.data(), ps.dxil.size()};
+      d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+      d.SampleMask = UINT_MAX;
+      d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+      d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+      d.InputLayout = {&e, 1};
+      d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+      d.NumRenderTargets = 1;
+      d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+      d.SampleDesc.Count = 1;
+      ID3D12PipelineState* pso = make_host_graphics_pipeline(d, "a reattach test");
+      CHECK(on_fresh(pso));
+      if (pso) pso->Release();
+    }
+    // Title memory copies on the GPU, as d3d12x_memory_copies_run_on_the_gpu_in_order.
+    auto* mem = static_cast<uint8_t*>(rt::mem::allocate_title_range(65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    if (mem) {
+      for (int i = 0; i < 65536; ++i) mem[i] = static_cast<uint8_t>(i * 5 + 3 + round);
+      std::vector<uint8_t> before(mem, mem + 65536);
+      CHECK(open_gpu_window(reinterpret_cast<uint64_t>(mem)));
+      const uint64_t base = reinterpret_cast<uint64_t>(mem);
+      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+      fresh->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+      fresh->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+      flush_page_table(list.Get());
+      flush_bindings(list.Get());
+      ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+      list->SetDescriptorHeaps(2, heaps);
+      CHECK(record_memory_copy(list.Get(), bindings_table(), base + 2001, base + 5, 41, false, 0));
+      CHECK(record_memory_copy(list.Get(), bindings_table(), base + 9002, 0, 12, true, 0x11223344u));
+      list->Close();
+      run_flushed(fresh, list.Get());
+      CHECK(SUCCEEDED(fresh->device->GetDeviceRemovedReason()));
+      std::vector<uint8_t> want = before;
+      std::memmove(want.data() + 2001, before.data() + 5, 41);
+      const uint8_t pattern[4] = {0x44, 0x33, 0x22, 0x11};
+      for (int i = 0; i < 12; ++i) want[9002 + i] = pattern[i & 3];
+      int wrong = 0;
+      for (int i = 0; i < 65536; ++i) wrong += mem[i] != want[i];
+      CHECK(wrong == 0);
+      VirtualFree(mem, 0, MEM_RELEASE);
+    }
   }
   rt::present::set_gpu_reattach(was_on);
 }
