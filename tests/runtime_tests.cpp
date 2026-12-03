@@ -4,10 +4,14 @@
 
 #include <atomic>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <vector>
 
 #include "runtime/gdk/runtime.h"
 #include "runtime/gdk/task_queue.h"
+#include "runtime/files/console_paths.h"
+#include "runtime/hle/registry.h"
 #include "test.h"
 
 namespace {
@@ -227,4 +231,147 @@ TEST_CASE(async_begin_failure_cancel_and_run) {
   CHECK(async_get_status(&d, true) == 7);
   CHECK(thread_set_time_sensitive(true) == S_OK && thread_is_time_sensitive());
   thread_set_time_sensitive(false);
+}
+
+// XGameSave (game_save.cpp): a container's blobs written, read back, changed all at once, and
+// found again by a new provider; in a folder of its own under the temp directory.
+TEST_CASE(game_save_round_trip) {
+  wchar_t temp[MAX_PATH] = {};
+  GetTempPathW(MAX_PATH, temp);
+  const std::filesystem::path root = std::filesystem::path(temp) / (L"am_saves_test_" + std::to_wstring(GetCurrentProcessId()));
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  am::rt::files::configure({root / L"title", root / L"userdata" / L"persistent", root / L"userdata" / L"temp"});
+  const GUID cls = guid("704c3f58-e629-4cc2-b197-30511b996fe2"), iid = guid("1bfff3af-f14a-40a3-8e35-9ada906593f9");
+  void* object = nullptr;
+  CHECK(query_api(&cls, &iid, &object) == S_OK && object);
+  void** vt = *static_cast<void***>(object);
+  struct Info {
+    const char* name;
+    const char* display;
+    uint32_t blobs;
+    uint64_t size;
+    int64_t time;
+    bool sync;
+  };
+  struct BlobInfo {
+    const char* name;
+    uint32_t size;
+  };
+  struct Blob {
+    BlobInfo info;
+    uint8_t* data;
+  };
+  using InfoCallback = bool (*)(const Info*, void*);
+  using Init = HRESULT(WINAPI*)(void*, void*, const char*, bool, void**);
+  using Close = void(WINAPI*)(void*, void*);
+  using Quota = HRESULT(WINAPI*)(void*, void*, int64_t*);
+  using Delete = HRESULT(WINAPI*)(void*, void*, const char*);
+  using GetInfo = HRESULT(WINAPI*)(void*, void*, const char*, void*, InfoCallback);
+  using Enumerate = HRESULT(WINAPI*)(void*, void*, void*, InfoCallback);
+  using Create = HRESULT(WINAPI*)(void*, void*, const char*, void**);
+  using Read = HRESULT(WINAPI*)(void*, void*, const char* const*, uint32_t*, size_t, Blob*);
+  using CreateUpdate = HRESULT(WINAPI*)(void*, void*, const char*, void**);
+  using Write = HRESULT(WINAPI*)(void*, void*, const char*, const uint8_t*, size_t);
+  using DeleteBlob = HRESULT(WINAPI*)(void*, void*, const char*);
+  using Submit = HRESULT(WINAPI*)(void*, void*);
+  using SubmitAsync = HRESULT(WINAPI*)(void*, void*, AsyncBlock*);
+  using SubmitResult = HRESULT(WINAPI*)(void*, AsyncBlock*);
+  const auto init = reinterpret_cast<Init>(vt[3]);
+  const auto close_provider = reinterpret_cast<Close>(vt[6]);
+  const auto quota = reinterpret_cast<Quota>(vt[7]);
+  const auto remove = reinterpret_cast<Delete>(vt[10]);
+  const auto info = reinterpret_cast<GetInfo>(vt[13]);
+  const auto enumerate = reinterpret_cast<Enumerate>(vt[14]);
+  const auto create = reinterpret_cast<Create>(vt[16]);
+  const auto close_container = reinterpret_cast<Close>(vt[17]);
+  const auto read = reinterpret_cast<Read>(vt[20]);
+  const auto create_update = reinterpret_cast<CreateUpdate>(vt[23]);
+  const auto close_update = reinterpret_cast<Close>(vt[24]);
+  const auto write = reinterpret_cast<Write>(vt[25]);
+  const auto delete_blob = reinterpret_cast<DeleteBlob>(vt[26]);
+  const auto submit = reinterpret_cast<Submit>(vt[27]);
+  const auto submit_async = reinterpret_cast<SubmitAsync>(vt[28]);
+  const auto submit_result = reinterpret_cast<SubmitResult>(vt[29]);
+
+  void* provider = nullptr;
+  CHECK(init(object, nullptr, "00000000-0000-0000-0000-00006f3a1c2b", false, &provider) == S_OK && provider);
+  int64_t left = 0;
+  CHECK(quota(object, provider, &left) == S_OK && left == (int64_t{256} << 20));
+  void* container = nullptr;
+  CHECK(create(object, provider, "Saves/Slot_1.dat", &container) == S_OK && container);
+  int seen = 0;
+  const InfoCallback count = [](const Info*, void* n) {
+    ++*static_cast<int*>(n);
+    return true;
+  };
+  CHECK(info(object, provider, "Saves/Slot_1.dat", &seen, count) == S_OK && seen == 0);  // no update yet: none
+
+  void* update = nullptr;
+  const uint8_t a[] = {1, 2, 3}, b[] = {9, 8, 7, 6, 5};
+  CHECK(create_update(object, container, "Slot one", &update) == S_OK && update);
+  CHECK(write(object, update, "state", a, sizeof a) == S_OK);
+  CHECK(write(object, update, "player", b, sizeof b) == S_OK);
+  CHECK(write(object, update, "state", b, sizeof b) == E_INVALIDARG);  // one change a blob
+  CHECK(submit(object, update) == S_OK);
+  close_update(object, update);
+
+  struct Seen {
+    std::string name, display;
+    uint32_t blobs = 0;
+    uint64_t size = 0;
+  } got;
+  const InfoCallback keep = [](const Info* i, void* out) {
+    auto* s = static_cast<Seen*>(out);
+    s->name = i->name, s->display = i->display, s->blobs = i->blobs, s->size = i->size;
+    return true;
+  };
+  CHECK(info(object, provider, "Saves/Slot_1.dat", &got, keep) == S_OK);
+  CHECK(got.name == "Saves/Slot_1.dat" && got.display == "Slot one" && got.blobs == 2 && got.size == 8);
+
+  // Read: the XGameSaveBlob array, then each blob's bytes and name, in the caller's buffer.
+  const char* names[] = {"player", "state"};
+  uint32_t n = 2;
+  const size_t need = 2 * sizeof(Blob) + sizeof b + 7 + sizeof a + 6;
+  std::vector<uint8_t> buffer(need);
+  CHECK(read(object, container, names, &n, need - 1, reinterpret_cast<Blob*>(buffer.data())) == static_cast<HRESULT>(0x80830007));
+  n = 2;
+  CHECK(read(object, container, names, &n, need, reinterpret_cast<Blob*>(buffer.data())) == S_OK && n == 2);
+  const Blob* blobs = reinterpret_cast<const Blob*>(buffer.data());
+  CHECK(std::string(blobs[0].info.name) == "player" && blobs[0].info.size == sizeof b && std::memcmp(blobs[0].data, b, sizeof b) == 0);
+  CHECK(std::string(blobs[1].info.name) == "state" && blobs[1].info.size == sizeof a && std::memcmp(blobs[1].data, a, sizeof a) == 0);
+  const char* missing[] = {"nothing"};
+  n = 1;
+  CHECK(read(object, container, missing, &n, need, reinterpret_cast<Blob*>(buffer.data())) == static_cast<HRESULT>(0x80830008));
+
+  // An update on a queue: one blob deleted, one changed; the rest kept.
+  TaskQueue* q = nullptr;
+  CHECK(queue_create(DispatchMode::Manual, DispatchMode::Manual, &q) == S_OK);
+  CHECK(create_update(object, container, nullptr, &update) == S_OK);
+  CHECK(delete_blob(object, update, "player") == S_OK);
+  CHECK(write(object, update, "state", b, sizeof b) == S_OK);
+  AsyncBlock block{};
+  block.queue = q;
+  CHECK(submit_async(object, update, &block) == S_OK);
+  close_update(object, update);  // the submission keeps its own copy
+  CHECK(queue_dispatch(q, PortId::Work, 0));
+  queue_dispatch(q, PortId::Completion, 0);
+  CHECK(async_get_status(&block, true) == S_OK && submit_result(object, &block) == S_OK);
+  queue_close(q);
+  close_container(object, container);
+  close_provider(object, provider);
+
+  // A new provider (the next run) finds it.
+  CHECK(init(object, nullptr, "00000000-0000-0000-0000-00006f3a1c2b", false, &provider) == S_OK);
+  got = Seen{};
+  int containers = 0;
+  CHECK(enumerate(object, provider, &containers, count) == S_OK && containers == 1);
+  CHECK(info(object, provider, "Saves/Slot_1.dat", &got, keep) == S_OK && got.blobs == 1 && got.size == sizeof b &&
+        got.display == "Slot one");
+  CHECK(quota(object, provider, &left) == S_OK && left < (int64_t{256} << 20));
+  CHECK(remove(object, provider, "Saves/Slot_1.dat") == S_OK);
+  containers = 0;
+  CHECK(enumerate(object, provider, &containers, count) == S_OK && containers == 0);
+  close_provider(object, provider);
+  std::filesystem::remove_all(root, ec);
 }

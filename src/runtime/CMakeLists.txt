@@ -12,6 +12,7 @@ add_library(am_runtime STATIC
   tls.cpp
   files/console_paths.cpp
   gdk/catalog.cpp
+  gdk/game_save.cpp
   gdk/offline.cpp
   gdk/runtime.cpp
   gdk/task_queue.cpp

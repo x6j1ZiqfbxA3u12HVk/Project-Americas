@@ -65,6 +65,7 @@ struct Interface {
 // Each area adds its interfaces.
 void add_task_queue_interfaces(std::vector<Interface>& out);
 void add_offline_interfaces(std::vector<Interface>& out);
+void add_game_save_interfaces(std::vector<Interface>& out);  // game_save.cpp
 void add_system_interfaces(std::vector<Interface>& out);  // the catalogue of areas not done yet
 
 // The xgameruntime.dll exports, for the import registry.

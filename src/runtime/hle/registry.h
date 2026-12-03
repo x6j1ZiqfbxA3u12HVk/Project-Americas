@@ -2,6 +2,7 @@
 
 // Our implementations of the title's imports.
 
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -47,6 +48,9 @@ void add_files(std::vector<hle::Function>& out);
 // For our own readers (DirectStorage): a read-only handle by the title's rules, or
 // INVALID_HANDLE_VALUE with the last error set.
 void* open_for_reading(const wchar_t* path);
+// Where XGameSave keeps the title's saves: userdata\saves (beside S:\ and T:\); empty before
+// configure.
+std::wstring saves_folder();
 }
 
 namespace am {

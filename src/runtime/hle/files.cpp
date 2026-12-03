@@ -282,6 +282,8 @@ void* open_for_reading(const wchar_t* path) {
   return my_CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+std::wstring saves_folder() { return g_map ? (g_map->roots().persistent.parent_path() / L"saves").wstring() : std::wstring(); }
+
 void configure(const Roots& roots) {
   std::error_code ec;
   std::filesystem::create_directories(roots.persistent, ec);

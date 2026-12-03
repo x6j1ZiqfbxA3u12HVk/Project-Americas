@@ -2,9 +2,10 @@
 
 #include <string>
 
-// The host's D3D12 device, one per process: the graphics back end records into it and the
-// presenter shows through it. Made on first use on the high-performance adapter; nullptr when
-// the PC has no D3D12 GPU (frames are then counted but not drawn).
+// The host's D3D12 device (a new one replaces it after a loss: reattach, below): the graphics
+// back end records into it and the presenter shows through it. Made on first use on the
+// high-performance adapter; nullptr when the PC has no D3D12 GPU (frames are then counted but
+// not drawn).
 //
 // Console commands go to it as they are made (each console call becomes the host call that does
 // the same), and shaders arrive compiled ahead of time: there is no translation while the game
@@ -15,6 +16,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -40,12 +42,49 @@ struct HostGpu {
   bool wait_for(uint64_t value, unsigned ms);
 
   std::mutex submit_lock;  // queue submissions and their fence values stay in order
+  uint32_t generation = 0;  // which device this is: 0 the first, +1 at each reattach
 
- private:
-  uint64_t next_ = 1;
+  uint64_t next_ = 1;  // the next fence value (a reattached device's fence continues from here)
 };
 
+// The current device: after a lost device it is replaced by a new one (reattach), so callers
+// fetch it again rather than keep it.
 HostGpu* host_gpu();
+
+// Reattach: after a lost device (a GPU timeout or page fault), a new device is made on the same
+// adapter (ID3D12DeviceFactory, not the process's device singleton, which would hand back the
+// lost one while anything still references it) and the back end's host objects are made again
+// as they are needed: the title's GPU memory is host memory (windows over it), so only caches
+// are lost (textures, targets, pipelines, lists), and render targets are drawn again each frame.
+// AMERICAS_REATTACH=1: on (off by default while it is being completed: frames are then counted
+// but not shown after a loss, as before).
+//
+// Host work (recording into host lists, submitting, presenting, making host objects) runs in a
+// GpuUse scope. A reattach stops new host work (ok() false: skip it), waits for the scopes that
+// began before the loss to end, has each part of the back end forget its host objects
+// (on_gpu_reattach, lower order first), then makes the new device. Scopes nest.
+class GpuUse {
+ public:
+  GpuUse();
+  ~GpuUse();
+  GpuUse(const GpuUse&) = delete;
+  GpuUse& operator=(const GpuUse&) = delete;
+  bool ok() const { return ok_; }
+
+ private:
+  bool ok_ = false;
+  bool counted_ = false;  // in its thread's count (reattach on)
+};
+// The device's generation (HostGpu::generation of the current one): objects made for an older
+// one are not used.
+uint32_t gpu_generation();
+// A loss is known and the new device not made yet: host work is skipped.
+bool gpu_lost();
+// Where a loss is seen (a submission, a present): the report, then a reattach (once per device).
+void note_gpu_lost(ID3D12Device* device);
+// What a part of the back end forgets at a reattach: its host objects (released or abandoned),
+// to be made again on the new device as they are needed. Called with no GpuUse scope open.
+void on_gpu_reattach(int order, void (*forget)());
 
 // AMERICAS_D3D12_DRED: D3D12's device-removed data (breadcrumbs, page faults) is kept, and
 // written to the log when the device is lost.

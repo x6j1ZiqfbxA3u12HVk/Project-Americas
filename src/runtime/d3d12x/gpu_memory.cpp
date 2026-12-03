@@ -39,6 +39,8 @@ struct Window {
   ComPtr<ID3D12Resource> buffer;
 };
 
+void forget_memory();  // at a reattach (GpuMemory::forget)
+
 struct GpuMemory {
   std::mutex lock;
   bool started = false, usable = false;
@@ -438,6 +440,16 @@ struct GpuMemory {
     started = true;
     present::HostGpu* gpu = present::host_gpu();
     if (!gpu || FAILED(gpu->device.As(&device))) return false;
+    if (!make_device_objects()) return false;
+    windows.emplace_back();  // window numbers start at 1: entry 0 means none
+    usable = true;
+    present::on_gpu_reattach(100, &forget_memory);  // after the views' owners have forgotten theirs
+    return true;
+  }
+
+  // The shader heap (the page table's view, null views in every other slot), the page table and
+  // the root signatures, on `device`.
+  bool make_device_objects() {
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return fail("no shader-visible heap");
     step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -540,8 +552,134 @@ struct GpuMemory {
         FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&mesh_root)))) {
       logf("gpu memory: no mesh root signature (mesh pipelines are not made)");
     }
-    windows.emplace_back();  // window numbers start at 1: entry 0 means none
+    return true;
+  }
+
+  // A reattach (host_gpu.h): the lost device's objects are let go; what the CPU knows is kept
+  // (the page table's entries, each window's place and number, the lazy chunks and which tile
+  // each page had) and made again on the new device at the next use (rebuild). Texture views'
+  // slots are all free again: their owners forgot them first (on_gpu_reattach's order).
+  bool lost = false;
+  void forget() {
+    if (!usable) return;
+    heap.Reset();
+    root.Reset();
+    graphics_root.Reset();
+    mesh_root.Reset();
+    split_root.Reset();
+    table.Reset();
+    uploads.clear();
+    for (Window& w : windows) {
+      w.buffer.Reset();
+      w.heap.Reset();
+    }
+    for (auto& [chunk, c] : lazy_chunks) c.vram.Reset();
+    for (TileHeap& t : tile_heaps) t.heap.Reset();
+    device.Reset();
+    lost = true;
+  }
+
+  // The window's raw view at its slot (a null view for a window not made again).
+  void write_window_view(uint32_t n, const Window& w) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R32_TYPELESS;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uv.Buffer.NumElements = w.buffer ? static_cast<UINT>(w.size / 4) : 1u;
+    uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += SIZE_T{n} * step;
+    device->CreateUnorderedAccessView(w.buffer.Get(), nullptr, &uv, h);
+  }
+
+  // After forget, on the new device: everything as it was, at the same numbers (the page table's
+  // entries name windows; lazy pages name tiles): title allocations and the pool opened again,
+  // the lazy chunks' reserved copies made again with their tiles mapped and every mapped page
+  // uploaded again, the page table uploaded again whole. Under lock.
+  bool rebuild() {
+    lost = false;
+    usable = false;
+    const uint64_t t0 = GetTickCount64();
+    present::HostGpu* gpu = present::host_gpu();
+    if (!gpu || FAILED(gpu->device.As(&device))) return false;
+    std::fill(live.begin(), live.end(), 0u);
+    ++live_generation;
+    next_view = shader::kNullMemoryView;
+    free_views.clear();
+    if (!make_device_objects()) return false;
+    for (TileHeap& t : tile_heaps) {
+      D3D12_HEAP_DESC hd{};
+      hd.SizeInBytes = uint64_t{kTilesPerHeap} * kPage;
+      hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+      hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+      if (t.system) {
+        hd.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+        hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+        hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+      }
+      hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+      if (FAILED(device->CreateHeap(&hd, IID_PPV_ARGS(&t.heap)))) logf("gpu memory: rebuild: a heap of lazy-pool tiles not made again");
+    }
+    uint32_t made = 0, refused = 0;
+    uint64_t pages_again = 0;
+    for (uint32_t n = 1; n < windows.size(); ++n) {
+      Window& w = windows[n];
+      const auto lazy = lazy_by_window.find(n);
+      if (lazy != lazy_by_window.end()) {
+        LazyChunk& c = lazy_chunks[lazy->second];
+        D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, w.size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        if (SUCCEEDED(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&c.vram)))) {
+          c.vram->SetName(widen("lazy pool chunk " + std::to_string(lazy->second)).c_str());
+          w.buffer = c.vram;
+          std::map<int32_t, std::pair<std::vector<D3D12_TILED_RESOURCE_COORDINATE>, std::vector<UINT>>> by_heap;
+          for (uint64_t k = 0; k < c.pages; ++k) {
+            const int32_t t = c.tile[k];
+            if (t < 0 || !tile_heaps[t / kTilesPerHeap].heap) {
+              if (t >= 0) {  // its heap was not made again: no tile
+                --tiles_used[tile_heaps[t / kTilesPerHeap].system];
+                c.tile[k] = -1;
+              }
+              continue;
+            }
+            auto& [at, offsets] = by_heap[t / static_cast<int32_t>(kTilesPerHeap)];
+            at.push_back({static_cast<UINT>(k), 0, 0, 0});
+            offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
+            mark_lazy(c, lazy->second, k, true);  // its bytes again, before work that reads it
+            ++pages_again;
+          }
+          for (auto& [h, g] : by_heap) {
+            const std::vector<UINT> ones(g.first.size(), 1u);
+            gpu->queue->UpdateTileMappings(c.vram.Get(), static_cast<UINT>(g.first.size()), g.first.data(), nullptr,
+                                           tile_heaps[h].heap.Get(), static_cast<UINT>(g.second.size()), nullptr, g.second.data(),
+                                           ones.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+          }
+        }
+      } else if (w.size) {
+        // A title allocation (or the pool's mirror view): opened in place again.
+        if (n != pool_window) mem::release_for_host_write(reinterpret_cast<const void*>(w.base), w.size);
+        D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, w.size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        if (FAILED(device->OpenExistingHeapFromAddress(reinterpret_cast<void*>(w.base), IID_PPV_ARGS(&w.heap))) ||
+            FAILED(device->CreatePlacedResource(w.heap.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&w.buffer)))) {
+          w.heap.Reset();
+          w.buffer.Reset();
+        } else {
+          w.buffer->SetName(widen("window over 0x" + hex(w.base) + " (" + format_bytes(w.size) + ")").c_str());
+        }
+      }
+      (w.buffer ? made : refused) += 1;
+      write_window_view(n, w);
+      set_live(n, true);
+    }
+    {
+      std::lock_guard p(pending_lock);
+      pending.clear();
+      for (const auto& [chunk, entries] : known) pending.emplace_back(chunk << 10, std::vector<uint32_t>(entries.get(), entries.get() + 1024));
+    }
     usable = true;
+    logf("gpu memory: rebuilt on the new device in %llu ms: %u windows made again (%u not), %llu lazy pages to upload again, "
+         "%zu page-table chunks",
+         static_cast<unsigned long long>(GetTickCount64() - t0), made, refused, static_cast<unsigned long long>(pages_again), known.size());
     return true;
   }
 
@@ -622,14 +760,7 @@ struct GpuMemory {
   // A window's raw view at its index; returns the index.
   uint32_t add_window(Window w) {
     const uint32_t n = static_cast<uint32_t>(windows.size());
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-    uv.Format = DXGI_FORMAT_R32_TYPELESS;
-    uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    uv.Buffer.NumElements = static_cast<UINT>(w.size / 4);
-    uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
-    h.ptr += SIZE_T{n} * step;
-    device->CreateUnorderedAccessView(w.buffer.Get(), nullptr, &uv, h);
+    write_window_view(n, w);
     windows.push_back(std::move(w));
     set_live(n, true);
     return n;
@@ -689,6 +820,7 @@ struct GpuMemory {
   // it by then; one that still did would read zeros, not the memory of the texture it viewed).
   void release_view(uint32_t n) {
     if (!n || n >= kHeapSize || n == shader::kNullMemoryView || n < windows.size()) return;
+    if (!(live[n >> 5] & (1u << (n & 31)))) return;  // not handed out (on this device: a reattach freed every view)
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -748,7 +880,14 @@ GpuMemory& memory() {
 GpuMemory* ready() {
   GpuMemory& m = memory();
   if (!m.started) m.start();
-  return m.usable ? &m : nullptr;
+  if (m.lost && !present::gpu_lost()) m.rebuild();
+  return m.usable && !m.lost ? &m : nullptr;
+}
+
+void forget_memory() {
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  m.forget();
 }
 
 // The title memory's listener: views of physical pages mapped or unmapped.
@@ -822,12 +961,20 @@ bool open_gpu_window(uint64_t address) {
 }
 
 ID3D12DescriptorHeap* translated_shader_heap() {
-  static std::atomic<ID3D12DescriptorHeap*> made{nullptr};  // made once, never replaced
-  if (ID3D12DescriptorHeap* h = made.load(std::memory_order_acquire)) return h;
+  // Made once per device (a reattach makes it again): kept with its generation.
+  static std::atomic<ID3D12DescriptorHeap*> made{nullptr};
+  static std::atomic<uint32_t> made_for{UINT32_MAX};
+  const uint32_t generation = present::gpu_generation();
+  if (made_for.load(std::memory_order_acquire) == generation) {
+    if (ID3D12DescriptorHeap* h = made.load(std::memory_order_acquire)) return h;
+  }
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
   ID3D12DescriptorHeap* h = m ? m->heap.Get() : nullptr;
-  if (h) made.store(h, std::memory_order_release);
+  if (h) {
+    made.store(h, std::memory_order_release);
+    made_for.store(generation, std::memory_order_release);
+  }
   return h;
 }
 

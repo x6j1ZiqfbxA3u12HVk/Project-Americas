@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -28,7 +29,7 @@ uint64_t HostGpu::submit(UINT count, ID3D12CommandList* const* lists) {
   if (count) queue->ExecuteCommandLists(count, lists);
   const uint64_t v = next_++;
   queue->Signal(fence.Get(), v);
-  if (FAILED(device->GetDeviceRemovedReason())) report_device_removed(device.Get());
+  if (FAILED(device->GetDeviceRemovedReason())) note_gpu_lost(device.Get());
   return v;
 }
 
@@ -107,11 +108,23 @@ std::vector<uint64_t> dred_named_traces() {
 void report_dred(ID3D12Device* device);
 
 void report_device_removed(ID3D12Device* device) {
-  static std::atomic<bool> told{false};
-  if (told.exchange(true)) return;
+  note_gpu_lost(device);
+}
+
+namespace {
+// Once per device: the report, then the reattach.
+void report_loss_once(ID3D12Device* device) {
+  static std::mutex lock;
+  static std::vector<ID3D12Device*> told;
+  {
+    std::lock_guard g(lock);
+    if (std::find(told.begin(), told.end(), device) != told.end()) return;
+    told.push_back(device);
+  }
   report_dred(device);
   if (const LossReporter more = g_loss_reporter.load()) more();
 }
+}  // namespace
 
 void report_dred(ID3D12Device* device) {
   logf("gpu: the device was lost (0x%08lx)%s", static_cast<unsigned long>(device->GetDeviceRemovedReason()),
@@ -242,8 +255,16 @@ void CALLBACK on_debug_message(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY se
   logf("d3d12 debug (%s, id %d): %s", severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error" : "warning", static_cast<int>(id), text);
 }
 
-HostGpu* make() {
-  if (dred_enabled()) {
+// d3d12.h's CLSIDs (CLSID_D3D12DeviceFactory, CLSID_D3D12DeviceRemovedExtendedData), kept here
+// so this file needs no initguid.h.
+constexpr GUID kDeviceFactory = {0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
+constexpr GUID kDredConfig = {0x4a75bbc4, 0x9ff4, 0x4ad8, {0x9f, 0x18, 0xab, 0xae, 0x84, 0xdc, 0x5f, 0xf2}};
+
+// The first device (old: null), or the one that replaces a lost `old` (a reattach): made by a
+// device factory that keeps no singleton, so the lost device, still referenced by objects of
+// ours, is not handed back; its fence continues `old`'s values (all of those read as done).
+HostGpu* make(const HostGpu* old) {
+  if (!old && dred_enabled()) {
     ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> d;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&d)))) {
       d->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
@@ -254,7 +275,7 @@ HostGpu* make() {
   }
   const bool gbv = !gbv_programs().empty();
   const bool debug = gbv || GetEnvironmentVariableA("AMERICAS_D3D12_DEBUG", nullptr, 0) != 0;
-  if (debug) {
+  if (debug && !old) {
     ComPtr<ID3D12Debug> d;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&d)))) {
       d->EnableDebugLayer();
@@ -279,7 +300,28 @@ HostGpu* make() {
     f6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&g->adapter));
   }
   if (!g->adapter) g->factory->EnumAdapters1(0, &g->adapter);
-  if (FAILED(D3D12CreateDevice(g->adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g->device)))) {
+  if (old) {
+    ComPtr<ID3D12DeviceFactory> df;
+    HRESULT hr = D3D12GetInterface(kDeviceFactory, IID_PPV_ARGS(&df));
+    if (SUCCEEDED(hr)) {
+      df->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
+      if (dred_enabled()) {
+        ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> d;
+        if (SUCCEEDED(df->GetConfigurationInterface(kDredConfig, IID_PPV_ARGS(&d)))) {
+          d->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+          d->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+          d->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
+      }
+      hr = df->CreateDevice(g->adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g->device));
+    }
+    if (FAILED(hr) || !g->device || g->device.Get() == old->device.Get()) {
+      logf("gpu: reattach: no new device yet (0x%08lx)", static_cast<unsigned long>(hr));
+      return nullptr;
+    }
+    g->generation = old->generation + 1;
+    g->next_ = old->next_;
+  } else if (FAILED(D3D12CreateDevice(g->adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g->device)))) {
     logf("gpu: no D3D12 device; frames are counted but not drawn");
     return nullptr;
   }
@@ -311,21 +353,155 @@ HostGpu* make() {
   D3D12_COMMAND_QUEUE_DESC qd{};
   qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   if (FAILED(g->device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g->queue))) ||
-      FAILED(g->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g->fence)))) {
+      FAILED(g->device->CreateFence(g->next_ - 1, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g->fence)))) {
     logf("gpu: no command queue or fence");
     return nullptr;
   }
   DXGI_ADAPTER_DESC1 ad{};
   g->adapter->GetDesc1(&ad);
-  logf("gpu: D3D12 on %s", narrow(ad.Description).c_str());
+  logf("gpu: D3D12 on %s%s", narrow(ad.Description).c_str(), old ? " (a new device after the loss)" : "");
   return g;
 }
 
 }  // namespace
 
+namespace {
+
+std::atomic<HostGpu*> g_current{nullptr};
+std::once_flag g_made;
+std::atomic<bool> g_lost{false};
+std::atomic<uint32_t> g_generation{0};
+
+// GpuUse: one counter per thread (its open scopes), so entering a scope touches no shared line.
+struct UseSlot {
+  std::atomic<int> depth{0};
+  DWORD thread = GetCurrentThreadId();
+};
+std::mutex g_slots_lock;
+std::vector<UseSlot*> g_slots;  // one per thread that ever used the GPU (kept: threads are few)
+thread_local UseSlot* t_slot = nullptr;
+
+UseSlot* my_slot() {
+  if (!t_slot) {
+    t_slot = new UseSlot;
+    std::lock_guard g(g_slots_lock);
+    g_slots.push_back(t_slot);
+  }
+  return t_slot;
+}
+
+struct Forget {
+  int order;
+  void (*forget)();
+};
+std::mutex g_forget_lock;
+std::vector<Forget> g_forgets;
+
+// AMERICAS_REATTACH=1: on (off by default until every part of the back end forgets its host
+// objects: bindings, pipelines, targets and the presenter still keep the lost device's).
+bool reattach_wanted() {
+  static const bool on = [] {
+    char text[8] = {};
+    return GetEnvironmentVariableA("AMERICAS_REATTACH", text, sizeof text) && text[0] == '1';
+  }();
+  return on;
+}
+
+// The reattach, on a thread of its own: host work stopped and drained, the back end's host
+// objects forgotten, a new device made (tried again while the adapter is still resetting).
+void reattach(HostGpu* lost) {
+  const uint64_t t0 = GetTickCount64();
+  logf("gpu: reattach: the device was lost; host work stops, a new device follows");
+  uint64_t told = t0;
+  for (;;) {
+    std::vector<DWORD> busy;
+    {
+      std::lock_guard g(g_slots_lock);
+      for (UseSlot* s : g_slots) {
+        if (s->depth.load(std::memory_order_seq_cst) > 0) busy.push_back(s->thread);
+      }
+    }
+    if (busy.empty()) break;
+    if (GetTickCount64() - told >= 5000) {
+      told = GetTickCount64();
+      std::string list;
+      for (DWORD id : busy) list += " " + std::to_string(id);
+      logf("gpu: reattach: threads still in host GPU work after %llu s:%s", static_cast<unsigned long long>((told - t0) / 1000), list.c_str());
+    }
+    Sleep(1);
+  }
+  std::vector<Forget> forgets;
+  {
+    std::lock_guard g(g_forget_lock);
+    forgets = g_forgets;
+  }
+  std::stable_sort(forgets.begin(), forgets.end(), [](const Forget& a, const Forget& b) { return a.order < b.order; });
+  for (const Forget& f : forgets) f.forget();
+  HostGpu* fresh = nullptr;
+  for (int attempt = 0; !fresh; ++attempt) {
+    fresh = make(lost);
+    if (!fresh) Sleep(attempt < 10 ? 500 : 2000);
+  }
+  g_current.store(fresh, std::memory_order_seq_cst);
+  g_generation.store(fresh->generation, std::memory_order_seq_cst);
+  g_lost.store(false, std::memory_order_seq_cst);
+  logf("gpu: reattach: generation %u on a new device, %.1f s after the loss (%zu parts forgot their host objects)", fresh->generation,
+       static_cast<double>(GetTickCount64() - t0) / 1000.0, forgets.size());
+  // The lost device's HostGpu is kept: threads may still hold it (its fence reads every value
+  // as done, so their waits end).
+}
+
+}  // namespace
+
+// Counted only while reattach is on (nothing to wait for otherwise). A scope that finds the
+// device lost does not count: the reattach waits only for those that began before it.
+GpuUse::GpuUse() {
+  if (!reattach_wanted()) {
+    ok_ = host_gpu() != nullptr;
+    return;
+  }
+  UseSlot* s = my_slot();
+  s->depth.fetch_add(1, std::memory_order_seq_cst);
+  if (g_lost.load(std::memory_order_seq_cst)) {
+    s->depth.fetch_sub(1, std::memory_order_seq_cst);
+    return;
+  }
+  counted_ = true;
+  ok_ = host_gpu() != nullptr;
+}
+
+GpuUse::~GpuUse() {
+  if (counted_) t_slot->depth.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+uint32_t gpu_generation() { return g_generation.load(std::memory_order_acquire); }
+
+bool gpu_lost() { return g_lost.load(std::memory_order_acquire); }
+
+void on_gpu_reattach(int order, void (*forget)()) {
+  std::lock_guard g(g_forget_lock);
+  g_forgets.push_back({order, forget});
+}
+
+void note_gpu_lost(ID3D12Device* device) {
+  report_loss_once(device);
+  HostGpu* current = g_current.load(std::memory_order_acquire);
+  if (!current || current->device.Get() != device || !reattach_wanted()) return;
+  // One reattach per lost device: the first to see it starts it.
+  static std::mutex lock;
+  static std::vector<ID3D12Device*> started;
+  {
+    std::lock_guard g(lock);
+    if (std::find(started.begin(), started.end(), device) != started.end()) return;
+    started.push_back(device);
+  }
+  g_lost.store(true, std::memory_order_seq_cst);
+  std::thread([current] { reattach(current); }).detach();
+}
+
 HostGpu* host_gpu() {
-  static HostGpu* const g = make();
-  return g;
+  std::call_once(g_made, [] { g_current.store(make(nullptr), std::memory_order_seq_cst); });
+  return g_current.load(std::memory_order_acquire);
 }
 
 }  // namespace am::rt::present
