@@ -518,12 +518,24 @@ void reattach(HostGpu* lost) {
     forgets = g_forgets;
   }
   std::stable_sort(forgets.begin(), forgets.end(), [](const Forget& a, const Forget& b) { return a.order < b.order; });
-  for (const Forget& f : forgets) f.forget();
+  const uint64_t drained = GetTickCount64();
+  logf("gpu: reattach: host work drained in %llu ms", static_cast<unsigned long long>(drained - t0));
+  for (const Forget& f : forgets) {  // each said when done (a step that hangs: the one after the last said)
+    const uint64_t at = GetTickCount64();
+    f.forget();
+    logf("gpu: reattach: forget step %d done in %llu ms", f.order, static_cast<unsigned long long>(GetTickCount64() - at));
+  }
+  const uint64_t forgotten = GetTickCount64();
   HostGpu* fresh = nullptr;
   for (int attempt = 0; !fresh; ++attempt) {
     fresh = make(lost);
-    if (!fresh) Sleep(attempt < 10 ? 500 : 2000);
+    if (!fresh) {
+      if (attempt % 5 == 0) logf("gpu: reattach: no new device yet (attempt %d, %llu ms after the forgets)", attempt + 1,
+                                 static_cast<unsigned long long>(GetTickCount64() - forgotten));
+      Sleep(attempt < 10 ? 500 : 2000);
+    }
   }
+  logf("gpu: reattach: the new device made in %llu ms", static_cast<unsigned long long>(GetTickCount64() - forgotten));
   g_current.store(fresh, std::memory_order_seq_cst);
   g_generation.store(fresh->generation, std::memory_order_seq_cst);
   g_lost.store(false, std::memory_order_seq_cst);

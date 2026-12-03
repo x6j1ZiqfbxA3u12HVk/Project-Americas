@@ -157,6 +157,19 @@ static bool show_planes(UINT plane_count, const PlaneParameters* planes, const c
       present::GpuUse use;  // the target and its present on one device (a reattach waits for both)
       // A target the back end draws into is on the GPU: shown from there. Else the title's memory.
       image.gpu = use.ok() ? host_texture(plane.resources[0], false) : nullptr;
+      {
+        // Where the frame shown comes from, said when that changes (and after each reattach): a
+        // target the GPU draws, or the title's memory (black while the GPU draws elsewhere).
+        static std::atomic<int> source{-1};
+        static std::atomic<uint32_t> generation{UINT32_MAX};
+        static std::atomic<int> told{0};
+        const int now = image.gpu ? 1 : use.ok() ? 0 : 2;
+        const uint32_t g = present::gpu_generation();
+        if ((source.exchange(now) != now || generation.exchange(g) != g) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
+          logf("present: frames shown from %s (device generation %u)",
+               now == 1 ? "the GPU's texture of the plane" : now == 0 ? "the title's memory (no host texture of the plane)" : "nothing (the device is being replaced)", g);
+        }
+      }
       image.left = left;
       image.top = upper;
       image.memory = reinterpret_cast<const uint8_t*>(address) + top.offset + uint64_t{upper} * top.row_pitch +
