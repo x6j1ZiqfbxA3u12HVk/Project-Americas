@@ -1266,7 +1266,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
   gpu->device->CreateUnorderedAccessView(pass.sums.Get(), nullptr, &u, handle);
   D3D12_HEAP_PROPERTIES rb{};
   rb.Type = D3D12_HEAP_TYPE_READBACK;
-  gpu->device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pass.back));
+  D3D12_RESOURCE_DESC back = b;
+  back.Flags = D3D12_RESOURCE_FLAG_NONE;  // a readback buffer takes no unordered access (the debug layer: not made)
+  gpu->device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &back, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pass.back));
   logf("gpu: ambient stand-in on (AMERICAS_AMBIENT share %.2f)", ambient_share());
   return &pass;
 }

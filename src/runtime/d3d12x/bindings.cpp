@@ -1909,6 +1909,37 @@ DXGI_FORMAT typed_member(DXGI_FORMAT f) {
   }
 }
 
+// The typeless group a format belongs to (D3D12 casts a view only within its resource's group);
+// a format of no group is its own.
+uint32_t format_family(DXGI_FORMAT f) {
+  static constexpr std::pair<uint32_t, uint32_t> kGroups[] = {
+      {1, 4}, {5, 8}, {9, 14}, {15, 18}, {19, 22}, {23, 25}, {27, 32}, {33, 38}, {39, 43}, {44, 47}, {48, 52}, {53, 59},
+      {60, 64}, {70, 72}, {73, 75}, {76, 78}, {79, 81}, {82, 84}, {94, 96}, {97, 99}};
+  const uint32_t n = static_cast<uint32_t>(f);
+  for (const auto& [first, last] : kGroups) {
+    if (n >= first && n <= last) return first;
+  }
+  if (f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+  if (f == DXGI_FORMAT_B8G8R8X8_UNORM || f == DXGI_FORMAT_B8G8R8X8_TYPELESS || f == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) return DXGI_FORMAT_B8G8R8X8_TYPELESS;
+  return n;
+}
+
+// What a texture of `f` is read as when the view asked for doesn't fit it: its depth (a depth
+// format's or its typeless group's), else its typed member.
+DXGI_FORMAT readable_format(DXGI_FORMAT f) {
+  switch (f) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    default: return typed_member(f);
+  }
+}
+
 bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
                     uint32_t& image_flags) {
   resource_format = static_cast<DXGI_FORMAT>(host_format(resource_format));  // the console's own formats: the host's
@@ -1965,6 +1996,20 @@ bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHA
       case DXGI_FORMAT_R16_TYPELESS: f = DXGI_FORMAT_R16_UNORM; break;
       default: f = typed_member(f); break;
     }
+  }
+  // A view D3D12 cannot cast from the texture's format is an invalid call that removes the device
+  // (run 1203-0225: a T# of a depth with stencil, R32_FLOAT_X8X24, on the 32-bit depth texture
+  // the title placed at the same memory, R32_TYPELESS). It reads the texture's own format.
+  if (resource_format && format_family(f) != format_family(resource_format)) {
+    const DXGI_FORMAT own = readable_format(resource_format);
+    const bool stencil = plane == 1 || f == DXGI_FORMAT_X24_TYPELESS_G8_UINT || f == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: a shader view of format %u on a texture of format %u: %s", f, resource_format,
+           stencil ? "a stencil view of a texture without one, not made" : ("read as " + std::to_string(own)).c_str());
+    }
+    if (stencil || format_family(own) != format_family(resource_format)) return false;
+    f = own;
   }
   D3D12_FEATURE_DATA_FORMAT_SUPPORT support{f, {}, {}};
   if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
