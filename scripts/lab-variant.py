@@ -25,6 +25,8 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
                         stops counted in debug slot 0, their blocks (pc) in slots 1-32
   returnat <n>          compute: every thread returns before main's n-th top-level memory access
                         (0: at once; `loop`: before its first loop); bisects which access faults (live runs too)
+  storeconst <v>        compute: every 2D image store writes v (alpha 1): does an (indirect)
+                        dispatch run at all, and which texels does it write (lab `stats`)
   current               today's translation unchanged (a translator change, tried before a recompile)
   uniform               prototype: today's translation with the wave's scalars kept uniform
   uniformwin            timing only: memory accesses take the first lane's window (no waterfall)
@@ -103,6 +105,16 @@ def main():
             sys.exit("its first output is not written in the expected form")
         tail = " am_o.o0.xyz *= %s; }" if how == "scale" else " am_o.o0.xyz = float3(%s, %s, %s); }"
         src = src.replace(OUT0, OUT0[:-1] + (tail % args[0] if how == "scale" else tail % ((args[0],) * 3)))
+    elif how == "storeconst":
+        # Compute: every 2D image store writes v (a float, all channels; alpha 1) instead: does the
+        # dispatch run, and which texels does it write? (An indirect dispatch of 0 groups shows nothing.)
+        store = re.compile(r"am_store_2d\(im, (int4\([^;]*?\)), uint4\([^;]*?\)\);")
+        found = len(store.findall(src))
+        if not found:
+            sys.exit("no 2D image store")
+        v = "asuint(%sf)" % float(args[0])
+        src = store.sub(lambda m: "am_store_2d(im, %s, uint4(%s, %s, %s, asuint(1.0f)));" % (m.group(1), v, v, v), src)
+        print("%d image stores write %s" % (found, args[0]))
     elif how in ("misses", "zero"):
         if how == "misses":
             lo, _, hi = args[0].partition("-")

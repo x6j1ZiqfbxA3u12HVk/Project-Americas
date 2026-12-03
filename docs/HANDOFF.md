@@ -261,17 +261,25 @@ DPP8 and permlanex16 words).
 ### Next, in order
 1. **The intro cutscene is white** (run 1215 at 95,000 and 120,000): the user believes this is the
    cutscene's own fade (2026-12-03); not a bug unless it stays white past the scene.
-2. **NaNs in the light target** (6 %, 222k texels): one draw, op ~5520 of the frame, the light PS
+2. **Rooms are black (user, 2026-12-03, the prison cell at 185,000 requests): ray tracing.** Lab runs
+   1203-1715 and 1203-1843: the exposure is the title's own (min = max EV -5.5 from its constants,
+   PS 3bb580d5), not a bug; the cell's light comes from one tile class (CS acf580d5, op 3264); the
+   three large tile classes before it (4e0280d5, e33f80d5, 856c80d5) write nothing (`lab-variant.py
+   storeconst`: no constant reached any target). The reference fork's `docsork-ray-tracing.md`:
+   without the title's ray-traced indirect light and lamp shadows (`image_bvh*_intersect_ray`, the
+   52 builder programs) everything the sun misses is black. Ours answers "no hit" and the builder
+   hangs: the fix is the builder plus the ray test in DXIL (~64 trace programs to translate again).
+3. **NaNs in the light target** (6 %, 222k texels): one draw, op ~5520 of the frame, the light PS
    `c79d80d5da1bfe03f5e74824da8980d54d3dff0378c7f329` (blocks 91d9de5cd530b8cb); image read 14
    (the R32_UINT target 0x10a1130000, packed 10-bit floats it unpacks itself) makes them (`set 14 0`:
    966 left). Its first output is not the light target (an `at` probe did not show): find which
    export writes it, then which pass wrote the NaN codes into 0x10a1130000.
-3. **Fonts and menu bands:** the storage-page fix (66def11) is the candidate for the missing
+4. **Fonts and menu bands:** the storage-page fix (66def11) is the candidate for the missing
    glyphs; the lab picture's hint text is whole; confirm in the menus (`-Menus` run, capture).
-4. Whole-wave form for all programs with sections (user's decision; count above).
-5. Memory steps left: "not mapped" uploads (short-lived part), window parts by default (picture
+5. Whole-wave form for all programs with sections (user's decision; count above).
+6. Memory steps left: "not mapped" uploads (short-lived part), window parts by default (picture
    A/B, raw pointers into unopened parts), GPU-only data at load.
-6. GPU losses at the world (`15de80d5…`'s loops, guarded at 4,194,304 passes) were not seen since
+7. GPU losses at the world (`15de80d5…`'s loops, guarded at 4,194,304 passes) were not seen since
    the pool trim and levels on demand; a lower guard is a translator change (ask).
 
 ### Older open items (from 2026-12-02, still open)
