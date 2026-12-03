@@ -130,6 +130,12 @@ void set_dispatch_namer(DispatchNamer namer);
 // The same for a list's ExecuteIndirect operations (the nth of the list's), and its DispatchMesh.
 void set_indirect_namer(DispatchNamer namer);
 void set_mesh_namer(DispatchNamer namer);
+// The programs of the submissions the GPU had not finished, host fence values (completed, last]:
+// for the device-lost report (set by the D3D12.X layer).
+using UnfinishedNamer = std::string (*)(uint64_t completed, uint64_t last);
+void set_unfinished_namer(UnfinishedNamer namer);
+// The time of day as hh:mm:ss.mmm (log lines that must line up with Windows' own records).
+std::string wall_clock();
 // More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces).
 using LossReporter = void (*)();
 void set_loss_reporter(LossReporter reporter);

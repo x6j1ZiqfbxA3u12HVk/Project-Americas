@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -99,6 +100,16 @@ std::atomic<DispatchNamer> g_mesh_namer{nullptr};
 void set_mesh_namer(DispatchNamer namer) { g_mesh_namer = namer; }
 std::atomic<LossReporter> g_loss_reporter{nullptr};
 void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
+std::atomic<UnfinishedNamer> g_unfinished_namer{nullptr};
+void set_unfinished_namer(UnfinishedNamer namer) { g_unfinished_namer = namer; }
+
+std::string wall_clock() {
+  SYSTEMTIME t{};
+  GetLocalTime(&t);
+  char text[32];
+  std::snprintf(text, sizeof text, "%02u:%02u:%02u.%03u", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+  return text;
+}
 std::mutex g_named_traces_lock;
 std::vector<uint64_t> g_named_traces;  // filled by report_dred
 std::vector<uint64_t> dred_named_traces() {
@@ -113,6 +124,8 @@ void report_device_removed(ID3D12Device* device) {
 }
 
 namespace {
+void report_loss_state(ID3D12Device* device);
+
 // Once per device: the report, then the reattach.
 void report_loss_once(ID3D12Device* device) {
   static std::mutex lock;
@@ -123,6 +136,7 @@ void report_loss_once(ID3D12Device* device) {
     told.push_back(device);
   }
   report_dred(device);
+  report_loss_state(device);
   if (const LossReporter more = g_loss_reporter.load()) more();
 }
 }  // namespace
@@ -462,6 +476,63 @@ std::once_flag g_made;
 std::atomic<bool> g_lost{false};
 std::atomic<uint32_t> g_generation{0};
 
+// The host fence's progress, seen by a thread of its own every 50 ms: the last completed value
+// and when it last changed (a removed device's fence reads UINT64_MAX: not progress). For the
+// loss report: a fence that stood still for TdrDelay (8 s here) is a timeout of our work; one that
+// moved just before is a reset from elsewhere (docs/notes/gpu-resets-analysis.md, kinds A and B).
+std::atomic<uint64_t> g_fence_seen{0};
+std::atomic<uint64_t> g_fence_moved_at{0};
+void watch_fence() {
+  std::thread([] {
+    const HostGpu* watched = nullptr;
+    for (;;) {
+      const HostGpu* gpu = g_current.load(std::memory_order_acquire);
+      const uint64_t now = GetTickCount64();
+      if (gpu != watched) {
+        watched = gpu;
+        g_fence_moved_at.store(now, std::memory_order_relaxed);
+      }
+      if (gpu && gpu->fence) {
+        const uint64_t v = gpu->fence->GetCompletedValue();
+        if (v != UINT64_MAX && v != g_fence_seen.load(std::memory_order_relaxed)) {
+          g_fence_seen.store(v, std::memory_order_relaxed);
+          g_fence_moved_at.store(now, std::memory_order_relaxed);
+        }
+      }
+      Sleep(50);
+    }
+  }).detach();
+}
+
+// The state at a loss, one line, then the programs the GPU had not finished.
+void report_loss_state(ID3D12Device* device) {
+  HostGpu* gpu = g_current.load(std::memory_order_acquire);
+  if (!gpu || gpu->device.Get() != device) gpu = nullptr;
+  const uint64_t completed = g_fence_seen.load(std::memory_order_relaxed);
+  const uint64_t still_ms = GetTickCount64() - g_fence_moved_at.load(std::memory_order_relaxed);
+  const uint64_t last = gpu ? std::atomic_ref<uint64_t>(gpu->next_).load(std::memory_order_relaxed) - 1 : 0;
+  std::string video = "video memory not known";
+  Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+  DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+  if (gpu && gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) &&
+      SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+      SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) {
+    video = "GPU local " + format_bytes(local.CurrentUsage) + " of " + format_bytes(local.Budget) + ", shared " +
+            format_bytes(shared.CurrentUsage) + " of " + format_bytes(shared.Budget);
+  }
+  MEMORYSTATUSEX ram{};
+  ram.dwLength = sizeof ram;
+  GlobalMemoryStatusEx(&ram);
+  logf("gpu: at the loss: %s (device generation %u); host fence completed %llu of %llu signalled, it last moved %llu ms before; "
+       "%s; RAM %s free of %s, commit %s free of %s",
+       wall_clock().c_str(), gpu ? gpu->generation : 0u, static_cast<unsigned long long>(completed), static_cast<unsigned long long>(last),
+       static_cast<unsigned long long>(still_ms), video.c_str(), format_bytes(ram.ullAvailPhys).c_str(),
+       format_bytes(ram.ullTotalPhys).c_str(), format_bytes(ram.ullAvailPageFile).c_str(), format_bytes(ram.ullTotalPageFile).c_str());
+  if (const UnfinishedNamer name = g_unfinished_namer.load(); name && last > completed) {
+    logf("gpu: at the loss: the unfinished submissions' programs:%s", name(completed, last).c_str());
+  }
+}
+
 // GpuUse: one counter per thread (its open scopes), so entering a scope touches no shared line.
 struct UseSlot {
   std::atomic<int> depth{0};
@@ -618,7 +689,10 @@ void note_gpu_lost(ID3D12Device* device) {
 }
 
 HostGpu* host_gpu() {
-  std::call_once(g_made, [] { g_current.store(make(nullptr), std::memory_order_seq_cst); });
+  std::call_once(g_made, [] {
+    g_current.store(make(nullptr), std::memory_order_seq_cst);
+    watch_fence();
+  });
   return g_current.load(std::memory_order_acquire);
 }
 

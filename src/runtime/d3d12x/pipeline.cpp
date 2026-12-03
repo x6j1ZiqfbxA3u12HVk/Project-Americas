@@ -380,12 +380,23 @@ struct MadeCompute {
 // never made and the lab's compute experiments ran the original (runs 1202-0757, 0814).
 std::mutex g_made_compute_lock;
 std::map<std::string, std::shared_ptr<MadeCompute>> g_made_compute;
+std::mutex g_split_made_lock;
+std::set<std::string> g_split_made;  // programs made in parts (kept across reattaches: the program is the same)
 std::shared_ptr<MadeCompute> made_compute(const std::string& marker) {
   std::lock_guard g(g_made_compute_lock);
   auto& m = g_made_compute[marker];
   if (!m) m = std::make_shared<MadeCompute>();
   return m;
 }
+}  // namespace
+
+bool split_program_made(const std::string& marker) {
+  std::lock_guard g(g_split_made_lock);
+  return g_split_made.count(marker) != 0;
+}
+
+namespace {
+
 size_t forget_made_compute(const std::string& prefix) {
   std::lock_guard g(g_made_compute_lock);
   size_t n = 0;
@@ -476,6 +487,8 @@ bool make_host_split(PipelineState* p, present::HostGpu* gpu, bool large_lane) {
     if (SUCCEEDED(m->hr)) {
       m->pso = split->parts[0];
       m->split = split;
+      std::lock_guard g(g_split_made_lock);
+      g_split_made.insert(marker);
     }
     ++(SUCCEEDED(m->hr) ? g_compute_made : g_compute_refused);
     logf("gpu: split program %s: %zu parts (%zu KiB of DXIL) %s in %llu ms", marker.c_str(), sp.parts.size(), bytes >> 10,

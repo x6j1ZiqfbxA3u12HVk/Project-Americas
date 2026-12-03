@@ -108,6 +108,8 @@ struct SplitProgram {
   bool described = false;  // a .split is there (used or not: the whole program is then not built)
 };
 bool load_precompiled_split(const std::string& marker, SplitProgram& out);
+// Whether `marker`'s host pipeline was made as a split program (in parts): for the loss report.
+bool split_program_made(const std::string& marker);
 // Builds compute pipelines before a run, in this process (AMD's driver keeps what it compiles
 // in a cache of the executable's own: built by another program, a game run compiles them
 // again): each named program, as the runtime makes it (its parts when it has a .split), into the

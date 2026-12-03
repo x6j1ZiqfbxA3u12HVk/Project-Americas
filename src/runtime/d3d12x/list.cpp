@@ -4509,7 +4509,11 @@ void write_value(const ValueWrite& w) {
 std::mutex g_submitted_lock;
 std::map<uint64_t, std::vector<std::string>> g_submitted;
 
+std::string unfinished_programs(uint64_t completed, uint64_t last);
+
 void note_submitted(uint64_t fence, std::vector<std::string> programs) {
+  static std::once_flag once;
+  std::call_once(once, [] { present::set_unfinished_namer(&unfinished_programs); });
   std::lock_guard g(g_submitted_lock);
   g_submitted[fence] = std::move(programs);
   while (g_submitted.size() > 256) g_submitted.erase(g_submitted.begin());
@@ -4526,6 +4530,30 @@ std::string programs_between(uint64_t completed, uint64_t fence) {
     }
   }
   return text.empty() ? " (none)" : text;
+}
+
+// For the loss report: every program of the submissions after `completed` up to `last`, once
+// each, in order, split programs (made in parts) marked; and how many submissions that was.
+std::string unfinished_programs(uint64_t completed, uint64_t last) {
+  std::vector<std::string> seen;
+  size_t submissions = 0;
+  {
+    std::lock_guard g(g_submitted_lock);
+    for (auto it = g_submitted.upper_bound(completed); it != g_submitted.end() && it->first <= last; ++it) {
+      ++submissions;
+      for (const std::string& m : it->second) {
+        if (std::find(seen.begin(), seen.end(), m) == seen.end()) seen.push_back(m);
+      }
+    }
+  }
+  std::string text = " " + std::to_string(submissions) + " submissions, " + std::to_string(seen.size()) + " programs:";
+  size_t split = 0;
+  for (const std::string& m : seen) {
+    const bool parts = split_program_made(m);
+    split += parts;
+    text += " " + m.substr(0, 16) + (parts ? " (split)" : "");
+  }
+  return text + "; split " + std::to_string(split);
 }
 
 // Writes wait for the host fence after the lists that hold them, then land in order, from a
@@ -4565,9 +4593,9 @@ class ValueWriter {
           static std::atomic<int> logged{0};
           if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
             const uint64_t completed = gpu->fence->GetCompletedValue();
-            logf("gpu: lists still running after 2 s (host fence at %llu of %llu); their memory value writes land anyway; "
+            logf("gpu: lists still running after 2 s (%s; host fence at %llu of %llu); their memory value writes land anyway; "
                  "compute programs in them:%s",
-                 static_cast<unsigned long long>(completed), static_cast<unsigned long long>(next.first),
+                 present::wall_clock().c_str(), static_cast<unsigned long long>(completed), static_cast<unsigned long long>(next.first),
                  programs_between(completed, next.first).c_str());
           }
         }
