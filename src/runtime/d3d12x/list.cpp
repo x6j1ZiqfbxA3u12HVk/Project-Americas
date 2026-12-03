@@ -43,6 +43,7 @@
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
+#include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/host_patch.h"
 #include "runtime/process.h"
 #include "runtime/d3d12x/pipeline_cache.h"
@@ -870,6 +871,7 @@ ID3D12Resource* split_scratch(uint64_t bytes, ID3D12Resource** predicate) {
     d.Flags = flags;
     Microsoft::WRL::ComPtr<ID3D12Resource> r;
     if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&r)))) return r;
+    ledger_track(MemoryKind::Scratch, r.Get(), 0, 0, "split dispatch scratch");
     return r;
   };
   if (!pred) pred = make(shader::Translation::kSplitFlagsBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2972,6 +2974,7 @@ bool gpu_copy_host_region(HostList& h, ID3D12GraphicsCommandList* list, const Ho
         return no("no scratch buffer");
       }
       b->SetName(L"host texture copy scratch");
+      ledger_track(MemoryKind::Scratch, b.Get(), 0, 0, "host texture copy scratch");
       if (scratch) retired.push_back(scratch);
       scratch = b;
       have = size;
@@ -3572,6 +3575,7 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&r)))) {
       return skip("no argument buffer");
     }
+    ledger_track(MemoryKind::Scratch, r.Get(), 0, 0, "indirect arguments");
     if (a.indirect) a.indirect_retired.push_back(a.indirect);
     a.indirect = r;
     a.indirect_used = 0;

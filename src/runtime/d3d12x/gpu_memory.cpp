@@ -16,6 +16,7 @@
 
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/log.h"
 #include "shader/translate.h"
 #include "runtime/memory/title_memory.h"
@@ -310,6 +311,7 @@ struct GpuMemory {
       return false;
     }
     h.heap->SetName(in_system ? L"lazy pool tiles (system memory)" : L"lazy pool tiles");
+    ledger_track(MemoryKind::LazyTiles, h.heap.Get(), 0, 0, "tiles under the lazy pool");
     (in_system ? lazy_system_bytes : lazy_bytes) += bytes;
     const int32_t base = static_cast<int32_t>(tile_heaps.size() * kTilesPerHeap);
     tile_heaps.push_back(std::move(h));
@@ -476,6 +478,7 @@ struct GpuMemory {
       return fail("no page table");
     }
     table->SetName(L"page table");
+    ledger_track(MemoryKind::Scratch, table.Get(), 0, 0, "the page table");
     D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = DXGI_FORMAT_R32_TYPELESS;
     sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -633,6 +636,7 @@ struct GpuMemory {
       }
       hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
       if (FAILED(device->CreateHeap(&hd, IID_PPV_ARGS(&t.heap)))) logf("gpu memory: rebuild: a heap of lazy-pool tiles not made again");
+      else ledger_track(MemoryKind::LazyTiles, t.heap.Get(), 0, 0, "tiles under the lazy pool (made again)");
     }
     uint32_t made = 0, refused = 0;
     uint64_t pages_again = 0;
@@ -684,6 +688,7 @@ struct GpuMemory {
           w.buffer.Reset();
         } else {
           w.buffer->SetName(widen("window over 0x" + hex(w.base) + " (" + format_bytes(w.size) + ")").c_str());
+          ledger_track(MemoryKind::Window, w.heap.Get(), w.size, n == pool_window ? 0 : w.base, "title memory opened again");
         }
       }
       (w.buffer ? made : refused) += 1;
@@ -804,6 +809,7 @@ struct GpuMemory {
       return fail("no buffer over an opened allocation");
     }
     w.buffer->SetName(widen("window over 0x" + hex(base) + " (" + format_bytes(size) + ")").c_str());
+    ledger_track(MemoryKind::Window, w.heap.Get(), size, base, whole ? "a title allocation opened" : "a part of a title allocation opened");
     const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
     const uint32_t n = add_window(std::move(w));
     static std::atomic<int> told{0};
@@ -855,6 +861,7 @@ struct GpuMemory {
       return;
     }
     w.buffer->SetName(L"window over the physical page pool");
+    ledger_track(MemoryKind::Window, w.heap.Get(), w.size, 0, "the physical page pool opened");
     const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
     pool_window = add_window(std::move(w));
     logf("gpu memory: window %u over the physical page pool, %s, at GPU 0x%s", pool_window, format_bytes(pages * kPage).c_str(),
@@ -915,6 +922,7 @@ struct GpuMemory {
       return;
     }
     upload->SetName(L"page table entries");
+    ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "page table entries");
     uint8_t* p = nullptr;
     upload->Map(0, nullptr, reinterpret_cast<void**>(&p));
     D3D12_RESOURCE_BARRIER b{};
@@ -1371,6 +1379,7 @@ void upload_after_rebuild(const std::vector<GpuMemory::LazyCopy>& plan) {
          format_bytes(per * kPage).c_str());
     return;
   }
+  ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "lazy pool pages after a rebuild");
   upload->SetName(L"lazy pool pages after a reattach");
   size_t batches = 0;
   for (size_t at = 0; at < plan.size(); at += per) {
@@ -1444,6 +1453,7 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
     return;
   }
   upload->SetName(L"lazy pool pages");
+  ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "lazy pool pages");
   ID3D12Resource* open = nullptr;  // the copy in COPY_DEST now
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

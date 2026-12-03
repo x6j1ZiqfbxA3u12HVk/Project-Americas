@@ -1,0 +1,230 @@
+#include "runtime/d3d12x/bindings_internal.h"
+
+namespace am::rt::d3d12x {
+
+namespace binding {
+
+// A quick checksum of title memory (0 when it cannot be read). Not every write to a texture's
+// memory passes through a path we see (the CPU, DirectStorage into physical pages), so the
+// textures are checked against their memory from time to time.
+// Four lanes, so it runs at memory speed rather than at one multiply's latency a word.
+uint64_t checksum_span(uint64_t h, const uint64_t* p, uint64_t words) {
+  constexpr uint64_t kOdd = 0x9E3779B97F4A7C15ull;
+  uint64_t a = h, b = h ^ 0x6A09E667F3BCC909ull, c = h ^ 0xBB67AE8584CAA73Bull, d = h ^ 0x3C6EF372FE94F82Bull;
+  __try {
+    uint64_t k = 0;
+    for (; k + 4 <= words; k += 4) {
+      a = _rotl64((a ^ p[k]) * kOdd, 29);
+      b = _rotl64((b ^ p[k + 1]) * kOdd, 29);
+      c = _rotl64((c ^ p[k + 2]) * kOdd, 29);
+      d = _rotl64((d ^ p[k + 3]) * kOdd, 29);
+    }
+    for (; k < words; ++k) a = _rotl64((a ^ p[k]) * kOdd, 29);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 0;
+  }
+  h = (a ^ _rotl64(b, 17) ^ _rotl64(c, 31) ^ _rotl64(d, 47)) * kOdd;
+  h ^= h >> 29;
+  return h ? h : 1;  // 0 means unreadable
+}
+
+uint64_t checksum_of(uint64_t address, uint64_t size) {
+  uint64_t h = 0x9E3779B97F4A7C15ull;
+  for (uint64_t at = address, end = address + size / 8 * 8; at < end;) {
+    uint64_t run = 0;
+    const void* from = gpu_bytes_at(at, &run);
+    const uint64_t n = std::min(end - at, std::max<uint64_t>(run, 8)) / 8 * 8;
+    if (from) h = checksum_span(h, static_cast<const uint64_t*>(from), n / 8);
+    if (!h) return 0;
+    h += n;
+    at += n;
+  }
+  return h;
+}
+
+void Bindings::watch() {
+  std::vector<Watched> round;
+  for (;;) {
+    round.clear();
+    {
+      std::lock_guard g(lock);
+      const size_t count = textures.size();
+      uint64_t budget = kRoundBytes;
+      for (size_t n = 0; n < count && budget; ++n) {
+        const size_t i = next_check++ % count;
+        const Texture& t = textures[i];
+        if (t.dirty || t.watched || !t.resource || t.quiet <= kLiveRounds) continue;
+        budget -= std::min(t.size, budget);
+        round.push_back({i, t.address, t.size, t.checksum, 0});
+      }
+    }
+    for (Watched& w : round) w.now = checksum_of(w.address, w.size);
+    {
+      std::lock_guard g(lock);
+      for (const Watched& w : round) {
+        // Textures may have been dropped meanwhile: the index must still name this one.
+        if (w.index >= textures.size() || textures[w.index].address != w.address || textures[w.index].size != w.size) continue;
+        Texture& t = textures[w.index];
+        if (t.dirty || t.watched || t.checksum != w.checksum) continue;  // uploaded again meanwhile
+        if (w.now != w.checksum) {
+          t.mark_whole();
+          t.why = kWhyWatcher;
+          t.quiet = 0;
+        }
+      }
+    }
+    Sleep(round.empty() ? 50 : 12);
+  }
+}
+
+void Bindings::check_live() {
+  // Watched textures the title wrote.
+  written_ranges.clear();
+  mem::take_written(written_ranges);
+  for (const auto& [first, end] : written_ranges) {
+    lazy_pool_range_written(first, end - first);  // the GPU's copies of lazy-pool pages there too
+    for (Texture& t : textures) {
+      if (t.watched && std::any_of(t.watch_ranges.begin(), t.watch_ranges.end(),
+                                   [&](const auto& r) { return r.first < end && first < r.second; })) {
+        t.watched = false;
+        t.mark_whole();
+        t.why = kWhyWatched;
+      }
+    }
+  }
+  // At most kLiveBytes hashed a submission, the textures taken in turn: in the world thousands
+  // are new (live) at once, and hashing them all at every submission, under the lock, held each
+  // submission (and the storage threads' writes, which wait for the lock) for seconds: a frame
+  // every 4-6 s with the GPU idle.
+  //
+  // The live textures' checksums, taken by pick_live and hashed without the lock
+  // (upkeep_for_submission): a texture changed or dropped meanwhile is left for a later check.
+  for (const Watched& w : live_picks) {
+    if (w.index >= textures.size() || textures[w.index].address != w.address || textures[w.index].size != w.size) continue;
+    Texture& t = textures[w.index];
+    if (t.dirty || t.watched || !t.resource || t.checksum != w.checksum) continue;
+    if (w.now != w.checksum) {
+      t.mark_whole();
+      t.why = kWhyLive;
+      t.quiet = 0;
+    } else {
+      ++t.quiet;
+    }
+  }
+  live_picks.clear();
+}
+
+void Bindings::pick_live(std::vector<Watched>& picks) {
+  picks.clear();
+  const size_t n = textures.size();
+  uint64_t hot_budget = kHotBytes;
+  for (size_t i = 0; i < n; ++i) {
+    const Texture& t = textures[i];
+    if (t.dirty || t.watched || !t.resource || t.quiet >= kHotChecks || t.size > hot_budget) continue;
+    hot_budget -= t.size;
+    picks.push_back({i, t.address, t.size, t.checksum, 0});
+  }
+  uint64_t budget = kLiveBytes;
+  size_t visited = 0;
+  for (; visited < n && budget; ++visited) {
+    const size_t i = (live_next + visited) % n;
+    const Texture& t = textures[i];
+    if (t.dirty || t.watched || !t.resource || t.quiet > kLiveRounds || t.quiet < kHotChecks) continue;
+    budget -= std::min(t.size, budget);
+    picks.push_back({i, t.address, t.size, t.checksum, 0});
+  }
+  live_next = n ? (live_next + visited) % n : 0;
+}
+
+void Bindings::log_upload_reasons() {
+  const uint64_t now = GetTickCount64();
+  if (!why_logged_at) why_logged_at = now;
+  if (now - why_logged_at < 5000) return;
+  why_logged_at = now;
+  uint64_t total = 0;
+  for (uint64_t n : why_uploads) total += n;
+  if (total && why_lines++ < 40) {
+    std::string line;
+    for (int k = 0; k < kWhyCount; ++k) {
+      if (why_uploads[k]) line += std::string(line.empty() ? "" : ", ") + kWhyNames[k] + " " + std::to_string(why_uploads[k]) + " (" + format_bytes(why_bytes[k]) + ")";
+    }
+    logf("bindings: uploads in 5 s by what marked them: %s; %zu textures", line.c_str(), textures.size());
+    std::vector<const Texture*> most;
+    for (const Texture& t : textures) {
+      if (t.uploads_lately >= 3) most.push_back(&t);
+    }
+    std::sort(most.begin(), most.end(), [](const Texture* a, const Texture* b) { return a->uploads_lately * a->size > b->uploads_lately * b->size; });
+    for (size_t k = 0; k < most.size() && k < 10; ++k) {
+      const Texture& t = *most[k];
+      logf("bindings:   0x%llx %s %llux%llu fmt %u mips %u: %u uploads, last by %s%s", static_cast<unsigned long long>(t.address),
+           format_bytes(t.size).c_str(), static_cast<unsigned long long>(t.desc.Width), static_cast<unsigned long long>(t.desc.Height),
+           static_cast<unsigned>(t.desc.Format), static_cast<unsigned>(t.desc.MipLevels), t.uploads_lately, kWhyNames[t.why],
+           t.watched ? ", watched" : "");
+    }
+  }
+  for (Texture& t : textures) t.uploads_lately = 0;
+  std::fill(std::begin(why_uploads), std::end(why_uploads), 0);
+  std::fill(std::begin(why_bytes), std::end(why_bytes), 0);
+}
+
+void Bindings::apply_title_writes() {
+  std::vector<TitleWrite> writes, later;
+  {
+    std::lock_guard g(g_title_writes_lock);
+    writes.swap(g_title_writes);
+  }
+  for (TitleWrite& w : writes) {
+    if (w.live) later.push_back(w);
+  }
+  std::erase_if(writes, [](const TitleWrite& w) { return w.live; });
+  writes.insert(writes.end(), held_gpu_writes.begin(), held_gpu_writes.end());
+  held_gpu_writes.swap(later);
+  if (writes.empty() || textures.empty()) return;
+  std::vector<std::pair<uint64_t, Texture*>> by_end;  // (end, texture), sorted by end
+  by_end.reserve(textures.size());
+  for (Texture& t : textures) by_end.emplace_back(t.address + t.size, &t);
+  std::sort(by_end.begin(), by_end.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  uint64_t largest = 0;
+  for (const Texture& t : textures) largest = std::max(largest, t.size);
+  for (const TitleWrite& w : writes) {
+    // Textures ending after the write starts, and starting before it ends (none starts more than
+    // `largest` before its end).
+    auto it = std::upper_bound(by_end.begin(), by_end.end(), w.address, [](uint64_t a, const auto& e) { return a < e.first; });
+    for (; it != by_end.end(); ++it) {
+      Texture& t = *it->second;
+      if (it->first >= w.end + largest) break;
+      if (t.address < w.end && w.address < t.address + t.size) {
+        t.mark_range(w.address, w.end);
+        t.last_use = frames;
+        t.why = w.live ? kWhyGpuWrite : kWhyCopy;
+        if (w.live) t.quiet = 0;
+      }
+    }
+  }
+}
+
+}  // namespace binding
+
+using namespace binding;
+
+// Title writes are noted here and applied by the next upkeep (apply_title_writes, under the
+// bindings' lock): the storage threads write thousands of times a second, and each waited for
+// that lock (which the upkeep holds while it uploads) to look through every texture.
+std::mutex g_title_writes_lock;
+std::vector<TitleWrite> g_title_writes;
+
+void notify_title_write(uint64_t address, uint64_t size, bool live) {
+  if (!live) lazy_pool_range_written(address, size);  // their video memory copies (gpu_memory.cpp)
+  std::lock_guard g(g_title_writes_lock);
+  if (!g_title_writes.empty()) {
+    TitleWrite& last = g_title_writes.back();
+    if (last.live == live && address <= last.end && last.address <= address + size) {  // touches the last one: merged
+      last.address = std::min(last.address, address);
+      last.end = std::max(last.end, address + size);
+      return;
+    }
+  }
+  g_title_writes.push_back({address, address + size, live});
+}
+
+}  // namespace am::rt::d3d12x

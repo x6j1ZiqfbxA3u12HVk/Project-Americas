@@ -30,6 +30,9 @@ add_library(am_runtime STATIC
   d3d12x/bindings.cpp
   d3d12x/copy.cpp
   d3d12x/target_dump.cpp
+  d3d12x/texture_make.cpp
+  d3d12x/texture_uploads.cpp
+  d3d12x/texture_watch.cpp
   d3d12x/replay.cpp
   d3d12x/descriptor_heap.cpp
   d3d12x/device.cpp
@@ -41,6 +44,7 @@ add_library(am_runtime STATIC
   d3d12x/host_resources.cpp
   d3d12x/layout.cpp
   d3d12x/list.cpp
+  d3d12x/memory_ledger.cpp
   d3d12x/object.cpp
   d3d12x/pipeline.cpp
   d3d12x/pipeline_cache.cpp
@@ -48,6 +52,7 @@ add_library(am_runtime STATIC
   d3d12x/queue.cpp
   d3d12x/resource.cpp
   d3d12x/root_signature.cpp
+  d3d12x/view_formats.cpp
   d3d12x/views.cpp
   d3d12x/xg.cpp
   hle/files.cpp

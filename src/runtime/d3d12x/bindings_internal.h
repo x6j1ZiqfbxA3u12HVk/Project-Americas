@@ -1,0 +1,464 @@
+#pragma once
+// The bindings' internals, shared by the files that make them up (not for other code):
+//   bindings.cpp         the table, the samplers, the misses' readback, the upkeep, releases
+//   texture_make.cpp     host textures from T#s and views, the video memory budget, target copies
+//   texture_uploads.cpp  title memory to host textures: detiling, upload buffers, the GPU path
+//   texture_watch.cpp    noticing that a texture's memory changed (title writes, watches, checksums)
+//   view_formats.cpp     which host format a view reads
+
+#include "runtime/d3d12x/bindings.h"
+
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <set>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "core/text.h"
+#include "host/dxc_compile.h"
+#include "runtime/d3d12x/commands.h"
+#include "runtime/d3d12x/d3d12x.h"
+#include "runtime/d3d12x/formats.h"
+#include "runtime/d3d12x/gpu_memory.h"
+#include "runtime/d3d12x/host.h"
+#include "runtime/d3d12x/layout.h"
+#include "runtime/d3d12x/memory_ledger.h"
+#include "runtime/log.h"
+#include "runtime/memory/write_watch.h"
+#include "runtime/present/host_gpu.h"
+#include "shader/image_bindings.h"
+#include "shader/translate.h"
+
+namespace am::rt::d3d12x {
+
+extern std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> g_table_address;
+struct TitleWrite {
+  uint64_t address, end;
+  bool live;
+};
+extern std::mutex g_title_writes_lock;
+extern std::vector<TitleWrite> g_title_writes;
+extern std::mutex g_copied_targets_lock;
+extern std::vector<ID3D12Resource*> g_copied_targets;
+
+// Typed and readable formats for views (view_formats.cpp).
+DXGI_FORMAT typed_member(DXGI_FORMAT f);
+uint32_t format_family(DXGI_FORMAT f);
+DXGI_FORMAT readable_format(DXGI_FORMAT f);
+
+namespace binding {
+
+using Microsoft::WRL::ComPtr;
+
+inline std::atomic<uint64_t> g_drop_epoch{0};  // bindings_drop_epoch
+
+inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+
+// texture_uploads.cpp
+bool read_guarded(const void* from, void* to, size_t size);
+bool read_gpu(uint64_t address, void* to, uint64_t size);
+ID3D12PipelineState* upload_texels_pipeline();
+bool gpu_uploads_on();
+// texture_watch.cpp
+uint64_t checksum_span(uint64_t h, const uint64_t* p, uint64_t words);
+uint64_t checksum_of(uint64_t address, uint64_t size);
+// bindings.cpp
+D3D12_SAMPLER_DESC sampler_from(const uint32_t w[4], bool& compare);
+
+// The texture watcher's rounds (see Bindings::watch): a texture that changed is checked every
+// round for kLiveRounds rounds after; a new one for kNewRounds (the title often fills it after
+// making its view, which is when it was first uploaded).
+constexpr uint32_t kLiveRounds = 600, kNewRounds = 200;
+
+// What marked a texture for upload: made, a copy or load into its memory on the CPU (title writes
+// we see), a GPU write or page mapping there, a CPU write to its watched memory, a changed checksum
+// at a submission (live), the watcher's changed checksum.
+enum : uint8_t { kWhyMade, kWhyCopy, kWhyGpuWrite, kWhyWatched, kWhyLive, kWhyWatcher, kWhyCount };
+constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load", "GPU write/map", "watched write", "live check", "watcher"};
+
+struct Texture {
+  uint64_t address = 0, size = 0;
+  uint64_t host_bytes = 0;  // our copy's video memory (all its levels)
+  D3D12_RESOURCE_DESC desc{};
+  TextureLayout layout;
+  ComPtr<ID3D12Resource> resource;
+  bool dirty = true;
+  // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
+  // writes mark their range; everything else marks the whole. Only the subresources there are
+  // uploaded again (on the GPU path).
+  uint64_t dirty_lo = 0, dirty_hi = UINT64_MAX;
+  void mark_whole() {
+    dirty = true;
+    dirty_lo = 0;
+    dirty_hi = UINT64_MAX;
+  }
+  void mark_range(uint64_t from, uint64_t to) {  // title addresses
+    const uint64_t lo = from > address ? from - address : 0, hi = std::min(to - address, size);
+    if (!dirty) {
+      dirty_lo = lo;
+      dirty_hi = hi;
+    } else {
+      dirty_lo = std::min(dirty_lo, lo);
+      dirty_hi = std::max(dirty_hi, hi);
+    }
+    dirty = true;
+  }
+  uint8_t why = 0;               // what last marked it dirty (kWhy*): the upload statistics
+  uint32_t uploads_lately = 0;   // uploads since the last statistics line
+  uint64_t checksum = 0;  // of its bytes in title memory when last uploaded
+  // Rounds in a row that found it unchanged since it last changed; kLiveRounds and under: live,
+  // checked every round.
+  uint32_t quiet = kLiveRounds - kNewRounds;
+  // Its memory is watched for writes (mem::watch_writes) since its last upload: neither hashed
+  // nor checked; a write marks it at the next submission. Watched where the title's CPU writes
+  // its bytes (gpu_write_ranges), when all of that is private read-write memory; textures in
+  // physical pages (the GPU's own mappings place those) are hashed instead.
+  bool watched = false;
+  std::vector<std::pair<uint64_t, uint64_t>> watch_ranges;
+  uint32_t view = 0;  // its view slot (the table's srv index)
+  // The frame (Bindings::frames) it was last made, named again by a T# (a view of it, a miss) or
+  // written: the budget drops the least recently used first (drop_least_used).
+  uint64_t last_use = 0;
+  // Made again within kProtectMs of being dropped (a shader still read it: a texture read through
+  // the table every frame is never named again, so its last_use looks old although it is on
+  // screen): the budget does not drop it before this tick (GetTickCount64). As the reference's
+  // `slot_evict` (ref\Xiaohu-Victory-Nvidia-v1.9.14, resource.rs PROTECT_MS).
+  uint64_t protect_until = 0;
+};
+constexpr uint64_t kProtectMs = 60000;
+
+struct Bindings;
+void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
+                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout);
+// A depth texture's binding made on its twin: its reads from the depth texture itself.
+void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* console_depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& view);
+// Every T# made (diagnosis: which ones a depth texture's memory had before it, bindings_report_views_in).
+struct TSharpSeen {
+  uint64_t address;
+  uint32_t width, height, format, view_format, type;
+  bool host;
+};
+inline std::mutex g_tsharps_lock;
+inline std::vector<TSharpSeen> g_tsharps;
+bool texture_from_descriptor(const uint32_t words[8], D3D12_RESOURCE_DESC& desc, uint64_t& address);
+
+// Under the bindings' lock: drops the least recently used textures until `bytes` are freed (texture_make.cpp).
+size_t drop_least_used(Bindings* b, uint64_t bytes);
+
+void forget_bindings();  // a reattach (Bindings::forget)
+
+struct Bindings {
+  std::mutex lock;
+  bool started = false, usable = false;
+  bool lost = false;  // a reattach forgot the host objects (forget): made again at the next ready()
+  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12DescriptorHeap> samplers;
+  UINT sampler_step = 0, next_sampler = 0;
+  std::vector<shader::ImageBinding> images;
+  std::vector<shader::SamplerBinding> sampler_bindings;
+  std::vector<Texture> textures;
+  // Copies of render targets in another format (see target_has_copies).
+  struct TargetCopy {
+    ComPtr<ID3D12Resource> target, copy;
+    uint32_t view = 0;  // the copy's view slot (its image's srv)
+  };
+  std::vector<TargetCopy> target_copies;
+  bool table_dirty = true;
+  ComPtr<ID3D12Resource> table, upload, readback, header_upload;
+  uint64_t table_bytes = 0;
+  uint32_t misses_at = 0, misses_capacity = 0;
+  // The misses' readback: recorded into a list, then submitted (with the fence value after it).
+  enum class Readback { idle, recorded, in_flight } readback_state = Readback::idle;
+  uint64_t readback_fence = 0;
+  // Buffers the GPU may still read (uploads), each with the fence value after the lists that use
+  // them; kPending until those lists are submitted.
+  static constexpr uint64_t kPending = UINT64_MAX;
+  struct Retired {
+    uint64_t fence;
+    const void* list;  // the list that reads it
+    ComPtr<ID3D12Resource> resource;
+    uint64_t bytes = 0;  // its size (upload memory in flight)
+  };
+  static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
+  uint64_t uploads_deferred = 0;
+  std::vector<Retired> retired;
+  // Upload buffers the GPU is done with, by size (powers of two from 64 KiB), to be used again:
+  // making one per texture upload (a committed resource each) cost more than the upload itself.
+  // Kept while their memory is within DXGI's budget (recycle).
+  std::multimap<uint64_t, ComPtr<ID3D12Resource>> upload_pool;
+  uint64_t upload_pool_bytes = 0;
+
+  ComPtr<ID3D12Resource> upload_buffer(uint64_t size);
+
+  // The GPU uploads' staging buffers (video memory the upload program writes), pooled the same way.
+  std::multimap<uint64_t, ComPtr<ID3D12Resource>> staging_pool;
+  uint64_t staging_pool_bytes = 0;
+  ComPtr<ID3D12Resource> staging_buffer(uint64_t size);
+
+  // Whether the memory segment (local: staging buffers; non-local: upload buffers) is within
+  // DXGI's budget, less a small reserve (AMERICAS_POOL_RESERVE_MB, 256 by default): the pools
+  // keep what the GPU is done with while it is, and let go of all of it when it is not.
+  // (Before 2026-12-02: at most 256 MiB a pool, a fixed cap: a burst's 256 MiB upload buffer was
+  // made again for each burst, 50-74 ms of an upkeep, run 1202-1522; HANDOFF rule 4.)
+  static bool within_budget(DXGI_MEMORY_SEGMENT_GROUP group);
+  // Whether the PC's free RAM, as Windows reports it, has room for keeping `bytes` more than the
+  // same reserve. Upload buffers are system memory: DXGI's shared budget (half the RAM) is not
+  // what runs out on this PC (15.9 GiB), RAM is (run 1203-0336: 0.4-1.6 GiB free, 1.5 GiB of it
+  // in upload buffers, the device reset there with no work of ours stalled).
+  static bool ram_room(uint64_t bytes);
+  // A retired buffer the GPU is done with: kept for upload_buffer / staging_buffer, at most two of
+  // a size (what the upkeeps use again: a burst's buffer, and the one before it), while its memory
+  // is within budget (within_budget); else released with the rest of its pool. Keeping all of it
+  // up to the budget took the memory the lazy pool's tiles needed ("no room for more lazy-pool
+  // tiles", run 1202-1619).
+  static constexpr size_t kKeptPerSize = 2;
+  void recycle(ComPtr<ID3D12Resource>& r);
+  // The table's versions. Each upload of it is one, made by the upkeep ahead of a submission
+  // (upkeep_for_submission), so the GPU runs them in order and its table only moves forward.
+  // (Uploaded inside the title's lists instead, a list recorded earlier and submitted later put
+  // an older table back over a newer one: views of textures freed since, a GPU page fault.)
+  uint64_t table_version = 0;  // the newest uploaded
+  uint64_t version_done = 0;   // the newest the GPU has run
+  struct VersionUpload {
+    uint64_t version, fence;
+    const void* list;
+  };
+  std::vector<VersionUpload> version_uploads;
+  // Outgrown tables: lists recorded before the growth bind them (their root UAV is the address)
+  // and may run any time later, so they are kept, their headers emptied by the upkeep that grew
+  // the table (every lookup misses, no miss is queued).
+  std::vector<ComPtr<ID3D12Resource>> outgrown;
+  size_t outgrown_emptied = 0;  // outgrown[0, this) are emptied
+  ComPtr<ID3D12Resource> zeros;  // an upload buffer of zeroed headers
+  static constexpr uint64_t kFirstTableBytes = uint64_t{4} << 20;
+  // Textures dropped (from the table, or the title's own released): their resource and view slot
+  // go once the GPU has run a table without them (`version`), and is past a fence signalled 3
+  // frames later, once no held queue keeps a list that began before the drop (render targets are
+  // bound in lists directly; held lists are submitted late, seconds behind their waits).
+  struct Evicted {
+    uint64_t frame = 0, fence = 0;
+    uint64_t epoch = 0;  // the drop epoch it was dropped in
+    ComPtr<ID3D12Resource> resource;
+    uint32_t view = 0;
+    uint64_t version = 0;  // the first table version without it (0: it was in none)
+    uint64_t address = 0;  // what it was (for a slot check's report): its title address
+    uint32_t why = 0;      // 1 overlapped by a new texture, 2 the budget, 3 its console resource gone, 4 a target's copy
+    uint64_t bytes = 0;    // its memory (the budget check counts what is on its way out)
+  };
+  std::vector<Evicted> evicted;
+  // When the budget last dropped a texture at each title address (a texture made there again
+  // within kProtectMs is kept), and how many came back that way.
+  std::unordered_map<uint64_t, uint64_t> dropped_at;
+  uint64_t remade_after_drop = 0;
+  uint64_t remade_over_budget = 0;  // of those, made although over the budget
+  // Slots given back, by slot: what they held (AMERICAS_SLOT_CHECK's reports).
+  struct Released {
+    uint64_t address = 0, dropped = 0, released = 0;  // frames
+    uint32_t why = 0;
+  };
+  std::unordered_map<uint32_t, Released> released;
+  // AMERICAS_SLOT_CHECK=1 (diagnosis): the table carries the heap's slots in use (view_slot_bits),
+  // its header's word 7 their place; programs built with slot guards check a texture's views
+  // against them and report a freed one (miss kind 5).
+  static bool slot_check();
+  uint64_t slots_uploaded = UINT64_MAX;  // the slot bits' generation in the table
+  // The host textures the images' views view, by the image's srv slot (textures the GPU writes;
+  // bindings_forget_host).
+  std::map<uint32_t, ID3D12Resource*> host_views;
+  uint64_t frames = 0, evictions = 0;
+  uint64_t made_since_check = 0, budget_drops = 0, budget_refusals = 0;  // the video memory budget (add_texture)
+  const void* recording = nullptr;  // the list being flushed into
+  const void* readback_list = nullptr;
+
+  bool start();
+  bool make_device_objects();
+
+  // A reattach, under the lock (no GpuUse scope open): every host object here was made on the
+  // lost device and is let go. Textures are made again from title memory as shaders miss them
+  // (their T#s come back through the misses, as at the start), samplers the same way, the table
+  // at its next use; their view slots went with the GPU memory's heap (it forgets after us).
+  void forget();
+  // The first ready() after the reattach: the device objects again.
+  void renew();
+
+  // `fresh`: every byte is written before it is read (upload and staging buffers): not zeroed
+  // (CREATE_NOT_ZEROED). Zeroed, a 128 MiB upload buffer cost ~90 ms of an upkeep on the
+  // submitting thread (run 1202-1200: "begin 92 ms" of 139; research vram-and-amd-features item 4).
+  ComPtr<ID3D12Resource> buffer(uint64_t size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags,
+                                bool fresh = false);
+
+  void add_sampler(const uint32_t w[4]);
+  std::vector<std::pair<D3D12_SAMPLER_DESC, uint32_t>> sampler_slots;  // the host samplers made, by heap slot
+
+  // Reads the misses the GPU queued last time: samplers are added; unknown images are counted.
+  // The T#s shaders used that no texture was made for (they read zeros): how many times each was
+  // seen missing. Every 5 s a census by kind (type, first mip, slices), with examples: only plain
+  // 2D textures of one slice from mip 0 are made from title memory (texture_from_descriptor);
+  // arrays, cubes, 3D textures and views from a later mip are not (the dark world, 2026-12-02).
+  std::map<std::array<uint32_t, 8>, uint64_t> not_made;
+  uint64_t not_made_logged_at = 0;
+  int not_made_lines = 0;
+  void report_not_made();
+
+  void take_misses();
+
+  // A texture the title described itself (it wrote the T# into memory, no view call of ours):
+  // made from the descriptor's own fields.
+  bool add_from_descriptor(const uint32_t words[8]);
+
+  // A texture's upload in three steps: begin_upload (under the lock: watched, its upload buffer
+  // mapped), fill_upload (its bytes read and detiled into that buffer: no shared state, so the
+  // textures of an upkeep are filled in parallel), end_upload (under the lock: the copies recorded).
+  struct Upload {
+    Texture* t = nullptr;
+    ComPtr<ID3D12Resource> up;
+    uint8_t* p = nullptr;
+    UINT subs = 0;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
+    std::vector<UINT> rows;
+    std::vector<UINT64> row_bytes;
+    bool hash = false;  // not watched: its checksum is taken while it is read
+    bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
+    bool shared = false;  // in the upkeep's one upload buffer (fp's offsets): mapped and retired once, not by this upload
+    std::vector<UINT> which;  // gpu: the subresources uploaded (those over the dirty range)
+  };
+
+  // gpu: its footprints placed in the upkeep's staging buffer from *staging_end on (moved past
+  // them), no upload buffer of its own.
+  // cpu_end: its footprints placed in the upkeep's one upload buffer from *cpu_end on (moved past
+  // them), made and mapped once for all (a committed buffer an upload cost ~0.9 ms each: 559 ms of
+  // one world upkeep for 647 textures, run 1202-0315).
+  // The upkeep's time in begin_upload arming write watches (traced frames: the "begin" split).
+  double begin_watch_ms = 0.0;
+  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr);
+
+  static void fill_upload(Upload& u);
+
+  void end_upload(ID3D12GraphicsCommandList* list, Upload& u);
+
+  // AMERICAS_PROBE_R32=1 (diagnosis): a small R32_FLOAT texture's first mip as title memory holds
+  // it when it is uploaded (the game's CPU-made occlusion depth pyramids are such textures): the
+  // range of its values and how many are 0, logged for its first uploads. Linear layouts only.
+  std::map<uint64_t, uint32_t> probed;
+  void probe_r32(const Texture& t);
+
+  // The uploads read on the GPU (Upload::gpu), recorded into the upkeep list: each subresource
+  // detiled into `staging` by the upload program, then the staging buffer copied into the textures.
+  void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging);
+
+  // Fills the uploads, several threads at once (the CPU's other cores were idle while one thread
+  // detiled up to 64 MiB a submission, 100-230 ms in the world).
+  static void fill_uploads(std::vector<Upload>& uploads);
+
+  // Textures whose memory changed since their upload are uploaded again. Live ones (new, or
+  // changed lately: video frames, glyph atlases) are checked at every submission, right before
+  // the title's lists run (check_live), so what the title wrote before submitting is what they
+  // read. The others are checked by the watcher, a thread of its own: each round hashes up to
+  // kRoundBytes of them in turn with the lock released, then sleeps a little; the whole set
+  // (420 MiB in the menus) goes by in about 200 ms. A texture it finds changed turns live.
+  static constexpr uint64_t kRoundBytes = 48ull << 20;
+  size_t next_check = 0;
+  struct Watched {
+    size_t index;
+    uint64_t address, size, checksum, now;
+  };
+
+  void watch();
+
+  // At a submission, under the lock: watched textures the title wrote, and live ones whose
+  // memory changed, are marked.
+  std::vector<std::pair<uint64_t, uint64_t>> written_ranges;
+  void check_live();
+
+  // Under the lock, before the upkeep: the live textures to hash at this submission (hashed
+  // without the lock, then applied by check_live). Hashed under it, up to 160 MiB a submission
+  // held the lock ~4 ms each time, and the title's threads making views waited for it (a game
+  // render thread 28 % in bind_texture_view's lock, run 1202-0416).
+  //
+  // First the hot ones: changed at one of their last kHotChecks checks (a video's planes, a
+  // glyph atlas being filled), every one of them at every submission, up to kHotBytes. Taken
+  // in turn with the rest, a video's frame buffers (9 planes, 36 MiB, in turn with hundreds of
+  // new textures while the world loads) were often seen changed only after the frame drew
+  // them: a buffer showed the frame it held three frames before, the picture stepping back and
+  // forth.
+  std::vector<Watched> live_picks;
+  void pick_live(std::vector<Watched>& picks);
+  void set_live_picks(std::vector<Watched>&& picks) { live_picks = std::move(picks); }
+  // Uploads by what marked them (kWhy*), logged every 5 s with the textures uploaded most.
+  uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
+  uint64_t why_logged_at = 0;
+  int why_lines = 0;
+  void log_upload_reasons();
+  static constexpr uint64_t kLiveBytes = uint64_t{32} << 20;
+  static constexpr uint32_t kHotChecks = 8;
+  static constexpr uint64_t kHotBytes = uint64_t{128} << 20;
+  static constexpr uint64_t kUploadPerSubmission = uint64_t{64} << 20;
+  static constexpr uint64_t kGpuUploadPerSubmission = uint64_t{256} << 20;
+  size_t live_next = 0;
+
+  // The uploads' own lists, run ahead of the title's in the same submission; each reused once
+  // the GPU is past it.
+  struct UploadList {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    uint64_t fence = kPending;
+  };
+  std::vector<UploadList> upload_lists;
+
+  // Resources the GPU is done with, released on a thread of their own: releasing a committed
+  // resource takes ~0.2 ms in the driver, and the upkeep released thousands on the submitting
+  // thread (reclaim 193-499 ms of a world upkeep, run 1202-0315).
+  static void release_later(std::vector<ComPtr<ID3D12Resource>>&& dead);
+
+  // Lets go of the buffers the GPU is done with; logs the ones waiting as they grow.
+  void reclaim();
+
+  // The upkeep list of a submission, open (begin_upkeep), then filled and closed (end_upkeep):
+  // the page table's changes go in between, under the GPU memory's lock and not ours.
+  ID3D12GraphicsCommandList* begin_upkeep();
+
+  ID3D12CommandList* end_upkeep(ID3D12GraphicsCommandList* list);
+
+  // The title writes noted since the last upkeep (notify_title_write): the textures there are
+  // uploaded again. Textures sorted by address are searched for each write.
+  // Writes the GPU makes (live: its copies, page mappings) are noted when recorded, before the
+  // GPU has run them; uploaded at once, a texture was read before the write and again after it
+  // (3-4 uploads a texture while the world loads). They are applied at the upkeep after next,
+  // whose submission follows the one that runs them.
+  std::vector<TitleWrite> held_gpu_writes;
+  void apply_title_writes();
+
+  // The table, made or grown to hold `bytes` (lists bind it as they record, so it exists from
+  // the first). An outgrown one is kept and emptied (flush).
+  bool ensure_table(uint64_t bytes);
+
+  // The table's upkeep, recorded into `list` (the upkeep ahead of a submission; tests call it on
+  // their own lists): the misses' readback, then the table when it changed (one version more).
+  // The readback comes first, whether or not the table changes: there is one upkeep a submission
+  // and the table changes at nearly every one while the game loads, so read only when it did not,
+  // the misses were never read and the textures shaders asked for (the UI's text) never made.
+  void flush(ID3D12GraphicsCommandList* list);
+
+  // The misses the GPU queued so far go to the readback buffer; with `reset`, the count starts
+  // again at 0 (a table upload after it starts it again anyway).
+  void read_misses(ID3D12GraphicsCommandList* list, bool reset);
+};
+
+Bindings& bindings();
+// The bindings, started (or made again after a reattach); null when they cannot be used.
+Bindings* ready();
+
+}  // namespace binding
+}  // namespace am::rt::d3d12x

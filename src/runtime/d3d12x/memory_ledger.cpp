@@ -1,0 +1,180 @@
+#include "runtime/d3d12x/memory_ledger.h"
+
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
+#include "core/text.h"
+#include "runtime/log.h"
+
+namespace am::rt::d3d12x {
+namespace {
+
+constexpr int kKinds = static_cast<int>(MemoryKind::Count);
+constexpr const char* kNames[kKinds] = {"textures", "targets",     "target copies", "buffers", "uploads",
+                                        "readback", "lazy tiles",  "windows",       "scratch", "diagnostic"};
+
+// Per kind and per memory (0 video memory, 1 the PC's RAM).
+struct Totals {
+  std::atomic<int64_t> alive_bytes[2]{};
+  std::atomic<int64_t> alive_count{0};
+  std::atomic<int64_t> peak_bytes{0};
+  std::atomic<uint64_t> made_bytes{0};
+  std::atomic<uint64_t> made_count{0};
+};
+Totals g_totals[kKinds];
+
+// AMERICAS_MEMORY_TRACE: unset or 0 off; 1 every object; N > 1 objects of at least N MiB.
+uint64_t trace_from() {
+  static const uint64_t from = [] {
+    char v[16] = {};
+    if (!GetEnvironmentVariableA("AMERICAS_MEMORY_TRACE", v, sizeof v)) return UINT64_MAX;
+    const uint64_t n = std::strtoull(v, nullptr, 10);
+    if (n == 0) return UINT64_MAX;
+    logf("memory ledger: tracing makes and releases%s (AMERICAS_MEMORY_TRACE=%s)", n > 1 ? " of large objects" : "", v);
+    return n == 1 ? 0 : n << 20;
+  }();
+  return from;
+}
+
+void add_peak(Totals& t) {
+  const int64_t now = t.alive_bytes[0].load(std::memory_order_relaxed) + t.alive_bytes[1].load(std::memory_order_relaxed);
+  int64_t peak = t.peak_bytes.load(std::memory_order_relaxed);
+  while (now > peak && !t.peak_bytes.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+  }
+}
+
+// Held by the object as private data: D3D12 releases it when the object is destroyed, and the
+// entry then leaves the ledger.
+class Entry final : public IUnknown {
+ public:
+  Entry(int kind, int pool, int64_t bytes, uint64_t address, const char* why)
+      : kind_(kind), pool_(pool), bytes_(bytes), address_(address), why_(why) {
+    Totals& t = g_totals[kind_];
+    t.alive_bytes[pool_] += bytes_;
+    ++t.alive_count;
+    t.made_bytes += static_cast<uint64_t>(bytes_);
+    ++t.made_count;
+    add_peak(t);
+    trace('+');
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+    if (!out) return E_POINTER;
+    if (id == __uuidof(IUnknown)) {
+      *out = static_cast<IUnknown*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG n = --refs_;
+    if (n == 0) {
+      Totals& t = g_totals[kind_];
+      t.alive_bytes[pool_] -= bytes_;
+      --t.alive_count;
+      trace('-');
+      delete this;
+    }
+    return n;
+  }
+
+ private:
+  void trace(char sign) const {
+    if (static_cast<uint64_t>(bytes_) < trace_from()) return;
+    const Totals& t = g_totals[kind_];
+    logf("memory ledger: %c %s %s in %s%s%s%s%s (alive: %lld, %s)", sign, kNames[kind_], format_bytes(static_cast<uint64_t>(bytes_)).c_str(),
+         pool_ ? "RAM" : "video memory", address_ ? " for title 0x" : "", address_ ? hex(address_).c_str() : "", why_ ? ": " : "",
+         why_ ? why_ : "", static_cast<long long>(t.alive_count.load()),
+         format_bytes(static_cast<uint64_t>(std::max<int64_t>(t.alive_bytes[0].load() + t.alive_bytes[1].load(), 0))).c_str());
+  }
+  static std::string hex(uint64_t v) {
+    char s[24];
+    std::snprintf(s, sizeof s, "%llx", static_cast<unsigned long long>(v));
+    return s;
+  }
+
+  std::atomic<ULONG> refs_{1};
+  int kind_, pool_;
+  int64_t bytes_;
+  uint64_t address_;
+  const char* why_;
+};
+// {6f3b9a52-0c41-4d7e-9a1d-3e5f0b7c2a91}
+constexpr GUID kEntryGuid = {0x6f3b9a52, 0x0c41, 0x4d7e, {0x9a, 0x1d, 0x3e, 0x5f, 0x0b, 0x7c, 0x2a, 0x91}};
+
+// 1 when the heap's memory is the PC's RAM (upload, readback, custom in pool L0), else 0.
+int pool_of(const D3D12_HEAP_PROPERTIES& p) {
+  switch (p.Type) {
+    case D3D12_HEAP_TYPE_UPLOAD:
+    case D3D12_HEAP_TYPE_READBACK: return 1;
+    case D3D12_HEAP_TYPE_CUSTOM: return p.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 ? 0 : 1;
+    default: return 0;
+  }
+}
+
+}  // namespace
+
+const char* memory_kind_name(MemoryKind kind) {
+  const int k = static_cast<int>(kind);
+  return k >= 0 && k < kKinds ? kNames[k] : "?";
+}
+
+void ledger_track(MemoryKind kind, ID3D12Object* object, uint64_t bytes, uint64_t title_address, const char* why) {
+  if (!object) return;
+  int pool = 0;
+  Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+  Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+  if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource)))) {
+    D3D12_HEAP_PROPERTIES p{};
+    D3D12_HEAP_FLAGS flags{};
+    const bool backed = SUCCEEDED(resource->GetHeapProperties(&p, &flags));  // fails for a reserved resource
+    if (backed) pool = pool_of(p);
+    if (!bytes && backed) {
+      Microsoft::WRL::ComPtr<ID3D12Device> device;
+      if (SUCCEEDED(resource->GetDevice(IID_PPV_ARGS(&device)))) {
+        const D3D12_RESOURCE_DESC d = resource->GetDesc();
+        bytes = device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+      }
+    }
+  } else if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&heap)))) {
+    const D3D12_HEAP_DESC d = heap->GetDesc();
+    pool = pool_of(d.Properties);
+    if (!bytes) bytes = d.SizeInBytes;
+  }
+  auto* e = new Entry(static_cast<int>(kind), pool, static_cast<int64_t>(bytes), title_address, why);
+  object->SetPrivateDataInterface(kEntryGuid, e);  // holds its own reference
+  e->Release();
+}
+
+uint64_t ledger_alive_bytes(MemoryKind kind) {
+  const Totals& t = g_totals[static_cast<int>(kind)];
+  return static_cast<uint64_t>(std::max<int64_t>(t.alive_bytes[0].load() + t.alive_bytes[1].load(), 0));
+}
+
+std::string ledger_line() {
+  std::string alive, made;
+  int64_t video = 0, ram = 0;
+  for (int k = 0; k < kKinds; ++k) {
+    const Totals& t = g_totals[k];
+    const int64_t v = std::max<int64_t>(t.alive_bytes[0].load(), 0), r = std::max<int64_t>(t.alive_bytes[1].load(), 0);
+    video += v;
+    ram += r;
+    if (t.made_count.load()) {
+      alive += (alive.empty() ? "" : ", ") + std::string(kNames[k]) + " " + std::to_string(t.alive_count.load()) + " (" +
+               format_bytes(static_cast<uint64_t>(v + r)) + (r && v ? ", " + format_bytes(static_cast<uint64_t>(r)) + " in RAM" : r ? " in RAM" : "") +
+               ", peak " + format_bytes(static_cast<uint64_t>(t.peak_bytes.load())) + ")";
+      made += (made.empty() ? "" : ", ") + std::string(kNames[k]) + " " + std::to_string(t.made_count.load()) + " (" +
+              format_bytes(t.made_bytes.load()) + ")";
+    }
+  }
+  return "ledger: video memory " + format_bytes(static_cast<uint64_t>(video)) + ", RAM " + format_bytes(static_cast<uint64_t>(ram)) +
+         "; alive: " + alive + "; made in all: " + made;
+}
+
+}  // namespace am::rt::d3d12x

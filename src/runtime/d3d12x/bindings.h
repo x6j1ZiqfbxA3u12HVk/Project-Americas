@@ -34,9 +34,8 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
 // (pages the GPU's own mapping just placed there, which the title is about to fill).
 void notify_title_write(uint64_t address, uint64_t size, bool live = false);
 
-// Host GPU memory made so far, by kind (diagnosis: the frame summary's memory line).
-enum class HostMemoryKind { Texture, Target, TargetCopy, Buffer, Count };
-void count_host_memory(HostMemoryKind kind, ID3D12Resource* resource);
+// The frame summary's memory line: the textures' bookkeeping and the memory ledger
+// (memory_ledger.h, where every piece of host GPU memory is registered).
 std::string host_memory_counts();
 // Called once a frame (PresentX): dropped textures are released some frames later.
 void bindings_frame_ended();

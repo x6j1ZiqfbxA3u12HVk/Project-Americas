@@ -1,0 +1,813 @@
+#include "runtime/d3d12x/bindings_internal.h"
+
+namespace am::rt::d3d12x {
+
+namespace binding {
+
+// The texture an RDNA 2 image descriptor (T#) describes, from its first mip: 2D of one slice, or 3D
+// in SW_4KB_S (a thick layout, layout.cpp; depth in dword 4 minus 1). The census of textures not
+// made (report_not_made) found the world reading four such volumes from title memory as zeros.
+bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uint64_t& address) {
+  const uint32_t type = w[3] >> 28, base_level = (w[3] >> 12) & 15, last_level = (w[3] >> 16) & 15;
+  const uint32_t image = (w[1] >> 20) & 0x1FF, mode = (w[3] >> 20) & 31, depth = w[4] & 0x1FFF;
+  const bool volume = type == 10 && mode == 5;
+  if ((type != 9 && !volume) || base_level || (depth && !volume)) return false;  // arrays, cubes, other volumes: later
+  address = (uint64_t{w[0]} | (uint64_t{w[1] & 0xFF} << 32)) << 8;
+  const uint32_t width = (((w[2] & 0x3FFF) << 2) | (w[1] >> 30)) + 1, height = ((w[2] >> 14) & 0xFFFF) + 1;
+  // The DXGI format with this image format; channels swapped (z y x w) means B8G8R8A8.
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  // One of our own T#s (view_format_code: 256 + the DXGI format, for a format without a console
+  // code) whose view the table lacks: its format is known exactly. Taken as not made, they read
+  // zeros: ~13,900 reads a run (run 1202-0823: the deferred lights' 1x1 R8G8B8A8_UINT, A8_UNORM
+  // masks, the R9G9B9E5 views of two 3D R32_UINT volumes the GPU writes).
+  if (image >= 256) format = static_cast<DXGI_FORMAT>(image - 256);
+  for (uint32_t f = 1; f < 120 && !format; ++f) {
+    const DXGI_FORMAT d = static_cast<DXGI_FORMAT>(f);
+    if (typed_member(d) == d && image_format(f) == image) format = d;  // a typed format, not its typeless family's
+  }
+  if (!format || !address || !width || !height) return false;
+  const bool swapped = (w[3] & 0xFFF) == (6u | (5u << 3) | (4u << 6) | (7u << 9));
+  if (swapped && format == DXGI_FORMAT_R8G8B8A8_UNORM) format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  if (swapped && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+  desc = {};
+  desc.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = width;
+  desc.Height = height;
+  desc.DepthOrArraySize = static_cast<UINT16>(volume ? depth + 1 : 1);
+  desc.MipLevels = static_cast<UINT16>(last_level + 1);
+  desc.Format = format;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(kLayoutSwizzleFlag | mode);
+  return true;
+}
+
+// Under the bindings' lock: the table entry for `words`, with its host texture (or `host`'s own).
+// Drops the least recently used textures (Texture::last_use; the oldest made first among equals)
+// until `bytes` are freed, never one used this frame. Their memory is freed once the GPU is past
+// them (reclaim); a shader that still uses one asks for it again. The count dropped.
+size_t drop_least_used(Bindings* b, uint64_t bytes) {
+  // AMERICAS_TEXTURE_DROPS=0 (diagnosis): none dropped (a texture that does not fit is still not
+  // made). Every lost device of runs 1202-1624 to 2006 was a GPU page fault shortly after a batch
+  // of these drops; this tells whether they are the cause.
+  static const bool off = [] {
+    char text[8] = {};
+    return GetEnvironmentVariableA("AMERICAS_TEXTURE_DROPS", text, sizeof text) && text[0] == '0';
+  }();
+  if (off) return 0;
+  std::vector<size_t> order(b->textures.size());
+  for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+  std::stable_sort(order.begin(), order.end(), [b](size_t x, size_t y) { return b->textures[x].last_use < b->textures[y].last_use; });
+  std::vector<bool> gone(b->textures.size(), false);
+  uint64_t freed = 0;
+  size_t drop = 0;
+  for (const size_t k : order) {
+    if (freed >= bytes) break;
+    Texture& old = b->textures[k];
+    if (old.last_use >= b->frames) break;  // the rest are in use now
+    if (old.protect_until > GetTickCount64()) continue;  // came back after a drop: in use
+    const uint32_t view_index = old.view;
+    std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
+      const uint64_t now = GetTickCount64();
+      std::erase_if(b->dropped_at, [now](const auto& d) { return now - d.second >= kProtectMs; });
+    }
+    b->dropped_at[old.address] = GetTickCount64();
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, old.size});
+    freed += old.size;
+    gone[k] = true;
+    ++drop;
+  }
+  if (drop) {
+    ++g_drop_epoch;
+    size_t k = 0;
+    std::erase_if(b->textures, [&](const Texture&) { return gone[k++]; });
+    b->budget_drops += drop;
+    b->table_dirty = true;
+  }
+  return drop;
+}
+
+void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
+                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout) {
+  const uint32_t format = view.Format ? view.Format : resource.Format;
+  const uint32_t mips = std::max<uint32_t>(resource.MipLevels, 1);
+  const uint32_t width = static_cast<uint32_t>(resource.Width), height = resource.Height;
+  // The same view again: kept, unless this one is writable and that one is not (a depth
+  // texture's T#, made first by a read view, then by the UAV that binds its twin: the console's
+  // T# is the same for both).
+  // AMERICAS_WATCH_TSHARP=<width>x<height>f<format> (diagnosis): how T#s of that size and format
+  // are bound (the host texture given, the GPU textures at their address).
+  {
+    static const std::string watch = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_WATCH_TSHARP", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    if (!watch.empty() && watch == std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(format)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
+        const void* gpu = gpu_texture_at_sized(address, width, height);
+        const void* any = gpu_texture_at(address);
+        D3D12_RESOURCE_DESC gd{};
+        if (gpu) resource_memory(gpu, &gd, nullptr);
+        logf("gpu: watched T# at 0x%llx (%ux%u format %u, type %u, mode %u): host %p; GPU texture of its size #%04llx (format %u, flags 0x%x, its host %p), "
+             "latest there #%04llx; words %08x %08x %08x %08x",
+             static_cast<unsigned long long>(address), width, height, format, words[3] >> 28, (words[3] >> 20) & 31, static_cast<void*>(host),
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gpu) >> 4) & 0xFFFF), gd.Format, gd.Flags,
+             static_cast<void*>(gpu ? host_texture(gpu, false) : nullptr), static_cast<unsigned long long>((reinterpret_cast<uint64_t>(any) >> 4) & 0xFFFF),
+             words[0], words[1], words[2], words[3]);
+      }
+    }
+  }
+  const bool writable = host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  for (auto it = b->images.begin(); it != b->images.end(); ++it) {
+    if (!std::equal(it->words, it->words + 8, words)) continue;
+    if (!writable || (it->flags & shader::kImageHasUav)) {
+      // Named again (a view made of it, or a miss): in use.
+      for (Texture& t : b->textures) {
+        if (t.view == it->srv) {
+          t.last_use = b->frames;
+          break;
+        }
+      }
+      return;
+    }
+    b->images.erase(it);  // its views stay allocated (rare)
+    b->table_dirty = true;
+    break;
+  }
+  // Every T# made, by its memory (bindings_report_views_in lists those made before a depth
+  // texture came to their memory); one inside a depth texture's memory is said when made.
+  {
+    std::lock_guard g(g_tsharps_lock);
+    if (g_tsharps.size() < 400000) {
+      g_tsharps.push_back({address, width, height, static_cast<uint32_t>(resource.Format), format, words[3] >> 28, host != nullptr});
+    }
+    uint64_t base = 0;
+    if (const void* gd = gpu_texture_covering(address, &base)) {
+      D3D12_RESOURCE_DESC rd{};
+      static std::atomic<int> told{0};
+      if (resource_memory(gd, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && gd != nullptr &&
+          told.fetch_add(1, std::memory_order_relaxed) < 48) {
+        logf("gpu: a T# inside depth texture #%04llx (%llux%u format %u) +0x%llx: %ux%u format %u (view %u), type %u, host %s",
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gd) >> 4) & 0xFFFF), static_cast<unsigned long long>(rd.Width),
+             rd.Height, rd.Format, static_cast<unsigned long long>(address - base), width, height, resource.Format, format, words[3] >> 28,
+             host ? "yes" : "no");
+      }
+    }
+  }
+  // Every T# into a depth texture's memory (its depth plane at the start), however it came: said
+  // once a T# (which texture it is bound to: the depth texture's own, its twin, or a copy).
+  if (const void* g = gpu_texture_at(address)) {
+    D3D12_RESOURCE_DESC rd{};
+    if (resource_memory(g, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
+        logf("gpu: a T# into depth texture #%04llx (%llux%u format %u): %ux%u format %u (view %u), type %u, to %s",
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(g) >> 4) & 0xFFFF), static_cast<unsigned long long>(rd.Width), rd.Height,
+             rd.Format, width, height, resource.Format, format, words[3] >> 28,
+             !host ? "a texture from title memory" : (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? "the depth texture" : "a colour texture");
+      }
+    }
+  }
+  if (host) {
+    // A texture the GPU renders into: its own view, no copy from title memory.
+    if (host->GetDesc().SampleDesc.Count > 1) return;  // multisampled: a view of its own kind, not yet
+    // Its mips as the host texture has them: a T# may name more (the title placed textures of
+    // other shapes at this memory), and a view past the texture's mips reads past its memory (a
+    // page fault in a gap of the GPU's address space; the "sole" analysis of 868f80d5, 2026-12-03).
+    const UINT host_mips = std::max<UINT>(host->GetDesc().MipLevels, 1u);
+    const UINT view_mips = std::min<UINT>(mips, host_mips);
+    if (view_mips < mips) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 24) {
+        logf("gpu: a T# of %u mips over a host texture of %u (%llux%u format %u, type %u, at 0x%llx): its view takes %u", mips, host_mips,
+             static_cast<unsigned long long>(host->GetDesc().Width), host->GetDesc().Height, host->GetDesc().Format, words[3] >> 28,
+             static_cast<unsigned long long>(address), view_mips);
+      }
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE slot{};
+    const uint32_t index = allocate_view_slot(&slot);
+    if (!index) return;
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
+    uint32_t image_flags = 0;
+    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, view_mips, image_flags)) {
+      release_view_slot(index);  // a view the host takes none of: the slot is free again
+      return;
+    }
+    // A 3D texture or a cube (its T#'s type, a host texture of that kind): views of its own kind,
+    // as the shaders' image helpers read them (a 3D view to sample, load and store; a cube view
+    // to sample, a 2D array of its faces to load and store). A 2D view of either, read by a 3D or
+    // cube instruction, is undefined.
+    const D3D12_RESOURCE_DESC hd = host->GetDesc();
+    const uint32_t kind = words[3] >> 28;
+    const bool three_d = kind == 10 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool cube = kind == 11 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.DepthOrArraySize >= 6 &&
+                      hd.DepthOrArraySize % 6 == 0;
+    const UINT slices = hd.DepthOrArraySize;
+    // A 2D T# of a texture of several slices (a shadow map's cascades, its faces read one by one):
+    // its first slice through an array view (D3D12 takes no 2D view of an array; the shaders'
+    // 2D reads give an array view slice 0).
+    const bool array2d = !three_d && !cube && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && slices > 1;
+    if (array2d) {
+      const UINT plane = v.Texture2D.PlaneSlice;
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+      v.Texture2DArray = {0, view_mips, 0, 1, plane, 0.0f};
+      image_flags |= shader::kImageArray;
+    }
+    if (three_d) {
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+      v.Texture3D = {0, view_mips, 0.0f};
+    } else if (cube && slices == 6) {
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+      v.TextureCube = {0, view_mips, 0.0f};
+    } else if (cube) {
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+      v.TextureCubeArray = {0, view_mips, 0, slices / 6, 0.0f};
+      image_flags |= shader::kImageArray;
+    }
+    b->device->CreateShaderResourceView(host, &v, slot);
+    shader::ImageBinding ib;
+    std::copy(words, words + 8, ib.words);
+    ib.srv = ib.alt = index;
+    if (cube) {
+      D3D12_CPU_DESCRIPTOR_HANDLE alt_slot{};
+      const uint32_t alt = allocate_view_slot(&alt_slot);
+      if (!alt) {
+        release_view_slot(index);
+        return;
+      }
+      D3D12_SHADER_RESOURCE_VIEW_DESC a = v;
+      a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+      a.Texture2DArray = {0, view_mips, 0, slices, 0, 0.0f};
+      b->device->CreateShaderResourceView(host, &a, alt_slot);
+      ib.alt = alt;
+    }
+    ib.flags = image_flags;
+    // A texture shaders write: a writable view of its first mip too (typed stores need a format
+    // the device stores; sRGB views write through their UNORM twin).
+    if (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+      DXGI_FORMAT f = v.Format;
+      if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) f = DXGI_FORMAT_R8G8B8A8_UNORM;
+      if (f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) f = DXGI_FORMAT_B8G8R8A8_UNORM;
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT support{f, {}, {}};
+      D3D12_CPU_DESCRIPTOR_HANDLE uav_slot{};
+      if (SUCCEEDED(b->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) &&
+          (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) {
+        if (const uint32_t uav = allocate_view_slot(&uav_slot)) {
+          D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+          u.Format = f;
+          u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+          if (three_d) {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            u.Texture3D = {0, 0, UINT_MAX};  // every depth slice of the first mip
+          } else if (cube) {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            u.Texture2DArray = {0, 0, slices, 0};  // every face
+          } else if (array2d) {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            u.Texture2DArray = {0, 0, 1, 0};  // its first slice, as the srv
+          }
+          b->device->CreateUnorderedAccessView(host, nullptr, &u, uav_slot);
+          ib.uav = uav;
+          ib.flags |= shader::kImageHasUav;
+        }
+      }
+    }
+    b->host_views[index] = host;
+    b->images.push_back(ib);
+    b->table_dirty = true;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 16) {
+      logf("gpu: texture %ux%u, format %u, at 0x%s: the GPU's own (a render target): view %u", width, height, format,
+           hex(address).c_str(), index);
+    }
+    return;
+  }
+  // The memory of a render target, viewed in another format of the same size: a texture of that
+  // format, which the target is copied into after each pass that draws into it (the GPU never
+  // writes title memory, and viewing the target itself in that format is not allowed).
+  // A GPU-written colour texture of this size there whose host texture is not made yet (it is
+  // made when the GPU first writes it; this read came first): made now, so the read and the later
+  // writes share it. Made from title memory instead, the binding (kept by its T#) read zeros for
+  // good: the lighting's R9G9B9E5 views of the R32_UINT textures its compute writes.
+  if (const void* gpu = gpu_texture_at_sized(address, resource.Width, resource.Height)) {
+    D3D12_RESOURCE_DESC gd{};
+    if (resource_memory(gpu, &gd, nullptr) && !(gd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !host_texture(gpu, false) &&
+        (gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)) {
+      host_texture(gpu, true);
+    }
+  }
+  D3D12_RESOURCE_DESC target_desc{};
+  if (ID3D12Resource* target = host_texture_at(address, &target_desc)) {
+    const D3D12_RESOURCE_DESC td = target->GetDesc();
+    // The GPU's own texture there, in its own format and size (a T# the title built itself, or
+    // one whose words differ from the view's): that texture. Made from title memory instead, it
+    // held what was there before the GPU wrote it (zeros): the tiled lighting's per-tile class
+    // masks, written by compute, read by the light passes' vertex shaders.
+    if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && td.Format == resource.Format &&
+        td.Dimension == resource.Dimension && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+        logf("gpu: a title T# of the GPU's own texture %ux%u, format %u, at 0x%s: bound to it", width, height, format, hex(address).c_str());
+      }
+      add_texture(b, resource, view, address, words, target, layout);
+      return;
+    }
+    const FormatSize a = format_size(td.Format), c = format_size(resource.Format);
+    // Made castable to the formats of its texel size: viewed in the title's format directly (no
+    // copy, which went stale when compute shaders wrote the texture: the lighting's R32_UINT
+    // results, read as R9G9B9E5).
+    if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
+        a.block == 1 && c.block == 1 && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+        host_texture_castable(target, host_format(resource.Format))) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+        logf("gpu: texture %ux%u, format %u, at 0x%s: the GPU's own (format %u), viewed in that format", width, height, resource.Format,
+             hex(address).c_str(), td.Format);
+      }
+      add_texture(b, resource, view, address, words, target, layout);
+      return;
+    }
+    // Not of a depth target: D3D12 copies depth only into depth of its own format. 2D only (the
+    // copy is a 2D texture).
+    if (td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
+        a.block == 1 && c.block == 1 && td.Format != resource.Format && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+      D3D12_RESOURCE_DESC cd{};
+      cd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+      cd.Width = width;
+      cd.Height = height;
+      cd.DepthOrArraySize = 1;
+      cd.MipLevels = 1;
+      cd.Format = resource.Format;
+      cd.SampleDesc.Count = 1;
+      D3D12_HEAP_PROPERTIES chp{};
+      chp.Type = D3D12_HEAP_TYPE_DEFAULT;
+      ComPtr<ID3D12Resource> copy;
+      if (FAILED(b->device->CreateCommittedResource(&chp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    IID_PPV_ARGS(&copy)))) {
+        return;
+      }
+      copy->SetName(widen("copy of a target, format " + std::to_string(resource.Format) + " at 0x" + hex(address)).c_str());
+      ledger_track(MemoryKind::TargetCopy, copy.Get(), 0, address, "a target seen as another format");
+      D3D12_CPU_DESCRIPTOR_HANDLE slot{};
+      const uint32_t index = allocate_view_slot(&slot);
+      if (!index) return;
+      D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
+      uint32_t image_flags = 0;
+      if (!host_view_desc(b->device.Get(), resource.Format, v, 1, image_flags)) {
+        release_view_slot(index);
+        return;
+      }
+      b->device->CreateShaderResourceView(copy.Get(), &v, slot);
+      shader::ImageBinding ib;
+      std::copy(words, words + 8, ib.words);
+      ib.srv = ib.alt = index;
+      ib.flags = image_flags;
+      b->images.push_back(ib);
+      b->target_copies.push_back({target, std::move(copy), index});
+      {
+        std::lock_guard copied(g_copied_targets_lock);
+        g_copied_targets.push_back(target);
+      }
+      b->table_dirty = true;
+      logf("gpu: texture %ux%u, format %u, at 0x%s: a copy of the render target there (format %u): view %u", width, height,
+           resource.Format, hex(address).c_str(), td.Format, index);
+      return;
+    }
+  }
+  // (diagnosis) A texture made from title memory where the GPU writes a texture: its reads miss
+  // what the GPU wrote. Each kind said once.
+  {
+    uint64_t base = 0;
+    if (const void* gpu = gpu_texture_covering(address, &base)) {
+      D3D12_RESOURCE_DESC gd{};
+      static std::mutex told_lock;
+      static std::set<std::string> told;
+      if (resource_memory(gpu, &gd, nullptr)) {
+        const std::string kind = std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(format) + " in " +
+                                 std::to_string(gd.Width) + "x" + std::to_string(gd.Height) + "x" + std::to_string(gd.DepthOrArraySize) + "f" +
+                                 std::to_string(gd.Format) + " +" + std::to_string(address - base);
+        std::lock_guard g(told_lock);
+        if (told.size() < 96 && told.insert(kind).second) {
+          logf("gpu: a texture from title memory over GPU texture #%04llx: %ux%u format %u (T# type %u) at 0x%llx, inside %llux%u x%u format %u "
+               "flags 0x%x at +0x%llx; host texture there: %s",
+               static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gpu) >> 4) & 0xFFFF), width, height, format, words[3] >> 28,
+               static_cast<unsigned long long>(address), static_cast<unsigned long long>(gd.Width), gd.Height, gd.DepthOrArraySize, gd.Format,
+               gd.Flags, static_cast<unsigned long long>(address - base), host_texture(gpu, false) ? "yes" : "no");
+        }
+      }
+    }
+  }
+  // AMERICAS_SKIP_TEXTURE=<width>x<height>f<format> (diagnosis): title-memory textures of that
+  // size and format are not made, so shaders read zeros from them (the GPU culling's occlusion
+  // pyramids, 128x72f41, to tell whether their test culls the world).
+  {
+    static const std::string skip = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_SKIP_TEXTURE", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    if (!skip.empty() && skip == std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(resource.Format)) return;
+  }
+  // The card's memory as DXGI reports it, before every texture: one that does not fit in the
+  // budget is not made now (a shader that uses it asks again), and the oldest textures go to make
+  // room (their memory is freed once the GPU is past them; what is already on its way out counts).
+  // Checked only every 32 textures and once a second, bursts at the world's start went 1 GiB over
+  // the budget within a frame, and the device was lost there in every run that went over it.
+  {
+    present::HostGpu* gpu = present::host_gpu();
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (gpu && gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) &&
+        SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
+        local.CurrentUsage + layout.size > local.Budget) {
+      uint64_t leaving = 0;
+      // What is on its way out, by why (1-2: reached only through the table; else named by lists)
+      // and by what it waits for: the table version, the frames/held lists, or its fence.
+      uint64_t by_table = 0, by_lists = 0, wait_version = 0, wait_named = 0, wait_fence = 0;
+      for (const auto& e : b->evicted) {
+        if (!e.resource) continue;
+        leaving += e.bytes;
+        (e.why == 1 || e.why == 2 ? by_table : by_lists) += e.bytes;
+        (e.fence ? wait_fence : b->version_done < e.version ? wait_version : wait_named) += e.bytes;
+      }
+      const uint64_t over = local.CurrentUsage + layout.size - local.Budget;
+      const size_t drop = leaving < over ? drop_least_used(b, over - leaving) : 0;
+      // One the budget dropped within kProtectMs and a shader asks for again is in use (read
+      // through the table every frame, so its last_use looked old): made now anyway, the room
+      // taken from others, and kept (protect_until). Refused, the probe programs read zeros
+      // for good and their data-driven loops ran for seconds: the device timed out or page
+      // faulted (runs 1202-1624 to 2109; with drops off, run 2038, 868f80d5 took 0.26 s a call
+      // instead of 4.4-5 s).
+      const auto dropped = b->dropped_at.find(address);
+      const bool in_use = dropped != b->dropped_at.end() && GetTickCount64() - dropped->second < kProtectMs;
+      if (in_use) {
+        const uint64_t n = ++b->remade_over_budget;
+        if (n <= 4 || n % 500 == 0) {
+          logf("bindings: video memory %s of %s: a %s texture dropped lately and asked for again is made anyway (%llu so far)",
+               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
+               static_cast<unsigned long long>(n));
+        }
+      } else {
+        const uint64_t n = ++b->budget_refusals;
+        if (n <= 8 || n % 1000 == 0) {
+          logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu least recently used dropped, %s on its way out",
+               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
+               static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
+          logf("bindings: on its way out: %s through the table, %s named by lists; waiting for the table version %s, frames or held lists %s, "
+               "the fence %s (table version %llu done of %llu, frame %llu, oldest held list epoch %llu)",
+               format_bytes(by_table).c_str(), format_bytes(by_lists).c_str(), format_bytes(wait_version).c_str(),
+               format_bytes(wait_named).c_str(), format_bytes(wait_fence).c_str(), static_cast<unsigned long long>(b->version_done),
+               static_cast<unsigned long long>(b->table_version), static_cast<unsigned long long>(b->frames),
+               static_cast<unsigned long long>(oldest_held_list_epoch()));
+        }
+        return;
+      }
+    }
+  }
+  // Room ahead of the card's budget: with the GPU's local memory past 95 % of DXGI's budget (other
+  // allocations, the targets and the lazy copies, come without this check), at most once a
+  // second, the least recently used textures go until it is back under (drop_least_used).
+  // AMERICAS_TEXTURE_BUDGET_MB (a setting, none by default): our textures' bytes kept under it.
+  // (Before 2026-12-02: a quarter of the budget for textures by default, and the oldest tenth of
+  // them dropped each time: 7,152 drops of textures in use by run 1202-1010's world, each made
+  // and uploaded again; research\vram-and-amd-features.md item 3, HANDOFF rule 4.)
+  if (++b->made_since_check >= 32) {
+    b->made_since_check = 0;
+    present::HostGpu* gpu = present::host_gpu();
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    static const uint64_t asked = [] {
+      char text[16] = {};
+      return GetEnvironmentVariableA("AMERICAS_TEXTURE_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) << 20 : 0ull;
+    }();
+    static uint64_t last_drop = 0;
+    const uint64_t now = GetTickCount64();
+    uint64_t need = 0;
+    if (asked) {
+      uint64_t texture_bytes = 0;
+      for (const Texture& t : b->textures) texture_bytes += t.size;
+      if (texture_bytes > asked) need = texture_bytes - asked;
+    }
+    if (gpu && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+        local.CurrentUsage > local.Budget / 20 * 19 && now - last_drop >= 1000) {
+      uint64_t leaving = 0;
+      for (const auto& e : b->evicted) {
+        if (e.resource) leaving += e.bytes;
+      }
+      const uint64_t over = local.CurrentUsage - local.Budget / 20 * 19;
+      if (over > leaving) need = std::max(need, over - leaving);
+      last_drop = now;
+    }
+    if (need) {
+      const size_t drop = drop_least_used(b, need);
+      static std::atomic<int> told{0};
+      if (drop && told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        logf("bindings: video memory %s of %s: %zu least recently used textures dropped (%s needed)", format_bytes(local.CurrentUsage).c_str(),
+             format_bytes(local.Budget).c_str(), drop, format_bytes(need).c_str());
+      }
+    }
+  }
+  // Textures the new one's memory overlaps, unless they start where it starts (the same
+  // texture viewed with another mip count or format: dropping those made them replace each other
+  // over and over), and only when their memory was written since their upload (dirty): the title
+  // has put something else there, they are dropped. Overlapping textures whose memory did not
+  // change are both the title's (views of one image at other places, aliased resources): dropping
+  // those too, they replaced each other without end in the world (70,000 drops in minutes, each
+  // made and uploaded again). The budget above bounds what is kept.
+  static std::atomic<int> told_overlap{0};
+  for (auto it = b->textures.begin(); it != b->textures.end();) {
+    const bool overlaps = address < it->address + it->size && it->address < address + layout.size;
+    if (!overlaps || it->address == address || !it->dirty) {
+      if (overlaps && it->address != address && told_overlap.fetch_add(1, std::memory_order_relaxed) < 12) {
+        logf("bindings: texture %ux%u format %u at 0x%s (%s) overlaps one %llux%u format %u at 0x%s (%s), unchanged: both kept", width,
+             height, resource.Format, hex(address).c_str(), format_bytes(layout.size).c_str(),
+             static_cast<unsigned long long>(it->desc.Width), it->desc.Height, it->desc.Format, hex(it->address).c_str(),
+             format_bytes(it->size).c_str());
+      }
+      ++it;
+      continue;
+    }
+    const uint32_t view_index = it->view;
+    std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1, it->address, 1, it->size});
+    ++g_drop_epoch;
+    ++b->evictions;
+    it = b->textures.erase(it);
+    b->table_dirty = true;
+  }
+  Texture t;
+  t.address = address;
+  t.size = layout.size;
+  t.layout = layout;
+  t.desc = resource;
+  const bool volume = resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  D3D12_RESOURCE_DESC hd{};
+  hd.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  hd.Width = width;
+  hd.Height = height;
+  hd.DepthOrArraySize = volume ? resource.DepthOrArraySize : 1;
+  hd.MipLevels = static_cast<UINT16>(mips);
+  hd.Format = static_cast<DXGI_FORMAT>(host_format(resource.Format));
+  hd.SampleDesc.Count = 1;
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+  if (FAILED(b->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &hd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                IID_PPV_ARGS(&t.resource)))) {
+    return;
+  }
+  t.resource->SetName(widen("texture " + std::to_string(width) + "x" + std::to_string(height) + " from 0x" + hex(address)).c_str());
+  ledger_track(MemoryKind::Texture, t.resource.Get(), 0, address, "a title texture");
+  if (const uint64_t all = b->device->GetResourceAllocationInfo(0, 1, &hd).SizeInBytes; all != UINT64_MAX) t.host_bytes = all;
+  D3D12_CPU_DESCRIPTOR_HANDLE slot{};
+  const uint32_t index = allocate_view_slot(&slot);
+  if (!index) return;
+  D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
+  uint32_t image_flags = 0;
+  if (!host_view_desc(b->device.Get(), resource.Format, v, mips, image_flags)) {
+    release_view_slot(index);
+    return;
+  }
+  if (volume) {
+    // The shaders read a 3D T# through a 3D view (translate.cpp's image helpers).
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    v.Texture3D = {0, mips, 0.0f};
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      logf("gpu: a 3D texture from title memory: %ux%ux%u, %u mips, format %u, at 0x%s (thick, %ux%ux%u blocks)", width, height,
+           resource.DepthOrArraySize, mips, format, hex(address).c_str(), layout.block_width, layout.block_height, layout.block_depth);
+    }
+  }
+  b->device->CreateShaderResourceView(t.resource.Get(), &v, slot);
+  shader::ImageBinding ib;
+  std::copy(words, words + 8, ib.words);
+  ib.srv = ib.alt = index;
+  ib.flags = image_flags;
+  b->images.push_back(ib);
+  t.view = index;
+  t.last_use = b->frames;
+  if (auto d = b->dropped_at.find(address); d != b->dropped_at.end()) {
+    const uint64_t now = GetTickCount64();
+    if (now - d->second < kProtectMs) {
+      t.protect_until = now + kProtectMs;
+      const uint64_t n = ++b->remade_after_drop;
+      if (n <= 4 || n % 500 == 0) {
+        logf("bindings: a texture dropped %llu ms ago was asked for again (%llu so far): kept for %llu s", static_cast<unsigned long long>(now - d->second),
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(kProtectMs / 1000));
+      }
+    }
+    b->dropped_at.erase(d);
+  }
+  b->textures.push_back(std::move(t));
+  b->table_dirty = true;
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1) < 200) {
+    logf("gpu: texture %ux%u, %u mips, format %u, mode %u, at 0x%s: view %u", width, height, mips, format, layout.swizzle_mode,
+         hex(address).c_str(), index);
+  }
+}
+
+void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* console_depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& view) {
+  ID3D12Resource* depth = host_texture(console_depth, false);
+  if (!depth) return;
+  const D3D12_RESOURCE_DESC dd = depth->GetDesc();
+  if (dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.SampleDesc.Count > 1) return;
+  D3D12_CPU_DESCRIPTOR_HANDLE slot{};
+  const uint32_t index = allocate_view_slot(&slot);
+  if (!index) return;
+  D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
+  uint32_t image_flags = 0;
+  if (!host_view_desc(b->device.Get(), dd.Format, v, 1, image_flags)) {
+    release_view_slot(index);
+    return;
+  }
+  if (dd.DepthOrArraySize > 1) {  // its first slice, as the twin's views (add_texture)
+    const UINT plane = v.Texture2D.PlaneSlice;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    v.Texture2DArray = {0, 1, 0, 1, plane, 0.0f};
+    image_flags |= shader::kImageArray;
+  }
+  b->device->CreateShaderResourceView(depth, &v, slot);
+  // The twin's read view goes; its writable view stays. The binding goes with the twin
+  // (bindings_forget_host: the depth texture and its twin are released together).
+  ID3D12Resource* twin = nullptr;
+  if (auto it = b->host_views.find(ib.srv); it != b->host_views.end()) {
+    twin = it->second;
+    b->host_views.erase(it);
+  }
+  release_view_slot(ib.srv);
+  ib.srv = ib.alt = index;
+  ib.flags = (ib.flags & (shader::kImageHasUav | shader::kImageArray)) | image_flags;  // loads read the srv
+  if (twin) b->host_views[index] = twin;
+  b->table_dirty = true;
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("gpu: a title T# of depth texture #%04llx (%llux%u x%u): reads from the depth texture, writes to its twin",
+         static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_depth) >> 4) & 0xFFFF), static_cast<unsigned long long>(dd.Width),
+         dd.Height, dd.DepthOrArraySize);
+  }
+}
+
+bool Bindings::add_from_descriptor(const uint32_t words[8]) {
+  for (const auto& i : images) {
+    if (std::equal(i.words, i.words + 8, words)) return true;
+  }
+  {
+    // A T# into a depth texture's planes (the title writes or reads them through descriptors
+    // it builds itself): said once per T#, with what it describes.
+    const uint64_t at = (uint64_t{words[0]} | (uint64_t{words[1] & 0xFF} << 32)) << 8;
+    uint64_t base = 0;
+    if (const void* depth = host_depth_covering(at, &base)) {
+      static std::mutex seen_lock;
+      static std::set<std::array<uint32_t, 8>> seen;
+      std::array<uint32_t, 8> key{};
+      std::copy(words, words + 8, key.begin());
+      std::lock_guard g(seen_lock);
+      if (seen.size() < 64 && seen.insert(key).second) {
+        logf("gpu: a title T# into depth texture #%04llx (at 0x%llx): +0x%llx, type %u, image format %u, %ux%u, mode %u: %08x %08x %08x %08x %08x "
+             "%08x %08x %08x",
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(depth) >> 4) & 0xFFFF), static_cast<unsigned long long>(base),
+             static_cast<unsigned long long>(at - base), words[3] >> 28, (words[1] >> 20) & 0x1FF,
+             ((((words[2] & 0x3FFF) << 2) | (words[1] >> 30)) + 1), ((words[2] >> 14) & 0xFFFF) + 1, (words[3] >> 20) & 31, words[0],
+             words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+      }
+    }
+  }
+  D3D12_RESOURCE_DESC desc{};
+  uint64_t address = 0;
+  TextureLayout layout;
+  if (!texture_from_descriptor(words, desc, address) || !texture_layout(desc, layout)) return false;
+  // A thick volume's mips in its tail are not laid out: the texture has the mips above it (reads
+  // of smaller mips clamp to the smallest made).
+  if (layout.thick && layout.mips < desc.MipLevels) desc.MipLevels = static_cast<UINT16>(layout.mips);
+  D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+  view.Format = desc.Format;
+  // A T# of a depth texture's depth plane (its memory's start, the plane's size): its colour
+  // twin, which shaders write (the lighting's material classes into its D16S8) and the plane
+  // pass (list.cpp) draws into the depth texture. Made from title memory instead, the writes
+  // were dropped and the light passes, testing "equal" against the plane, drew nothing.
+  // Of several textures the title placed at this memory (shadow maps of different sizes), the
+  // one of the T#'s size.
+  if (const void* gpu = gpu_texture_at_sized(address, desc.Width, desc.Height)) {
+    D3D12_RESOURCE_DESC rd{};
+    if (resource_memory(gpu, &rd, nullptr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && rd.Width == desc.Width &&
+        rd.Height == desc.Height) {
+      if (ID3D12Resource* twin = host_depth_twin(gpu)) {
+        const size_t before = images.size();
+        add_texture(this, desc, view, address, words, twin, layout);
+        // Its reads (loads and samples) from the depth texture itself: what draws wrote there
+        // (shadow maps are drawn, never written by shaders: read through the twin they were
+        // empty and everything nearer than the shadows' end was dark). Writes stay on the twin,
+        // which the plane pass draws into the depth texture before it is drawn into again.
+        if (images.size() > before) read_depth_itself(this, images.back(), gpu, view);
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+          logf("gpu: a title T# of depth texture #%04llx's plane (%llux%u, format %u as %u): its twin%s",
+               static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gpu) >> 4) & 0xFFFF), static_cast<unsigned long long>(desc.Width),
+               desc.Height, rd.Format, desc.Format, images.size() > before ? "" : " (not bound)");
+        }
+        return images.size() > before;
+      }
+    }
+  }
+  const size_t before = images.size();
+  add_texture(this, desc, view, address, words, nullptr, layout);
+  static std::atomic<int> told{0};
+  if (images.size() > before && told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("gpu: texture from the title's own descriptor: %llux%u, %u mips, format %u, mode %u, at 0x%s",
+         static_cast<unsigned long long>(desc.Width), desc.Height, desc.MipLevels, desc.Format, layout.swizzle_mode,
+         hex(address).c_str());
+  }
+  return images.size() > before;
+}
+
+}  // namespace binding
+
+using namespace binding;
+
+void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
+                       uint32_t words[8], ID3D12Resource* host) {
+  std::memset(words, 0, 32);
+  const uint32_t format = view.Format ? view.Format : resource.Format;
+  const uint32_t mips = std::max<uint32_t>(resource.MipLevels, 1);
+  const uint32_t width = static_cast<uint32_t>(resource.Width), height = resource.Height;
+  TextureLayout layout;
+  if (!texture_layout(resource, layout)) return;
+  // The T#: address >> 8, format, size, channel order (B8G8R8A8 reads its channels swapped), the
+  // whole mip chain, the swizzle mode, the view's type. Cube and 3D views keep their own type (11,
+  // 10): only 2D views are bound so far, and a 2D view read by a cube or 3D instruction (as a
+  // TextureCube or Texture3D) is undefined. On the development PC's AMD GPU it read faces past the
+  // end of a one-face texture: a page fault at the world's start, at an address no allocation
+  // covers. Such T#s are not in the table and never made from title memory
+  // (texture_from_descriptor takes 2D only): shaders read zeros there until cubes are done.
+  // 1D and array views stay 2D: read through 2D views, as the table's flags say, they are safe.
+  const uint32_t type = view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY ? 11u
+                        : view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D || resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 10u
+                                                                                                                                         : 9u;
+  const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+  words[0] = static_cast<uint32_t>(address >> 8);
+  words[1] = static_cast<uint32_t>(address >> 40) & 0xFF;
+  words[1] |= (view_format_code(format) & 0x1FF) << 20;
+  words[1] |= ((width - 1) & 3) << 30;
+  words[2] = ((width - 1) >> 2) & 0x3FFF;
+  words[2] |= ((height - 1) & 0xFFFF) << 14;
+  words[2] |= 1u << 31;  // resource level
+  const uint32_t sel = bgra ? (6u | (5u << 3) | (4u << 6) | (7u << 9)) : (4u | (5u << 3) | (6u << 6) | (7u << 9));
+  words[3] = sel | ((mips - 1) << 16) | ((layout.swizzle_mode & 31) << 20) | (type << 28);
+  words[5] = ((mips - 1) & 15) << 4;
+  if (type == 10) words[4] = (std::max<uint32_t>(resource.DepthOrArraySize, 1) - 1) & 0x1FFF;  // a 3D texture's depth
+  // Bound: 2D views, and the 3D and cube textures the GPU writes (their host textures are of
+  // their own kind: views of that kind, below). 3D and cube textures in title memory are not
+  // made yet (their uploads go by slice and face).
+  const D3D12_RESOURCE_DESC hd = host ? host->GetDesc() : D3D12_RESOURCE_DESC{};
+  const bool host_3d = host && type == 10 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  const bool host_cube = host && type == 11 && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.DepthOrArraySize >= 6 &&
+                         hd.DepthOrArraySize % 6 == 0;
+  if (!host_3d && !host_cube && (type != 9 || resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || resource.DepthOrArraySize != 1)) {
+    return;
+  }
+
+  std::lock_guard g(bindings().lock);
+  Bindings* b = ready();
+  if (!b) return;
+  add_texture(b, resource, view, address, words, host, layout);
+}
+
+void bindings_report_views_in(uint64_t at, uint64_t size, const char* what) {
+  std::lock_guard g(g_tsharps_lock);
+  int told = 0;
+  for (const TSharpSeen& t : g_tsharps) {
+    if (t.address < at || t.address >= at + size || told >= 16) continue;
+    ++told;
+    logf("gpu: a T# made before %s came to its memory: +0x%llx, %ux%u format %u (view %u), type %u, host %s", what,
+         static_cast<unsigned long long>(t.address - at), t.width, t.height, t.format, t.view_format, t.type, t.host ? "yes" : "no");
+  }
+}
+
+// The targets that have copies, apart from the bindings' lock: lists ask at every change of
+// targets, and the upkeep holds that lock while it uploads textures. Copies are never removed.
+std::mutex g_copied_targets_lock;
+std::vector<ID3D12Resource*> g_copied_targets;
+
+bool target_has_copies(ID3D12Resource* target) {
+  std::lock_guard g(g_copied_targets_lock);
+  return std::find(g_copied_targets.begin(), g_copied_targets.end(), target) != g_copied_targets.end();
+}
+
+void copy_target(ID3D12GraphicsCommandList* list, ID3D12Resource* target) {
+  std::lock_guard g(bindings().lock);
+  for (const auto& c : bindings().target_copies) {
+    if (c.target.Get() != target) continue;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {c.copy.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst{c.copy.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    list->ResourceBarrier(1, &b);
+  }
+}
+
+}  // namespace am::rt::d3d12x
