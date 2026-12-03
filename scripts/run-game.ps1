@@ -8,7 +8,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Name,  # what the run tests, a few words: names its log
   [int]$Minutes = 15,                           # it ends itself after this (thread stacks in logs\hang.txt)
-  [int]$MemoryMiB = 32768,                      # the commit cap (the PC's commit limit is 64 GiB)
+  [int]$MemoryMiB = 0,                          # the commit cap; 0: what Windows has free to commit at start
   [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too)
   [switch]$Menus,                               # no menu script: the game waits in its menus
   [switch]$NoDred,                              # DRED off (it is on by default: a lost device names its work)
@@ -26,6 +26,14 @@ if ($games.Count) {
   throw 'a game run is still going: end it first (Stop-Process -Name americas); one run at a time'
 }
 $root = 'C:\Project Americas'
+# The commit cap as the system reports it (HANDOFF rule 4: no invented caps): the commit Windows
+# has free now (its commit limit less what everything running has committed), so the game may
+# use all of it and nothing other programs hold. (Before 2026-12-03: a fixed 32 GiB, half the
+# PC's limit: run 1203-0108 met it 254 times, its title pages refused.)
+if ($MemoryMiB -le 0) {
+  $os = Get-CimInstance Win32_OperatingSystem
+  $MemoryMiB = [int][math]::Floor($os.FreeVirtualMemory / 1024)
+}
 $stamp = Get-Date -Format 'MMdd-HHmm'
 $safe = ($Name -replace '[^A-Za-z0-9_-]', '-')
 $keep = "$root\logs\run-$stamp-$safe.txt"
