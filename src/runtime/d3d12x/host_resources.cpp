@@ -330,13 +330,27 @@ std::string host_target_cover() {
   }
   std::sort(ranges.begin(), ranges.end());
   uint64_t summed = 0, covered = 0, end = 0;
+  // What the CPU has under them (memory-plan step 5: only private memory can be MEM_RESET; views
+  // of the physical-page sections cannot): committed private, committed views, nothing committed.
+  uint64_t kinds[3] = {};
+  const auto census = [&](uint64_t a, uint64_t b) {
+    MEMORY_BASIC_INFORMATION m{};
+    for (uint64_t p = a; p < b && VirtualQuery(reinterpret_cast<const void*>(p), &m, sizeof m) == sizeof m;) {
+      const uint64_t region_end = std::min(b, reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize);
+      if (region_end <= p) break;
+      kinds[m.State != MEM_COMMIT ? 2 : m.Type == MEM_PRIVATE ? 0 : 1] += region_end - p;
+      p = region_end;
+    }
+  };
   for (const auto& [a, b] : ranges) {
     summed += b - a;
     if (b <= end) continue;
+    census(std::max(a, end), b);
     covered += b - std::max(a, end);
     end = b;
   }
-  return "targets stand for " + format_bytes(summed) + " of title memory, which covers " + format_bytes(covered);
+  return "targets stand for " + format_bytes(summed) + " of title memory, which covers " + format_bytes(covered) + " (CPU side: private " +
+         format_bytes(kinds[0]) + ", views of sections " + format_bytes(kinds[1]) + ", not committed " + format_bytes(kinds[2]) + ")";
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {

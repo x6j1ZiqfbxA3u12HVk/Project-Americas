@@ -65,7 +65,16 @@ so a full recompile: **the user's decision** (rule: no mass recompiles without a
    textures with a MIN_LOD clamp. So: a reserved texture (`CreateReservedResource`), tiles mapped
    only for the levels whose title memory is mapped and lies before the next texture's start; the
    view from the first held level (ResourceMinLODClamp), made again when more levels arrive.
-3. **The GPU reads texture bytes from title memory directly** (CPU time, upload RAM). Today our
+3. **The GPU reads texture bytes from title memory directly** (CPU time, upload RAM). **Done for
+   lazy-pool memory (2026-12-03, default; `AMERICAS_LAZY_GPU_UPLOADS=0` turns it off):** a texture
+   whose pages the page table maps to lazy-pool copies with tiles gets its copies' stale pages
+   copied into the upkeep's list first (`lazy_copies_for_upload`, `record_lazy_for_uploads`; every
+   page when only a checksum saw the change), then the GPU path detiles it. Before, these were read
+   and detiled on the CPU, and their pages copied again at the next upkeep: the bytes crossed the
+   CPU twice. Run 1203-0836: the menus' 2.0-2.7 GiB per 5 s all on the GPU; 1,988 frames by 130,000
+   requests instead of 1,623 (run 0832, same script). Left on the CPU: "not mapped" textures
+   (window parts open memory only for GPU work; opening a part for an upload would lock its RAM:
+   the next thing to try is a short-lived part, released after the upload's fence). Today our
    CPU copies each texture's bytes into an upload buffer, then a compute shader detiles it (runs
    churn 5-32 GiB of upload buffers). A window over just the texture's pages lets the detiling
    shader read title memory itself; the write watch still decides when (the GPU copy goes where the

@@ -474,7 +474,12 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     }
     // The GPU path reads title memory through the page table; the CPU reads 3D textures (thick
     // layouts) and memory the GPU does not see as the CPU does (lazy-pool copies, not mapped).
-    const bool sees = on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size);
+    bool sees = on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size);
+    // Lazy-pool memory: on the GPU too, its pages' copies brought up to date first (memory-plan
+    // step 3; the copies are recorded below, ahead of the uploads).
+    const bool lazy_now = on_gpu && !sees && !tex.layout.thick && gpu_maps(tex.address, tex.size) &&
+                          lazy_copies_for_upload(tex.address, tex.size, tex.why == kWhyLive || tex.why == kWhyWatcher);
+    if (lazy_now) sees = true;
     if (on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission) {
       ++deferred;
       continue;
@@ -485,7 +490,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       uploads.pop_back();
       continue;
     }
-    const int path = up.gpu ? kPathGpu : !on_gpu ? kPathCpuOnly : tex.layout.thick ? kPathThick
+    const int path = up.gpu ? (lazy_now ? kPathGpuLazy : kPathGpu) : !on_gpu ? kPathCpuOnly : tex.layout.thick ? kPathThick
                      : gpu_maps(tex.address, tex.size)                              ? kPathLazyCopy
                                                                                     : kPathUnmapped;
     path_uploads[path] += 1;
@@ -499,6 +504,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     ++tex.uploads_lately;
   }
   log_upload_reasons();
+  record_lazy_for_uploads(list);  // the lazy-pool pages GPU-path uploads read, before them
   // The upkeep's one upload buffer for the uploads read on the CPU, mapped once.
   ComPtr<ID3D12Resource> shared;
   if (cpu_end) {

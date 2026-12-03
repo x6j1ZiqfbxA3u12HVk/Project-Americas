@@ -435,6 +435,42 @@ struct GpuMemory {
     lazy_uploaded += bytes;
     return plan;
   }
+  // Texture uploads on the GPU path over lazy-pool memory (memory-plan step 3): the GPU reads the
+  // pages through their copies, so the copies of a texture's pages the CPU wrote since their last
+  // copy are brought up to date in the same upkeep, ahead of the upload (record_lazy_for_uploads).
+  // Before, such textures were read and detiled on the CPU, and their pages copied again at the
+  // next upkeep anyway: the bytes went through the CPU twice.
+  std::vector<LazyCopy> upload_plan;
+  uint64_t upload_plan_pages = 0;  // in all (the memory line)
+  // The page-table entries of a texture's pages (GPU addresses: the GPU's own mapping may place
+  // pages where no view of the title's is): whether the GPU sees all of them as the CPU does once
+  // the planned copies are made (pages of other windows are title memory itself); if so, the
+  // stale lazy-pool pages among them are planned (with `all`, every one: a change only a checksum
+  // found was not seen by the pages' watches). Under lock.
+  bool take_lazy_for_upload(const uint32_t* entries, uint64_t count, bool all) {
+    for (uint64_t k = 0; k < count; ++k) {
+      if (!entries[k]) return false;
+      const auto it = lazy_by_window.find(entries[k] >> 16);
+      if (it == lazy_by_window.end()) continue;
+      const auto c = lazy_chunks.find(it->second);
+      const uint64_t page = entries[k] & 0xFFFF;
+      if (c == lazy_chunks.end() || !c->second.vram || page >= c->second.pages || c->second.tile[page] < 0) return false;  // no memory behind it yet
+    }
+    for (uint64_t k = 0; k < count; ++k) {
+      const auto it = lazy_by_window.find(entries[k] >> 16);
+      if (it == lazy_by_window.end()) continue;
+      const uint64_t chunk = it->second, page = entries[k] & 0xFFFF;
+      LazyChunk& c = lazy_chunks[chunk];
+      if (!c.dirty[page] && !all) continue;
+      if (c.dirty[page]) {
+        c.dirty[page] = 0;
+        if (--c.dirty_count == 0) std::erase(dirty_chunks, chunk);
+      }
+      upload_plan.push_back({c.vram, c.mirror + page * kPage, page * kPage, chunk * kLazyChunkPages + page});
+      ++upload_plan_pages;
+    }
+    return true;
+  }
   static bool copy_guarded(void* to, const void* from, size_t size) {
     __try {
       std::memcpy(to, from, size);
@@ -1517,6 +1553,36 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   record_lazy_copies(list, plan);
 }
 
+bool lazy_copies_for_upload(uint64_t address, uint64_t size, bool all_pages) {
+  static const bool on = [] {
+    char text[8] = {};
+    return !(GetEnvironmentVariableA("AMERICAS_LAZY_GPU_UPLOADS", text, sizeof text) && text[0] == '0');
+  }();
+  if (!on || !size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
+  const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
+  if (last - first >= GpuMemory::kLazyChunkPages) return false;
+  GpuMemory& m = memory();
+  std::vector<uint32_t> entries(last - first + 1);
+  {
+    std::lock_guard p(m.pending_lock);
+    for (uint64_t page = first; page <= last; ++page) {
+      auto it = m.known.find(page >> 10);
+      entries[page - first] = it == m.known.end() || !it->second ? 0u : it->second[page & 1023];
+    }
+  }
+  std::lock_guard g(m.lock);
+  return ready() && !m.lazy_chunks.empty() && m.take_lazy_for_upload(entries.data(), entries.size(), all_pages);
+}
+
+void record_lazy_for_uploads(ID3D12GraphicsCommandList* list) {
+  std::vector<GpuMemory::LazyCopy> plan;
+  {
+    std::lock_guard g(memory().lock);
+    if (GpuMemory* m = ready()) plan.swap(m->upload_plan);
+  }
+  record_lazy_copies(list, plan);
+}
+
 // What GPU memory of ours is alive, for the memory line: the lazy-pool copies' tiles (in use,
 // in video and in system memory, of the heaps made), the windows over title memory, the page
 // table.
@@ -1533,7 +1599,8 @@ std::string gpu_memory_counts() {
   return "lazy-pool copies: " + std::to_string(m.lazy_chunks.size()) + " chunks, tiles in use " + format_bytes(m.tiles_used[0] * kPage) +
          " in video memory (of " + format_bytes(m.lazy_bytes) + "), " + format_bytes(m.tiles_used[1] * kPage) + " in system memory (of " +
          format_bytes(m.lazy_system_bytes) + "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
-         "); page table " + format_bytes(kTableEntries * 4);
+         "); page table " + format_bytes(kTableEntries * 4) + "; lazy pages copied for GPU-path uploads " +
+         format_bytes(m.upload_plan_pages * kPage);
 }
 
 }  // namespace am::rt::d3d12x

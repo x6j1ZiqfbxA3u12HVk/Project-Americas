@@ -428,9 +428,9 @@ struct Bindings {
   uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
   // And by the path they took: read on the GPU, or on the CPU (all uploads, 3D textures, memory
   // the GPU sees through lazy-pool copies, memory it does not see).
-  enum : int { kPathGpu, kPathCpuOnly, kPathThick, kPathLazyCopy, kPathUnmapped, kPathCount };
-  static constexpr const char* kPathNames[kPathCount] = {"on the GPU", "on the CPU (all)", "on the CPU (3D)",
-                                                         "on the CPU (lazy-pool copy)", "on the CPU (not mapped)"};
+  enum : int { kPathGpu, kPathGpuLazy, kPathCpuOnly, kPathThick, kPathLazyCopy, kPathUnmapped, kPathCount };
+  static constexpr const char* kPathNames[kPathCount] = {"on the GPU", "on the GPU (lazy-pool copies refreshed)", "on the CPU (all)",
+                                                         "on the CPU (3D)", "on the CPU (lazy-pool copy)", "on the CPU (not mapped)"};
   uint64_t path_uploads[kPathCount] = {}, path_bytes[kPathCount] = {};
   uint64_t why_logged_at = 0;
   int why_lines = 0;
