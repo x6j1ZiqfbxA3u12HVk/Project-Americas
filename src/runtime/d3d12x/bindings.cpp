@@ -722,6 +722,9 @@ void flush_bindings(ID3D12GraphicsCommandList* list) {
   if (Bindings* b = ready()) b->flush(list);
 }
 
+uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING
+void cpu_timing_stop(size_t part, uint64_t started);  // part 0 page table, 1 live hashes, 2 end_upkeep
+
 ID3D12CommandList* upkeep_for_submission() {
   ID3D12GraphicsCommandList* list = nullptr;
   {
@@ -732,8 +735,11 @@ ID3D12CommandList* upkeep_for_submission() {
   LARGE_INTEGER t0{}, t1{}, t2{};
   const bool traced = frame_traced();
   if (traced) QueryPerformanceCounter(&t0);
+  uint64_t c0 = cpu_timing_start();
   flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
   if (traced) QueryPerformanceCounter(&t2);
+  cpu_timing_stop(0, c0);
+  c0 = cpu_timing_start();
   // The live textures' checksums, without the lock (applied in end_upkeep's check_live).
   static std::vector<Bindings::Watched> picks;  // the upkeep runs under submit_pieces' order lock: one at a time
   {
@@ -741,7 +747,9 @@ ID3D12CommandList* upkeep_for_submission() {
     Bindings* b = ready();
     if (b) b->pick_live(picks);
   }
-  for (Bindings::Watched& w : picks) w.now = checksum_of(w.address, w.size);
+  // On every hardware thread (the upload workers): each texture's checksum is its own.
+  run_on_upload_workers(picks.size(), [](size_t i) { picks[i].now = checksum_of(picks[i].address, picks[i].size); });
+  cpu_timing_stop(1, c0);
   if (traced) {
     QueryPerformanceCounter(&t1);
     LARGE_INTEGER f;
@@ -757,7 +765,10 @@ ID3D12CommandList* upkeep_for_submission() {
   if (!b) return nullptr;
   b->set_live_picks(std::move(picks));
   picks = {};
-  return b->end_upkeep(list);
+  c0 = cpu_timing_start();
+  ID3D12CommandList* made = b->end_upkeep(list);
+  cpu_timing_stop(2, c0);
+  return made;
 }
 
 void bindings_submitted(uint64_t fence_value, const void* list) {
