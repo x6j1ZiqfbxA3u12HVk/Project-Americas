@@ -259,9 +259,8 @@ DPP8 and permlanex16 words).
   data-driven loops never end. Use 0, and small ranges.
 
 ### Next, in order
-1. **The intro cutscene is white** (run 1215 at 95,000 and 120,000; the lab after 60 frames too;
-   after 260 frames the lab's world was right): exposure adapting from its floor, or the
-   cutscene's own fade? Look at the 1x1 exposure target (0xde934c000) over frames.
+1. **The intro cutscene is white** (run 1215 at 95,000 and 120,000): the user believes this is the
+   cutscene's own fade (2026-12-03); not a bug unless it stays white past the scene.
 2. **NaNs in the light target** (6 %, 222k texels): one draw, op ~5520 of the frame, the light PS
    `c79d80d5da1bfe03f5e74824da8980d54d3dff0378c7f329` (blocks 91d9de5cd530b8cb); image read 14
    (the R32_UINT target 0x10a1130000, packed 10-bit floats it unpacks itself) makes them (`set 14 0`:
