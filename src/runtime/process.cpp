@@ -927,6 +927,16 @@ long TitleProcess::crash_filter(EXCEPTION_POINTERS* info) {
     if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
       text += r->ExceptionInformation[0] == 0 ? ", reading 0x" : r->ExceptionInformation[0] == 1 ? ", writing 0x" : ", executing 0x";
       text += hex(r->ExceptionInformation[1]);
+      // What is at that address: free, reserved (an allocation's pages not committed, or a
+      // physical-page view not mapped) or committed with its protection, and in which allocation.
+      MEMORY_BASIC_INFORMATION mbi{};
+      if (VirtualQuery(reinterpret_cast<const void*>(r->ExceptionInformation[1]), &mbi, sizeof mbi)) {
+        text += std::string(" (") +
+                (mbi.State == MEM_FREE ? "free" : mbi.State == MEM_RESERVE ? "reserved" : "committed, protect 0x" + hex(mbi.Protect)) +
+                "; region 0x" + hex(reinterpret_cast<uint64_t>(mbi.BaseAddress)) + " +0x" + hex(mbi.RegionSize) +
+                (mbi.State == MEM_FREE ? std::string() : " of allocation 0x" + hex(reinterpret_cast<uint64_t>(mbi.AllocationBase))) +
+                (mbi.Type == MEM_MAPPED ? ", a mapped view" : mbi.Type == MEM_IMAGE ? ", an image" : mbi.Type == MEM_PRIVATE ? ", private" : "") + ")";
+      }
     }
     if (r->ExceptionCode == kUnimplementedException && r->NumberParameters >= 1) {
       const auto* stub = reinterpret_cast<const StubInfo*>(r->ExceptionInformation[0]);

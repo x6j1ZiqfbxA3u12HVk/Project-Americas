@@ -364,6 +364,34 @@ void Bindings::recycle(ComPtr<ID3D12Resource>& r) {
   upload_pool_bytes += w;
 }
 
+void Bindings::trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& dead) {
+  if (!upload_pool_bytes && !staging_pool_bytes) return;
+  static const HANDLE low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+  BOOL is_low = FALSE;
+  MEMORYSTATUSEX ram{};
+  ram.dwLength = sizeof ram;
+  if (!GlobalMemoryStatusEx(&ram)) return;
+  const bool ram_short = (low && QueryMemoryResourceNotification(low, &is_low) && is_low) || ram.ullAvailPhys < upload_pool_bytes;
+  const bool vram_short = !within_budget(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+  if ((!ram_short || !upload_pool_bytes) && (!vram_short || !staging_pool_bytes)) return;
+  static int told = 0;
+  if (told++ < 16) {
+    logf("bindings: memory is short (RAM %s free%s): idle upload buffers %s and staging buffers %s let go", format_bytes(ram.ullAvailPhys).c_str(),
+         vram_short ? ", video memory over its budget" : "", format_bytes(ram_short ? upload_pool_bytes : 0).c_str(),
+         format_bytes(vram_short ? staging_pool_bytes : 0).c_str());
+  }
+  if (ram_short) {
+    for (auto& [size, r] : upload_pool) dead.push_back(std::move(r));
+    upload_pool.clear();
+    upload_pool_bytes = 0;
+  }
+  if (vram_short) {
+    for (auto& [size, r] : staging_pool) dead.push_back(std::move(r));
+    staging_pool.clear();
+    staging_pool_bytes = 0;
+  }
+}
+
 bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_end, uint64_t* cpu_end) {
   t.dirty = false;
   // Watched before it is read: a write from here on is seen.
@@ -397,7 +425,7 @@ bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_e
     for (UINT k = 0; k < u.subs; ++k) {
       const SubresourceLayout& sl = t.layout.subresources[k];
       const uint64_t span = sl.in_tail ? t.layout.block_bytes : std::max<uint64_t>(sl.size, 1);
-      if (!(sl.offset < hi && lo < sl.offset + span)) continue;
+      if (!(sl.offset < hi && lo < sl.offset + span) || k < t.first_level) continue;
       UINT64 one = 0;
       at = align_up(at, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
       device->GetCopyableFootprints(&hd, k, 1, at, &u.fp[k], &u.rows[k], &u.row_bytes[k], &one);
@@ -442,7 +470,7 @@ void Bindings::fill_upload(Upload& u) {
   const int log2_bytes = element_log2(t.layout.element_bytes);
   const bool detile = t.layout.swizzle_mode == kSw4kS && log2_bytes >= 0;
   std::vector<uint8_t> tiled;
-  for (UINT k = 0; k < u.subs; ++k) {
+  for (UINT k = t.first_level; k < u.subs; ++k) {  // levels on demand: none before the first with memory
     const SubresourceLayout& s = t.layout.subresources[k];
     const uint64_t bytes = std::min<uint64_t>(row_bytes[k], s.row_pitch);
     if (t.layout.thick && log2_bytes >= 0) {
@@ -511,7 +539,7 @@ void Bindings::end_upload(ID3D12GraphicsCommandList* list, Upload& u) {
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   b.Transition = {t.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
   list->ResourceBarrier(1, &b);
-  for (UINT k = 0; k < u.subs; ++k) {
+  for (UINT k = t.first_level; k < u.subs; ++k) {
     D3D12_TEXTURE_COPY_LOCATION dst{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     dst.SubresourceIndex = k;
     D3D12_TEXTURE_COPY_LOCATION src{u.up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};

@@ -140,9 +140,12 @@ Others exist (`grep -rhoE "\"AMERICAS_[A-Z0-9_]+\"" src`); each is commented whe
 `present\`); `runtime\d3d12x\` is the D3D12.X layer: `device.cpp` (slot table), `list.cpp`
 (recording, host lists, dispatch/draw/indirect, submission, diagnostics), `queue.cpp` (console
 queues, held work, waits), `pipeline*.cpp` (console pipelines to host PSOs, the pipeline library,
-prebuild), `bindings.cpp` (T#/S# to heap views, texture uploads, the binding table),
-`gpu_memory.cpp` (the GPU's view of title memory: windows, the page table, the physical pool),
-`host_resources.cpp` (render targets and depth). `shader\` is the translator (`translate.cpp`,
+prebuild), the bindings (T#/S# to heap views; `bindings_internal.h` lists the parts:
+`bindings.cpp` the table, samplers, misses and upkeep, `texture_make.cpp` textures from T#s and the
+budget, `texture_uploads.cpp` detiling and upload buffers, `texture_watch.cpp` noticing changes,
+`view_formats.cpp`), `gpu_memory.cpp` (the GPU's view of title memory: windows, the page table, the
+physical pool), `host_resources.cpp` (render targets and depth), `memory_ledger.cpp` (every host GPU
+allocation by kind; `AMERICAS_MEMORY_TRACE`). `shader\` is the translator (`translate.cpp`,
 `stage_io.cpp`, `rdna2*`, our DXIL compiler in `shader\dxil\`). `tools\am-shaders` is the shader CLI
 and service. Tests in `tests\` (`d3d12x_tests.cpp`, `translate_tests.cpp`, ...).
 

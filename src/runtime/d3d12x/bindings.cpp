@@ -337,6 +337,7 @@ void Bindings::reclaim() {
       ++it;
     }
   }
+  trim_pools_under_pressure(dead);
   static size_t told = 64;
   if (retired.size() >= told) {
     uint64_t bytes = 0, pending = 0;
@@ -405,6 +406,41 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     const uint64_t mb = GetEnvironmentVariableA("AMERICAS_UPLOAD_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 0;
     return mb ? mb << 20 : kUploadBudget;
   }();
+  // Levels on demand: a texture about to be uploaded whose title memory now holds a larger level
+  // than its copy has memory for is dropped instead (as an overlapped one: only the table names
+  // it); the shaders ask for it again and it is made from the new first held level. Before the
+  // uploads, which keep pointers into `textures`.
+  if (levels_on_demand() && std::any_of(textures.begin(), textures.end(), [](const Texture& tex) { return tex.dirty && tex.first_level; })) {
+    std::vector<uint64_t> starts;
+    for (const Texture& tex : textures) starts.push_back(tex.address);
+    std::sort(starts.begin(), starts.end());
+    size_t remade = 0;
+    for (auto it = textures.begin(); it != textures.end();) {
+      if (!it->dirty || !it->first_level) {
+        ++it;
+        continue;
+      }
+      const auto next = std::upper_bound(starts.begin(), starts.end(), it->address);
+      if (first_held_level(it->address, it->layout, next == starts.end() ? UINT64_MAX : *next) >= it->first_level) {
+        ++it;
+        continue;
+      }
+      const uint32_t view_index = it->view;
+      std::erase_if(images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+      evicted.push_back({frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, table_version + 1, it->address, 1, it->host_bytes});
+      ++g_drop_epoch;
+      ++evictions;
+      ++remade;
+      it = textures.erase(it);
+      table_dirty = true;
+    }
+    if (remade) {
+      levels_remade += remade;
+      static int told = 0;
+      if (told++ < 16) logf("bindings: levels on demand: %zu textures hold larger levels now: made again (%llu so far)", remade,
+                            static_cast<unsigned long long>(levels_remade));
+    }
+  }
   uint64_t in_flight = 0;
   for (const Retired& r : retired) in_flight += r.bytes;
   size_t deferred = 0;
@@ -424,10 +460,18 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     }
     Upload& up = uploads.emplace_back();
     const uint64_t staging_before = staging_end, cpu_before = cpu_end;
-    if (!begin_upload(tex, up, on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size), &staging_end, &cpu_end)) {
+    // The GPU path reads title memory through the page table; the CPU reads 3D textures (thick
+    // layouts) and memory the GPU does not see as the CPU does (lazy-pool copies, not mapped).
+    const bool sees = on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size);
+    if (!begin_upload(tex, up, sees, &staging_end, &cpu_end)) {
       uploads.pop_back();
       continue;
     }
+    const int path = up.gpu ? kPathGpu : !on_gpu ? kPathCpuOnly : tex.layout.thick ? kPathThick
+                     : gpu_maps(tex.address, tex.size)                              ? kPathLazyCopy
+                                                                                    : kPathUnmapped;
+    path_uploads[path] += 1;
+    path_bytes[path] += tex.size;
     this_upkeep += tex.size;
     in_flight += up.gpu ? staging_end - staging_before : cpu_end - cpu_before;
     ++uploaded;
@@ -792,8 +836,10 @@ namespace {
 
 // (census, docs/notes/memory-plan.md step 2) Our copies hold every level of a texture; the title
 // places a texture's whole chain but may hold only its smaller levels: the larger levels' memory
-// not mapped for the GPU, or holding the next texture (ref\jaxe-main, tiles.rs). A level counts as
-// held when the page table maps all of it and it ends before the next texture starts; the levels
+// not mapped, or holding the next texture (ref\jaxe-main, tiles.rs). A level counts as held when
+// all of its title memory is there (the page table maps it: the title's GPU mappings of physical
+// pages, which have no CPU memory at that address; or it is committed: allocations no window has
+// opened yet) and it ends before the next texture starts; the levels
 // above the first held one are what levels on demand would not make. One-plane, one-layer
 // textures; their share of our copy's memory is estimated by their share of the title's bytes.
 std::string held_levels_census(const std::vector<Texture>& textures) {
@@ -801,22 +847,17 @@ std::string held_levels_census(const std::vector<Texture>& textures) {
   starts.reserve(textures.size());
   for (const Texture& t : textures) starts.push_back(t.address);
   std::sort(starts.begin(), starts.end());
-  uint64_t partial = 0, title_unheld = 0, host_unheld = 0, none_held = 0, host_all = 0;
+  uint64_t partial = 0, title_unheld = 0, host_unheld = 0, none_held = 0, host_all = 0, on_demand = 0, on_demand_saved = 0;
   for (const Texture& t : textures) {
     host_all += t.host_bytes;
+    if (t.first_level) {
+      ++on_demand;
+      on_demand_saved += t.full_bytes > t.host_bytes ? t.full_bytes - t.host_bytes : 0;
+    }
     const TextureLayout& l = t.layout;
     if (l.planes != 1 || l.layers != 1 || l.mips < 2 || l.subresources.size() < l.mips || !l.size) continue;
     const auto next = std::upper_bound(starts.begin(), starts.end(), t.address);
-    const uint64_t next_start = next == starts.end() ? UINT64_MAX : *next;
-    uint32_t first_held = l.mips;
-    for (uint32_t m = 0; m < l.mips; ++m) {
-      const SubresourceLayout& s = l.subresources[m];
-      const uint64_t at = t.address + s.offset;
-      if (at + s.size <= next_start && gpu_maps(at, s.size)) {
-        first_held = m;
-        break;
-      }
-    }
+    const uint32_t first_held = first_held_level(t.address, l, next == starts.end() ? UINT64_MAX : *next);
     if (first_held == 0) continue;
     if (first_held == l.mips) {
       ++none_held;
@@ -830,7 +871,8 @@ std::string held_levels_census(const std::vector<Texture>& textures) {
   }
   return "held levels: " + std::to_string(partial) + " textures hold only their smaller levels (" + format_bytes(title_unheld) +
          " of title memory, about " + format_bytes(host_unheld) + " of our " + format_bytes(host_all) + " of copies), " +
-         std::to_string(none_held) + " hold none";
+         std::to_string(none_held) + " hold none; levels on demand: " + std::to_string(on_demand) + " textures made from a held level (" +
+         format_bytes(on_demand_saved) + " not made)";
 }
 
 }  // namespace

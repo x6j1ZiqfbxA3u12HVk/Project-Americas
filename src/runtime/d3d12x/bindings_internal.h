@@ -90,7 +90,12 @@ constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load", "GPU write/ma
 
 struct Texture {
   uint64_t address = 0, size = 0;
-  uint64_t host_bytes = 0;  // our copy's video memory (all its levels)
+  uint64_t host_bytes = 0;  // our copy's video memory
+  // Levels on demand (AMERICAS_LEVELS_ON_DEMAND=1): the first level our copy has memory for (a
+  // reserved texture with tiles from that level on), 0 for a whole copy; and what a whole copy
+  // would take.
+  uint32_t first_level = 0;
+  uint64_t full_bytes = 0;
   D3D12_RESOURCE_DESC desc{};
   TextureLayout layout;
   ComPtr<ID3D12Resource> resource;
@@ -156,6 +161,21 @@ bool texture_from_descriptor(const uint32_t words[8], D3D12_RESOURCE_DESC& desc,
 
 // Under the bindings' lock: drops the least recently used textures until `bytes` are freed (texture_make.cpp).
 size_t drop_least_used(Bindings* b, uint64_t bytes);
+
+// Levels on demand (texture_make.cpp; docs/notes/memory-plan.md step 2). The title places a
+// texture's whole chain but may hold only its smaller levels: the larger levels' memory not
+// there, or holding the next texture. A level is held when all of its title memory is there (the
+// page table maps it: the title's GPU mappings of physical pages, which have no CPU memory at that
+// address; or it is committed: allocations no window has opened) and it ends before `next_start`
+// (where the next texture starts). The first held level, larger ones before it; `layout.mips`
+// when none is. One-plane, one-layer layouts (others: 0).
+bool title_committed(uint64_t at, uint64_t size);
+uint32_t first_held_level(uint64_t address, const TextureLayout& layout, uint64_t next_start);
+// The start of the first texture after `address` (UINT64_MAX: none).
+uint64_t next_texture_start(const std::vector<Texture>& textures, uint64_t address);
+// AMERICAS_LEVELS_ON_DEMAND=1: textures whose title memory holds only their smaller levels are made
+// as reserved textures with memory from the first held level on.
+bool levels_on_demand();
 
 void forget_bindings();  // a reattach (Bindings::forget)
 
@@ -224,6 +244,11 @@ struct Bindings {
   // up to the budget took the memory the lazy pool's tiles needed ("no room for more lazy-pool
   // tiles", run 1202-1619).
   static constexpr size_t kKeptPerSize = 2;
+  // At each reclaim: the pools are a cache of idle buffers, let go when memory is short (as the
+  // reference's residency.rs trims idle upload storage under pressure, ref/jaxe-main): the upload
+  // pool when Windows signals low memory or less RAM is free than the pool holds (it never keeps
+  // more idle than is left), the staging pool when video memory is over its budget.
+  void trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& dead);
   void recycle(ComPtr<ID3D12Resource>& r);
   // The table's versions. Each upload of it is one, made by the upkeep ahead of a submission
   // (upkeep_for_submission), so the GPU runs them in order and its table only moves forward.
@@ -380,6 +405,9 @@ struct Bindings {
   // At a submission, under the lock: watched textures the title wrote, and live ones whose
   // memory changed, are marked.
   std::vector<std::pair<uint64_t, uint64_t>> written_ranges;
+  uint64_t hashed_writes = 0;  // written ranges that marked a hashed texture (check_live)
+  uint64_t levels_remade = 0;  // levels on demand: textures made again from a larger held level
+  int hashed_writes_told = 0;
   void check_live();
 
   // Under the lock, before the upkeep: the live textures to hash at this submission (hashed
@@ -398,6 +426,12 @@ struct Bindings {
   void set_live_picks(std::vector<Watched>&& picks) { live_picks = std::move(picks); }
   // Uploads by what marked them (kWhy*), logged every 5 s with the textures uploaded most.
   uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
+  // And by the path they took: read on the GPU, or on the CPU (all uploads, 3D textures, memory
+  // the GPU sees through lazy-pool copies, memory it does not see).
+  enum : int { kPathGpu, kPathCpuOnly, kPathThick, kPathLazyCopy, kPathUnmapped, kPathCount };
+  static constexpr const char* kPathNames[kPathCount] = {"on the GPU", "on the CPU (all)", "on the CPU (3D)",
+                                                         "on the CPU (lazy-pool copy)", "on the CPU (not mapped)"};
+  uint64_t path_uploads[kPathCount] = {}, path_bytes[kPathCount] = {};
   uint64_t why_logged_at = 0;
   int why_lines = 0;
   void log_upload_reasons();

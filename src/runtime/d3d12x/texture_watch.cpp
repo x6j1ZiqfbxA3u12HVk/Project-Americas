@@ -89,6 +89,21 @@ void Bindings::check_live() {
         t.watched = false;
         t.mark_whole();
         t.why = kWhyWatched;
+      } else if (!t.watched && t.resource && t.address < end && first < t.address + t.size) {
+        // A texture in physical pages (hashed, not watched itself) under a written view of the
+        // lazy pool (watch_lazy_views watches every view of its pages): before, only the live
+        // check or the watcher's rounds noticed, seconds later for a quiet texture (a glyph
+        // atlas the title fills as new text appears).
+        if (!t.dirty && hashed_writes_told < 24) {
+          ++hashed_writes_told;
+          logf("bindings: the CPU wrote 0x%llx+0x%llx over hashed texture 0x%llx %llux%u fmt %u (quiet %u): uploaded again now",
+               static_cast<unsigned long long>(first), static_cast<unsigned long long>(end - first), static_cast<unsigned long long>(t.address),
+               static_cast<unsigned long long>(t.desc.Width), t.desc.Height, static_cast<unsigned>(t.desc.Format), t.quiet);
+        }
+        ++hashed_writes;
+        t.mark_range(first, end);
+        t.why = kWhyWatched;
+        t.quiet = 0;
       }
     }
   }
@@ -148,7 +163,11 @@ void Bindings::log_upload_reasons() {
     for (int k = 0; k < kWhyCount; ++k) {
       if (why_uploads[k]) line += std::string(line.empty() ? "" : ", ") + kWhyNames[k] + " " + std::to_string(why_uploads[k]) + " (" + format_bytes(why_bytes[k]) + ")";
     }
-    logf("bindings: uploads in 5 s by what marked them: %s; %zu textures", line.c_str(), textures.size());
+    std::string paths;
+    for (int k = 0; k < kPathCount; ++k) {
+      if (path_uploads[k]) paths += std::string(paths.empty() ? "" : ", ") + kPathNames[k] + " " + std::to_string(path_uploads[k]) + " (" + format_bytes(path_bytes[k]) + ")";
+    }
+    logf("bindings: uploads in 5 s by what marked them: %s; by path: %s; %zu textures", line.c_str(), paths.c_str(), textures.size());
     std::vector<const Texture*> most;
     for (const Texture& t : textures) {
       if (t.uploads_lately >= 3) most.push_back(&t);
@@ -165,6 +184,8 @@ void Bindings::log_upload_reasons() {
   for (Texture& t : textures) t.uploads_lately = 0;
   std::fill(std::begin(why_uploads), std::end(why_uploads), 0);
   std::fill(std::begin(why_bytes), std::end(why_bytes), 0);
+  std::fill(std::begin(path_uploads), std::end(path_uploads), 0);
+  std::fill(std::begin(path_bytes), std::end(path_bytes), 0);
 }
 
 void Bindings::apply_title_writes() {

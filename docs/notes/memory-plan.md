@@ -20,6 +20,25 @@ The rule to aim for, per kind of memory:
 | GPU only (render targets, GPU-written buffers) | VRAM only; the title's RAM pages under it untouched, unlocked, or released |
 | CPU writes, GPU reads (textures, vertices, constants) | the title's RAM copy plus a VRAM copy of only what the GPU uses, refreshed by 64 KiB page when the CPU writes |
 
+## Measured with the ledger (runs 1203-0721, 0728; window parts on)
+
+`memory_ledger.cpp` registers every host GPU allocation (the memory line's "ledger:"; trace with
+`AMERICAS_MEMORY_TRACE=1` or `=<MiB>`). At the world's load (frame ~1230-1650): textures 5.3 GiB,
+targets 4.0 GiB, lazy tiles 1.4 GiB (video memory); upload buffers up to 1.7 GiB and windows
+1.6 GiB (RAM). The upload pools kept two idle buffers of each size up to 512 MiB while RAM ran out:
+they are now let go when Windows signals low memory or less RAM is free than they hold
+(`trim_pools_under_pressure`, as jaxe's `residency.rs`).
+
+Which path texture uploads take (the 5-second "by path" line): in the menus **all** of them on the
+CPU, 2.6-2.8 GiB per 5 s (the background video, rewritten each frame), because the textures are in
+lazy-pool memory, which the GPU path leaves out (`gpu_sees`: the lazy copy of a page is refreshed at
+the *next* upkeep after a change is found). At the world's load ~1 GiB per 5 s on the CPU because
+the memory is "not mapped": with window parts, an allocation's part is opened only when GPU work
+names it. So the GPU path (a compute program reads title memory and detiles) is nearly unused.
+Step 3 below is the fix for both: refresh the lazy copies of a texture's pages in the same upkeep
+before its upload, and open (or read through a short-lived part of) the memory of a texture about to
+be uploaded.
+
 ## The steps, in order
 
 1. **Windows over parts of title allocations** (done as a prototype, 0acae6a,
