@@ -566,6 +566,24 @@ struct Bindings {
     }
     return info.CurrentUsage + reserve <= info.Budget;
   }
+  // Whether the PC's free RAM, as Windows reports it, has room for keeping `bytes` more than the
+  // same reserve. Upload buffers are system memory: DXGI's shared budget (half the RAM) is not
+  // what runs out on this PC (15.9 GiB), RAM is (run 1203-0336: 0.4-1.6 GiB free, 1.5 GiB of it
+  // in upload buffers, the device reset there with no work of ours stalled).
+  static bool ram_room(uint64_t bytes) {
+    static const uint64_t reserve = [] {
+      char text[16] = {};
+      const uint64_t mb = GetEnvironmentVariableA("AMERICAS_POOL_RESERVE_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 256;
+      return mb << 20;
+    }();
+    // Windows' own low-memory signal too (its threshold, not ours).
+    static const HANDLE low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+    BOOL is_low = FALSE;
+    if (low && QueryMemoryResourceNotification(low, &is_low) && is_low) return false;
+    MEMORYSTATUSEX ram{};
+    ram.dwLength = sizeof ram;
+    return GlobalMemoryStatusEx(&ram) && ram.ullAvailPhys >= reserve + bytes;
+  }
   // A retired buffer the GPU is done with: kept for upload_buffer / staging_buffer, at most two of
   // a size (what the upkeeps use again: a burst's buffer, and the one before it), while its memory
   // is within budget (within_budget); else released with the rest of its pool. Keeping all of it
@@ -591,7 +609,7 @@ struct Bindings {
       return;
     }
     if (hp.Type != D3D12_HEAP_TYPE_UPLOAD) return;
-    if (!within_budget(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) {
+    if (!within_budget(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) || !ram_room(w)) {
       upload_pool.clear();
       upload_pool_bytes = 0;
       return;
