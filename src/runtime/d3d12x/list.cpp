@@ -623,7 +623,16 @@ void host_use(HostList& h, ID3D12Resource* r, D3D12_RESOURCE_STATES state) {
   h.states.emplace_back(r, state);
 }
 
+void host_close_now(HostList& h);
+uint64_t cpu_ticks();
+bool cpu_timing_on();
+void cpu_timing_add(size_t slot, uint64_t ticks);
 void host_close(HostList& h) {
+  const uint64_t t0 = cpu_timing_on() ? cpu_ticks() : 0;
+  host_close_now(h);
+  if (t0) cpu_timing_add(kMaxSlots, cpu_ticks() - t0);
+}
+void host_close_now(HostList& h) {
   if (!h.open) return;
   present::GpuUse use;
   if (!use.ok() || h.generation != present::gpu_generation()) {
@@ -3995,10 +4004,46 @@ void report_watch_writes() {
 
 void forward_command(CommandList* l, Command& c);
 
+// AMERICAS_CPU_TIMING=1 (diagnosis; read every 4,096 commands, so the lab's `set` takes it): the
+// CPU time of turning each kind of command into host work (forward) and of closing host lists,
+// totalled and logged with the lab's replays (lab_cpu_report) or every 5 s.
+struct CpuTiming {
+  // After the commands' slots: host list closes, then (the lab's replays) list resets, list
+  // closes as a whole, submissions; in each submission: the title's copies and value writes on
+  // the host, the upkeep, the host queue's ExecuteCommandLists.
+  static constexpr size_t kExtra = 7;
+  std::atomic<uint64_t> ticks[kMaxSlots + kExtra] = {}, calls[kMaxSlots + kExtra] = {};
+  std::atomic<uint64_t> since{0};
+};
+CpuTiming g_cpu_timing;
+std::atomic<uint32_t> g_cpu_timing_on{0}, g_cpu_timing_check{0};
+bool cpu_timing_on() {
+  if ((g_cpu_timing_check.fetch_add(1, std::memory_order_relaxed) & 4095u) == 0) {
+    char v[4] = {};
+    g_cpu_timing_on.store(GetEnvironmentVariableA("AMERICAS_CPU_TIMING", v, sizeof v) == 1 && v[0] == '1', std::memory_order_relaxed);
+  }
+  return g_cpu_timing_on.load(std::memory_order_relaxed) != 0;
+}
+uint64_t cpu_ticks() {
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return static_cast<uint64_t>(t.QuadPart);
+}
+void cpu_timing_add(size_t slot, uint64_t ticks) {
+  g_cpu_timing.ticks[slot].fetch_add(ticks, std::memory_order_relaxed);
+  g_cpu_timing.calls[slot].fetch_add(1, std::memory_order_relaxed);
+}
+void cpu_timing_report(bool now);
+
 void forward(CommandList* l, Command& c) {
   present::GpuUse use;  // its host work (skipped while a lost device is replaced)
+  const uint64_t t0 = cpu_timing_on() ? cpu_ticks() : 0;
   forward_command(l, c);
   watch_writes_after(l, c);
+  if (t0) {
+    cpu_timing_add(std::min<size_t>(c.op, kMaxSlots - 1), cpu_ticks() - t0);
+    cpu_timing_report(false);
+  }
 }
 
 void forward_command(CommandList* l, Command& c) {
@@ -5117,6 +5162,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   std::vector<ID3D12CommandList*> host_lists;
   std::vector<const Piece*> sent;
   std::vector<ValueWrite> writes;
+  const uint64_t c0 = cpu_timing_on() ? cpu_ticks() : 0;
   for (const Piece& p : pieces) {
     if (p.counted) frame_record(*p.rec);
     run_copies(*p.rec, p.from, p.to);  // in title memory, before the uploads below read it
@@ -5132,6 +5178,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   // (several threads submit: the title's queues, held queues' thread). The value writes go to the
   // writer under it too, so they land in submission order: added after the lock, a thread's
   // older writes could land after another's newer ones (2244 over 2245 at the same address).
+  if (c0) cpu_timing_add(kMaxSlots + 4, cpu_ticks() - c0);
   static std::mutex order;
   if (host_lists.empty()) {
     std::lock_guard in_order(order);
@@ -5143,10 +5190,14 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   if (traced) QueryPerformanceCounter(&t0);
   std::unique_lock in_order(order);
   if (traced) QueryPerformanceCounter(&t1);
+  const uint64_t u0 = c0 ? cpu_ticks() : 0;
   ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
+  const uint64_t u1 = c0 ? cpu_ticks() : 0;
+  if (c0) cpu_timing_add(kMaxSlots + 5, u1 - u0);
   if (traced) QueryPerformanceCounter(&t2);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
+  if (c0) cpu_timing_add(kMaxSlots + 6, cpu_ticks() - u1);
   if (traced) {
     QueryPerformanceCounter(&t3);
     LARGE_INTEGER f;
@@ -5810,7 +5861,10 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
   for (size_t i = 0; i < recordings.size(); ++i) {
     if (lists.size() <= i) lists.push_back(make_object<CommandList>(list_kind()));
     auto* l = static_cast<CommandList*>(lists[i]);
+    const bool timed = cpu_timing_on();
+    uint64_t t0 = timed ? cpu_ticks() : 0;
     list_reset(l, nullptr, nullptr);
+    if (timed) cpu_timing_add(kMaxSlots + 1, cpu_ticks() - t0);
     const Recording& r = *recordings[i];
     l->rec.data = r.data;
     l->rec.commands.reserve(r.commands.size());
@@ -5818,7 +5872,9 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
       l->rec.commands.push_back(c);
       forward(l, l->rec.commands.back());
     }
+    t0 = timed ? cpu_ticks() : 0;
     list_close(l);
+    if (timed) cpu_timing_add(kMaxSlots + 2, cpu_ticks() - t0);
   }
   const bool gpu = present::host_gpu() != nullptr;
   std::vector<std::vector<bool>> sent(recordings.size());
@@ -5830,7 +5886,9 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
     for (size_t k = 0; k < h.parts.size(); ++k) {
       if (h.parts[k].from != from || done[k]) continue;
       done[k] = true;
+      const uint64_t t0 = cpu_timing_on() ? cpu_ticks() : 0;
       submit_pieces({piece_of(l->rec, h.parts[k], from == 0)});
+      if (t0) cpu_timing_add(kMaxSlots + 3, cpu_ticks() - t0);
       return;
     }
     if (h.part_from == from && !done.back()) {  // the part after its last wait
@@ -5845,7 +5903,9 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
         p.dispatched = &h.dispatched;
         p.generation = h.generation;
       }
+      const uint64_t t0 = cpu_timing_on() ? cpu_ticks() : 0;
       submit_pieces({p});
+      if (t0) cpu_timing_add(kMaxSlots + 3, cpu_ticks() - t0);
     }
   };
   for (const auto& [i, from] : steps) {
@@ -5863,6 +5923,50 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
 }
 
 // The frame lab: the GPU timing of a replay, reported at once (replay.cpp).
-void lab_timing_report() { timing_frame(true); }
+namespace {
+void cpu_timing_report(bool now) {
+  const uint64_t at = GetTickCount64();
+  uint64_t since = g_cpu_timing.since.load(std::memory_order_relaxed);
+  if (!since) {
+    g_cpu_timing.since.compare_exchange_strong(since, at);
+    if (!now) return;
+  }
+  if (!now && at - since < 5000) return;
+  if (!g_cpu_timing.since.compare_exchange_strong(since, at)) return;  // another thread reports
+  LARGE_INTEGER f;
+  QueryPerformanceFrequency(&f);
+  const double per_ms = static_cast<double>(f.QuadPart) / 1000.0;
+  std::vector<std::pair<double, size_t>> top;
+  double all = 0;
+  uint64_t calls = 0;
+  std::vector<uint64_t> n(kMaxSlots + CpuTiming::kExtra);
+  for (size_t k = 0; k < kMaxSlots + CpuTiming::kExtra; ++k) {
+    const double ms = static_cast<double>(g_cpu_timing.ticks[k].exchange(0, std::memory_order_relaxed)) / per_ms;
+    n[k] = g_cpu_timing.calls[k].exchange(0, std::memory_order_relaxed);
+    if (!n[k]) continue;
+    all += ms;
+    calls += n[k];
+    top.push_back({ms, k});
+  }
+  if (top.empty()) return;
+  std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+  std::string line;
+  for (size_t k = 0; k < top.size() && k < 12; ++k) {
+    const size_t slot = top[k].second;
+    static const char* const extra[CpuTiming::kExtra] = {"(host list closes)", "(lab: list resets)", "(lab: list closes)", "(lab: submissions)",
+                                                            "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)"};
+    const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
+    char part[160];
+    std::snprintf(part, sizeof part, "%s%s %.1f ms / %llu (%.1f us)", line.empty() ? "" : "; ", name ? name : "?", top[k].first,
+                  static_cast<unsigned long long>(n[slot]), 1000.0 * top[k].first / static_cast<double>(n[slot]));
+    line += part;
+  }
+  logf("cpu timing: %.0f ms in %llu commands and closes: %s", all, static_cast<unsigned long long>(calls), line.c_str());
+}
+}  // namespace
+void lab_timing_report() {
+  timing_frame(true);
+  if (cpu_timing_on()) cpu_timing_report(true);
+}
 
 }  // namespace am::rt::d3d12x
