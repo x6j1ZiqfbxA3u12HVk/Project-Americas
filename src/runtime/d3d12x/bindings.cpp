@@ -740,14 +740,15 @@ struct Bindings {
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
     ComPtr<ID3D12Resource> r;
-    device->CreateCommittedResource(&hp, fresh ? D3D12_HEAP_FLAG_CREATE_NOT_ZEROED : D3D12_HEAP_FLAG_NONE, &bd, state, nullptr,
-                                    IID_PPV_ARGS(&r));
+    const HRESULT made = device->CreateCommittedResource(&hp, fresh ? D3D12_HEAP_FLAG_CREATE_NOT_ZEROED : D3D12_HEAP_FLAG_NONE, &bd,
+                                                         state, nullptr, IID_PPV_ARGS(&r));
     if (r) count_host_memory(HostMemoryKind::Buffer, r.Get());
     if (!r) {
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-        logf("gpu: no %s buffer of %s for the bindings (0x%08lx)", type == D3D12_HEAP_TYPE_UPLOAD ? "upload" : "GPU",
-             format_bytes(size).c_str(), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+        logf("gpu: no %s buffer of %s for the bindings (0x%08lx; the device's removed reason 0x%08lx)",
+             type == D3D12_HEAP_TYPE_UPLOAD ? "upload" : "GPU", format_bytes(size).c_str(), static_cast<unsigned long>(made),
+             static_cast<unsigned long>(device->GetDeviceRemovedReason()));
       }
     }
     if (r) r->SetName(type == D3D12_HEAP_TYPE_UPLOAD ? L"bindings upload" : type == D3D12_HEAP_TYPE_READBACK ? L"bindings readback" : L"bindings table");

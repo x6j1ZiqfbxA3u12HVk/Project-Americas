@@ -287,6 +287,20 @@ void CALLBACK count_live(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY, D3D12_M
   ++c->by_kind[key];
 }
 
+// The process's video memory on `adapter` (local and shared, use of budget): said at a reattach
+// and again 10 s on, to see whether the lost devices' memory was given back (run 1203-0259: the
+// third device refused buffers, pipelines and lists with the removed reason S_OK).
+void report_video_memory(Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter, const char* when) {
+  Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+  DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+  if (!adapter || FAILED(adapter.As(&a3)) || FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+      FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) {
+    return;
+  }
+  logf("gpu: reattach: video memory %s: GPU local %s of %s, shared %s of %s", when, format_bytes(local.CurrentUsage).c_str(),
+       format_bytes(local.Budget).c_str(), format_bytes(shared.CurrentUsage).c_str(), format_bytes(shared.Budget).c_str());
+}
+
 void report_live_after(Microsoft::WRL::ComPtr<ID3D12Device> device, uint32_t generation) {
   std::thread([device, generation] {
     Sleep(10000);
@@ -544,6 +558,11 @@ void reattach(HostGpu* lost) {
   // The lost device's HostGpu is kept: threads may still hold it (its fence reads every value
   // as done, so their waits end).
   if (g_debug_layer) report_live_after(lost->device, lost->generation);
+  report_video_memory(fresh->adapter, "at the new device");
+  std::thread([adapter = fresh->adapter] {
+    Sleep(10000);
+    report_video_memory(adapter, "10 s on");
+  }).detach();
 }
 
 }  // namespace

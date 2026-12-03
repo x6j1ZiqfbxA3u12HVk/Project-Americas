@@ -462,8 +462,9 @@ bool make_host_split(PipelineState* p, present::HostGpu* gpu, bool large_lane) {
       const ULONGLONG part_start = GetTickCount64();
       Microsoft::WRL::ComPtr<ID3D12PipelineState> made;
       made.Attach(cached_compute_pipeline(host));
-      logf("gpu: split program %s: part %zu of %zu (%zu KiB of DXIL) %s in %llu ms", marker.c_str(), i, sp.parts.size(),
-           sp.parts[i].size() >> 10, made ? "made" : "refused", static_cast<unsigned long long>(GetTickCount64() - part_start));
+      logf("gpu: split program %s: part %zu of %zu (%zu KiB of DXIL) %s in %llu ms%s%s", marker.c_str(), i, sp.parts.size(),
+           sp.parts[i].size() >> 10, made ? "made" : "refused", static_cast<unsigned long long>(GetTickCount64() - part_start),
+           made ? "" : ": ", made ? "" : pipeline_result_text(last_pipeline_result()).c_str());
       if (!made) {
         split->parts.clear();
         break;
@@ -516,14 +517,17 @@ void make_host_compute(PipelineState* p, present::HostGpu* gpu, bool large_lane)
     host.CS = {code.data(), code.size()};
     const ULONGLONG start = GetTickCount64();
     ID3D12PipelineState* made = host.pRootSignature ? cached_compute_pipeline(host) : nullptr;  // from the library, or compiled
-    m->hr = made ? S_OK : E_FAIL;
+    // Refused: the driver's own reason (E_OUTOFMEMORY, the device removed, ...), not a stand-in.
+    const PipelineResult result = host.pRootSignature ? last_pipeline_result() : PipelineResult{PipelineOutcome::kFailed, E_FAIL};
+    m->hr = made ? S_OK : FAILED(result.hr) ? result.hr : E_FAIL;
     m->pso.Attach(made);
     const ULONGLONG took = GetTickCount64() - start;
     ++(SUCCEEDED(m->hr) ? g_compute_made : g_compute_refused);
     static std::atomic<int> told{0};
     if ((FAILED(m->hr) || took > 2000) && told.fetch_add(1, std::memory_order_relaxed) < 16) {
-      logf("gpu: compute pipeline for %s (%zu bytes of DXIL) %s in %llu ms (0x%08lx)", marker.c_str(), code.size(),
-           SUCCEEDED(m->hr) ? "made" : "refused", static_cast<unsigned long long>(took), static_cast<unsigned long>(m->hr));
+      logf("gpu: compute pipeline for %s (%zu bytes of DXIL) %s in %llu ms (0x%08lx)%s%s", marker.c_str(), code.size(),
+           SUCCEEDED(m->hr) ? "made" : "refused", static_cast<unsigned long long>(took), static_cast<unsigned long>(m->hr),
+           made ? "" : ": ", made ? "" : (host.pRootSignature ? pipeline_result_text(result) : std::string("no root signature")).c_str());
     }
   });
   if (SUCCEEDED(m->hr)) {
