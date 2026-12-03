@@ -3084,6 +3084,7 @@ std::string host_memory_counts() {
     text += (k ? ", " : "") + std::string(kNames[k]) + " " + std::to_string(g_live_count[k].load()) + " (" +
             format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_live_bytes[k].load(), 0))) + ")";
   }
+  text += "; " + host_target_cover();
   if (const std::string more = gpu_memory_counts(); !more.empty()) text += "; " + more;
   text += "; made in all: ";
   for (int k = 0; k < static_cast<int>(HostMemoryKind::Count); ++k) {

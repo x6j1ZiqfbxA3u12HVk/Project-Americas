@@ -53,6 +53,12 @@
 namespace am::rt::d3d12x {
 namespace {
 
+// A host pipeline named by the console programs it runs: a GPU fault's report (DRED's page-fault
+// allocations) then says which programs' code the fault was in, not the library's hash name.
+void name_host_pipeline(ID3D12PipelineState* pso, const std::string& what) {
+  if (pso && !what.empty()) pso->SetName(std::wstring(what.begin(), what.end()).c_str());
+}
+
 // How long a pipeline whose programs were not precompiled waits before it looks again.
 constexpr uint64_t kMissingRetryMs = 2000;
 
@@ -473,6 +479,7 @@ bool make_host_split(PipelineState* p, present::HostGpu* gpu, bool large_lane) {
       const ULONGLONG part_start = GetTickCount64();
       Microsoft::WRL::ComPtr<ID3D12PipelineState> made;
       made.Attach(cached_compute_pipeline(host));
+      name_host_pipeline(made.Get(), "CS " + marker + " part " + std::to_string(i));
       logf("gpu: split program %s: part %zu of %zu (%zu KiB of DXIL) %s in %llu ms%s%s", marker.c_str(), i, sp.parts.size(),
            sp.parts[i].size() >> 10, made ? "made" : "refused", static_cast<unsigned long long>(GetTickCount64() - part_start),
            made ? "" : ": ", made ? "" : pipeline_result_text(last_pipeline_result()).c_str());
@@ -530,6 +537,7 @@ void make_host_compute(PipelineState* p, present::HostGpu* gpu, bool large_lane)
     host.CS = {code.data(), code.size()};
     const ULONGLONG start = GetTickCount64();
     ID3D12PipelineState* made = host.pRootSignature ? cached_compute_pipeline(host) : nullptr;  // from the library, or compiled
+    name_host_pipeline(made, "CS " + marker);
     // Refused: the driver's own reason (E_OUTOFMEMORY, the device removed, ...), not a stand-in.
     const PipelineResult result = host.pRootSignature ? last_pipeline_result() : PipelineResult{PipelineOutcome::kFailed, E_FAIL};
     m->hr = made ? S_OK : FAILED(result.hr) ? result.hr : E_FAIL;
@@ -1690,6 +1698,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     ID3D12PipelineState* held = make_host_mesh_pipeline(job->ms, job->ps, job->states, nullptr);
     set_library_only(false);
     if (held) {
+      name_host_pipeline(held, describe_pipeline(owner));
       c.made[key].Attach(held);
       return held;
     }
@@ -1899,6 +1908,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     const uint64_t item = core::Progress::get().begin(core::Progress::kGraphics, what, job->d.VS.BytecodeLength + job->d.PS.BytecodeLength);
     pso.Attach(make_host_graphics_pipeline(job->d, "a DeserializeGraphicsPipelineStateX pipeline"));
+    name_host_pipeline(pso.Get(), what);
     core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
     {
       std::lock_guard g(cp->lock);

@@ -312,6 +312,32 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   return t.Get();
 }
 
+std::string host_target_cover() {
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;  // title memory [start, end) of each live target
+  {
+    Host& h = host();
+    std::lock_guard g(h.lock);
+    ranges.reserve(h.textures.size());
+    for (const auto& [console_resource, texture] : h.textures) {
+      D3D12_RESOURCE_DESC d{};
+      uint64_t at = 0;
+      if (!texture || !resource_memory(console_resource, &d, &at)) continue;
+      const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(d);
+      if (info.SizeInBytes == UINT64_MAX || !info.SizeInBytes) continue;
+      ranges.emplace_back(at, at + info.SizeInBytes);
+    }
+  }
+  std::sort(ranges.begin(), ranges.end());
+  uint64_t summed = 0, covered = 0, end = 0;
+  for (const auto& [a, b] : ranges) {
+    summed += b - a;
+    if (b <= end) continue;
+    covered += b - std::max(a, end);
+    end = b;
+  }
+  return "targets stand for " + format_bytes(summed) + " of title memory, which covers " + format_bytes(covered);
+}
+
 D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
   present::GpuUse use;  // as host_texture
   if (!use.ok()) return {};

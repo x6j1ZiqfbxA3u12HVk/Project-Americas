@@ -36,6 +36,9 @@ DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format);
 // device. `image_flags`: how shaders read it (shader::kImage*).
 bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
                     uint32_t& image_flags);
+// (diagnosis, the memory line) The title memory the live host targets stand for: their sizes
+// summed, and the memory they cover (the title places transient targets over each other).
+std::string host_target_cover();
 // Drops a console resource's host texture and its views (the console resource is going away).
 void forget_host_texture(const void* console_resource);
 // The host texture of a GPU-written console resource whose memory starts at `address` (its
