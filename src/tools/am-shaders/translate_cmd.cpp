@@ -819,12 +819,16 @@ std::string source_key(const shader::Translation& t) {
 
 // The programs that must take today's translation (current-form.txt in the DXIL folder: a
 // pipeline using them crashed AMD's compiler), one a line.
-std::set<std::string> current_form(const fs::path& out_dir) {
-  std::set<std::string> out;
+// A line "<marker> all": every part of today's form, the speed forms too (typed_loads_generic);
+// a bare marker keeps DXIL whose only difference is a speed form (kept_form). Marker -> all.
+std::map<std::string, bool> current_form(const fs::path& out_dir) {
+  std::map<std::string, bool> out;
   std::ifstream in(out_dir / shader::kCurrentFormFile);
   for (std::string m; std::getline(in, m);) {
     while (!m.empty() && (m.back() == '\r' || m.back() == ' ')) m.pop_back();
-    if (!m.empty()) out.insert(m);
+    const bool all = m.size() > 4 && m.compare(m.size() - 4, 4, " all") == 0;
+    if (all) m.resize(m.size() - 4);
+    if (!m.empty()) out[m] = out[m] || all;
   }
   return out;
 }
@@ -834,26 +838,43 @@ std::set<std::string> current_form(const fs::path& out_dir) {
 // (only the programs current-form.txt lists take today's form). `ours`: our own compiler's form.
 // The older forms: a pixel program's quad-read entry masks (entry_wqm_quad_reads), the legacy
 // multiply's plain zero test (legacy_mul_plain_zero, every stage), whole-wave sections step by
-// step (whole_wave_plain, every stage), and each combination of them.
-bool older_form_matches(shader::TranslateInput in, const std::string& was, bool ours) {
+// step (whole_wave_plain, every stage), typed loads by the generic decoder only
+// (typed_loads_generic, every stage), and each combination of them. The generic typed loads come
+// first: every program made before that form changed has them.
+// `speed_only`: only the speed forms (today's form in every other way).
+bool older_form_matches(shader::TranslateInput in, const std::string& was, bool ours, bool speed_only = false) {
   if (was.empty()) return false;
   in.goto_form = ours;
   in.any_depth = ours;
-  for (const bool wqm : {false, true}) {
-    if (wqm && in.stage != shader::HwStage::Ps) continue;
-    for (const bool legacy : {false, true}) {
-      for (const bool wave : {false, true}) {
-        if (!wqm && !legacy && !wave) continue;  // today's form: not an older one
-        shader::TranslateInput older = in;
-        older.entry_wqm_quad_reads = wqm;
-        older.legacy_mul_plain_zero = legacy;
-        older.whole_wave_plain = wave;
-        const shader::Translation t = shader::translate(older, shader::Binding::Runtime);
-        if (t.ok && same_source(was, source_key(t))) return true;
+  for (const bool generic : {true, false}) {
+    for (const bool wqm : {false, true}) {
+      if (wqm && in.stage != shader::HwStage::Ps) continue;
+      for (const bool legacy : {false, true}) {
+        for (const bool wave : {false, true}) {
+          if (!generic && !wqm && !legacy && !wave) continue;  // today's form: not an older one
+          if (speed_only && (!generic || wqm || legacy || wave)) continue;
+          shader::TranslateInput older = in;
+          older.entry_wqm_quad_reads = wqm;
+          older.legacy_mul_plain_zero = legacy;
+          older.whole_wave_plain = wave;
+          older.typed_loads_generic = generic;
+          const shader::Translation t = shader::translate(older, shader::Binding::Runtime);
+          if (t.ok && same_source(was, source_key(t))) return true;
+        }
       }
     }
   }
   return false;
+}
+
+// Whether DXIL made from `was` stays for program `m`: from an older form of it; for a program
+// current-form.txt lists, only from a speed form of today's (the list is for what the other forms
+// compute), and for a line "<marker> all" never.
+bool kept_form(const std::map<std::string, bool>& current, const std::string& m, const shader::TranslateInput& in, const std::string& was,
+               bool ours) {
+  const auto it = current.find(m);
+  if (it == current.end()) return older_form_matches(in, was, ours);
+  return !it->second && older_form_matches(in, was, ours, true);
 }
 
 // A line of the precompile through the progress view (stdout in am-shaders; above the dashboard
@@ -980,7 +1001,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     linked_need.insert(n.substr(tilde + 1, n.size() - 5 - tilde - 1));
   }
   // Programs a crashed pipeline uses: today's form (the others keep an older equivalent one).
-  const std::set<std::string> must_be_current = current_form(out_dir);
+  const std::map<std::string, bool> must_be_current = current_form(out_dir);
   std::vector<Job> jobs;
   std::map<std::string, size_t> job_of_key;
   std::set<std::string> claimed;
@@ -1054,7 +1075,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
                 // Unchanged, or files from before content keys (adopted as they are on a
                 // refresh), or a program that no longer translates: kept.
                 if (!t.ok || same_source(was, key) || was.empty() ||
-                    (!must_be_current.count(marker) && older_form_matches(input_of(shader->bytes, b, p), was, false))) {
+                    kept_form(must_be_current, marker, input_of(shader->bytes, b, p), was, false)) {
                   if (t.ok && was.empty()) {
                     std::ofstream(sidecar) << key;
                     if (!fs::exists(stored, ec)) fs::copy_file(out, stored, ec);
@@ -1108,7 +1129,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
         const std::string key = source_key(t);
         std::string was;
         std::ifstream(out_dir / widen(name + ".src")) >> was;
-        if (same_source(was, key) || (!must_be_current.count(name) && older_form_matches(in, was, false))) {
+        if (same_source(was, key) || kept_form(must_be_current, name, in, was, false)) {
           ++skipped;
           continue;
         }
@@ -1618,7 +1639,7 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
   }
   std::ofstream ours_refused(out_dir / L"ours-refused.txt", std::ios::app);
   if (service_ours()) say("serve: compiling with our own compiler (DXC for what it refuses: %zu so far)\n", taken_by_dxc.size());
-  const std::set<std::string> must_be_current = current_form(out_dir);  // (older_form_matches)
+  const std::map<std::string, bool> must_be_current = current_form(out_dir);  // (older_form_matches)
   if (everything) {
     std::thread([&] {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
@@ -1650,8 +1671,8 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
         // A program ours refused and DXC compiled keeps DXC's key: not stale for that.
         if (key == stored) continue;
         // DXIL from an older form that computes the same (current_form: unless listed).
-        if (!must_be_current.count(m) && (older_form_matches(input_of(shader->bytes, b, b.programs[at.program]), stored, false) ||
-                                          (service_ours() && older_form_matches(input_of(shader->bytes, b, b.programs[at.program]), stored, true)))) {
+        if (kept_form(must_be_current, m, input_of(shader->bytes, b, b.programs[at.program]), stored, false) ||
+            (service_ours() && kept_form(must_be_current, m, input_of(shader->bytes, b, b.programs[at.program]), stored, true))) {
           continue;
         }
         bool dxc_kept = false;
@@ -1704,7 +1725,7 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
           if (!shader::link_to_mesh(in, input_of(mesh_shader->bytes, mb, mb.programs[mesh_at.program]).outputs)) continue;
           const shader::Translation t = service_translation(in, service_ours());
           if (!t.ok || (!stored.empty() && service_key(t, service_ours()) == stored)) continue;
-          if (!must_be_current.count(m) && older_form_matches(in, stored, service_ours())) continue;
+          if (kept_form(must_be_current, m, in, stored, service_ours())) continue;
           std::lock_guard<std::mutex> g(lock);
           if (stale_set.insert(m).second) stale.push_back(m);
           ++linked_found;

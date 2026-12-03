@@ -2129,6 +2129,7 @@ void note_current_form(const std::filesystem::path& dir, std::initializer_list<s
     std::ifstream in(file);
     for (std::string l; std::getline(in, l);) {
       while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      if (l.size() > 4 && l.compare(l.size() - 4, 4, " all") == 0) l.resize(l.size() - 4);  // "<marker> all": every speed form too
       have.insert(l);
     }
   }

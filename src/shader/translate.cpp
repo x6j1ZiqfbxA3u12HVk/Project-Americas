@@ -3335,6 +3335,41 @@ uint4 am_bvh(uint4 t, uint64_t ptr, float extent, float3 o, float3 d, float3 id)
 }
 )";
 
+// The buffer helpers in a program's form: today's adds the 32-bit fast path for typed loads
+// (am_fmt_load; the generic decoder renamed am_fmt_load_any). TranslateInput::typed_loads_generic
+// keeps the older text, so DXIL made from it stays valid (older_form_matches).
+const char* kFast32Load = R"(
+// Typed loads whose channels are all 32 bits wide (the 32, 32_32, 32_32_32 and 32_32_32_32
+// formats; their types are uint, sint and float only) take the dwords as they are; the generic
+// decoder, which computes every type for every channel and picks by select, runs for the others
+// only. The format is the V#'s (wave-uniform in practice), so the branch does not diverge. Lab,
+// CS 4e7580d5 (a parser loop of format-22 loads): 146 to 138 ms a call. Exact for every format.
+uint4 am_fmt_load(uint64_t p, uint lim, uint info, uint w3) {
+  uint n = (info >> 3) & 7u;
+  bool plain = n != 0u && ((info >> 6) & 0xFFFFFFu) == (0x820820u & ((1u << (6u * n)) - 1u));
+  [branch] if (plain) {
+    uint4 q = am_load4(p & ~uint64_t(3));
+    uint4 c = uint4(q.x, select(n >= 2u, q.y, 0u), select(n >= 3u, q.z, 0u), select(n >= 4u, q.w, am_fmt_one(info)));
+    uint4 res = uint4(am_fmt_select(c, info, w3 & 7u), am_fmt_select(c, info, (w3 >> 3) & 7u),
+                      am_fmt_select(c, info, (w3 >> 6) & 7u), am_fmt_select(c, info, (w3 >> 9) & 7u));
+    return select(4u * n > lim, uint4(0u, 0u, 0u, 0u), res);
+  }
+  return am_fmt_load_any(p, lim, info, w3);
+}
+)";
+
+std::string buffer_helpers(const TranslateInput& in) {
+  std::string b = kBufferHelpers;
+  if (in.typed_loads_generic) return b;
+  const std::string head = "uint4 am_fmt_load(uint64_t p, uint lim, uint info, uint w3) {";
+  const size_t at = b.find(head);
+  const size_t end = at == std::string::npos ? at : b.find("\n}\n", at);
+  if (end == std::string::npos) return b;
+  b.insert(end + 3, kFast32Load);
+  b.replace(at, head.size(), "uint4 am_fmt_load_any(uint64_t p, uint lim, uint info, uint w3) {");
+  return b;
+}
+
 // Typed buffer loads, one output at a time (only programs with typed loads get these): the
 // element's dwords in one load, then for each output the one channel its destination select
 // names, converted by the format's type. No branches, no vector indexed by a value.
@@ -4619,7 +4654,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   h += binding == Binding::Runtime ? kRuntimeBinding : kTestBinding;
   if (c.code_data) h += code_table(in.code, c.code_first);
   h += format_table();
-  h += kBufferHelpers;
+  h += buffer_helpers(in);
   if (c.uses_typed) h += std::string(binding == Binding::Runtime ? kTypedRuntime : kTypedTest) + kTypedHelpers;
   if (c.uses_bvh) h += kBvhHelpers;
   if (c.uses_images) {
@@ -5972,7 +6007,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   h += binding == Binding::Runtime ? kRuntimeBinding : kTestBinding;
   if (c.code_data) h += code_table(in.code, c.code_first);
   h += format_table();
-  h += kBufferHelpers;
+  h += buffer_helpers(in);
   if (c.uses_typed) h += std::string(binding == Binding::Runtime ? kTypedRuntime : kTypedTest) + kTypedHelpers;
   if (c.uses_bvh) h += kBvhHelpers;
   if (c.uses_images) {

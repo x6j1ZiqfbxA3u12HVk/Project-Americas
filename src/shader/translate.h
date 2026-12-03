@@ -128,6 +128,12 @@ struct TranslateInput {
   // and a lane read of a reduction becomes the HLSL wave operation over the running lanes. A
   // refresh keeps DXIL made from this form; programs listed in current-form.txt take today's.
   bool whole_wave_plain = false;
+  // The form from before 2026-12-03 23:00 for typed buffer loads: am_fmt_load is the generic
+  // decoder only. Today's form takes formats whose channels are all 32 bits wide as they are
+  // (buffer_helpers in translate.cpp); it changes every program's source (the helpers are in all
+  // of them), so a refresh keeps DXIL made from this form, and programs listed in
+  // current-form.txt take today's.
+  bool typed_loads_generic = false;
   // Prototype (user, 2026-12-02: measured in the lab first, no recompile of the cache): with
   // lanes as threads, branches on lane masks take the wave's test as the console does (so every
   // thread of a wave takes one path, and a scalar's value is the same in all of them), and scalar

@@ -4,6 +4,7 @@
 // model 6.6.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -348,6 +349,55 @@ TEST_CASE(translate_typed_buffers) {
       std::printf("      v14..17 %08x %08x %08x %08x  v18..20 %08x %08x %08x  byte %08x  e %08x %08x\n", r.v(l, 14),
                   r.v(l, 15), r.v(l, 16), r.v(l, 17), r.v(l, 18), r.v(l, 19), r.v(l, 20), r.memory[0x500 + l / 4],
                   r.memory[0x600 + 2 * l], r.memory[0x601 + 2 * l]);
+    }
+  }
+  CHECK(ok);
+}
+
+// Typed loads of formats whose channels are all 32 bits wide (am_fmt_load's fast path): A over
+// 32_32_32_32_FLOAT (format 77) at +0x400, read swizzled W, Z, Y, X, its records ending after 32
+// elements (lanes 32-63 read zeros); B over 32_FLOAT (format 22, the parser loop's) at +0x800,
+// read as xyzw: Y and Z 0, W 1.0.
+TEST_CASE(translate_typed_buffers_32_bit) {
+  const uint64_t base = 0x200000000ull;
+  std::vector<uint32_t> memory(2048, 0);
+  const auto vsharp = [&](int at, uint32_t offset, uint32_t records, uint32_t w3) {
+    const uint64_t a = base + offset;
+    memory[at] = static_cast<uint32_t>(a);
+    memory[at + 1] = static_cast<uint32_t>(a >> 32) & 0xFFFF;
+    memory[at + 2] = records;
+    memory[at + 3] = w3;
+  };
+  vsharp(0, 0x400, 32 * 16, (7 | 6 << 3 | 5 << 6 | 4 << 9) | 77u << 12);
+  vsharp(4, 0x800, 0x1000, (4 | 5 << 3 | 6 << 6 | 7 << 9) | 22u << 12);
+  for (uint32_t l = 0; l < 64; ++l) {
+    for (uint32_t k = 0; k < 4; ++k) memory[0x100 + 4 * l + k] = std::bit_cast<uint32_t>(static_cast<float>(10 * l + k));
+    memory[0x200 + l] = std::bit_cast<uint32_t>(0.25f * static_cast<float>(l));
+  }
+  const Result r = run(
+      {
+          0xF4080100, 0xFA000000,  // s_load_dwordx4 s[4:7], s[0:1], 0x0
+          0xF4080200, 0xFA000010,  // s_load_dwordx4 s[8:11], s[0:1], 0x10
+          0xBF8CC07F,              // s_waitcnt lgkmcnt(0)
+          0x34020082,              // v_lshlrev_b32 v1, 2, v0
+          0x34040084,              // v_lshlrev_b32 v2, 4, v0
+          0xE00C1000, 0x80010402,  // buffer_load_format_xyzw v[4:7], v2, s[4:7], 0 offen
+          0xE00C1000, 0x80020801,  // buffer_load_format_xyzw v[8:11], v1, s[8:11], 0 offen
+          0xBF8C3F70,              // s_waitcnt vmcnt(0)
+          0xBF810000,              // s_endpgm
+      },
+      {static_cast<uint32_t>(base), static_cast<uint32_t>(base >> 32)}, memory, base);
+  if (!r.ran) return;
+  bool ok = true;
+  for (uint32_t l = 0; l < 64 && ok; ++l) {
+    const float e = l < 32 ? static_cast<float>(10 * l) : 0.0f;
+    const bool in = l < 32;
+    ok = f(r.v(l, 4)) == (in ? e + 3 : 0.0f) && f(r.v(l, 5)) == (in ? e + 2 : 0.0f) && f(r.v(l, 6)) == (in ? e + 1 : 0.0f) &&
+         f(r.v(l, 7)) == e;
+    ok = ok && f(r.v(l, 8)) == 0.25f * static_cast<float>(l) && r.v(l, 9) == 0 && r.v(l, 10) == 0 && f(r.v(l, 11)) == 1.0f;
+    if (!ok) {
+      std::printf("    lane %u differs: v4..7 %08x %08x %08x %08x  v8..11 %08x %08x %08x %08x\n", l, r.v(l, 4), r.v(l, 5), r.v(l, 6),
+                  r.v(l, 7), r.v(l, 8), r.v(l, 9), r.v(l, 10), r.v(l, 11));
     }
   }
   CHECK(ok);
