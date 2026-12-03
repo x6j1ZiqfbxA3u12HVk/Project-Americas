@@ -26,6 +26,8 @@
 namespace am::rt::d3d12x {
 namespace {
 
+std::atomic<uint64_t> g_storage_pages_reported{0};  // pages storage_pages_written reported to the textures
+
 using Microsoft::WRL::ComPtr;
 
 constexpr uint64_t kPage = 64 * 1024;
@@ -79,9 +81,29 @@ struct GpuMemory {
       if (entry == entries[k]) continue;
       count_lazy_entry(entry, -1);
       count_lazy_entry(entries[k], +1);
+      name_pool_page(entry, page, false);
+      name_pool_page(entries[k], page, true);
       entry = entries[k];
     }
     pending.emplace_back(first, std::move(entries));
+  }
+  // Which pages of the GPU's address space show each pool page (by its entry value: the pool's
+  // window or a lazy-pool chunk's), under pending_lock: a storage request that writes pool pages
+  // (a page destination) names the pages, not the addresses the textures over them are at
+  // (storage_pages_written).
+  std::unordered_map<uint32_t, std::vector<uint64_t>> pool_page_names;
+  void name_pool_page(uint32_t entry, uint64_t page, bool add) {
+    if (!entry) return;
+    const uint32_t window = entry >> 16;
+    if (window != pool_window && !lazy_ids[window & 0xFFFF].load(std::memory_order_relaxed)) return;
+    if (add) {
+      pool_page_names[entry].push_back(page);
+      return;
+    }
+    const auto it = pool_page_names.find(entry);
+    if (it == pool_page_names.end()) return;
+    std::erase(it->second, page);
+    if (it->second.empty()) pool_page_names.erase(it);
   }
   // How many page-table entries name each lazy-pool page (by its entry value), under
   // pending_lock: a page gets video memory when the first names it and gives it back when the
@@ -1056,7 +1078,7 @@ void open_pool_if_ready() {
     if (!r->pool_window || r->pool_window == UINT32_MAX) return;
   }
   tm.set_view_listener(&on_view);  // tells the views there are now, then every change
-  tm.set_pages_written(&lazy_pool_pages_written);
+  tm.set_pages_written(&storage_pages_written);
 }
 
 }  // namespace
@@ -1269,6 +1291,53 @@ void map_gpu_pages(uint64_t address, const int64_t* pages, uint64_t count, uint6
   }
   std::lock_guard p(m.pending_lock);
   m.add_pending(address / kPage, std::move(entries));
+}
+
+void storage_pages_written(const int64_t* codes, uint64_t count) {
+  lazy_pool_pages_written(codes, count);
+  // The GPU addresses that show these pages: textures there are uploaded again. Before, only
+  // requests into addresses were reported: a texture over pages a page destination filled after
+  // it was made (the title streams most textures so) kept what was there when it was made,
+  // unless a checksum noticed (watched textures are not checksummed: the write watch sees only
+  // writes through the title's views, not ours into the pages).
+  // AMERICAS_STORAGE_PAGE_TEXTURES=0: not reported (as before 2026-12-03).
+  static const bool report = [] {
+    char text[8] = {};
+    return !(GetEnvironmentVariableA("AMERICAS_STORAGE_PAGE_TEXTURES", text, sizeof text) && text[0] == '0');
+  }();
+  if (!report) return;
+  GpuMemory& m = memory();
+  std::vector<uint64_t> pages;
+  {
+    std::lock_guard g(m.lock);
+    std::lock_guard p(m.pending_lock);
+    if (m.pool_page_names.empty()) return;
+    for (uint64_t k = 0; k < count; ++k) {
+      uint32_t entry = 0;
+      if (codes[k] >= 0) {
+        if (m.pool_window && m.pool_window != UINT32_MAX && codes[k] <= 0xFFFF) entry = (m.pool_window << 16) | static_cast<uint32_t>(codes[k]);
+      } else if (codes[k] <= -2) {
+        const uint64_t index = static_cast<uint64_t>(-2 - codes[k]);
+        const auto c = m.lazy_chunks.find(index / GpuMemory::kLazyChunkPages);
+        if (c != m.lazy_chunks.end() && c->second.window != UINT32_MAX) {
+          entry = (c->second.window << 16) | static_cast<uint32_t>(index % GpuMemory::kLazyChunkPages);
+        }
+      }
+      if (const auto it = m.pool_page_names.find(entry); entry && it != m.pool_page_names.end()) {
+        pages.insert(pages.end(), it->second.begin(), it->second.end());
+      }
+    }
+  }
+  if (pages.empty()) return;
+  std::sort(pages.begin(), pages.end());
+  pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+  g_storage_pages_reported.fetch_add(pages.size(), std::memory_order_relaxed);
+  for (size_t k = 0; k < pages.size();) {
+    size_t run = 1;
+    while (k + run < pages.size() && pages[k + run] == pages[k] + run) ++run;
+    notify_storage_write(pages[k] * kPage, run * kPage);
+    k += run;
+  }
 }
 
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count) {
@@ -1600,7 +1669,9 @@ std::string gpu_memory_counts() {
          " in video memory (of " + format_bytes(m.lazy_bytes) + "), " + format_bytes(m.tiles_used[1] * kPage) + " in system memory (of " +
          format_bytes(m.lazy_system_bytes) + "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
          "); page table " + format_bytes(kTableEntries * 4) + "; lazy pages copied for GPU-path uploads " +
-         format_bytes(m.upload_plan_pages * kPage);
+         format_bytes(m.upload_plan_pages * kPage) + "; storage-written pages reported to the textures " +
+         std::to_string(g_storage_pages_reported.load(std::memory_order_relaxed)) + " (mapped " +
+         std::to_string(m.pool_page_names.size()) + " pool pages)";
 }
 
 }  // namespace am::rt::d3d12x

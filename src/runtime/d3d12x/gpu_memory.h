@@ -93,6 +93,9 @@ bool gpu_sees(uint64_t address, uint64_t size);
 // in views of them): their video memory copies, where the GPU has them, are brought up to date
 // at the next page-table flush.
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count);
+// Pool pages a storage request wrote (title memory's pages-written listener): their lazy-pool
+// copies as above, and the textures at every GPU address that shows them uploaded again.
+void storage_pages_written(const int64_t* codes, uint64_t count);
 void lazy_pool_range_written(uint64_t address, uint64_t size);
 // Diagnosis (the dark picture): an address a GPU program writes each frame for the next frame's
 // GPU work (the light-scale factor of ComputeLuxCompressionInfo). A CPU write to its 64 KiB page

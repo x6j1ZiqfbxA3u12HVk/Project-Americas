@@ -234,6 +234,11 @@ using namespace binding;
 std::mutex g_title_writes_lock;
 std::vector<TitleWrite> g_title_writes;
 
+void notify_storage_write(uint64_t address, uint64_t size) {
+  std::lock_guard g(g_title_writes_lock);
+  g_title_writes.push_back({address, address + size, false});
+}
+
 void notify_title_write(uint64_t address, uint64_t size, bool live) {
   if (!live) lazy_pool_range_written(address, size);  // their video memory copies (gpu_memory.cpp)
   std::lock_guard g(g_title_writes_lock);

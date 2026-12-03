@@ -33,6 +33,10 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
 // again at the next submission. `live`: they are also checked at every submission for a while
 // (pages the GPU's own mapping just placed there, which the title is about to fill).
 void notify_title_write(uint64_t address, uint64_t size, bool live = false);
+// The same for pages a storage request wrote, at a GPU address that shows them (gpu_memory.cpp
+// storage_pages_written): only the textures; the lazy-pool copies are told by the caller. May be
+// called under title memory's or the GPU memory's locks: it takes only its own.
+void notify_storage_write(uint64_t address, uint64_t size);
 
 // The frame summary's memory line: the textures' bookkeeping and the memory ledger
 // (memory_ledger.h, where every piece of host GPU memory is registered).
