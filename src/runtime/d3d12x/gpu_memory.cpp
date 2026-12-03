@@ -1674,4 +1674,89 @@ std::string gpu_memory_counts() {
          std::to_string(m.pool_page_names.size()) + " pool pages)";
 }
 
+// Frame lab (replay.cpp "vram <which>"): an experiment, not the game's path. The windows over
+// title memory (system memory the GPU reads over the bus) copied whole into video memory and
+// their views pointed at the copies, so a replay times the frame as if that memory lived on the
+// card (the title stands still in the lab: no CPU write is missed). `which`: "all", "pool" (the
+// physical page pool), "big" (windows of 64 MiB and more), a window number, or "off" (the views
+// back over title memory; what replays wrote into the copies is dropped). Under the lab only.
+std::string lab_windows_in_vram(const std::string& asked) {
+  const bool force = !asked.empty() && asked.back() == '!';
+  const std::string which = force ? asked.substr(0, asked.size() - 1) : asked;
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  present::HostGpu* gpu = present::host_gpu();
+  if (!m.usable || !gpu) return "no GPU memory";
+  static std::map<uint32_t, ComPtr<ID3D12Resource>> saved;  // window -> its buffer over title memory
+  gpu->wait_idle();
+  if (which == "off") {
+    for (auto& [n, buffer] : saved) {
+      m.windows[n].buffer = buffer;
+      m.write_window_view(n, m.windows[n]);
+    }
+    const size_t back = saved.size();
+    saved.clear();
+    return std::to_string(back) + " windows over title memory again";
+  }
+  ComPtr<IDXGIAdapter3> a3;
+  gpu->adapter.As(&a3);
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+      FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+    return "no list";
+  }
+  const uint32_t number = std::strtoul(which.c_str(), nullptr, 10);
+  uint64_t copied = 0, left_bytes = 0;
+  size_t made = 0, left = 0;
+  std::vector<std::pair<uint32_t, ComPtr<ID3D12Resource>>> copies;
+  for (uint32_t n = 1; n < m.windows.size(); ++n) {
+    Window& w = m.windows[n];
+    if (m.lazy_by_window.count(n) || !w.buffer || saved.count(n)) continue;
+    const bool pick = which == "all" || (which == "pool" && n == m.pool_window) || (which == "big" && w.size >= (64ull << 20)) ||
+                      (number && n == number);
+    if (!pick) continue;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (!force && a3 && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
+        local.CurrentUsage + w.size > local.Budget) {
+      ++left;
+      left_bytes += w.size;
+      continue;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, w.size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> copy;
+    if (FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    IID_PPV_ARGS(&copy)))) {
+      ++left;
+      left_bytes += w.size;
+      continue;
+    }
+    copy->SetName(widen("lab: window " + std::to_string(n) + " in video memory").c_str());
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {copy.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1, &b);
+    list->CopyBufferRegion(copy.Get(), 0, w.buffer.Get(), 0, w.size);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    list->ResourceBarrier(1, &b);
+    copies.emplace_back(n, std::move(copy));
+    copied += w.size;
+    ++made;
+  }
+  if (FAILED(list->Close())) return "the list did not close";
+  ID3D12CommandList* lists[] = {list.Get()};
+  const uint64_t t0 = GetTickCount64();
+  gpu->wait(gpu->submit(1, lists));
+  for (auto& [n, copy] : copies) {
+    saved[n] = m.windows[n].buffer;
+    m.windows[n].buffer = std::move(copy);
+    m.write_window_view(n, m.windows[n]);
+  }
+  return std::to_string(made) + " windows (" + format_bytes(copied) + ") copied into video memory in " + std::to_string(GetTickCount64() - t0) +
+         " ms; " + std::to_string(left) + " (" + format_bytes(left_bytes) + ") left in system memory (no room)";
+}
+
 }  // namespace am::rt::d3d12x

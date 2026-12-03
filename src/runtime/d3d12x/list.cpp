@@ -3339,8 +3339,9 @@ void timing_end(ID3D12GraphicsCommandList* list, int64_t n) {
   list->ResolveQueryData(t->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * at, 2, t->readback.Get(), uint64_t{at} * 16);
 }
 
-// At a frame's end: the calls the GPU has run since, totalled by name; the report every 5 s.
-void timing_frame() {
+// At a frame's end: the calls the GPU has run since, totalled by name; the report every 5 s
+// (`now`: at once, the lab's replays).
+void timing_frame(bool report_now) {
   GpuTiming* t = gpu_timing();
   if (!t) return;
   std::lock_guard g(t->lock);
@@ -3357,7 +3358,7 @@ void timing_frame() {
     t->used[k] = 0;
   }
   const uint64_t now = GetTickCount64();
-  if (now - t->since < 5000 || t->totals.empty()) return;
+  if ((!report_now && now - t->since < 5000) || t->totals.empty()) return;
   std::vector<std::pair<std::string, GpuTiming::Total>> top(t->totals.begin(), t->totals.end());
   std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.second.ms > y.second.ms; });
   double all = 0;
@@ -5563,7 +5564,7 @@ void frame_present() {
   report_indirect();
   report_watch_writes();  // AMERICAS_WATCH_WRITES
   bindings_frame_ended();
-  timing_frame();
+  timing_frame(false);
   FrameLog& f = frame_log();
   {
     // The memory line also from a thread of its own, every 2 s while commit grows by 1 GiB or
@@ -5831,5 +5832,8 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
     for (Part& part : h.parts) give_spare(l, std::move(part.host), part.generation);
   }
 }
+
+// The frame lab: the GPU timing of a replay, reported at once (replay.cpp).
+void lab_timing_report() { timing_frame(true); }
 
 }  // namespace am::rt::d3d12x

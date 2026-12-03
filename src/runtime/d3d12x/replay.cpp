@@ -29,6 +29,10 @@
 //                      text: their pixel program's tables and buffers (AMERICAS_WATCH_PIXEL)
 //   debug              AMERICAS_DEBUG_BUFFER's slots as the last replay left them (for a probe
 //                      variant of a program installed in the cache, then "reload")
+//   vram <which>       an experiment: the windows over title memory (system memory, read over
+//                      the bus) copied into video memory for the next replays: all, pool, big
+//                      (64 MiB and more) or a window number (with "!" after it: also past the
+//                      card's budget, Windows then moves other memory out); "vram off" undoes it
 //   set NAME=VALUE     an environment switch (only those read at each use take it)
 //   resume [n]         the title goes on; with n, for n frames, then the lab captures again
 //   stats <texts>      a replay, then the statistics of the targets whose label holds one of the
@@ -73,6 +77,8 @@ namespace am::rt::d3d12x {
 
 size_t forget_pipelines_of(const std::string& prefix);     // pipeline.cpp
 size_t set_lab_depth_always(const std::string& text);      // pipeline.cpp
+std::string lab_windows_in_vram(const std::string& which);  // gpu_memory.cpp
+void lab_timing_report();                                   // list.cpp
 
 namespace {
 
@@ -216,7 +222,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, set NAME=VALUE, resume [n], quit",
+       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, vram <all|pool|big|n|off>, set NAME=VALUE, resume [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -245,6 +251,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
           replay(&cpu, &all);
           show(nullptr);
           logf("lab: frame replayed (%d of %d): translated and submitted in %.1f ms, done on the GPU after %.1f ms", k + 1, n, cpu, all);
+          lab_timing_report();  // AMERICAS_GPU_TIMING: the replay's calls by program
         }
       } else if (what == "shot") {
         std::string name;
@@ -325,6 +332,10 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
       } else if (what == "debug") {
         report_debug_buffer_now();
         logf("lab: debug buffer reported (AMERICAS_DEBUG_BUFFER=1 at the start makes it)");
+      } else if (what == "vram") {
+        std::string which;
+        words >> which;
+        logf("lab: vram %s: %s", which.c_str(), lab_windows_in_vram(which.empty() ? std::string("all") : which).c_str());
       } else if (what == "set") {
         std::string pair;
         words >> pair;
