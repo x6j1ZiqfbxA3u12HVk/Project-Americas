@@ -261,7 +261,7 @@ DPP8 and permlanex16 words).
 ### Next, in order
 1. **The intro cutscene is white** (run 1215 at 95,000 and 120,000): the user believes this is the
    cutscene's own fade (2026-12-03); not a bug unless it stays white past the scene.
-2. **Rooms are black (user, 2026-12-03, the prison cell at 185,000 requests): ray tracing.** Lab runs
+2. **Rooms are black (user, 2026-12-03, the prison cell; next lab there: `AMERICAS_REPLAY=storage:172000`, user): ray tracing.** Lab runs
    1203-1715 and 1203-1843: the exposure is the title's own (min = max EV -5.5 from its constants,
    PS 3bb580d5), not a bug; the cell's light comes from one tile class (CS acf580d5, op 3264); the
    three large tile classes before it (4e0280d5, e33f80d5, 856c80d5) write nothing (`lab-variant.py
