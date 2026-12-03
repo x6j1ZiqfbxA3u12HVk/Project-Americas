@@ -5330,10 +5330,13 @@ void log_memory(uint64_t frame) {
     }
   }
   const mem::MemoryStats ts = mem::title_memory().stats();
-  logf("frame %llu: memory: process commit %s, working set %s; title physical pages %s in use, %s touched; %s; made: %s",
+  MEMORYSTATUSEX ram{};  // the PC's RAM: shared GPU memory and our working set come out of it
+  ram.dwLength = sizeof ram;
+  GlobalMemoryStatusEx(&ram);
+  logf("frame %llu: memory: process commit %s, working set %s; title physical pages %s in use, %s touched; %s; RAM %s free of %s; made: %s",
        static_cast<unsigned long long>(frame), format_bytes(pm.PrivateUsage).c_str(), format_bytes(pm.WorkingSetSize).c_str(),
        format_bytes(ts.physical_allocated).c_str(), format_bytes(ts.physical_committed).c_str(), gpu_text.c_str(),
-       host_memory_counts().c_str());
+       format_bytes(ram.ullAvailPhys).c_str(), format_bytes(ram.ullTotalPhys).c_str(), host_memory_counts().c_str());
 }
 
 // Who commits the ~16 MiB blocks that make commit run away during loading: once commit grows,
