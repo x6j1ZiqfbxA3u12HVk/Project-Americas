@@ -54,7 +54,7 @@ DXGI_FORMAT readable_format(DXGI_FORMAT f) {
 }
 
 bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
-                    uint32_t& image_flags) {
+                    uint32_t& image_flags, ID3D12Resource* texture) {
   resource_format = static_cast<DXGI_FORMAT>(host_format(resource_format));  // the console's own formats: the host's
   DXGI_FORMAT f = static_cast<DXGI_FORMAT>(host_format(v.Format ? v.Format : resource_format));
   UINT plane = 0;
@@ -113,7 +113,13 @@ bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHA
   // A view D3D12 cannot cast from the texture's format is an invalid call that removes the device
   // (run 1203-0225: a T# of a depth with stencil, R32_FLOAT_X8X24, on the 32-bit depth texture
   // the title placed at the same memory, R32_TYPELESS). It reads the texture's own format.
-  if (resource_format && format_family(f) != format_family(resource_format)) {
+  // A texture made castable to the view's format (relaxed casting, host_resources.cpp
+  // create_castable) takes the view as asked: the lighting's R32_UINT results read as
+  // R9G9B9E5 through the title's own views. Read as R32_UINT instead, the light PS 630380d5 took
+  // the raw bits as a float (red hugely negative, green and blue 0) and the world's light target
+  // went negative (frame lab, run 1203-1147).
+  const bool cast = texture && host_texture_castable(texture, static_cast<uint32_t>(f));
+  if (resource_format && !cast && format_family(f) != format_family(resource_format)) {
     const DXGI_FORMAT own = readable_format(resource_format);
     const bool stencil = plane == 1 || f == DXGI_FORMAT_X24_TYPELESS_G8_UINT || f == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
     static std::atomic<int> told{0};

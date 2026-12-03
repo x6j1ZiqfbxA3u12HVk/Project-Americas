@@ -81,8 +81,10 @@ ComPtr<ID3D12Resource> create_castable(ID3D12Device* device, const D3D12_HEAP_PR
     logf("gpu: relaxed format casting %s, ID3D12Device10 %s", on ? "supported" : "not supported", has10 ? "present" : "absent");
     return on && has10;
   }();
-  if (!relaxed || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-      d.DepthOrArraySize != 1) {
+  // 2D (arrays too) and 3D: the lighting's 80x45x64 R32_UINT volume, read as R9G9B9E5, was made
+  // from title memory while it was 2D-only, and missed what the GPU wrote (run 1203-0957).
+  if (!relaxed || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || d.SampleDesc.Count > 1 ||
+      (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
     return nullptr;
   }
   const std::vector<DXGI_FORMAT> casts = castable_formats(d.Format);

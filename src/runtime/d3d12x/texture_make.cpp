@@ -293,7 +293,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     if (!index) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
     uint32_t image_flags = 0;
-    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, view_mips, image_flags)) {
+    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, view_mips, image_flags, host)) {
       release_view_slot(index);  // a view the host takes none of: the slot is free again
       return;
     }
@@ -396,7 +396,8 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (const void* gpu = gpu_texture_at_sized(address, resource.Width, resource.Height)) {
     D3D12_RESOURCE_DESC gd{};
     if (resource_memory(gpu, &gd, nullptr) && !(gd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !host_texture(gpu, false) &&
-        (gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)) {
+        (gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+         gd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
       host_texture(gpu, true);
     }
   }
@@ -421,7 +422,8 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     // copy, which went stale when compute shaders wrote the texture: the lighting's R32_UINT
     // results, read as R9G9B9E5).
     if (td.Width == resource.Width && td.Height == resource.Height && td.SampleDesc.Count == 1 && a.bytes && a.bytes == c.bytes &&
-        a.block == 1 && c.block == 1 && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+        a.block == 1 && c.block == 1 && !(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && td.Dimension == resource.Dimension &&
+        (td.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D || td.DepthOrArraySize == resource.DepthOrArraySize) &&
         host_texture_castable(target, host_format(resource.Format))) {
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
