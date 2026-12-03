@@ -221,19 +221,29 @@ struct GpuMemory {
     // Unmapped tiles read zeros and drop writes (tiled resources tier 2 and up).
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    if (!c.mirror || FAILED(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&c.vram)))) {
+    // Title threads map pages while a reattach is under way (forget let the device go): the chunk
+    // gets its window number now, its copy is made by rebuild on the new device (run 1203-0218:
+    // a null device read here).
+    const bool later = lost || !device;
+    if (!c.mirror || (!later && FAILED(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&c.vram))))) {
       if (c.mirror) UnmapViewOfFile(const_cast<uint8_t*>(c.mirror));
       c.mirror = nullptr;
+      c.retry_at = GetTickCount64() + 1000;  // asked again (refused on a device lost meanwhile: the new one makes it)
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu memory: no video memory copy of lazy pool chunk %llu", static_cast<unsigned long long>(chunk));
       return c.window;
     }
-    c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk)).c_str());
+    if (c.vram) c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk)).c_str());
     Window w;
     w.base = reinterpret_cast<uint64_t>(c.mirror);  // not a title address
     w.size = bytes;
     w.buffer = c.vram;
-    c.window = add_window(std::move(w));
+    if (later) {  // rebuild writes its view and marks it live, with every other window
+      c.window = static_cast<uint32_t>(windows.size());
+      windows.push_back(std::move(w));
+    } else {
+      c.window = add_window(std::move(w));
+    }
     lazy_ids[c.window & 0xFFFF].store(1, std::memory_order_relaxed);
     lazy_by_window[c.window] = chunk;
     c.dirty.assign(c.pages, 0);
@@ -242,7 +252,7 @@ struct GpuMemory {
     if (told.fetch_add(1, std::memory_order_relaxed) < 256) {
       logf("gpu memory: window %u over lazy pool chunk %llu (%llu chunks): GPU 0x%llx, view 0x%llx", c.window,
            static_cast<unsigned long long>(chunk), static_cast<unsigned long long>(lazy_chunks.size()),
-           static_cast<unsigned long long>(c.vram->GetGPUVirtualAddress()), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.mirror)));
+           static_cast<unsigned long long>(c.vram ? c.vram->GetGPUVirtualAddress() : 0), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.mirror)));
     }
     return c.window;
   }
