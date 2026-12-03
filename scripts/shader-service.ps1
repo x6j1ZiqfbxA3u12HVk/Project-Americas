@@ -1,11 +1,14 @@
 # The shader service (am-shaders serve), the one way to start and stop it (HANDOFF.md, "Standard
-# procedures"). A game run starts it by itself in demand mode (only what the game asks for); start it
-# by hand (everything mode: the backlog) only when no run is being measured, and stop it before one.
+# procedures"). A game run starts it by itself in demand mode (only what the game asks for), so it is
+# rarely started by hand. Started by hand it is in demand mode too. -Everything (the backlog: every
+# program of the game's pipelines not compiled yet, thousands the game has never asked for) only
+# when the user asks for it (2026-12-03: compile only what is needed, the prebuilt `used` set).
 #
-#   powershell -NoProfile -File scripts\shader-service.ps1           start it (window of its own)
+#   powershell -NoProfile -File scripts\shader-service.ps1           start it (window of its own, demand)
+#   powershell -NoProfile -File scripts\shader-service.ps1 -Everything   the backlog too (user's request only)
 #   powershell -NoProfile -File scripts\shader-service.ps1 -Stop     stop every running service
 #   powershell -NoProfile -File scripts\shader-service.ps1 -Status   is one running; its last lines
-param([switch]$Stop, [switch]$Status, [switch]$Serve)
+param([switch]$Stop, [switch]$Status, [switch]$Serve, [switch]$Everything)
 $root = 'C:\Project Americas'
 $dir = "$root\cache\shaders\service"
 if ($Status) {
@@ -24,7 +27,9 @@ if ($Serve) {
   $Host.UI.RawUI.WindowTitle = 'Project Americas shader service'
   Set-Location $root
   $exe = Get-Content "$dir\launch.txt" -TotalCount 1
-  & $exe serve 7 2>&1 | ForEach-Object {
+  [string[]]$serve = 'serve', '7'
+  if (-not $Everything) { $serve += 'demand' }
+  & $exe $serve 2>&1 | ForEach-Object {
     $_
     [System.IO.File]::AppendAllText("$root\logs\serve.txt", "$_`r`n")
   }
@@ -42,8 +47,8 @@ Set-Content -Path (Join-Path $dir 'launch.txt') -Value $copy -Encoding ASCII
 $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]1 }
 $self = $MyInvocation.MyCommand.Path
 $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-  CommandLine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$self`" -Serve"
+  CommandLine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$self`" -Serve$(if ($Everything) { ' -Everything' })"
   CurrentDirectory = $root
   ProcessStartupInformation = $startup
 }
-"shader service: $copy (launcher pid $($r.ProcessId), result $($r.ReturnValue))"
+"shader service ($(if ($Everything) { 'everything: the backlog too' } else { 'demand: only what the game asks for' })): $copy (launcher pid $($r.ProcessId), result $($r.ReturnValue))"
