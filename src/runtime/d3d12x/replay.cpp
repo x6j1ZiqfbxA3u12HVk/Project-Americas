@@ -33,6 +33,8 @@
 //   resume [n]         the title goes on; with n, for n frames, then the lab captures again
 //   stats <texts>      a replay, then the statistics of the targets whose label holds one of the
 //                      comma-separated texts (NaN / infinite / negative counts; 1x1 values), no pictures
+//   upto <k> <texts>   a replay of only the first k draws and dispatches, then "stats <texts>";
+//                      names the k-th and the next (bisect which operation writes a target)
 //   quit               the process ends
 //
 // Differences from the title's frame: the memory-value waits are not checked (the parts go in the
@@ -275,6 +277,24 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         force_target_dumps(false);
         show(nullptr);
         logf("lab: stats of targets with \"%s\" logged (%.1f ms)", only.c_str(), all);
+      } else if (what == "upto") {
+        // A replay of the frame's first k draws and dispatches only, then the statistics of the
+        // targets whose label holds one of the texts (as "stats"): which operation first writes
+        // what into a target (bisect k).
+        uint64_t k = 0;
+        std::string only;
+        words >> k >> only;
+        // Zeroed first (as the last dump found them): a target the prefix does not write stays 0.
+        const size_t cleared = clear_dumped_targets(only.empty() ? std::string("0x") : only);
+        arm_op_limit(k);
+        force_target_dumps(true, dir.string(), only.empty() ? std::string("0x") : only);
+        for (const auto& r : frame) note_recording_targets(*r);
+        double cpu = 0, all = 0;
+        replay(&cpu, &all);
+        dump_frame_targets();
+        force_target_dumps(false);
+        show(nullptr);
+        logf("lab: upto %llu (%zu targets zeroed first): %s", static_cast<unsigned long long>(k), cleared, op_limit_report().c_str());
       } else if (what == "reload") {
         std::string prefix;
         words >> prefix;

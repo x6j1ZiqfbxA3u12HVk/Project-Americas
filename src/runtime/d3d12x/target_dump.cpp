@@ -208,6 +208,51 @@ void note_uav_texture(ID3D12Resource* resource, DXGI_FORMAT format, const std::s
   g_uavs.push_back({resource, format, label});
 }
 
+std::vector<Target> g_last;  // the last dump's targets (clear_dumped_targets)
+
+bool label_matches(const std::string& label, const std::string& only) {
+  if (only.empty()) return true;
+  for (size_t at = 0; at <= only.size();) {
+    const size_t end = std::min(only.find(',', at), only.size());
+    const std::string part = only.substr(at, end - at);
+    if (!part.empty() && label.find(part) != std::string::npos) return true;
+    at = end + 1;
+  }
+  return false;
+}
+
+size_t clear_dumped_targets(const std::string& only) {
+  present::HostGpu* gpu = present::host_gpu();
+  std::vector<Target> targets;
+  {
+    std::lock_guard g(g_lock);
+    targets = g_last;
+  }
+  if (!gpu || targets.empty()) return 0;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+      FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+    return 0;
+  }
+  std::vector<ComPtr<ID3D12Resource>> zeros;
+  for (const Target& t : targets) {
+    if (!label_matches(t.label, only)) continue;
+    const D3D12_RESOURCE_DESC d = t.resource->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1) continue;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    ComPtr<ID3D12Resource> zero;  // zeroed by D3D12 (no CREATE_NOT_ZEROED)
+    if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&zero)))) continue;
+    list->CopyResource(t.resource.Get(), zero.Get());  // both from COMMON (the lists leave targets so), promoted
+    zeros.push_back(zero);
+  }
+  if (FAILED(list->Close()) || zeros.empty()) return 0;
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  return zeros.size();
+}
+
 void dump_frame_targets() {
   if (!dump_wanted()) return;
   std::vector<Target> targets;
@@ -215,6 +260,7 @@ void dump_frame_targets() {
     std::lock_guard g(g_lock);
     targets.swap(g_targets);
     targets.insert(targets.end(), g_uavs.begin(), g_uavs.end());
+    g_last = targets;
   }
   present::HostGpu* gpu = present::host_gpu();
   TitleProcess* proc = process();

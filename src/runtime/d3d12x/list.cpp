@@ -1480,6 +1480,8 @@ void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const 
 }
 
 
+bool op_left_out(const void* pipeline, const char* kind);  // the frame lab's "upto" (below)
+
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
@@ -1746,6 +1748,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       logf("gpu: compute root signature of %s:%s", describe_pipeline(h.pipeline).c_str(), params.c_str());
     }
   }
+  if (op_left_out(h.pipeline, indirect ? "indirect dispatch" : "dispatch")) return;
   if (indirect) {
     if (split) {
       ++g_dispatches_skipped;
@@ -1955,6 +1958,24 @@ DrawCounts& draw_counts() {
   return *once.get([] { return new DrawCounts; });
 }
 
+// Frame lab "upto <k>" (arm_op_limit): draws and dispatches past the k-th are left out of the
+// replay, so a target's statistics after any prefix of the frame show which operation first
+// wrote what into it (bisected: about 13 replays for a frame of thousands).
+std::atomic<uint64_t> g_op_limit{UINT64_MAX}, g_ops_seen{0};
+std::mutex g_op_lock;
+std::string g_op_last, g_op_next;
+// Counts an operation; true when it is past the limit (left out).
+bool op_left_out(const void* pipeline, const char* kind) {
+  const uint64_t limit = g_op_limit.load(std::memory_order_relaxed);
+  if (limit == UINT64_MAX) return false;
+  const uint64_t n = ++g_ops_seen;
+  if (n == limit || n == limit + 1) {
+    std::lock_guard g(g_op_lock);
+    (n == limit ? g_op_last : g_op_next) = std::string(kind) + " " + describe_pipeline(pipeline).substr(0, 160);
+  }
+  return n > limit;
+}
+
 // A counted draw's query index, or -1 (not armed, not matching, or full).
 int count_begin(ID3D12GraphicsCommandList* list, const void* pipeline, const std::string& what) {
   DrawCounts& d = draw_counts();
@@ -2036,6 +2057,22 @@ void log_program_tables(const uint32_t* regs, uint32_t first) {
       logf("%s", row);
     }
     char t[96];
+    // Image descriptors (T#s, 32 bytes, type 8-15 in the 4th dword's top bits): decoded as the
+    // binding misses' report does (bindings.cpp report_not_made), to name a program's images by
+    // their place in its table (the light PS's light grid, 3D, at table s9+320).
+    static const char* const kImageTypes[8] = {"1D", "2D", "3D", "cube", "1D array", "2D array", "2D MSAA", "2D MSAA array"};
+    for (uint32_t d = 0; d + 7 < 1536; d += 8) {
+      const uint32_t* w = words.data() + d;
+      const uint64_t address = (uint64_t{w[0]} | (uint64_t{w[1] & 0xFF} << 32)) << 8;
+      if ((w[3] >> 28) < 8 || address < 0x10000) continue;
+      char line[320];
+      std::snprintf(line, sizeof line,
+                    "gpu:     s%u+%u T# %s %ux%u x%u, format %u, mips %u-%u, mode %u, at 0x%llx (%08x %08x %08x %08x %08x %08x %08x %08x)", k,
+                    d * 4, kImageTypes[(w[3] >> 28) - 8], ((((w[2] & 0x3FFF) << 2) | (w[1] >> 30)) + 1), ((w[2] >> 14) & 0xFFFF) + 1,
+                    (w[4] & 0x1FFF) + 1, (w[1] >> 20) & 0x1FF, (w[3] >> 12) & 15, (w[3] >> 16) & 15, (w[3] >> 20) & 31,
+                    static_cast<unsigned long long>(address), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+      memory.push_back(line);
+    }
     for (uint32_t d = 0; d + 3 < 1536; d += 4) {
       const uint32_t* v = words.data() + d;
       const uint64_t base = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
@@ -2254,6 +2291,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
   }
   const int64_t timed = timing_begin(list, [&] { return std::string(indirect ? "draw (indirect) " : "draw ") + describe_pipeline(h.pipeline).substr(0, 100); });
+  if (op_left_out(h.pipeline, indirect ? "indirect draw" : "draw")) return;
   if (indirect) {
     const int counted = count_begin(list, h.pipeline, "indirect draw");
     list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
@@ -2403,6 +2441,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
   }
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
+  if (op_left_out(h.pipeline, "mesh draw")) return;
   const int counted = count_begin(list, h.pipeline, "mesh(" + std::to_string(groups) + " groups)");
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
   count_end(list, counted);
@@ -5681,6 +5720,21 @@ bool arm_draw_counts(const std::string& text) {
   d.names.clear();
   d.armed = true;
   return true;
+}
+
+void arm_op_limit(uint64_t k) {
+  std::lock_guard g(g_op_lock);
+  g_op_last.clear();
+  g_op_next.clear();
+  g_ops_seen = 0;
+  g_op_limit = k;
+}
+
+std::string op_limit_report() {
+  const uint64_t limit = g_op_limit.exchange(UINT64_MAX);
+  std::lock_guard g(g_op_lock);
+  return "ran " + std::to_string(std::min(limit, g_ops_seen.load())) + " of " + std::to_string(g_ops_seen.load()) +
+         " draws and dispatches; the last run: " + (g_op_last.empty() ? "-" : g_op_last) + "; the next: " + (g_op_next.empty() ? "-" : g_op_next);
 }
 
 // After a replay (the GPU idle): each counted draw's results, in the order drawn; disarms.

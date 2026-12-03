@@ -14,6 +14,11 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   set <a-b> <v>         image reads at sites a..b return v in every channel (bisect a term)
   clamp <max>           its first output's colour: NaN, infinite and negative to 0, at most max
   ident3d [which]       3D samples (all, or e.g. 3) return their coordinate (a grading table left out)
+  show <k> [halves|float] image read k's raw result as the first output (x, y, z as integers;
+                        halves: x's low and high 16 bits, x all ones; float: x, y, z as floats):
+                        measure an image with lab `stats`
+  at <line> <expr> [first] a float4 HLSL expression kept after that line of the base HLSL and shown
+                        as the first output (its last value, or its first): measure any term
   probe3d <k> [z]       3D sample k reads its table at the pixel's screen position, depth z (0.5),
                         and the first output shows that: a slice of the table
   spinprobe [limit]     compute, dispatcher form: the runaway guard at <limit> passes (65536),
@@ -152,6 +157,45 @@ def main():
             prev, k = at + len(call), k + 1
         src = "".join(pieces) + src[prev:]
         print("3D samples:", k, "made identity:", sorted(which) if which is not None else "all")
+    elif how == "show":
+        # Image read k's raw result (its `uint4 r`, the last one a pixel makes there) as the first
+        # output, so `stats` measures what the image holds: x, y, z as integers; with `halves`,
+        # x's low and high 16 bits and whether x is all ones (a packed range such as the light
+        # grid's first-last light, 630380d5 site 68).
+        k_want = int(args[0])
+        if not 0 <= k_want < len(sites):
+            sys.exit("there is no image read %d" % k_want)
+        at = src.index("uint4 r = ", sites[k_want].end())
+        end = src.index(";", at) + 1
+        form = args[1] if len(args) > 1 else ""
+        grab = {"halves": " am_probe = float4(float(r.x & 0xFFFFu), float(r.x >> 16), (r.x == 0xFFFFFFFFu) ? 1.0f : 0.0f, 1.0f);",
+                "float": " am_probe = float4(asfloat(r.x), asfloat(r.y), asfloat(r.z), 1.0f);"}.get(
+                    form, " am_probe = float4(float(r.x), float(r.y), float(r.z), 1.0f);")
+        src = src[:end] + grab + " am_probed = true;" + src[end:]
+        src = src.replace("void am_body(AmIn am_in, inout AmOut am_o) {",
+                          "static float4 am_probe = 0.0f; static bool am_probed = false;\n"
+                          "void am_body(AmIn am_in, inout AmOut am_o) {", 1)
+        if src.count(OUT0) != 1:
+            sys.exit("its first output is not written in the expected form")
+        src = src.replace(OUT0, OUT0[:-1] + " if (am_probed) am_o.o0 = am_probe; }")
+    elif how == "at":
+        # Any value, measured: after line <n> of the base HLSL (the `list` numbering's lines) the
+        # float4 expression (e.g. "float4(asfloat(v[12]), asfloat(v[32]), 0, 1)") is kept, and the
+        # first output shows its last value; with `first`, its first value instead (a loop's).
+        line_no, expr = int(args[0]), args[1]
+        keep_first = len(args) > 2 and args[2] == "first"
+        lines = src.split("\n")
+        if not 1 <= line_no <= len(lines):
+            sys.exit("there is no line %d" % line_no)
+        grab = ("if (!am_probed) { am_probe = %s; am_probed = true; }" if keep_first else "am_probe = %s; am_probed = true;") % expr
+        lines.insert(line_no, "    " + grab)
+        src = "\n".join(lines)
+        src = src.replace("void am_body(AmIn am_in, inout AmOut am_o) {",
+                          "static float4 am_probe = 0.0f; static bool am_probed = false;\n"
+                          "void am_body(AmIn am_in, inout AmOut am_o) {", 1)
+        if src.count(OUT0) != 1:
+            sys.exit("its first output is not written in the expected form")
+        src = src.replace(OUT0, OUT0[:-1] + " if (am_probed) am_o.o0 = am_probe; }")
     elif how == "probe3d":
         # 3D sample k reads the table at the pixel's screen position instead (x, y across the
         # screen, z = the given depth, 0.5 by default), and the first output shows it: a slice

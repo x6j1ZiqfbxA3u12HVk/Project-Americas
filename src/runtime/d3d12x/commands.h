@@ -166,6 +166,10 @@ void report_debug_buffer_now();
 // The lab's "count <text>": queries around the matching draws of the next replay (list.cpp), then
 // their results logged ("lab count N:").
 bool arm_draw_counts(const std::string& text);
+// Frame lab "upto <k>": the next replay runs only its first k draws and dispatches (in the order
+// translated); op_limit_report says how many there were and names the k-th (the last run).
+void arm_op_limit(uint64_t k);
+std::string op_limit_report();
 void report_draw_counts();
 void replay_lab(const std::function<void(const char* shot)>& show);
 // AMERICAS_DUMP_TARGETS (target_dump.cpp): a render target of the world frame being described,
@@ -174,6 +178,9 @@ void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::st
 // AMERICAS_DUMP_TARGETS: a small texture shaders write, read back with every dump (its values logged).
 void note_uav_texture(ID3D12Resource* resource, DXGI_FORMAT format, const std::string& label);
 void dump_frame_targets();
+// The frame lab: the targets of the last dump whose label holds one of the comma-separated texts
+// zeroed (CopyResource from a zeroed twin), done before it returns; how many.
+size_t clear_dumped_targets(const std::string& only);
 // The frame lab's "dump": targets noted and dumped without AMERICAS_DUMP_TARGETS, into `dir`.
 void force_target_dumps(bool on, const std::string& dir = {}, const std::string& only = {});
 std::string skip_counts();
