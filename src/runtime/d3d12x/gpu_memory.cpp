@@ -274,6 +274,9 @@ struct GpuMemory {
     uint64_t to;                  // its offset in the copy
     uint64_t index = 0;           // its page in the pool (title memory's page index)
   };
+  // After a reattach: every lazy page with a tile, uploaded again by the next page-table flush
+  // before any title work (upload_after_rebuild), in batches that fit the shared budget.
+  std::vector<LazyCopy> rebuild_plan;
   // Another heap of tiles: in video memory while the card has room, else in system memory.
   bool grow_tiles() {
     const uint64_t bytes = uint64_t{kTilesPerHeap} * kPage;
@@ -579,6 +582,7 @@ struct GpuMemory {
     split_root.Reset();
     table.Reset();
     uploads.clear();
+    rebuild_plan.clear();  // for the lost device's copies
     for (Window& w : windows) {
       w.buffer.Reset();
       w.heap.Reset();
@@ -654,7 +658,11 @@ struct GpuMemory {
             auto& [at, offsets] = by_heap[t / static_cast<int32_t>(kTilesPerHeap)];
             at.push_back({static_cast<UINT>(k), 0, 0, 0});
             offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
-            mark_lazy(c, lazy->second, k, true);  // its bytes again, before work that reads it
+            // Its bytes again, before work that reads it: in the rebuild's own batches
+            // (upload_after_rebuild). Marked fresh, every page went in the first submission at
+            // once (3.6 GiB of upload buffers): shared memory hit its budget, uploads failed
+            // E_OUTOFMEMORY and the new device hung (run 1203-0336).
+            rebuild_plan.push_back({c.vram, c.mirror + k * kPage, k * kPage, lazy->second * kLazyChunkPages + k});
             ++pages_again;
           }
           for (auto& [h, g] : by_heap) {
@@ -1265,6 +1273,104 @@ void page_table_submitted(uint64_t fence_value, const void* list) {
 
 namespace {
 
+// Every view of the plan's pages watched (read-only until written): a title write after the copy
+// marks its page to be copied again (record_lazy_copies says why). AMERICAS_LAZY_WATCH=0: off.
+void watch_lazy_views(const std::vector<GpuMemory::LazyCopy>& plan) {
+  static const bool watch_lazy = [] {
+    char text[8] = {};
+    return !(GetEnvironmentVariableA("AMERICAS_LAZY_WATCH", text, sizeof text) && text[0] == '0');
+  }();
+  if (!watch_lazy || plan.empty()) return;
+  std::vector<uint64_t> indices;
+  indices.reserve(plan.size());
+  for (const GpuMemory::LazyCopy& c : plan) indices.push_back(c.index);
+  std::sort(indices.begin(), indices.end());
+  indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+  std::vector<std::pair<uint64_t, uint64_t>> views;
+  mem::title_memory().views_of_pages(indices, views);
+  for (const auto& [first, end] : views) mem::watch_view_writes(first, end - first);
+}
+
+// After a reattach, the lazy pages' bytes into the new device's copies before the upkeep's list
+// (and the title's work after it) runs: in batches through one upload buffer, each submitted and
+// waited for before the next, a batch as large as DXGI's shared budget has room for (less the
+// lazy pool's reserve), at least a chunk. With the GPU memory's lock not held (copying a page
+// the title never touched faults into title memory's handler: record_lazy_copies).
+void upload_after_rebuild(const std::vector<GpuMemory::LazyCopy>& plan) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (plan.empty() || !gpu) return;
+  const uint64_t t0 = GetTickCount64();
+  watch_lazy_views(plan);
+  uint64_t room = GpuMemory::kLazyChunkPages * kPage;
+  ComPtr<IDXGIAdapter3> a3;
+  DXGI_QUERY_VIDEO_MEMORY_INFO shared{};
+  if (SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared)) &&
+      shared.Budget > shared.CurrentUsage + GpuMemory::kLazyReserve) {
+    room = std::max(room, shared.Budget - shared.CurrentUsage - GpuMemory::kLazyReserve);
+  }
+  const size_t per = static_cast<size_t>(std::min<uint64_t>(plan.size(), room / kPage));
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, per * kPage, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+  ComPtr<ID3D12Resource> upload;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  uint8_t* p = nullptr;
+  if (FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                  IID_PPV_ARGS(&upload))) ||
+      FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p))) ||
+      FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+      FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+    logf("gpu memory: after the rebuild, no upload buffer of %s or list for the lazy pages (they read zeros until the title writes them)",
+         format_bytes(per * kPage).c_str());
+    return;
+  }
+  upload->SetName(L"lazy pool pages after a reattach");
+  size_t batches = 0;
+  for (size_t at = 0; at < plan.size(); at += per) {
+    const size_t n = std::min(per, plan.size() - at);
+    constexpr size_t kBatch = 16;
+    run_on_upload_workers((n + kBatch - 1) / kBatch, [&](size_t b) {
+      for (size_t k = b * kBatch; k < std::min(n, (b + 1) * kBatch); ++k) {
+        if (!GpuMemory::copy_guarded(p + k * kPage, plan[at + k].from, kPage)) std::memset(p + k * kPage, 0, kPage);
+      }
+    });
+    if (batches) {
+      allocator->Reset();
+      list->Reset(allocator.Get(), nullptr);
+    }
+    ID3D12Resource* open = nullptr;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    for (size_t k = 0; k < n; ++k) {
+      const GpuMemory::LazyCopy& c = plan[at + k];
+      if (c.vram.Get() != open) {
+        if (open) {
+          b.Transition = {open, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+          list->ResourceBarrier(1, &b);
+        }
+        open = c.vram.Get();
+        b.Transition = {open, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        list->ResourceBarrier(1, &b);
+      }
+      list->CopyBufferRegion(open, c.to, upload.Get(), k * kPage, kPage);
+    }
+    if (open) {
+      b.Transition = {open, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+      list->ResourceBarrier(1, &b);
+    }
+    if (FAILED(list->Close())) break;
+    ID3D12CommandList* lists[] = {list.Get()};
+    gpu->wait(gpu->submit(1, lists));  // the buffer is written again for the next batch
+    ++batches;
+  }
+  upload->Unmap(0, nullptr);
+  logf("gpu memory: after the rebuild, %zu lazy pages (%s) uploaded again in %zu batches of up to %s in %llu ms", plan.size(),
+       format_bytes(plan.size() * kPage).c_str(), batches, format_bytes(per * kPage).c_str(),
+       static_cast<unsigned long long>(GetTickCount64() - t0));
+}
+
 // Lazy-pool pages into their video memory copies, in `list` (the upkeep's, which only the
 // submitting thread records into), with the GPU memory's lock not held (GpuMemory::take_lazy).
 void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMemory::LazyCopy>& plan) {
@@ -1306,20 +1412,7 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   // hair and clothes, rewritten each frame) stayed as first copied, and those meshes stretched
   // into spikes (the reference's lesson: VIctory-Belobug-AMD watch.rs, "parts of moving vehicles
   // left behind and stretched": guard every view of a page). AMERICAS_LAZY_WATCH=0 turns it off.
-  static const bool watch_lazy = [] {
-    char text[8] = {};
-    return !(GetEnvironmentVariableA("AMERICAS_LAZY_WATCH", text, sizeof text) && text[0] == '0');
-  }();
-  if (watch_lazy) {
-    std::vector<uint64_t> indices;
-    indices.reserve(plan.size());
-    for (const GpuMemory::LazyCopy& c : plan) indices.push_back(c.index);
-    std::sort(indices.begin(), indices.end());
-    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
-    std::vector<std::pair<uint64_t, uint64_t>> views;
-    mem::title_memory().views_of_pages(indices, views);
-    for (const auto& [first, end] : views) mem::watch_view_writes(first, end - first);
-  }
+  watch_lazy_views(plan);
   constexpr size_t kBatch = 16;
   run_on_upload_workers((plan.size() + kBatch - 1) / kBatch, [&](size_t b) {
     for (size_t k = b * kBatch; k < std::min(plan.size(), (b + 1) * kBatch); ++k) {
@@ -1355,15 +1448,17 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
 
 void flush_page_table(ID3D12GraphicsCommandList* list) {
   open_pool_if_ready();
-  std::vector<GpuMemory::LazyCopy> plan;
+  std::vector<GpuMemory::LazyCopy> plan, again;
   {
     std::lock_guard g(memory().lock);
     if (GpuMemory* m = ready()) {
+      again.swap(m->rebuild_plan);
       m->update_tiles();
       plan = m->take_lazy();
       m->flush(list);
     }
   }
+  upload_after_rebuild(again);  // submitted and done before `list`
   record_lazy_copies(list, plan);
 }
 
