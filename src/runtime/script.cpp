@@ -43,6 +43,7 @@ struct Step {
   int count = 1;        // Tap: how many times; with `until`, until the condition holds
   bool until = false;   // Tap until a Log or Draw condition
   bool until_draw = false;
+  bool until_storage = false;  // `until storage N`: tapped every 3 s until N storage requests
   bool next = false;  // Tap: wait for the page to change and settle after each tap
   double most = 8;    // Tap with `next`, Settle: the longest wait, in seconds
   double seconds = 0;  // Wait
@@ -129,6 +130,11 @@ bool parse(const std::string& line, Step& step) {
     std::string text;
     std::getline(cond, text);
     step.until = true;
+    if (!_stricmp(what.c_str(), "storage")) {
+      step.until_storage = true;
+      step.count = std::atoi(text.c_str());
+      return step.count > 0;
+    }
     step.until_draw = !_stricmp(what.c_str(), "draw");
     step.text = trim(text);
     return (step.until_draw || !_stricmp(what.c_str(), "log")) && !step.text.empty();
@@ -280,6 +286,16 @@ struct Script {
               tap(s.button);
               if (k + 1 < s.count) Sleep(700);
             }
+          } else if (s.until_storage) {
+            // Until the game loads the world (its storage requests pass N): a dialog on the
+            // way ("error loading", the save's prompts) takes another press.
+            int taps = 0;
+            while (storage::requests_made() < static_cast<uint64_t>(s.count)) {
+              tap(s.button);
+              ++taps;
+              for (int w = 0; w < 10 && storage::requests_made() < static_cast<uint64_t>(s.count); ++w) Sleep(300);
+            }
+            logf("script: step %zu met after %d taps (%d storage requests)", i + 1, taps, s.count);
           } else {
             expect(s.text, s.until_draw);
             int taps = 0;

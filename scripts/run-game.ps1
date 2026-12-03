@@ -1,6 +1,6 @@
 # The one way to start a test run of the game (HANDOFF.md, "Standard procedures").
 # Opens a console window of its own (the user watches it), runs the world script to the world (or,
-# with -Menus, no script; with -Start, one press of A at the start and nothing else), DRED on, the memory cap, and any AMERICAS_* switches. When the run ends
+# with -Menus, no script; with -Start, A pressed until the world loads and nothing after), DRED on, the memory cap, and any AMERICAS_* switches. When the run ends
 # (its timeout, the window closed, or the game stopped with `Stop-Process -Name americas`) its log is
 # kept as logs\run-<MMdd-HHmm>-<Name>.txt. Refuses to start while a game runs.
 #
@@ -11,8 +11,9 @@ param(
   [int]$MemoryMiB = 0,                          # the commit cap; 0: what Windows has free to commit at start
   [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too)
   [switch]$Menus,                               # no menu script: the game waits in its menus
-  [switch]$Start,                               # A (Enter) pressed at the start until the intro video draws, then
-                                                # nothing: the game's save takes it to the world by itself (user, 2026-12-03)
+  [switch]$Start,                               # A (Enter) pressed until the intro video draws, then every 3 s until the
+                                                # world loads (35,000 storage requests: dialogs such as "error loading" take
+                                                # another press), then nothing (user, 2026-12-03)
   [switch]$NoDred,                              # DRED off (it is on by default: a lost device names its work)
   [string]$StopWhen = '',                       # end the run once its log has this many lines matching (regex) ...
   [int]$StopCount = 1,                          # ... (scripts\stop-run-when.ps1)
@@ -45,7 +46,9 @@ Copy-Item -Force "$root\build\release\bin\americas_rt.map" "$keep.map" -ErrorAct
 $lines = @('@echo off', "title Project Americas: $safe", "cd /d `"$root`"")
 if ($Start) {
   # 03fe8796 is the intro video's pixel program: the press that starts the game has been taken.
-  $steps = @('A until draw 03fe8796')
+  # The menus stop near 20,000-30,000 requests while they wait for a press; the world's load
+  # takes them past 100,000 (run 1203-0635).
+  $steps = @('A until draw 03fe8796', 'A until storage 35000')
   foreach ($n in ($CaptureAtStorage | Sort-Object)) { $steps += "storage $n"; $steps += 'capture' }
   $lines += "set AMERICAS_SCRIPT=$($steps -join ';')"
 } elseif (-not $Menus) {

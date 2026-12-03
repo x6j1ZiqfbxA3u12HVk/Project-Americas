@@ -35,6 +35,7 @@ static_assert(shader::kNullMemoryView == kHeapSize - 1, "the null view is the he
 
 struct Window {
   uint64_t base = 0, size = 0;
+  bool part = false;  // a part of a title allocation (AMERICAS_WINDOW_PARTS), not all of it
   ComPtr<ID3D12Heap> heap;
   ComPtr<ID3D12Resource> buffer;
 };
@@ -677,7 +678,7 @@ struct GpuMemory {
         if (n != pool_window) mem::release_for_host_write(reinterpret_cast<const void*>(w.base), w.size);
         D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, w.size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                                D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        if (FAILED(device->OpenExistingHeapFromAddress(reinterpret_cast<void*>(w.base), IID_PPV_ARGS(&w.heap))) ||
+        if (FAILED(open_heap(w.base, w.size, !w.part, w.heap)) ||
             FAILED(device->CreatePlacedResource(w.heap.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&w.buffer)))) {
           w.heap.Reset();
           w.buffer.Reset();
@@ -723,23 +724,67 @@ struct GpuMemory {
     return size != 0;
   }
 
-  bool open(uint64_t address) {
+  // AMERICAS_WINDOW_PARTS=1 (prototype): a window over only the 64 MiB parts of a title
+  // allocation that hold what the GPU is given ([address, address + len)), opened with
+  // OpenExistingHeapFromAddress1 (ID3D12Device13), not the whole allocation: opening locks every
+  // page of what is opened into the PC's memory, also pages the title never touched (VMMap, run
+  // 1203-0402: the 2.15 GB and 1.14 GB allocations 100% locked, 3.3 GB of the 15.9 GB RAM;
+  // jaxe's inplace.rs measured the same). Pages outside the parts opened read as nothing.
+  static bool window_parts() {
+    static const bool on = [] {
+      char v[8] = {};
+      return GetEnvironmentVariableA("AMERICAS_WINDOW_PARTS", v, sizeof v) && v[0] == '1';
+    }();
+    return on;
+  }
+  static constexpr uint64_t kWindowPart = 64ull << 20;
+
+  // A heap over title memory [base, base + size): the whole allocation from its base, or with
+  // Device13 any committed part of one.
+  HRESULT open_heap(uint64_t base, uint64_t size, bool whole, ComPtr<ID3D12Heap>& out) {
+    if (whole) return device->OpenExistingHeapFromAddress(reinterpret_cast<void*>(base), IID_PPV_ARGS(&out));
+    ComPtr<ID3D12Device13> d13;
+    if (FAILED(device.As(&d13))) return E_NOINTERFACE;
+    return d13->OpenExistingHeapFromAddress1(reinterpret_cast<void*>(base), size, IID_PPV_ARGS(&out));
+  }
+
+  bool open(uint64_t address, uint64_t len = 1) {
+    if (!len) len = 1;
     for (size_t n = 1; n < windows.size(); ++n) {
-      if (n != pool_window && address - windows[n].base < windows[n].size) return true;
+      if (n != pool_window && address - windows[n].base < windows[n].size && address + len - windows[n].base <= windows[n].size) {
+        return true;
+      }
     }
     uint64_t base = 0, size = 0;
     if ((address >> kAddressBits) || !allocation(address, base, size)) return false;
+    bool whole = true;
+    if (window_parts() && size > kWindowPart) {
+      static std::atomic<int> no_parts{-1};  // whether the device opens parts: -1 not asked
+      if (no_parts.load() < 0) {
+        ComPtr<ID3D12Device13> d13;
+        no_parts = FAILED(device.As(&d13)) ? 1 : 0;
+        logf("gpu memory: windows by part (AMERICAS_WINDOW_PARTS): %s", no_parts ? "the device has no OpenExistingHeapFromAddress1: whole allocations" : "on");
+      }
+      if (!no_parts) {
+        const uint64_t lo = base + (address - base) / kWindowPart * kWindowPart;
+        const uint64_t hi = std::min(base + size, base + ((address + len - 1 - base) / kWindowPart + 1) * kWindowPart);
+        base = lo;
+        size = hi - lo;
+        whole = false;
+      }
+    }
     if (base % kPage || (base + size) >> kAddressBits || size > (uint64_t{0xFFFF} + 1) * kPage) return false;
     if (windows.size() + 1 >= next_view) return fail("no room for more windows");
     Window w;
     w.base = base;
     w.size = size;
+    w.part = !whole;
     // D3D12 opens only an allocation whose pages are all read-write: one read-only page (the
     // texture write watch leaves watched pages so) and it refuses the whole allocation (the
     // title's 2.1 GiB allocation, full of textures, was refused so). Watched ranges in it are
     // released first: reported written, their textures are uploaded again.
     mem::release_for_host_write(reinterpret_cast<const void*>(base), size);
-    if (FAILED(device->OpenExistingHeapFromAddress(reinterpret_cast<void*>(base), IID_PPV_ARGS(&w.heap)))) {
+    if (FAILED(open_heap(base, size, whole, w.heap))) {
       uint64_t committed = 0;
       MEMORY_BASIC_INFORMATION m;
       for (uint64_t p = base; p < base + size && VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof m) == sizeof m;
@@ -763,8 +808,8 @@ struct GpuMemory {
     const uint32_t n = add_window(std::move(w));
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
-      logf("gpu memory: window %u over the allocation at 0x%s (%s), at GPU 0x%s", n, hex(base).c_str(), format_bytes(size).c_str(),
-           hex(gpu_at).c_str());
+      logf("gpu memory: window %u over %s at 0x%s (%s), at GPU 0x%s", n, whole ? "the allocation" : "a part of the allocation", hex(base).c_str(),
+           format_bytes(size).c_str(), hex(gpu_at).c_str());
     }
     std::vector<uint32_t> entries(size / kPage);
     for (uint32_t k = 0; k < entries.size(); ++k) entries[k] = (n << 16) | k;
@@ -1026,7 +1071,7 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
   if (!m) return 0;
-  if (m->open(address)) {
+  if (m->open(address, size)) {
     for (size_t n = 1; n < m->windows.size(); ++n) {
       const Window& w = m->windows[n];
       if (n != m->pool_window && address - w.base < w.size && address + size - w.base <= w.size) {

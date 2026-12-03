@@ -273,6 +273,10 @@ constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load", "GPU write/ma
 
 struct Texture {
   uint64_t address = 0, size = 0;
+  // (census) The title's LOD clamp in the T# it was made for (MIN_LOD, 4.8 fixed point, as
+  // levels) and the bytes of our copy's levels below it, which no sample reaches.
+  uint32_t clamp_level = 0;
+  uint64_t below_clamp = 0;
   D3D12_RESOURCE_DESC desc{};
   TextureLayout layout;
   ComPtr<ID3D12Resource> resource;
@@ -2717,6 +2721,17 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   }
   t.resource->SetName(widen("texture " + std::to_string(width) + "x" + std::to_string(height) + " from 0x" + hex(address)).c_str());
   count_host_memory(HostMemoryKind::Texture, t.resource.Get());
+  t.clamp_level = std::min<uint32_t>(((words[1] >> 8) & 0xFFF) >> 8, mips - 1);  // whole levels under MIN_LOD
+  if (t.clamp_level) {
+    D3D12_RESOURCE_DESC kept_desc = hd;
+    kept_desc.Width = std::max<UINT64>(1, hd.Width >> t.clamp_level);
+    kept_desc.Height = std::max<UINT>(1, hd.Height >> t.clamp_level);
+    if (volume) kept_desc.DepthOrArraySize = static_cast<UINT16>(std::max(1, hd.DepthOrArraySize >> t.clamp_level));
+    kept_desc.MipLevels = static_cast<UINT16>(mips - t.clamp_level);
+    const uint64_t all = b->device->GetResourceAllocationInfo(0, 1, &hd).SizeInBytes;
+    const uint64_t kept = b->device->GetResourceAllocationInfo(0, 1, &kept_desc).SizeInBytes;
+    if (all != UINT64_MAX && kept != UINT64_MAX && all > kept) t.below_clamp = all - kept;
+  }
   D3D12_CPU_DESCRIPTOR_HANDLE slot{};
   const uint32_t index = allocate_view_slot(&slot);
   if (!index) return;
@@ -3077,6 +3092,12 @@ std::string host_memory_counts() {
            " (for the budget " + std::to_string(bindings().budget_drops) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times); ";
+    uint64_t clamped = 0, below = 0;
+    for (const Texture& t : bindings().textures) {
+      clamped += t.clamp_level != 0;
+      below += t.below_clamp;
+    }
+    text += "textures with a LOD clamp " + std::to_string(clamped) + " (" + format_bytes(below) + " in levels under it); ";
   }
   // What is alive now (resources not yet destroyed), then running totals of what was ever made.
   text += "alive: ";
