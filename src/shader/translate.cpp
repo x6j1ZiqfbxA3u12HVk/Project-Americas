@@ -109,6 +109,31 @@ std::string fill(const std::string& t, const std::string& a, const std::string& 
 enum : uint8_t { kNum = 1, kMask = 2 };     // what an SGPR may hold; 0: zero or all ones, either
 using MaskKinds = std::array<uint8_t, 128>;
 
+// ---- whole-wave sections (TranslateInput::whole_wave_plain) ----
+//
+// Between `s_or_saveexec -1` and the restore of the mask it saved, every console lane runs,
+// the inactive ones included: that is how the console compiler expands a wave reduction (a
+// v_cndmask puts the operation's identity into the lanes the saved mask leaves out, DPP and
+// v_permlanex16 steps combine lanes, v_readlane takes the result). With lanes as threads a lane
+// that is not running cannot run that code, so whole_wave_reads follows each section on the
+// console's lanes with symbolic values (the method of the reference jaxe, emit/wave.rs; our
+// own code), and a v_readlane of what turns out to be one operation over a set of lanes becomes
+// the HLSL wave operation over the running lanes: those the saved mask leaves out give the
+// identity, as on the console. A step it does not follow leaves the values it writes unknown,
+// and their lane reads are translated as they are.
+enum WaveOp : uint8_t { kWaveNone, kWaveAddU, kWaveAddF, kWaveMinU, kWaveMaxU, kWaveMinI, kWaveMaxI, kWaveMinF, kWaveMaxF, kWaveOr, kWaveAnd, kWaveXor };
+struct WholeWaveRead {
+  uint32_t cap_pc = 0;     // the v_cndmask that put the identity in (its mask is read there)
+  uint32_t src = 0;        // the VGPR whose lanes are combined
+  uint32_t ident = 0;      // the operation's identity, in the lanes the mask leaves out
+  uint8_t op = kWaveNone;
+  uint64_t lanes = 0;      // the console lanes combined
+};
+struct WholeWave {
+  std::map<uint32_t, WholeWaveRead> reads;  // by the v_readlane's pc
+  std::set<uint32_t> caps;                  // the v_cndmasks those read from
+};
+
 // ---- the emitter's state for one instruction ----
 
 struct Ctx {
@@ -161,6 +186,10 @@ struct Ctx {
   bool lane = false;
   MaskKinds mt{};
   bool mask_op = false;
+  // Whole-wave sections' lane reads (above), and the lane condition of each capture's mask as
+  // its v_cndmask read it.
+  WholeWave wwm;
+  std::map<uint32_t, std::string> wwm_masks;
   // A pixel shader with lanes as threads, in the straight-line code from its start: the SGPRs
   // that hold the entry mask (EXEC as the program starts, and copies of it). s_wqm of it is every
   // lane the host runs: the console's s_wqm turns on the helper lanes of the quads that have a
@@ -5104,6 +5133,271 @@ bool link_to_mesh(TranslateInput& ps, const std::vector<StageOutput>& mesh_outpu
   return true;
 }
 
+// ---- whole-wave sections: the lane-by-lane pass (WholeWave above) ----
+namespace {
+
+WaveOp wave_op_of(std::string_view n) {
+  if (n == "v_add_nc_u32" || n == "v_add_u32") return kWaveAddU;
+  if (n == "v_add_f32") return kWaveAddF;
+  if (n == "v_min_u32") return kWaveMinU;
+  if (n == "v_max_u32") return kWaveMaxU;
+  if (n == "v_min_i32") return kWaveMinI;
+  if (n == "v_max_i32") return kWaveMaxI;
+  if (n == "v_min_f32") return kWaveMinF;
+  if (n == "v_max_f32") return kWaveMaxF;
+  if (n == "v_or_b32") return kWaveOr;
+  if (n == "v_and_b32") return kWaveAnd;
+  if (n == "v_xor_b32") return kWaveXor;
+  return kWaveNone;
+}
+// Whether `k` leaves the other operand of `op` unchanged.
+bool wave_identity(uint8_t op, uint32_t k) {
+  switch (op) {
+    case kWaveAddU: case kWaveOr: case kWaveXor: case kWaveMaxU: return k == 0;
+    case kWaveAddF: return k == 0 || k == 0x80000000u;
+    case kWaveMinU: case kWaveAnd: return k == 0xFFFFFFFFu;
+    case kWaveMinI: return k == 0x7FFFFFFFu;
+    case kWaveMaxI: return k == 0x80000000u;
+    case kWaveMinF: return k == 0x7F800000u;
+    case kWaveMaxF: return k == 0xFF800000u;
+    default: return false;
+  }
+}
+// Counting a lane twice changes the result.
+bool wave_counts(uint8_t op) { return op == kWaveAddU || op == kWaveAddF || op == kWaveXor; }
+
+// A console lane's value inside a section: unknown, a constant, or `op` over `lanes` of the
+// capture's masked value (kWaveNone: one lane's).
+struct WaveSym {
+  uint8_t kind = 0;  // 0 unknown, 1 constant, 2 combined lanes
+  uint8_t op = kWaveNone;
+  int cap = -1;
+  uint32_t k = 0;
+  uint64_t lanes = 0;
+};
+WaveSym wave_combine(uint8_t op, const WaveSym& a, const WaveSym& b) {
+  if (a.kind == 1 && wave_identity(op, a.k)) return b;
+  if (b.kind == 1 && wave_identity(op, b.k)) return a;
+  if (a.kind == 2 && b.kind == 2 && a.cap == b.cap && (a.op == kWaveNone || a.op == op) && (b.op == kWaveNone || b.op == op) &&
+      !(wave_counts(op) && (a.lanes & b.lanes))) {
+    WaveSym r = a;
+    r.op = op;
+    r.lanes = a.lanes | b.lanes;
+    return r;
+  }
+  return {};
+}
+// An operand field's constant (inline or literal).
+bool wave_constant(const rd::Instruction& i, uint32_t f, uint32_t& k) {
+  static const uint32_t floats[] = {0x3F000000u, 0xBF000000u, 0x3F800000u, 0xBF800000u, 0x40000000u, 0xC0000000u, 0x40800000u, 0xC0800000u};
+  if (f >= 128 && f <= 192) k = f - 128;
+  else if (f >= 193 && f <= 208) k = 0u - (f - 192);
+  else if (f >= 240 && f <= 247) k = floats[f - 240];
+  else if (f == 255) k = i.literal();
+  else return false;
+  return true;
+}
+// A DPP read's source lane for lane `l`: false for a control not followed; `valid` false where
+// the lane reads from outside its row, `written` false where the row and bank masks keep it.
+bool wave_dpp_lane(const rd::Instruction& i, uint32_t l, uint32_t& j, bool& valid, bool& written) {
+  valid = written = true;
+  if (i.form == rd::Form::Dpp8) {
+    const uint32_t sels = (i.words[1] >> 8) & 0xFFFFFF;
+    j = (l & ~7u) | ((sels >> ((l & 7u) * 3u)) & 7u);
+    return true;
+  }
+  const uint32_t ctrl = i.field(Field::DPP_CTRL), n = ctrl & 15, r = l & 15;
+  if (ctrl < 0x100) j = (l & ~3u) | ((ctrl >> ((l & 3u) * 2u)) & 3u);
+  else if (ctrl > 0x100 && ctrl <= 0x10F) j = l + n, valid = r + n < 16;
+  else if (ctrl > 0x110 && ctrl <= 0x11F) j = l - n, valid = r >= n;
+  else if (ctrl > 0x120 && ctrl <= 0x12F) j = (l & ~15u) | ((l - n) & 15u);
+  else if (ctrl == 0x140) j = (l & ~15u) | (15u - r);
+  else if (ctrl == 0x141) j = (l & ~7u) | (7u - (l & 7u));
+  else if (ctrl >= 0x150 && ctrl <= 0x15F) j = (l & ~15u) | n;
+  else if (ctrl >= 0x160 && ctrl <= 0x16F) j = (l & ~15u) | (r ^ n);
+  else return false;
+  written = ((i.field(Field::ROW_MASK) >> (l >> 4)) & 1u) && ((i.field(Field::BANK_MASK) >> ((l >> 2) & 3u)) & 1u);
+  return true;
+}
+
+WholeWave whole_wave_reads(std::span<const uint32_t> code, const rd::ProgramScan& scan, const std::set<uint32_t>& starts, bool wave64) {
+  WholeWave out;
+  const uint32_t n = wave64 ? 64 : 32;
+  struct Cap {
+    uint32_t pc, src, mask, ident;
+    bool alive;
+  };
+  std::vector<Cap> caps;
+  std::map<uint32_t, std::vector<WaveSym>> v;  // VGPRs written in the section, by console lane
+  bool inside = false;
+  uint32_t saved = 0;
+  const auto reset = [&] {
+    v.clear();
+    caps.clear();
+    inside = false;
+  };
+  const auto sym = [&](uint32_t reg, uint32_t lane) -> WaveSym {
+    const auto it = v.find(reg);
+    return it == v.end() ? WaveSym{} : it->second[lane];
+  };
+  // An operand field (9 bits) at a lane: a VGPR's symbol or a constant.
+  const auto operand = [&](const rd::Instruction& i, uint32_t f, uint32_t lane) -> WaveSym {
+    if (f >= 256) return sym(f - 256, lane);
+    WaveSym s;
+    if (wave_constant(i, f, s.k)) s.kind = 1;
+    return s;
+  };
+  const auto vgpr_written = [&](uint32_t d, uint32_t count) {
+    for (uint32_t r = d; r < d + count; ++r) v.erase(r);
+    for (Cap& c : caps) {
+      if (c.src >= d && c.src < d + count) c.alive = false;
+    }
+  };
+  std::vector<std::pair<uint32_t, uint32_t>> written;
+  for (const uint32_t at : scan.starts) {
+    if (starts.count(at)) reset();
+    rd::Instruction i;
+    if (rd::decode(code, at, i) != rd::DecodeStatus::Ok || !i.info) {
+      reset();
+      continue;
+    }
+    const std::string_view name = i.info->name;
+    if (i.info->flags & (rd::kBranch | rd::kTerminator)) {
+      reset();
+      continue;
+    }
+    sgpr_writes(i, wave64, written);
+    const auto writes_sgpr = [&](uint32_t r) {
+      for (const auto& [first, count] : written) {
+        if (r >= first && r < first + count) return true;
+      }
+      return false;
+    };
+    for (Cap& c : caps) {
+      if (writes_sgpr(c.mask) || (wave64 && writes_sgpr(c.mask + 1))) c.alive = false;
+    }
+    if ((name == "s_or_saveexec_b32" || name == "s_or_saveexec_b64") && i.field(Field::SSRC0) == 193) {
+      inside = true;
+      saved = i.field(Field::SDST);
+      continue;
+    }
+    if (inside && (name == "s_mov_b32" || name == "s_mov_b64") && i.field(Field::SDST) == 126 && i.field(Field::SSRC0) == saved) {
+      inside = false;  // the lanes' values stay readable after it
+      continue;
+    }
+    if (name == "v_readlane_b32") {
+      uint32_t lane = 0;
+      const uint32_t s0 = i.field(Field::SRC0);
+      if (s0 >= 256 && wave_constant(i, i.field(Field::SRC1), lane)) {
+        const WaveSym s = sym(s0 - 256, lane & (n - 1));
+        if (s.kind == 2 && s.op != kWaveNone && caps[s.cap].alive && wave_identity(s.op, caps[s.cap].ident)) {
+          out.reads[at] = {caps[s.cap].pc, caps[s.cap].src, caps[s.cap].ident, s.op, s.lanes};
+          out.caps.insert(caps[s.cap].pc);
+        }
+      }
+      continue;
+    }
+    if (name.substr(0, 2) != "v_") {
+      if (name.substr(0, 2) != "s_") {  // memory, exports: whatever they write is unknown
+        v.clear();
+        for (Cap& c : caps) c.alive = false;
+      }
+      continue;
+    }
+    if (name.substr(0, 5) == "v_cmp" || name == "v_readfirstlane_b32") continue;  // they write SGPRs
+    const uint32_t d = i.field(Field::VDST);
+    const bool vop3 = i.encoding == rd::Encoding::Vop3;
+    const bool modifiers = vop3 && (i.field(Field::ABS) || i.field(Field::NEG) || i.field(Field::OMOD) || i.field(Field::CLAMP) || i.field(Field::OP_SEL));
+    std::vector<WaveSym> result;
+    if (inside && !modifiers && i.form != rd::Form::Sdwa) {
+      const WaveOp op = wave_op_of(name);
+      if (name == "v_cndmask_b32" && vop3 && i.form == rd::Form::Plain && i.field(Field::SRC2) == saved && i.field(Field::SRC1) >= 256) {
+        uint32_t ident = 0;
+        if (wave_constant(i, i.field(Field::SRC0), ident)) {
+          caps.push_back({at, i.field(Field::SRC1) - 256, saved, ident, true});
+          result.resize(n);
+          for (uint32_t l = 0; l < n; ++l) result[l] = {2, kWaveNone, static_cast<int>(caps.size() - 1), 0, uint64_t{1} << l};
+        }
+      } else if ((op != kWaveNone || name == "v_mov_b32") && (!vop3 || i.form == rd::Form::Plain)) {
+        const bool mov = name == "v_mov_b32";
+        const bool dpp = i.form == rd::Form::Dpp8 || i.form == rd::Form::Dpp16;
+        const bool bound = i.form == rd::Form::Dpp16 && i.field(Field::BOUND_CTRL);
+        result.resize(n);
+        bool followed = true;
+        for (uint32_t l = 0; l < n && followed; ++l) {
+          WaveSym a;
+          uint32_t j = l;
+          bool valid = true, keep = false;
+          if (dpp) {
+            bool w = true;
+            followed = wave_dpp_lane(i, l, j, valid, w);
+            keep = !w || (!valid && !bound);
+            a = valid ? sym(i.field(Field::VSRC0), j & (n - 1)) : WaveSym{1, kWaveNone, -1, 0, 0};
+          } else {
+            a = operand(i, i.field(Field::SRC0), l);
+          }
+          if (keep) {
+            result[l] = sym(d, l);
+            continue;
+          }
+          if (mov) {
+            result[l] = a;
+            continue;
+          }
+          const WaveSym b = vop3 ? operand(i, i.field(Field::SRC1), l) : sym(i.field(Field::VSRC1), l);
+          result[l] = wave_combine(op, a, b);
+        }
+        if (!followed) result.clear();
+      } else if ((name == "v_permlanex16_b32" || name == "v_permlane16_b32") && i.field(Field::SRC0) >= 256) {
+        uint32_t s1 = 0, s2 = 0;
+        if (wave_constant(i, i.field(Field::SRC1), s1) && wave_constant(i, i.field(Field::SRC2), s2)) {
+          const bool cross = name == "v_permlanex16_b32";
+          result.resize(n);
+          for (uint32_t l = 0; l < n; ++l) {
+            const uint32_t r = l & 15u, k = r < 8 ? (s1 >> (r * 4u)) & 15u : (s2 >> ((r - 8u) * 4u)) & 15u;
+            const uint32_t j = (cross ? ((l & ~15u) ^ 16u) : (l & ~15u)) | k;
+            result[l] = sym(i.field(Field::SRC0) - 256, j & (n - 1));
+          }
+        }
+      }
+    }
+    // Any other VGPR write: unknown (64-bit and packed results may write the next ones too).
+    vgpr_written(d, result.empty() ? 4 : 1);
+    if (!result.empty()) v[d] = std::move(result);
+  }
+  return out;
+}
+
+// A whole-wave section's lane read as the HLSL wave operation (WholeWave above): over the
+// running lanes, those the capture's mask leaves out (and those outside the lanes combined)
+// giving the identity.
+std::string whole_wave_line(Ctx& c, const WholeWaveRead& r, const std::string& mask) {
+  c.touch_v(r.src);
+  const uint64_t all = c.wave64 ? ~uint64_t{0} : 0xFFFFFFFFull;
+  std::string cond = mask;
+  if (r.lanes != all) {
+    cond = "and(" + cond + ", am_lane_bit(" + hex32(static_cast<uint32_t>(r.lanes)) + ", " + hex32(static_cast<uint32_t>(r.lanes >> 32)) + "))";
+  }
+  const std::string x = "select(" + cond + ", v[" + num(r.src) + "], " + hex32(r.ident) + ")";
+  std::string e;
+  switch (r.op) {
+    case kWaveAddU: e = "WaveActiveSum(" + x + ")"; break;
+    case kWaveAddF: e = "asuint(WaveActiveSum(asfloat(" + x + ")))"; break;
+    case kWaveMinU: e = "WaveActiveMin(" + x + ")"; break;
+    case kWaveMaxU: e = "WaveActiveMax(" + x + ")"; break;
+    case kWaveMinI: e = "asuint(WaveActiveMin(asint(" + x + ")))"; break;
+    case kWaveMaxI: e = "asuint(WaveActiveMax(asint(" + x + ")))"; break;
+    case kWaveMinF: e = "asuint(WaveActiveMin(asfloat(" + x + ")))"; break;
+    case kWaveMaxF: e = "asuint(WaveActiveMax(asfloat(" + x + ")))"; break;
+    case kWaveOr: e = "WaveActiveBitOr(" + x + ")"; break;
+    case kWaveAnd: e = "WaveActiveBitAnd(" + x + ")"; break;
+    default: e = "WaveActiveBitXor(" + x + ")"; break;
+  }
+  return c.sdst(c.f(Field::VDST)) + " = " + e + ";";
+}
+
+}  // namespace
+
 Translation translate(const TranslateInput& in, Binding binding) {
   Translation tr;
   tr.wave_size = in.wave32 ? 32 : 64;
@@ -5180,6 +5474,9 @@ Translation translate(const TranslateInput& in, Binding binding) {
     c.lane = mask_kinds(in.code, scan, starts, c.wave64, in.stage == HwStage::Vs, kinds, kinds_at);
   }
   tr.lanes = c.lane;
+  // Whole-wave sections' lane reads (WholeWave): with lanes as threads only (otherwise every
+  // host lane runs and the steps work as written).
+  if (c.lane && !in.whole_wave_plain) c.wwm = whole_wave_reads(in.code, scan, starts, c.wave64);
   // A V# typed loads read gets its parameters where it is written only when that is less work
   // than at its loads: written no more often than it is loaded (3db4: s12 written 7 times,
   // loaded 3,280). A program that reuses the V#'s registers for other values writes them far
@@ -5302,6 +5599,8 @@ Translation translate(const TranslateInput& in, Binding binding) {
     c.dpp = false;
     c.mt = kinds;
     c.mask_op = c.lane && insn.info && mask_step(insn, c.wave64, kinds).mask_op;
+    // A whole-wave section's capture: its mask's lane condition as the v_cndmask reads it.
+    if (c.wwm.caps.count(at)) c.wwm_masks[at] = c.lane_bit(insn.field(Field::SRC2));
     const std::string name = insn.info->name;
     const uint16_t flags = insn.info->flags;
     bool ok = true;
@@ -5378,6 +5677,8 @@ Translation translate(const TranslateInput& in, Binding binding) {
           blk.wave_cond = wave_cond;
         }
       }
+    } else if (const auto w = c.wwm.reads.find(at); w != c.wwm.reads.end() && c.wwm_masks.count(w->second.cap_pc)) {
+      c.line(whole_wave_line(c, w->second, c.wwm_masks[w->second.cap_pc]));  // a wave reduction's result
     } else {
       const auto it = ops.find(name);
       if (it == ops.end()) ok = c.fail(name);

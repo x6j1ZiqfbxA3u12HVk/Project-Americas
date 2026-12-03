@@ -119,6 +119,15 @@ struct TranslateInput {
   // use it; a refresh keeps DXIL made from this form, and only programs listed in
   // current-form.txt (the deferred lights' that wrote NaNs) take today's form.
   bool legacy_mul_plain_zero = false;
+  // The form from before 2026-12-03 for whole-wave sections (`s_or_saveexec -1` ... the saved
+  // mask back: the compiler's wave reductions, an identity in the inactive lanes, DPP and
+  // permlane steps, then v_readlane): each step translated as it is, so with lanes as threads
+  // the lanes that are not running give 0 to the DPP reads and the lane read may name one of
+  // them (the light PS 630380d5's light range: lanes past every light read light indices from
+  // nowhere, run 1203-0957). Today's form follows each section lane by lane (whole_wave_reads)
+  // and a lane read of a reduction becomes the HLSL wave operation over the running lanes. A
+  // refresh keeps DXIL made from this form; programs listed in current-form.txt take today's.
+  bool whole_wave_plain = false;
   // Prototype (user, 2026-12-02: measured in the lab first, no recompile of the cache): with
   // lanes as threads, branches on lane masks take the wave's test as the console does (so every
   // thread of a wave takes one path, and a scalar's value is the same in all of them), and scalar

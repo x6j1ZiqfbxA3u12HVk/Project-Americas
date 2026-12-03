@@ -833,7 +833,8 @@ std::set<std::string> current_form(const fs::path& out_dir) {
 // (TranslateInput::entry_wqm_quad_reads): kept, so a change of form compiles nothing again
 // (only the programs current-form.txt lists take today's form). `ours`: our own compiler's form.
 // The older forms: a pixel program's quad-read entry masks (entry_wqm_quad_reads), the legacy
-// multiply's plain zero test (legacy_mul_plain_zero, every stage), and both together.
+// multiply's plain zero test (legacy_mul_plain_zero, every stage), whole-wave sections step by
+// step (whole_wave_plain, every stage), and each combination of them.
 bool older_form_matches(shader::TranslateInput in, const std::string& was, bool ours) {
   if (was.empty()) return false;
   in.goto_form = ours;
@@ -841,12 +842,15 @@ bool older_form_matches(shader::TranslateInput in, const std::string& was, bool 
   for (const bool wqm : {false, true}) {
     if (wqm && in.stage != shader::HwStage::Ps) continue;
     for (const bool legacy : {false, true}) {
-      if (!wqm && !legacy) continue;  // today's form: not an older one
-      shader::TranslateInput older = in;
-      older.entry_wqm_quad_reads = wqm;
-      older.legacy_mul_plain_zero = legacy;
-      const shader::Translation t = shader::translate(older, shader::Binding::Runtime);
-      if (t.ok && same_source(was, source_key(t))) return true;
+      for (const bool wave : {false, true}) {
+        if (!wqm && !legacy && !wave) continue;  // today's form: not an older one
+        shader::TranslateInput older = in;
+        older.entry_wqm_quad_reads = wqm;
+        older.legacy_mul_plain_zero = legacy;
+        older.whole_wave_plain = wave;
+        const shader::Translation t = shader::translate(older, shader::Binding::Runtime);
+        if (t.ok && same_source(was, source_key(t))) return true;
+      }
     }
   }
   return false;
