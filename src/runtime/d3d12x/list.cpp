@@ -4011,7 +4011,7 @@ struct CpuTiming {
   // After the commands' slots: host list closes, then (the lab's replays) list resets, list
   // closes as a whole, submissions; in each submission: the title's copies and value writes on
   // the host, the upkeep, the host queue's ExecuteCommandLists.
-  static constexpr size_t kExtra = 10;  // and the upkeep's page table, live hashes, end_upkeep
+  static constexpr size_t kExtra = 16;  // and the upkeep's page table, live hashes, end_upkeep (and its phases)
   std::atomic<uint64_t> ticks[kMaxSlots + kExtra] = {}, calls[kMaxSlots + kExtra] = {};
   std::atomic<uint64_t> since{0};
 };
@@ -5955,7 +5955,9 @@ void cpu_timing_report(bool now) {
     const size_t slot = top[k].second;
     static const char* const extra[CpuTiming::kExtra] = {"(host list closes)", "(lab: list resets)", "(lab: list closes)", "(lab: submissions)",
                                                             "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)",
-                                                            "(upkeep: page table)", "(upkeep: live hashes)", "(upkeep: end_upkeep)"};
+                                                            "(upkeep: page table)", "(upkeep: live hashes)", "(upkeep: end_upkeep)",
+                                                            "(end_upkeep: reclaim)", "(end_upkeep: title writes)", "(end_upkeep: misses)",
+                                                            "(end_upkeep: live check)", "(end_upkeep: uploads)", "(end_upkeep: table)"};
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];
     std::snprintf(part, sizeof part, "%s%s %.1f ms / %llu (%.1f us)", line.empty() ? "" : "; ", name ? name : "?", top[k].first,
@@ -5969,6 +5971,7 @@ uint64_t cpu_timing_start() { return cpu_timing_on() ? cpu_ticks() : 0; }
 void cpu_timing_stop(size_t part, uint64_t started) {
   if (started) cpu_timing_add(kMaxSlots + 7 + part, cpu_ticks() - started);
 }
+void cpu_timing_span(size_t part, uint64_t ticks) { cpu_timing_add(kMaxSlots + 7 + part, ticks); }
 void lab_timing_report() {
   timing_frame(true);
   if (cpu_timing_on()) cpu_timing_report(true);

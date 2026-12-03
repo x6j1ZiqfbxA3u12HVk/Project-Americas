@@ -2,6 +2,10 @@
 
 namespace am::rt::d3d12x {
 
+uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING
+void cpu_timing_stop(size_t part, uint64_t started);  // part 0 page table, 1 live hashes, 2 end_upkeep
+void cpu_timing_span(size_t part, uint64_t ticks);    // 3-8: end_upkeep's reclaim ... table
+
 namespace binding {
 
 // RDNA 2's sampler descriptor to D3D12's.
@@ -394,17 +398,18 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   }
   if (!u) return nullptr;
   const bool traced = frame_traced();
+  const bool timed = cpu_timing_start() != 0;  // AMERICAS_CPU_TIMING: the phases below
   LARGE_INTEGER t[8] = {};
-  if (traced) QueryPerformanceCounter(&t[0]);
+  if (traced || timed) QueryPerformanceCounter(&t[0]);
   reclaim();
-  if (traced) QueryPerformanceCounter(&t[1]);
+  if (traced || timed) QueryPerformanceCounter(&t[1]);
   apply_title_writes();
-  if (traced) QueryPerformanceCounter(&t[2]);
+  if (traced || timed) QueryPerformanceCounter(&t[2]);
   const size_t textures_before = textures.size();
   take_misses();  // textures they add are uploaded below, and in the table
-  if (traced) QueryPerformanceCounter(&t[3]);
+  if (traced || timed) QueryPerformanceCounter(&t[3]);
   check_live();
-  if (traced) QueryPerformanceCounter(&t[4]);
+  if (traced || timed) QueryPerformanceCounter(&t[4]);
   recording = list;
   // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
   // kUploadBudget the remaining textures stay dirty for a later submission. Unbounded, it
@@ -546,7 +551,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     const uint64_t bytes = shared->GetDesc().Width;
     retired.push_back({kPending, recording, std::move(shared), bytes});
   }
-  if (traced) QueryPerformanceCounter(&t[5]);
+  if (traced || timed) QueryPerformanceCounter(&t[5]);
   if (deferred) {
     ++uploads_deferred;
     static std::atomic<int> told{0};
@@ -555,8 +560,11 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     }
   }
   flush(list);  // the table after the textures it views, or the misses' readback
+  if (traced || timed) QueryPerformanceCounter(&t[6]);
+  if (timed) {
+    for (int k = 0; k < 6; ++k) cpu_timing_span(3 + k, static_cast<uint64_t>(t[k + 1].QuadPart - t[k].QuadPart));
+  }
   if (traced) {
-    QueryPerformanceCounter(&t[6]);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     const auto ms = [&](int a, int b) { return 1000.0 * static_cast<double>(t[b].QuadPart - t[a].QuadPart) / static_cast<double>(f.QuadPart); };
@@ -721,9 +729,6 @@ void flush_bindings(ID3D12GraphicsCommandList* list) {
   std::lock_guard g(bindings().lock);
   if (Bindings* b = ready()) b->flush(list);
 }
-
-uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING
-void cpu_timing_stop(size_t part, uint64_t started);  // part 0 page table, 1 live hashes, 2 end_upkeep
 
 ID3D12CommandList* upkeep_for_submission() {
   ID3D12GraphicsCommandList* list = nullptr;
