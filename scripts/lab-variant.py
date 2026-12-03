@@ -26,6 +26,7 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
   returnat <n>          compute: every thread returns before main's n-th top-level memory access
                         (0: at once; `loop`: before its first loop); bisects which access faults (live runs too)
   pagecache             prototype: each thread keeps its last page-table entry (exact results)
+  scache                prototype: scalar loads keep the last page-table entry (per wave; exact results)
   winprobe              which windows its loads read: debug slot 1 + window (vector loads),
                         2048 + window (scalar loads); lab `debug` (AMERICAS_DEBUG_BUFFER=1)
   bvhmiss               the ray test answers "no hit" (the old stand-in): A/B of ray tracing on a frame
@@ -360,6 +361,37 @@ def main():
         end = src.index("\n}\n", at) + 3
         src = src[:end] + fast + src[end:]
         print("typed loads: 32-bit formats taken as they are")
+    elif how == "scache":
+        # A prototype (exact results): scalar loads keep the last page-table entry they read (the
+        # address is the wave's, so the cache is too) and read the table again only for another
+        # 64 KiB page. The page table does not change during a submission.
+        helpers = (
+            "static uint am_sc_page = 0xFFFFFFFFu, am_sc_e = 0u;\n"
+            "uint am_sentry(uint64_t a) {\n"
+            "  uint pg = (a >> 40) != 0 ? 0xFFFFFFu : uint(a >> 16);\n"
+            "  [branch] if (pg != am_sc_page) { ByteAddressBuffer t = ResourceDescriptorHeap[0]; am_sc_e = t.Load(pg * 4u); am_sc_page = pg; }\n"
+            "  return am_sc_e;\n}\n")
+        n = 0
+        for suf in ("", "2", "4"):
+            old = "uint%s am_sload%s(uint64_t a) {\n  uint e = am_entry(a);" % (suf, suf)
+            if old not in src:
+                sys.exit("no am_sload" + suf)
+            src = src.replace(old, "uint%s am_sload%s(uint64_t a) {\n  uint e = am_sentry(a);" % (suf, suf), 1)
+            n += 1
+        src = src.replace("uint am_sload(uint64_t a) {\n  uint e = am_sentry(a);", helpers + "uint am_sload(uint64_t a) {\n  uint e = am_sentry(a);", 1)
+        print("scalar loads through the cached entry: %d sites" % src.count("am_sload"))
+    elif how == "fmtconst":
+        # Timing (exact only for a program whose typed accesses all use format <f>, as fmtprobe
+        # shows): the format table's lookup (a static array indexed by a value, which compilers
+        # copy into each thread's scratch memory) made a constant: what the table costs.
+        f = int(args[0]) if args else 22
+        table = re.search(r"static const uint am_formats\[\d+\] = \{([^}]*)\};", src)
+        info = table.group(1).split(",")[f].strip()
+        old = "uint am_fmt_info(uint f) { return f < 78u ? am_formats[f] : 0u; }"
+        if src.count(old) != 1:
+            sys.exit("am_fmt_info is not in the expected form")
+        src = src.replace(old, "uint am_fmt_info(uint f) { return %s; }" % info)
+        print("format table lookups made the constant", info, "(format %d)" % f)
     elif how == "fmtprobe":
         # Which buffer formats a program's typed loads and stores use (AMERICAS_DEBUG_BUFFER): debug
         # slot 128 + the V#'s format (bits 12-18 of word 3) counts them, its second dword the last
