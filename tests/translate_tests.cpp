@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <random>
 #include <cstdio>
@@ -1576,24 +1577,72 @@ TEST_CASE(translate_narrow_global_memory) {
   CHECK(stored);
 }
 
-// The ray-tracing stand-in: the hardware's answer for a miss, all four dwords -1, for box and triangle nodes.
-TEST_CASE(translate_bvh_intersect_stand_in) {
-  const Result r = run({
-      0x7E020285,              // v_mov_b32_e32 v1, 5                            (a box node)
-      0xF1989F01, 0x00000C01,  // image_bvh_intersect_ray v[12:15], v[1:11], s[0:3]
-      0xBF8C3F70,              // s_waitcnt vmcnt(0)
-      0x7E020280,              // v_mov_b32_e32 v1, 0                            (a triangle node)
-      0xF19C9F01, 0x00001001,  // image_bvh64_intersect_ray v[16:19], v[1:12], s[0:3]
-      0xBF8C3F70,              // s_waitcnt vmcnt(0)
-      0xBF810000,              // s_endpgm
-  });
+// The ray-tracing node test (kBvhHelpers) on hand-made nodes, as the console SDK's "Raytracing
+// hardware design" page lays them out. A ray from the origin along +z against an f32 box node
+// (children 0x111 at z 10-11, 0x222 at z 2-3, 0x333 off to the side, none): sorted, 0x222 then
+// 0x111. A ray from (0.25, 0.25, 0) against triangle 0 of a triangle node ({V0,V1,V2} at z 5,
+// clockwise from the origin): t = 5 / 1, I = V0's weight 0.5, J = V2's 0.25 (return mode 1, the
+// remap byte 0x8). The same ray against triangle 1 ({V1,V3,V2}, V3 far off) with the 64-bit
+// form: a miss, +infinity / 1.
+TEST_CASE(translate_bvh_intersect) {
+  const uint64_t base = 0x500000000ull;
+  std::vector<uint32_t> memory(128, 0);
+  const auto put = [&](uint32_t byte, std::initializer_list<float> xs) {
+    for (float x : xs) {
+      std::memcpy(&memory[byte / 4], &x, 4);
+      byte += 4;
+    }
+  };
+  // Node 1 (byte 64): the box node.
+  memory[16] = 0x111;
+  memory[17] = 0x222;
+  memory[18] = 0x333;
+  memory[19] = 0xFFFFFFFFu;
+  put(64 + 16, {-1, -1, 10, 1, 1, 11});
+  put(64 + 40, {-1, -1, 2, 1, 1, 3});
+  put(64 + 64, {5, 5, 0, 6, 6, 1});
+  // Node 4 (byte 256): the triangle node.
+  put(256, {0, 0, 5, 0, 1, 5, 1, 0, 5, 100, 100, 5, 0, 0, 0});
+  memory[256 / 4 + 15] = 0x8;
+  const std::vector<uint32_t> tsharp = {static_cast<uint32_t>(base >> 8), 0x80000000u, 15, 0x81000000u};
+  std::vector<uint32_t> code;
+  const auto mov = [&](uint32_t reg, float x) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, 4);
+    code.push_back(0x7E000200u | (reg << 17) | 0xFFu);  // v_mov_b32 v<reg>, literal
+    code.push_back(bits);
+  };
+  const auto movu = [&](uint32_t reg, uint32_t bits) {
+    code.push_back(0x7E000200u | (reg << 17) | 0xFFu);
+    code.push_back(bits);
+  };
+  const float inf = std::numeric_limits<float>::infinity();
+  movu(1, (1 << 3) | 5);  // node 1, an f32 box
+  mov(2, 100);
+  mov(3, 0), mov(4, 0), mov(5, 0);
+  mov(6, 0), mov(7, 0), mov(8, 1);
+  mov(9, inf), mov(10, inf), mov(11, 1);
+  code.insert(code.end(), {0xF1989F01u, 0x00000C01u});  // image_bvh_intersect_ray v[12:15], v[1:11], s[0:3]
+  movu(1, 4 << 3);  // node 4, triangle 0
+  mov(3, 0.25f), mov(4, 0.25f);
+  code.insert(code.end(), {0xF1989F01u, 0x00002801u});  // image_bvh_intersect_ray v[40:43], v[1:11], s[0:3]
+  movu(20, (4 << 3) | 1), movu(21, 0);  // node 4, triangle 1, a 64-bit pointer
+  mov(22, 100);
+  mov(23, 0.25f), mov(24, 0.25f), mov(25, 0);
+  mov(26, 0), mov(27, 0), mov(28, 1);
+  mov(29, inf), mov(30, inf), mov(31, 1);
+  code.insert(code.end(), {0xF19C9F01u, 0x00001014u});  // image_bvh64_intersect_ray v[16:19], v[20:31], s[0:3]
+  code.insert(code.end(), {0xBF8C3F70u, 0xBF810000u});  // s_waitcnt vmcnt(0); s_endpgm
+  const Result r = run(code, tsharp, memory, base, (4u << 1) | (1u << 7));  // four user SGPRs: the T#
   if (!r.ran) return;
   bool ok = true;
   for (uint32_t l = 0; l < 64 && ok; ++l) {
-    ok = r.v(l, 12) == 0xFFFFFFFFu && r.v(l, 13) == 0xFFFFFFFFu && r.v(l, 14) == 0xFFFFFFFFu && r.v(l, 15) == 0xFFFFFFFFu &&
-         r.v(l, 16) == 0xFFFFFFFFu && r.v(l, 17) == 0xFFFFFFFFu && r.v(l, 18) == 0xFFFFFFFFu && r.v(l, 19) == 0xFFFFFFFFu;
-    if (!ok) std::printf("    lane %u: %08x %08x %08x %08x / %08x %08x %08x %08x\n", l, r.v(l, 12), r.v(l, 13), r.v(l, 14), r.v(l, 15),
-                         r.v(l, 16), r.v(l, 17), r.v(l, 18), r.v(l, 19));
+    ok = r.v(l, 12) == 0x222u && r.v(l, 13) == 0x111u && r.v(l, 14) == 0xFFFFFFFFu && r.v(l, 15) == 0xFFFFFFFFu &&
+         f(r.v(l, 40)) == 5.0f && f(r.v(l, 41)) == 1.0f && f(r.v(l, 42)) == 0.5f && f(r.v(l, 43)) == 0.25f &&
+         r.v(l, 16) == 0x7F800000u && f(r.v(l, 17)) == 1.0f && r.v(l, 18) == 0u && r.v(l, 19) == 0u;
+    if (!ok) std::printf("    lane %u: %08x %08x %08x %08x / %g %g %g %g / %08x %08x %08x %08x\n", l, r.v(l, 12), r.v(l, 13),
+                         r.v(l, 14), r.v(l, 15), f(r.v(l, 40)), f(r.v(l, 41)), f(r.v(l, 42)), f(r.v(l, 43)), r.v(l, 16),
+                         r.v(l, 17), r.v(l, 18), r.v(l, 19));
   }
   CHECK(ok);
 }

@@ -14,6 +14,11 @@ int survey(const std::filesystem::path& pack_dir, const std::filesystem::path& o
 // program's code is also written there as <hash>_<n>.bin.
 int disasm(const std::string& wanted, const std::filesystem::path& pack_dir, const std::filesystem::path& raw_dir);
 
+// The markers of every program with an instruction whose name starts with `prefix` (reached
+// code only), one a line on stdout, the count on stderr: which programs a translator change to
+// that instruction touches (e.g. image_bvh: the ray-tracing programs).
+int uses(const std::string& prefix, const std::filesystem::path& pack_dir);
+
 }  // namespace am::tools
 
 namespace am::tools {

@@ -161,6 +161,7 @@ struct Ctx {
   bool uses_lod = false;     // image_get_lod: the level-of-detail helpers
   bool uses_atomic64 = false;  // 64-bit image atomics (DMASK 3; 15 for cmpswap): their helpers
   bool uses_typed = false;   // typed buffer loads: kTypedHelpers (only then, so other programs' source stays the same)
+  bool uses_bvh = false;     // image_bvh*_intersect_ray: kBvhHelpers (only then)
   // The V#s (first SGPR) buffer_load_format reads: their base, range and format parameters are
   // computed where the V# is written (am_tb<r>), not again at every load (a giant program has
   // 3,281 loads of one V# that is written 7 times).
@@ -2232,17 +2233,51 @@ const std::unordered_map<std::string, Handler>& table() {
       add("image_store", ImgOp{ImgKind::Store});
       add("image_get_resinfo", ImgOp{ImgKind::Info});
       add("image_get_lod", ImgOp{ImgKind::Lod});
-      // Ray tracing, a STAND-IN (the user's choice, 2026-11-26): every ray hits nothing. Instead
-      // of an intersection the instruction answers what the hardware gives for a miss: all four
-      // dwords -1 (a box node: no child hit; a triangle node: no hit). The game's traversals end
-      // on that. Raytraced effects show nothing until this is the real instruction, which reads
-      // the node at (pointer & ~7) << 3 (kinds in the low 3 bits: 0-3 triangle, 4 box of f16
-      // bounds, 5 box of f32 bounds; see HANDOFF, "Raytracing").
+      // Ray tracing: the node test itself (kBvhHelpers; before 2026-12-03 a stand-in that answered
+      // every ray "no hit", and rooms the sun does not reach were black). Address registers, from
+      // the console SDK's "Raytracing hardware design" page: the node pointer (two with bvh64),
+      // the extent, the origin, the direction and its inverse; with A16 the direction and its
+      // inverse are halves, two to a register (dir.xy, dir.z inv.x, inv.yz). NSA names each
+      // register.
       const auto bvh = [](Ctx& c) {
-        const uint32_t vd = c.f(Field::VDATA);
+        const bool wide = std::string(c.in->info->name) == "image_bvh64_intersect_ray";
+        const bool a16 = c.f(Field::A16) != 0, nsa = c.f(Field::NSA) != 0;
+        const uint32_t vd = c.f(Field::VDATA), t = c.f(Field::SRSRC) * 4;
+        bool bad = false;
+        const auto reg = [&](uint32_t k) -> std::string {
+          uint32_t r;
+          if (!nsa) r = c.f(Field::VADDR) + k;
+          else if (k == 0) r = c.f(Field::VADDR);
+          else if (k - 1 < 12) r = c.f(kNsaFields[k - 1]);
+          else {
+            bad = true;
+            return "0u";
+          }
+          c.touch_v(r);
+          return "v[" + num(r) + "]";
+        };
+        const auto fl = [](const std::string& x) { return "asfloat(" + x + ")"; };
+        uint32_t k = wide ? 2 : 1;
+        const std::string ptr = wide ? "am_u64(" + reg(0) + ", " + reg(1) + ")" : "uint64_t(" + reg(0) + ")";
+        const std::string extent = fl(reg(k++));
+        const std::string origin = "float3(" + fl(reg(k)) + ", " + fl(reg(k + 1)) + ", " + fl(reg(k + 2)) + ")";
+        k += 3;
+        std::string dir, inv;
+        if (!a16) {
+          dir = "float3(" + fl(reg(k)) + ", " + fl(reg(k + 1)) + ", " + fl(reg(k + 2)) + ")";
+          inv = "float3(" + fl(reg(k + 3)) + ", " + fl(reg(k + 4)) + ", " + fl(reg(k + 5)) + ")";
+        } else {
+          const std::string a = reg(k), b = reg(k + 1), d = reg(k + 2);
+          dir = "float3(f16tof32(" + a + "), f16tof32(" + a + " >> 16), f16tof32(" + b + "))";
+          inv = "float3(f16tof32(" + b + " >> 16), f16tof32(" + d + "), f16tof32(" + d + " >> 16))";
+        }
+        if (bad) return c.fail(std::string(c.in->info->name) + " (address registers)");
+        c.uses_bvh = true;
         c.touch_v(vd + 3);
-        c.line("// image_bvh_intersect_ray stand-in: no hit");
-        c.vwrites({{vd, "0xFFFFFFFFu"}, {vd + 1, "0xFFFFFFFFu"}, {vd + 2, "0xFFFFFFFFu"}, {vd + 3, "0xFFFFFFFFu"}});
+        c.line("{ uint4 r = am_bvh(uint4(s[" + num(t) + "], s[" + num(t + 1) + "], s[" + num(t + 2) + "], s[" + num(t + 3) +
+               "]), " + ptr + ", " + extent + ", " + origin + ", " + dir + ", " + inv + ");");
+        c.vwrites({{vd, "r.x"}, {vd + 1, "r.y"}, {vd + 2, "r.z"}, {vd + 3, "r.w"}});
+        c.line("}");
         return true;
       };
       t["image_bvh_intersect_ray"] = bvh;
@@ -3196,6 +3231,107 @@ void am_fmt_store(uint64_t p, uint lim, uint info, uint n, uint4 val) {
   if (eb >= 8u && mask.y != 0u) am_store_masked(p + 4u, data.y, mask.y);
   if (eb >= 12u && mask.z != 0u) am_store_masked(p + 8u, data.z, mask.z);
   if (eb >= 16u && mask.w != 0u) am_store_masked(p + 12u, data.w, mask.w);
+}
+)";
+
+// image_bvh_intersect_ray / image_bvh64_intersect_ray, the ray-tracing node test (only programs
+// with it get this). From the console SDK's "Raytracing hardware design" page: the node pointer's
+// bits 2:0 are the node's kind (0-3 triangle k of a triangle node, 4 a box node of f16 bounds, 5
+// one of f32 bounds), the rest the node in 64-byte units past the descriptor's base (bits 39:0,
+// 256-byte units); the descriptor's bits 62:55 grow boxes by ULPs, bit 63 sorts the hit children
+// nearest first, bits 105:64 hold the node count - 1 (bounds), bit 120 the triangle return mode.
+// Box node: four child pointers, then four boxes (min xyz, max xyz); the result is each child the
+// ray enters within [0, extent], 0xFFFFFFFF for the rest. Triangle node: five vertices, triangles
+// {0,1,2} {1,3,2} {2,3,4} {2,4,0}, a dword at byte 60 (mode 1: per triangle a byte whose bits
+// 1:0 / 3:2 name the vertex that barycentric I / J weighs; mode 0: the triangle id). The test is
+// the watertight one (Woop, Benthin and Wald, JCGT 2013), as the page says the hardware's is;
+// it returns the distance as numerator and denominator (positive for a triangle clockwise from
+// the ray's origin), then I and J over the same denominator (mode 1) or the id plus the triangle
+// and a hit flag (mode 0). A miss: +infinity, 1, 0, 0. A ray with a NaN, or an infinite origin,
+// is an inactive lane on the console: it gets misses. Kinds 6 and 7 (reserved) miss.
+const char* kBvhHelpers = R"(
+float am_bvh_c(float3 v, uint k) { return k == 0u ? v.x : (k == 1u ? v.y : v.z); }
+uint4 am_bvh_box(uint4 t, uint64_t node, bool f32, float extent, float3 o, float3 id) {
+  uint4 child = am_load4(node);
+  float grow = float((t.y >> 23) & 0xFFu) * 1.1920929e-7f;
+  float4 key = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  uint4 res = uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+  [unroll] for (uint k = 0u; k < 4u; ++k) {
+    float3 lo, hi;
+    if (f32) {
+      lo = asfloat(am_load3(node + 16u + 24u * k));
+      hi = asfloat(am_load3(node + 28u + 24u * k));
+    } else {
+      uint3 q = am_load3(node + 16u + 12u * k);
+      lo = float3(f16tof32(q.x), f16tof32(q.x >> 16), f16tof32(q.y));
+      hi = float3(f16tof32(q.y >> 16), f16tof32(q.z), f16tof32(q.z >> 16));
+    }
+    // Slabs; min / max drop the NaN of 0 * infinity (a ray along a box's face).
+    float3 a = (lo - o) * id, b = (hi - o) * id;
+    float3 n = min(a, b), x = max(a, b);
+    float t0 = max(max(n.x, n.y), max(n.z, 0.0f)) * (1.0f - grow);
+    float t1 = min(min(x.x, x.y), min(x.z, extent)) * (1.0f + grow);
+    bool hit = t0 <= t1 && child[k] != 0xFFFFFFFFu;
+    key[k] = hit ? t0 : asfloat(0x7F800000u);
+    res[k] = hit ? child[k] : 0xFFFFFFFFu;
+  }
+  if ((t.y >> 31) != 0u) {
+    // Nearest first: a sorting network over (key, child); misses (+infinity) go last.
+    [unroll] for (uint s = 0u; s < 5u; ++s) {
+      uint i = s == 0u ? 0u : s == 1u ? 2u : s == 2u ? 0u : s == 3u ? 1u : 1u;
+      uint j = s == 0u ? 1u : s == 1u ? 3u : s == 2u ? 2u : s == 3u ? 3u : 2u;
+      bool swap = key[j] < key[i];
+      float ki = key[i], kj = key[j];
+      uint ri = res[i], rj = res[j];
+      key[i] = swap ? kj : ki; key[j] = swap ? ki : kj;
+      res[i] = swap ? rj : ri; res[j] = swap ? ri : rj;
+    }
+  }
+  return res;
+}
+uint4 am_bvh_triangle(uint4 t, uint64_t node, uint k, float extent, float3 o, float3 d) {
+  uint4 miss = uint4(0x7F800000u, 0x3F800000u, 0u, 0u);
+  uint4 q0 = am_load4(node), q1 = am_load4(node + 16u), q2 = am_load4(node + 32u), q3 = am_load4(node + 48u);
+  float3 p[5] = {asfloat(q0.xyz), asfloat(uint3(q0.w, q1.x, q1.y)), asfloat(uint3(q1.z, q1.w, q2.x)),
+                 asfloat(q2.yzw), asfloat(q3.xyz)};
+  uint ia = k == 1u ? 1u : (k == 0u ? 0u : 2u);
+  uint ib = k == 0u ? 1u : (k == 3u ? 4u : 3u);
+  uint ic = k == 0u ? 2u : (k == 1u ? 2u : (k == 2u ? 4u : 0u));
+  float3 A = p[ia] - o, B = p[ib] - o, C = p[ic] - o;
+  // The axis the ray runs most along is z; x and y swap when it runs backwards (winding kept).
+  float3 ad = abs(d);
+  uint kz = (ad.x >= ad.y && ad.x >= ad.z) ? 0u : (ad.y >= ad.z ? 1u : 2u);
+  uint kx = kz == 2u ? 0u : kz + 1u, ky = kx == 2u ? 0u : kx + 1u;
+  if (am_bvh_c(d, kz) < 0.0f) { uint w = kx; kx = ky; ky = w; }
+  float dz = am_bvh_c(d, kz);
+  float sx = am_bvh_c(d, kx) / dz, sy = am_bvh_c(d, ky) / dz, sz = 1.0f / dz;
+  float az = am_bvh_c(A, kz), bz = am_bvh_c(B, kz), cz = am_bvh_c(C, kz);
+  float ax = am_bvh_c(A, kx) - sx * az, ay = am_bvh_c(A, ky) - sy * az;
+  float bx = am_bvh_c(B, kx) - sx * bz, by = am_bvh_c(B, ky) - sy * bz;
+  float cx = am_bvh_c(C, kx) - sx * cz, cy = am_bvh_c(C, ky) - sy * cz;
+  float u = cx * by - cy * bx, v = ax * cy - ay * cx, w = bx * ay - by * ax;
+  float det = u + v + w;
+  if (((u < 0.0f || v < 0.0f || w < 0.0f) && (u > 0.0f || v > 0.0f || w > 0.0f)) || det == 0.0f) return miss;
+  float tn = (u * az + v * bz + w * cz) * sz;
+  uint id = q3.w;
+  if (((t.w >> 24) & 1u) != 0u) {
+    // Mode 1: I and J weigh the vertices the triangle's byte names (0-2 of its own three).
+    uint m = (id >> (8u * k)) & 0xFu;
+    float3 wt = float3(u, v, w);
+    return uint4(asuint(tn), asuint(det), asuint(am_bvh_c(wt, m & 3u)), asuint(am_bvh_c(wt, (m >> 2) & 3u)));
+  }
+  float dist = tn / det;
+  return uint4(asuint(tn), asuint(det), id + k, (dist >= 0.0f && dist <= extent) ? 1u : 0u);
+}
+uint4 am_bvh(uint4 t, uint64_t ptr, float extent, float3 o, float3 d, float3 id) {
+  uint kind = uint(ptr) & 7u;
+  uint4 miss = kind >= 4u ? uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu) : uint4(0x7F800000u, 0x3F800000u, 0u, 0u);
+  bool off = isnan(extent) || any(isnan(o)) || any(isinf(o)) || any(isnan(d)) || any(isnan(id));
+  uint64_t index = ptr >> 3, size = am_u64(t.z, t.w & 0x3FFu);
+  if (off || kind >= 6u || index > size) return miss;
+  uint64_t node = (am_u64(t.x, t.y & 0xFFu) << 8) + (index << 6);
+  if (kind >= 4u) return am_bvh_box(t, node, kind == 5u, extent, o, id);
+  return am_bvh_triangle(t, node, kind, extent, o, d);
 }
 )";
 
@@ -4485,6 +4621,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   h += format_table();
   h += kBufferHelpers;
   if (c.uses_typed) h += std::string(binding == Binding::Runtime ? kTypedRuntime : kTypedTest) + kTypedHelpers;
+  if (c.uses_bvh) h += kBvhHelpers;
   if (c.uses_images) {
     if (!vs) h += "#define AM_DX(x) ddx_fine(x)\n#define AM_DY(x) ddy_fine(x)\n";
     h += kImageHelpers;
@@ -5837,6 +5974,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   h += format_table();
   h += kBufferHelpers;
   if (c.uses_typed) h += std::string(binding == Binding::Runtime ? kTypedRuntime : kTypedTest) + kTypedHelpers;
+  if (c.uses_bvh) h += kBvhHelpers;
   if (c.uses_images) {
     h += "#define AM_DX(x) ((QuadReadAcrossX(x) - (x)) * select((am_lane & 1u) != 0u, -1.0f, 1.0f))\n"
          "#define AM_DY(x) ((QuadReadAcrossY(x) - (x)) * select((am_lane & 2u) != 0u, -1.0f, 1.0f))\n";

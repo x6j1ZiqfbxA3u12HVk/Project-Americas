@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -210,6 +211,42 @@ std::string code_marker(std::span<const uint8_t> code) {
     h += kHex[code[k] & 15];
   }
   return h;
+}
+
+int uses(const std::string& prefix, const fs::path& pack_dir) {
+  const auto files = corpus(pack_dir);
+  std::atomic<size_t> next{0};
+  std::mutex lock;
+  std::set<std::string> found;
+  std::vector<std::thread> threads;
+  for (unsigned w = 0; w < std::max(1u, std::thread::hardware_concurrency()); ++w) {
+    threads.emplace_back([&] {
+      for (size_t i; (i = next.fetch_add(1)) < files.size();) {
+        std::string e;
+        auto v = FileView::open(files[i], e);
+        const auto pc = v ? shader::parse_container(v->bytes(), e) : std::nullopt;
+        const shader::Part* part = pc ? pc->find("DXIL") : nullptr;
+        const auto cs = part ? shader::read_console_shader(part->data, e) : std::nullopt;
+        for (size_t bi = 0; cs && bi < cs->blobs.size(); ++bi) {
+          for (const shader::NativeProgram& p : cs->blobs[bi].programs) {
+            const auto code = as_dwords(cs->blobs[bi].code(p));
+            const rd::ProgramScan scan = rd::scan_program(code);
+            for (uint32_t at : scan.starts) {
+              rd::Instruction insn;
+              if (rd::decode(code, at, insn) != rd::DecodeStatus::Ok || !std::string_view(insn.info->name).starts_with(prefix)) continue;
+              std::lock_guard<std::mutex> g(lock);
+              found.insert(code_marker(cs->blobs[bi].code(p)));
+              break;
+            }
+          }
+        }
+      }
+    });
+  }
+  for (auto& t : threads) t.join();
+  for (const std::string& m : found) std::printf("%s\n", m.c_str());
+  std::fprintf(stderr, "%zu programs use %s*\n", found.size(), prefix.c_str());
+  return 0;
 }
 
 int disasm(const std::string& wanted, const fs::path& pack_dir, const fs::path& raw_dir) {
