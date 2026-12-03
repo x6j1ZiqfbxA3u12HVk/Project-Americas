@@ -1,6 +1,6 @@
 # The one way to start a test run of the game (HANDOFF.md, "Standard procedures").
 # Opens a console window of its own (the user watches it), runs the world script to the world (or,
-# with -Menus, no script), DRED on, the memory cap, and any AMERICAS_* switches. When the run ends
+# with -Menus, no script; with -Start, one press of A at the start and nothing else), DRED on, the memory cap, and any AMERICAS_* switches. When the run ends
 # (its timeout, the window closed, or the game stopped with `Stop-Process -Name americas`) its log is
 # kept as logs\run-<MMdd-HHmm>-<Name>.txt. Refuses to start while a game runs.
 #
@@ -11,6 +11,8 @@ param(
   [int]$MemoryMiB = 0,                          # the commit cap; 0: what Windows has free to commit at start
   [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too)
   [switch]$Menus,                               # no menu script: the game waits in its menus
+  [switch]$Start,                               # A (Enter) pressed at the start until the intro video draws, then
+                                                # nothing: the game's save takes it to the world by itself (user, 2026-12-03)
   [switch]$NoDred,                              # DRED off (it is on by default: a lost device names its work)
   [string]$StopWhen = '',                       # end the run once its log has this many lines matching (regex) ...
   [int]$StopCount = 1,                          # ... (scripts\stop-run-when.ps1)
@@ -41,7 +43,12 @@ $keep = "$root\logs\run-$stamp-$safe.txt"
 # after later builds).
 Copy-Item -Force "$root\build\release\bin\americas_rt.map" "$keep.map" -ErrorAction SilentlyContinue
 $lines = @('@echo off', "title Project Americas: $safe", "cd /d `"$root`"")
-if (-not $Menus) {
+if ($Start) {
+  # 03fe8796 is the intro video's pixel program: the press that starts the game has been taken.
+  $steps = @('A until draw 03fe8796')
+  foreach ($n in ($CaptureAtStorage | Sort-Object)) { $steps += "storage $n"; $steps += 'capture' }
+  $lines += "set AMERICAS_SCRIPT=$($steps -join ';')"
+} elseif (-not $Menus) {
   $script = "$root\scripts-run\to-world.txt"
   if ($CaptureAtStorage.Count) {
     # The menus as to-world.txt goes through them, then a picture at each storage count (judge them
