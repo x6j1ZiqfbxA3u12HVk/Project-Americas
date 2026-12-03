@@ -130,6 +130,8 @@ void set_dispatch_namer(DispatchNamer namer);
 // The same for a list's ExecuteIndirect operations (the nth of the list's), and its DispatchMesh.
 void set_indirect_namer(DispatchNamer namer);
 void set_mesh_namer(DispatchNamer namer);
+// And its DrawInstanced and DrawIndexedInstanced operations (DRED keeps no marker text here).
+void set_draw_namers(DispatchNamer draws, DispatchNamer indexed_draws);
 // The programs of the submissions the GPU had not finished, host fence values (completed, last]:
 // for the device-lost report (set by the D3D12.X layer).
 using UnfinishedNamer = std::string (*)(uint64_t completed, uint64_t last);

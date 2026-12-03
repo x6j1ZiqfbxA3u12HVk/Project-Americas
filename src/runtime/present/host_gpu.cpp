@@ -98,6 +98,11 @@ std::atomic<DispatchNamer> g_indirect_namer{nullptr};
 void set_indirect_namer(DispatchNamer namer) { g_indirect_namer = namer; }
 std::atomic<DispatchNamer> g_mesh_namer{nullptr};
 void set_mesh_namer(DispatchNamer namer) { g_mesh_namer = namer; }
+std::atomic<DispatchNamer> g_draw_namer{nullptr}, g_indexed_draw_namer{nullptr};
+void set_draw_namers(DispatchNamer draws, DispatchNamer indexed_draws) {
+  g_draw_namer = draws;
+  g_indexed_draw_namer = indexed_draws;
+}
 std::atomic<LossReporter> g_loss_reporter{nullptr};
 void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
 std::atomic<UnfinishedNamer> g_unfinished_namer{nullptr};
@@ -183,6 +188,13 @@ void report_dred(ID3D12Device* device) {
           uint32_t nth = 0;
           for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
           if (const DispatchNamer namer = g_mesh_namer.load()) context = namer(list_name, nth);
+        }
+        for (const auto [op, namer] : {std::pair{D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED, g_draw_namer.load()},
+                                       std::pair{D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED, g_indexed_draw_namer.load()}}) {
+          if (n->pCommandHistory[i] != op || !context.empty() || !namer) continue;
+          uint32_t nth = 0;
+          for (UINT j = 0; j < i; ++j) nth += n->pCommandHistory[j] == op;
+          context = namer(list_name, nth);
         }
         if (n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT && context.empty()) {
           uint32_t nth = 0;

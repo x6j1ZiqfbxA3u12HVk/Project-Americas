@@ -321,6 +321,8 @@ void capture(Recording& r, Command& c) {
 std::string dispatch_name(const std::string& list, uint32_t nth);
 std::string indirect_name(const std::string& list, uint32_t nth);
 std::string mesh_name(const std::string& list, uint32_t nth);
+std::string draw_name(const std::string& list, uint32_t nth);
+std::string indexed_draw_name(const std::string& list, uint32_t nth);
 void note_name(const std::string& list, int kind, std::string name);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
@@ -580,6 +582,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
       present::set_dispatch_namer(&dispatch_name);
       present::set_indirect_namer(&indirect_name);
       present::set_mesh_namer(&mesh_name);
+      present::set_draw_namers(&draw_name, &indexed_draw_name);
     });
   }
   h.ready = false;
@@ -800,7 +803,7 @@ D3D12_GPU_VIRTUAL_ADDRESS set_heaps(HostList& h, ID3D12GraphicsCommandList* list
 // at. The latest 4096 recordings are kept.
 std::mutex g_dispatch_names_lock;
 struct RecordingNames {
-  std::vector<std::string> of[3];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh
+  std::vector<std::string> of[5];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh, 3 DrawInstanced, 4 DrawIndexedInstanced
 };
 std::map<std::string, RecordingNames> g_recording_names;
 std::deque<std::string> g_recording_order;
@@ -830,6 +833,8 @@ std::string dispatch_name(const std::string& list, uint32_t nth) {
 }
 std::string indirect_name(const std::string& list, uint32_t nth) { return name_of(list, 1, nth); }
 std::string mesh_name(const std::string& list, uint32_t nth) { return name_of(list, 2, nth); }
+std::string draw_name(const std::string& list, uint32_t nth) { return name_of(list, 3, nth); }
+std::string indexed_draw_name(const std::string& list, uint32_t nth) { return name_of(list, 4, nth); }
 
 // Split programs (shader/translate.h, split mode): their scratch (the round flags, then a block
 // a group) and the predicate later rounds run on (a copy of their flags). One of each for every
@@ -2257,6 +2262,8 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   }
   script_on_draw(h.pipeline, [&] { return describe_pipeline(h.pipeline); }, c.a[0] | (c.a[1] << 32));  // a scripted step may wait for it
   const int counted = count_begin(list, h.pipeline, "draw(" + std::to_string(c.a[0]) + " x " + std::to_string(c.a[1]) + ")");
+  // DRED keeps no marker text on this driver: the draw is named by its place in the list.
+  if (present::dred_enabled()) note_name(h.dred_name, c.op == kDrawIndexedInstanced ? 4 : 3, describe_pipeline(h.pipeline).substr(0, 200));
   if (c.op == kDrawIndexedInstanced) {
     list->DrawIndexedInstanced(static_cast<UINT>(c.a[0]), static_cast<UINT>(c.a[1]), static_cast<UINT>(c.a[2]),
                                static_cast<INT>(c.a[3]), static_cast<UINT>(c.a[4]));
@@ -3113,6 +3120,7 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
   list->RSSetViewports(1, &vp);
   list->RSSetScissorRects(1, &sc);
   list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  if (present::dred_enabled()) note_name(h.dred_name, 3, "plane pass: depth from its twin");
   list->DrawInstanced(3, 1, 0, 0);
   host_use(h, twin, D3D12_RESOURCE_STATE_COMMON);
   h.bound = h.mesh_bound = false;  // the next draw binds its root signature and table again
