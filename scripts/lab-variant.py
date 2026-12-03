@@ -25,6 +25,9 @@ usage: python -I scripts\\lab-variant.py <48-digit marker> <how>
                         stops counted in debug slot 0, their blocks (pc) in slots 1-32
   returnat <n>          compute: every thread returns before main's n-th top-level memory access
                         (0: at once; `loop`: before its first loop); bisects which access faults (live runs too)
+  pagecache             prototype: each thread keeps its last page-table entry (exact results)
+  winprobe              which windows its loads read: debug slot 1 + window (vector loads),
+                        2048 + window (scalar loads); lab `debug` (AMERICAS_DEBUG_BUFFER=1)
   bvhmiss               the ray test answers "no hit" (the old stand-in): A/B of ray tracing on a frame
   storeconst <v>        compute: every 2D image store writes v (alpha 1): does an (indirect)
                         dispatch run at all, and which texels does it write (lab `stats`)
@@ -271,8 +274,9 @@ def main():
     elif how == "passprobe":
         # Where a structured-form program's time goes, by loop passes (AMERICAS_DEBUG_BUFFER):
         # dword 0 the threads stopped at <cap> passes (default 1000); dwords 16+k (slot 1) the
-        # threads whose passes reached 2^k; dwords 64+loop (slots 4-5) the threads past 1,024 passes
-        # by the loop they were in (file order); dword 40 the threads that started.
+        # threads whose passes reached 2^k; slot 4+loop (its first dword: lab `debug` shows only
+        # slots whose first dword is not 0) the threads past 1,024 passes by the loop they were in
+        # (file order); slot 63 the threads that started.
         cap = args[0] if args else "1000"
         loop_guard = "if (++am_spins > AM_SPIN_LIMIT) return;"
         n = src.count(loop_guard)
@@ -280,11 +284,11 @@ def main():
             sys.exit("no loop guard to probe")
         probe = ("{ ++am_spins; if ((am_spins & (am_spins - 1u)) == 0u) { uint am_k = firstbithigh(am_spins); "
                  "am_atomic(2u, am_u64(64u + 4u * am_k, 0xFFu), 1u, 0u); "
-                 "if (am_k >= 10u) am_atomic(2u, am_u64(256u + 4u * %du, 0xFFu), 1u, 0u); } "
+                 "if (am_k >= 10u) am_atomic(2u, am_u64(256u + 64u * %du, 0xFFu), 1u, 0u); } "
                  "if (am_spins > %su) { am_atomic(2u, am_u64(0u, 0xFFu), 1u, 0u); return; } }")
         for k in range(n):
             src = src.replace(loop_guard, probe % (k, cap), 1)
-        src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(160u, 0xFFu), 1u, 0u);", 1)
+        src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(4032u, 0xFFu), 1u, 0u);", 1)
         print("loops probed:", n)
     elif how == "probesgpr":
         # After each write of SGPR <r>: debug slot 2 the largest value (as bits), slot 3 the
@@ -318,6 +322,70 @@ def main():
         n = src.count("uint e = am_entry(a);")
         src = src.replace("uint e = am_entry(a);", "uint e = 0x00010000u;")
         print("memory accesses made flat:", n)
+    elif how == "pagecache":
+        # A prototype (exact results): each thread keeps the last page-table entry it read, so loads
+        # that stay in one 64 KiB page skip the table's read (one dependent memory round trip
+        # less). The table does not change while a program runs (it is written between lists).
+        old = ("uint am_entry(uint64_t a) {\n  ByteAddressBuffer t = ResourceDescriptorHeap[0];\n"
+               "  return t.Load(((a >> 40) != 0 ? 0xFFFFFFu : uint(a >> 16)) * 4u);\n}")
+        new = ("static uint am_cpage = 0xFFFFFFFFu, am_centry = 0u;\n"
+               "uint am_entry(uint64_t a) {\n  uint page = (a >> 40) != 0 ? 0xFFFFFFu : uint(a >> 16);\n"
+               "  [branch] if (page != am_cpage) {\n    ByteAddressBuffer t = ResourceDescriptorHeap[0];\n"
+               "    am_centry = t.Load(page * 4u);\n    am_cpage = page;\n  }\n  return am_centry;\n}")
+        if src.count(old) != 1:
+            sys.exit("am_entry is not in the expected form")
+        src = src.replace(old, new)
+        print("page-table entries cached per thread")
+    elif how == "fast32":
+        # A prototype (exact results): typed loads whose channels are all 32 bits wide (the 32,
+        # 32_32, 32_32_32, 32_32_32_32 formats, any type) take the dwords as they are; the generic
+        # decoder (every type and channel computed, then picked by select) only for the others.
+        head = "uint4 am_fmt_load(uint64_t p, uint lim, uint info, uint w3) {"
+        if src.count(head) != 1:
+            sys.exit("am_fmt_load is not in the expected form")
+        fast = ("uint4 am_fmt_load(uint64_t p, uint lim, uint info, uint w3) {\n"
+                "  uint n = (info >> 3) & 7u;\n"
+                "  bool plain = n != 0u && ((info >> 6) & 0xFFFFFFu) == (0x820820u & ((1u << (6u * n)) - 1u));\n"
+                "  [branch] if (plain) {\n"
+                "    uint4 q = am_load4(p & ~uint64_t(3));\n"
+                "    uint4 c = uint4(q.x, select(n >= 2u, q.y, 0u), select(n >= 3u, q.z, 0u), select(n >= 4u, q.w, am_fmt_one(info)));\n"
+                "    uint4 res = uint4(am_fmt_select(c, info, w3 & 7u), am_fmt_select(c, info, (w3 >> 3) & 7u),\n"
+                "                      am_fmt_select(c, info, (w3 >> 6) & 7u), am_fmt_select(c, info, (w3 >> 9) & 7u));\n"
+                "    return select(4u * n > lim, uint4(0u, 0u, 0u, 0u), res);\n"
+                "  }\n"
+                "  return am_fmt_load_any(p, lim, info, w3);\n"
+                "}\n")
+        src = src.replace(head, "uint4 am_fmt_load_any(uint64_t p, uint lim, uint info, uint w3) {", 1)
+        at = src.index("uint4 am_fmt_load_any(")
+        end = src.index("\n}\n", at) + 3
+        src = src[:end] + fast + src[end:]
+        print("typed loads: 32-bit formats taken as they are")
+    elif how == "fmtprobe":
+        # Which buffer formats a program's typed loads and stores use (AMERICAS_DEBUG_BUFFER): debug
+        # slot 128 + the V#'s format (bits 12-18 of word 3) counts them, its second dword the last
+        # word 3 seen (its channel selects).
+        probe = ("uint am_fmtp(uint f, uint w3) { uint64_t d = am_u64(64u * (128u + (f & 0x7Fu)), 0xFFu); "
+                 "am_atomic(2u, d, 1u, 0u); am_store(d + 4u, w3); return am_fmt_info(f); }\n")
+        src = src.replace("[numthreads(", probe + "[numthreads(", 1)
+        src, n = re.subn(r"am_fmt_info\(\(\(rs\.w >> 12\) & 0x7Fu\)\)", "am_fmtp(((rs.w >> 12) & 0x7Fu), rs.w)", src)
+        print("typed accesses probed:", n)
+    elif how == "winprobe":
+        # Which windows a program's loads read (AMERICAS_DEBUG_BUFFER): each vector load adds 1 to
+        # debug slot 1 + its window, each scalar load to slot 2048 + its window (window 0 or the
+        # null view: no window). Window numbers as the log's "gpu memory: window N over ..." lines
+        # name them: title allocations and the pool are system memory, lazy-pool chunks video memory.
+        probe = ("void am_winprobe(uint e, uint base) { uint w = min(e >> 16, 2000u); "
+                 "uint64_t d = am_u64(64u * (base + w), 0xFFu); uint de = am_entry(d); "
+                 "RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(de))]; "
+                 "uint o; b.InterlockedAdd(am_at(de, d), 1u, o); }\n")
+        src = src.replace("uint am_load(uint64_t a) {", probe + "uint am_load(uint64_t a) {", 1)
+        n = 0
+        for name, base in (("am_load", 1), ("am_load2", 1), ("am_load3", 1), ("am_load4", 1),
+                           ("am_sload", 2048), ("am_sload2", 2048), ("am_sload4", 2048)):
+            pat = re.compile(r"(\n\w+ %s\(uint64_t a\) \{\n  uint e = am_entry\(a\);)" % name)
+            src, k = pat.subn(lambda m: m.group(1) + " am_winprobe(e, %du);" % base, src)
+            n += k
+        print("load helpers probed:", n)
     elif how == "uniformwin":
         # Timing only (results may be wrong where a wave's lanes use different windows): the memory
         # helpers take the first lane's window (WaveReadLaneFirst) instead of the non-uniform index
