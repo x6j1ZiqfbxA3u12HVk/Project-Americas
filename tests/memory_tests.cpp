@@ -3,12 +3,16 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 #include "runtime/console.h"
 #include "runtime/memory/console_flags.h"
 #include "runtime/memory/default_alloc.h"
 #include "runtime/memory/title_memory.h"
+#include "runtime/memory/write_watch.h"
 #include "test.h"
 
 namespace {
@@ -285,4 +289,37 @@ TEST_CASE(memory_gpu_pool_pages_are_committed_and_reported) {
   CHECK(state(a) == MEM_RESERVE && g_heard_pool_page <= -2);
   memory.set_view_listener(nullptr);
   CHECK(memory.free(a, 0, MEM_RELEASE));
+}
+
+// Many threads writing a watched page at the same moment: each faults, the first fault's handler
+// lets the watch go, and the others must have their writes tried again, not reach the crash
+// filter (run 1203-0815: the title's "access violation writing" at a committed read-write page).
+TEST_CASE(write_watch_lets_simultaneous_writers_through) {
+  void* page = VirtualAlloc(nullptr, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  CHECK(page != nullptr);
+  if (!page) return;
+  auto* words = static_cast<volatile uint32_t*>(page);
+  constexpr int kThreads = 8, kRounds = 200;
+  std::vector<std::pair<uint64_t, uint64_t>> written;
+  int rounds_reported = 0;
+  for (int round = 0; round < kRounds; ++round) {
+    CHECK(watch_writes(reinterpret_cast<uint64_t>(page), 4096));
+    std::atomic<int> ready{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t] {
+        ++ready;
+        while (ready.load() < kThreads) {
+        }
+        words[t * 16] = static_cast<uint32_t>(round + 1);
+      });
+    }
+    for (auto& th : threads) th.join();
+    for (int t = 0; t < kThreads; ++t) CHECK(words[t * 16] == static_cast<uint32_t>(round + 1));
+    written.clear();
+    take_written(written);
+    rounds_reported += written.empty() ? 0 : 1;
+  }
+  CHECK(rounds_reported == kRounds);
+  VirtualFree(page, 0, MEM_RELEASE);
 }

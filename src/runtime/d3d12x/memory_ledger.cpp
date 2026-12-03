@@ -6,6 +6,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <vector>
 
 #include "core/text.h"
 #include "runtime/log.h"
@@ -26,6 +29,22 @@ struct Totals {
   std::atomic<uint64_t> made_count{0};
 };
 Totals g_totals[kKinds];
+
+// Alive by reason (the `why` literal, by its address) and kind: which buffers make up a kind.
+struct Reason {
+  int64_t count = 0, bytes = 0;
+};
+std::mutex g_reasons_lock;
+std::map<std::pair<int, const char*>, Reason>& reasons() {
+  static auto* const r = new std::map<std::pair<int, const char*>, Reason>;
+  return *r;
+}
+void count_reason(int kind, const char* why, int64_t count, int64_t bytes) {
+  std::lock_guard g(g_reasons_lock);
+  Reason& r = reasons()[{kind, why}];
+  r.count += count;
+  r.bytes += bytes;
+}
 
 // AMERICAS_MEMORY_TRACE: unset or 0 off; 1 every object; N > 1 objects of at least N MiB.
 uint64_t trace_from() {
@@ -59,6 +78,7 @@ class Entry final : public IUnknown {
     t.made_bytes += static_cast<uint64_t>(bytes_);
     ++t.made_count;
     add_peak(t);
+    count_reason(kind_, why_, 1, bytes_);
     trace('+');
   }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
@@ -78,6 +98,7 @@ class Entry final : public IUnknown {
       Totals& t = g_totals[kind_];
       t.alive_bytes[pool_] -= bytes_;
       --t.alive_count;
+      count_reason(kind_, why_, -1, -bytes_);
       trace('-');
       delete this;
     }
@@ -173,8 +194,22 @@ std::string ledger_line() {
               format_bytes(t.made_bytes.load()) + ")";
     }
   }
+  // The largest reasons alive.
+  std::vector<std::pair<int64_t, std::string>> top;
+  {
+    std::lock_guard g(g_reasons_lock);
+    for (const auto& [key, r] : reasons()) {
+      if (r.bytes > 0) {
+        top.emplace_back(r.bytes, std::string(kNames[key.first]) + " for " + (key.second ? key.second : "?") + " " + std::to_string(r.count) +
+                                      " (" + format_bytes(static_cast<uint64_t>(r.bytes)) + ")");
+      }
+    }
+  }
+  std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::string largest;
+  for (size_t k = 0; k < top.size() && k < 8; ++k) largest += (k ? ", " : "") + top[k].second;
   return "ledger: video memory " + format_bytes(static_cast<uint64_t>(video)) + ", RAM " + format_bytes(static_cast<uint64_t>(ram)) +
-         "; alive: " + alive + "; made in all: " + made;
+         "; alive: " + alive + "; largest by reason: " + largest + "; made in all: " + made;
 }
 
 }  // namespace am::rt::d3d12x

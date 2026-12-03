@@ -173,8 +173,8 @@ bool title_committed(uint64_t at, uint64_t size);
 uint32_t first_held_level(uint64_t address, const TextureLayout& layout, uint64_t next_start);
 // The start of the first texture after `address` (UINT64_MAX: none).
 uint64_t next_texture_start(const std::vector<Texture>& textures, uint64_t address);
-// AMERICAS_LEVELS_ON_DEMAND=1: textures whose title memory holds only their smaller levels are made
-// as reserved textures with memory from the first held level on.
+// Textures whose title memory holds only their smaller levels are made as reserved textures with
+// memory from the first held level on (default; AMERICAS_LEVELS_ON_DEMAND=0: off).
 bool levels_on_demand();
 
 void forget_bindings();  // a reattach (Bindings::forget)

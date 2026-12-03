@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -18,6 +19,8 @@ struct Watches {
   std::map<uint64_t, uint64_t> ranges;  // first -> end; they do not overlap
   std::vector<std::pair<uint64_t, uint64_t>> written;
 };
+
+std::atomic<uint64_t> g_retried_writes{0};  // writes let through again (on_write): the memory line
 
 Watches& watches() {
   static Watches* const w = new Watches;
@@ -49,7 +52,21 @@ LONG CALLBACK on_write(EXCEPTION_POINTERS* info) {
   Watches& w = watches();
   std::lock_guard g(w.lock);
   auto it = range_at(w, e->ExceptionInformation[1]);
-  if (it == w.ranges.end()) return EXCEPTION_CONTINUE_SEARCH;
+  if (it == w.ranges.end()) {
+    // Two threads that write a watched page at once both fault; the first one's handler lets
+    // the range go (writable again), and the second finds no watch: its write is simply tried
+    // again. Before, it went on to the crash filter: the title's "access violation writing" at
+    // committed read-write pages of the lazy pool's views (run 1203-0815, writing 0x5ce60a7b0;
+    // runs 1202-2210, 2230, 1203-0334 and 0721 at 0x58...-0x59...).
+    MEMORY_BASIC_INFORMATION mbi{};
+    const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (VirtualQuery(reinterpret_cast<const void*>(e->ExceptionInformation[1]), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+        (mbi.Protect & writable) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+      ++g_retried_writes;
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
   release(w, it);
   return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -113,6 +130,8 @@ bool watch(uint64_t address, uint64_t size, bool views) {
 }
 
 }  // namespace
+
+uint64_t retried_watched_writes() { return g_retried_writes.load(); }
 
 void take_written(std::vector<std::pair<uint64_t, uint64_t>>& out) {
   Watches& w = watches();

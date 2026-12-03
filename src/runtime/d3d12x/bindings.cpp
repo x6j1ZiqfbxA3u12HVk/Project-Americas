@@ -263,6 +263,9 @@ void Bindings::take_misses() {
   readback->Unmap(0, &none);
 }
 
+// Buffer bytes handed to the release thread and not yet released (the memory line).
+std::atomic<int64_t> g_release_queued_bytes{0};
+
 void Bindings::release_later(std::vector<ComPtr<ID3D12Resource>>&& dead) {
   if (dead.empty()) return;
   static std::mutex lock;
@@ -279,13 +282,19 @@ void Bindings::release_later(std::vector<ComPtr<ID3D12Resource>>&& dead) {
           wake.wait(g, [] { return !queue.empty(); });
           now.swap(queue);
         }
+        uint64_t bytes = 0;
+        for (const auto& r : now) bytes += r ? r->GetDesc().Width * (r->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : 0) : 0;
         now.clear();  // the releases, off the submitting thread
+        g_release_queued_bytes -= static_cast<int64_t>(bytes);
       }
     }).detach();
   });
   {
     std::lock_guard g(lock);
-    for (auto& r : dead) queue.push_back(std::move(r));
+    for (auto& r : dead) {
+      if (r && r->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) g_release_queued_bytes += static_cast<int64_t>(r->GetDesc().Width);
+      queue.push_back(std::move(r));
+    }
   }
   wake.notify_one();
 }
@@ -452,17 +461,26 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   std::vector<Upload> uploads;
   const bool on_gpu = gpu_uploads_on() && table;
   const uint64_t per_upkeep = on_gpu ? kGpuUploadPerSubmission : kUploadPerSubmission;
+  // The uploads read on the CPU keep their own allowance (kUploadPerSubmission) when the GPU path
+  // is on: they all go into one upload buffer of the upkeep, sized to a power of two. Counted with
+  // the GPU path's 256 MiB they made 512 MiB buffers in RAM at every busy upkeep (run 1203-0809:
+  // up to 528 MiB in flight, RAM at 0.2 GiB free), as nearly every upload goes on the CPU.
+  uint64_t this_upkeep_cpu = 0;
   for (Texture& tex : textures) {
     if (!tex.dirty || !tex.resource) continue;
     if (in_flight >= budget || this_upkeep >= per_upkeep) {
       ++deferred;
       continue;
     }
-    Upload& up = uploads.emplace_back();
-    const uint64_t staging_before = staging_end, cpu_before = cpu_end;
     // The GPU path reads title memory through the page table; the CPU reads 3D textures (thick
     // layouts) and memory the GPU does not see as the CPU does (lazy-pool copies, not mapped).
     const bool sees = on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size);
+    if (on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission) {
+      ++deferred;
+      continue;
+    }
+    Upload& up = uploads.emplace_back();
+    const uint64_t staging_before = staging_end, cpu_before = cpu_end;
     if (!begin_upload(tex, up, sees, &staging_end, &cpu_end)) {
       uploads.pop_back();
       continue;
@@ -473,6 +491,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     path_uploads[path] += 1;
     path_bytes[path] += tex.size;
     this_upkeep += tex.size;
+    if (!up.gpu) this_upkeep_cpu += tex.size;
     in_flight += up.gpu ? staging_end - staging_before : cpu_end - cpu_before;
     ++uploaded;
     why_uploads[tex.why] += 1;
@@ -886,7 +905,9 @@ std::string host_memory_counts() {
     text = "textures alive " + std::to_string(bindings().textures.size()) + ", dropped " + std::to_string(bindings().evictions) +
            " (for the budget " + std::to_string(bindings().budget_drops) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
-           " (deferred " + std::to_string(bindings().uploads_deferred) + " times); ";
+           " (deferred " + std::to_string(bindings().uploads_deferred) + " times), buffers waiting for the release thread " +
+           format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
+           ", watched writes tried again " + std::to_string(mem::retried_watched_writes()) + "; ";
     text += held_levels_census(bindings().textures) + "; ";
   }
   text += ledger_line() + "; " + host_target_cover();

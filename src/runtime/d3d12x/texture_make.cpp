@@ -115,12 +115,15 @@ uint64_t next_texture_start(const std::vector<Texture>& textures, uint64_t addre
   return next;
 }
 
+// On by default since 2026-12-03 (runs 0749-0809: 2.4-4.1 GiB of levels not made, nothing
+// failed); AMERICAS_LEVELS_ON_DEMAND=0 makes every copy whole as before.
 bool levels_on_demand() {
   static const bool on = [] {
     char v[8] = {};
-    const bool yes = GetEnvironmentVariableA("AMERICAS_LEVELS_ON_DEMAND", v, sizeof v) && v[0] == '1';
-    if (yes) logf("bindings: levels on demand (AMERICAS_LEVELS_ON_DEMAND): textures get memory only from their first held level");
-    return yes;
+    const bool off = GetEnvironmentVariableA("AMERICAS_LEVELS_ON_DEMAND", v, sizeof v) && v[0] == '0';
+    logf("bindings: levels on demand (AMERICAS_LEVELS_ON_DEMAND): %s", off ? "off: every copy has all its levels"
+                                                                          : "on: textures get memory only from their first held level");
+    return !off;
   }();
   return on;
 }

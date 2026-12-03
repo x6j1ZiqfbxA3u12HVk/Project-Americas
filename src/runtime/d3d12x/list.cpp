@@ -3561,7 +3561,10 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   const uint64_t need = (records + 4 + 255) & ~uint64_t{255};
   if (!a.indirect || a.indirect_used + need > a.indirect->GetDesc().Width) {
     const uint64_t size_now = a.indirect ? a.indirect->GetDesc().Width : 0;
-    const uint64_t grow = std::max<uint64_t>({uint64_t{1} << 20, size_now * 2, need});
+    // From 64 KiB (a buffer's placement size), doubling: each allocator of each host list keeps
+    // its own (run 1203-0755: 403 of them, 606 MiB of video memory at a 1 MiB start; most lists
+    // need a few KiB of arguments).
+    const uint64_t grow = std::max<uint64_t>({uint64_t{64} << 10, size_now * 2, need});
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC b{};

@@ -39,6 +39,15 @@ Step 3 below is the fix for both: refresh the lazy copies of a texture's pages i
 before its upload, and open (or read through a short-lived part of) the memory of a texture about to
 be uploaded.
 
+**Lazy-pool tiles hold textures twice.** Every page the title maps for the GPU in its physical pool
+gets a tile in video memory (the raw bytes, for programs that read memory through the page table),
+and a texture in those pages also gets its detiled host copy. At the world's end (run 0749) lazy
+tiles were 2.9 GiB. Candidate: give tiles only to pages some GPU work reads raw, not to pages that
+only texture copies read (needs a way to know; a fault record like Victory's page directory would
+say which pages programs touch). Knowing it needs the programs' memory prelude to record a read of
+a page with no tile (as the binding misses are recorded and read back): a change of every program,
+so a full recompile: **the user's decision** (rule: no mass recompiles without asking).
+
 ## The steps, in order
 
 1. **Windows over parts of title allocations** (done as a prototype, 0acae6a,
