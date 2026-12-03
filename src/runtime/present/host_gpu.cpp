@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -255,6 +256,65 @@ void CALLBACK on_debug_message(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY se
   logf("d3d12 debug (%s, id %d): %s", severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error" : "warning", static_cast<int>(id), text);
 }
 
+std::atomic<bool> g_debug_layer{false};  // AMERICAS_D3D12_DEBUG (or GPU-based validation) is on
+
+// (Diagnosis, with the debug layer) What still holds a lost device 10 s after its reattach: its
+// live objects (ReportLiveDeviceObjects) counted by type and debug name, digits folded, in one
+// line. Lost devices' memory is freed only with their last object.
+struct LiveCount {
+  std::mutex lock;
+  std::map<std::string, uint64_t> by_kind;
+};
+
+void CALLBACK count_live(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY, D3D12_MESSAGE_ID, LPCSTR text, void* context) {
+  auto* c = static_cast<LiveCount*>(context);
+  const std::string t = text ? text : "";
+  if (t.rfind("Live ", 0) != 0) return;  // "Live ID3D12Resource at 0x..., Name: x, Refcount: n, IntRef: m"
+  std::string key = t.substr(5, t.find(' ', 5) - 5);
+  if (const size_t at = t.find("Name: "); at != std::string::npos) {
+    std::string name = t.substr(at + 6, t.find(", Refcount", at) - at - 6);
+    std::string folded;
+    for (const char ch : name) {
+      if (ch >= '0' && ch <= '9') {
+        if (folded.empty() || folded.back() != '#') folded += '#';
+      } else {
+        folded += ch;
+      }
+    }
+    key += " \"" + folded.substr(0, 48) + "\"";
+  }
+  std::lock_guard g(c->lock);
+  ++c->by_kind[key];
+}
+
+void report_live_after(Microsoft::WRL::ComPtr<ID3D12Device> device, uint32_t generation) {
+  std::thread([device, generation] {
+    Sleep(10000);
+    Microsoft::WRL::ComPtr<ID3D12InfoQueue1> q;
+    Microsoft::WRL::ComPtr<ID3D12DebugDevice> dd;
+    if (FAILED(device.As(&q)) || FAILED(device.As(&dd))) return;
+    LiveCount c;
+    DWORD cookie = 0;
+    if (FAILED(q->RegisterMessageCallback(&count_live, D3D12_MESSAGE_CALLBACK_IGNORE_FILTERS, &c, &cookie))) return;
+    dd->ReportLiveDeviceObjects(D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL);
+    q->UnregisterMessageCallback(cookie);
+    std::vector<std::pair<uint64_t, std::string>> rows;
+    uint64_t all = 0;
+    {
+      std::lock_guard g(c.lock);
+      for (const auto& [k, n] : c.by_kind) {
+        rows.emplace_back(n, k);
+        all += n;
+      }
+    }
+    std::sort(rows.rbegin(), rows.rend());
+    std::string text;
+    for (size_t i = 0; i < rows.size() && i < 24; ++i) text += (i ? "; " : "") + std::to_string(rows[i].first) + " " + rows[i].second;
+    logf("gpu: the lost device of generation %u still has %llu live objects 10 s after its reattach: %s", generation,
+         static_cast<unsigned long long>(all), text.c_str());
+  }).detach();
+}
+
 // d3d12.h's CLSIDs (CLSID_D3D12DeviceFactory, CLSID_D3D12DeviceRemovedExtendedData), kept here
 // so this file needs no initguid.h.
 constexpr GUID kDeviceFactory = {0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
@@ -346,6 +406,7 @@ HostGpu* make(const HostGpu* old) {
     if (SUCCEEDED(g->device.As(&q)) &&
         SUCCEEDED(q->RegisterMessageCallback(&on_debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie))) {
       logf("gpu: D3D12 debug layer on; its messages follow in this log");
+      g_debug_layer = true;
     }
   }
   if (gbv) {
@@ -470,6 +531,7 @@ void reattach(HostGpu* lost) {
        static_cast<double>(GetTickCount64() - t0) / 1000.0, forgets.size());
   // The lost device's HostGpu is kept: threads may still hold it (its fence reads every value
   // as done, so their waits end).
+  if (g_debug_layer) report_live_after(lost->device, lost->generation);
 }
 
 }  // namespace

@@ -2312,12 +2312,25 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (host) {
     // A texture the GPU renders into: its own view, no copy from title memory.
     if (host->GetDesc().SampleDesc.Count > 1) return;  // multisampled: a view of its own kind, not yet
+    // Its mips as the host texture has them: a T# may name more (the title placed textures of
+    // other shapes at this memory), and a view past the texture's mips reads past its memory (a
+    // page fault in a gap of the GPU's address space; the "sole" analysis of 868f80d5, 2026-12-03).
+    const UINT host_mips = std::max<UINT>(host->GetDesc().MipLevels, 1u);
+    const UINT view_mips = std::min<UINT>(mips, host_mips);
+    if (view_mips < mips) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 24) {
+        logf("gpu: a T# of %u mips over a host texture of %u (%llux%u format %u, type %u, at 0x%llx): its view takes %u", mips, host_mips,
+             static_cast<unsigned long long>(host->GetDesc().Width), host->GetDesc().Height, host->GetDesc().Format, words[3] >> 28,
+             static_cast<unsigned long long>(address), view_mips);
+      }
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE slot{};
     const uint32_t index = allocate_view_slot(&slot);
     if (!index) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
     uint32_t image_flags = 0;
-    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, mips, image_flags)) {
+    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, view_mips, image_flags)) {
       release_view_slot(index);  // a view the host takes none of: the slot is free again
       return;
     }
@@ -2338,18 +2351,18 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     if (array2d) {
       const UINT plane = v.Texture2D.PlaneSlice;
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-      v.Texture2DArray = {0, mips, 0, 1, plane, 0.0f};
+      v.Texture2DArray = {0, view_mips, 0, 1, plane, 0.0f};
       image_flags |= shader::kImageArray;
     }
     if (three_d) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-      v.Texture3D = {0, mips, 0.0f};
+      v.Texture3D = {0, view_mips, 0.0f};
     } else if (cube && slices == 6) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-      v.TextureCube = {0, mips, 0.0f};
+      v.TextureCube = {0, view_mips, 0.0f};
     } else if (cube) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-      v.TextureCubeArray = {0, mips, 0, slices / 6, 0.0f};
+      v.TextureCubeArray = {0, view_mips, 0, slices / 6, 0.0f};
       image_flags |= shader::kImageArray;
     }
     b->device->CreateShaderResourceView(host, &v, slot);
@@ -2365,7 +2378,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       }
       D3D12_SHADER_RESOURCE_VIEW_DESC a = v;
       a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-      a.Texture2DArray = {0, mips, 0, slices, 0, 0.0f};
+      a.Texture2DArray = {0, view_mips, 0, slices, 0, 0.0f};
       b->device->CreateShaderResourceView(host, &a, alt_slot);
       ib.alt = alt;
     }
