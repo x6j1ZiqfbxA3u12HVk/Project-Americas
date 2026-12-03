@@ -49,6 +49,7 @@ enum Op : uint16_t {
   kSetBlendFactor = 23,
   kSetStencilRef = 24,
   kSetPipelineState = 25,
+  kResourceBarrier = 26,
   kSetDescriptorHeaps = 32,
   kSetComputeRootSignature = 33,
   kSetGraphicsRootSignature = 34,

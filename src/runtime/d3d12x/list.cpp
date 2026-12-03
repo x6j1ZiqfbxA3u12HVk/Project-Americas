@@ -1098,6 +1098,15 @@ struct Indirect {
   uint64_t count_offset = 0;
 };
 
+// The title's barriers (Barrier, ResourceBarrier, the pipeline syncs) order our work, as the
+// console's: there dispatches run back to back and overlap unless the title asks for a barrier
+// (SDK D3D12_RESOURCE_UAV_BARRIER). AMERICAS_DISPATCH_BARRIERS=1 (read at each use, so the lab's
+// `set` takes it) puts a barrier on every shader write after each dispatch, as before 2026-12-03.
+bool barrier_after_each_dispatch() {
+  char v[4] = {};
+  return GetEnvironmentVariableA("AMERICAS_DISPATCH_BARRIERS", v, sizeof v) == 1 && v[0] == '1';
+}
+
 // AMERICAS_GPU_TIMING (below): a timed call's start and end in a list; -1 without timing.
 int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name);
 void timing_end(ID3D12GraphicsCommandList* list, int64_t n);
@@ -1774,9 +1783,11 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
       list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
     }
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    list->ResourceBarrier(1, &b);
+    if (barrier_after_each_dispatch()) {
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+      list->ResourceBarrier(1, &b);
+    }
     timing_end(list, timed);
     ++g_dispatches_run;
     return;
@@ -1844,9 +1855,11 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
     list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
   }
-  D3D12_RESOURCE_BARRIER b{};
-  b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  list->ResourceBarrier(1, &b);
+  if (barrier_after_each_dispatch()) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    list->ResourceBarrier(1, &b);
+  }
   timing_end(list, timed);
   ++g_dispatches_run;
   if (ambient_after(compute_marker_of(h.pipeline))) record_ambient(h, list);
@@ -2556,10 +2569,12 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
   ID3D12PipelineState* copy = copy_arguments_pipeline();
   ID3D12RootSignature* split_root = translated_split_root_signature();
   if (!copy || !split_root || !to) return false;
-  // On the GPU after the work before it.
+  // On the GPU in the list's order: the title's barrier before an ExecuteIndirect orders the work
+  // that wrote its arguments (the console's command processor reads them there), so a barrier of
+  // our own only with one after each dispatch. The one after the copy is ours: it wrote them.
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  list->ResourceBarrier(1, &uav);
+  if (barrier_after_each_dispatch()) list->ResourceBarrier(1, &uav);
   list->SetComputeRootSignature(split_root);
   list->SetComputeRootUnorderedAccessView(1, table);
   list->SetComputeRootUnorderedAccessView(2, to->GetGPUVirtualAddress());
@@ -4040,6 +4055,8 @@ void forward_command(CommandList* l, Command& c) {
     case kSetIndexBuffer:
     case kSyncTopOfPipe:
     case kSyncBottomOfPipe:
+    case kBarrier:
+    case kResourceBarrier:
     case kSetQuadSampleMask:
     case kExecuteIndirect: break;
     default: return;  // the rest (copies, queries, ...) is not run on the host yet
@@ -4241,6 +4258,18 @@ void forward_command(CommandList* l, Command& c) {
       // The console's pipeline syncs (flushes, idles, cache writebacks and invalidations, by
       // their flags): on the host, all earlier work's memory writes seen by what follows.
       if (!c.a[0]) return;
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+      list->ResourceBarrier(1, &b);
+      return;
+    }
+    case kBarrier:
+    case kResourceBarrier: {
+      // The title's barriers (Barrier: groups of enhanced barriers; ResourceBarrier: D3D12's),
+      // by their count: one barrier on every shader write. Host textures move to the states
+      // their uses need on their own (transitions at each use), so only the order is taken,
+      // as jaxe does (`barrier_groups`). With a barrier after each dispatch they add nothing.
+      if (!c.a[0] || barrier_after_each_dispatch()) return;
       D3D12_RESOURCE_BARRIER b{};
       b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
       list->ResourceBarrier(1, &b);
@@ -4948,7 +4977,7 @@ const char* op_name(uint16_t op) {
     case 80: return "DispatchX";
     case 101: return "DriverHintX";
     case 129: return "DispatchMesh";
-    case 26: return "ResourceBarrier";
+    case kResourceBarrier: return "ResourceBarrier";
     case kDrawInstanced: return "DrawInstanced";
     case kDrawIndexedInstanced: return "DrawIndexedInstanced";
     case kDispatch: return "Dispatch";
