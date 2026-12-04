@@ -128,6 +128,7 @@ struct PipelineState : Object {
   std::atomic<ID3D12PipelineState*> host_compute{nullptr};  // made on a worker thread, owned by `host`
   std::string compute_marker;           // its program's
   std::vector<UserSlot> compute_layout;  // where its root parameters go (user-data dwords)
+  bool builder = false;                  // a stage of the ray-tracing structure builder (builder_pipeline)
   std::atomic<bool> compute_tried{false};  // a job has run (made or refused)
   std::atomic<bool> compute_done{false};   // that job has finished: made, refused or not precompiled
   std::atomic<uint64_t> compute_wait_since{0};  // the first dispatch that waited for it (its tick)
@@ -595,10 +596,32 @@ void queue_host_compute(PipelineState* p, bool front) {
 // when the title creates it: the title creates thousands at boot, and the driver's compiler
 // kept ~15 GB of commit after making them all, which starved the run of memory past Confirm.
 // AMERICAS_EAGER_COMPUTE=1 makes them all at creation again.
+// The console's ray-tracing structure builder (XboxBvhBuilder.dll): its compute programs are the
+// ones whose layout places a root parameter at user-data dword 16 or above (a spilled table, list.cpp).
+// Kept alive (referenced) for the run: builder_pipelines_made looks at all of them.
+std::mutex g_builder_lock;
+std::vector<PipelineState*> g_builder;
+
 void start_host_compute(PipelineState* p, const std::string& marker) {
   p->compute = true;
   p->compute_marker = marker;
+  for (const UserSlot& u : p->compute_layout) p->builder = p->builder || (u.user >= 16 && (u.root == 0 || u.root == 1 || u.root == 3));
   static const bool eager = GetEnvironmentVariableA("AMERICAS_EAGER_COMPUTE", nullptr, 0) != 0;
+  static const bool builder_on = GetEnvironmentVariableA("AMERICAS_BVH_BUILDER", nullptr, 0) != 0;
+  if (p->builder) {
+    add_ref(p);
+    size_t n = 0;
+    {
+      std::lock_guard g(g_builder_lock);
+      g_builder.push_back(p);
+      n = g_builder.size();
+    }
+    if (n <= 64) logf("gpu: the structure builder's pipeline %zu: %s", n, marker.c_str());
+    // Its stages run all or none (list.cpp, builder_runs): all of them are made now, not at
+    // their first dispatches over the next frames.
+    if (builder_on) note_dispatched(marker);  // for the next prebuild (used.txt): made here, not at a dispatch
+    if (builder_on && !eager) queue_host_compute(p, false);
+  }
   if (eager) queue_host_compute(p, false);
 }
 
@@ -944,6 +967,27 @@ ID3D12PipelineState* host_compute_pipeline(const void* object, const void** root
     }
   }
   return host;
+}
+
+bool builder_pipeline(const void* object) {
+  Object* o = object_of_kind(object, pipeline_kind());
+  return o && static_cast<const PipelineState*>(o)->builder;
+}
+
+bool builder_pipelines_made(size_t* count, std::string* missing) {
+  std::lock_guard g(g_builder_lock);
+  if (count) *count = g_builder.size();
+  bool all = !g_builder.empty();
+  for (PipelineState* p : g_builder) {
+    if (p->host_compute.load(std::memory_order_acquire)) continue;
+    all = false;
+    host_compute_pipeline(p, nullptr);  // queues it (at the front) when no job has run yet
+    if (missing && missing->size() < 400) {
+      *missing += (missing->empty() ? "" : ", ") + p->compute_marker.substr(0, 16) +
+                  (p->compute_done.load() ? " (not precompiled or refused)" : " (being made)");
+    }
+  }
+  return all;
 }
 
 const HostSplit* host_compute_split(const void* object) {

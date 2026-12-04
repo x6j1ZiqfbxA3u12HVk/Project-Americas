@@ -291,6 +291,20 @@ def main():
             src = src.replace(loop_guard, probe % (k, cap), 1)
         src = src.replace("uint am_spins = 0u;", "uint am_spins = 0u; am_atomic(2u, am_u64(4032u, 0xFFu), 1u, 0u);", 1)
         print("loops probed:", n)
+    elif how == "sgprs":
+        # After each write of the SGPRs <r1,r2,...> (comma-separated): debug slot 100+k (k: the
+        # register's place in the list) dword 0 the writes, 1 the largest value, 2 the writes of
+        # 0, 3 the last. Several registers in one variant (the debug buffer keeps its slots: a second
+        # probe of the same slot adds to the first).
+        regs = [int(x) for x in args[0].split(",")]
+        for k, reg in enumerate(regs):
+            base = 64 * (100 + k)
+            tail = ("{ uint64_t am_db = am_u64(%du, 0xFFu); uint am_x = s[%d]; am_atomic(2u, am_db, 1u, 0u); "
+                    "am_atomic(7u, am_db + 4u, am_x, 0u); if (am_x == 0u) am_atomic(2u, am_db + 8u, 1u, 0u); am_store(am_db + 12u, am_x); }"
+                    % (base, reg))
+            pat = re.compile(r"(s\[%d\] = [^;]*;)" % reg)
+            src, n = pat.subn(lambda m: m.group(1) + " " + tail, src)
+            print("writes of s[%d] probed: %d (slot %d)" % (reg, n, 100 + k))
     elif how == "probesgpr":
         # After each write of SGPR <r>: debug slot 2 the largest value (as bits), slot 3 the
         # writes, slot 4 the writes whose value read as a float and made an integer is <lo> or more

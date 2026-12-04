@@ -686,7 +686,13 @@ const uint8_t* data_of(const Recording& r, const Command& c) { return c.data_siz
 bool track(HostList& h, const Recording& r, const Command& c) {
   const size_t index = static_cast<size_t>(c.a[0]);
   switch (c.op) {
+    // A root signature set again keeps the root arguments bound for it (D3D12: only a different
+    // one makes them stale). The structure builder sets its compute root signature again between
+    // dispatches without setting its constants again: cleared, its copy program's step read 0 and
+    // spun to its loop guard (a probe of 128f80d5 in the lab, 2026-12-04: the step 0 in 53 % of its
+    // threads, 16 s of a frame's GPU time).
     case kSetGraphicsRootSignature:
+      if (h.root_signature == reinterpret_cast<const void*>(c.a[0])) return true;
       h.root_signature = reinterpret_cast<const void*>(c.a[0]);
       for (auto& v : h.constants) v.clear();
       std::fill(std::begin(h.args), std::end(h.args), 0);
@@ -715,6 +721,7 @@ bool track(HostList& h, const Recording& r, const Command& c) {
       }
       return true;
     case kSetComputeRootSignature:
+      if (h.compute_root_signature == reinterpret_cast<const void*>(c.a[0])) return true;
       h.compute_root_signature = reinterpret_cast<const void*>(c.a[0]);
       for (auto& v : h.compute_constants) v.clear();
       std::fill(std::begin(h.compute_args), std::end(h.compute_args), 0);
@@ -1500,6 +1507,62 @@ void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const 
 
 bool op_left_out(const void* pipeline, const char* kind);  // the frame lab's "upto" (below)
 
+// The console's ray-tracing structure builder (XboxBvhBuilder.dll; builder_pipeline: the programs
+// that spill user data) runs all or none, as the reference fork's (lobomfz--victory-xmem,
+// pipeline.rs `Builder`): its stages feed each other through memory, and a stage that runs on what
+// a dropped stage never wrote computes its store offsets from garbage and stores over the title's
+// own objects, between which the structures lie (the hang in 24ea's rounds on 2026-11-30 came with
+// stages run while others were still being made or skipped). So a builder dispatch runs only when
+// AMERICAS_BVH_BUILDER=1, every builder pipeline the title created has its host pipeline (all are
+// made when created, pipeline.cpp), and from the frame after that held; a stage that cannot run
+// after all rests the builder for the rest of that frame and the next (builder_rests). Frames: the
+// presents, and the lab's replays.
+std::atomic<uint64_t> g_lab_frames{0};
+std::mutex g_builder_gate_lock;
+uint64_t g_builder_rests_until = 0;  // no stage runs before this frame
+bool g_builder_whole = false;        // every builder pipeline made, at the last look
+
+uint64_t builder_frame() { return frames_presented() + g_lab_frames.load(std::memory_order_relaxed); }
+
+void builder_rests(const char* why) {
+  {
+    std::lock_guard g(g_builder_gate_lock);
+    g_builder_rests_until = std::max(g_builder_rests_until, builder_frame() + 2);
+  }
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 20) {
+    logf("gpu: the ray-tracing structure builder rests for this frame and the next (%s): its stages run all or none", why);
+  }
+}
+
+bool builder_runs() {
+  static const bool allowed = [] {
+    char v[4] = {};
+    return GetEnvironmentVariableA("AMERICAS_BVH_BUILDER", v, sizeof v) == 1 && v[0] == '1';
+  }();
+  if (!allowed) return false;
+  const uint64_t frame = builder_frame();
+  size_t count = 0;
+  std::string missing;
+  const bool made = builder_pipelines_made(&count, &missing);
+  std::lock_guard g(g_builder_gate_lock);
+  if (!made) {
+    if (g_builder_whole) g_builder_rests_until = std::max(g_builder_rests_until, frame + 2);  // a stage ran this frame
+    g_builder_whole = false;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      logf("gpu: the ray-tracing structure builder waits: not all of its %zu pipelines are made (%s)", count, missing.c_str());
+    }
+    return false;
+  }
+  if (!g_builder_whole) {
+    g_builder_whole = true;
+    g_builder_rests_until = std::max(g_builder_rests_until, frame + 1);  // a whole frame, from the next
+    logf("gpu: the ray-tracing structure builder runs from the next frame: all %zu of its pipelines are made", count);
+  }
+  return frame >= g_builder_rests_until;
+}
+
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
@@ -1555,6 +1618,17 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       logf("gpu: GPU-based validation for a list running %s", compute_marker_of(h.pipeline).substr(0, 16).c_str());
     }
   }
+  const bool builder = builder_pipeline(h.pipeline);
+  if (builder && !builder_runs()) {
+    ++g_dispatches_skipped;
+    note_skip("dispatch: ray-tracing structure builder (off or resting)");
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: a dispatch of the structure builder's %s skipped (off, waiting for its pipelines, or resting; AMERICAS_BVH_BUILDER=1 runs it)",
+           compute_marker_of(h.pipeline).substr(0, 16).c_str());
+    }
+    return;
+  }
   const void* rs_object = nullptr;
   // AMERICAS_PIPELINE_WAIT_MS: how long dispatches of one pipeline wait for it in all (5 s).
   static const uint32_t wait_ms = [] {
@@ -1566,6 +1640,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   const RootSignatureDesc* rs = root_signature_desc(h.compute_root_signature ? h.compute_root_signature : rs_object);
   if (!pso || !rs) {
     ++g_dispatches_skipped;
+    if (builder) builder_rests(!pso ? "a stage without its host pipeline" : "a stage without a root signature");
     note_skip(!pso ? "dispatch: no host pipeline (not made yet, or failed)" : "dispatch: no root signature");
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 12) {
@@ -1577,6 +1652,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
   if (!table) {
     ++g_dispatches_skipped;
+    if (builder) builder_rests("a stage without its binding table");
     note_skip("dispatch: no binding table");
     return;
   }
@@ -1617,25 +1693,15 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       }
     }
     if (spill_dwords) {
-      // Only the console's ray-tracing structure builder (XboxBvhBuilder.dll) spills its user data.
-      // Its stages feed each other through memory and only work all together; given real
-      // arguments, they hung the GPU at the world's start (2 s TDR in the giant 24ea's rounds). Off
-      // until ray tracing is done (AMERICAS_BVH_BUILDER=1 runs it): the world renders without its
-      // structures.
-      static const bool builder = GetEnvironmentVariableA("AMERICAS_BVH_BUILDER", nullptr, 0) != 0;
-      if (!builder) {
-        ++g_dispatches_skipped;
-        note_skip("dispatch: ray-tracing structure builder (off)");
-        static std::atomic<int> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-          logf("gpu: a dispatch of the structure builder's %s skipped (AMERICAS_BVH_BUILDER=1 runs it)",
-               compute_marker_of(h.pipeline).substr(0, 16).c_str());
-        }
-        return;
-      }
+      // Only the console's ray-tracing structure builder spills its user data (builder_runs above).
       if (const uint64_t spilled = spill_table(spill, spill_dwords)) {
         cs[0] = static_cast<uint32_t>(spilled);
         cs[1] = static_cast<uint32_t>(spilled >> 32) & 0xFFu;
+      } else if (builder) {
+        ++g_dispatches_skipped;
+        builder_rests("no room for a stage's spilled user data");
+        note_skip("dispatch: no spilled user-data table");
+        return;
       }
     }
     // The descriptor heaps' addresses (root types 5 and 6) where the program's register table
@@ -1752,6 +1818,16 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
                std::to_string(h.compute_constants[k].size()) + "c";
       }
       logf("gpu: watched %s: layout%s", watched.c_str(), why.c_str());
+      // The first 16 bytes at each root view's address (a structure's header, for the
+      // structure builder's programs), as the CPU sees them at recording.
+      for (size_t k = 0; k < rs->parameters.size() && k < HostList::kParams; ++k) {
+        const uint32_t type = rs->parameters[k].type;
+        if ((type != 2 && type != 3 && type != 4) || !h.compute_args[k]) continue;
+        uint32_t head[4] = {};
+        const bool read = guarded_copy(head, reinterpret_cast<const void*>(h.compute_args[k]), sizeof head);
+        logf("gpu: watched %s: p%zu at 0x%s: %s", watched.c_str(), k, hex(h.compute_args[k]).c_str(),
+             read ? (hex(head[0]) + " " + hex(head[1]) + " " + hex(head[2]) + " " + hex(head[3])).c_str() : "not readable");
+      }
     }
   }
   {
@@ -1770,6 +1846,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   if (indirect) {
     if (split) {
       ++g_dispatches_skipped;
+      if (builder) builder_rests("an indirect stage run in parts");
       note_skip("dispatch: indirect dispatch of a program run in parts");
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: an indirect dispatch of a program run in parts: skipped");
@@ -1805,7 +1882,10 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   // at most 65,535 groups a dimension, the console more; those are skipped, not sent.
   uint64_t gx = static_cast<uint32_t>(c.a[0]), gy = static_cast<uint32_t>(c.a[1]), gz = static_cast<uint32_t>(c.a[2]);
   if (c.op == 80 && (c.a[3] & 0x20)) {
-    // Counted in threads: the groups that hold them.
+    // Counted in threads: the groups that hold them. The structure builder's programs are told the
+    // count (user constant 16): the lanes past it do not run, as on the console
+    // (shader::TranslateInput::counted_in_threads).
+    if (builder) cs[16] = static_cast<uint32_t>(gx);
     uint32_t size[3];
     if (compute_group_size(h.pipeline, size)) {
       gx = (gx + size[0] - 1) / size[0];
@@ -3582,8 +3662,9 @@ int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64
 void watch_writes_from(uint64_t address);
 
 void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
-  const auto skip = [](const char* why) {
+  const auto skip = [&h](const char* why) {
     ++g_indirect_skipped;
+    if (builder_pipeline(h.pipeline)) builder_rests("an indirect stage not run");
     note_skip("ExecuteIndirect not run (see its log line)");
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 16) logf("gpu: an ExecuteIndirect not run: %s", why);
@@ -4520,6 +4601,13 @@ HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeli
   // A host list never submitted gives its allocator back, its parts' too.
   HostList& h = self->host;
   if (h.open) host_close(h);
+  // A reset list has no root signatures bound (one set again keeps its arguments only within a
+  // recording: kSetComputeRootSignature).
+  h.root_signature = h.compute_root_signature = nullptr;
+  for (auto& v : h.constants) v.clear();
+  for (auto& v : h.compute_constants) v.clear();
+  std::fill(std::begin(h.args), std::end(h.args), 0);
+  std::fill(std::begin(h.compute_args), std::end(h.compute_args), 0);
   if (h.ready) h.allocators[h.current].fence = 0;
   h.ready = false;
   for (Part& part : h.parts) {
@@ -5858,6 +5946,7 @@ void note_recording_targets(const Recording& r) {
 // meanwhile (its render thread is in the lab), so what the commands name is alive.
 void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
                        std::vector<void*>& lists) {
+  g_lab_frames.fetch_add(1, std::memory_order_relaxed);  // a replayed frame (builder_frame)
   for (size_t i = 0; i < recordings.size(); ++i) {
     if (lists.size() <= i) lists.push_back(make_object<CommandList>(list_kind()));
     auto* l = static_cast<CommandList*>(lists[i]);

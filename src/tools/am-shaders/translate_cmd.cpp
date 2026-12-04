@@ -127,6 +127,16 @@ shader::TranslateInput input_of(const std::vector<uint8_t>& container, const sha
   in.cs_rsrc2 = p.cs_rsrc2;
   in.ps_input_addr = p.ps_input_addr;
   for (int k = 0; k < 3; ++k) in.cs_threads[k] = p.cs_threads[k];
+  // The ray-tracing structure builder's programs (root parameters in a spilled user-data table:
+  // every one at user-data dword 16 or above) are dispatched by counts of threads.
+  if (p.stage == shader::HwStage::Cs) {
+    bool spilled = false, low = false;
+    for (const shader::RootArrival& r : p.root_layout) {
+      if (r.root == 4 || r.sgprs == 0) continue;
+      (r.user >= 16 ? spilled : low) = true;
+    }
+    in.counted_in_threads = spilled && !low;
+  }
   return in;
 }
 
@@ -214,6 +224,13 @@ int translate(const std::string& wanted, const fs::path& pack_dir, const fs::pat
                       t.lanes ? "lanes as threads" : "the wave's masks", t.hlsl.size() >> 10, deepest, t.nested_depth,
                       narrow(hlsl.wstring()).c_str());
           if (!t.lanes && !shader::mask_conflict().empty()) std::printf("  masks because of %s\n", shader::mask_conflict().c_str());
+          // Where its root parameters arrive (root type, user-data dword, root parameter, SGPRs):
+          // dwords 16 and above are in the spilled table, at byte 4 * (dword - 16).
+          if (!pr.root_layout.empty()) {
+            std::printf("  root layout:");
+            for (const shader::RootArrival& r : pr.root_layout) std::printf(" [root %u s%u param %u, %u]", r.root, r.user, r.slot, r.sgprs);
+            std::printf("\n");
+          }
           std::fflush(stdout);
           // AM_SHADERS_O0=1: unoptimized over 1 MiB, as the service once did (to compare what the driver does).
           const bool huge = t.hlsl.size() > (1u << 20) && GetEnvironmentVariableA("AM_SHADERS_O0", nullptr, 0);

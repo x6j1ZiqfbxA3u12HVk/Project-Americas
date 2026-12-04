@@ -140,6 +140,17 @@ struct TranslateInput {
   // loads take the first lane's address: the compiler keeps them, and what is computed from
   // them, in scalar registers. Off, the output is unchanged.
   bool uniform_scalars = false;
+  // A compute program the title dispatches by a count of threads (DispatchX with the dispatch
+  // initiator's "use thread dimensions" bit, 0x20), whose last group may be partial: the console's
+  // ray-tracing structure builder's programs of one dimension (those whose root parameters arrive
+  // in a spilled user-data table). On the console the lanes past the count do not run; they count
+  // the lanes of a wave and store (the reference fork, lobomfz--victory-xmem, lower.rs
+  // `counted_in_threads`: a rehydration stage run on whole groups stored over the structures after
+  // its own). The runtime gives the count of threads in x in user constant 16 (am_user[4].x; 0: a
+  // dispatch of groups, every lane runs); the lanes past it start with EXEC off, and a wave with
+  // none before it returns (not with s_barrier: its lanes stay, EXEC off). Off, the output is
+  // unchanged.
+  bool counted_in_threads = false;
   // Split mode (compute programs in the goto form whose group is one wave): the program as about
   // this many compute programs ("parts": runs of its blocks in reverse postorder, cut where few
   // branches cross, and before every block dozens of branches reach), for programs too large

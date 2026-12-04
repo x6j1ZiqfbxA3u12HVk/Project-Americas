@@ -199,6 +199,12 @@ struct HostSplit {
   mutable std::atomic<uint32_t> rounds{256};  // the rounds its dispatches record (list.cpp: from the rounds they used)
 };
 const HostSplit* host_compute_split(const void* console_pipeline);
+// The console's ray-tracing structure builder (XboxBvhBuilder.dll): whether a compute pipeline is
+// one of its stages (its program spills user data past dword 16), and whether every stage the
+// title has created has its host pipeline (those not made yet are queued at the front; `missing`
+// names them). Its stages run all or none (list.cpp, builder_runs).
+bool builder_pipeline(const void* console_pipeline);
+bool builder_pipelines_made(size_t* count, std::string* missing);
 // Where a console compute pipeline's root parameters arrive, from its program's metadata: per
 // root parameter the user-data dword it starts at (s<user> for compute), its root type (0
 // constants, 1 root descriptor, 3 table, 5 / 6 heap addresses) and descriptor dwords. nullptr

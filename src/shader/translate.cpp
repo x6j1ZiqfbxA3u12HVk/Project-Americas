@@ -360,6 +360,8 @@ struct Ctx {
     line(l);
   }
 };
+// Whether the program is the ray-tracing structure builder's, whose buffer atomics stand between fences.
+bool builder_fences(const Ctx& c) { return c.input && c.input->counted_in_threads && c.input->stage == HwStage::Cs; }
 
 // ---- vector operand access by instruction shape ----
 
@@ -2147,6 +2149,13 @@ const std::unordered_map<std::string, Handler>& table() {
         return true;
       };
     }
+    // The ray-tracing structure builder's threads take turns through buffer and global atomics
+    // (its trees are built from the leaves up: the thread that comes second to a node reads what
+    // the first wrote before its atomic). The console's program waits for its writes there (the
+    // waits are not instructions we translate), so in its programs (TranslateInput::
+    // counted_in_threads: the programs with a spilled user-data table) each such atomic stands
+    // between two device memory fences, as in the reference fork (lobomfz--victory-xmem,
+    // lower.rs, `builder_fences`). Other programs' source is unchanged.
     // -- atomics: 32-bit; GLC returns the value before. The ops' numbers are am_atomic's: 0-10 the
     // integer ones below, 11 and 12 the float min and max (global only so far). --
     {
@@ -2165,8 +2174,10 @@ const std::unordered_map<std::string, Handler>& table() {
           }
           c.touch_v(vd + (op == 1 ? 1 : 0));
           const std::string cmp = op == 1 ? "v[" + num(vd + 1) + "]" : "0u";
-          c.line("if (AM_ACT) { uint o = am_atomic(" + num(op) + "u, " + addr + " + uint64_t(int64_t(" + std::to_string(imm) +
-                 ")), v[" + num(vd) + "], " + cmp + ");");
+          const bool fenced = builder_fences(c);
+          c.line(std::string("if (AM_ACT) {") + (fenced ? " DeviceMemoryBarrier();" : "") + " uint o = am_atomic(" + num(op) + "u, " + addr +
+                 " + uint64_t(int64_t(" + std::to_string(imm) + ")), v[" + num(vd) + "], " + cmp + ");");
+          if (fenced) c.line("  DeviceMemoryBarrier();");
           if (c.f(Field::GLC)) c.line("  " + c.vdst(dst) + " = o;");
           c.line("}");
           return true;
@@ -2178,7 +2189,10 @@ const std::unordered_map<std::string, Handler>& table() {
           const uint32_t vd = c.f(Field::VDATA);
           c.touch_v(vd + (op == 1 ? 1 : 0));
           const std::string cmp = op == 1 ? "v[" + num(vd + 1) + "]" : "0u";
+          const bool fenced = builder_fences(c);
+          if (fenced) c.line("  DeviceMemoryBarrier();");
           c.line("  uint o = 4u <= lim ? am_atomic(" + num(op) + "u, p, v[" + num(vd) + "], " + cmp + ") : 0u;");
+          if (fenced) c.line("  DeviceMemoryBarrier();");
           if (c.f(Field::GLC)) c.line("  v[" + num(vd) + "] = o;");
           c.line("}");
           return true;
@@ -4186,13 +4200,15 @@ std::string lane_macros(bool wave64, bool lane) {
 // With the wave's masks a pixel shader's wave operations include helper lanes
 // ([WaveOpsIncludeHelperLanes]: the masks decide who takes part, as the console's EXEC does), so
 // the start leaves them out by coverage too.
-std::string initial_exec(bool wave64, bool lane, bool ps) {
+// `counted`: a dispatch counted in threads (TranslateInput::counted_in_threads): the lanes past
+// the count (am_past) start off.
+std::string initial_exec(bool wave64, bool lane, bool ps, bool counted = false) {
   if (lane) {
-    const std::string x = ps ? "0u - uint(am_in.am_cov != 0u)" : "0xFFFFFFFFu";
+    const std::string x = ps ? "0u - uint(am_in.am_cov != 0u)" : counted ? "select(am_past, 0u, 0xFFFFFFFFu)" : "0xFFFFFFFFu";
     return "  s[126] = " + x + ";" + (wave64 ? " s[127] = s[126];" : "") + "\n";
   }
-  return std::string("  { uint4 b = WaveActiveBallot(") + (ps ? "am_in.am_cov != 0u" : "true") + "); s[126] = b.x; s[127] = " +
-         (wave64 ? "b.y" : "0u") + "; }\n";
+  return std::string("  { uint4 b = WaveActiveBallot(") + (ps ? "am_in.am_cov != 0u" : counted ? "!am_past" : "true") +
+         "); s[126] = b.x; s[127] = " + (wave64 ? "b.y" : "0u") + "; }\n";
 }
 
 // ---- lanes as threads: what each SGPR holds, through the program ----
@@ -6022,6 +6038,9 @@ Translation translate(const TranslateInput& in, Binding binding) {
   if (c.uses_lds || in.lds_bytes) h += "groupshared uint am_lds[" + num(std::max<uint32_t>(in.lds_bytes / 4, 1)) + "];\n";
   const uint32_t tx = mesh ? std::max<uint32_t>(in.ms_threads, 1) : std::max<uint32_t>(in.cs_threads[0], 1),
                  ty = mesh ? 1 : std::max<uint32_t>(in.cs_threads[1], 1), tz = mesh ? 1 : std::max<uint32_t>(in.cs_threads[2], 1);
+  // A dispatch counted in threads (TranslateInput::counted_in_threads): programs of one dimension
+  // with the runtime binding, run whole; its count in user constant 16 (the slices' are 18 and 19).
+  const bool counted = in.counted_in_threads && !mesh && binding == Binding::Runtime && in.split_parts < 2 && tx > 1 && ty == 1 && tz == 1;
   if (mesh) {
     // A mesh program: lane n of the group writes vertex n and primitive n; the record's maxima
     // are the outputs (a primitive the program does not export stays culled).
@@ -6070,6 +6089,10 @@ Translation translate(const TranslateInput& in, Binding binding) {
     if (sliced_program(code_marker(in.code)) && binding == Binding::Runtime && in.split_parts < 2 && user <= 18) {
       h += "  if (am_user[4].z > 1u && (am_gid.x + am_gid.y + am_gid.z) % am_user[4].z != am_user[4].w) return;\n";
     }
+    if (counted) {
+      h += "  const bool am_past = am_user[4].x != 0u && am_gid.x * " + num(tx) + "u + am_tid.x >= am_user[4].x;\n";
+      if (!has_barrier) h += "  if (WaveActiveAllTrue(am_past)) return;\n";
+    }
   }
   const size_t at_sig = h.size();
   h += "  uint s[128];\n  uint v[" + num(nv) + "];\n" + (c.uses_movrel ? "  const uint am_nv = " + num(nv) + "u;\n" : std::string()) + " ";
@@ -6111,7 +6134,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
     if (tid_comps >= 1) h += "  v[1] = am_tid.y;\n";
     if (tid_comps >= 2) h += "  v[2] = am_tid.z;\n";
   }
-  h += initial_exec(c.wave64, c.lane, false);
+  h += initial_exec(c.wave64, c.lane, false, counted);
   const size_t at_typed = h.size();
   for (const uint32_t r : c.typed_vs) {
     h += "  AmTyped am_tb" + num(r) + " = am_typed(uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "]));\n";
