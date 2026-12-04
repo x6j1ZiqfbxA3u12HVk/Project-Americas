@@ -175,6 +175,17 @@ struct TranslateInput {
   // of its own) and ends the thread's pass there; the runtime runs the parts in order, round
   // after round, until every thread is done (Translation: split_*). 0 or 1: one program.
   uint32_t split_parts = 0;
+  // The slot form (docs/notes/slot-map.md; per program: slot-form.txt in the DXIL folder lists
+  // them; with the feedback form, the runtime binding, one part). A T# or S# whose registers only
+  // ever get a scalar load from a descriptor table's or heap's address (root types 3, 5, 6, and
+  // scalar sums and copies of them) is looked up by the place it was read from in the title's
+  // heap, in the runtime's slot map (a uniform read through the scalar cache, and the frame stored
+  // at the slot's mark), not by its words in the binding table (a hash, two probes of the table,
+  // compares, a miss queue). Others keep the binding table. Measured on the hot 786280d5: 170 to
+  // 89 KB of code, 192 to 168 VGPRs. `root_layout`: where the roots arrive (NativeProgram's).
+  // Off, the output is unchanged.
+  bool slot_map = false;
+  std::vector<RootArrival> root_layout;
 };
 
 struct Translation {

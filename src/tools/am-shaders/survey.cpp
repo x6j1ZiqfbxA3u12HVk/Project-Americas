@@ -5,12 +5,16 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -246,6 +250,234 @@ int uses(const std::string& prefix, const fs::path& pack_dir) {
   for (auto& t : threads) t.join();
   for (const std::string& m : found) std::printf("%s\n", m.c_str());
   std::fprintf(stderr, "%zu programs use %s*\n", found.size(), prefix.c_str());
+  return 0;
+}
+
+// ---- am-shaders intent: where each program's descriptors come from ----
+//
+// The references (#3 vesper-shader resource.rs `Source`, lower.rs `handle`/`heap_index`) trace
+// every T#, S# and V# to its source and bind the host's own view: a load from a descriptor table
+// or heap at a known place is a heap index (address >> 5, samplers >> 4), a descriptor built
+// around a root address is a root view, only one each lane has its own goes per lane. Ours finds
+// every T# and S# by hashing its words (the binding table) and every buffer access through the
+// page table. This survey counts, over the programs a run used, how many descriptor uses each
+// way would serve: in program order (registers written once at the start, as compilers emit
+// descriptor loads), a lower bound for the static ones.
+namespace {
+
+enum class From : uint8_t { Unknown, Const, User, Table, TableDynamic, RootMemory, OtherMemory, PerLane, Count };
+const char* from_name(From f) {
+  switch (f) {
+    case From::Unknown: return "unknown";
+    case From::Const: return "constant";
+    case From::User: return "root (built around a root address or constant)";
+    case From::Table: return "table/heap, fixed place";
+    case From::TableDynamic: return "table/heap, place computed from scalars";
+    case From::RootMemory: return "loaded from memory a root address names";
+    case From::OtherMemory: return "loaded through a loaded pointer";
+    case From::PerLane: return "per lane (readfirstlane)";
+    default: return "?";
+  }
+}
+
+struct Prov {
+  From from = From::Unknown;
+  uint8_t root = 0xFF;  // for User: the root type the register arrived as
+  bool derived = false;
+};
+
+struct IntentStats {
+  uint64_t programs = 0, missing = 0;
+  // [use kind][source]: T# (image), S# (sampler), V# (buffer), V# of s_buffer_load
+  uint64_t uses[4][static_cast<int>(From::Count)] = {};
+  uint64_t programs_images_all_heap = 0, programs_with_images = 0, programs_buffers_all_direct = 0, programs_with_buffers = 0;
+  void merge(const IntentStats& o) {
+    programs += o.programs;
+    missing += o.missing;
+    for (int k = 0; k < 4; ++k)
+      for (int f = 0; f < static_cast<int>(From::Count); ++f) uses[k][f] += o.uses[k][f];
+    programs_images_all_heap += o.programs_images_all_heap;
+    programs_with_images += o.programs_with_images;
+    programs_buffers_all_direct += o.programs_buffers_all_direct;
+    programs_with_buffers += o.programs_with_buffers;
+  }
+};
+
+void intent_program(const shader::NativeProgram& p, std::span<const uint32_t> code, IntentStats& st) {
+  std::array<Prov, 128> s{};
+  for (const shader::RootArrival& ra : p.root_layout) {
+    for (uint32_t k = 0; k < ra.sgprs && ra.user + k < s.size(); ++k) s[ra.user + k] = {From::User, ra.root, false};
+  }
+  const auto sgpr = [&](uint32_t r) -> Prov { return r < 106 ? s[r] : Prov{From::Const}; };
+  const auto set = [&](uint32_t r, uint32_t n, Prov v) {
+    for (uint32_t k = 0; k < n && r + k < s.size(); ++k) s[r + k] = v;
+  };
+  const auto loaded_from = [](Prov base, bool dynamic) -> Prov {
+    switch (base.from) {
+      case From::User:
+        if (base.root == 3 || base.root == 5 || base.root == 6) return {dynamic || base.derived ? From::TableDynamic : From::Table, base.root};
+        return {From::RootMemory, base.root};
+      case From::Table:
+      case From::TableDynamic:
+        return {From::TableDynamic, base.root};  // (a table address read from a table: still the heaps)
+      case From::Const: return {From::RootMemory};
+      default: return {From::OtherMemory};
+    }
+  };
+  bool images = false, images_heap = true, buffers = false, buffers_direct = true;
+  const auto use = [&](int kind, uint32_t r) {
+    const Prov v = sgpr(r);
+    ++st.uses[kind][static_cast<int>(v.from)];
+    const bool heap = v.from == From::Table || v.from == From::TableDynamic;
+    if (kind <= 1) {
+      images = true;
+      images_heap = images_heap && heap;
+    } else {
+      buffers = true;
+      buffers_direct = buffers_direct && (heap || v.from == From::User);
+    }
+  };
+  const rd::ProgramScan scan = rd::scan_program(code);
+  for (uint32_t at : scan.starts) {
+    rd::Instruction in;
+    if (rd::decode(code, at, in) != rd::DecodeStatus::Ok || !in.info) continue;
+    const std::string_view name = in.info->name;
+    if (in.encoding == rd::Encoding::Smem) {
+      const uint32_t base = in.field(rd::Field::SBASE) * 2, d = in.field(rd::Field::SDATA), so = in.field(rd::Field::SOFFSET);
+      const bool buffer = name.starts_with("s_buffer_load");
+      if (buffer) use(3, base);
+      uint32_t n = 1;
+      if (name.ends_with("x2")) n = 2;
+      else if (name.ends_with("x4")) n = 4;
+      else if (name.ends_with("x8")) n = 8;
+      else if (name.ends_with("x16")) n = 16;
+      if (name.starts_with("s_load") || buffer) set(d, n, buffer ? Prov{From::RootMemory} : loaded_from(sgpr(base), so != 125));
+      continue;
+    }
+    if (in.encoding == rd::Encoding::Mimg) {
+      use(0, in.field(rd::Field::SRSRC) * 4);
+      if (!name.starts_with("image_load") && !name.starts_with("image_store") && !name.starts_with("image_atomic") &&
+          !name.starts_with("image_get_resinfo") && !name.starts_with("image_bvh")) {
+        use(1, in.field(rd::Field::SSAMP) * 4);
+      }
+      continue;
+    }
+    if (in.encoding == rd::Encoding::Mubuf || in.encoding == rd::Encoding::Mtbuf) {
+      use(2, in.field(rd::Field::SRSRC) * 4);
+      continue;
+    }
+    if (name == "v_readfirstlane_b32" || name == "v_readlane_b32") {
+      set(in.field(rd::Field::VDST), 1, {From::PerLane});
+      continue;
+    }
+    // Scalar ALU: a register that copies one keeps its source; one computed from one keeps its
+    // source's kind as "derived" (a table address plus an offset is still the heaps).
+    if (in.encoding == rd::Encoding::Sop1 || in.encoding == rd::Encoding::Sop2 || in.encoding == rd::Encoding::Sopk) {
+      if (!in.has_field(rd::Field::SDST)) continue;
+      const uint32_t dst = in.field(rd::Field::SDST);
+      const uint32_t width = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64") ? 2 : 1;
+      Prov v{From::Const};
+      bool any = false;
+      for (const rd::Field f : {rd::Field::SSRC0, rd::Field::SSRC1}) {
+        if (!in.has_field(f)) continue;
+        const uint32_t r = in.field(f);
+        if (r >= 106) continue;  // constants, literals, inline values, EXEC/VCC and other specials
+        const Prov a = sgpr(r);
+        if (!any || a.from != From::Const) v = a;
+        any = true;
+      }
+      const bool copy = name.starts_with("s_mov") || name.starts_with("s_cmov") || name.starts_with("s_cselect");
+      if (!copy && v.from != From::Const) v.derived = true;
+      if (in.encoding == rd::Encoding::Sopk && !name.starts_with("s_movk")) v.derived = true;
+      set(dst, width, v);
+    }
+  }
+  ++st.programs;
+  if (images) {
+    ++st.programs_with_images;
+    st.programs_images_all_heap += images_heap;
+  }
+  if (buffers) {
+    ++st.programs_with_buffers;
+    st.programs_buffers_all_direct += buffers_direct;
+  }
+}
+
+}  // namespace
+
+int intent(const fs::path& used_file, const fs::path& pack_dir) {
+  // The markers (48 digits) and pipeline prefixes (16) a run used (cache\d3d12\used.txt).
+  std::set<std::string> wanted;
+  std::ifstream in(used_file);
+  for (std::string l; std::getline(in, l);) {
+    while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+    std::istringstream words(l);
+    std::string w;
+    while (words >> w) {
+      if (w.size() >= 16 && std::all_of(w.begin(), w.begin() + 16, [](char ch) { return std::isxdigit(static_cast<unsigned char>(ch)); })) {
+        wanted.insert(w.substr(0, 16));
+      }
+    }
+  }
+  if (wanted.empty()) {
+    std::fprintf(stderr, "no programs in %s\n", narrow(used_file.wstring()).c_str());
+    return 1;
+  }
+  SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+  const auto files = corpus(pack_dir);
+  std::atomic<size_t> next{0};
+  std::mutex lock;
+  IntentStats total;
+  std::map<std::string, IntentStats> by_stage;
+  std::set<std::string> seen;
+  std::vector<std::thread> threads;
+  for (unsigned w = 0; w < std::max(1u, std::thread::hardware_concurrency()); ++w) {
+    threads.emplace_back([&] {
+      for (size_t i; (i = next.fetch_add(1)) < files.size();) {
+        std::string e;
+        auto v = FileView::open(files[i], e);
+        const auto pc = v ? shader::parse_container(v->bytes(), e) : std::nullopt;
+        const shader::Part* part = pc ? pc->find("DXIL") : nullptr;
+        const auto cs = part ? shader::read_console_shader(part->data, e) : std::nullopt;
+        for (size_t bi = 0; cs && bi < cs->blobs.size(); ++bi) {
+          for (const shader::NativeProgram& p : cs->blobs[bi].programs) {
+            const std::string m = code_marker(cs->blobs[bi].code(p));
+            if (!wanted.count(m.substr(0, 16))) continue;
+            {
+              std::lock_guard<std::mutex> g(lock);
+              if (!seen.insert(m).second) continue;
+            }
+            IntentStats one;
+            intent_program(p, as_dwords(cs->blobs[bi].code(p)), one);
+            std::lock_guard<std::mutex> g(lock);
+            total.merge(one);
+            by_stage[shader::hw_stage_name(p.stage)].merge(one);
+          }
+        }
+      }
+    });
+  }
+  for (auto& t : threads) t.join();
+  const char* kinds[4] = {"T# (images)", "S# (samplers)", "V# (buffer loads/stores)", "V# (scalar buffer loads)"};
+  const auto print = [&](const std::string& title, const IntentStats& st) {
+    std::printf("%s: %llu programs; images all from the heaps in %llu of %llu; buffers all heap or root in %llu of %llu\n", title.c_str(),
+                static_cast<unsigned long long>(st.programs), static_cast<unsigned long long>(st.programs_images_all_heap),
+                static_cast<unsigned long long>(st.programs_with_images), static_cast<unsigned long long>(st.programs_buffers_all_direct),
+                static_cast<unsigned long long>(st.programs_with_buffers));
+    for (int k = 0; k < 4; ++k) {
+      uint64_t all = 0;
+      for (const uint64_t n : st.uses[k]) all += n;
+      if (!all) continue;
+      std::printf("  %-26s %8llu uses:", kinds[k], static_cast<unsigned long long>(all));
+      for (int f = 0; f < static_cast<int>(From::Count); ++f) {
+        if (st.uses[k][f]) std::printf("  %s %.1f%%", from_name(static_cast<From>(f)), 100.0 * st.uses[k][f] / all);
+      }
+      std::printf("\n");
+    }
+  };
+  print("all", total);
+  for (const auto& [stage, st] : by_stage) print(stage, st);
+  std::fprintf(stderr, "%zu of the %zu wanted prefixes found\n", seen.size(), wanted.size());
   return 0;
 }
 

@@ -127,9 +127,38 @@ bool read_blob(std::span<const uint8_t> blob, NativeBlob& out, std::string& erro
         for (uint32_t k = 0; k < count; ++k) {
           const uint64_t at = table + uint64_t{k} * 20;
           uint32_t type = 0, sgprs = 0;
+          RootArrival arrival;
           read(p, at, type);
+          read(p, at + 4, arrival.table_offset);
           read(p, at + 8, sgprs);
-          prog.root_layout.push_back({static_cast<uint8_t>(type), p[at + 16], p[at + 17], static_cast<uint8_t>(sgprs)});
+          read(p, at + 12, arrival.base_register);
+          arrival.root = static_cast<uint8_t>(type);
+          arrival.user = p[at + 16];
+          arrival.slot = p[at + 17];
+          arrival.sgprs = static_cast<uint8_t>(sgprs);
+          prog.root_layout.push_back(arrival);
+        }
+      }
+    }
+    // The resources it uses (console_program.h, UsedResource): record + 0x30 the list, + 0x3c
+    // its count (none: 0xDEADBEEF... and 0).
+    {
+      uint64_t list = 0;
+      uint32_t count = 0;
+      if (read(p, record + 0x30, list) && read(p, record + 0x3c, count) && count <= 4096 && list <= p.size() &&
+          p.size() - list >= uint64_t{count} * 20) {
+        for (uint32_t k = 0; k < count; ++k) {
+          const uint64_t at = list + uint64_t{k} * 20;
+          UsedResource u;
+          u.kind = p[at];
+          u.root = p[at + 1];
+          read(p, at + 4, u.table_offset);
+          read(p, at + 8, u.reg);
+          read(p, at + 12, u.stride);
+          u.regs = p[at + 16];
+          u.user = p[at + 17];
+          u.slot = p[at + 18];
+          prog.used.push_back(u);
         }
       }
     }

@@ -17,5 +17,9 @@ inline constexpr wchar_t kServiceRunningFile[] = L"running.txt";
 // every other program keeps DXIL made from an older but equivalent form (TranslateInput's
 // entry_wqm_quad_reads), so such a change does not compile thousands of programs again.
 inline constexpr wchar_t kCurrentFormFile[] = L"current-form.txt";
+// <dxil dir>\slot-form.txt: programs (markers) that take the slot form (TranslateInput::slot_map,
+// docs/notes/slot-map.md), one a line. Listing one makes its DXIL stale once; others are as they
+// were. The runtime keeps the slot maps while any program is listed.
+inline constexpr wchar_t kSlotFormFile[] = L"slot-form.txt";
 
 }  // namespace am::shader

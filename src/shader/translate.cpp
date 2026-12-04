@@ -170,6 +170,18 @@ struct Ctx {
   // computed where the V# is written (am_tb<r>), not again at every load (a giant program has
   // 3,281 loads of one V# that is written 7 times).
   std::set<uint32_t> typed_vs;
+  // The slot form (TranslateInput::slot_map): the T# and S# groups (first SGPR) looked up by
+  // their place in the title's heap (am_tsl<g>, am_ssl<g>: the slot the last load into the group
+  // read), and the scalar loads that fill them: pc -> (group, an S#), with the group's offset in
+  // the load's destination.
+  std::set<uint32_t> slot_images, slot_samplers;
+  std::set<uint32_t> slot_image_sites, slot_sampler_sites;  // the lookups (pc) that take it
+  struct SlotFill {
+    uint32_t group;
+    uint32_t offset;  // dwords from the load's first destination register
+    bool sampler;
+  };
+  std::map<uint32_t, std::vector<SlotFill>> slot_fills;
   bool uses_movrel = false;  // v_movrel*: am_nv bounds the indexed VGPRs
   bool code_data = false;    // the program reads its own code as data (code_table)
   uint32_t code_first = 0;   // and the dword its instructions end at: the table's start
@@ -623,12 +635,14 @@ bool image(Ctx& c, const ImgOp& op) {
   (void)arr;
   // A lookup made earlier in the block, of registers unchanged since, is used again.
   if (!c.live_images.count(t)) {
-    c.line("am_im_" + num(t) + " = am_image(" + sq(t) + ", " + sq(t + 4) + ");");
+    if (c.slot_image_sites.count(c.pc)) c.line("am_im_" + num(t) + " = am_image_s(am_tsl" + num(t) + ");");
+    else c.line("am_im_" + num(t) + " = am_image(" + sq(t) + ", " + sq(t + 4) + ");");
     c.live_images.insert(t);
     c.image_vars.insert(t);
   }
   if (sampled && !c.live_samplers.count(sa)) {
-    c.line("am_sm_" + num(sa) + " = am_sampler(" + sq(sa) + ");");
+    if (c.slot_sampler_sites.count(c.pc)) c.line("am_sm_" + num(sa) + " = am_sampler_s(am_ssl" + num(sa) + ");");
+    else c.line("am_sm_" + num(sa) + " = am_sampler(" + sq(sa) + ");");
     c.live_samplers.insert(sa);
     c.sampler_vars.insert(sa);
   }
@@ -1975,6 +1989,13 @@ const std::unordered_map<std::string, Handler>& table() {
                      c.sdst(d + g + 2) + " = q.z; " + c.sdst(d + g + 3) + " = q.w; }");
             }
           }
+          // The slot form: the place each descriptor group it fills was read from.
+          if (const auto fills = c.slot_fills.find(c.pc); fills != c.slot_fills.end()) {
+            for (const Ctx::SlotFill& f : fills->second) {
+              c.line(std::string("  ") + (f.sampler ? "am_ssl" : "am_tsl") + num(f.group) + " = " + (f.sampler ? "am_sslot" : "am_tslot") + "(p + " +
+                     num(4 * f.offset) + ");");
+            }
+          }
           c.line("}");
           return true;
         };
@@ -3094,15 +3115,273 @@ float2 am_lod_cube(AmImage im, AmSampler sm, float3 dx, float3 dy) {
   return am_lod_of(max(dot(a, a), dot(b, b)), m);
 }
 )";
+// The slot form's lookups (TranslateInput::slot_map; shader/feedback.h, docs/notes/slot-map.md):
+// a descriptor by the slot of the title's heap it was read from. The slot map's entry is the
+// binding table's (srv, alt, uav, flags), 0 until the runtime makes it; the frame stored at the
+// slot's mark is both the use (the texture budget) and, on an entry still 0, the miss. A place
+// outside the heap, or not at a slot's start, or a group no load filled yet (AM_NO_SLOT) reads the
+// entry one past the last: always 0, the null view, as the binding table gives the all-zero T#.
+const char* kSlotHelpers = R"(
+// ---- the slot form: descriptors by their place in the title's heaps ----
+#define AM_NO_SLOT 0xFFFFFFFFu
+static uint am_vheap = 0u, am_vslots = 0u, am_sheap = 0u, am_sslots = 0u;
+void am_slots_start() {
+  RWByteAddressBuffer f = ResourceDescriptorHeap[AM_FEEDBACK_VIEW];
+  uint4 h = f.Load4(AM_FB_VIEW_HEAP);
+  am_vheap = h.x; am_vslots = h.y; am_sheap = h.z; am_sslots = h.w;
+}
+uint am_tslot(uint64_t p) {
+  uint d = uint(p) - am_vheap;
+  return select(or((p >> 32) != 0, (d & 31u) != 0u), am_vslots, min(d >> 5, am_vslots));
+}
+uint am_sslot(uint64_t p) {
+  uint d = uint(p) - am_sheap;
+  return select(or((p >> 32) != 0, (d & 15u) != 0u), am_sslots, min(d >> 4, am_sslots));
+}
+AmImage am_image_s(uint slot) {
+  slot = WaveReadLaneFirst(min(slot, am_vslots));
+  ByteAddressBuffer m = ResourceDescriptorHeap[AM_SLOT_MAP_VIEW];
+  uint4 v = m.Load4(slot * 16u);
+  RWByteAddressBuffer k = ResourceDescriptorHeap[AM_SLOT_MARKS_VIEW];
+  k.Store(slot * 4u, am_frame);
+  AmImage im;
+  im.srv = v.x; im.alt = v.y; im.uav = v.z; im.flags = v.w;
+  return im;
+}
+AmSampler am_sampler_s(uint slot) {
+  slot = WaveReadLaneFirst(min(slot, am_sslots));
+  ByteAddressBuffer m = ResourceDescriptorHeap[AM_SAMPLER_MAP_VIEW];
+  uint2 v = m.Load2(slot * 8u);
+  AmSampler sm;
+  sm.index = v.x; sm.flags = v.y;
+  return sm;
+}
+)";
+
 // kImageHelpers in a program's form: with the feedback buffer (`marks`) each lookup marks the
-// view slot it found (am_mark; slot 0, the page table's, when it found none).
-std::string image_helpers(bool marks) {
+// view slot it found (am_mark; slot 0, the page table's, when it found none); the slot form's
+// lookups after them (`slots`).
+std::string image_helpers(bool marks, bool slots = false) {
   std::string h = kImageHelpers;
   if (!marks) return h;
   const std::string from = "im.flags = WaveReadLaneFirst(v.w);\n";
   const size_t at = h.find(from);
   if (at != std::string::npos) h.replace(at, from.size(), from + "  am_mark(im.srv);\n");
+  if (slots) {
+    const auto def = [&h](const char* name, uint32_t v) { h += std::string("#define ") + name + " " + num(v) + "u\n"; };
+    def("AM_FB_VIEW_HEAP", kFeedbackViewHeap);
+    def("AM_SLOT_MAP_VIEW", kSlotMapView);
+    def("AM_SLOT_MARKS_VIEW", kSlotMarksView);
+    def("AM_SAMPLER_MAP_VIEW", kSamplerMapView);
+    h += kSlotHelpers;
+  }
   return h;
+}
+
+// The slot form (TranslateInput::slot_map): the lookups that take a descriptor by its place in the
+// title's heap (Ctx::slot_image_sites, slot_sampler_sites), the groups whose place is kept
+// (slot_images, slot_samplers: am_tsl<g>, am_ssl<g>) and the loads that keep it (slot_fills).
+// Reaching definitions over the program's instructions: for each SGPR where each instruction
+// starts, the one instruction that last wrote it on every path there (or none: the value the
+// program started with; or several). An SGPR holds a table address when its definition makes one:
+// a root's own SGPR at the start, the root a table or a heap (types 3, 5, 6; the low half of the
+// address); a copy of one; one plus a number; a shifted number plus one. A lookup takes the slot
+// form when each register of its descriptor was defined by an s_load_dword* from a table address,
+// word k of the group at word k of one descriptor: one load, or loads from the same base and
+// offset register (the same definitions) at offsets 16 bytes apart (a T# read in halves). The
+// place is kept at every load from a table address that fills the group's first register; a
+// lookup reached before any reads AM_NO_SLOT (the null entry, as the binding table gives the
+// all-zero T# the registers hold).
+void find_slot_groups(const TranslateInput& in, const rd::ProgramScan& scan, Ctx& c) {
+  if (scan.indirect) return;
+  const bool merged = in.stage == HwStage::Ms || in.stage == HwStage::Gs || in.stage == HwStage::Hs;
+  const uint32_t user_base = merged ? 8u : 0u;  // console_program.h, RootArrival
+  std::bitset<128> table_root;
+  for (const RootArrival& r : in.root_layout) {
+    if (r.root != 3 && r.root != 5 && r.root != 6) continue;
+    if (r.sgprs && user_base + r.user < 106) table_root.set(user_base + r.user);
+  }
+  const std::vector<uint32_t>& starts = scan.starts;
+  const size_t n = starts.size();
+  std::vector<rd::Instruction> insns(n);
+  std::unordered_map<uint32_t, uint32_t> at_pc;
+  std::set<uint32_t> tgroups, sgroups;
+  for (size_t i = 0; i < n; ++i) {
+    rd::Instruction& x = insns[i];
+    if (rd::decode(in.code, starts[i], x) != rd::DecodeStatus::Ok || !x.info) return;
+    at_pc[starts[i]] = static_cast<uint32_t>(i);
+    if (x.encoding != rd::Encoding::Mimg) continue;
+    const std::string_view name = x.info->name;
+    if (name.starts_with("image_bvh")) continue;
+    tgroups.insert(x.field(Field::SRSRC) * 4);
+    if (name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod") sgroups.insert(x.field(Field::SSAMP) * 4);
+  }
+  if (tgroups.empty() && sgroups.empty()) return;
+  // Successors of each instruction (as mask_kinds finds them); a call or a jump we cannot follow
+  // leaves the program in the binding table's form.
+  std::vector<std::array<uint32_t, 2>> succ(n, {UINT32_MAX, UINT32_MAX});
+  for (size_t i = 0; i < n; ++i) {
+    const rd::Instruction& x = insns[i];
+    const std::string_view name = x.info->name;
+    const uint32_t next = starts[i] + x.dwords;
+    const auto index = [&](uint64_t pc) {
+      const auto it = at_pc.find(static_cast<uint32_t>(pc));
+      return it == at_pc.end() ? UINT32_MAX : it->second;
+    };
+    if (x.info->flags & rd::kTerminator) continue;
+    if (name == "s_swappc_b64") return;
+    if (name == "s_setpc_b64") {
+      const int64_t t = rd::far_jump_target(scan, starts[i]);
+      if (t < 0) return;
+      succ[i][0] = index(static_cast<uint64_t>(t));
+      continue;
+    }
+    if (x.info->flags & rd::kBranch) {
+      succ[i][0] = index(static_cast<uint64_t>(static_cast<int64_t>(next) + static_cast<int16_t>(x.field(Field::SIMM16))));
+      if (name != "s_branch") succ[i][1] = index(next);
+      continue;
+    }
+    succ[i][0] = index(next);
+  }
+  // Definitions: kEntry (the program's start), kMany (several reach), else the instruction's index.
+  constexpr uint32_t kUnreached = UINT32_MAX, kMany = UINT32_MAX - 1, kEntry = UINT32_MAX - 2;
+  using Defs = std::array<uint32_t, 106>;
+  std::vector<Defs> at(n);
+  for (Defs& d : at) d.fill(kUnreached);
+  at[0].fill(kEntry);
+  std::vector<std::pair<uint32_t, uint32_t>> w;
+  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> writes(n);
+  for (size_t i = 0; i < n; ++i) sgpr_writes(insns[i], c.wave64, writes[i]);
+  std::vector<uint32_t> work{0};
+  std::vector<bool> queued(n, false);
+  queued[0] = true;
+  while (!work.empty()) {
+    const uint32_t i = work.back();
+    work.pop_back();
+    queued[i] = false;
+    Defs out = at[i];
+    for (const auto& [first, count] : writes[i]) {
+      for (uint32_t r = first; r < first + count && r < 106; ++r) out[r] = i;
+    }
+    for (const uint32_t s : succ[i]) {
+      if (s == UINT32_MAX) continue;
+      bool changed = false;
+      for (uint32_t r = 0; r < 106; ++r) {
+        uint32_t& d = at[s][r];
+        const uint32_t v = d == kUnreached ? out[r] : d == out[r] ? d : kMany;
+        if (v != d) {
+          d = v;
+          changed = true;
+        }
+      }
+      if (changed && !queued[s]) {
+        queued[s] = true;
+        work.push_back(s);
+      }
+    }
+  }
+  // Whether SGPR r holds a table address where instruction i starts.
+  std::unordered_map<uint64_t, int8_t> memo;  // (definition, register) -> 1 yes, 0 no, -1 being found
+  std::function<bool(uint32_t, uint32_t)> address_at;
+  const auto made = [&](uint32_t j, uint32_t r) -> bool {  // definition j, register r
+    const uint64_t key = (uint64_t{j} << 8) | r;
+    if (const auto it = memo.find(key); it != memo.end()) return it->second == 1;
+    memo[key] = -1;
+    const rd::Instruction& x = insns[j];
+    const std::string_view name = x.info->name;
+    const auto src = [&](Field f, uint32_t& s) {
+      if (!x.has_field(f)) return false;
+      s = x.field(f);
+      return s < 106;
+    };
+    uint32_t a = 0, b = 0;
+    const bool ra = src(Field::SSRC0, a), rb = src(Field::SSRC1, b);
+    bool yes = false;
+    if (x.encoding == rd::Encoding::Sop1) {
+      const uint32_t dst = x.field(Field::SDST);
+      if (name == "s_mov_b32") yes = ra && address_at(j, a);
+      else if (name == "s_mov_b64") yes = ra && r >= dst && a + (r - dst) < 106 && address_at(j, a + (r - dst));
+      else if (name == "s_cmov_b32") yes = ra && address_at(j, a) && address_at(j, r);
+    } else if (x.encoding == rd::Encoding::Sop2) {
+      if (name == "s_cselect_b32") yes = ra && rb && address_at(j, a) && address_at(j, b);
+      else if (name == "s_add_u32" || name == "s_add_i32") yes = (ra && address_at(j, a)) || (rb && address_at(j, b));
+      else if (name == "s_sub_u32" || name == "s_sub_i32") yes = ra && address_at(j, a);
+      else if (name.starts_with("s_lshl") && name.ends_with("_add_u32")) yes = rb && address_at(j, b);
+    } else if (x.encoding == rd::Encoding::Sopk) {
+      yes = name == "s_addk_i32" && address_at(j, r);
+    }
+    memo[key] = yes ? 1 : 0;
+    return yes;
+  };
+  address_at = [&](uint32_t i, uint32_t r) -> bool {
+    if (r >= 106) return false;
+    const uint32_t d = at[i][r];
+    if (d == kEntry) return table_root[r];
+    if (d >= kMany) return false;
+    return made(d, r);
+  };
+  // A scalar load from a table address: its first destination register and count.
+  const auto table_load = [&](uint32_t j, uint32_t& dst, uint32_t& count) {
+    const rd::Instruction& x = insns[j];
+    const std::string_view name = x.info->name;
+    if (x.encoding != rd::Encoding::Smem || !name.starts_with("s_load_dword")) return false;
+    dst = x.field(Field::SDATA);
+    count = name.ends_with("x16") ? 16 : name.ends_with("x8") ? 8 : name.ends_with("x4") ? 4 : name.ends_with("x2") ? 2 : 1;
+    return address_at(j, x.field(Field::SBASE) * 2);
+  };
+  const auto imm = [&](uint32_t j) { return static_cast<int32_t>(insns[j].field(Field::OFFSET) << 11) >> 11; };
+  // Whether the lookup at instruction i reads group g (`size` words) as one descriptor from a table.
+  const auto whole = [&](uint32_t i, uint32_t g, uint32_t size) {
+    if (g + size > 106) return false;
+    const uint32_t first = at[i][g];
+    uint32_t d0 = 0, n0 = 0;
+    if (first >= kEntry || !table_load(first, d0, n0) || g < d0 || g >= d0 + n0) return false;
+    const rd::Instruction& a = insns[first];
+    for (uint32_t k = 1; k < size; ++k) {
+      const uint32_t def = at[i][g + k];
+      uint32_t d = 0, cnt = 0;
+      if (def >= kEntry || !table_load(def, d, cnt) || g + k < d || g + k >= d + cnt) return false;
+      if (def == first) {
+        if (g + k >= d0 + n0) return false;
+        continue;
+      }
+      // Another load: the same base and offset register, as defined where the first load ran,
+      // at the next 16 bytes of the same descriptor.
+      const rd::Instruction& b = insns[def];
+      const uint32_t base = a.field(Field::SBASE) * 2, so = a.field(Field::SOFFSET);
+      if (b.field(Field::SBASE) * 2 != base || b.field(Field::SOFFSET) != so) return false;
+      if (at[def][base] != at[first][base] || at[def][base + 1] != at[first][base + 1]) return false;
+      if (so != 125 && (so >= 106 || at[def][so] != at[first][so])) return false;
+      if (int64_t{imm(def)} + 4 * (int64_t{g + k} - d) != int64_t{imm(first)} + 4 * (int64_t{g} - d0) + 4 * int64_t{k}) return false;
+    }
+    return true;
+  };
+  for (size_t i = 0; i < n; ++i) {
+    const rd::Instruction& x = insns[i];
+    if (x.encoding != rd::Encoding::Mimg || at[i][0] == kUnreached) continue;
+    const std::string_view name = x.info->name;
+    if (name.starts_with("image_bvh")) continue;
+    const uint32_t t = x.field(Field::SRSRC) * 4, s = x.field(Field::SSAMP) * 4;
+    if (whole(static_cast<uint32_t>(i), t, 8)) {
+      c.slot_image_sites.insert(starts[i]);
+      c.slot_images.insert(t);
+    }
+    if ((name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod") && whole(static_cast<uint32_t>(i), s, 4)) {
+      c.slot_sampler_sites.insert(starts[i]);
+      c.slot_samplers.insert(s);
+    }
+  }
+  // Every load from a table address that fills a kept group's first register keeps its place.
+  for (size_t j = 0; j < n; ++j) {
+    uint32_t d = 0, cnt = 0;
+    if (at[j][0] == kUnreached || !table_load(static_cast<uint32_t>(j), d, cnt)) continue;
+    for (const uint32_t g : c.slot_images) {
+      if (g >= d && g < d + cnt) c.slot_fills[starts[j]].push_back({g, g - d, false});
+    }
+    for (const uint32_t g : c.slot_samplers) {
+      if (g >= d && g < d + cnt) c.slot_fills[starts[j]].push_back({g, g - d, true});
+    }
+  }
 }
 
 std::string feedback_defines(std::span<const uint32_t> code) {
@@ -4843,7 +5122,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   if (c.uses_bvh) h += kBvhHelpers;
   if (c.uses_images) {
     if (!vs) h += "#define AM_DX(x) ddx_fine(x)\n#define AM_DY(x) ddy_fine(x)\n";
-    h += image_helpers(c.feedback);
+    h += image_helpers(c.feedback, !c.slot_images.empty() || !c.slot_samplers.empty());
     if (c.uses_lod) h += kLodHelpers;
     h += kImageHelpers2;
     if (c.uses_atomic64) h += kAtomic64Helpers;
@@ -4906,6 +5185,8 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   h += "  uint am_dpp = 0u;\n  bool am_dpp_on = true;\n";
   for (const uint32_t r : c.image_vars) h += "  AmImage am_im_" + num(r) + " = (AmImage)0;\n";
   for (const uint32_t r : c.sampler_vars) h += "  AmSampler am_sm_" + num(r) + " = (AmSampler)0;\n";
+  for (const uint32_t g : c.slot_images) h += "  uint am_tsl" + num(g) + " = AM_NO_SLOT;\n";
+  for (const uint32_t g : c.slot_samplers) h += "  uint am_ssl" + num(g) + " = AM_NO_SLOT;\n";
   for (uint32_t i = 0; i < std::min<uint32_t>(in.user_sgprs, binding == Binding::Runtime ? 20u : 32u); ++i) {
     h += "  s[" + num(i) + "] = am_user[" + num(i / 4) + "][" + num(i % 4) + "];\n";
   }
@@ -4938,6 +5219,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   const std::string merged = c.feedback ? guard_reports(merge_lane_guards(body)) : merge_lane_guards(body);
   h += "  uint am_spins = 0u;\n";
   if (c.feedback) h += "  uint am_spin_max = am_fb_start();\n";
+  if (!c.slot_images.empty() || !c.slot_samplers.empty()) h += "  am_slots_start();\n";
   if (tr.structured) {
     if (uses_br) h += "  uint am_br = 0u;\n";
     h += merged;
@@ -5868,6 +6150,8 @@ Translation translate(const TranslateInput& in, Binding binding) {
       if (writes[r] <= n) c.typed_vs.insert(r);
     }
   }
+  // The slot form: descriptors looked up by their place in the title's heap (find_slot_groups).
+  if (in.slot_map && c.feedback && in.split_parts < 2) find_slot_groups(in, scan, c);
   const auto typed_params = [&](uint32_t first, uint32_t count) {
     std::string out;
     for (const uint32_t r : c.typed_vs) {
@@ -6202,7 +6486,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   if (c.uses_images) {
     h += "#define AM_DX(x) ((QuadReadAcrossX(x) - (x)) * select((am_lane & 1u) != 0u, -1.0f, 1.0f))\n"
          "#define AM_DY(x) ((QuadReadAcrossY(x) - (x)) * select((am_lane & 2u) != 0u, -1.0f, 1.0f))\n";
-    h += image_helpers(c.feedback);
+    h += image_helpers(c.feedback, !c.slot_images.empty() || !c.slot_samplers.empty());
     if (c.uses_lod) h += kLodHelpers;
     h += kImageHelpers2;
     if (c.uses_atomic64) h += kAtomic64Helpers;
@@ -6280,6 +6564,8 @@ Translation translate(const TranslateInput& in, Binding binding) {
   h += "  uint am_dpp = 0u;\n  bool am_dpp_on = true;\n";
   for (const uint32_t r : c.image_vars) h += "  AmImage am_im_" + num(r) + " = (AmImage)0;\n";
   for (const uint32_t r : c.sampler_vars) h += "  AmSampler am_sm_" + num(r) + " = (AmSampler)0;\n";
+  for (const uint32_t g : c.slot_images) h += "  uint am_tsl" + num(g) + " = AM_NO_SLOT;\n";
+  for (const uint32_t g : c.slot_samplers) h += "  uint am_ssl" + num(g) + " = AM_NO_SLOT;\n";
   const size_t at_decls = h.size();
   if (mesh) {
     // Eight system SGPRs, then the user data from s8 (the runtime's root constants are the SGPRs
@@ -6335,6 +6621,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   if (c.feedback) body = guard_reports(std::move(body));
   h += "  uint am_spins = 0u;\n";
   if (c.feedback) h += "  uint am_spin_max = am_fb_start();\n";
+  if (!c.slot_images.empty() || !c.slot_samplers.empty()) h += "  am_slots_start();\n";
   if (tr.structured) {
     if (uses_br) h += "  uint am_br = 0u;\n";
     h += body;

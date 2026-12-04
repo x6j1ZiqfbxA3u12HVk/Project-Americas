@@ -22,7 +22,10 @@
 // The buffer, a raw UAV at shader heap slot kFeedbackView (zeroed when made), in bytes:
 //   0   frame: the runtime's frame count plus one, written before each frame's work
 //   4   loop limit: passes of a loop before its guard ends the program (0: kDefaultLoopLimit)
-//   8..kFeedbackHeaderBytes: zero, kept for later
+//   8   the title's shader-visible view heap (slot form): its start (an address below 4 GiB)
+//   12  and its count of slots (0: no slot map; every slot then reads the null entry)
+//   16  the title's shader-visible sampler heap: its start;  20  its count of slots
+//   24..kFeedbackHeaderBytes: zero, kept for later
 //   kFeedbackMarks:    65536 dwords, by shader heap slot: the frame its texture was last looked up
 //   kFeedbackGuarded:  65536 dwords, by program slot (feedback_program_slot of its marker): the
 //                      frame a loop guard last ended one of its waves
@@ -43,6 +46,19 @@ constexpr uint32_t kFeedbackProgramSlots = 65536;
 constexpr uint32_t kFeedbackMarks = kFeedbackHeaderBytes;
 constexpr uint32_t kFeedbackGuarded = kFeedbackMarks + kFeedbackSlots * 4;
 constexpr uint32_t kFeedbackBytes = kFeedbackGuarded + kFeedbackProgramSlots * 4;
+
+// The slot form (TranslateInput::slot_map; docs/notes/slot-map.md): the runtime's maps of the
+// title's shader-visible heaps, at shader heap slots below the feedback view (texture views are
+// handed out below kFirstReservedView), and the heaps in the header above.
+// * kSlotMapView: raw SRV, 16 bytes a view slot (srv, alt, uav, flags: a binding table entry; 0
+//   until the runtime makes it), one entry more than the heap's slots: the last stays 0, and a
+//   place outside the heap reads it;
+// * kSlotMarksView: raw UAV, a dword a view slot (and the one past): the frame a program last
+//   looked it up. A mark on a slot whose entry is 0 is a miss: the runtime makes it;
+// * kSamplerMapView: raw SRV, 8 bytes a sampler slot (index, flags), one more past them.
+constexpr uint32_t kSlotMapView = 65533, kSlotMarksView = 65532, kSamplerMapView = 65531;
+constexpr uint32_t kFirstReservedView = kSamplerMapView;
+constexpr uint32_t kFeedbackViewHeap = 8, kFeedbackViewSlots = 12, kFeedbackSamplerHeap = 16, kFeedbackSamplerSlots = 20;
 
 // A program's slot in kFeedbackGuarded, from its marker (48 hex digits; a linked pixel program's
 // is its own, the part before '~'): FNV-1a, folded (many markers share their first word).

@@ -19,6 +19,17 @@ int disasm(const std::string& wanted, const std::filesystem::path& pack_dir, con
 // that instruction touches (e.g. image_bvh: the ray-tracing programs).
 int uses(const std::string& prefix, const std::filesystem::path& pack_dir);
 
+// Where the descriptors of the programs a run used come from (`used_file`: cache\d3d12\used.txt):
+// per use of a T#, S# or V#, a table or heap at a fixed or computed place, a root address, memory,
+// or each lane its own. How far binding the host's views directly (as the references do) reaches.
+int intent(const std::filesystem::path& used_file, const std::filesystem::path& pack_dir);
+
+// The decompile (shader/lift.h): the programs of the containers whose names start with `wanted`
+// (or with "cs", every compute program) lifted back to DXIL, assembled and validated, written
+// to `out_dir` as <container>_<n>.dxil with its root signature (.rs) and the game's program
+// (.game.bin) for the round trip; lift.tsv and a summary of what is refused, by reason.
+int lift(const std::string& wanted, const std::filesystem::path& pack_dir, const std::filesystem::path& out_dir);
+
 }  // namespace am::tools
 
 namespace am::tools {
@@ -26,6 +37,9 @@ namespace am::tools {
 // One container's programs through the translator: HLSL written to `out_dir`, each compiled
 // with DXC, failures named.
 int translate(const std::string& wanted, const std::filesystem::path& pack_dir, const std::filesystem::path& out_dir);
+// Lab (--slots): every program this run translates takes the slot form (TranslateInput::slot_map),
+// listed in slot-form.txt or not.
+void slot_form_for_all();
 
 // Every program through the translator: what translates, by stage; which instructions hold
 // the rest up; DXC on a sample of `compile_sample` translations.

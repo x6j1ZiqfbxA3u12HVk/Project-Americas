@@ -1,0 +1,180 @@
+# The decompile: console programs back to DXIL
+
+The user's plan (2026-12-04): stop emulating the console GPU in our shaders and undo the console
+compiler instead. Every console program becomes the DXIL it was compiled from (the same
+behaviour, not the same text), and AMD's PC driver compiles that for RDNA 4 as it would a PC
+release. Easy programs first. The proof is the console compiler itself: our DXIL, compiled by
+it, must give back the game's program **bit for bit**; a program that does needs no lab measure.
+
+## How the console compiles (what we undo)
+
+GDKX page *Getting the most from Xbox shader compiler* (features\graphics\overviews\presentations
+\xdd2024): two stages. The front end (`dxcompiler_xs.dll`, DXC) turns HLSL into DXIL, the same
+as on PC. The back end, `newbe_xs.dll` ("new back end"), turns DXIL into RDNA 2 code. Its
+strings show it is LLVM's AMDGPU back end (target `amdgcn-amd-xbox-gfx10`, `amdgpu-isel`), so
+most of its patterns are public LLVM code. `xbsc_xs.dll` drives it (`XBSC_PipelineCompile`);
+`sc_dll_xs.dll` is AMD's older compiler (`SC_BACKEND_NEWBE_FORCE/DISABLE/TRY`). On PC the AMD
+driver is the back end. **Only the back end is undone: console code -> DXIL.**
+
+Every game program says `compiler: NB` (newbe) in the GDK's dump. The DXIL itself was stripped
+(the container's DXIL part holds the bitcode "NOBC" and then the console data, `XDAT`); the
+`HASH` part is the stripped DXIL's hash, and the program's first 24 bytes
+(`v_nop_xbox_data` x2) hold it too: that is the "marker" am-shaders names programs by.
+
+## Tools (lab only; the game build never uses them)
+
+The user lifted the "never run the GDK's executables" rule for this (2026-12-04): its tools may
+be run to understand how HLSL becomes console code; nothing of them is copied into the repo.
+
+* Unpacked (from the GDKX zips on E:) in `C:\Project Americas\tools\gdkx-tools\Microsoft GDK\`:
+  `bin\Scarlett\pixsc\` (the Xbox `dxc.exe`, `dxcompiler_xs.dll`, `newbe_xs.dll`, `xbsc_xs.dll`,
+  `sc_dll_xs.dll`, `aco_xbox.dll`), and `261000\xbox\{bin,include,lib}\devpctools\gen9\` (the
+  PC-side Direct3D 12.x device `d3d12_xs.dll` -> `xgs12_pc_xs.dll`, its header and import library).
+* **The GDK's dump** of a container: `pixsc\dxc.exe -dumpbin <container> -Fc <out.txt>` prints each
+  precompiled program: options (asic, compiler, pipeline), registers, `rsrc` words, the root
+  signature layout it was compiled against, the resources it uses, the entry's name (Rockstar's,
+  e.g. `ClearHistogramCS_1cc8f6ff_Wrapped`) and the code. `scripts\xdump.py` dumps all 25,889
+  containers of `cache\shaders\pack` (gzip, `cache\shaders\xdump\`) with `summary.tsv`, one row
+  per program: stage, hw stage, pipeline (GCN, NGG, COMPUTE), entry, wave, registers, code bytes,
+  the dump's instruction counts.
+* **The round trip**: `xbox-roundtrip.exe compute <dxil container> <out.bin> [<root signature>]`
+  (`src\tools\xbox-roundtrip`, built only on request: `cmake --build --preset release --target
+  xbox-roundtrip`). The documented offline path (GDKX pages `SerializeComputePipelineStateX`,
+  *Graphics PSO overview*): the PC-side device creates the pipeline from our DXIL, serializes it,
+  and the program's GPU instructions are written out. Checked: an HLSL test's DXIL gives the same
+  code as `dxc`'s own precompile. (`dxc` itself precompiles only from HLSL: `-dumpbin` +
+  `-setrootsignature` does not compile, and `-link` wants a root signature it cannot find.)
+
+## Calibration: the toolchain reproduces Rockstar's code
+
+`ClearHistogramCS` (container `1c9515e7...`, 16x16 threads, wave64) written by hand as HLSL
+(`Histogram[SV_GroupIndex] = 0` on `RWBuffer<uint4> : register(u17)`, root signature
+`DescriptorTable(SRV(t0)), DescriptorTable(UAV(u17))`) and compiled with the GDK's `dxc` is
+**identical** to the game's program: every code byte after the 24-byte hash, and the metadata
+(wave64, 6 user SGPRs, group ids x and y, thread ids x and y). Today's GDK (10.0.26100.9661,
+dxcompiler 1.8 - 2610) and its default options are what Rockstar's build used, as far as this
+shows; the round trip is a valid proof.
+
+## What the program's own data says (console_program.h)
+
+Checked against the GDK's dump on 10,176 containers, 0 mismatches in 9.7 million root-layout
+fields and 1.2 million used-resource fields:
+
+* **Root layout** (record + 0x28, count + 0x38; 20-byte entries): root type (0 constants, 1 a
+  64-bit root descriptor, 3 a table range, 4 a static sampler, 5 / 6 the resource / sampler heap),
+  the range's place in its table (dwords; 8 per resource descriptor), user SGPRs, the range's first
+  register, the first user-data dword, the root parameter (slot). The root signature it was
+  compiled against, except each range's class (t, u, b) where nothing uses it.
+* **Used resources** (record + 0x30, count + 0x3c; 20-byte entries): class (0 SRV, 1 sampler,
+  2 CBV, 3 UAV), root type, place in the table, register, stride, descriptor size (4 or 8 dwords),
+  first user-data dword, root parameter.
+
+## Back-end patterns seen so far
+
+| HLSL | console code |
+|---|---|
+| a table's descriptor | the table pointer is a 32-bit user SGPR: `s_mov_b32 s2, s5; s_mov_b32 s3, 0`, then `s_load_dwordx4/x8 s[..], s[2:3], <place * 4>` |
+| `RWBuffer<T>` store | `buffer_store_format_xyzw v[..], vIndex, s[V#], 0 idxen` |
+| `SV_GroupIndex` (16x16) | `v_lshl_add_u32 v4, v1, 4, v0` (thread ids x, y in v0, v1) |
+| root CBV / UAV (64-bit address) | the address in two user SGPRs; the V# built around it (`s_mov_b32 s9, 0x11014fac` the fourth dword, `s_or_b32 s1, s5, ...` the stride bits) |
+| `if (x < k)` | `v_cmpx_gt_u32 exec, ...; s_cbranch_execz` past the body |
+| `fmul fast` (DXC's default) | `v_mul_legacy_f32` |
+| `fmul` (no flags: `precise`) | `v_mul_f32` |
+| `fmul fast` + `fadd fast`, or `mad()` (FMad, dx op 46) | `v_fma_f32` / `v_fmac_f32` (FMad assumed: it round-trips) |
+| `fmul` + `fadd` without flags | `v_mad_f32` / `v_mac_f32` |
+| `fadd` (fast or not: same code) | `v_add_f32` (lifted as fast: DXC's default) |
+| `dot3` | `v_mul_legacy_f32` + `v_fmac_f32` x2 |
+| `clamp` (Xbox `Med3_F32`, the median) | `v_med3_f32` |
+| `saturate` | the `clamp` bit of a VOP3 |
+| `pow` | `v_log_f32`, `v_mul_legacy_f32`, `v_exp_f32` |
+| a ByteAddressBuffer `Store` of one dword each, adjacent | merged: `buffer_store_dwordx2..4`, the constants `v_mov`'d straight into VGPRs |
+| one `Store2..4` / a vector store of constants | the constants put in SGPRs first (`s_mov_b32 s8, 0` ... `v_mov_b32 v0, s8`) |
+| two stores to a structured buffer | not merged (0507a09e: a `dwordx2` of immediates was one store) |
+| `for (k = 0; k < 5; k++)` with a store in it | **unrolled by the back end** (DXC keeps loops without `[unroll]`); each pass's index computed just before its store (842e2e9f) |
+| the back end's own prologue | `s_setreg_imm32_b32 hwreg(FLAT_SCRATCH_LO/HI)` (785 programs) |
+| f16 interpolation (PS) | rounding mode switches `s_setreg hwreg(MODE, 2, 2)` around it |
+
+The front end's Xbox intrinsics (`xbox.*` functions in the DXIL, 278 of them: `Med3/Min3/Max3`,
+`MulU24`, `UBFE`, `global_load_*`, `MakeHandle`, `Ballot64`, `MBCNT64`, packed f16, 64-bit integer
+operations) are what Rockstar's HLSL or DXC's lowering asked for. The lift therefore writes two
+forms of each program: the **console form** with the intrinsics (unvalidated, signed by us; only
+for the round trip) and the **PC form** with each intrinsic lowered to standard DXIL of the same
+result (`median(a, b, c) = max(min(a, b), min(max(a, b), c))`), validated by the PC validator.
+
+## DXC's layout: what the back end's output depends on
+
+The back end schedules, so the order of the DXIL it is given changes its code (a different load
+order, other registers). The lifted DXIL has to be laid out as DXC writes it, not in the console
+code's (scheduled) order. Found with `scripts\hlsl-guess.py` (guesses through the GDK's `dxc` and
+the round trip) and kept in `Module::set_dxc_layout()`:
+
+* **Handles**: every resource's `createHandleFromBinding` at the entry, UAVs first, then SRVs,
+  then CBVs, each class from its last id down (= PSV0's order backwards).
+* **Annotations**: a constant buffer's `annotateHandle` once, right after the handles (before the
+  system values); a structured or typed buffer's once, at its first use (subscripts); a
+  ByteAddressBuffer's at every method call. Never merged (our CSE keeps them).
+* **Constant buffer rows**: one `cbufferLoadLegacy` per row until a store (DXC's loads are
+  read-only calls; a store keeps two apart).
+* **Order**: each value is computed just before its first use; a vector's extracts right after
+  the call that makes it; operands in operand order (left to right), except a store's value
+  before its address (14fbdec2: computing the address first swaps the two descriptor loads);
+  loads go to their first use but never past a store.
+* **Types**: a load whose components are only used as floats is the `.f32` overload, a store of
+  floats too, constants of their type (no `bitcast i32 K to float`): with the `.i32` forms the
+  registers differ (72173f3a).
+* **Commutative operators**: a constant on the right (LLVM's canonical form).
+
+## The lift (steps 2-4)
+
+`am-shaders lift <hash prefix | cs>` (`src\shader\lift.cpp`, `src\tools\am-shaders\lift_cmd.cpp`)
+lifts programs into `<cache>\shaders\lift`: `<name>.dxil` (the console form), `<name>.pc.dxil`
+(the PC form, validated), `<name>.rs` (the root signature the game's root layout gives: each used
+range at its register and place, unused ones in spaces from 1000), `<name>.game.bin` (the game's
+program), and `lift.tsv` with what each program met that is not lifted yet. Resources come from
+the container's PSV0 part (type, space, registers, kind), the root layout and used resources from
+the program's own data. `python -I scripts\roundtrip.py` sends every lifted program through the
+console compiler and compares (`roundtrip.tsv`).
+
+2026-12-04: compute programs without branches, LDS or images: 40 of 2,682 lift; **39 come back
+bit-identical**. The one left (842e2e9f, `CS_ClearVisVolume`) was a loop of five the back end
+unrolled: the lift has to roll it back up (a guess with the loop is identical).
+
+What stops the rest (first thing met, compute): EXEC read as data or written (branches,
+`v_cmpx`): 1,300; scalar loads from a structured SRV: 295; images: ~250; `s0` as a mask: 118;
+scalar branches: 84; ray tracing structures (PSV kind 16): 64; LDS: 23+.
+
+## The census (25,889 containers, the GDK's dump)
+
+Programs by hardware stage (all 26,084 programs, `summary.tsv`), and those with no branch and no
+LDS (the easy ones): PS 12,056 (1,821); PRS (primitive shader: NGG, vertex work) 8,765 (0); CS
+2,682 (155); VS 2,191 (1,031; no NGG: `pipeline: GCN`); ES 195 and GS 195 (geometry shaders; 0).
+
+## Plan (agreed with the user, 2026-12-04)
+
+1. **Catalogue** the back end's patterns: the game's programs (dump, summary) and our own test
+   compiles with the GDK's `dxc`.
+2. **Lifter**: console code -> a clean program (real if/else and loops, uniform values as plain
+   values, resources by what they are), keeping each resource and memory access as recorded intent
+   (texture from table slot N, buffer address from constant M) so the PC binding is chosen last.
+3. **DXIL** with our own writer (`shader\dxil\`), signed by DXC's assembler.
+4. **Proof**: the round trip, bit for bit; the lab only for what cannot be.
+5. Hot programs measured, then one batched recompile with the user's OK.
+
+Easy programs first: straight-line compute (`summary.tsv`: hw CS, no conditional branch, a few
+hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
+
+## Open points
+
+* Typed resources' element type (`RWBuffer<uint4>` or `<float4>`) does not show in the code (the
+  format is in the descriptor): the round trip cannot tell, PC views need the right one.
+* Static samplers: their state is baked into the code as immediate S# words; the root signature
+  for the round trip has to give the same words.
+* Merged stages (ES + GS, LS + HS) and NGG programs (PRS): split back into one DirectX stage each.
+* Memory: buffers whose address is loaded from memory (16 % of V# uses in the survey); decided
+  after the decompile, with the game-code chokepoints.
+* Loops the back end unrolled: roll them back up (repeated stretches whose constants step by the
+  same amount, the first pass with its zero term folded away).
+* Branches: the shared annotations and constant buffer rows (one per program today) must become
+  per dominating block.
+* Where the layout rules are unsure (a `fadd` that was `precise`, operand order of intrinsics),
+  a program can be lifted in a few layouts and the round trip picks the identical one.

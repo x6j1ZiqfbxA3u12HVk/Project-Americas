@@ -13,6 +13,9 @@
 //   am-shaders disasm <hash prefix> [--out <dir>] [--raw <dir>]
 //       A listing of one container's console programs; --raw also writes their code bytes.
 //   am-shaders uses <instruction name prefix>: the markers of the programs that use it
+//   am-shaders lift <hash prefix | cs> [--out <dir>] [--raw <dir>]
+//       The decompile: programs lifted back to DXIL (shader/lift.h), with their root signatures
+//       and the game's code, in <cache>\shaders\lift for the round trip (scripts\roundtrip.py).
 //   am-shaders translate <hash prefix> [--out <dir>] [--raw <hlsl dir>]
 //       One container's programs through the shader translator; the HLSL goes to
 //       <cache>\shaders\hlsl and is compiled with DXC.
@@ -65,6 +68,8 @@ int usage() {
                "       am-shaders survey [--out <dir>]\n"
                "       am-shaders disasm <hash prefix> [--out <dir>] [--raw <dir>]\n"
                "       am-shaders uses <instruction name prefix> [--out <dir>]\n"
+               "       am-shaders intent <used.txt> [--out <dir>]\n"
+               "       am-shaders lift <hash prefix | cs> [--out <dir>] [--raw <lift dir>]\n"
                "       am-shaders translate <hash prefix> [--out <dir>] [--raw <hlsl dir>]\n"
                "       am-shaders tsurvey [<programs to compile>] [--out <dir>] [--raw <hlsl dir>]\n"
                "       am-shaders ours-survey [<one container in N>] [--out <dir>]\n"
@@ -262,6 +267,7 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring a = argv[i];
     if (a == L"--out" && i + 1 < argc) out = argv[++i];
     else if (a == L"--raw" && i + 1 < argc) raw = argv[++i];
+    else if (a == L"--slots") tools::slot_form_for_all();
     else if (a == L"--log" && i + 1 < argc) log = argv[++i];
     else if (!a.empty() && a[0] != L'-') positional.push_back(a);
     else return usage();
@@ -275,6 +281,10 @@ int wmain(int argc, wchar_t** argv) {
   if (command == L"survey" && positional.empty()) return tools::survey(out, out.parent_path() / L"survey.json");
   if (command == L"disasm" && positional.size() == 1) return tools::disasm(narrow(positional[0]), out, raw);
   if (command == L"uses" && positional.size() == 1) return tools::uses(narrow(positional[0]), out);
+  if (command == L"intent" && positional.size() == 1) return tools::intent(positional[0], out);
+  if (command == L"lift" && positional.size() == 1) {
+    return tools::lift(narrow(positional[0]), out, raw.empty() ? out.parent_path() / L"lift" : raw);
+  }
   if (command == L"translate" && positional.size() == 1) {
     return tools::translate(narrow(positional[0]), out, raw.empty() ? out.parent_path() / L"hlsl" : raw);
   }

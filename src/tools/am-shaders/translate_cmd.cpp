@@ -41,7 +41,24 @@
 namespace fs = std::filesystem;
 
 namespace am::tools {
+
+std::string marker_of(std::span<const uint8_t> code);
+
 namespace {
+
+// The programs that take the slot form (TranslateInput::slot_map): slot-form.txt in the DXIL
+// folder, read before the work starts (load_slot_form); --slots: every program (the lab).
+std::set<std::string> g_slot_form;
+bool g_slot_form_all = false;
+
+void load_slot_form(const fs::path& dxil_dir) {
+  g_slot_form.clear();
+  std::ifstream in(dxil_dir / shader::kSlotFormFile);
+  for (std::string m; std::getline(in, m);) {
+    while (!m.empty() && (m.back() == '\r' || m.back() == ' ')) m.pop_back();
+    if (m.size() == 48) g_slot_form.insert(m);
+  }
+}
 
 // Worker threads with a 256 MiB stack reservation (address space; pages are committed as used):
 // DXC recurses deeply on the largest programs (2 MB of HLSL). am-shaders.exe gives every thread
@@ -127,6 +144,8 @@ shader::TranslateInput input_of(const std::vector<uint8_t>& container, const sha
   in.cs_rsrc2 = p.cs_rsrc2;
   in.ps_input_addr = p.ps_input_addr;
   for (int k = 0; k < 3; ++k) in.cs_threads[k] = p.cs_threads[k];
+  in.root_layout = p.root_layout;
+  in.slot_map = g_slot_form_all || (!g_slot_form.empty() && g_slot_form.count(marker_of(bytes)) != 0);
   // The ray-tracing structure builder's programs (root parameters in a spilled user-data table:
   // every one at user-data dword 16 or above) are dispatched by counts of threads.
   if (p.stage == shader::HwStage::Cs) {
@@ -142,7 +161,7 @@ shader::TranslateInput input_of(const std::vector<uint8_t>& container, const sha
 
 }  // namespace
 
-std::string marker_of(std::span<const uint8_t> code);
+void slot_form_for_all() { g_slot_form_all = true; }
 
 int translate(const std::string& wanted, const fs::path& pack_dir, const fs::path& out_dir) {
   // A program's 48-digit marker: that program alone, as the shader service translates and
@@ -894,6 +913,8 @@ bool older_form_matches(shader::TranslateInput in, const std::string& was, bool 
 // compute), and for a line "<marker> all" never.
 bool kept_form(const std::map<std::string, bool>& current, const std::string& m, const shader::TranslateInput& in, const std::string& was,
                bool ours) {
+  // A program listed for the slot form takes it, today's form in full: no older form stands.
+  if (in.slot_map) return false;
   const auto it = current.find(m);
   if (it == current.end()) return older_form_matches(in, was, ours);
   return !it->second && older_form_matches(in, was, ours, true);
@@ -1024,6 +1045,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   }
   // Programs a crashed pipeline uses: today's form (the others keep an older equivalent one).
   const std::map<std::string, bool> must_be_current = current_form(out_dir);
+  load_slot_form(out_dir);
   std::vector<Job> jobs;
   std::map<std::string, size_t> job_of_key;
   std::set<std::string> claimed;
@@ -1667,6 +1689,7 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
   std::ofstream ours_refused(out_dir / L"ours-refused.txt", std::ios::app);
   if (service_ours()) say("serve: compiling with our own compiler (DXC for what it refuses: %zu so far)\n", taken_by_dxc.size());
   const std::map<std::string, bool> must_be_current = current_form(out_dir);  // (older_form_matches)
+  load_slot_form(out_dir);
   if (everything) {
     std::thread([&] {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);

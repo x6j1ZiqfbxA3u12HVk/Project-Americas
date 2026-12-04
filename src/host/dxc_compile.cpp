@@ -182,7 +182,7 @@ CompileResult compile_hlsl(std::string_view source, std::string_view entry, std:
 // A DXIL module (LLVM 3.7 bitcode, as DXIL is) into a container, validated and signed:
 // IDxcAssembler builds the container (the signature and PSV0 parts from the module's metadata),
 // IDxcValidator checks it and signs it in place.
-CompileResult assemble_dxil(const std::vector<uint8_t>& module) {
+CompileResult assemble_dxil(const std::vector<uint8_t>& module, bool validate) {
   CompileResult r;
   const Loaded& l = loaded();
   if (!l.create) {
@@ -220,6 +220,13 @@ CompileResult assemble_dxil(const std::vector<uint8_t>& module) {
   ComPtr<IDxcBlob> container;
   if (FAILED(assembled->GetResult(&container)) || !container) {
     r.messages = "the assembler gave no container";
+    return r;
+  }
+  if (!validate) {
+    const auto* p = static_cast<const uint8_t*>(container->GetBufferPointer());
+    r.dxil.assign(p, p + container->GetBufferSize());
+    sign_dxil_container(r.dxil);
+    r.ok = true;
     return r;
   }
   ComPtr<IDxcValidator> validator;

@@ -36,14 +36,30 @@ const char* hw_stage_name(HwStage s);
 // One root parameter as a program receives it: its root type (0 constants, 1 a 64-bit address,
 // 3 a table, 4 a static sampler, 5 / 6 the resource / sampler heap), the first user-data dword
 // (sN for compute, pixel and vertex programs; s(N + 8) for merged stages and mesh), the root
-// parameter, and its user SGPRs.
+// parameter, and its user SGPRs. A table has one entry per range: the range's place in the
+// table (dwords) and its first register (the root signature's BaseShaderRegister). The names
+// are the GDK dump's (dxc -dumpbin -Fc: rootsig_layout); all 9.7 million fields of 10,176
+// containers read the same (docs/notes/decompile.md).
 struct RootArrival {
   uint8_t root = 0, user = 0, slot = 0, sgprs = 0;
+  uint32_t table_offset = 0;   // dwords
+  uint32_t base_register = 0;
+};
+
+// A resource the program uses, as the console compiler records it (the GDK dump's
+// used_resource; record + 0x30 the list, + 0x3c its count; 20-byte entries): its class (0 SRV,
+// 1 sampler, 2 CBV, 3 UAV), its root type (as RootArrival), its place in the table (dwords),
+// its register (lower bound), its stride (bytes; 0 for root constants), its descriptor's size
+// (dwords: 4 a buffer or sampler, 8 an image), its first user-data dword and root parameter.
+struct UsedResource {
+  uint8_t kind = 0, root = 0, regs = 0, user = 0, slot = 0;
+  uint32_t table_offset = 0, reg = 0, stride = 0;
 };
 
 struct NativeProgram {
   HwStage stage = HwStage::Vs;
   std::vector<RootArrival> root_layout;
+  std::vector<UsedResource> used;
   uint64_t record_offset = 0;  // in the payload
   uint64_t code_offset = 0;
   uint64_t code_size = 0;

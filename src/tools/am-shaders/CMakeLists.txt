@@ -1,6 +1,6 @@
 # The translation and compile commands as a library: am-shaders' commands, and the game
 # executable's --compile (shaders and pipelines in one program, d3d12x/compile.cpp).
-add_library(am_shader_build STATIC survey.cpp translate_cmd.cpp)
+add_library(am_shader_build STATIC lift_cmd.cpp survey.cpp translate_cmd.cpp)
 target_include_directories(am_shader_build PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(am_shader_build PUBLIC am_shader am_core PRIVATE am_host)
 

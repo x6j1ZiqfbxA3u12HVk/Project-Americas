@@ -2,10 +2,12 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <unordered_set>
 
 namespace am::shader::dxil {
 namespace {
@@ -263,6 +265,8 @@ Value Module::bin(Bin op, Value a, Value b, uint32_t flags) {
   } else {
     need(is_int(t), "a binary operator on a type not a number");
   }
+  const bool commutative = op == Bin::Add || op == Bin::Mul || op == Bin::And || op == Bin::Or || op == Bin::Xor;
+  if (dxc_layout_ && commutative && is_constant(a) && !is_constant(b)) std::swap(a, b);
   return emit(Op::Bin, t, {a, b}, static_cast<uint8_t>(op), flags, t);
 }
 
@@ -483,38 +487,90 @@ namespace {
 constexpr uint32_t kPropsUav = 1u << 12;
 }  // namespace
 
-Value Module::bind_raw_buffer(ResourceClass c, uint32_t space, uint32_t reg) {
-  const bool uav = c == ResourceClass::Uav;
-  need(uav || c == ResourceClass::Srv, "a raw buffer bound as neither SRV nor UAV");
-  const Type st = named_struct(uav ? "struct.RWByteAddressBuffer" : "struct.ByteAddressBuffer", {i32_});
-  std::vector<Md>& list = uav ? uavs_ : srvs_;
-  const uint32_t id = static_cast<uint32_t>(list.size());
-  std::vector<Md> rec{md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(space), md_u32(reg), md_u32(1),
-                      md_u32(static_cast<uint32_t>(ResourceKind::RawBuffer))};
-  if (uav) {
-    const Md f = md_value(boolean(false));
-    rec.insert(rec.end(), {f, f, f, kNone});
+uint32_t Module::declare_resource(const Resource& r) {
+  const bool uav = r.c == ResourceClass::Uav;
+  if (r.c == ResourceClass::CBuffer) {
+    const uint32_t rows = (r.bytes + 15) / 16;
+    const Type st = named_struct("struct.am.cbuffer." + std::to_string(rows), {array(vector(i32_, 4), rows)});
+    const uint32_t id = static_cast<uint32_t>(cbuffers_.size());
+    cbuffers_.push_back(md_node({md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(r.space), md_u32(r.reg), md_u32(1),
+                                 md_u32(rows * 16), kNone}));
+  } else if (r.c == ResourceClass::Sampler) {
+    const Type st = named_struct("struct.SamplerState", {i32_});
+    const uint32_t id = static_cast<uint32_t>(samplers_.size());
+    samplers_.push_back(md_node({md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(r.space), md_u32(r.reg), md_u32(1),
+                                 md_u32(0), kNone}));
   } else {
-    rec.insert(rec.end(), {md_u32(0), kNone});
+    Type st = 0;
+    Md ext = kNone;
+    if (r.kind == ResourceKind::RawBuffer) {
+      st = named_struct(uav ? "struct.RWByteAddressBuffer" : "struct.ByteAddressBuffer", {i32_});
+      flags_ |= kFlagRawBuffers;
+    } else if (r.kind == ResourceKind::StructuredBuffer) {
+      need(r.bytes > 0, "a structured buffer without a stride");
+      st = named_struct(std::string(uav ? "class.am.RWStructured." : "class.am.Structured.") + std::to_string(r.bytes),
+                        {array(i8_, r.bytes)});
+      ext = md_node({md_u32(1), md_u32(r.bytes)});  // tag 1: the stride
+      flags_ |= kFlagRawBuffers;
+    } else {
+      need(r.comps >= 1 && r.comps <= 4, "a typed resource of more than four components");
+      const Type elem = r.comp_type == 9 ? f32_ : i32_;
+      st = named_struct(std::string(uav ? "class.am.RWTyped." : "class.am.Typed.") + std::to_string(static_cast<int>(r.kind)) + "." +
+                            std::to_string(r.comp_type) + "." + std::to_string(r.comps),
+                        {r.comps == 1 ? elem : vector(elem, r.comps)});
+      ext = md_node({md_u32(0), md_u32(r.comp_type)});  // tag 0: the element type
+    }
+    std::vector<Md>& list = uav ? uavs_ : srvs_;
+    const uint32_t id = static_cast<uint32_t>(list.size());
+    std::vector<Md> rec{md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(r.space), md_u32(r.reg), md_u32(1),
+                        md_u32(static_cast<uint32_t>(r.kind))};
+    if (uav) {
+      const Md f = md_value(boolean(false));
+      rec.insert(rec.end(), {f, f, f, ext});
+    } else {
+      rec.insert(rec.end(), {md_u32(0), ext});
+    }
+    list.push_back(md_node(rec));
   }
-  list.push_back(md_node(rec));
-  flags_ |= kFlagRawBuffers;
-  const Value bind = aggregate(res_bind_, {u32(reg), u32(reg), u32(space), u8(static_cast<uint8_t>(c))});
-  const Value h = dx_call(217, "createHandleFromBinding", kNone, handle_, {res_bind_, i32_, i1_}, Attr::ReadNone, {bind, u32(reg), boolean(false)});
-  const Value props = aggregate(res_props_, {u32(static_cast<uint32_t>(ResourceKind::RawBuffer) | (uav ? kPropsUav : 0u)), u32(0)});
-  return dx_call(216, "annotateHandle", kNone, handle_, {handle_, res_props_}, Attr::ReadNone, {h, props});
+  resources_.push_back(r);
+  return static_cast<uint32_t>(resources_.size() - 1);
+}
+
+Value Module::resource_handle(uint32_t resource) {
+  const Resource& r = resources_[resource];
+  const Value bind = aggregate(res_bind_, {u32(r.reg), u32(r.reg), u32(r.space), u8(static_cast<uint8_t>(r.c))});
+  return dx_call(217, "createHandleFromBinding", kNone, handle_, {res_bind_, i32_, i1_}, Attr::ReadNone, {bind, u32(r.reg), boolean(false)});
+}
+
+Value Module::annotate(Value handle, uint32_t resource) {
+  const Resource& r = resources_[resource];
+  const uint32_t uav = r.c == ResourceClass::Uav ? kPropsUav : 0u;
+  uint32_t p0 = static_cast<uint32_t>(r.kind) | uav, p1 = 0;
+  if (r.c == ResourceClass::CBuffer) {
+    p0 = static_cast<uint32_t>(ResourceKind::CBuffer);
+    p1 = (r.bytes + 15) / 16 * 16;
+  } else if (r.c == ResourceClass::Sampler) {
+    p0 = static_cast<uint32_t>(ResourceKind::Sampler);
+  } else if (r.kind == ResourceKind::StructuredBuffer) {
+    p1 = r.bytes;
+  } else if (r.kind != ResourceKind::RawBuffer) {
+    p1 = r.comp_type | (uint32_t{r.comps} << 8);
+  }
+  const Value props = aggregate(res_props_, {u32(p0), u32(p1)});
+  return dx_call(216, "annotateHandle", kNone, handle_, {handle_, res_props_}, Attr::ReadNone, {handle, props});
+}
+
+Value Module::bind_raw_buffer(ResourceClass c, uint32_t space, uint32_t reg) {
+  need(c == ResourceClass::Uav || c == ResourceClass::Srv, "a raw buffer bound as neither SRV nor UAV");
+  const uint32_t r = declare_resource({c, ResourceKind::RawBuffer, space, reg});
+  return annotate(resource_handle(r), r);
 }
 
 Value Module::bind_cbuffer(uint32_t space, uint32_t reg, uint32_t bytes) {
-  const uint32_t rows = (bytes + 15) / 16;
-  const Type st = named_struct("struct.am.cbuffer." + std::to_string(rows), {array(vector(i32_, 4), rows)});
-  const uint32_t id = static_cast<uint32_t>(cbuffers_.size());
-  cbuffers_.push_back(md_node({md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(space), md_u32(reg), md_u32(1),
-                               md_u32(rows * 16), kNone}));
-  const Value bind = aggregate(res_bind_, {u32(reg), u32(reg), u32(space), u8(static_cast<uint8_t>(ResourceClass::CBuffer))});
-  const Value h = dx_call(217, "createHandleFromBinding", kNone, handle_, {res_bind_, i32_, i1_}, Attr::ReadNone, {bind, u32(reg), boolean(false)});
-  const Value props = aggregate(res_props_, {u32(static_cast<uint32_t>(ResourceKind::CBuffer)), u32(rows * 16)});
-  return dx_call(216, "annotateHandle", kNone, handle_, {handle_, res_props_}, Attr::ReadNone, {h, props});
+  Resource d{ResourceClass::CBuffer, ResourceKind::CBuffer, space, reg};
+  d.bytes = bytes;
+  const uint32_t r = declare_resource(d);
+  return annotate(resource_handle(r), r);
 }
 
 Value Module::heap_raw_buffer(Value index, bool uav, bool non_uniform) {
@@ -530,21 +586,43 @@ Value Module::heap_handle(Value index, bool sampler_heap, bool non_uniform, uint
   return dx_call(216, "annotateHandle", kNone, handle_, {handle_, res_props_}, Attr::ReadNone, {h, props});
 }
 
-Value Module::raw_load(Type t, Value handle, Value offset, uint32_t mask, uint32_t align) {
+Value Module::raw_load(Type t, Value handle, Value offset, uint32_t mask, uint32_t align, Value in_element) {
   const std::string n = std::string("dx.types.ResRet.") + overload_name(types_[t]);
   const Type rr = named_struct(n, {t, t, t, t, i32_});
   return dx_call(139, "rawBufferLoad", t, rr, {handle_, i32_, i32_, i8_, i32_}, Attr::ReadOnly,
-                 {handle, offset, undef(i32_), u8(static_cast<uint8_t>(mask)), u32(align)});
+                 {handle, offset, in_element == kNone ? undef(i32_) : in_element, u8(static_cast<uint8_t>(mask)), u32(align)});
 }
 
-void Module::raw_store(Value handle, Value offset, const std::vector<Value>& v, uint32_t align) {
+void Module::raw_store(Value handle, Value offset, const std::vector<Value>& v, uint32_t align, Value in_element) {
   need(!v.empty() && v.size() <= 4, "a raw store of no values or more than four");
   const Type t = type_of(v[0]);
-  std::vector<Value> args{handle, offset, undef(i32_)};
+  std::vector<Value> args{handle, offset, in_element == kNone ? undef(i32_) : in_element};
   for (size_t k = 0; k < 4; ++k) args.push_back(k < v.size() ? v[k] : undef(t));
   args.push_back(u8(static_cast<uint8_t>((1u << v.size()) - 1u)));
   args.push_back(u32(align));
   dx_call(140, "rawBufferStore", t, void_, {handle_, i32_, i32_, t, t, t, t, i8_, i32_}, Attr::None, args);
+}
+
+Value Module::bind_typed(ResourceClass c, ResourceKind kind, uint32_t space, uint32_t reg, uint8_t comp_type, uint8_t comps) {
+  need(c == ResourceClass::Uav || c == ResourceClass::Srv, "a typed resource bound as neither SRV nor UAV");
+  Resource d{c, kind, space, reg};
+  d.comp_type = comp_type;
+  d.comps = comps;
+  const uint32_t r = declare_resource(d);
+  return annotate(resource_handle(r), r);
+}
+
+Value Module::buffer_load(Type t, Value handle, Value index) {
+  const std::string n = std::string("dx.types.ResRet.") + overload_name(types_[t]);
+  const Type rr = named_struct(n, {t, t, t, t, i32_});
+  return dx_call(68, "bufferLoad", t, rr, {handle_, i32_, i32_}, Attr::ReadOnly, {handle, index, undef(i32_)});
+}
+
+void Module::buffer_store(Value handle, Value index, const std::vector<Value>& v4, uint8_t mask) {
+  need(v4.size() == 4, "a typed buffer store of other than four values");
+  const Type t = type_of(v4[0]);
+  dx_call(69, "bufferStore", t, void_, {handle_, i32_, i32_, t, t, t, t, i8_}, Attr::None,
+          {handle, index, undef(i32_), v4[0], v4[1], v4[2], v4[3], u8(mask)});
 }
 
 Value Module::cbuffer_row(Value handle, Value row) {
@@ -655,6 +733,10 @@ bool Module::finish(std::string& error) {
   build_ssa();
   // AM_DXIL_NO_OPT=1: the module as made (to compare what the optimizer does).
   if (!GetEnvironmentVariableA("AM_DXIL_NO_OPT", nullptr, 0)) optimize();
+  if (dxc_layout_) {
+    retype_floats();
+    sink_to_uses();
+  }
   // Declarations and globals something left uses (an instruction dropped may have been their last).
   for (auto& f : functions_) f.used = f.body;
   for (auto& g : globals_) g.used = false;
@@ -747,9 +829,9 @@ void Module::entry_metadata() {
   const char* kind = stage_ == Stage::Compute ? "cs" : stage_ == Stage::Vertex ? "vs" : stage_ == Stage::Pixel ? "ps" : "ms";
   named_metadata("dx.shaderModel", {md_node({md_string(kind), md_u32(6), md_u32(minor)})});
   Md resources = kNone;
-  if (!srvs_.empty() || !uavs_.empty() || !cbuffers_.empty()) {
+  if (!srvs_.empty() || !uavs_.empty() || !cbuffers_.empty() || !samplers_.empty()) {
     const auto list = [&](const std::vector<Md>& l) { return l.empty() ? kNone : md_node(l); };
-    resources = md_node({list(srvs_), list(uavs_), list(cbuffers_), kNone});
+    resources = md_node({list(srvs_), list(uavs_), list(cbuffers_), list(samplers_)});
     named_metadata("dx.resources", {resources});
   }
   flags_md_ = md_value(u64(flags_));
@@ -1330,7 +1412,11 @@ void Module::cse() {
       case Op::Select:
       case Op::Gep:
       case Op::Extract: return true;
-      case Op::Call: return functions_[values_[in.ops[0]].bits].attr == Attr::ReadNone || wave_op(in);
+      case Op::Call: {
+        const FunctionInfo& f = functions_[values_[in.ops[0]].bits];
+        if (dxc_layout_ && f.name == "dx.op.annotateHandle") return false;
+        return f.attr == Attr::ReadNone || wave_op(in);
+      }
       default: return false;
     }
   };
@@ -1417,6 +1503,317 @@ void Module::cse() {
 // nothing with an effect depends on goes (forwarded to undef: nothing uses it). The translated
 // programs compute much they never use, and convert booleans back and forth: this keeps the
 // module small for the driver's compiler.
+// DXC's types where the lifter reads registers as i32 and casts where an operation wants floats:
+// a bitcast of a constant is that constant; a load whose components are only used as floats is
+// the .f32 overload (its extracts floats, the casts gone); a store of floats (each value a
+// bitcast of a float, or undef) is the .f32 overload; casts nothing uses any more are dropped.
+void Module::retype_floats() {
+  forward_.resize(values_.size(), kNone);
+  const auto fwd = [&](Value from, Value to) {
+    forward_.resize(values_.size(), kNone);
+    forward_[from] = to;
+  };
+  const auto live = [&](const Inst& in) {
+    return in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result);
+  };
+  const auto is_bitcast = [&](const Inst& in) { return in.op == Op::Cast && static_cast<Cast>(in.code) == Cast::Bitcast; };
+  const auto def = [&](Value v) -> Inst* {
+    v = resolve(v);
+    return values_[v].kind == ValueKind::Inst ? &insts_[values_[v].bits] : nullptr;
+  };
+  // Bitcasts of constants and of bitcasts.
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      if (!live(in) || !is_bitcast(in)) continue;
+      const Value x = resolve(in.ops[0]);
+      const Type to = values_[in.result].type;
+      if (values_[x].kind == ValueKind::Int && is_float(to)) fwd(in.result, const_float(to, values_[x].bits));
+      else if (values_[x].kind == ValueKind::Float && is_int(to)) fwd(in.result, const_int(to, values_[x].bits));
+      else if (values_[x].kind == ValueKind::Undef) fwd(in.result, undef(to));
+      else if (const Inst* d = def(x); d && is_bitcast(*d) && type_of(resolve(d->ops[0])) == to) fwd(in.result, resolve(d->ops[0]));
+    }
+  }
+  // Who uses each value.
+  std::unordered_map<Value, std::vector<uint32_t>> users;
+  const auto count_users = [&] {
+    users.clear();
+    for (Block b : order_) {
+      for (const auto* list : {&blocks_[b].phis, &blocks_[b].insts}) {
+        for (uint32_t ii : *list) {
+          const Inst& in = insts_[ii];
+          if (!live(in)) continue;
+          switch (in.op) {
+            case Op::Br: break;
+            case Op::CondBr:
+            case Op::Switch: users[resolve(in.ops[0])].push_back(ii); break;
+            case Op::Phi:
+              for (size_t k = 0; k < in.ops.size(); k += 2) users[resolve(in.ops[k])].push_back(ii);
+              break;
+            case Op::Extract: users[resolve(in.ops[0])].push_back(ii); break;
+            case Op::Call:
+              for (size_t k = 1; k < in.ops.size(); ++k) users[resolve(in.ops[k])].push_back(ii);
+              break;
+            default:
+              for (const uint32_t o : in.ops) users[resolve(o)].push_back(ii);
+              break;
+          }
+        }
+      }
+    }
+  };
+  count_users();
+  const auto ends_with_i32 = [](const std::string& n) { return n.size() > 4 && n.compare(n.size() - 4, 4, ".i32") == 0; };
+  const auto f32_name = [](const std::string& n) { return n.substr(0, n.size() - 4) + ".f32"; };
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].insts) {
+      Inst& in = insts_[ii];
+      if (!live(in) || in.op != Op::Call) continue;
+      const FunctionInfo fi = functions_[values_[in.ops[0]].bits];
+      if (!ends_with_i32(fi.name)) continue;
+      const std::string base = fi.name.substr(0, fi.name.size() - 4);
+      const bool load = base == "dx.op.rawBufferLoad" || base == "dx.op.bufferLoad" || base == "dx.op.cbufferLoadLegacy" || base == "dx.op.textureLoad";
+      size_t first_value = 0, end_value = 0;
+      if (base == "dx.op.rawBufferStore" || base == "dx.op.bufferStore") first_value = 5, end_value = 9;
+      else if (base == "dx.op.textureStore") first_value = 6, end_value = 10;
+      if (load) {
+        // Every component (0-3) only bitcast to f32, one at least; the status (4) stays i32.
+        bool ok = true, any = false;
+        for (const uint32_t u : users[in.result]) {
+          const Inst& e = insts_[u];
+          if (e.op != Op::Extract) {
+            ok = false;
+            break;
+          }
+          if (e.ops[1] >= 4) continue;
+          for (const uint32_t c : users[e.result]) {
+            const Inst& ci = insts_[c];
+            if (is_bitcast(ci) && values_[ci.result].type == f32_) any = true;
+            else ok = false;
+          }
+        }
+        if (!ok || !any) continue;
+        const bool cbuffer = base == "dx.op.cbufferLoadLegacy";
+        const Type ret = cbuffer ? named_struct("dx.types.CBufRet.f32", {f32_, f32_, f32_, f32_})
+                                 : named_struct("dx.types.ResRet.f32", {f32_, f32_, f32_, f32_, i32_});
+        std::vector<Type> params(types_[fi.type].sub.begin() + 1, types_[fi.type].sub.end());
+        const Type ft = function(ret, params);
+        in.ops[0] = declare(f32_name(fi.name), ft, fi.attr);
+        in.type = ft;
+        values_[in.result].type = ret;
+        for (const uint32_t u : users[in.result]) {
+          Inst& e = insts_[u];
+          if (e.ops[1] >= 4) continue;
+          e.type = f32_;
+          values_[e.result].type = f32_;
+          for (const uint32_t c : users[e.result]) fwd(insts_[c].result, e.result);
+        }
+      } else if (end_value) {
+        // Every value a bitcast of a float or undef, one a bitcast at least.
+        bool ok = true, any = false;
+        for (size_t k = first_value; k < end_value && k < in.ops.size(); ++k) {
+          const Value v = resolve(in.ops[k]);
+          if (values_[v].kind == ValueKind::Undef) continue;
+          const Inst* d = def(v);
+          if (d && is_bitcast(*d) && type_of(resolve(d->ops[0])) == f32_) any = true;
+          else ok = false;
+        }
+        if (!ok || !any) continue;
+        std::vector<Type> params(types_[fi.type].sub.begin() + 1, types_[fi.type].sub.end());
+        for (size_t k = first_value; k < end_value; ++k) params[k - 1] = f32_;  // params[k - 1] is ops[k]
+        const Type ft = function(types_[fi.type].sub[0], params);
+        in.ops[0] = declare(f32_name(fi.name), ft, fi.attr);
+        in.type = ft;
+        for (size_t k = first_value; k < end_value; ++k) {
+          const Value v = resolve(in.ops[k]);
+          in.ops[k] = values_[v].kind == ValueKind::Undef ? undef(f32_) : resolve(def(v)->ops[0]);
+        }
+      }
+    }
+  }
+  // Casts and other pure values nothing reads any more.
+  for (bool changed = true; changed;) {
+    changed = false;
+    count_users();
+    for (Block b : order_) {
+      for (uint32_t ii : blocks_[b].insts) {
+        const Inst& in = insts_[ii];
+        if (!live(in) || in.result == kNone) continue;
+        const bool pure = in.op == Op::Cast || in.op == Op::Bin || in.op == Op::Cmp || in.op == Op::Select || in.op == Op::Extract;
+        if (pure && users.find(in.result) == users.end()) {
+          fwd(in.result, undef(values_[in.result].type));
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+// DXC's order within a block: a value is computed where the source asks for it, just before its
+// first use (its operands before it, in turn); the parts of a vector result are taken out right
+// after the call that makes it. So instructions go in units: a call or instruction with its
+// extracts in this block (by index) after it, or a single instruction. Taken from the last unit
+// up: an operator, a cast, a compare, a select, a constant buffer read (and extracts of values
+// from other blocks) move to just before their first user in the block (before the
+// annotateHandle calls that user reads, which DXC writes right at the use); one no user in the
+// block reads goes last. Everything else (loads, stores, barriers, wave operations, system
+// values, handles, annotations) keeps its order.
+void Module::sink_to_uses() {
+  const auto live = [&](const Inst& in) {
+    return in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result);
+  };
+  const auto callee = [&](const Inst& in) -> const FunctionInfo& { return functions_[values_[in.ops[0]].bits]; };
+  const auto movable = [&](const Inst& in) {
+    switch (in.op) {
+      case Op::Bin:
+      case Op::Cast:
+      case Op::Cmp:
+      case Op::Select:
+      case Op::Extract: return in.result != kNone;
+      case Op::Call: {
+        const std::string& n = callee(in).name;
+        return n.starts_with("dx.op.cbufferLoadLegacy.") || n.starts_with("dx.op.rawBufferLoad.") || n.starts_with("dx.op.bufferLoad.") ||
+               n.starts_with("dx.op.textureLoad.");
+      }
+      default: return false;
+    }
+  };
+  // What a read may not move past: a call that writes or synchronizes, an atomic, a store.
+  const auto writes = [&](const Inst& in) {
+    switch (in.op) {
+      case Op::Store:
+      case Op::AtomicRmw:
+      case Op::CmpXchg: return true;
+      case Op::Call: {
+        const Attr a = callee(in).attr;
+        return a != Attr::ReadNone && a != Attr::ReadOnly;
+      }
+      default: return false;
+    }
+  };
+  const auto is_read = [&](const Inst& in) { return in.op == Op::Call && callee(in).attr == Attr::ReadOnly; };
+  const auto is_annotation = [&](const Inst& in) { return in.op == Op::Call && callee(in).name == "dx.op.annotateHandle"; };
+  const auto reads = [&](const Inst& user, Value v) {
+    const size_t n = user.op == Op::Extract ? 1 : user.ops.size();
+    for (size_t k = user.op == Op::Call ? 1 : 0; k < n; ++k) {
+      if (resolve(user.ops[k]) == v) return true;
+    }
+    return false;
+  };
+  for (Block b : order_) {
+    std::vector<uint32_t>& list = blocks_[b].insts;
+    if (list.size() < 3) continue;
+    // Units: each live instruction but the terminator leads one, except an extract of a value
+    // made in this block, which joins its maker's.
+    std::vector<uint32_t> dead;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> parts;  // leader -> its extracts
+    std::vector<uint32_t> leaders;
+    std::unordered_set<uint32_t> here;
+    for (size_t i = 0; i + 1 < list.size(); ++i) {
+      if (live(insts_[list[i]])) here.insert(list[i]);
+    }
+    for (size_t i = 0; i + 1 < list.size(); ++i) {
+      const uint32_t ii = list[i];
+      const Inst& in = insts_[ii];
+      if (!live(in)) {
+        dead.push_back(ii);
+        continue;
+      }
+      if (in.op == Op::Extract) {
+        const Value agg = resolve(in.ops[0]);
+        if (values_[agg].kind == ValueKind::Inst && here.count(static_cast<uint32_t>(values_[agg].bits))) {
+          parts[static_cast<uint32_t>(values_[agg].bits)].push_back(ii);
+          continue;
+        }
+      }
+      leaders.push_back(ii);
+    }
+    const auto index_of = [&](uint32_t ii) {
+      const Inst& in = insts_[ii];
+      return in.ops.size() > 1 ? in.ops[1] : 0u;  // an extract's indices are numbers
+    };
+    for (auto& [leader, list_of] : parts) {
+      std::stable_sort(list_of.begin(), list_of.end(), [&](uint32_t a, uint32_t c) { return index_of(a) < index_of(c); });
+    }
+    std::vector<uint32_t> placed;  // the block from the current point on, in order
+    placed.reserve(list.size());
+    placed.push_back(list.back());  // the terminator
+    // The user each moved instruction went before. The operand of `user` that `i` was moved for
+    // (`i` itself, or what it is an operand of, transitively); kNone if none.
+    std::unordered_map<uint32_t, uint32_t> moved_for;
+    const auto sibling = [&](uint32_t i, uint32_t user) -> uint32_t {
+      for (auto it = moved_for.find(i); it != moved_for.end(); it = moved_for.find(it->second)) {
+        if (it->second == user) return it->first;
+      }
+      return kNone;
+    };
+    // Where an operand's chain goes among its siblings: by operand position, except that a
+    // store's values come before its address (DXC evaluates the value first).
+    const auto rank = [&](uint32_t user, const std::vector<uint32_t>& unit) -> uint32_t {
+      const Inst& u = insts_[user];
+      size_t first_value = 0, end_value = 0;
+      if (u.op == Op::Call) {
+        const std::string& n = callee(u).name;
+        if (n.starts_with("dx.op.rawBufferStore.") || n.starts_with("dx.op.bufferStore.")) first_value = 5, end_value = 9;
+        else if (n.starts_with("dx.op.textureStore.")) first_value = 6, end_value = 10;
+      }
+      for (size_t k = 0; k < u.ops.size(); ++k) {
+        for (const uint32_t m : unit) {
+          if (insts_[m].result != kNone && resolve(u.ops[k]) == insts_[m].result) {
+            return static_cast<uint32_t>(k >= first_value && k < end_value ? k : 1000 + k);
+          }
+        }
+      }
+      return 100000;
+    };
+    std::unordered_map<uint32_t, uint32_t> rank_of;  // a moved unit's leader -> its rank at its user
+    std::unordered_map<uint32_t, uint32_t> leader_of;
+    for (size_t i = leaders.size(); i-- > 0;) {
+      const uint32_t ii = leaders[i];
+      std::vector<uint32_t> unit{ii};
+      if (const auto it = parts.find(ii); it != parts.end()) unit.insert(unit.end(), it->second.begin(), it->second.end());
+      if (!movable(insts_[ii])) {
+        placed.insert(placed.begin(), unit.begin(), unit.end());
+        continue;
+      }
+      size_t at = placed.size() - 1;  // no user here: last, before the terminator
+      for (size_t k = 0; k + 1 < placed.size() && at == placed.size() - 1; ++k) {
+        for (const uint32_t u : unit) {
+          if (insts_[u].result != kNone && reads(insts_[placed[k]], insts_[u].result)) {
+            at = k;
+            break;
+          }
+        }
+        // A read stops at the first write after it.
+        if (at == placed.size() - 1 && is_read(insts_[ii]) && writes(insts_[placed[k]])) at = k;
+      }
+      // Before the annotateHandle calls written right at that use, and before the chains of the
+      // operands already moved there that rank after this one.
+      const uint32_t user = placed[at];
+      const uint32_t mine = rank(user, unit);
+      while (at > 0) {
+        const uint32_t prev = placed[at - 1];
+        if (is_annotation(insts_[prev]) && reads(insts_[user], insts_[prev].result)) {
+          --at;
+          continue;
+        }
+        const uint32_t s = sibling(prev, user);
+        if (s == kNone || rank_of[leader_of[s]] <= mine) break;
+        --at;
+      }
+      for (const uint32_t u : unit) {
+        moved_for[u] = user;
+        leader_of[u] = ii;
+      }
+      rank_of[ii] = mine;
+      placed.insert(placed.begin() + static_cast<std::ptrdiff_t>(at), unit.begin(), unit.end());
+    }
+    // Dead instructions are not written; they go first, in any order.
+    dead.insert(dead.end(), placed.begin(), placed.end());
+    list = std::move(dead);
+  }
+}
+
 void Module::optimize() {
   forward_.resize(values_.size(), kNone);
   const auto def = [&](Value v) -> const Inst* {

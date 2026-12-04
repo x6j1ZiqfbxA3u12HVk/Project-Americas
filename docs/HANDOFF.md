@@ -35,7 +35,8 @@ agent's preference.
    git-ignored; section 3 says where). The SDK says what the console does; the reference shows
    one working way to do it on PC; neither is always right, so judge both. Write in the notes
    what each says and whether we match. A smart method: implement it ourselves, our own code.
-   Never copy code or text, never run either's executables. **Name them** (which reference
+   Never copy code or text; never run the reference's executables (the SDK's tools: see below).
+   **Name them** (which reference
    repo, file and function; which SDK page) in notes, HANDOFF and commits, so the next agent can
    look it up (user, 2026-12-01: the old "never name them" rule is gone).
 4. **Use the hardware fully; no invented caps.** Do not add fixed fractions or limits on memory,
@@ -95,6 +96,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Read a run log (seconds) | `python -I scripts\analyze-run.py <log> [more logs] [--from-frame 2100] [--sections threads,queues,timeline,pipelines,device,targets] [--full]`: threads (`sample:`, named, grouped by wait and lock), unmet waits and their writer chains, the `trace:` queue timeline, skipped draws and `gpu timing:`, DRED, target dumps; names need the map of the build that ran (`<log>.map` beside the log wins; it warns when the map does not match) |
 | One program's HLSL/DXIL | `C:\Project Americas\build\release\bin\am-shaders.exe translate <48-digit marker> --raw <dir>` |
 | Disassemble a program | `am-shaders.exe disasm <marker or container prefix> --raw <dir>` |
+| **Decompile** (docs/notes/decompile.md) | Lift: `am-shaders.exe lift <container hash prefix \| cs>` (console programs back to DXIL in `<cache>\shaders\lift`, `lift.tsv` says what stopped each). Proof: `python -I scripts\roundtrip.py` (every lifted program through the console compiler, `xbox-roundtrip.exe`: build it with `cmake --build --preset release --target xbox-roundtrip`; `roundtrip.tsv`, identical or the first differing dword). Lab: `python -I scripts\hlsl-guess.py <lift dir>\<name>.game.bin <guess.hlsl> ...` (HLSL guesses through the GDK's dxc and the round trip, side by side with the game's code). The GDK's dump of every container: `python -I scripts\xdump.py` (`cache\shaders\xdump`, `summary.tsv`). GDK tools only for understanding the compiler; never in the build |
 
 **Game runs** (`scripts\run-game.ps1`): a console window of its own (the user watches it), the
 menu script to the world (`scripts-run\to-world.txt`), DRED on, a commit cap of what Windows has free to commit at start (the PC's
@@ -164,8 +166,9 @@ that ships a prebuilt release next to its source (the source folder has `AGENTS.
 Start there: `grep -rn "<concept>" ref\<that folder>\crates` (for example `ExecuteIndirect`,
 `page table`, `mesh`, `physical`, `CopyPageMappings`).
 
-**The console SDK docs** (`tools\gdkx-docs`, `gdkx-headers`): read to match behaviour; never copy,
-never run its executables; name the page you used. The public Xbox docs are also searchable by
+**The console SDK docs** (`tools\gdkx-docs`, `gdkx-headers`): read to match behaviour; never copy;
+name the page you used. Its tools (the Xbox shader compiler, `newbe_xs`) may be run to understand
+how HLSL becomes console code, never as part of our build or runtime (user, 2026-12-04). The public Xbox docs are also searchable by
 meaning through the `xbox-docs` MCP server (`.mcp.json`, https://docs.xbox.com/mcp: tools
 `search_xbox_game_development`, `query_docs_filesystem_xbox_game_development`; public pages only,
 including the D3D12.X reference; the local SDK docs stay the primary source).

@@ -22,8 +22,10 @@ struct CompileResult {
 CompileResult compile_hlsl(std::string_view source, std::string_view entry, std::string_view profile,
                            const std::vector<std::wstring>& extra_args = {});
 
-// A DXIL module (LLVM 3.7 bitcode) made into a validated, signed container.
-CompileResult assemble_dxil(const std::vector<uint8_t>& module);
+// A DXIL module (LLVM 3.7 bitcode) made into a validated, signed container. Without `validate`
+// the container is signed as it is (lab: the decompile's console form, whose Xbox intrinsics
+// the PC validator does not know).
+CompileResult assemble_dxil(const std::vector<uint8_t>& module, bool validate = true);
 
 // DXC's LLVM optimizer over a module's bitcode (LLVM pass options such as "-instcombine"): the
 // optimized bitcode in `dxil`, for assemble_dxil.

@@ -1174,6 +1174,7 @@ slots), then the GPU back end.
 | `downloads\addrlib-gfx10\*` | AMD addrlib's GFX10 sources (`gfx10addrlib.*`, `gfx10SwizzlePattern.h`), github.com/GPUOpen-Drivers/pal, 2026-11-25 | Reference for GFX10 swizzle modes (texture detiling) | MIT: anything derived and committed must carry AMD's notice |
 | `llvm-23.1.6\bin\llvm-bcanalyzer.exe` | built here from the same LLVM 23.1.6 sources (target `llvm-bcanalyzer`; sources since deleted) | Reading the bitcode our DXIL writer makes (`-dump`), next to DXC's own (`dxc -dumpbin`) | Apache 2.0 with LLVM exceptions; local tool only |
 | `vmmap\vmmap64.exe` | Sysinternals VMMap, download.sysinternals.com/files/VMMap.zip (2026-12-03) | The game process's memory by kind (committed, working set, write-combined, mapped files): `vmmap64.exe -accepteula -p <pid> <out.csv>` | Sysinternals licence (Eula.txt); local tool only |
+| `gdkx-tools\Microsoft GDK\` | Unpacked 2026-12-04 from the GDKX zips (10.0.26100.9661): `bin\Scarlett\pixsc\` (the Xbox `dxc.exe`, `dxcompiler_xs.dll`, `newbe_xs.dll`, ...) and `261000\xbox\...\devpctools\gen9\` (`d3d12_xs.dll`, header, import library) | **The decompile's oracle** (docs/notes/decompile.md): the GDK's dump of containers (`scripts\xdump.py`), HLSL guesses (`scripts\hlsl-guess.py`), the round trip (`xbox-roundtrip.exe`, `scripts\roundtrip.py`) | Microsoft GDK licence; the user allowed running them to understand the compiler (2026-12-04); never part of our build or runtime, nothing copied into the repo |
 
 
 Next, in parallel:

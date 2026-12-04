@@ -1,0 +1,81 @@
+#pragma once
+
+// The decompile (docs/notes/decompile.md): a console program back to the DXIL it was compiled
+// from, the inverse of the console compiler's back end (newbe_xs: DXIL -> RDNA 2). Not an
+// emulation of the console GPU: registers become values, lane masks per-lane booleans, scalar
+// registers uniform values, and each descriptor the resource it is (by where it was loaded from:
+// the root parameter and the place in its table, which the program's own used-resource list
+// names; its space, register and kind from the container's PSV0 part). The proof is the console
+// compiler: the DXIL lifted from a program, compiled by it, gives back the program bit for bit
+// (xbox-roundtrip, lab only).
+//
+// The DXIL is the program Rockstar's build gave the console compiler, as far as its code shows
+// it: float operations carry the flags the code shows they had (the compiler turns `fmul fast`
+// into v_mul_legacy_f32 and a flagless fmul into v_mul_f32; fast fmul + fadd into v_fma_f32,
+// flagless ones into v_mad_f32), and nothing more, so nothing is re-fused or reordered.
+//
+// Two forms. The console form is that program exactly, with the Xbox front end's intrinsics
+// where it used them (HLSL clamp is xbox.Med3_F32: the median of three); the round trip proves
+// it, and only the console compiler takes it. The PC form is the same program with each Xbox
+// intrinsic written as standard DXIL that gives the same results (the median, not min(max())).
+//
+// What is lifted so far: compute programs without branches. Anything else is refused with the
+// first thing met that is not, never guessed.
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "shader/console_program.h"
+#include "shader/dxil/dxil.h"
+
+namespace am::shader {
+
+// What the container's PSV0 part (the PC's pipeline state validation data, which the game's
+// containers keep) says of the program: each resource it uses (DXIL's PSV resource type: 1
+// sampler, 2 CBV, 3 / 4 / 5 SRV typed / raw / structured, 6 / 7 / 8 / 9 UAV typed / raw /
+// structured / structured with a counter; its space and registers; its kind as
+// dxil::ResourceKind numbers it), its thread group and its entry's name.
+struct LiftResource {
+  uint32_t type = 0, space = 0, lo = 0, hi = 0, kind = 0;
+};
+struct LiftInfo {
+  std::vector<LiftResource> resources;
+  uint32_t threads[3] = {0, 0, 0};
+  std::string entry;
+};
+bool read_psv0(std::span<const uint8_t> psv0, LiftInfo& out, std::string& error);
+
+// The root signature a program was compiled against, rebuilt from its root layout, used
+// resources and PSV0: D3D12's terms (version 1.1). A range's class and space are the used
+// resource's where one uses it; a range nothing uses gets a space of its own (they do not
+// change the code, and must not overlap the used ones).
+struct LiftRange {
+  uint8_t type = 0;  // D3D12_DESCRIPTOR_RANGE_TYPE: 0 SRV, 1 UAV, 2 CBV, 3 sampler
+  uint32_t reg = 0, space = 0, offset = 0;  // offset: descriptors from the table's start
+};
+struct LiftParameter {
+  uint8_t type = 0;  // D3D12_ROOT_PARAMETER_TYPE: 0 table, 1 constants, 2 CBV, 3 SRV, 4 UAV
+  uint32_t reg = 0, space = 0, count = 0;  // constants: count 32-bit values
+  std::vector<LiftRange> ranges;
+};
+struct LiftSampler {
+  uint32_t reg = 0, space = 0;  // the state is not known yet (it does not change the code)
+};
+struct LiftRootSignature {
+  std::vector<LiftParameter> parameters;
+  std::vector<LiftSampler> static_samplers;
+  bool resource_heap = false, sampler_heap = false;  // directly indexed heaps
+};
+bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error);
+// As D3D12 serializes it: a DXBC container with one RTS0 part (version 1.1), for
+// ID3D12Device::CreateRootSignature.
+std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs);
+
+// Lifts `program` (`code`: its code) into `m` (then m.finish() and dxil::write_bitcode).
+enum class LiftForm : uint8_t { Console, Pc };
+bool lift(const NativeProgram& program, std::span<const uint32_t> code, const LiftInfo& info, LiftForm form, dxil::Module& m,
+          std::string& error);
+
+}  // namespace am::shader

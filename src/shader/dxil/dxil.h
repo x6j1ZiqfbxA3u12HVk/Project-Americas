@@ -221,10 +221,33 @@ class Module {
   // Any heap handle, annotated with DXIL's resource properties (two dwords).
   Value heap_handle(Value index, bool sampler_heap, bool non_uniform, uint32_t props0, uint32_t props1);
   // A raw buffer load of `mask` (1, 3, 7, 15) elements of `t` at byte `offset`: the ResRet struct.
-  Value raw_load(Type t, Value handle, Value offset, uint32_t mask, uint32_t align);
-  void raw_store(Value handle, Value offset, const std::vector<Value>& v, uint32_t align);
+  // A structured buffer: `offset` is the element and `in_element` the byte in it.
+  Value raw_load(Type t, Value handle, Value offset, uint32_t mask, uint32_t align, Value in_element = kNone);
+  void raw_store(Value handle, Value offset, const std::vector<Value>& v, uint32_t align, Value in_element = kNone);
   Value cbuffer_row(Value handle, Value row);  // 16 bytes: CBufRet.i32
+  // A typed resource (Buffer, RWBuffer, the textures) bound at `reg` in `space`: its kind, its
+  // elements' component type (DXIL's: 4 i32, 5 u32, 9 f32, ...) and count.
+  Value bind_typed(ResourceClass c, ResourceKind kind, uint32_t space, uint32_t reg, uint8_t comp_type, uint8_t comps = 4);
+  // Typed buffer access (bufferLoad, bufferStore) of elements of `t` (i32 or f32): the load's
+  // ResRet; the store's four values (undef where `mask` leaves a component out).
+  Value buffer_load(Type t, Value handle, Value index);
+  void buffer_store(Value handle, Value index, const std::vector<Value>& v4, uint8_t mask);
   Type handle_type() const { return handle_; }
+  // Resources declared ahead and their handles made apart, as DXC lays them out: ids in
+  // declaration order (each class its own; PSV0 lists them so), every handle made at the
+  // entry's start (the last declared first), annotated at each use. The bind_* calls above do
+  // all three at once.
+  struct Resource {
+    ResourceClass c = ResourceClass::Srv;
+    ResourceKind kind = ResourceKind::RawBuffer;
+    uint32_t space = 0, reg = 0;
+    uint8_t comp_type = 9, comps = 4;  // a typed resource's elements (DXIL's component type, count)
+    uint32_t bytes = 0;                // a cbuffer's size; a structured buffer's stride
+  };
+  uint32_t declare_resource(const Resource& r);
+  Value resource_handle(uint32_t resource);  // createHandleFromBinding, where the caller is
+  Value annotate(Value handle, uint32_t resource);
+  const Resource& resource(uint32_t r) const { return resources_[r]; }
 
   // The entry point.
   void set_compute(uint32_t x, uint32_t y, uint32_t z, uint32_t wave_size = 0);
@@ -290,8 +313,18 @@ class Module {
   // Before finish(): the producer's name (llvm.ident). Measurements change it to have the
   // driver build a module afresh (it caches builds by their bytes).
   void set_producer(std::string_view name) { producer_ = name; }
+  // Before any instruction: lay the module out as DXC writes it. Every annotateHandle call kept
+  // (one per use, never merged); a constant operand of a commutative operator on the right; and
+  // in finish(), each value computed just before its first use in its block (source order, where
+  // console code is scheduled). The console compiler's scheduling depends on the order it is
+  // given, so the decompile's round trip needs it (docs/notes/decompile.md); the translator's
+  // output is unchanged.
+  void set_dxc_layout() { dxc_layout_ = true; }
 
  private:
+  bool dxc_layout_ = false;
+  void retype_floats();  // dxc_layout_: float loads and stores as floats, constants of their type
+  void sink_to_uses();   // dxc_layout_: values just before their first use
   std::string producer_ = "Project Americas DXIL writer";
   Type intern(TypeInfo t);
   Value constant(ValueKind k, Type t, uint64_t bits);
@@ -338,7 +371,8 @@ class Module {
   Type void_, i1_, i8_, i32_, i64_, f16_, f32_, f64_, handle_, res_bind_, res_props_;
   Value main_ = 0;
   // Resources listed in dx.resources.
-  std::vector<Md> srvs_, uavs_, cbuffers_;
+  std::vector<Md> srvs_, uavs_, cbuffers_, samplers_;
+  std::vector<Resource> resources_;
   Stage stage_ = Stage::Compute;
   bool helper_lanes_ = false;
   std::vector<SigElement> inputs_, outputs_;
