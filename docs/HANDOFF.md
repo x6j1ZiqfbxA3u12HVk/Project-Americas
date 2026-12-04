@@ -184,123 +184,79 @@ instructions "no hit" and our builder hangs the GPU: the way to the missing ligh
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-03 ~12:25 (the night of 12-02/12-03 and the morning after, while the user slept).
-No game run, lab or compile is running. All code is committed and built (release); tests pass
-(149). Installed diagnostic variants: none (630380d5 and c79d80d5 restored). The last run,
-1203-1215 (`verify-light-format-fix`, `-Start`, 130,000 requests): no crash, no loss, no D3D12
-error; captures at 60,000 (loading screen art, clean), 95,000 and 120,000 (the intro cutscene: a
-white frame inside the cinema bars, see Next 1).*
+*As of 2026-12-04 ~04:00 (12-03 afternoon to the night of 12-04, the user at the PC). No game run,
+lab or compile is running (the shader service in demand mode may still be up: small). All code is
+committed (8e90cca, 6c5ed3e are the last) and built (release); tests pass (150). Installed
+diagnostic variants: none (128f80d5 restored; `logs\lab\variants\128f80d5...` keeps
+original.dxil). The two last commits are **not yet run in the game**: the next run should be a
+normal one with the builder off, when the user is away.*
 
-**The user's priority (2026-12-03): the memory plan first** (`docs\notes\memory-plan.md`), then
-shader errors, crashes and artifacts (fonts, menu bands, the world's missing colours).
+**The user (2026-12-04): no more heavy test runs while they use the PC.** Runs with
+`AMERICAS_BVH_BUILDER=1` made frames take 5-16 s of GPU time (0.2 fps) and the PC unusable. With
+the builder off a lab frame takes 0.53-0.6 s of GPU time, as before. Work on the builder by reading
+and reasoning; run only when the user is away and agrees. Cell labs capture at
+`AMERICAS_REPLAY=storage:165000` (not 163,000); when a run is slow use `storage:165000/300` so the
+30 s stall rule does not capture a loading frame.
 
-### The world has its colours back (the main result of this session)
-The light target (0xdda540000, R16G16B16A16F) had red and alpha at about -30,000 in 35-48 % of
-pixels, so exposure fell to its floor (2^-8) and the picture was dark, colourless, or blown out.
-Found with the frame lab, step by step (all tools below are committed):
-1. `upto` bisection: the first bad writer is the deferred light PS
-   `630380d51a67ff0353940b67dc2280d54ef9ff03934b28fc` (indirect draw, blocks 070264aebbceddc3).
-2. `lab-variant.py set` over its 90 image reads, then `at <line> <expr>` back from the export:
-   R = v5*v2 + v8 -> v32 -> v27 -> v30 = v33 * v34, v34 = image read 89 = the title's own SRV in
-   **R9G9B9E5** (our T# format 323 = 256 + DXGI 67) of an **R32_UINT** texture the lighting's
-   compute writes. `host_view_desc` refused the cross-family view and read the texture as R32_UINT:
-   the raw bits as a float (red huge, green and blue 0).
-3. **Fix** (`view_formats.cpp`, `texture_make.cpp`): `host_view_desc` takes the host texture and
-   makes the view as asked when the texture was made castable to that format
-   (`host_texture_castable`, relaxed format casting). Lab after the fix: the light target's means
-   12.0 / 7.1 / 4.3, 0 negative pixels; after 260 frames the exposure is 2^-5.5 (what the reference
-   measured) and the prison-yard shot is lit, coloured, its hint text whole
-   (`C:\Project Americas\logs\lab\world-after-r9g9b9e5-fix.png`).
-4. Also **castable 3D textures** (`host_resources.cpp create_castable`, `texture_make.cpp`): 3D
-   GPU-written textures are made castable too and their other-format T#s view them (the 80x45x64
-   R32_UINT volume read as R9G9B9E5 was made from title memory: "a texture from title memory over
-   GPU texture #..." is gone), and a 3D GPU texture read before its first write is made first.
+### The structure builder (ray tracing; commit 8e90cca)
+The rooms are black because the title's ray-traced light needs the console's structure builder
+(XboxBvhBuilder: 52 programs, 53 pipelines, all with spilled user data). Done, modelled on #1
+(`ref\lobomfz--victory-xmem`):
+* All or none (pipeline.rs `Builder`): it runs only when all 53 pipelines are made, from the next
+  frame, and rests 2 frames when a stage cannot run (`list.cpp builder_runs/builder_rests`).
+* DispatchX flag 0x20 counts threads, not groups (draw.rs `THREAD_DIMENSIONS`): the thread count
+  goes to user dword 16, and translated builder programs (`TranslateInput::counted_in_threads`)
+  stop lanes past it. Lanes past it wrote bad parent links, so the refit (91cc80d5) climbed
+  forever: that was the GPU hang.
+* Builder atomics are fenced (lower.rs `builder_fences`). 51 builder programs were recompiled for
+  the counted form and 14 for the fences. Their markers were appended to `cache\d3d12\used.txt`
+  (backup `used.txt.bak-1204`) so `prebuild -What used` covers them.
+* **128f80d52805fe03's step was 0** in ~53 % of its writes (GPU probe, `lab-variant.py sgprs`):
+  it is a grid-stride copy loop whose step is a root constant (param 2, s20). With step 0 it spun
+  to the spin limit (~0.5 s a call, up to 16.5 s of GPU time a frame). Cause found by reasoning: in
+  D3D12, setting the root signature that is already set keeps the root arguments; ours cleared
+  them. Fixed (root state resets only at list reset), **not measured yet**.
+* With the builder on, the picture was worse (a dark diagonal band, red/cyan streaks): the
+  structures are wrong. Next: #1's bounds on packed structures (`packed_len`: version 6, marks
+  0x8100, `(nodes+1)*64` at most 64 MiB) and its unpack-once rule (memory.rs bounded stores).
 
-### Whole-wave sections in the translator (new form, only for programs listed)
-The console compiler's wave reductions (`s_or_saveexec -1`, v_cndmask of the identity into the
-lanes outside the saved mask, DPP8/DPP16/permlanex16 steps, v_readlane) were translated step by
-step: with lanes as threads the lanes that left read 0 into the DPP steps and the lane read may
-name a lane that is not running (630380d5's light range min/max/or over the 3D light grid,
-`v_readlane s1, v0, 0`). `translate.cpp whole_wave_reads` now follows each section lane by lane
-(the reference jaxe's method, `emit/wave.rs`, our own code) and a lane read of a reduction becomes
-`WaveActiveMin/Max/Sum/BitOr/BitAnd/BitXor` over the running lanes. **Behind the form flag
-`TranslateInput::whole_wave_plain`** (the older form): the refresh keeps DXIL made from the plain
-form, so only programs in current-form.txt take it (630380d5 is listed already: its next refresh
-takes it). Lab: all three reductions of 630380d5 were recognised, it compiles (3.6 s) and runs; its
-effect on the picture was within replay noise. The corpus has 11,490 `s_or_saveexec` (b32 + b64):
-every such program computes reductions wrongly when lanes have left; recompiling them all is
-**the user's decision**. Missing: a GPU test in `tests/translate_tests.cpp` (needs hand-encoded
-DPP8 and permlanex16 words).
+### Texture eviction (commit 6c5ed3e, the user: "how we discard textures is fucked")
+What a run holds in video memory (lab runs of 12-04, 13.2-13.6 GiB of a 14.1 GiB budget):
+targets 4.0 GiB (1,190), lazy-pool tiles 3.0-3.6 GiB (growing run to run), textures only
+2.4 GiB, buffers 0.8 GiB. About 2.4 GiB is not in the ledger: the memory line now shows it
+("not in the ledger"); find who holds it (pipelines, descriptor heaps, the lab).
+Drops: ~60,000 during the load, none of them for the budget (memory reused, larger levels held).
+In the replayed frame the budget then dropped textures the frame reads: ~650 textures (~450 MiB)
+were made again every 5 s. The cause: `Texture::last_use` changes only when a T# is named again
+or misses, so textures read through the binding table every frame look old. Changed:
+`drop_least_used` drops first the textures whose memory the GPU's page table no longer maps, then
+the least recently used, never one named in the last 4 frames (#1's IDLE_FRAMES). The memory line
+counts drops by cause and how many came back within 60 s ("by cause: ..."). Read those in the next
+run. If the budget's drops still come back, the real fix is a use mark per table entry (the image
+entry's words 12-15 are free), but that is a recompile of every program: the user's decision.
+RAM: under 1 GiB free in runs, commit 21-23 GiB (why the PC crawls during runs).
 
-### Memory plan (the night's part; commits ad085b7, 66def11)
-* **Step 3 done for lazy-pool memory** (default; `AMERICAS_LAZY_GPU_UPLOADS=0` off): a texture
-  whose pages are lazy-pool copies with tiles gets their stale pages copied in the upkeep's list
-  first, then the GPU detiles it. Menus' 2.0-2.7 GiB per 5 s all on the GPU; 1,988 frames by
-  130,000 requests instead of 1,623 (runs 0836 vs 0832). Left on the CPU: "not mapped" textures
-  (next: a short-lived window part, released after the upload's fence).
-* **Storage requests into pool pages re-upload the textures over them**
-  (`storage_pages_written`; `AMERICAS_STORAGE_PAGE_TEXTURES=0` off): before, a DirectStorage
-  write into physical pages never told the textures at the GPU addresses that show them.
-* Step 5 (release RAM under targets): census added (`host_target_cover`); the pool sections cannot
-  be MEM_RESET. Steps 1 (window parts by default) and 4 (GPU-only data to VRAM at load), lazy
-  tiles twice: not done (memory-plan.md says why; tiles twice needs a recompile: user's decision).
-
-### Lab tooling added this session
-* `lab.ps1 "upto <k> <texts>"`: zeroes the matching targets, replays only the first k draws and
-  dispatches, then stats, and names the k-th and next operation (bisect the first writer; a
-  binary search over k takes ~14 replays). `watch <block word>` now also decodes the tables' T#s.
-* `lab-variant.py show <k> [halves|float]` (an image read's raw result as the output) and
-  `at <line> <float4 expr> [first]` (any term after a line of the base HLSL as the output).
-* **The title's watchdog** ends a lab about an hour after the capture (`crash: ... +0x23cf683
-  writing 0x0`, the same as fb7acc1's): not a bug of ours; `resume n` restarts the clock.
-  After `reload`, `frame`, wait ~6 s, `frame` again before measuring (the first replay may skip
-  the draw while its pipeline compiles).
-* The GPU loss of the night (DEVICE_HUNG) was a lab variant forcing reads to 1 (`set 1-90 1`):
-  data-driven loops never end. Use 0, and small ranges.
+### Frame rate work (12-03 evening)
+Barriers: the title's own barriers order our work, and there is no barrier after each dispatch
+(bcbf741). CPU timing (`AMERICAS_CPU_TIMING=1`) covers the upkeep's phases. The live check's
+checksums run on all hardware threads. Next: replace the CPU live checksums with write watches.
 
 ### Next, in order
-1. **The intro cutscene is white** (run 1215 at 95,000 and 120,000): the user believes this is the
-   cutscene's own fade (2026-12-03); not a bug unless it stays white past the scene.
-2. **Rooms are black (user, 2026-12-03, the prison cell; next lab there: `AMERICAS_REPLAY=storage:163000`, user): ray tracing.** Lab runs
-   1203-1715 and 1203-1843: the exposure is the title's own (min = max EV -5.5 from its constants,
-   PS 3bb580d5), not a bug; the cell's light comes from one tile class (CS acf580d5, op 3264); the
-   three large tile classes before it (4e0280d5, e33f80d5, 856c80d5) write nothing (`lab-variant.py
-   storeconst`: no constant reached any target). The reference fork's `docs\fork-ray-tracing.md`:
-   without the title's ray-traced indirect light and lamp shadows (`image_bvh*_intersect_ray`, the
-   52 builder programs) everything the sun misses is black.
-   **Done (edee8f8): the ray test itself** (`kBvhHelpers`, from the SDK page "Raytracing hardware
-   design"; GPU test `translate_bvh_intersect`; the 64 programs with the instruction found by
-   `am-shaders uses image_bvh` and recompiled by a normal prebuild). Lab 1203-1857 (the cell door at
-   172,000), A/B with `lab-variant.py bvhmiss` on the 10 ray programs of the frame: the light target
-   0.34/0.13/0.09 with 2,588 NaN texels against 0.46/0.17/0.10 with 207,658 NaN under the old no hit:
-   rays hit, and the NaNs of item 3 were mostly the no-hit answer. Rooms are not lit yet.
-   **Next: the builder** (`AMERICAS_BVH_BUILDER`, off: it hung the GPU in 24ea's rounds). The
-   reference: the static world's structures ship packed ("dehydrated") and are unpacked in place by
-   the builder's DecompressHeader, Box32/Box16Rehydration and LeafRehydration once streamed in; with
-   the builder off our rays walk packed nodes. Its known gaps: compacted sizes read back a frame late
-   (dynamic structures overlap), bounded copies. Find the hang offline first (no forced GPU losses).
-3. **NaNs in the light target** (6 %, 222k texels): one draw, op ~5520 of the frame, the light PS
-   `c79d80d5da1bfe03f5e74824da8980d54d3dff0378c7f329` (blocks 91d9de5cd530b8cb); image read 14
-   (the R32_UINT target 0x10a1130000, packed 10-bit floats it unpacks itself) makes them (`set 14 0`:
-   966 left). Its first output is not the light target (an `at` probe did not show): find which
-   export writes it, then which pass wrote the NaN codes into 0x10a1130000.
-4. **Fonts and menu bands:** the storage-page fix (66def11) is the candidate for the missing
-   glyphs; the lab picture's hint text is whole; confirm in the menus (`-Menus` run, capture).
-5. Whole-wave form for all programs with sections (user's decision; count above).
-6. Memory steps left: "not mapped" uploads (short-lived part), window parts by default (picture
-   A/B, raw pointers into unopened parts), GPU-only data at load.
-7. GPU losses at the world (`15de80d5…`'s loops, guarded at 4,194,304 passes) were not seen since
-   the pool trim and levels on demand; a lower guard is a translator change (ask).
+1. A normal run with the builder off (user away): check that the root-signature change costs
+   nothing and read the new drop counts and "not in the ledger".
+2. Builder offline: packed-structure bounds and unpack-once as #1; then one lab with the builder on
+   (storage:165000/300) when the user agrees.
+3. Eviction: according to the drop counts; who holds the 2.4 GiB outside the ledger; lazy tiles
+   that only grow.
+4. Spiky meshes (character upper bodies).
+5. **Pending user decision:** a plain `prebuild.ps1` wanted 3,444 sources (stopped before
+   compiling anything). Also the whole-wave form for all 11,490 programs with sections.
+6. Older, still open: NaNs in the light target (c79d80d5 image read 14), fonts and menu bands
+   (`-Menus` run), memory steps ("not mapped" uploads, window parts, GPU-only data at load), the
+   GPU memory path redesign (lab prototypes only), motion vectors, mesh dispatches over 65,535
+   groups. Details in the git history of this file (bda607c and before).
 
-### Older open items (from 2026-12-02, still open)
-* Decision for the user: the GPU memory path redesign (a full recompile; prototypes in the lab
-  showed `flatmem` -38 % ISA on bef880d5); frame rate CPU side (upkeep, live hash); spiky meshes
-  (character upper bodies); motion vectors (NaN/inf in f34); ray tracing (BVH instructions answer
-  "no hit"); structured-form barriers in lane-mask loops; mesh dispatches over 65,535 groups.
-  Details in git history of this file (commit abd2fdc and before).
-
-**Installed diagnostic variants:** none. **current-form.txt** holds 200 programs (630380d5 among
-them).
+**Installed diagnostic variants:** none. **current-form.txt** holds 200 programs.
 
 ## 5. Lessons (durable)
 
