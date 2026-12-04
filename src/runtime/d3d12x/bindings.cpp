@@ -725,6 +725,22 @@ void forget_bindings() {
 
 using namespace binding;
 
+// The frame lab's `free <GiB>`: the least recently used textures dropped until that much of their
+// video memory is freed (drop_least_used: never one the frame uses), for experiments that need
+// room in video memory (`vram`). Freed once the GPU is past them: replay once before `vram`.
+std::string lab_free_textures(uint64_t bytes) {
+  std::lock_guard g(bindings().lock);
+  Bindings* b = ready();
+  if (!b) return "no bindings";
+  uint64_t before = 0;
+  for (const Texture& t : b->textures) before += t.host_bytes ? t.host_bytes : t.size;
+  const size_t dropped = drop_least_used(b, bytes);
+  uint64_t after = 0;
+  for (const Texture& t : b->textures) after += t.host_bytes ? t.host_bytes : t.size;
+  return std::to_string(dropped) + " textures dropped, " + format_bytes(before - after) + " of video memory (" + format_bytes(after) +
+         " in " + std::to_string(b->textures.size()) + " textures left)";
+}
+
 void flush_bindings(ID3D12GraphicsCommandList* list) {
   std::lock_guard g(bindings().lock);
   if (Bindings* b = ready()) b->flush(list);

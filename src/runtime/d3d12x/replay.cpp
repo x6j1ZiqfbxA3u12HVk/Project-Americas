@@ -33,6 +33,8 @@
 //                      the bus) copied into video memory for the next replays: all, pool, big
 //                      (64 MiB and more) or a window number (with "!" after it: also past the
 //                      card's budget, Windows then moves other memory out); "vram off" undoes it
+//   free <GiB>         the least recently used textures (none the frame uses) dropped until that
+//                      much video memory is freed: room for `vram` (replay once between)
 //   set NAME=VALUE     an environment switch (only those read at each use take it)
 //   resume [n]         the title goes on; with n, for n frames, then the lab captures again
 //   stats <texts>      a replay, then the statistics of the targets whose label holds one of the
@@ -78,6 +80,7 @@ namespace am::rt::d3d12x {
 size_t forget_pipelines_of(const std::string& prefix);     // pipeline.cpp
 size_t set_lab_depth_always(const std::string& text);      // pipeline.cpp
 std::string lab_windows_in_vram(const std::string& which);  // gpu_memory.cpp
+std::string lab_free_textures(uint64_t bytes);                // bindings.cpp
 void lab_timing_report();                                   // list.cpp
 
 namespace {
@@ -244,7 +247,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, vram <all|pool|big|n|off>, set NAME=VALUE, resume [n], quit",
+       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, resume [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -354,6 +357,10 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
       } else if (what == "debug") {
         report_debug_buffer_now();
         logf("lab: debug buffer reported (AMERICAS_DEBUG_BUFFER=1 at the start makes it)");
+      } else if (what == "free") {
+        double gib = 0;
+        words >> gib;
+        logf("lab: free %.2f GiB: %s", gib, lab_free_textures(static_cast<uint64_t>(gib * 1073741824.0)).c_str());
       } else if (what == "vram") {
         std::string which;
         words >> which;
