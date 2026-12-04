@@ -48,6 +48,31 @@ bool Bindings::slot_check() {
   return on;
 }
 
+void Bindings::note_gone(uint64_t address, uint8_t cause) {
+  ++drops_by[cause];
+  if (!address) return;
+  const uint64_t now = GetTickCount64();
+  if (gone_at.size() > 65536) std::erase_if(gone_at, [now](const auto& g) { return now - g.second.tick >= kProtectMs; });
+  gone_at[address] = {now, cause};
+}
+
+void Bindings::note_made(uint64_t address) {
+  const auto it = gone_at.find(address);
+  if (it == gone_at.end()) return;
+  if (GetTickCount64() - it->second.tick < kProtectMs) ++refaults_by[it->second.cause];
+  gone_at.erase(it);
+}
+
+std::string Bindings::drop_line() const {
+  std::string text;
+  for (int k = 0; k < kDropCauses; ++k) {
+    if (!drops_by[k]) continue;
+    text += (text.empty() ? "" : ", ") + std::string(kDropNames[k]) + " " + std::to_string(drops_by[k]);
+    if (k <= kDropUnmapped) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
+  }
+  return text.empty() ? "none" : text;
+}
+
 bool Bindings::start() {
   started = true;
   if (!make_device_objects()) return false;
@@ -97,6 +122,7 @@ void Bindings::forget() {
   version_done = table_version;
   evicted.clear();
   released.clear();
+  gone_at.clear();
   upload_lists.clear();
   live_picks.clear();
   held_gpu_writes.clear();
@@ -441,6 +467,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       }
       const uint32_t view_index = it->view;
       std::erase_if(images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+      note_gone(it->address, kDropLevels);
       evicted.push_back({frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, table_version + 1, it->address, 1, it->host_bytes});
       ++g_drop_epoch;
       ++evictions;
@@ -874,10 +901,14 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   // The texture and its views go together, once no work recorded before now can read them.
   const uint64_t epoch = g_drop_epoch.load();
   if (!copies.empty()) {
-    for (auto& [copy, view] : copies) b.evicted.push_back({b.frames, 0, epoch, std::move(copy), view, b.table_version + 1, 0, 4});
+    for (auto& [copy, view] : copies) {
+      b.note_gone(0, Bindings::kDropTargetCopy);
+      b.evicted.push_back({b.frames, 0, epoch, std::move(copy), view, b.table_version + 1, 0, 4});
+    }
     b.table_dirty = true;
   }
   const uint64_t version = slots.empty() ? 0 : b.table_version + 1;  // in the table: until a table without it has run
+  b.note_gone(0, Bindings::kDropConsole);
   b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0], version, 0, 3});
   for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k], version, 0, 3});
   ++g_drop_epoch;
@@ -942,6 +973,7 @@ std::string host_memory_counts() {
     for (const auto& r : bindings().retired) in_flight += r.bytes;
     text = "textures alive " + std::to_string(bindings().textures.size()) + ", dropped " + std::to_string(bindings().evictions) +
            " (for the budget " + std::to_string(bindings().budget_drops) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
+           " (by cause: " + bindings().drop_line() + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times), buffers waiting for the release thread " +
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +

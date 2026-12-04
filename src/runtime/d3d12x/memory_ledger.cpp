@@ -178,6 +178,12 @@ uint64_t ledger_alive_bytes(MemoryKind kind) {
   return static_cast<uint64_t>(std::max<int64_t>(t.alive_bytes[0].load() + t.alive_bytes[1].load(), 0));
 }
 
+uint64_t ledger_video_bytes() {
+  int64_t video = 0;
+  for (int k = 0; k < kKinds; ++k) video += std::max<int64_t>(g_totals[k].alive_bytes[0].load(), 0);
+  return static_cast<uint64_t>(video);
+}
+
 std::string ledger_line() {
   std::string alive, made;
   int64_t video = 0, ram = 0;

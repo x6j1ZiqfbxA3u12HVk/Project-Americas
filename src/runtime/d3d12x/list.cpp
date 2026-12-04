@@ -5550,6 +5550,9 @@ void log_memory(uint64_t frame) {
         SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) {
       gpu_text = "GPU local " + format_bytes(local.CurrentUsage) + " of " + format_bytes(local.Budget) + ", shared " +
                  format_bytes(shared.CurrentUsage) + " of " + format_bytes(shared.Budget);
+      // What the ledger does not hold (pipelines, descriptor heaps, the driver's own, the lab's).
+      const uint64_t ours = ledger_video_bytes();
+      gpu_text += " (not in the ledger " + format_bytes(local.CurrentUsage > ours ? local.CurrentUsage - ours : 0) + ")";
     }
   }
   const mem::MemoryStats ts = mem::title_memory().stats();

@@ -49,5 +49,7 @@ void ledger_track(MemoryKind kind, ID3D12Object* object, uint64_t bytes = 0, uin
 std::string ledger_line();
 // Bytes alive now of one kind.
 uint64_t ledger_alive_bytes(MemoryKind kind);
+// Bytes alive now in video memory, all kinds.
+uint64_t ledger_video_bytes();
 
 }  // namespace am::rt::d3d12x

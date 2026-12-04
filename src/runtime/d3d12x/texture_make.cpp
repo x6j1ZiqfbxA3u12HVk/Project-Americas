@@ -41,10 +41,15 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
   return true;
 }
 
-// Under the bindings' lock: the table entry for `words`, with its host texture (or `host`'s own).
-// Drops the least recently used textures (Texture::last_use; the oldest made first among equals)
-// until `bytes` are freed, never one used this frame. Their memory is freed once the GPU is past
-// them (reclaim); a shader that still uses one asks for it again. The count dropped.
+// Under the bindings' lock.
+// Drops textures until `bytes` are freed, never one named in the last kIdleFrames frames or
+// protected after coming back from a drop. First those whose title memory the GPU's page table no
+// longer maps (the title streamed them out or reused the pages: no correct shader samples them),
+// then the least recently used (Texture::last_use; the oldest made first among equals).
+// last_use is a weak signal: a texture read through the binding table every frame is only named
+// again on a miss or a view made, so it looks old; the drops that come back (Bindings::refaults_by)
+// show what that costs. Their memory is freed once the GPU is past them (reclaim); a shader that
+// still uses one asks for it again. The count dropped.
 size_t drop_least_used(Bindings* b, uint64_t bytes) {
   // AMERICAS_TEXTURE_DROPS=0 (diagnosis): none dropped (a texture that does not fit is still not
   // made). Every lost device of runs 1202-1624 to 2006 was a GPU page fault shortly after a batch
@@ -54,28 +59,50 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
     return GetEnvironmentVariableA("AMERICAS_TEXTURE_DROPS", text, sizeof text) && text[0] == '0';
   }();
   if (off) return 0;
-  std::vector<size_t> order(b->textures.size());
-  for (size_t k = 0; k < order.size(); ++k) order[k] = k;
-  std::stable_sort(order.begin(), order.end(), [b](size_t x, size_t y) { return b->textures[x].last_use < b->textures[y].last_use; });
+  // A texture made or named this recently is taken to be in use (the frames a miss takes to come
+  // back as a texture and be read; #1 keeps its hosted textures idle 4 frames before they go).
+  constexpr uint64_t kIdleFrames = 4;
+  const uint64_t now = GetTickCount64();
+  struct Candidate {
+    size_t index;
+    bool mapped;
+    uint64_t last_use;
+  };
+  std::vector<Candidate> order;
+  order.reserve(b->textures.size());
+  size_t unmapped = 0;
+  for (size_t k = 0; k < b->textures.size(); ++k) {
+    const Texture& t = b->textures[k];
+    if (t.last_use + kIdleFrames > b->frames || t.protect_until > now) continue;
+    const bool mapped = gpu_maps(t.address, t.size);
+    unmapped += !mapped;
+    order.push_back({k, mapped, t.last_use});
+  }
+  std::stable_sort(order.begin(), order.end(), [](const Candidate& x, const Candidate& y) {
+    return x.mapped != y.mapped ? !x.mapped : x.last_use < y.last_use;
+  });
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+    logf("bindings: %s to free: %zu of %zu textures idle %llu frames or more, %zu of those no longer mapped by the GPU's page table",
+         format_bytes(bytes).c_str(), order.size(), b->textures.size(), static_cast<unsigned long long>(kIdleFrames), unmapped);
+  }
   std::vector<bool> gone(b->textures.size(), false);
   uint64_t freed = 0;
   size_t drop = 0;
-  for (const size_t k : order) {
+  for (const Candidate& c : order) {
     if (freed >= bytes) break;
-    Texture& old = b->textures[k];
-    if (old.last_use >= b->frames) break;  // the rest are in use now
-    if (old.protect_until > GetTickCount64()) continue;  // came back after a drop: in use
+    Texture& old = b->textures[c.index];
     const uint32_t view_index = old.view;
     std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
     if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
-      const uint64_t now = GetTickCount64();
       std::erase_if(b->dropped_at, [now](const auto& d) { return now - d.second >= kProtectMs; });
     }
-    b->dropped_at[old.address] = GetTickCount64();
+    b->dropped_at[old.address] = now;
+    b->note_gone(old.address, c.mapped ? Bindings::kDropBudget : Bindings::kDropUnmapped);
     const uint64_t vram = old.host_bytes ? old.host_bytes : old.size;  // what our copy takes (levels on demand: less)
     b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->table_version + 1, old.address, 2, vram});
     freed += vram;
-    gone[k] = true;
+    gone[c.index] = true;
     ++drop;
   }
   if (drop) {
@@ -635,6 +662,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }
     const uint32_t view_index = it->view;
     std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    b->note_gone(it->address, Bindings::kDropOverlap);
     b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1, it->address, 1, it->size});
     ++g_drop_epoch;
     ++b->evictions;
@@ -710,6 +738,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   b->images.push_back(ib);
   t.view = index;
   t.last_use = b->frames;
+  b->note_made(address);
   if (auto d = b->dropped_at.find(address); d != b->dropped_at.end()) {
     const uint64_t now = GetTickCount64();
     if (now - d->second < kProtectMs) {

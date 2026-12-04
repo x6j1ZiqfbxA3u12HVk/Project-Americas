@@ -288,6 +288,21 @@ struct Bindings {
   std::unordered_map<uint64_t, uint64_t> dropped_at;
   uint64_t remade_after_drop = 0;
   uint64_t remade_over_budget = 0;  // of those, made although over the budget
+  // Textures dropped, by cause (kDrop*), and of those how many were made again at the same
+  // address within kProtectMs (a shader asked for it again: the drop cost a remake and an upload).
+  // The cause by address of the textures dropped lately (counted when made again, then forgotten).
+  enum DropCause : uint8_t { kDropOverlap, kDropLevels, kDropBudget, kDropUnmapped, kDropConsole, kDropTargetCopy, kDropCauses };
+  static constexpr const char* kDropNames[kDropCauses] = {"memory reused", "a larger level held", "the budget",
+                                                         "the budget, memory no longer mapped", "console resource gone", "target copies"};
+  uint64_t drops_by[kDropCauses] = {}, refaults_by[kDropCauses] = {};
+  struct Gone {
+    uint64_t tick = 0;
+    uint8_t cause = 0;
+  };
+  std::unordered_map<uint64_t, Gone> gone_at;
+  void note_gone(uint64_t address, uint8_t cause);
+  void note_made(uint64_t address);
+  std::string drop_line() const;
   // Slots given back, by slot: what they held (AMERICAS_SLOT_CHECK's reports).
   struct Released {
     uint64_t address = 0, dropped = 0, released = 0;  // frames
