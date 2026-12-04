@@ -122,6 +122,7 @@ bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil) {
     return false;
   }
   dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  feedback_note_program(marker);
   // Large DXIL compiled unoptimized (its .src key lacks "-o3": from before every compile was
   // optimized) is not used: AMD's driver compiler takes over 20 GB on it. Treated as missing, the
   // caller lists it and the shader service compiles it again, optimized.

@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "shader/feedback.h"
 #include "shader/rdna2.h"
 
 namespace am::shader {
@@ -162,6 +163,9 @@ struct Ctx {
   bool uses_atomic64 = false;  // 64-bit image atomics (DMASK 3; 15 for cmpswap): their helpers
   bool uses_typed = false;   // typed buffer loads: kTypedHelpers (only then, so other programs' source stays the same)
   bool uses_bvh = false;     // image_bvh*_intersect_ray: kBvhHelpers (only then)
+  // Today's form (TranslateInput::feedback_plain off): the program reports to the runtime's
+  // feedback buffer (shader/feedback.h; the runtime binding only).
+  bool feedback = false;
   // The V#s (first SGPR) buffer_load_format reads: their base, range and format parameters are
   // computed where the V# is written (am_tb<r>), not again at every load (a giant program has
   // 3,281 loads of one V# that is written 7 times).
@@ -498,6 +502,13 @@ bool vector_form(Ctx& c) {
 
 // MUBUF / MTBUF: opens a lane's block with the V# in `rs`, the address in `p` and the bytes
 // in bounds from there in `lim`.
+// The V# (or other 4-SGPR descriptor) at s[r]. (Read from the first lane, the host compiler kept
+// it in scalar registers but still looped per lane over the page table's windows: 2-8% more code,
+// RGA gfx1200, 2026-12-04; so as each lane has it.)
+std::string vsharp(uint32_t r) {
+  return "uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "])";
+}
+
 bool buffer_address(Ctx& c, bool guard = true) {
   if (c.f(Field::LDS) || c.f(Field::TFE)) return c.fail("buffer access with lds/tfe");
   const uint32_t r = c.f(Field::SRSRC) * 4, va = c.f(Field::VADDR);
@@ -507,8 +518,7 @@ bool buffer_address(Ctx& c, bool guard = true) {
   const std::string offset = off ? "v[" + num(va + (idx ? 1 : 0)) + "]" : "0u";
   // Loads run for every lane and only their register writes follow EXEC (selects, no branch:
   // a branch around each memory access made the largest programs too much for the driver).
-  c.line(std::string(guard ? "if (AM_ACT) " : "") + "{ uint4 rs = uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) +
-         "], s[" + num(r + 3) + "]);");
+  c.line(std::string(guard ? "if (AM_ACT) " : "") + "{ uint4 rs = " + vsharp(r) + ";");
   c.line("  uint64_t p; uint lim; am_buffer_address(rs, " + index + ", " + offset + " + " + num(c.f(Field::OFFSET)) + "u, " +
          c.src(c.f(Field::SOFFSET)) + ", p, lim);");
   return true;
@@ -2747,6 +2757,130 @@ void am_store_masked(uint64_t a, uint x, uint m) {
 }
 )";
 
+// Today's form of the runtime binding (TranslateInput::feedback_plain off): kRuntimeBinding's
+// memory path with the page table's entries taken as they are (a page without a window has the
+// null view's entry, shader::kUnmappedEntry: no test at each access), and the feedback buffer
+// (shader/feedback.h, its layout as AM_FB_* defines before this text): the frame and the loop
+// limit read once at the start (am_fb_start), the texture marks (am_mark), the loop guards
+// (am_guard). Nothing follows the pages a program touches: where they live is the page table's.
+const char* kRuntimeBindingFeedback = R"(
+cbuffer am_args : register(b0) { uint4 am_user[5]; };
+RWByteAddressBuffer am_bindings : register(u0);  // image_bindings.h, kept by the runtime
+static uint am_frame = 0u;
+uint am_page(uint64_t a) { return (a >> 40) != 0 ? 0xFFFFFFu : uint(a >> 16); }
+uint am_entry(uint64_t a) {
+  ByteAddressBuffer t = ResourceDescriptorHeap[0];
+  uint p = am_page(a);
+  uint e = t.Load(p * 4u);
+  return e;
+}
+uint am_win(uint e) { return e >> 16; }
+uint am_at(uint e, uint64_t a) { return ((e & 0xFFFFu) << 16) | (uint(a) & 0xFFFCu); }
+uint am_load(uint64_t a) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(e))];
+  return w.Load(am_at(e, a));
+}
+uint2 am_load2(uint64_t a) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(e))];
+  return w.Load2(am_at(e, a));
+}
+uint3 am_load3(uint64_t a) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(e))];
+  return w.Load3(am_at(e, a));
+}
+uint4 am_load4(uint64_t a) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(e))];
+  return w.Load4(am_at(e, a));
+}
+void am_store(uint64_t a, uint x) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(e))];
+  w.Store(am_at(e, a), x);
+}
+uint am_sload(uint64_t a) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[am_win(e)];
+  return w.Load(am_at(e, a));
+}
+uint2 am_sload2(uint64_t a) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[am_win(e)];
+  return w.Load2(am_at(e, a));
+}
+uint4 am_sload4(uint64_t a) {
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[am_win(e)];
+  return w.Load4(am_at(e, a));
+}
+uint am_atomic(uint op, uint64_t a, uint x, uint cmp) {
+  uint e = am_entry(a), o = 0u;
+  RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(e))];
+  uint at = am_at(e, a);
+  if (op == 0u) w.InterlockedExchange(at, x, o);
+  else if (op == 1u) w.InterlockedCompareExchange(at, cmp, x, o);
+  else if (op == 2u) w.InterlockedAdd(at, x, o);
+  else if (op == 3u) w.InterlockedAdd(at, 0u - x, o);
+  else if (op == 4u) { int so; w.InterlockedMin(at, asint(x), so); o = asuint(so); }
+  else if (op == 5u) w.InterlockedMin(at, x, o);
+  else if (op == 6u) { int so; w.InterlockedMax(at, asint(x), so); o = asuint(so); }
+  else if (op == 7u) w.InterlockedMax(at, x, o);
+  else if (op == 8u) w.InterlockedAnd(at, x, o);
+  else if (op == 9u) w.InterlockedOr(at, x, o);
+  else if (op == 10u) w.InterlockedXor(at, x, o);
+  else {  // 11 fmin, 12 fmax: a compare-and-swap loop (float atomics have no HLSL form)
+    o = w.Load(at);
+    for (uint k = 0u; k < 64u; ++k) {
+      float r = op == 11u ? min(asfloat(o), asfloat(x)) : max(asfloat(o), asfloat(x));
+      uint prev;
+      w.InterlockedCompareExchange(at, o, asuint(r), prev);
+      if (prev == o) break;
+      o = prev;
+    }
+  }
+  return o;
+}
+void am_store_masked(uint64_t a, uint x, uint m) {
+  if (m == 0xFFFFFFFFu) { am_store(a, x); return; }
+  uint e = am_entry(a);
+  RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(am_win(e))];
+  w.InterlockedAnd(am_at(e, a), ~m);
+  w.InterlockedOr(am_at(e, a), x & m);
+}
+// ---- the feedback buffer (shader/feedback.h) ----
+// At the program's start: the frame (for the marks) and the loop guard's limit (0: the default).
+uint am_fb_start() {
+  RWByteAddressBuffer f = ResourceDescriptorHeap[AM_FEEDBACK_VIEW];
+  uint2 h = f.Load2(AM_FB_FRAME);
+  am_frame = h.x;
+  return h.y == 0u ? AM_DEFAULT_LOOP_LIMIT : h.y;
+}
+// A loop guard reached (the program ends there): the frame at the program's slot.
+void am_guard() {
+  RWByteAddressBuffer f = ResourceDescriptorHeap[AM_FEEDBACK_VIEW];
+  f.Store(AM_FB_GUARDED + AM_PROGRAM_SLOT * 4u, am_frame);
+}
+// A texture looked up: its view slot marked with the frame (every lane the same value and place).
+void am_mark(uint slot) {
+  RWByteAddressBuffer f = ResourceDescriptorHeap[AM_FEEDBACK_VIEW];
+  f.Store(AM_FB_MARKS + (slot & 0xFFFFu) * 4u, am_frame);
+}
+)";
+
+// The feedback buffer's layout and the program's slot, for kRuntimeBindingFeedback.
+std::string code_marker(std::span<const uint32_t> code);
+std::string feedback_defines(std::span<const uint32_t> code);
+// Loop guards that report what they end (am_guard): today's form with the feedback buffer. The
+// structurer's and the goto form's guards; split mode's parts keep theirs.
+std::string guard_reports(std::string body) {
+  const std::string from = "if (++am_spins > AM_SPIN_LIMIT) return;", to = "if (++am_spins > AM_SPIN_LIMIT) { am_guard(); return; }";
+  for (size_t at = body.find(from); at != std::string::npos; at = body.find(from, at + to.size())) body.replace(at, from.size(), to);
+  return body;
+}
+
 const char* kImageHelpers = R"(
 // ---- images: descriptors from the bindings table, views from the descriptor heaps ----
 struct AmImage { uint srv; uint alt; uint uav; uint flags; };
@@ -2960,6 +3094,40 @@ float2 am_lod_cube(AmImage im, AmSampler sm, float3 dx, float3 dy) {
   return am_lod_of(max(dot(a, a), dot(b, b)), m);
 }
 )";
+// kImageHelpers in a program's form: with the feedback buffer (`marks`) each lookup marks the
+// view slot it found (am_mark; slot 0, the page table's, when it found none).
+std::string image_helpers(bool marks) {
+  std::string h = kImageHelpers;
+  if (!marks) return h;
+  const std::string from = "im.flags = WaveReadLaneFirst(v.w);\n";
+  const size_t at = h.find(from);
+  if (at != std::string::npos) h.replace(at, from.size(), from + "  am_mark(im.srv);\n");
+  return h;
+}
+
+std::string feedback_defines(std::span<const uint32_t> code) {
+  std::string h;
+  const auto def = [&h](const char* name, uint32_t v) { h += std::string("#define ") + name + " " + num(v) + "u\n"; };
+  def("AM_FEEDBACK_VIEW", kFeedbackView);
+  def("AM_FB_FRAME", kFeedbackFrame);
+  def("AM_FB_LOOP_LIMIT", kFeedbackLoopLimit);
+  def("AM_FB_MARKS", kFeedbackMarks);
+  def("AM_FB_GUARDED", kFeedbackGuarded);
+  def("AM_DEFAULT_LOOP_LIMIT", kDefaultLoopLimit);
+  def("AM_PROGRAM_SLOT", feedback_program_slot(code_marker(code)));
+  return h;
+}
+
+// The binding's text in the program's form: the tests', the runtime's, or the runtime's with the
+// feedback buffer (and then the loop guard's limit from it, unless the program fixes its own).
+std::string binding_text(const TranslateInput& in, bool feedback, Binding binding) {
+  if (binding != Binding::Runtime) return kTestBinding;
+  if (!feedback) return kRuntimeBinding;
+  std::string h = feedback_defines(in.code) + kRuntimeBindingFeedback;
+  if (!sliced_program(code_marker(in.code))) h += "#undef AM_SPIN_LIMIT\n#define AM_SPIN_LIMIT am_spin_max\n";
+  return h;
+}
+
 const char* kImageHelpers2 = R"(// Sampling with gradients (given, or taken across the console's quads of lanes).
 // `cl`: the _cl forms' clamp, the least (finest) level a sample reads; 0 clamps nothing.
 float4 am_grad_1d(AmImage im, AmSampler sm, float2 c, float dx, float dy, float cl = 0.0f) {
@@ -4667,7 +4835,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   h += "// Translated by Project Americas' shader translator, version " + num(kTranslatorVersion) + ".\n";
   h += kHelpers;
   h += "#define AM_NULL_VIEW " + num(kNullMemoryView) + "u\n";
-  h += binding == Binding::Runtime ? kRuntimeBinding : kTestBinding;
+  h += binding_text(in, c.feedback, binding);
   if (c.code_data) h += code_table(in.code, c.code_first);
   h += format_table();
   h += buffer_helpers(in);
@@ -4675,7 +4843,7 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   if (c.uses_bvh) h += kBvhHelpers;
   if (c.uses_images) {
     if (!vs) h += "#define AM_DX(x) ddx_fine(x)\n#define AM_DY(x) ddy_fine(x)\n";
-    h += kImageHelpers;
+    h += image_helpers(c.feedback);
     if (c.uses_lod) h += kLodHelpers;
     h += kImageHelpers2;
     if (c.uses_atomic64) h += kAtomic64Helpers;
@@ -4765,10 +4933,11 @@ Translation finish_graphics(const TranslateInput& in, const Ctx& c, Translation 
   }
   h += initial_exec(c.wave64, c.lane, !vs);
   for (const uint32_t r : c.typed_vs) {
-    h += "  AmTyped am_tb" + num(r) + " = am_typed(uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "]));\n";
+    h += "  AmTyped am_tb" + num(r) + " = am_typed(" + vsharp(r) + ");\n";
   }
-  const std::string merged = merge_lane_guards(body);
+  const std::string merged = c.feedback ? guard_reports(merge_lane_guards(body)) : merge_lane_guards(body);
   h += "  uint am_spins = 0u;\n";
+  if (c.feedback) h += "  uint am_spin_max = am_fb_start();\n";
   if (tr.structured) {
     if (uses_br) h += "  uint am_br = 0u;\n";
     h += merged;
@@ -5122,7 +5291,7 @@ void split_program(const TranslateInput& in, const Ctx& c, const std::vector<Cfg
   std::string typed_decl, typed_init;
   for (const uint32_t r : c.typed_vs) {
     typed_decl += "  AmTyped am_tb" + num(r) + ";\n";
-    typed_init += "  am_tb" + num(r) + " = am_typed(uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "]));\n";
+    typed_init += "  am_tb" + num(r) + " = am_typed(" + vsharp(r) + ");\n";
   }
   const std::string bind =
       "// Split mode: a thread's record between parts (u3); groups in x, groups in y, the round (b1).\n"
@@ -5203,7 +5372,7 @@ void split_program(const TranslateInput& in, const Ctx& c, const std::vector<Cfg
   }
 
   for (uint32_t p = 0; p < parts; ++p) {
-    std::string e = "  uint am_spins = 0u;\n";
+    std::string e = std::string("  uint am_spins = 0u;\n") + (c.feedback ? "  uint am_spin_max = am_fb_start();\n" : "");
     e += "  uint am_g = am_gid.x + am_split_args.x * (am_gid.y + am_split_args.y * am_gid.z);\n";
     e += "  uint am_rec = " + num(Translation::kSplitFlagsBytes) + "u + am_g * " + num(group) + "u + am_flat * " + num(rec) + "u;\n";
     e += "  uint am_ldsb = " + num(Translation::kSplitFlagsBytes) + "u + am_g * " + num(group) + "u + " + num(tpg * rec) + "u;\n";
@@ -5638,6 +5807,10 @@ Translation translate(const TranslateInput& in, Binding binding) {
     }
   }
   c.wave64 = !in.wave32;
+  // A compute program's host wave is the console's ([WaveSize]); a graphics or mesh program's is
+  // the host's choice, which for a wave64 program is part of one console wave (but for a wave32
+  // one may hold two, whose scalars differ).
+  c.feedback = !in.feedback_plain && binding == Binding::Runtime;
   // Lanes as threads, unless a register holds a mask on one path and a number on another. The
   // SGPRs the program starts with: user data (and a compute shader's group ids) are numbers,
   // EXEC a mask, the rest zero (either).
@@ -5699,7 +5872,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
     std::string out;
     for (const uint32_t r : c.typed_vs) {
       if (r < first + count && first < r + 4) {
-        out += "      am_tb" + num(r) + " = am_typed(uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "]));\n";
+        out += "      am_tb" + num(r) + " = am_typed(" + vsharp(r) + ");\n";
       }
     }
     return out;
@@ -6020,7 +6193,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   // milliseconds. Only these programs change.
   if (sliced_program(code_marker(in.code))) h += "#undef AM_SPIN_LIMIT\n#define AM_SPIN_LIMIT 20000u\n";
   h += "#define AM_NULL_VIEW " + num(kNullMemoryView) + "u\n";
-  h += binding == Binding::Runtime ? kRuntimeBinding : kTestBinding;
+  h += binding_text(in, c.feedback, binding);
   if (c.code_data) h += code_table(in.code, c.code_first);
   h += format_table();
   h += buffer_helpers(in);
@@ -6029,7 +6202,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   if (c.uses_images) {
     h += "#define AM_DX(x) ((QuadReadAcrossX(x) - (x)) * select((am_lane & 1u) != 0u, -1.0f, 1.0f))\n"
          "#define AM_DY(x) ((QuadReadAcrossY(x) - (x)) * select((am_lane & 2u) != 0u, -1.0f, 1.0f))\n";
-    h += kImageHelpers;
+    h += image_helpers(c.feedback);
     if (c.uses_lod) h += kLodHelpers;
     h += kImageHelpers2;
     if (c.uses_atomic64) h += kAtomic64Helpers;
@@ -6137,7 +6310,7 @@ Translation translate(const TranslateInput& in, Binding binding) {
   h += initial_exec(c.wave64, c.lane, false, counted);
   const size_t at_typed = h.size();
   for (const uint32_t r : c.typed_vs) {
-    h += "  AmTyped am_tb" + num(r) + " = am_typed(uint4(s[" + num(r) + "], s[" + num(r + 1) + "], s[" + num(r + 2) + "], s[" + num(r + 3) + "]));\n";
+    h += "  AmTyped am_tb" + num(r) + " = am_typed(" + vsharp(r) + ");\n";
   }
   const size_t at_prologue = h.size();
   // At s_endpgm the tests' binding dumps the registers; the runtime's has nothing to do.
@@ -6159,7 +6332,9 @@ Translation translate(const TranslateInput& in, Binding binding) {
                   lane_varying(in.code, scan, blocks, c.wave64, c.lane, kinds_at));
   }
   body = merge_lane_guards(body);
+  if (c.feedback) body = guard_reports(std::move(body));
   h += "  uint am_spins = 0u;\n";
+  if (c.feedback) h += "  uint am_spin_max = am_fb_start();\n";
   if (tr.structured) {
     if (uses_br) h += "  uint am_br = 0u;\n";
     h += body;

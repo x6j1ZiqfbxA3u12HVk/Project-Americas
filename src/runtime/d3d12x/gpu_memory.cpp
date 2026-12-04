@@ -18,6 +18,7 @@
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/log.h"
+#include "shader/feedback.h"
 #include "shader/translate.h"
 #include "runtime/memory/title_memory.h"
 #include "runtime/memory/write_watch.h"
@@ -52,6 +53,8 @@ struct GpuMemory {
   ComPtr<ID3D12DescriptorHeap> heap;
   ComPtr<ID3D12RootSignature> root, graphics_root, mesh_root, split_root;
   ComPtr<ID3D12Resource> table;   // default heap, R32 entries
+  // The translated programs' feedback buffer (shader/feedback.h): a raw UAV at kFeedbackView.
+  ComPtr<ID3D12Resource> feedback;
   // Uploads of entries the GPU may still copy from, each with the fence value after the lists
   // that copy them (kPending until those are submitted).
   static constexpr uint64_t kPending = UINT64_MAX;
@@ -127,7 +130,7 @@ struct GpuMemory {
   std::map<uint64_t, GpuRun> gpu_runs;
   std::atomic<uint64_t> pool_mirror{0};  // the CPU address of the pool window's mirror view
   UINT step = 0;
-  uint32_t next_view = shader::kNullMemoryView;  // the lowest index handed out to a texture view so far (the null view above)
+  uint32_t next_view = shader::kFeedbackView;  // the lowest index handed out to a texture view so far (the feedback and null views above)
   std::vector<uint32_t> free_views;  // given back (release_view_slot), handed out first
   std::vector<uint32_t> live = std::vector<uint32_t>(kHeapSize / 32, 0u);  // slots in use (view_slot_bits)
   uint64_t live_generation = 0;
@@ -537,6 +540,12 @@ struct GpuMemory {
     }
     table->SetName(L"page table");
     ledger_track(MemoryKind::Scratch, table.Get(), 0, 0, "the page table");
+    {
+      // Committed, it reads zeros; every entry becomes the null view's (shader::kUnmappedEntry)
+      // with the first flush, ahead of any other change.
+      std::lock_guard p(pending_lock);
+      pending.insert(pending.begin(), {0, std::vector<uint32_t>(kTableEntries, 0u)});
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = DXGI_FORMAT_R32_TYPELESS;
     sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -567,6 +576,32 @@ struct GpuMemory {
     }
     set_live(0, true);
     set_live(shader::kNullMemoryView, true);
+    // The feedback buffer (shader/feedback.h): what translated programs report (textures they look
+    // up, loop guards reached) and what they read (the frame, the loop limit). Committed: zeroed.
+    // Without it its slot stays a null view: reports are dropped, reads give 0 (the default limit).
+    const auto raw_buffer = [&](ComPtr<ID3D12Resource>& b, uint32_t view, uint64_t bytes, const wchar_t* name, const char* what) {
+      D3D12_HEAP_PROPERTIES fp{};
+      fp.Type = D3D12_HEAP_TYPE_DEFAULT;
+      D3D12_RESOURCE_DESC fd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                             D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      b.Reset();
+      if (SUCCEEDED(device->CreateCommittedResource(&fp, D3D12_HEAP_FLAG_NONE, &fd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b)))) {
+        b->SetName(name);
+        ledger_track(MemoryKind::Scratch, b.Get(), 0, 0, what);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC fv{};
+        fv.Format = DXGI_FORMAT_R32_TYPELESS;
+        fv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        fv.Buffer.NumElements = static_cast<UINT>(bytes / 4);
+        fv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        D3D12_CPU_DESCRIPTOR_HANDLE slot = heap->GetCPUDescriptorHandleForHeapStart();
+        slot.ptr += SIZE_T{view} * step;
+        device->CreateUnorderedAccessView(b.Get(), nullptr, &fv, slot);
+      } else {
+        logf("gpu memory: no %s: translated programs' reports to it are dropped", what);
+      }
+      set_live(view, true);
+    };
+    raw_buffer(feedback, shader::kFeedbackView, shader::kFeedbackBytes, L"feedback buffer", "the translated programs' feedback buffer");
 
     D3D12_ROOT_PARAMETER1 params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -679,7 +714,7 @@ struct GpuMemory {
     if (!gpu || FAILED(gpu->device.As(&device))) return false;
     std::fill(live.begin(), live.end(), 0u);
     ++live_generation;
-    next_view = shader::kNullMemoryView;
+    next_view = shader::kFeedbackView;
     free_views.clear();
     if (!make_device_objects()) return false;
     for (TileHeap& t : tile_heaps) {
@@ -756,6 +791,7 @@ struct GpuMemory {
     {
       std::lock_guard p(pending_lock);
       pending.clear();
+      pending.emplace_back(0, std::vector<uint32_t>(kTableEntries, 0u));  // every page without a window first (flush)
       for (const auto& [chunk, entries] : known) pending.emplace_back(chunk << 10, std::vector<uint32_t>(entries.get(), entries.get() + 1024));
     }
     usable = true;
@@ -947,7 +983,7 @@ struct GpuMemory {
   // A slot given back: a null view in it until it is handed out again (no submitted work reads
   // it by then; one that still did would read zeros, not the memory of the texture it viewed).
   void release_view(uint32_t n) {
-    if (!n || n >= kHeapSize || n == shader::kNullMemoryView || n < windows.size()) return;
+    if (!n || n >= kHeapSize || n >= shader::kFeedbackView || n < windows.size()) return;
     if (!(live[n >> 5] & (1u << (n & 31)))) return;  // not handed out (on this device: a reattach freed every view)
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -989,7 +1025,9 @@ struct GpuMemory {
     list->ResourceBarrier(1, &b);
     size_t at = 0;
     for (const auto& [first, entries] : pending) {
-      std::memcpy(p + at, entries.data(), entries.size() * 4);
+      // A page without a window: the null view's entry on the GPU (shader::kUnmappedEntry).
+      uint32_t* out = reinterpret_cast<uint32_t*>(p + at);
+      for (size_t k = 0; k < entries.size(); ++k) out[k] = entries[k] ? entries[k] : shader::kUnmappedEntry;
       list->CopyBufferRegion(table.Get(), first * 4, upload.Get(), at, entries.size() * 4);
       at += entries.size() * 4;
     }
@@ -1105,6 +1143,12 @@ ID3D12DescriptorHeap* translated_shader_heap() {
     made_for.store(generation, std::memory_order_release);
   }
   return h;
+}
+
+ID3D12Resource* feedback_buffer() {
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  return m ? m->feedback.Get() : nullptr;
 }
 
 ID3D12RootSignature* translated_root_signature() {

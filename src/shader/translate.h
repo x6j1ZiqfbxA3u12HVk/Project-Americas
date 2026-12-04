@@ -32,6 +32,11 @@ constexpr uint32_t kTranslatorVersion = 6;
 // The shader-visible heap slot of a null raw UAV (reads give zero, writes are dropped): title
 // memory a page without a GPU window maps to, so memory access needs no branch.
 constexpr uint32_t kNullMemoryView = 65535;
+// The GPU page table's entry for a page without a window: the null view's, page 0. Today's form
+// takes an entry's window as it is (no test for 0 at each access); older DXIL, which takes 0 as
+// "the null view", reads this one as the null view too. The runtime's own copy of the table keeps
+// 0 for "none" and writes this value to the GPU's.
+constexpr uint32_t kUnmappedEntry = kNullMemoryView << 16;
 
 enum class Binding : uint8_t { Test, Runtime };
 
@@ -134,6 +139,15 @@ struct TranslateInput {
   // of them), so a refresh keeps DXIL made from this form, and programs listed in
   // current-form.txt take today's.
   bool typed_loads_generic = false;
+  // The form from before 2026-12-04 (the user's "native PC" form: one recompile of the programs
+  // the game uses, so later runtime work needs none). Today's form, with the runtime binding,
+  // reports to the runtime through the feedback buffer (shader/feedback.h): the textures it
+  // looks up (a mark by view slot, with the frame), whether a wave reached a page the page table
+  // does not map (its program listed), and the loop guards it reaches (the same); it takes its
+  // loop guard's limit from that buffer (the runtime tunes it). Where memory lives (RAM or video
+  // memory) stays the page table's, the runtime's choice. A refresh keeps DXIL made from this
+  // form; programs listed in current-form.txt take today's.
+  bool feedback_plain = false;
   // Prototype (user, 2026-12-02: measured in the lab first, no recompile of the cache): with
   // lanes as threads, branches on lane masks take the wave's test as the console does (so every
   // thread of a wave takes one path, and a scalar's value is the same in all of them), and scalar

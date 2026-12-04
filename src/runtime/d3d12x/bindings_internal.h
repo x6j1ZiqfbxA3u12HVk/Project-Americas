@@ -202,6 +202,27 @@ struct Bindings {
   // The misses' readback: recorded into a list, then submitted (with the fence value after it).
   enum class Readback { idle, recorded, in_flight } readback_state = Readback::idle;
   uint64_t readback_fence = 0;
+  // The translated programs' feedback buffer (shader/feedback.h, feedback.cpp): the frame and the
+  // loop limit written at each upkeep (from a ring of small upload slots), its reports read back
+  // about once a second (the same states as the misses' readback).
+  ComPtr<ID3D12Resource> fb_ring, fb_readback;
+  uint8_t* fb_ring_cpu = nullptr;
+  uint32_t fb_ring_next = 0;
+  Readback fb_state = Readback::idle;
+  const void* fb_list = nullptr;
+  uint64_t fb_fence = 0, fb_read_at = 0;
+  uint32_t fb_loop_limit = 0;  // AMERICAS_LOOP_LIMIT (0: the programs' default)
+  struct FeedbackTotals {
+    uint64_t reads = 0, guards = 0, marks = 0;
+  } fb_totals;
+  std::vector<uint32_t> fb_guarded;                // by program slot: the frame (plus one) of its last guard, as last read
+  std::map<uint32_t, uint64_t> fb_guard_programs;  // program slot -> reads that saw a new guard there
+  // Records the frame and loop limit (and every second the readback) into the upkeep's list;
+  // takes a readback the GPU has finished: texture marks into last_use, guards counted and their
+  // programs logged.
+  void feedback_flush(ID3D12GraphicsCommandList* list);
+  void feedback_take();
+  std::string feedback_line() const;
   // Buffers the GPU may still read (uploads), each with the fence value after the lists that use
   // them; kPending until those lists are submitted.
   static constexpr uint64_t kPending = UINT64_MAX;

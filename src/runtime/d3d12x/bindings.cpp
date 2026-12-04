@@ -113,6 +113,13 @@ void Bindings::forget() {
   readback_state = Readback::idle;
   readback_fence = 0;
   readback_list = nullptr;
+  fb_ring.Reset();
+  fb_ring_cpu = nullptr;
+  fb_readback.Reset();
+  fb_guarded.clear();  // the new buffer starts at zero
+  fb_state = Readback::idle;
+  fb_list = nullptr;
+  fb_fence = 0;
   retired.clear();
   upload_pool.clear();
   upload_pool_bytes = 0;
@@ -608,6 +615,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
     table_dirty = true;
     if (readback_state == Readback::recorded && readback_list == list) readback_state = Readback::idle;
+    if (fb_state == Readback::recorded && fb_list == list) fb_state = Readback::idle;
     return nullptr;
   }
   return list;
@@ -638,6 +646,7 @@ void Bindings::flush(ID3D12GraphicsCommandList* list) {
   reclaim();
   recording = list;
   take_misses();
+  feedback_take();
   std::vector<uint32_t> slot_bits;
   uint64_t slot_generation = 0;
   if (slot_check()) {
@@ -645,6 +654,7 @@ void Bindings::flush(ID3D12GraphicsCommandList* list) {
     if (!slot_bits.empty() && slot_generation != slots_uploaded) table_dirty = true;
   }
   if (table && misses_capacity && readback_state == Readback::idle) read_misses(list, !table_dirty);
+  feedback_flush(list);
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   if (table_dirty) {
@@ -835,6 +845,10 @@ void bindings_submitted(uint64_t fence_value, const void* list) {
     b.readback_state = Bindings::Readback::in_flight;
     b.readback_fence = fence_value;
   }
+  if (b.fb_state == Bindings::Readback::recorded && b.fb_list == list) {
+    b.fb_state = Bindings::Readback::in_flight;
+    b.fb_fence = fence_value;
+  }
 }
 
 // The table's address, kept apart from the lock: every draw and dispatch a list records asks for
@@ -979,6 +993,7 @@ std::string host_memory_counts() {
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
            ", watched writes tried again " + std::to_string(mem::retried_watched_writes()) + "; ";
     text += held_levels_census(bindings().textures) + "; ";
+    text += bindings().feedback_line() + "; ";
   }
   text += ledger_line() + "; " + host_target_cover();
   if (const std::string more = gpu_memory_counts(); !more.empty()) text += "; " + more;

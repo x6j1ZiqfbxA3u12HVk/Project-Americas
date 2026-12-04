@@ -856,27 +856,32 @@ std::map<std::string, bool> current_form(const fs::path& out_dir) {
 // The older forms: a pixel program's quad-read entry masks (entry_wqm_quad_reads), the legacy
 // multiply's plain zero test (legacy_mul_plain_zero, every stage), whole-wave sections step by
 // step (whole_wave_plain, every stage), typed loads by the generic decoder only
-// (typed_loads_generic, every stage), and each combination of them. The generic typed loads come
+// (typed_loads_generic, every stage), no feedback buffer (feedback_plain, every stage), and each
+// combination of them. The generic typed loads come
 // first: every program made before that form changed has them.
 // `speed_only`: only the speed forms (today's form in every other way).
 bool older_form_matches(shader::TranslateInput in, const std::string& was, bool ours, bool speed_only = false) {
   if (was.empty()) return false;
   in.goto_form = ours;
   in.any_depth = ours;
-  for (const bool generic : {true, false}) {
-    for (const bool wqm : {false, true}) {
-      if (wqm && in.stage != shader::HwStage::Ps) continue;
-      for (const bool legacy : {false, true}) {
-        for (const bool wave : {false, true}) {
-          if (!generic && !wqm && !legacy && !wave) continue;  // today's form: not an older one
-          if (speed_only && (!generic || wqm || legacy || wave)) continue;
-          shader::TranslateInput older = in;
-          older.entry_wqm_quad_reads = wqm;
-          older.legacy_mul_plain_zero = legacy;
-          older.whole_wave_plain = wave;
-          older.typed_loads_generic = generic;
-          const shader::Translation t = shader::translate(older, shader::Binding::Runtime);
-          if (t.ok && same_source(was, source_key(t))) return true;
+  // Every program compiled before 2026-12-04 lacks the feedback form: tried first.
+  for (const bool plain : {true, false}) {
+    for (const bool generic : {true, false}) {
+      for (const bool wqm : {false, true}) {
+        if (wqm && in.stage != shader::HwStage::Ps) continue;
+        for (const bool legacy : {false, true}) {
+          for (const bool wave : {false, true}) {
+            if (!plain && !generic && !wqm && !legacy && !wave) continue;  // today's form: not an older one
+            if (speed_only && (plain || !generic || wqm || legacy || wave)) continue;
+            shader::TranslateInput older = in;
+            older.feedback_plain = plain;
+            older.entry_wqm_quad_reads = wqm;
+            older.legacy_mul_plain_zero = legacy;
+            older.whole_wave_plain = wave;
+            older.typed_loads_generic = generic;
+            const shader::Translation t = shader::translate(older, shader::Binding::Runtime);
+            if (t.ok && same_source(was, source_key(t))) return true;
+          }
         }
       }
     }
@@ -1058,7 +1063,12 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
                   linked_where.emplace(m, Where{i, bi, pi});
                 }
               }
-              if (p.stage != shader::HwStage::Vs && p.stage != shader::HwStage::Ps && p.stage != shader::HwStage::Cs) continue;
+              // Mesh programs too (until 2026-12-04 only the service made them, and a refresh
+              // never looked at them: they kept the translation they were first made with).
+              if (p.stage != shader::HwStage::Vs && p.stage != shader::HwStage::Ps && p.stage != shader::HwStage::Cs &&
+                  p.stage != shader::HwStage::Ms) {
+                continue;
+              }
               const std::string marker = marker_of(b.code(p));
               // `only` (americas --compile used): just the programs a run used.
               if (only ? !only->count(marker) : (!all && !runtime_file && !wanted.count(marker))) continue;

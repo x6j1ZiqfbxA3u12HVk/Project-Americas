@@ -19,6 +19,7 @@
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/pipeline_cache.h"
 #include "runtime/log.h"
+#include "shader/service.h"
 #include "shader/translate.h"
 #include "tools/am-shaders/survey.h"
 
@@ -134,6 +135,30 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
       for (const std::string& n : pipelines) out << n << '\n';
     }
     SetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only.string().c_str());
+    // prebuild.ps1 -What used -TodaysForm (AMERICAS_TODAYS_FORM=1): every program used takes
+    // today's translation in every part ("<name> all" on current-form.txt), the older forms the
+    // refresh otherwise keeps included; the programs not used keep theirs (no mass recompile).
+    if (env("AMERICAS_TODAYS_FORM") == "1") {
+      const fs::path file = dxil / shader::kCurrentFormFile;
+      std::set<std::string> listed;
+      {
+        std::ifstream cur(file);
+        for (std::string l; std::getline(cur, l);) {
+          while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+          if (l.size() > 4 && l.compare(l.size() - 4, 4, " all") == 0) listed.insert(l.substr(0, l.size() - 4));
+        }
+      }
+      std::ofstream out(file, std::ios::app);
+      size_t added = 0;
+      for (const std::string& m : used_programs) {
+        if (listed.count(m)) continue;
+        out << m << " all\n";
+        ++added;
+      }
+      logf("compile: today's form for every program used: %zu added to current-form.txt", added);
+      progress.line("compile: today's form for the " + std::to_string(used_programs.size()) + " programs used (" + std::to_string(added) +
+                    " newly listed)");
+    }
     logf("compile: used: %zu pipelines, %zu compute programs, %zu programs in all (cache\\d3d12\\used.txt)", pipelines.size(),
          static_cast<size_t>(std::count(used_compute.begin(), used_compute.end(), ',') + (used_compute.empty() ? 0 : 1)),
          used_programs.size());

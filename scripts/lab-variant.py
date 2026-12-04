@@ -264,6 +264,7 @@ def main():
             src = src.replace(guard, stop % (limit, "pc"))
         else:
             loop_guard = "if (++am_spins > AM_SPIN_LIMIT) return;"
+            src = src.replace("if (++am_spins > AM_SPIN_LIMIT) { am_guard(); return; }", loop_guard)  # today's form
             n = src.count(loop_guard)
             if not n:
                 sys.exit("no runaway guard to probe")
@@ -280,6 +281,7 @@ def main():
         # (file order); slot 63 the threads that started.
         cap = args[0] if args else "1000"
         loop_guard = "if (++am_spins > AM_SPIN_LIMIT) return;"
+        src = src.replace("if (++am_spins > AM_SPIN_LIMIT) { am_guard(); return; }", loop_guard)  # today's form
         n = src.count(loop_guard)
         if not n:
             sys.exit("no loop guard to probe")

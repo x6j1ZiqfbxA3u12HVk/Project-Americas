@@ -6,12 +6,15 @@
 // Each title allocation the GPU touches is opened as a host heap over its own pages
 // (OpenExistingHeapFromAddress) with one buffer over all of it: a "window", whose raw view sits
 // in the shader-visible heap. A page table maps every 64 KiB of the console's address space,
-// [0, 2^40), to its window's view and its page in the window (window << 16 | page; 0: none).
+// [0, 2^40), to its window's view and its page in the window (window << 16 | page; none: the null
+// view's entry, shader::kUnmappedEntry, on the GPU; 0 in the runtime's own copy).
 // The translator's runtime binding reads it (shader/translate.cpp, kRuntimeBinding):
 //
 //   shader heap [0]      the page table (raw, 64 MiB)
 //   shader heap [1 + n]  window n (raw, writable), from the bottom up
-//   shader heap [top]    texture views (bindings.cpp), from the top down
+//   shader heap [65534]  the feedback buffer (shader/feedback.h)
+//   shader heap [65535]  the null view (shader::kNullMemoryView)
+//   shader heap [below]  texture views (bindings.cpp), from the top down
 //
 // Physical pages come from two pools (memory/title_memory.h). The committed pool (the game's
 // small batches: descriptors, per-frame data) is one window too; the title memory reports every
@@ -41,6 +44,12 @@ bool open_gpu_window(uint64_t address);
 // host GPU.
 ID3D12DescriptorHeap* translated_shader_heap();
 ID3D12RootSignature* translated_root_signature();
+// The translated programs' feedback buffer (shader/feedback.h, heap slot shader::kFeedbackView);
+// nullptr without one. The bindings' upkeep writes its frame and reads its reports.
+ID3D12Resource* feedback_buffer();
+// A program loaded (its marker; a linked pixel program's name too): the feedback names the
+// programs at a slot by it (feedback.cpp).
+void feedback_note_program(const std::string& marker);
 // Compute: user data at root parameter 0, the binding table at 1. Graphics: the vertex stage's
 // user data at root parameter 0, the pixel stage's at 1 (both b0, 20 constants, each visible to
 // its stage), the binding table at 2.
