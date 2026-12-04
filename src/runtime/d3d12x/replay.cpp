@@ -99,12 +99,16 @@ uint64_t g_skipped = 0;
 // The frame to capture: its present's number (frames_presented() after it), UINT64_MAX while not
 // known (world+N before the world) or not asked.
 uint64_t target_frame() {
-  static uint64_t after_world = UINT64_MAX, fixed = UINT64_MAX, storage_after = UINT64_MAX;
+  static uint64_t after_world = UINT64_MAX, fixed = UINT64_MAX, storage_after = UINT64_MAX, stall_ms = 30000;
   static const bool asked = [] {
     char text[32] = {};
     if (!GetEnvironmentVariableA("AMERICAS_REPLAY", text, sizeof text)) return false;
     if (std::strncmp(text, "world+", 6) == 0) after_world = std::strtoull(text + 6, nullptr, 10);
-    else if (std::strncmp(text, "storage:", 8) == 0) storage_after = std::strtoull(text + 8, nullptr, 10);
+    else if (std::strncmp(text, "storage:", 8) == 0) {
+      char* end = nullptr;
+      storage_after = std::strtoull(text + 8, &end, 10);
+      if (end && *end == '/') stall_ms = std::strtoull(end + 1, nullptr, 10) * 1000;
+    }
     else fixed = std::strtoull(text, nullptr, 10);
     logf("lab: the frame lab is on (AMERICAS_REPLAY=%s)", text);
     return true;
@@ -113,9 +117,27 @@ uint64_t target_frame() {
   if (const uint64_t again = g_again.load(std::memory_order_relaxed); again != UINT64_MAX) return again;
   // AMERICAS_REPLAY=storage:<N>: the first world frame once the game has made N storage requests
   // (the user: ~100,000-130,000 is in the world, past the opening credits; world+N frames
-  // stopped in the credits, under UI).
+  // stopped in the credits, under UI). Or sooner, once the count has not moved for 30 s
+  // (storage:<N>/<seconds> for another time; 0: never): the game stands in the world below N
+  // (user, 2026-12-04: "if stuck there for more than 30s then just proceed").
   if (storage_after != UINT64_MAX) {
-    if (storage::requests_made() < storage_after) return UINT64_MAX;
+    if (const uint64_t made = storage::requests_made(); made < storage_after) {
+      static std::atomic<uint64_t> last{UINT64_MAX}, since{0};
+      const uint64_t now = GetTickCount64();
+      if (made != last.load(std::memory_order_relaxed)) {
+        last.store(made, std::memory_order_relaxed);
+        since.store(now, std::memory_order_relaxed);
+        return UINT64_MAX;
+      }
+      const uint64_t from = since.load(std::memory_order_relaxed);
+      if (!stall_ms || !made || now - from < stall_ms) return UINT64_MAX;
+      static std::atomic<bool> told{false};
+      if (!told.exchange(true)) {
+        logf("lab: the storage requests stand at %llu (of %llu) for %llu s: the lab takes the next world frame now",
+             static_cast<unsigned long long>(made), static_cast<unsigned long long>(storage_after),
+             static_cast<unsigned long long>((now - from) / 1000));
+      }
+    }
     // The next frame, whole (this one may be half recorded already).
     uint64_t none = UINT64_MAX;
     g_again.compare_exchange_strong(none, frames_presented() + 2);
