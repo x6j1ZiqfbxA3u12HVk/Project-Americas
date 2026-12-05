@@ -430,6 +430,20 @@ void Module::write(uint32_t var, Value v) {
   emit(Op::Write, void_, {v}, 0, var, var_types_[var]);
 }
 
+void Module::write_before_end(Block b, uint32_t var, Value v) {
+  need(!finished_, "an instruction after finish()");
+  need(b < blocks_.size() && terminated(b), "a write before the end of a block not ended");
+  if (type_of(v) != var_types_[var]) fail("a variable written with a value of another type");
+  Inst in;
+  in.op = Op::Write;
+  in.aux = var;
+  in.type = var_types_[var];
+  in.ops = {v};
+  const uint32_t index = add_inst(std::move(in));
+  auto& list = blocks_[b].insts;
+  list.insert(list.end() - 1, index);
+}
+
 Value Module::resolve(Value v) const {
   while (v < forward_.size() && forward_[v] != kNone) v = forward_[v];
   return v;
@@ -737,6 +751,12 @@ bool Module::finish(std::string& error) {
     retype_floats();
     sink_to_uses();
   }
+  // Blocks in the order the maker gave (where it gave one; the entry first; dominators must come
+  // before what they dominate, as a forward-only program's code order has it).
+  if (!layout_.empty() && !order_.empty()) {
+    const auto key = [&](Block b) { return b < layout_.size() ? layout_[b] : UINT64_MAX; };
+    std::stable_sort(order_.begin() + 1, order_.end(), [&](Block a, Block b) { return key(a) < key(b); });
+  }
   // Declarations and globals something left uses (an instruction dropped may have been their last).
   for (auto& f : functions_) f.used = f.body;
   for (auto& g : globals_) g.used = false;
@@ -987,8 +1007,9 @@ void Module::simplify_cfg() {
         const Block bt = t.ops[1], bf = t.ops[2];
         if (bt == bf || bt == b || bf == b) continue;
         Block jt = kNone, jf = kNone;
-        const bool arm_t = only_pred(bt, b) && br_to(bt, jt) && !has_live_phi(bt);
-        const bool arm_f = only_pred(bf, b) && br_to(bf, jf) && !has_live_phi(bf);
+        // (Under DXC's layout the branches are DXC's: the console code kept them.)
+        const bool arm_t = !dxc_layout_ && only_pred(bt, b) && br_to(bt, jt) && !has_live_phi(bt);
+        const bool arm_f = !dxc_layout_ && only_pred(bf, b) && br_to(bf, jf) && !has_live_phi(bf);
         // A diamond: both arms meet at a block with only them before it.
         if (arm_t && arm_f && jt == jf && jt != b && blocks_[jt].preds.size() == 2 && free({b, bt, bf, jt})) {
           const size_t ct = spec_cost(bt), cf = spec_cost(bf);

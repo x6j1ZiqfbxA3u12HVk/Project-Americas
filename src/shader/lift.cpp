@@ -100,7 +100,9 @@ struct Lifter {
   std::vector<uint32_t> decl;
   std::vector<Value> handle;
   std::vector<Value> shared;  // its one annotateHandle, where DXC writes one for all uses (use())
-  std::map<std::pair<Value, Value>, Value> rows;  // constant buffer rows read since the last write
+  std::vector<dxil::Block> shared_at;  // the block it is in
+  // Constant buffer rows read since the last write (the block each is in, the row).
+  std::map<std::pair<Value, Value>, std::pair<dxil::Block, Value>> rows;
   // Per VGPR: last set by a v_mov from an immediate. Stores of such registers only were single
   // dword stores in the source, merged by the console compiler (it puts the constants of one
   // store of several dwords in scalar registers first).
@@ -250,9 +252,387 @@ struct Lifter {
     if (wave64 && r + 1 < s.size()) s[r + 1] = {SKind::MaskHi};
   }
 
+  // ---- lane masks: a lane's bit (i1), folded as the lifter goes ----
+  // EXEC's bit is true wherever a thread runs; the masks LLVM's control flow keeps (the saved
+  // EXEC, the else lanes) fold to constants and to the branch's condition, so the DXIL keeps
+  // only the conditions DXC had.
+
+  std::unordered_map<Value, Value> not_of;  // x -> !x, both ways
+  bool known(Value b, bool& out) const {
+    uint64_t k = 0;
+    if (!m.constant_int(b, k)) return false;
+    out = k != 0;
+    return true;
+  }
+  bool complements(Value a, Value b) const {
+    const auto it = not_of.find(a), jt = not_of.find(b);
+    return (it != not_of.end() && it->second == b) || (jt != not_of.end() && jt->second == a);
+  }
+  std::unordered_map<Value, dxil::Block> not_at;  // the block each `xor x, true` is in
+  Value b_not(Value a) {
+    bool k;
+    if (known(a, k)) return m.boolean(!k);
+    if (const auto it = not_of.find(a); it != not_of.end()) {
+      // Reused where it dominates (the module's CSE joins the rest).
+      const auto at = not_at.find(it->second);
+      if (at == not_at.end() || dominates(at->second, m.current())) return it->second;
+    }
+    // A compare's opposite is the compare with the opposite predicate (as LLVM folds the xor).
+    Value r = kNone;
+    if (const dxil::ValueInfo& vi = m.value(a); vi.kind == dxil::ValueKind::Inst) {
+      const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+      if (in.op == dxil::Op::Cmp) {
+        const auto pr = static_cast<dxil::Pred>(in.code);
+        dxil::Pred q;
+        switch (pr) {
+          case dxil::Pred::IEq: q = dxil::Pred::INe; break;
+          case dxil::Pred::INe: q = dxil::Pred::IEq; break;
+          case dxil::Pred::IUgt: q = dxil::Pred::IUle; break;
+          case dxil::Pred::IUle: q = dxil::Pred::IUgt; break;
+          case dxil::Pred::IUge: q = dxil::Pred::IUlt; break;
+          case dxil::Pred::IUlt: q = dxil::Pred::IUge; break;
+          case dxil::Pred::ISgt: q = dxil::Pred::ISle; break;
+          case dxil::Pred::ISle: q = dxil::Pred::ISgt; break;
+          case dxil::Pred::ISge: q = dxil::Pred::ISlt; break;
+          case dxil::Pred::ISlt: q = dxil::Pred::ISge; break;
+          default: q = static_cast<dxil::Pred>(15 - static_cast<uint8_t>(pr)); break;  // floats: ordered <-> unordered
+        }
+        r = mark(m.cmp(q, in.ops[0], in.ops[1], in.aux), uniform(a));
+      }
+    }
+    if (r == kNone) r = mark(m.xor_(a, m.boolean(true)), uniform(a));
+    not_at[r] = m.current();
+    // The first pair stays (`a`'s complement found from either side).
+    if (!not_of.count(a)) {
+      not_of[a] = r;
+      not_of[r] = a;
+    } else {
+      not_of[r] = a;
+    }
+    return r;
+  }
+  Value b_and(Value a, Value b) {
+    bool k;
+    if (known(a, k)) return k ? b : m.boolean(false);
+    if (known(b, k)) return k ? a : m.boolean(false);
+    if (a == b) return a;
+    if (complements(a, b)) return m.boolean(false);
+    return mark(m.and_(a, b), uniform(a) && uniform(b));
+  }
+  Value b_or(Value a, Value b) {
+    bool k;
+    if (known(a, k)) return k ? m.boolean(true) : b;
+    if (known(b, k)) return k ? m.boolean(true) : a;
+    if (a == b) return a;
+    if (complements(a, b)) return m.boolean(true);
+    return mark(m.or_(a, b), uniform(a) && uniform(b));
+  }
+  Value b_xor(Value a, Value b) {
+    bool k;
+    if (known(a, k)) return k ? b_not(b) : b;
+    if (known(b, k)) return k ? b_not(a) : a;
+    if (a == b) return m.boolean(false);
+    if (complements(a, b)) return m.boolean(true);
+    return mark(m.xor_(a, b), uniform(a) && uniform(b));
+  }
+  // What `x` is where `c` is `value` (true, false, or kNone if it depends on more).
+  int assume(Value x, Value c, bool value, int depth = 0) {
+    bool k;
+    if (known(x, k)) return k;
+    if (x == c) return value;
+    if (complements(x, c)) return !value;
+    if (depth > 6) return -1;
+    const auto it = parts_of.find(x);
+    if (it == parts_of.end()) return -1;
+    const auto [op, a, b] = it->second;
+    const int l = assume(a, c, value, depth + 1), r = assume(b, c, value, depth + 1);
+    if (op == 'a') return (l == 0 || r == 0) ? 0 : (l == 1 && r == 1) ? 1 : -1;
+    if (op == 'o') return (l == 1 || r == 1) ? 1 : (l == 0 && r == 0) ? 0 : -1;
+    return (l < 0 || r < 0) ? -1 : (l ^ r);
+  }
+  std::unordered_map<Value, std::tuple<char, Value, Value>> parts_of;  // and/or/xor of masks
+  Value b_op(char op, Value a, Value b) {
+    const Value r = op == 'a' ? b_and(a, b) : op == 'o' ? b_or(a, b) : b_xor(a, b);
+    if (r != a && r != b && !m.is_constant(r) && !parts_of.count(r) && !not_of.count(r)) parts_of[r] = {op, a, b};
+    return r;
+  }
+  bool exec_true() const {
+    bool k;
+    return s[kExecLo].kind == SKind::Mask && known(s[kExecLo].v, k) && k;
+  }
+
+  // ---- control flow ----
+  // Branches are forward only so far. A block that starts at a code offset gets its paths in
+  // (`Edge`: the block each leaves and what the registers hold on it) as the lift reaches the
+  // branches; arriving there, registers that differ between paths become phis.
+  // EXEC narrowed (LLVM's SI_IF / SI_ELSE: s_and_saveexec, v_cmpx, s_xor exec) is first only a
+  // bit (scalar work goes on for every thread). The paths split where it matters: at an
+  // s_cbranch_execz (the threads left out take it to the region's end) or at the first vector
+  // instruction (a region: the threads left out wait at its end, the EXEC write that brings them
+  // back, LLVM's SI_END_CF). Inside, EXEC is true. What the registers hold on the skip path is
+  // what they held at the split: LLVM's code is right whether or not the wave skips the region.
+
+  struct State {
+    std::array<S, 128> s;
+    std::array<Value, 256> v;
+    std::array<bool, 256> v_imm;
+    Value scc;
+  };
+  struct Edge {
+    dxil::Block from;
+    State st;
+    Value cond = kNone;  // a region's skip edge: the region's condition (false on it)
+    uint32_t region = 0;
+  };
+  struct Target {
+    dxil::Block block = kNone;
+    std::vector<Edge> in;
+  };
+  struct Region {
+    Value cond;
+    dxil::Block from, then;  // `from` ends with the branch once the skip edge's block is known
+    State skip;
+    uint32_t id;
+    std::array<bool, 128> dirty{};  // scalar registers written since the split
+  };
+  std::map<size_t, Target> targets;  // by code offset (dwords)
+  std::vector<Region> open;          // regions whose skip edge has no block yet, innermost last
+  uint32_t region_ids = 0;
+  bool reachable = true;             // false after an unconditional branch, until a target
+  std::vector<dxil::Block> idom;     // each block's immediate dominator (as the lift makes them)
+
+  State capture() const { return {s, v, v_imm, scc}; }
+  void restore(const State& st) {
+    s = st.s;
+    v = st.v;
+    v_imm = st.v_imm;
+    scc = st.scc;
+  }
+  size_t pos = 0;  // the code offset a block made now starts at (its place in the function)
+  dxil::Block new_block(dxil::Block dominator) {
+    const dxil::Block b = m.block();
+    if (idom.size() <= b) idom.resize(b + 1, kNone);
+    idom[b] = dominator;
+    m.set_layout(b, pos);
+    return b;
+  }
+  bool dominates(dxil::Block a, dxil::Block b) const {
+    for (dxil::Block x = b;; x = idom[x]) {
+      if (x == a) return true;
+      if (x >= idom.size() || idom[x] == kNone || idom[x] == x) return false;
+    }
+  }
+  dxil::Block common_dominator(dxil::Block a, dxil::Block b) const {
+    for (dxil::Block x = a;; x = idom[x]) {
+      if (dominates(x, b)) return x;
+      if (x >= idom.size() || idom[x] == kNone || idom[x] == x) return x;
+    }
+  }
+  dxil::Block block_at(size_t offset) {
+    Target& t = targets[offset];
+    if (t.block == kNone) {
+      t.block = new_block(kNone);
+      m.set_layout(t.block, offset);
+    }
+    return t.block;
+  }
+
+  // The innermost open region's skip edge goes to `join` (made now, or a code offset's block).
+  void close_branch(Region& r, dxil::Block join) {
+    const dxil::Block here = m.current();
+    m.at(r.from);
+    m.cond_br(r.cond, r.then, join);
+    m.at(here);
+  }
+
+  // The paths into the current block (`at` it already) become one state: equal values stay,
+  // others become phis; a mask that differs only by a region's condition becomes that condition.
+  bool merge(std::vector<Edge>& in) {
+    if (in.empty()) return fail("a block no path reaches");
+    dxil::Block dom = in[0].from;
+    for (const Edge& e : in) dom = common_dominator(dom, e.from);
+    idom[m.current()] = dom;
+    if (in.size() == 1) {
+      restore(in[0].st);
+      return true;
+    }
+    // One region's skip edge, every other path from inside that region.
+    size_t skip = in.size();
+    for (size_t k = 0; k < in.size(); ++k) {
+      if (in[k].cond == kNone) continue;
+      if (skip != in.size()) {
+        skip = in.size() + 1;
+        break;
+      }
+      skip = k;
+    }
+    const Value c = skip < in.size() ? in[skip].cond : kNone;
+    const bool divergent = skip != in.size();
+    State out = in[0].st;
+    const auto phi = [&](dxil::Type t, auto get) {
+      const uint32_t var = m.variable(t);
+      bool all_uniform = !divergent;
+      for (const Edge& e : in) {
+        const Value x = get(e.st);
+        all_uniform = all_uniform && x != kNone && uniform(x);
+        m.write_before_end(e.from, var, x == kNone ? m.undef(t) : x);
+      }
+      return mark(m.read(var), all_uniform);
+    };
+    for (size_t r = 0; r < v.size(); ++r) {
+      bool same = true, imm = true;
+      for (const Edge& e : in) {
+        same = same && e.st.v[r] == in[0].st.v[r];
+        imm = imm && e.st.v_imm[r];
+      }
+      out.v_imm[r] = imm;
+      if (same) continue;
+      out.v[r] = phi(m.i32(), [&](const State& st) { return st.v[r]; });
+    }
+    for (size_t r = 0; r < s.size(); ++r) {
+      const S& first = in[0].st.s[r];
+      bool same = true, values = true, masks = true;
+      for (const Edge& e : in) {
+        const S& x = e.st.s[r];
+        same = same && x.kind == first.kind && x.v == first.v && x.a == first.a && x.b == first.b;
+        values = values && x.kind == SKind::Value;
+        masks = masks && x.kind == SKind::Mask;
+      }
+      if (same) continue;
+      if (values) {
+        out.s[r] = {SKind::Value, phi(m.i32(), [&](const State& st) { return st.s[r].v; })};
+      } else if (masks) {
+        // Paths from inside a region against its skip edge: what each is there, by the condition.
+        Value merged = kNone;
+        if (skip < in.size()) {
+          int t = -2;
+          for (size_t k = 0; k < in.size() && t != -1; ++k) {
+            if (k == skip) continue;
+            const int x = assume(in[k].st.s[r].v, c, true);
+            t = t == -2 ? x : t == x ? t : -1;
+          }
+          const int f = assume(in[skip].st.s[r].v, c, false);
+          if (t == 1 && f == 0) merged = c;
+          else if (t == 0 && f == 1) merged = b_not(c);
+          else if (t >= 0 && t == f) merged = m.boolean(t == 1);
+        }
+        out.s[r] = {SKind::Mask, merged != kNone ? merged : phi(m.i1(), [&](const State& st) { return st.s[r].v; })};
+      } else if (first.kind == SKind::MaskHi) {
+        out.s[r] = first;
+      } else {
+        out.s[r] = {SKind::Unknown};
+      }
+    }
+    bool scc_same = true, scc_known = true;
+    for (const Edge& e : in) {
+      scc_same = scc_same && e.st.scc == in[0].st.scc;
+      scc_known = scc_known && e.st.scc != kNone;
+    }
+    if (!scc_same) out.scc = scc_known ? phi(m.i1(), [&](const State& st) { return st.scc; }) : kNone;
+    restore(out);
+    return true;
+  }
+
+  // Arriving at code offset `at`: the block that starts there, if a branch goes to it.
+  bool arrive(size_t at) {
+    const auto it = targets.find(at);
+    if (it == targets.end()) return true;
+    Target t = std::move(it->second);
+    targets.erase(it);
+    for (const Edge& e : t.in) {
+      for (const Region& r : open) {
+        if (e.cond != kNone && r.id > e.region) return fail("a region still open where an outer one ends");
+      }
+      // Into an open region: only from inside it.
+      if (!open.empty() && e.cond == kNone && !dominates(open.back().then, e.from)) return fail("a branch into a region");
+      if (!open.empty() && e.cond != kNone && e.region < open.back().id) return fail("a branch into a region");
+    }
+    if (reachable) {
+      t.in.push_back({m.current(), capture()});
+      m.br(t.block);
+    }
+    m.at(t.block);
+    reachable = true;
+    return merge(t.in);
+  }
+
+  // The innermost open region ends here (EXEC widened, or the program's end): its skip edge and
+  // the path through it meet in a new block.
+  bool join_open_region() {
+    Region r = std::move(open.back());
+    open.pop_back();
+    const dxil::Block join = new_block(r.from);
+    close_branch(r, join);
+    std::vector<Edge> in{{r.from, r.skip, r.cond, r.id}};
+    if (reachable) {
+      in.push_back({m.current(), capture()});
+      m.br(join);
+    }
+    m.at(join);
+    reachable = true;
+    return merge(in);
+  }
+
+  // EXEC becomes `e` (a thread's bit; the paths split later, see above).
+  bool set_exec(Value e) {
+    bool k;
+    if (known(e, k) && !k) return fail("EXEC emptied");
+    set_mask(kExecLo, e);
+    return true;
+  }
+
+  // The paths split on EXEC's bit: the threads it leaves out go on in the state of now (`skip`),
+  // the rest in a new block where EXEC is true and the masks fold.
+  Region split() {
+    Region r;
+    r.cond = s[kExecLo].v;
+    r.from = m.current();
+    r.id = ++region_ids;
+    r.skip = capture();
+    r.then = new_block(r.from);
+    m.at(r.then);
+    for (size_t k = 0; k < s.size(); ++k) {
+      if (s[k].kind != SKind::Mask) continue;
+      const int a = assume(s[k].v, r.cond, true);
+      if (a >= 0) s[k].v = m.boolean(a == 1);
+    }
+    set_mask(kExecLo, m.boolean(true));
+    return r;
+  }
+
+  // An instruction that writes EXEC, `compute` giving the new bit (it runs more than once). An
+  // open region ends where its skipped threads come back: the new EXEC as they see it (EXEC
+  // false, the registers written since the split unknown) is true. The paths meet, and the
+  // instruction runs again on the merged state.
+  template <typename F>
+  bool write_exec(F compute) {
+    while (!open.empty()) {
+      const State keep = capture();
+      const Region& r = open.back();
+      restore(r.skip);
+      for (size_t k = 0; k < s.size(); ++k) {
+        if (r.dirty[k]) s[k] = {SKind::Unknown};
+      }
+      set_mask(kExecLo, m.boolean(false));
+      const std::string kept_error = error;
+      Value e = kNone;
+      const bool ok = compute(e);
+      error = kept_error;
+      restore(keep);
+      bool k;
+      if (!ok || (known(e, k) && !k)) break;  // they stay out (an inner region's end)
+      if (!known(e, k)) return fail("EXEC widened to part of a region's skipped threads");
+      if (!join_open_region()) return false;
+    }
+    Value e;
+    if (!compute(e)) return false;
+    scc = kNone;  // SCC: whether any lane is left (a wave property)
+    return set_exec(e);
+  }
+
   bool set_scalar(uint32_t r, Value val) {
     if (r == kNull) return true;
-    if (r == kExecLo || r == kExecHi) return fail("a scalar write to EXEC (control flow)");
+    if (r == kExecLo || r == kExecHi) return fail("a scalar value written to EXEC");
     if (r > kVcc + 1) return fail("scalar destination " + std::to_string(r));
     s[r] = {SKind::Value, mark(val, true)};
     return true;
@@ -322,16 +702,22 @@ struct Lifter {
     // As DXC annotates: a ByteAddressBuffer at each method call; a structured or typed buffer
     // once, at its first use (subscripts); a constant buffer once, at the entry.
     if (r->kind == static_cast<uint32_t>(dxil::ResourceKind::RawBuffer)) return m.annotate(handle[k], decl[k]);
-    if (shared[k] == kNone) shared[k] = m.annotate(handle[k], decl[k]);
+    // (Shared where the first one dominates; past a branch, a new one.)
+    if (shared[k] == kNone || !dominates(shared_at[k], m.current())) {
+      shared[k] = m.annotate(handle[k], decl[k]);
+      shared_at[k] = m.current();
+    }
     return shared[k];
   }
 
   // A constant buffer's row: one load until something is written (DXC's loads are read-only
-  // calls; a store between two keeps them apart).
+  // calls; a store between two keeps them apart), where the load dominates.
   Value cb_row(Value h, Value row) {
     const auto key = std::make_pair(h, row);
-    if (const auto it = rows.find(key); it != rows.end()) return it->second;
-    return rows[key] = m.cbuffer_row(h, row);
+    if (const auto it = rows.find(key); it != rows.end() && dominates(it->second.first, m.current())) return it->second.second;
+    const Value r = m.cbuffer_row(h, row);
+    rows[key] = {m.current(), r};
+    return r;
   }
   void wrote() { rows.clear(); }
 
@@ -378,6 +764,7 @@ struct Lifter {
     }
     handle.assign(decl.size(), kNone);
     shared.assign(decl.size(), kNone);
+    shared_at.assign(decl.size(), m.current());
     for (size_t k = decl.size(); k-- > 0;) handle[k] = m.resource_handle(decl[k]);
     // Constant buffers annotated once, right after the handles (before the system values).
     for (size_t k = decl.size(); k-- > 0;) {
@@ -392,6 +779,14 @@ struct Lifter {
     if (p.stage != HwStage::Cs) return fail(std::string("stage ") + hw_stage_name(p.stage) + " (compute only so far)");
     wave64 = !p.wave32;
     m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
+    // The console compiler takes wave32 from the front end's options, not WaveSize: the
+    // GDK's `-D__XBOX_ENABLE_WAVE32=1` (gpu-overview.md, "Xbox shader compiler directive") is
+    // `!xbox.compiler.options = !{!{!"__XBOX_ENABLE_WAVE32", !"1"}}` in the DXIL, read under the
+    // console front end's triple, "dxil-ms-xb2" (bf7a876d).
+    if (form == LiftForm::Console) {
+      m.set_triple("dxil-ms-xb2");
+      if (p.wave32) m.named_metadata("xbox.compiler.options", {m.md_node({m.md_string("__XBOX_ENABLE_WAVE32"), m.md_string("1")})});
+    }
     if (!declare_resources()) return false;
     // Every lane runs at the start: EXEC's bit is true.
     set_mask(kExecLo, m.boolean(true));
@@ -424,12 +819,44 @@ struct Lifter {
     const uint32_t rsrc2 = p.cs_rsrc2;
     uint32_t next = (rsrc2 >> 1) & 31;
     for (uint32_t axis = 0; axis < 3; ++axis) {
-      if ((rsrc2 >> (7 + axis)) & 1) s[next++] = {SKind::Value, mark(m.group_id(axis), true)};
+      if ((rsrc2 >> (7 + axis)) & 1) s[next++] = {SKind::Value, mark(gid_v[axis] = m.group_id(axis), true)};
     }
     if ((rsrc2 >> 10) & 1) s[next++] = {SKind::Unknown};
     const uint32_t tid = (rsrc2 >> 11) & 3;
-    for (uint32_t axis = 0; axis <= tid && axis < 3; ++axis) v[axis] = m.thread_id_in_group(axis);
+    for (uint32_t axis = 0; axis <= tid && axis < 3; ++axis) v[axis] = tid_v[axis] = m.thread_id_in_group(axis);
+    // SV_DispatchThreadID: the console compiler writes it as group id * group size + thread id
+    // (add() reads that back; 02421fab). Made here, as DXC has it, in axis order; unused ones go.
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+      if (gid_v[axis] != kNone && tid_v[axis] != kNone) dispatch_v[axis] = m.thread_id(axis);
+    }
     return true;
+  }
+
+  // x + y, or SV_DispatchThreadID's axis where that is what it adds up to.
+  std::array<Value, 3> gid_v{kNone, kNone, kNone}, tid_v{kNone, kNone, kNone}, dispatch_v{kNone, kNone, kNone};
+  bool bin_of(Value x, dxil::Bin op, Value& a, Value& b) const {
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Bin || in.code != static_cast<uint8_t>(op)) return false;
+    a = in.ops[0];
+    b = in.ops[1];
+    return true;
+  }
+  Value add(Value x, Value y) {
+    for (int turn = 0; turn < 2; ++turn, std::swap(x, y)) {
+      for (uint32_t axis = 0; axis < 3; ++axis) {
+        if (dispatch_v[axis] == kNone || y != tid_v[axis]) continue;
+        const uint32_t n = p.cs_threads[axis];
+        Value a, b;
+        uint32_t c = 0;
+        if (bin_of(x, dxil::Bin::Shl, a, b) && a == gid_v[axis] && constant(b, c) && c < 32 && (1u << c) == n) return dispatch_v[axis];
+        if (bin_of(x, dxil::Bin::Mul, a, b) && ((a == gid_v[axis] && constant(b, c)) || (b == gid_v[axis] && constant(a, c))) && c == n) {
+          return dispatch_v[axis];
+        }
+      }
+    }
+    return m.add(x, y);
   }
 
   // ---- scalar instructions ----
@@ -439,6 +866,45 @@ struct Lifter {
 
   bool sop1(const rd::Instruction& x, std::string_view name) {
     const uint32_t dst = x.field(Field::SDST), src = x.field(Field::SSRC0);
+    const std::string_view width = wave64 ? "_b64" : "_b32";
+    // EXEC saved and changed in one (LLVM's SI_IF: s_and_saveexec; SI_ELSE: s_or_saveexec):
+    // D = EXEC, EXEC = S <op> EXEC.
+    if (name.ends_with("_saveexec" + std::string(width)) || name.ends_with("_wrexec" + std::string(width))) {
+      const std::string_view op = name.substr(2, name.find('_', 2) - 2);
+      const bool wrexec = name.find("_wrexec") != std::string_view::npos;
+      return write_exec([&, op, wrexec](Value& e) {
+        Value sv, ex;
+        if (!mask(src, sv) || !mask(kExecLo, ex)) return false;
+        if (op == "and") e = b_op('a', sv, ex);
+        else if (op == "or") e = b_op('o', sv, ex);
+        else if (op == "xor") e = b_op('x', sv, ex);
+        else if (op == "andn2") e = b_op('a', sv, b_not(ex));
+        else if (op == "orn2") e = b_op('o', sv, b_not(ex));
+        else if (op == "andn1") e = b_op('a', b_not(sv), ex);
+        else if (op == "orn1") e = b_op('o', b_not(sv), ex);
+        else if (op == "nand") e = b_not(b_op('a', sv, ex));
+        else if (op == "nor") e = b_not(b_op('o', sv, ex));
+        else if (op == "xnor") e = b_not(b_op('x', sv, ex));
+        else return fail(std::string(name));
+        if (dst != kNull) set_mask(dst, wrexec ? e : ex);
+        return true;
+      });
+    }
+    // Whole quad mode: every lane of a quad with a lane running. A thread that runs is its own
+    // lane, so its bit stays (compute has no helper lanes).
+    if (name == "s_wqm" + std::string(width) && is_mask(src)) {
+      Value a;
+      if (!mask(src, a)) return false;
+      if (dst == kExecLo) return write_exec([&](Value& e) { return mask(src, e); });
+      set_mask(dst, a);
+      scc = kNone;
+      return true;
+    }
+    if ((name == "s_mov_b32" || name == "s_mov_b64") && (dst == kExecLo || dst == kExecHi - 1u) &&
+        name == "s_mov" + std::string(width)) {
+      if (dst != kExecLo) return fail(std::string(name) + " to EXEC's high half");
+      return write_exec([&](Value& e) { return mask(src, e); });
+    }
     if ((name == "s_mov_b32" || name == "s_mov_b64") && copyable(src)) {
       if (dst >= kExecLo - (name == "s_mov_b64" ? 1u : 0u) && dst <= kExecHi) return fail(std::string(name) + " to EXEC");
       if (dst > kExecHi) return fail("scalar destination " + std::to_string(dst));
@@ -448,10 +914,15 @@ struct Lifter {
     }
     const bool mask_op = (wave64 ? name == "s_not_b64" : name == "s_not_b32") && is_mask(src);
     if (mask_op) {
+      if (dst == kExecLo) return write_exec([&](Value& e) {
+        Value a;
+        if (!mask(src, a)) return false;
+        e = b_not(a);
+        return true;
+      });
       Value a;
       if (!mask(src, a)) return false;
-      if (dst == kExecLo) return fail("s_not to EXEC");
-      set_mask(dst, m.xor_(a, m.boolean(true)));
+      set_mask(dst, b_not(a));
       scc = kNone;
       return true;
     }
@@ -481,23 +952,41 @@ struct Lifter {
     }
     // Lane mask logic: the lanes' bits.
     const std::string_view width = wave64 ? "_b64" : "_b32";
-    if (name.ends_with(width) && (is_mask(s0) || is_mask(s1))) {
-      const std::string_view op = name.substr(2, name.size() - 6);
+    // A lane mask chosen by SCC (LLVM: a uniform condition as a mask, `s_cselect_b64 s, exec, 0`).
+    if (name == "s_cselect" + std::string(width) && (is_mask(s0) || is_mask(s1) || s0 == 128 || s0 == 193)) {
+      if (scc == kNone) return fail(std::string(name) + " on a condition the lifter does not know");
       Value a, b;
       if (!mask(s0, a) || !mask(s1, b)) return false;
-      const Value t = m.boolean(true);
+      bool ka, kb;
       Value r;
-      if (op == "and") r = m.and_(a, b);
-      else if (op == "or") r = m.or_(a, b);
-      else if (op == "xor") r = m.xor_(a, b);
-      else if (op == "andn2") r = m.and_(a, m.xor_(b, t));
-      else if (op == "orn2") r = m.or_(a, m.xor_(b, t));
-      else if (op == "nand") r = m.xor_(m.and_(a, b), t);
-      else if (op == "nor") r = m.xor_(m.or_(a, b), t);
-      else if (op == "xnor") r = m.xor_(m.xor_(a, b), t);
-      else return fail(std::string(name) + " on lane masks");
-      if (dst == kExecLo) return fail(std::string(name) + " to EXEC (control flow)");
-      set_mask(dst, mark(r, uniform(a) && uniform(b)));
+      if (known(a, ka) && known(b, kb)) r = ka == kb ? a : ka ? scc : b_not(scc);
+      else if (known(b, kb) && !kb) r = b_op('a', scc, a);
+      else if (known(a, ka) && ka) r = b_op('o', scc, b);
+      else r = mark(m.select(scc, a, b), uniform(a) && uniform(b) && uniform(scc));
+      if (dst == kExecLo) return fail(std::string(name) + " to EXEC");
+      set_mask(dst, r);
+      return true;
+    }
+    if (name.ends_with(width) && (is_mask(s0) || is_mask(s1))) {
+      const std::string_view op = name.substr(2, name.size() - 6);
+      const auto compute = [&, op](Value& r) {
+        Value a, b;
+        if (!mask(s0, a) || !mask(s1, b)) return false;
+        if (op == "and") r = b_op('a', a, b);
+        else if (op == "or") r = b_op('o', a, b);
+        else if (op == "xor") r = b_op('x', a, b);
+        else if (op == "andn2") r = b_op('a', a, b_not(b));
+        else if (op == "orn2") r = b_op('o', a, b_not(b));
+        else if (op == "nand") r = b_not(b_op('a', a, b));
+        else if (op == "nor") r = b_not(b_op('o', a, b));
+        else if (op == "xnor") r = b_not(b_op('x', a, b));
+        else return fail(std::string(name) + " on lane masks");
+        return true;
+      };
+      if (dst == kExecLo) return write_exec(compute);
+      Value r;
+      if (!compute(r)) return false;
+      set_mask(dst, r);
       scc = kNone;  // whether any lane is set: a wave operation (not modelled)
       return true;
     }
@@ -569,6 +1058,23 @@ struct Lifter {
     else return fail(std::string(name));
     Value a, b;
     if (!source(x.field(Field::SSRC0), x, a) || !source(x.field(Field::SSRC1), x, b)) return false;
+    // The console compiler writes a compare of two registers the other way round from the IR
+    // (02421fab: `gid.z < cb.y`, IR `icmp ult gid, cb`, is `s_cmp_gt_u32 cb, gid`); a constant
+    // stays on the right.
+    if (!m.is_constant(a) && !m.is_constant(b)) {
+      std::swap(a, b);
+      switch (pr) {
+        case dxil::Pred::ISgt: pr = dxil::Pred::ISlt; break;
+        case dxil::Pred::ISlt: pr = dxil::Pred::ISgt; break;
+        case dxil::Pred::ISge: pr = dxil::Pred::ISle; break;
+        case dxil::Pred::ISle: pr = dxil::Pred::ISge; break;
+        case dxil::Pred::IUgt: pr = dxil::Pred::IUlt; break;
+        case dxil::Pred::IUlt: pr = dxil::Pred::IUgt; break;
+        case dxil::Pred::IUge: pr = dxil::Pred::IUle; break;
+        case dxil::Pred::IUle: pr = dxil::Pred::IUge; break;
+        default: break;
+      }
+    }
     scc = mark(m.cmp(pr, a, b), true);
     return true;
   }
@@ -728,6 +1234,7 @@ struct Lifter {
     for (const Int2& o : int2) {
       if (name == o.name) {
         if (!vop_sources(x, a, 2)) return false;
+        if (o.op == dxil::Bin::Add) return write_v(x, add(a[0], a[1]), false);
         return write_v(x, o.swap ? m.bin(o.op, a[1], a[0]) : m.bin(o.op, a[0], a[1]), false);
       }
     }
@@ -793,13 +1300,13 @@ struct Lifter {
         name == "v_or3_b32" || name == "v_add3_u32" || name == "v_xad_u32" || name == "v_mad_u32_u24") {
       if (!vop_sources(x, a, 3)) return false;
       Value r;
-      if (name == "v_lshl_add_u32") r = m.add(shift(dxil::Bin::Shl, a[0], a[1]), a[2]);
+      if (name == "v_lshl_add_u32") r = add(shift(dxil::Bin::Shl, a[0], a[1]), a[2]);
       else if (name == "v_add_lshl_u32") r = shift(dxil::Bin::Shl, m.add(a[0], a[1]), a[2]);
       else if (name == "v_lshl_or_b32") r = m.or_(shift(dxil::Bin::Shl, a[0], a[1]), a[2]);
       else if (name == "v_and_or_b32") r = m.or_(m.and_(a[0], a[1]), a[2]);
       else if (name == "v_or3_b32") r = m.or_(m.or_(a[0], a[1]), a[2]);
       else if (name == "v_add3_u32") r = m.add(m.add(a[0], a[1]), a[2]);
-      else if (name == "v_mad_u32_u24") r = m.add(m.mul(a[0], a[1]), a[2]);
+      else if (name == "v_mad_u32_u24") r = add(m.mul(a[0], a[1]), a[2]);
       else r = m.add(m.xor_(a[0], a[1]), a[2]);
       return write_v(x, r, false);
     }
@@ -894,11 +1401,13 @@ struct Lifter {
   }
 
   bool compare(const rd::Instruction& x, std::string_view name) {
-    // v_cmp_<op>_<type>: the lane's bit into VCC (VOPC) or SDST (VOP3).
-    if (name.starts_with("v_cmpx")) return fail(std::string(name) + " (writes EXEC: control flow)");
-    const size_t u1 = name.find('_', 6);
+    // v_cmp_<op>_<type>: the lane's bit into VCC (VOPC) or SDST (VOP3); v_cmpx_<op>_<type>:
+    // EXEC narrowed to it (an if: GFX10 writes only EXEC).
+    const bool cmpx = name.starts_with("v_cmpx_");
+    const size_t at = cmpx ? 7 : 6;
+    const size_t u1 = name.find('_', at);
     if (u1 == std::string_view::npos) return fail(std::string(name));
-    const std::string_view op = name.substr(6, u1 - 6), type = name.substr(u1 + 1);
+    const std::string_view op = name.substr(at, u1 - at), type = name.substr(u1 + 1);
     Value a[2];
     if (!vop_sources(x, a, 2)) return false;
     dxil::Pred pr;
@@ -925,7 +1434,15 @@ struct Lifter {
     } else {
       return fail(std::string(name));
     }
-    const Value bit = fl ? m.cmp(pr, fmod(x, 0, f32(a[0])), fmod(x, 1, f32(a[1]))) : m.cmp(pr, a[0], a[1]);
+    const Value bit = mark(fl ? m.cmp(pr, fmod(x, 0, f32(a[0])), fmod(x, 1, f32(a[1]))) : m.cmp(pr, a[0], a[1]), last_uniform);
+    if (cmpx) {
+      return write_exec([&](Value& e) {
+        Value ex;
+        if (!mask(kExecLo, ex)) return false;
+        e = b_op('a', ex, bit);
+        return true;
+      });
+    }
     const uint32_t dst = x.encoding == rd::Encoding::Vop3 ? x.field(Field::SDST) : kVcc;
     if (dst == kExecLo) return fail(std::string(name) + " into EXEC (control flow)");
     set_mask(dst, mark(bit, last_uniform));
@@ -944,6 +1461,8 @@ struct Lifter {
     uint32_t so_c = 1;
     const bool so_zero = constant(so, so_c) && so_c == 0;
     const bool format = name.find("_format_") != std::string_view::npos;
+    // 16-bit elements (two to a register): types the lift does not make yet.
+    if (name.find("_d16") != std::string_view::npos) return fail(std::string(name) + " (16-bit elements)");
     const bool store = name.starts_with("buffer_store");
     const uint32_t comps = count_of(name);
     const auto vreg = [&](uint32_t r, Value& out) {
@@ -1026,28 +1545,117 @@ struct Lifter {
     return true;
   }
 
+  // A branch forward (backwards: a loop, not lifted yet). `next`: the offset after it.
+  void go_to(size_t target) {
+    targets[target].in.push_back({m.current(), capture()});
+    m.br(block_at(target));
+    reachable = false;
+  }
+  bool branch(const rd::Instruction& x, std::string_view name, size_t next) {
+    const int64_t to = static_cast<int64_t>(next) + static_cast<int16_t>(x.field(Field::SIMM16));
+    if (to < static_cast<int64_t>(next)) return fail(std::string(name) + " backwards (a loop: not lifted yet)");
+    const size_t target = static_cast<size_t>(to);
+    pos = next;  // a block made here starts after the branch
+    if (name == "s_branch") {
+      go_to(target);
+      return true;
+    }
+    if (name == "s_cbranch_execz" || name == "s_cbranch_execnz") {
+      // A thread whose EXEC bit is set never takes execz and always takes execnz. Under a
+      // narrowed EXEC, execz is where the threads left out go: the paths split here.
+      if (name == "s_cbranch_execnz") {
+        if (!exec_true()) return fail("s_cbranch_execnz under a partial EXEC");
+        go_to(target);
+        return true;
+      }
+      if (exec_true()) return true;
+      Region r = split();
+      targets[target].in.push_back({r.from, r.skip, r.cond, r.id});
+      close_branch(r, block_at(target));
+      return true;
+    }
+    Value c = kNone;
+    if (name == "s_cbranch_scc0" || name == "s_cbranch_scc1") {
+      if (scc == kNone) return fail(std::string(name) + " on an SCC the lifter does not know");
+      c = name == "s_cbranch_scc1" ? scc : b_not(scc);
+    } else if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
+      // Whether any lane's VCC bit is set: the lane's own bit where it is the same in every lane.
+      Value bit;
+      if (!mask(kVcc, bit)) return false;
+      if (!uniform(bit)) return fail(std::string(name) + " on a VCC that differs between lanes");
+      c = name == "s_cbranch_vccnz" ? bit : b_not(bit);
+    } else {
+      return fail(std::string(name));
+    }
+    bool k;
+    if (known(c, k)) {
+      if (k) go_to(target);
+      return true;
+    }
+    // The way on is the branch's true side (DXC's `if`: the console compiler lays the true side
+    // out first, the branch jumping past it).
+    const dxil::Block here = m.current();
+    targets[target].in.push_back({here, capture()});
+    const dxil::Block on = new_block(here);
+    m.cond_br(b_not(c), on, block_at(target));
+    m.at(on);
+    return true;
+  }
+
   bool run() {
+    idom.assign(1, 0);  // the entry
     if (!start()) return false;
     size_t i = 0;
     while (i < code.size()) {
+      if (!arrive(i)) return fail("dword " + std::to_string(i) + ": " + error);
       rd::Instruction x;
       if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return fail("undecodable at dword " + std::to_string(i));
       const std::string_view name = x.info->name;
       const size_t here = i;
+      pos = here;
       i += x.dwords;
+      if (!reachable) continue;  // after an unconditional branch: no path here
       if (name == "s_endpgm") {
+        // Regions no s_cbranch_execz bound end here too; the program may go on past it (other
+        // paths' code), until no branch goes further.
+        while (!open.empty()) {
+          if (!join_open_region()) return fail("dword " + std::to_string(here) + ": " + error);
+        }
         m.ret();
-        return true;
+        reachable = false;
+        if (targets.empty()) return true;
+        continue;
       }
-      if (x.info->flags & rd::kBranch) return fail(std::string(name) + " (branches are not lifted yet)");
+      if (x.info->flags & rd::kBranch) {
+        if (!branch(x, name, i)) return fail("dword " + std::to_string(here) + ": " + error);
+        continue;
+      }
+      // Waiting for the stores to land: a memory fence, DeviceMemoryBarrier() (DXIL barrier
+      // mode 2, UAV fence global: `s_waitcnt vmcnt(0) lgkmcnt(0)`, `s_waitcnt_vscnt null, 0`;
+      // with no group shared memory AllMemoryBarrier(), 2 | 8, is the same code). The console
+      // compiler waits on stores for nothing else.
+      if (name == "s_waitcnt_vscnt") {
+        if (x.field(Field::SDST) != kNull || x.field(Field::SIMM16) != 0) {
+          error = "dword " + std::to_string(here) + ": s_waitcnt_vscnt with a count";
+          return false;
+        }
+        m.dx_call(80, "barrier", kNone, m.void_type(), {m.i32()}, dxil::Attr::NoDuplicate, {m.u32(2)});
+        wrote();
+        continue;
+      }
       // The program's first two instructions (v_nop in VOP3 form: the GDK's v_nop_xbox_data) hold
       // the DXIL's hash; the rest of these only time the hardware.
       if (name == "v_nop" || name == "s_inst_prefetch" || name == "s_nop" || name.starts_with("s_waitcnt") ||
           name == "s_clause" || name == "s_code_end") {
         continue;
       }
+      // Vector work under a narrowed EXEC: the paths split (a region, until EXEC is widened).
+      const bool vector = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
+                          x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf;
+      if (vector && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
       bool ok = false;
       const std::array<Value, 256> before = v;
+      const std::array<S, 128> s_before = s;
       switch (x.encoding) {
         case rd::Encoding::Sop1: ok = sop1(x, name); break;
         case rd::Encoding::Sop2: ok = sop2(x, name); break;
@@ -1065,6 +1673,21 @@ struct Lifter {
         error = "dword " + std::to_string(here) + ": " + error;
         return false;
       }
+      // The scalar registers written inside the open regions (also with the value they held).
+      if (!open.empty()) {
+        std::array<bool, 128> wrote{};
+        for (size_t r = 0; r < s.size(); ++r) {
+          wrote[r] = s[r].kind != s_before[r].kind || s[r].v != s_before[r].v || s[r].a != s_before[r].a || s[r].b != s_before[r].b;
+        }
+        if (x.encoding == rd::Encoding::Sop1 || x.encoding == rd::Encoding::Sop2 || x.encoding == rd::Encoding::Sopk) {
+          const uint32_t d = x.field(Field::SDST);
+          if (d < s.size()) wrote[d] = true;
+          if (d + 1 < s.size() && name.find("64") != std::string_view::npos) wrote[d + 1] = true;
+        }
+        for (Region& r : open) {
+          for (size_t k = 0; k < s.size(); ++k) r.dirty[k] = r.dirty[k] || wrote[k];
+        }
+      }
       // Which VGPRs a v_mov set from an immediate (not through a scalar register).
       for (size_t r = 0; r < v.size(); ++r) {
         if (v[r] != before[r]) v_imm[r] = false;
@@ -1074,7 +1697,7 @@ struct Lifter {
         v_imm[x.field(Field::VDST)] = (src >= 128 && src <= 208) || (src >= 240 && src <= 248) || src == kLiteral;
       }
     }
-    return fail("no s_endpgm");
+    return fail(targets.empty() ? "no s_endpgm" : "a branch past the program's end");
   }
 };
 

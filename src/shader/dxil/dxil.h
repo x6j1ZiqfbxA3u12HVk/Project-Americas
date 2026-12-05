@@ -164,6 +164,12 @@ class Module {
 
   // The entry function's blocks; block 0 is the entry.
   Block block();
+  // Where block `b` goes in the function (lowest first; the entry stays first). Blocks without
+  // one keep reverse postorder after those with one.
+  void set_layout(Block b, uint64_t key) {
+    if (layout_.size() <= b) layout_.resize(b + 1, UINT64_MAX);
+    layout_[b] = key;
+  }
   void at(Block b) { cur_ = b; }
   Block current() const { return cur_; }
   bool terminated(Block b) const;
@@ -205,6 +211,9 @@ class Module {
   uint32_t variable(Type t);
   Value read(uint32_t var);
   void write(uint32_t var, Value v);
+  // A write placed before block `b`'s terminator (`b` ended already: a join's phis decided
+  // after its predecessors were made).
+  void write_before_end(Block b, uint32_t var, Value v);
   size_t variable_count() const { return var_types_.size(); }
 
   // DXIL intrinsics (dx.op calls); each declaration is made on first use.
@@ -313,6 +322,10 @@ class Module {
   // Before finish(): the producer's name (llvm.ident). Measurements change it to have the
   // driver build a module afresh (it caches builds by their bytes).
   void set_producer(std::string_view name) { producer_ = name; }
+  // The target triple: "dxil-ms-dx" (PC); the console's front end writes "dxil-ms-xb2" (Xbox
+  // Series), and its compiler reads the front end's options (!xbox.compiler.options) only then.
+  void set_triple(std::string_view t) { triple_ = t; }
+  const std::string& triple() const { return triple_; }
   // Before any instruction: lay the module out as DXC writes it. Every annotateHandle call kept
   // (one per use, never merged); a constant operand of a commutative operator on the right; and
   // in finish(), each value computed just before its first use in its block (source order, where
@@ -326,6 +339,7 @@ class Module {
   void retype_floats();  // dxc_layout_: float loads and stores as floats, constants of their type
   void sink_to_uses();   // dxc_layout_: values just before their first use
   std::string producer_ = "Project Americas DXIL writer";
+  std::string triple_ = "dxil-ms-dx";
   Type intern(TypeInfo t);
   Value constant(ValueKind k, Type t, uint64_t bits);
   Value add_value(ValueKind k, Type t, uint64_t bits);
@@ -365,6 +379,7 @@ class Module {
   std::vector<Type> var_types_;
   std::vector<Value> forward_;  // per value: what it became (kNone: itself)
   std::vector<Block> order_;
+  std::vector<uint64_t> layout_;  // set_layout
   Block cur_ = 0;
   bool finished_ = false;
 

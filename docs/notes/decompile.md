@@ -123,6 +123,27 @@ the round trip) and kept in `Module::set_dxc_layout()`:
   floats too, constants of their type (no `bitcast i32 K to float`): with the `.i32` forms the
   registers differ (72173f3a).
 * **Commutative operators**: a constant on the right (LLVM's canonical form).
+* **Blocks** in console code order (`Module::set_layout`; the lift branches only forward, so
+  that order has dominators first). A branch's **true** side is the one the back end lays out
+  first: the way on after a scalar branch is the true side, its condition the inverse of the
+  jump's (`icmp eq` for `s_cmp_lg` + `s_cbranch_scc1`, not `xor (icmp ne), true`; ab71e8e2). The
+  console code's branches are DXC's: no if-conversion of the lift's branches into selects.
+* **Scalar compares** of two registers are written the other way round from the IR: `s_cmp_gt_u32
+  cb, gid` is `icmp ult gid, cb` (02421fab); a constant stays on the right.
+* **SV_DispatchThreadID** is `dx.op.threadId`; the back end expands it into `group id * group
+  size + thread id` (`v_lshl_add_u32 v0, s7, 3, v0`). Read back as `threadId` (made at the entry
+  in axis order, as DXC has it): with the explicit sum the order of the axes differs (02421fab).
+* **Fences**: `s_waitcnt vmcnt(0) lgkmcnt(0)` + `s_waitcnt_vscnt null, 0` is
+  `DeviceMemoryBarrier()` (DXIL barrier mode 2; `AllMemoryBarrier()`, 2 | 8, is the same code
+  without group shared memory). `GroupMemoryBarrier()` (8) is only `lgkmcnt(0)`. Nothing else
+  waits on stores (bf7a876d).
+* **The front end's options**: the console front end (triple `dxil-ms-xb2`) puts its compile
+  options in the DXIL part, under an `XDAT` index (kind 7 the program, kind 10 `xbop`: u32 count,
+  then u32 key, u32 length, the value). The runtime compiles with those; the
+  `!xbox.compiler.options` metadata is only a copy. `-D__XBOX_ENABLE_WAVE32=1` (gpu-overview.md,
+  "Xbox shader compiler directive") is key 0x273 = "1": wave32 programs (the FSSM record's flag)
+  get it (`shader::with_console_options`; bf7a876d). The game's own containers carry no `xbop`
+  (their DXIL is a dummy), so other options would only show as differences.
 
 ## The lift (steps 2-4)
 
@@ -139,9 +160,26 @@ console compiler and compares (`roundtrip.tsv`).
 bit-identical**. The one left (842e2e9f, `CS_ClearVisVolume`) was a loop of five the back end
 unrolled: the lift has to roll it back up (a guess with the loop is identical).
 
-What stops the rest (first thing met, compute): EXEC read as data or written (branches,
-`v_cmpx`): 1,300; scalar loads from a structured SRV: 295; images: ~250; `s0` as a mask: 118;
-scalar branches: 84; ray tracing structures (PSV kind 16): 64; LDS: 23+.
+2026-12-05: **forward branches** (scalar branches and EXEC regions): 72 lift, **63 identical**.
+The lift follows each thread (lanes are threads): EXEC narrowed (LLVM's SI_IF / SI_ELSE:
+`s_and_saveexec`, `v_cmpx`, `s_xor exec`) is the thread's bit; the paths split at an
+`s_cbranch_execz` (the threads left out jump to the region's end) or at the first vector
+instruction under it (a region that ends at the EXEC write bringing them back, LLVM's
+SI_END_CF: the new EXEC as the skipped threads see it, EXEC false and registers written since the
+split unknown, is true). On the skip path the registers hold what they held at the split (LLVM's
+code is right whether or not the wave skips). Where paths meet, registers that differ become
+phis; a lane mask that differs only by the region's condition becomes the condition (the saved
+EXEC and the else lanes fold away). Annotations and constant buffer rows are shared only where
+the first dominates. Refused: `s_cbranch_execnz` under a partial EXEC, a branch into an open
+region, `_d16` buffer forms (16-bit elements, two to a register: types not made yet).
+
+Left (9): 842e2e9f (the loop), 00dbce23 and others (the order of loads inside a branch: DXC's
+order there is not the "just before first use" rule's), to look at with the lab.
+
+What stops the rest (first thing met, compute, 2026-12-05): scalar loads from structured SRVs
+(PSV kind 12) ~600; constant buffer loads at a register offset not a whole row 341; root
+a scalar register the lift does not model read as data (`s7`, 314); `v_writelane` 253; images ~400; LDS ~150;
+`v_rcp_iflag_f32` 96; ray tracing structures (PSV kind 16) 64; loops (backward branches) a few.
 
 ## The census (25,889 containers, the GDK's dump)
 
@@ -174,7 +212,5 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   after the decompile, with the game-code chokepoints.
 * Loops the back end unrolled: roll them back up (repeated stretches whose constants step by the
   same amount, the first pass with its zero term folded away).
-* Branches: the shared annotations and constant buffer rows (one per program today) must become
-  per dominating block.
 * Where the layout rules are unsure (a `fadd` that was `precise`, operand order of intrinsics),
   a program can be lifted in a few layouts and the round trip picks the identical one.

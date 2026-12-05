@@ -198,7 +198,7 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
     }
   }
   w.exit();
-  w.text(kModTriple, "dxil-ms-dx");
+  w.text(kModTriple, m.triple());
   w.text(kModDataLayout, "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64");
 
   // Value ids: globals, functions, constants, then the body's instructions.

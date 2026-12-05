@@ -59,4 +59,18 @@ std::optional<ProgramHeader> read_program_header(std::span<const uint8_t> dxil_p
 // The four-character code at `p`, printable characters only ("" otherwise).
 std::string fourcc_at(std::span<const uint8_t> data, size_t p);
 
+// A console compiler option, as the GDK's front end records it (the "xbop" entry of the DXIL
+// part's XDAT index: kind 10; u32 count, then u32 key, u32 length, the value's bytes). Keys
+// seen: 0x273, `__XBOX_ENABLE_WAVE32` ("1"). The console's runtime compiles the bitcode with
+// these; the !xbox.compiler.options metadata is only a copy.
+struct ConsoleOption {
+  uint32_t key = 0;
+  std::string value;
+};
+constexpr uint32_t kOptionWave32 = 0x273;
+// `blob` (a PC container) with its DXIL part laid out as the console front end writes it: the
+// program under an XDAT index with `options`. For the decompile's round trip only.
+std::optional<std::vector<uint8_t>> with_console_options(std::span<const uint8_t> blob, const std::vector<ConsoleOption>& options,
+                                                         std::string& error);
+
 }  // namespace am::shader

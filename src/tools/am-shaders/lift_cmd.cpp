@@ -81,7 +81,13 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
           a = host::assemble_dxil(shader::dxil::write_bitcode(pc));
         }
         if (flags) con.set_flags(flags);
-        const host::CompileResult cf = host::assemble_dxil(shader::dxil::write_bitcode(con), false);
+        host::CompileResult cf = host::assemble_dxil(shader::dxil::write_bitcode(con), false);
+        // The front end's options the console compiler needs (its wave size).
+        if (cf.ok && p.wave32) {
+          auto with = shader::with_console_options(cf.dxil, {{shader::kOptionWave32, "1"}}, error);
+          if (with) cf.dxil = std::move(*with);
+          else cf = {false, {}, "console options: " + error};
+        }
         if (!cf.ok) {
           r.status = "unassembled";
           r.message = cf.messages.substr(0, 600);

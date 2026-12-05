@@ -97,4 +97,84 @@ std::optional<ProgramHeader> read_program_header(std::span<const uint8_t> part) 
   return h;
 }
 
+namespace {
+void put32(std::vector<uint8_t>& b, uint32_t v) {
+  for (int k = 0; k < 4; ++k) b.push_back(static_cast<uint8_t>(v >> (8 * k)));
+}
+void set32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
+  for (int k = 0; k < 4; ++k) b[at + k] = static_cast<uint8_t>(v >> (8 * k));
+}
+void align4(std::vector<uint8_t>& b) {
+  while (b.size() % 4) b.push_back(0);
+}
+}  // namespace
+
+std::optional<std::vector<uint8_t>> with_console_options(std::span<const uint8_t> blob, const std::vector<ConsoleOption>& options,
+                                                         std::string& error) {
+  const auto c = parse_container(blob, error);
+  if (!c) return std::nullopt;
+  std::vector<std::vector<uint8_t>> parts;
+  std::vector<std::string> tags;
+  for (const Part& p : c->parts) {
+    tags.push_back(p.fourcc);
+    std::vector<uint8_t> data(p.data.begin(), p.data.end());
+    if (p.fourcc == "DXIL") {
+      const auto h = read_program_header(p.data);
+      if (!h || uint64_t{h->payload_offset} + 8 + h->payload_size > p.data.size()) {
+        error = "DXIL part without its program";
+        return std::nullopt;
+      }
+      // The outer header, "XDAT" and its index (kind 7: the program, kind 10: "xbop", the
+      // options), the program (a header of its own and the bitcode), the options.
+      const std::span<const uint8_t> bitcode = p.data.subspan(8 + h->payload_offset, h->payload_size);
+      std::vector<uint8_t> d(p.data.begin(), p.data.begin() + 24);
+      const char xdat[] = {'X', 'D', 'A', 'T'};
+      d.insert(d.end(), xdat, xdat + 4);
+      put32(d, 2);
+      put32(d, 0x24);
+      const size_t index = d.size();
+      for (int k = 0; k < 6; ++k) put32(d, 0);
+      const size_t program = d.size();
+      d.insert(d.end(), p.data.begin(), p.data.begin() + 24);
+      set32(d, program + 16, 16);  // its bitcode right after it
+      d.insert(d.end(), bitcode.begin(), bitcode.end());
+      align4(d);
+      const size_t program_size = d.size() - program;
+      set32(d, program + 4, static_cast<uint32_t>(program_size / 4));
+      const size_t opts = d.size();
+      const char xbop[] = {'x', 'b', 'o', 'p'};
+      d.insert(d.end(), xbop, xbop + 4);
+      put32(d, static_cast<uint32_t>(options.size()));
+      for (const ConsoleOption& o : options) {
+        put32(d, o.key);
+        put32(d, static_cast<uint32_t>(o.value.size()));
+        d.insert(d.end(), o.value.begin(), o.value.end());
+      }
+      const size_t opts_size = d.size() - opts;
+      align4(d);
+      const uint32_t entries[6] = {7, static_cast<uint32_t>(program), static_cast<uint32_t>(program_size),
+                                   10, static_cast<uint32_t>(opts), static_cast<uint32_t>(opts_size)};
+      for (int k = 0; k < 6; ++k) set32(d, index + 4 * k, entries[k]);
+      set32(d, 4, static_cast<uint32_t>(d.size() / 4));
+      set32(d, 16, static_cast<uint32_t>(program + 24 - 8));  // the bitcode, from the outer magic
+      data = std::move(d);
+    }
+    parts.push_back(std::move(data));
+  }
+  // The container: its hash left zero (the console runtime does not check it).
+  std::vector<uint8_t> out(blob.begin(), blob.begin() + 32);
+  std::memset(out.data() + 4, 0, 16);
+  set32(out, 28, static_cast<uint32_t>(parts.size()));
+  const size_t offsets = out.size();
+  for (size_t k = 0; k < parts.size(); ++k) put32(out, 0);
+  for (size_t k = 0; k < parts.size(); ++k) {
+    set32(out, offsets + 4 * k, static_cast<uint32_t>(out.size()));
+    out.insert(out.end(), tags[k].begin(), tags[k].end());
+    put32(out, static_cast<uint32_t>(parts[k].size()));
+    out.insert(out.end(), parts[k].begin(), parts[k].end());
+  }
+  set32(out, 24, static_cast<uint32_t>(out.size()));
+  return out;
+}
+
 }  // namespace am::shader
