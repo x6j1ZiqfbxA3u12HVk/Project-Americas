@@ -288,16 +288,45 @@ readfirstlane is then `s_and_b32 s0, s104, exec_lo; s_ff1_i32_b32 s0, s0; v_read
 lanes differ). **max3 / min3** are `max(max(a, b), c)` (AMDGPU's performMinMaxCombine), int `med3`
 of constants lo <= hi is `min(max(x, lo), hi)` (clamp).
 
-**223 lift, 145 identical** (compute, 2026-12-06). The new ones that differ are larger programs
-where the order of independent values or registers differ (lab work).
+**Loops** (2026-12-06, uniform ones: the latch's condition is the same in every lane:
+`s_branch`, `s_cbranch_scc0/1`, `s_cbranch_vccz/nz` on a uniform VCC, backwards). A pre-scan finds
+the headers (where backward branches go). At a header a register the same on every entering path
+is guessed to stay so; one that differs, or one the loop is known to change, is a variable each
+entering path and the back edge write (`Module::variable`: phis in `finish()`). The latch checks
+every guess: a register the loop changed is a phi, one whose lanes differ is marked so, one that
+holds something else at the latch (a descriptor) is not held at the header; what is learned
+(`LoopHints`, by header and register) makes `lift()` lift the program again (each attempt learns
+more; the guesses only grow). Not yet: loops on EXEC (lanes leave one by one: `s_cbranch_execnz`
+back), a loop entered by a jump to its latch's test (79: "a loop no path enters"), a header where
+a region ends (114). 29ea1239, b196735f, c3121b85 (nested) identical.
+* **Scalar compares** are written in the IR's order (29ea1239's exit test `icmp eq inc, n` is
+  `s_cmp_eq_u32 inc, n`), except one whose SCC becomes a lane mask (`s_cselect_b64 s, exec, 0`):
+  the back end selects that as a vector compare first (VOPC, the register second) and moves it to
+  the scalar unit as it is, so its operands are the other way round (02421fab). Lifted in order;
+  `vcmp_form` makes the swapped compare where the mask is made.
+* **Values no user in the block reads** (loop invariants the back end keeps before the loop) stay
+  in their order at the block's end (`set_dxc_layout`; b196735f).
+* **Typed loads from a ByteAddressBuffer** (`tbuffer_load_format_*` offen; 940 programs met it
+  first): the Xbox intrinsic `ByteAddressBuffer.XB_TypedLoad(2,3,4)(byteOffset, typemask)`
+  (dxc-xbox-intrinsics.md, "Typed memory access intrinsics"), DXIL `%r = call
+  %dx.types.ResRet.i32 @xbox.TypedLoad.i32(i32 138, handle, i32 byteOffset, i32 typemask)`
+  (readonly; one call for every width: the components used say which). typemask = data format |
+  numeric format << 4 (CI convention); the code holds RDNA's unified format. The game's five,
+  checked through the console compiler: 24 `16_16_SNORM` = 0x15, 56 `8_8_8_8_UNORM` = 0x0A, 60
+  `8_8_8_8_UINT` = 0x4A, 50 `2_10_10_10_UNORM` = 0x09, 69 `16_16_16_16_UINT` = 0x4C. The PC form
+  loads the dwords and converts them as the format does.
 
-What stops the rest now (first thing met, compute): loops (backward branches: `s_cbranch_scc0`
-329, `s_branch` 295, others) ~650; `tbuffer_load_format_xy ... format:[BUF_FMT_16_16_SNORM] offen`
-on a ByteAddressBuffer 379 (two snorm16 to floats from a raw buffer: an Xbox intrinsic? to read in
-the GDK docs); LDS (`ds_write2_b32` 118, `ds_write_b32` 91, `ds_swizzle` 27); samplers from a table
-105; `v_add_co_ci_u32` (64-bit adds) 82; a16/d16 images 74; ray tracing structures (PSV kind 16)
-64; `v_perm_b32` 62; `v_mul_hi_u32` (division by a constant) 53; `s_cbranch_scc0` on an unknown SCC
-50; `v_fma_mix_f32` 45; a region still open where an outer one ends 41.
+**239 lift, 148 identical** (compute, 2026-12-06). The others that differ are mostly larger
+programs where independent values or registers come in another order (lab work).
+
+What stops the rest now (first thing met, compute): `v_cvt_f16_f32` (f32tof16) 240; a descriptor
+dword read as data (`s13 read as data (kind 6)`: a V#'s size or stride, GetDimensions?) ~250;
+`v_fma_legacy_f32` 143; LDS (`ds_write2_b32` 119, `ds_write_b32` 86, `ds_swizzle` 30); a loop's
+header where a region ends 114; samplers from a table 104; `v_fma_mix_f32` 89; `v_add_co_ci_u32`
+82; a loop no path enters 79; a16/d16 images 74; ray tracing structures (PSV kind 16) 64;
+`v_perm_b32` 62; a region still open where an outer one ends 54; `s_buffer_load_dwordx4` at a
+register offset across elements 52; `v_mul_hi_u32` 51; `s_cbranch_scc0` on an unknown SCC 48;
+`v_cmp_class_f32` 40; `v_bfi_b32` 35.
 
 ## The census (25,889 containers, the GDK's dump)
 

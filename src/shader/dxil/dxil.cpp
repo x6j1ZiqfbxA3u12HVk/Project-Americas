@@ -1831,6 +1831,9 @@ void Module::sink_to_uses() {
     };
     std::unordered_map<uint32_t, uint32_t> rank_of;  // a moved unit's leader -> its rank at its user
     std::unordered_map<uint32_t, uint32_t> leader_of;
+    // Values no user in the block reads, and what was moved for them: they keep their order at
+    // the block's end (b196735f: two loop-invariant products before the loops, x's first).
+    std::unordered_set<uint32_t> tail;
     for (size_t i = leaders.size(); i-- > 0;) {
       const uint32_t ii = leaders[i];
       std::vector<uint32_t> unit{ii};
@@ -1841,15 +1844,29 @@ void Module::sink_to_uses() {
         continue;
       }
       size_t at = placed.size() - 1;  // no user here: last, before the terminator
+      bool found = false;
       for (size_t k = 0; k + 1 < placed.size() && at == placed.size() - 1; ++k) {
         for (const uint32_t u : unit) {
           if (insts_[u].result != kNone && reads(insts_[placed[k]], insts_[u].result)) {
             at = k;
+            found = true;
             break;
           }
         }
         // A read stops at the first write after it (an SRV's read only where it is used).
-        if (at == placed.size() - 1 && is_read(insts_[ii]) && !srv_read(insts_[ii]) && writes(insts_[placed[k]])) at = k;
+        if (at == placed.size() - 1 && is_read(insts_[ii]) && !srv_read(insts_[ii]) && writes(insts_[placed[k]])) {
+          at = k;
+          found = true;
+        }
+      }
+      const bool in_tail = !found || tail.count(placed[at]) != 0;
+      if (!found) {
+        for (size_t k = 0; k + 1 < placed.size(); ++k) {
+          if (tail.count(placed[k])) {
+            at = k;
+            break;
+          }
+        }
       }
       // Before the annotateHandle calls written right at that use, and before the chains of the
       // operands already moved there that rank after this one.
@@ -1866,8 +1883,9 @@ void Module::sink_to_uses() {
         --at;
       }
       for (const uint32_t u : unit) {
-        moved_for[u] = user;
+        moved_for[u] = found ? user : placed.back();
         leader_of[u] = ii;
+        if (in_tail) tail.insert(u);
       }
       rank_of[ii] = mine;
       placed.insert(placed.begin() + static_cast<std::ptrdiff_t>(at), unit.begin(), unit.end());

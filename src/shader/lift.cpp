@@ -54,6 +54,9 @@ struct XboxOp {
   uint32_t opcode;
 };
 constexpr XboxOp kMed3F32{"xbox.Med3_F32", 10};
+// ByteAddressBuffer.XB_TypedLoad(2,3,4)(byteOffset, typemask): one call for every width
+// (the components used say which), ResRet.i32 (dxc-xbox-intrinsics.md, "Typed memory access").
+constexpr XboxOp kTypedLoad{"xbox.TypedLoad.i32", 138};
 
 // PSV0's resource types by the console's classes (0 SRV, 1 sampler, 2 CBV, 3 UAV).
 bool same_class(uint32_t psv_type, uint8_t console_kind) {
@@ -85,6 +88,11 @@ uint32_t count_of(std::string_view name) {
        : name.ends_with("x2") || name.ends_with("xy")     ? 2
                                                           : 1;
 }
+
+// What earlier attempts learned about a loop header's registers (by header offset and slot: v r,
+// s 256 + r, SCC 400, a spill 1000 + its key): 'p' the loop changes it (a phi), 'd' a phi that
+// differs between lanes, 'u' not held there.
+using LoopHints = std::map<std::pair<size_t, uint32_t>, char>;
 
 struct Lifter {
   const NativeProgram& p;
@@ -141,6 +149,8 @@ struct Lifter {
   // The static samplers the code uses: each S# (its immediate words) given a register.
   std::vector<LiftSampler> samplers;
 
+  LoopHints* hints = nullptr;
+  bool retry = false;  // run() failed on a loop header's guess: hints learned more, lift again
   Lifter(const NativeProgram& prog, std::span<const uint32_t> c, const LiftInfo& i, LiftForm f, dxil::Module& mod, std::string& e)
       : p(prog), code(c), info(i), form(f), m(mod), error(e) {
     v.fill(kNone);
@@ -187,10 +197,10 @@ struct Lifter {
     return m.dx_call(opcode, kl, m.f32(), m.f32(), std::vector<dxil::Type>(args.size(), m.f32()), dxil::Attr::ReadNone, args);
   }
   // An Xbox intrinsic (console form only), declared as the front end declares it.
-  Value xbox_call(const XboxOp& op, dxil::Type result, const std::vector<Value>& args) {
+  Value xbox_call(const XboxOp& op, dxil::Type result, const std::vector<Value>& args, dxil::Attr attr = dxil::Attr::ReadNone) {
     std::vector<dxil::Type> params{m.i32()};
     for (const Value a : args) params.push_back(m.type_of(a));
-    const Value fn = m.declare(op.name, m.function(result, params), dxil::Attr::ReadNone);
+    const Value fn = m.declare(op.name, m.function(result, params), attr);
     std::vector<Value> all{m.u32(op.opcode)};
     all.insert(all.end(), args.begin(), args.end());
     return m.call(fn, all);
@@ -609,6 +619,7 @@ struct Lifter {
 
   // Arriving at code offset `at`: the block that starts there, if a branch goes to it.
   bool arrive(size_t at) {
+    if (loop_headers.count(at) && !targets.count(at)) block_at(at);
     const auto it = targets.find(at);
     if (it == targets.end()) return true;
     Target t = std::move(it->second);
@@ -627,7 +638,193 @@ struct Lifter {
     }
     m.at(t.block);
     reachable = true;
+    if (loop_headers.count(at)) return enter_loop(at, t.in);
     return merge(t.in);
+  }
+
+  // ---- loops (backward branches; uniform so far: the latch's condition is the same in every lane) ----
+  // At a loop's header a register the same on every entering path is guessed to stay so; one
+  // that differs, or one the loop changes (learned), becomes a variable each entering path and
+  // the back edge write (a phi), the same in every lane where it is on every entering path. The
+  // guesses are checked at the latch; wrong ones are learned (hints) and the program lifted again.
+  struct LoopVar {
+    uint32_t slot, var;
+    dxil::Type type;
+    bool uniform;
+  };
+  struct Loop {
+    dxil::Block header = kNone;
+    std::vector<LoopVar> vars;
+    State at_header;
+  };
+  std::unordered_set<size_t> loop_headers;  // code offsets a backward branch goes to
+  std::map<size_t, Loop> loops;
+  char hint(size_t at, uint32_t slot) const {
+    if (!hints) return 0;
+    const auto it = hints->find({at, slot});
+    return it == hints->end() ? 0 : it->second;
+  }
+  bool learned = false;  // this latch found a wrong guess
+  void learn(size_t at, uint32_t slot, char h) {
+    // A guess only grows: kept -> a phi -> one that differs -> not held.
+    const auto rank = [](char c) { return c == 'p' ? 1 : c == 'd' ? 2 : c == 'u' ? 3 : 0; };
+    if (hints && rank(h) > rank(hint(at, slot))) {
+      (*hints)[{at, slot}] = h;
+      retry = true;
+    }
+    learned = true;
+    fail("a loop header's register " + std::to_string(slot) + (h == 'd' ? " differs between lanes" : h == 'p' ? " changed by the loop" : " not held there"));
+  }
+  bool enter_loop(size_t at, std::vector<Edge>& in) {
+    if (in.empty()) return fail("a loop no path enters");
+    for (const Edge& e : in) {
+      if (e.cond != kNone) return fail("a loop's header where a region ends");
+    }
+    dxil::Block dom = in[0].from;
+    for (const Edge& e : in) dom = common_dominator(dom, e.from);
+    idom[m.current()] = dom;
+    Loop& lp = loops[at];
+    lp.header = m.current();
+    lp.vars.clear();
+    State out = in[0].st;
+    const auto make = [&](uint32_t slot, dxil::Type t, auto get) -> Value {
+      const uint32_t var = m.variable(t);
+      bool uni = hint(at, slot) != 'd';
+      for (const Edge& e : in) {
+        const Value x = get(e.st);
+        uni = uni && x != kNone && uniform(x);
+        m.write_before_end(e.from, var, x == kNone ? m.undef(t) : x);
+      }
+      lp.vars.push_back({slot, var, t, uni});
+      return mark(m.read(var), uni);
+    };
+    for (uint32_t r = 0; r < 256; ++r) {
+      bool any = false, same = true, imm = true;
+      for (const Edge& e : in) {
+        any = any || e.st.v[r] != kNone;
+        same = same && e.st.v[r] == in[0].st.v[r];
+        imm = imm && e.st.v_imm[r];
+      }
+      const char h = hint(at, r);
+      if (same && !h) {
+        out.v_imm[r] = imm;
+        continue;
+      }
+      out.v_imm[r] = false;
+      out.v[r] = !any || h == 'u' ? kNone : make(r, m.i32(), [&](const State& st) { return st.v[r]; });
+    }
+    for (uint32_t r = 0; r < 128; ++r) {
+      const uint32_t slot = 256 + r;
+      const S& first = in[0].st.s[r];
+      bool same = true, values = true, masks = true;
+      for (const Edge& e : in) {
+        const S& x = e.st.s[r];
+        same = same && x.kind == first.kind && x.v == first.v && x.a == first.a && x.b == first.b;
+        values = values && x.kind == SKind::Value;
+        masks = masks && x.kind == SKind::Mask;
+      }
+      if (r == kExecLo || r == kExecHi) {
+        bool k = false;
+        if (!same || (r == kExecLo && (!masks || !known(first.v, k) || !k))) return fail("a loop entered under a partial EXEC (not lifted yet)");
+        continue;
+      }
+      const char h = hint(at, slot);
+      if (same && !h) continue;
+      if (h == 'u') out.s[r] = {SKind::Unknown};
+      else if (values) out.s[r] = {SKind::Value, make(slot, m.i32(), [&](const State& st) { return st.s[r].v; })};
+      else if (masks) out.s[r] = {SKind::Mask, make(slot, m.i1(), [&](const State& st) { return st.s[r].v; })};
+      else if (!same) out.s[r] = {SKind::Unknown};
+    }
+    bool scc_known = true, scc_same = true;
+    for (const Edge& e : in) {
+      scc_known = scc_known && e.st.scc != kNone;
+      scc_same = scc_same && e.st.scc == in[0].st.scc;
+    }
+    if (!scc_same || hint(at, 400)) out.scc = scc_known && hint(at, 400) != 'u' ? make(400, m.i1(), [&](const State& st) { return st.scc; }) : kNone;
+    out.spills.clear();
+    for (const auto& [key, first] : in[0].st.spills) {
+      bool same = true, values = true;
+      for (const Edge& e : in) {
+        const auto it = e.st.spills.find(key);
+        if (it == e.st.spills.end()) {
+          same = values = false;
+          break;
+        }
+        same = same && it->second.kind == first.kind && it->second.v == first.v && it->second.a == first.a && it->second.b == first.b;
+        values = values && it->second.kind == SKind::Value;
+      }
+      const char h = hint(at, 1000 + key);
+      if (h == 'u') continue;
+      if (same && !h) out.spills[key] = first;
+      else if (values) out.spills[key] = {SKind::Value, make(1000 + key, m.i32(), [&, k = key](const State& st) { return st.spills.at(k).v; })};
+    }
+    lp.at_header = out;
+    restore(out);
+    return true;
+  }
+  // The latch: a backward branch to `target` (taken where `c` is true; kNone: always).
+  bool loop_back(size_t target, Value c, size_t next) {
+    const auto it = loops.find(target);
+    if (it == loops.end() || it->second.header == kNone) return fail("a backward branch to no loop header");
+    Loop& lp = it->second;
+    if (!open.empty() && dominates(lp.header, open.back().from)) return fail("a loop's latch inside a region");
+    bool k = false;
+    if (!known(s[kExecLo].v, k) || !k) return fail("a loop's latch under a partial EXEC");
+    std::vector<std::pair<uint32_t, Value>> writes;
+    learned = false;
+    std::unordered_set<uint32_t> is_var;
+    for (const LoopVar& lv : lp.vars) is_var.insert(lv.slot);
+    for (const LoopVar& lv : lp.vars) {
+      Value x = kNone;
+      bool ok = true;
+      if (lv.slot < 256) {
+        x = v[lv.slot];
+      } else if (lv.slot < 400) {
+        const S& r = s[lv.slot - 256];
+        ok = r.kind == (lv.type == m.i1() ? SKind::Mask : SKind::Value);
+        x = r.v;
+      } else if (lv.slot == 400) {
+        x = scc;
+      } else {
+        const auto sp = spills.find(lv.slot - 1000);
+        ok = sp != spills.end() && sp->second.kind == SKind::Value;
+        if (ok) x = sp->second.v;
+      }
+      if (!ok || x == kNone) learn(target, lv.slot, 'u');
+      else if (lv.uniform && !uniform(x)) learn(target, lv.slot, 'd');
+      writes.push_back({lv.var, x});
+    }
+    // Registers guessed to stay: the same on the back edge (a value or mask that changed: a phi;
+    // anything else: not held at the header).
+    const State& hd = lp.at_header;
+    for (uint32_t r = 0; r < 256; ++r) {
+      if (!is_var.count(r) && hd.v[r] != kNone && v[r] != hd.v[r]) learn(target, r, v[r] == kNone ? 'u' : 'p');
+    }
+    for (uint32_t r = 0; r < 128; ++r) {
+      const S& h = hd.s[r];
+      if (is_var.count(256 + r) || h.kind == SKind::Unknown || r == kExecLo || r == kExecHi) continue;
+      const S& x = s[r];
+      if (x.kind == h.kind && x.v == h.v && x.a == h.a && x.b == h.b) continue;
+      learn(target, 256 + r, (h.kind == SKind::Value || h.kind == SKind::Mask) && x.kind == h.kind ? 'p' : 'u');
+    }
+    if (!is_var.count(400) && hd.scc != kNone && scc != hd.scc) learn(target, 400, scc == kNone ? 'u' : 'p');
+    for (const auto& [key, h] : hd.spills) {
+      if (is_var.count(1000 + key)) continue;
+      const auto sp = spills.find(key);
+      if (sp != spills.end() && sp->second.kind == h.kind && sp->second.v == h.v && sp->second.a == h.a && sp->second.b == h.b) continue;
+      learn(target, 1000 + key, sp != spills.end() && h.kind == SKind::Value && sp->second.kind == SKind::Value ? 'p' : 'u');
+    }
+    if (learned) return false;
+    for (const auto& [var, x] : writes) m.write(var, x);
+    if (c == kNone) {
+      m.br(lp.header);
+      reachable = false;
+      return true;
+    }
+    targets[next].in.push_back({m.current(), capture()});
+    m.cond_br(c, lp.header, block_at(next));
+    reachable = false;
+    return true;
   }
 
   // The innermost open region ends here (EXEC widened, or the program's end): its skip edge and
@@ -1491,14 +1688,15 @@ struct Lifter {
     // A lane mask chosen by SCC (LLVM: a uniform condition as a mask, `s_cselect_b64 s, exec, 0`).
     if (name == "s_cselect" + std::string(width) && (is_mask(s0) || is_mask(s1) || s0 == 128 || s0 == 193)) {
       if (scc == kNone) return fail(std::string(name) + " on a condition the lifter does not know");
+      const Value sc = vcmp_form(scc);
       Value a, b;
       if (!mask(s0, a) || !mask(s1, b)) return false;
       bool ka, kb;
       Value r;
-      if (known(a, ka) && known(b, kb)) r = ka == kb ? a : ka ? scc : b_not(scc);
-      else if (known(b, kb) && !kb) r = b_op('a', scc, a);
-      else if (known(a, ka) && ka) r = b_op('o', scc, b);
-      else r = mark(m.select(scc, a, b), uniform(a) && uniform(b) && uniform(scc));
+      if (known(a, ka) && known(b, kb)) r = ka == kb ? a : ka ? sc : b_not(sc);
+      else if (known(b, kb) && !kb) r = b_op('a', sc, a);
+      else if (known(a, ka) && ka) r = b_op('o', sc, b);
+      else r = mark(m.select(sc, a, b), uniform(a) && uniform(b) && uniform(sc));
       if (dst == kExecLo) return fail(std::string(name) + " to EXEC");
       set_mask(dst, r);
       return true;
@@ -1603,25 +1801,21 @@ struct Lifter {
     else return fail(std::string(name));
     Value a, b;
     if (!source(x.field(Field::SSRC0), x, a) || !source(x.field(Field::SSRC1), x, b)) return false;
-    // The console compiler writes a compare of two registers the other way round from the IR
-    // (02421fab: `gid.z < cb.y`, IR `icmp ult gid, cb`, is `s_cmp_gt_u32 cb, gid`); a constant
-    // stays on the right.
-    if (!m.is_constant(a) && !m.is_constant(b)) {
-      std::swap(a, b);
-      switch (pr) {
-        case dxil::Pred::ISgt: pr = dxil::Pred::ISlt; break;
-        case dxil::Pred::ISlt: pr = dxil::Pred::ISgt; break;
-        case dxil::Pred::ISge: pr = dxil::Pred::ISle; break;
-        case dxil::Pred::ISle: pr = dxil::Pred::ISge; break;
-        case dxil::Pred::IUgt: pr = dxil::Pred::IUlt; break;
-        case dxil::Pred::IUlt: pr = dxil::Pred::IUgt; break;
-        case dxil::Pred::IUge: pr = dxil::Pred::IUle; break;
-        case dxil::Pred::IUle: pr = dxil::Pred::IUge; break;
-        default: break;
-      }
-    }
+    // As the IR has it (29ea1239's loop exit `icmp eq inc, n` is `s_cmp_eq_u32 inc, n`); a
+    // compare that becomes a lane mask is the other way round (vcmp_form).
     scc = mark(m.cmp(pr, a, b), true);
     return true;
+  }
+  // A uniform compare that becomes a lane mask (`s_cselect_b64 s, exec, 0`): the back end selects
+  // it as a vector compare first (VOPC: the register operand second, so swapped) and moves it to
+  // the scalar unit as it is, so the IR's operands are the other way round from the s_cmp's
+  // (02421fab: `gid.z < cb.y`, IR `icmp ult gid, cb`, is `s_cmp_gt_u32 cb, gid`).
+  Value vcmp_form(Value c) {
+    const dxil::ValueInfo& vi = m.value(c);
+    if (vi.kind != dxil::ValueKind::Inst) return c;
+    const dxil::Inst in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Cmp || in.code < 32 || m.is_constant(in.ops[0]) || m.is_constant(in.ops[1])) return c;
+    return mark(m.cmp(swapped(static_cast<dxil::Pred>(in.code)), in.ops[1], in.ops[0]), uniform(c));
   }
 
   // Bits [o, o + w) of a: unsigned, or sign-extended; as HLSL writes it (shifts and a mask).
@@ -2356,6 +2550,77 @@ struct Lifter {
     return true;
   }
 
+  // A typed load from a ByteAddressBuffer (tbuffer_load_format_*): the Xbox intrinsic
+  // XB_TypedLoad(byteOffset, typemask), the format imposed on the bytes. The typemask is the CI
+  // convention, data format | numeric format << 4 (dxc-xbox-intrinsics.md); the code holds RDNA's
+  // unified format, read back for the ones the game uses (checked through the console compiler).
+  // The PC form reads the dwords and converts them as the format does.
+  bool mtbuf(const rd::Instruction& x, std::string_view name) {
+    const std::string nm(name);
+    if (!name.starts_with("tbuffer_load_format_") || name.find("_d16") != std::string_view::npos) return fail(nm + " (MTBUF)");
+    const bool idxen = x.field(Field::IDXEN) != 0, offen = x.field(Field::OFFEN) != 0;
+    if (idxen) return fail(nm + " idxen (a typed load from a Buffer: not lifted yet)");
+    const uint32_t vaddr = x.field(Field::VADDR), vdata = x.field(Field::VDATA), imm = x.field(Field::OFFSET);
+    const uint32_t comps = static_cast<uint32_t>(name.size() - std::string_view("tbuffer_load_format_").size());
+    struct Fmt {
+      uint32_t ufmt, typemask, dwords;
+    };
+    // 16_16 snorm, 8_8_8_8 unorm, 8_8_8_8 uint, 2_10_10_10 unorm, 16_16_16_16 uint.
+    static const Fmt kFmts[] = {{24, 0x15, 1}, {56, 0x0A, 1}, {60, 0x4A, 1}, {50, 0x09, 1}, {69, 0x4C, 2}};
+    const uint32_t ufmt = x.field(Field::FORMAT);
+    const Fmt* f = nullptr;
+    for (const Fmt& k : kFmts) {
+      if (k.ufmt == ufmt) f = &k;
+    }
+    if (!f) return fail(nm + " of format " + std::to_string(ufmt));
+    uint32_t index = 0;
+    if (!descriptor(x.field(Field::SRSRC) * 4, 4, index)) return false;
+    infer(index, dxil::ResourceKind::RawBuffer, false);
+    if (kind_of(index) != static_cast<uint32_t>(dxil::ResourceKind::RawBuffer)) return fail(nm + " not on a ByteAddressBuffer");
+    Value so;
+    if (!source(x.field(Field::SOFFSET), x, so)) return false;
+    uint32_t c = 1;
+    Value at = kNone;
+    if (offen) {
+      at = v[vaddr];
+      if (at == kNone) return fail("v" + std::to_string(vaddr) + " read before written");
+    }
+    if (at == kNone) at = m.u32(imm);
+    else if (imm) at = m.add(at, m.u32(imm));
+    if (!(constant(so, c) && c == 0)) at = m.add(at, so);
+    const bool uni = uniform(at);
+    const Value h = use(index, dxil::ResourceKind::RawBuffer);
+    if (h == kNone) return false;
+    if (form == LiftForm::Console) {
+      const dxil::Type rr = m.named_struct("dx.types.ResRet.i32", {m.i32(), m.i32(), m.i32(), m.i32(), m.i32()});
+      const Value r = xbox_call(kTypedLoad, rr, {h, at, m.u32(f->typemask)}, dxil::Attr::ReadOnly);
+      for (uint32_t k = 0; k < comps; ++k) v[vdata + k] = mark(m.extract(r, k), uni);
+      return true;
+    }
+    const Value raw = m.raw_load(m.i32(), h, at, (1u << f->dwords) - 1u, 4);
+    const Value d0 = m.extract(raw, 0), d1 = f->dwords > 1 ? m.extract(raw, 1) : kNone;
+    for (uint32_t k = 0; k < comps; ++k) {
+      Value r = kNone;
+      const auto to_float = [&](Value u) { return m.cast(dxil::Cast::UiToFp, u, m.f32()); };
+      const auto scaled = [&](Value fl, float by) { return i32(m.bin(dxil::Bin::Mul, fl, m.f32c(1.0f / by), dxil::kFastMath)); };
+      switch (f->typemask) {
+        case 0x15: {  // snorm16: max(i16 / 32767, -1)
+          const Value i16 = bitfield(d0, 16 * k, 16, true);
+          const Value fl = m.bin(dxil::Bin::Mul, m.cast(dxil::Cast::SiToFp, i16, m.f32()), m.f32c(1.0f / 32767.0f), dxil::kFastMath);
+          r = i32(dx_f32(35, {fl, m.f32c(-1.0f)}));
+          break;
+        }
+        case 0x0A: r = scaled(to_float(bitfield(d0, 8 * k, 8, false)), 255.0f); break;
+        case 0x4A: r = bitfield(d0, 8 * k, 8, false); break;
+        case 0x09: r = k < 3 ? scaled(to_float(bitfield(d0, 10 * k, 10, false)), 1023.0f) : scaled(to_float(bitfield(d0, 30, 2, false)), 3.0f); break;
+        default: r = bitfield(k < 2 ? d0 : d1, 16 * (k % 2), 16, false); break;  // 16_16_16_16 uint
+      }
+      if (r == kNone) return false;
+      v[vdata + k] = mark(r, uni);
+    }
+    return true;
+  }
+
   // ---- images ----
   // The T# from a table (a used resource of 8 dwords), the S# from immediate words (a static
   // sampler: its words go to the root signature). DXIL as DXC writes HLSL's Load, operator[],
@@ -2509,10 +2774,24 @@ struct Lifter {
   }
   bool branch(const rd::Instruction& x, std::string_view name, size_t next) {
     const int64_t to = static_cast<int64_t>(next) + static_cast<int16_t>(x.field(Field::SIMM16));
-    if (to < static_cast<int64_t>(next)) return fail(std::string(name) + " backwards (a loop: not lifted yet)");
     const size_t target = static_cast<size_t>(to);
     if (const DivTag* t = reads_tag(x)) return fail(std::string("a division's ") + div_name(t->step) + " used by " + std::string(name));
     pos = next;  // a block made here starts after the branch
+    if (to < static_cast<int64_t>(next)) {
+      // A loop's latch: back to its header while the condition holds.
+      if (name == "s_branch") return loop_back(target, kNone, next);
+      if (name == "s_cbranch_scc0" || name == "s_cbranch_scc1") {
+        if (scc == kNone) return fail(std::string(name) + " backwards on an SCC the lifter does not know");
+        return loop_back(target, name == "s_cbranch_scc1" ? scc : b_not(scc), next);
+      }
+      if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
+        Value bit;
+        if (!mask(kVcc, bit)) return false;
+        if (!uniform(bit)) return fail(std::string(name) + " backwards on a VCC that differs between lanes");
+        return loop_back(target, name == "s_cbranch_vccnz" ? bit : b_not(bit), next);
+      }
+      return fail(std::string(name) + " backwards (a loop on EXEC: not lifted yet)");
+    }
     if (name == "s_branch") {
       go_to(target);
       return true;
@@ -2567,7 +2846,12 @@ struct Lifter {
     for (size_t i = 0; i < code.size();) {
       rd::Instruction x;
       if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
-      if (std::string_view(x.info->name) == "s_endpgm") ++endings;
+      const std::string_view nm = x.info->name;
+      if (nm == "s_endpgm") ++endings;
+      if (nm == "s_branch" || nm.starts_with("s_cbranch_")) {
+        const int64_t to = static_cast<int64_t>(i + x.dwords) + static_cast<int16_t>(x.field(Field::SIMM16));
+        if (to <= static_cast<int64_t>(i) && to >= 0) loop_headers.insert(static_cast<size_t>(to));
+      }
       i += x.dwords;
     }
     size_t i = 0;
@@ -2642,7 +2926,8 @@ struct Lifter {
       }
       // Vector work under a narrowed EXEC: the paths split (a region, until EXEC is widened).
       const bool vector = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
-                          x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf || x.encoding == rd::Encoding::Mimg;
+                          x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf || x.encoding == rd::Encoding::Mtbuf ||
+                          x.encoding == rd::Encoding::Mimg;
       // (Lane moves are scalar work: they ignore EXEC.)
       const bool lanes = name == "v_writelane_b32" || name == "v_readlane_b32";
       if (vector && !lanes && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
@@ -2665,6 +2950,7 @@ struct Lifter {
         case rd::Encoding::Vop3:
         case rd::Encoding::Vopc: ok = valu(x, name); break;
         case rd::Encoding::Mubuf: ok = mubuf(x, name); break;
+        case rd::Encoding::Mtbuf: ok = mtbuf(x, name); break;
         case rd::Encoding::Mimg: ok = mimg(x, name); break;
         default: ok = fail(std::string(name) + " (" + rd::encoding_name(x.encoding) + ")"); break;
       }
@@ -2924,12 +3210,20 @@ std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs) {
 
 bool lift(const NativeProgram& program, std::span<const uint32_t> code, const LiftInfo& info, LiftForm form, dxil::Module& m,
           std::string& error, std::vector<LiftSampler>* samplers) {
-  error.clear();
-  m.set_dxc_layout();
-  Lifter l(program, code, info, form, m, error);
-  if (!l.run()) return false;
-  if (samplers) *samplers = l.samplers;
-  return true;
+  // Lifted again while a loop header's guess was wrong (each attempt learns at least one more).
+  LoopHints hints;
+  for (;;) {
+    error.clear();
+    m = dxil::Module();
+    m.set_dxc_layout();
+    Lifter l(program, code, info, form, m, error);
+    l.hints = &hints;
+    if (l.run()) {
+      if (samplers) *samplers = l.samplers;
+      return true;
+    }
+    if (!l.retry) return false;
+  }
 }
 
 }  // namespace am::shader
