@@ -482,6 +482,8 @@ Value Module::dx_call(uint32_t opcode, std::string_view klass, Type overload, Ty
     name += '.';
     name += overload_name(types_[overload]);
   }
+  // Sample, SampleBias, SampleCmp, DerivCoarseX / Y, DerivFineX / Y, CalculateLOD.
+  if (opcode == 60 || opcode == 61 || opcode == 64 || (opcode >= 83 && opcode <= 86) || opcode == 81) derivatives_ = true;
   std::vector<Type> p{i32_};
   p.insert(p.end(), params.begin(), params.end());
   const Value fn = declare(name, function(result, p), attr);
@@ -849,7 +851,8 @@ void Module::entry_metadata() {
   const uint32_t minor = helper_lanes_ ? 7u : 6u;
   named_metadata("dx.version", {md_node({md_u32(1), md_u32(minor)})});
   // Validator 1.6 (1.7): the first for the shader model, so any newer validator takes the module.
-  named_metadata("dx.valver", {md_node({md_u32(1), md_u32(minor)})});
+  // Derivatives in compute (SM 6.6) pass only validator 1.8's per-stage operation masks.
+  named_metadata("dx.valver", {md_node({md_u32(1), md_u32(stage_ == Stage::Compute && derivatives_ ? 8u : minor)})});
   const char* kind = stage_ == Stage::Compute ? "cs" : stage_ == Stage::Vertex ? "vs" : stage_ == Stage::Pixel ? "ps" : "ms";
   named_metadata("dx.shaderModel", {md_node({md_string(kind), md_u32(6), md_u32(minor)})});
   Md resources = kNone;

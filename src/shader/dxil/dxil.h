@@ -391,6 +391,7 @@ class Module {
   std::vector<Resource> resources_;
   Stage stage_ = Stage::Compute;
   bool helper_lanes_ = false;
+  bool derivatives_ = false;  // an op with implicit derivatives (sample, ddx, ...)
   std::vector<SigElement> inputs_, outputs_;
   std::vector<uint8_t> input_masks_, output_masks_;  // components read or written (finish())
   uint32_t threads_[3] = {1, 1, 1};

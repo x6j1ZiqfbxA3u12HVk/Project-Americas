@@ -483,13 +483,44 @@ replay lab, when the user is away).
 
 **351 lift, 180 identical** (compute, 2026-12-06; none lost against 174 of 303).
 
-What stops the rest now (first thing met, compute): a loop no path enters 166; `s_mul_hi_u32`
-162; LDS (`ds_write2_b32` 127, `ds_write_b32` 105); heap descriptors at an offset that is not a
-whole number of slots (`s_load_dwordx4` 123, `x8` 113); a loop entered under a partial EXEC 116; a
-branch into a region 110; `v_add_co_ci_u32` 84; a16/d16 images 81; a region still open where an
-outer one ends 81; an SCC the lifter does not know (forward `s_cbranch_scc0`) 77;
-`s_buffer_load_dwordx4` at a register offset across elements 68; `s_cmpk_eq_i32` 64; ray tracing
-structures (PSV kind 16) 64.
+**The big family through** (2026-12-06, same day; one family of ~300 large programs, 003dc965's,
+stopped at one thing after another):
+* **NonUniformResourceIndex** is the back end's waterfall loop: `readfirstlane s, vI`,
+  `v_cmpx_eq exec, s, vI`, the descriptor's load and access, `s_andn2_wrexec r, r`,
+  `s_cbranch_execnz` back. Per thread the body runs once with its own index: the head and latch
+  are found before the walk (not loops), the index read as the lane's own, the heap handle
+  non-uniform. A slot loaded again (each waterfall loads its own copy) is the same descriptor.
+* A heap offset not made as `index << 5` here (a phi of the paths' shifts): the index is
+  `offset >> 5` (correct; not yet the identical form).
+* `v_alignbit_b32` with a constant: `(b >> c) | (a << (32 - c))` (a T#'s width field across
+  dwords 1 and 2: GetDimensions reads it back).
+* Cubes: `v_cubeid / sc / tc / ma` are the GDK's `__XB_Cube_ID / SC / TC / MA` (`@xbox.Cube_ID`
+  17, `MA` 18, `SC` 19, `TC` 20; lab); the console form writes the call (read-none: gone where only
+  a sample used it), the PC form the SDK's formula. A cube sample reads the direction back.
+* Implicit-LOD `image_sample` in compute (SM 6.6 quad derivatives): DXIL `sample` (60), clamp
+  undef, offsets 0 for the texture's dimensions, undef for a cube (lab). A compute module with
+  derivatives declares validator 1.8 (1.6's per-stage masks refuse them; the GDK's dxc writes 1.8).
+* Divisions whose 1 / y is `v_rcp_f32` (shared with DXC's own `1.0 / float(y)`) and whose
+  refinement is scalar (`readfirstlane`, `s_mul_hi_u32`).
+* Register reads: SBASE counts pairs, SRSRC / SSAMP quads (the division's tags were looked up on
+  the wrong registers).
+* `s_cmpk_<op>` compares with the 16-bit constant; `v_bfe_u32` with a variable offset and
+  constant width (`(x >> o) & mask`) or offset 0 and variable width (`x & ((1 << w) - 1)`).
+* Regions opened inside an outer one end where the outer ends (the back end widens EXEC once,
+  with the outer's saved mask).
+* Loop tails whose jump above goes elsewhere (code moved out of line): the header is the first
+  target after the tail that a branch from outside the loop enters.
+* `am-shaders lift` keeps a refused PC form's bitcode (`<name>.pc.bad.bc`; `dxc -dumpbin` reads it).
+
+**681 lift, 181 identical** (compute, 2026-12-06; none lost against 180 of 351). The big family
+lifts and validates (PC form) but differs from the game's code: 500 differ.
+
+What stops the rest now (first thing met, compute): a branch into a region 151; LDS
+(`ds_write2_b32` 137, `ds_write_b32` 106); a loop entered under a partial EXEC 121; a forward
+`s_cbranch_scc0` on an SCC the lifter does not know 113; a16/d16 images 99; `s_setreg_imm32_b32`
+hwreg 1 (the float mode) 94; a structured or constant buffer from the heap 88; `v_add_co_ci_u32`
+85; `v_perm_b32` 70; `s_buffer_load_dwordx4` at a register offset across elements 68;
+`ds_swizzle_b32` 64; ray tracing structures (PSV kind 16) 64.
 
 ## The census (25,889 containers, the GDK's dump)
 

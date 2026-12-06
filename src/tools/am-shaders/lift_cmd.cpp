@@ -108,6 +108,8 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
           if (!a.ok) r.message = a.messages.substr(0, 600);
           write_file(out_dir / widen(r.name + ".dxil"), cf.dxil);
           if (a.ok) write_file(out_dir / widen(r.name + ".pc.dxil"), a.dxil);
+          // The refused PC form's bitcode, to read why (llvm-dis).
+          else write_file(out_dir / widen(r.name + ".pc.bad.bc"), shader::dxil::write_bitcode(pc));
           write_file(out_dir / widen(r.name + ".rs"), shader::serialize_root_signature(rs));
           write_file(out_dir / widen(r.name + ".game.bin"), bytes);
         }
