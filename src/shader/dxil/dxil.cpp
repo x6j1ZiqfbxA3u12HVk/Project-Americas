@@ -533,7 +533,7 @@ uint32_t Module::declare_resource(const Resource& r) {
       flags_ |= kFlagRawBuffers;
     } else {
       need(r.comps >= 1 && r.comps <= 4, "a typed resource of more than four components");
-      const Type elem = r.comp_type == 9 ? f32_ : i32_;
+      const Type elem = r.comp_type == 9 ? f32_ : r.comp_type == 8 ? f16_ : i32_;
       st = named_struct(std::string(uav ? "class.am.RWTyped." : "class.am.Typed.") + std::to_string(static_cast<int>(r.kind)) + "." +
                             std::to_string(r.comp_type) + "." + std::to_string(r.comps),
                         {r.comps == 1 ? elem : vector(elem, r.comps)});

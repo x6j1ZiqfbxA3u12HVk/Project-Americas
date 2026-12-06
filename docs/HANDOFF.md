@@ -198,53 +198,58 @@ bit-identical by the console compiler's round trip (`am-shaders lift`, `scripts\
 section 2, "Decompile"). Easy programs first; no measuring of identical ones; one batched recompile
 only with the user's OK. Compute only so far.
 
-**State: 239 of 2,682 compute programs lift, 148 come back bit-identical.** Lifted so far:
-* code and control flow: straight code, forward branches and EXEC regions (thread view), uniform
-  loops (guessed headers, learned and lifted again: `LoopHints`);
-* resources: root constants, lane spills, structured / raw / typed buffers, constant buffers at
-  register offsets, images (load, store, sampleLevel, gather) with static samplers in the root
-  signature, descriptors from the heap (`ResourceDescriptorHeap[i]`);
-* arithmetic: integer division and sin/cos read back from their expansions, SDWA selections,
-  output modifiers, max3/min3/med3, f32tof16;
-* other: first-lane reads under whole quad mode, `XB_TypedLoad` from ByteAddressBuffers (an Xbox
-  intrinsic), DXC's layout rules (`Module::set_dxc_layout`).
-
-The lift writes two forms: a console form (with Xbox intrinsics, for the round trip) and a PC form
-(validated).
+**State: 1,793 of 2,682 compute programs lift; 237 come back bit-identical** (none lost). Lifted so far, besides the
+earlier list (straight code, EXEC regions, uniform and divergent loops, waterfalls, LDS, wave ops,
+buffers, images, division and sin/cos expansions, the atomic optimizer):
+* blocks the back end placed after `s_endpgm`, moved back in front of their join
+  (`relayout_tail`; the older if/else relayout is `relayout_once`). Both keep a map to the
+  original offsets (`origin`), which the program's descriptor-load list is keyed by;
+* halves: d16 typed loads / stores (F16 resources), scalar and packed f16 arithmetic and compares
+  (GFX10's high-half rules), `v_pack_b32_f16`, 16-bit shifts;
+* `static const` tables (scalar and vector loads from the code), signed division by a constant,
+  `v_perm_b32` byte moves, `v_cvt_pk_u8_f32` (`__XB_PackF32ToU8`), DPP quad permutes (quad reads),
+  WaveActiveCountBits (`s_bcnt1` of a mask), texture atomics, gathers and samples with constant
+  offsets, VCC branches that differ between lanes (WaveActiveAnyTrue).
 
 **Tools for the next agent:**
-* `am-shaders lift cs` lifts all compute programs; `lift <hash prefix> --raw <dir>` lifts one set.
-* `python -I scripts\roundtrip.py [dir]` runs the round trip.
+* `am-shaders lift cs` lifts all compute programs into `cache\shaders\lift`. The round trip reads
+  that folder, so do not lift there while it runs. `lift <hash prefix> --raw <dir>` lifts one
+  program into a scratch folder.
+* `python -I scripts\roundtrip.py [dir]` runs the round trip (about 45 minutes for 1,800 programs;
+  run it in the background). Keep a copy of `roundtrip.tsv` before a change and compare after: no
+  identical program may be lost.
+* One program: `xbox-roundtrip.exe compute X.dxil X.rt.bin X.rs`, then compare from byte 24 on;
+  llvm-mc (`tools\llvm-amdgpu-23.1.6`, `-mcpu=gfx1030`) disassembles both.
 * `scripts\hlsl-guess.py` sends HLSL guesses through the GDK's dxc and the round trip, beside the
   game's code.
 * `cache\shaders\xdump` holds the GDK's dumps (`dynamic/bound_descriptor_loads`, the disassembly).
-* Keep a copy of `roundtrip.tsv` before a change and compare after: no identical program may be
-  lost.
 
-**Next, by how many programs each stops (first thing met):**
-1. A descriptor's dwords read as data (~290: `s13 read as data (kind 6)`). The back end is
-   decoding a T#'s fields (`s_lshr_b32 s, s13, 30`, `s_bfe_u32 s, s15, 0x4000c`), probably
-   GetDimensions. Read the GDK docs first, then guess in the lab.
-2. `v_fma_mix_f32` / `v_fma_mixlo_f16` (VOP3P, ~260): an FMA with f16 inputs or outputs.
-3. `v_fma_legacy_f32` (143). It is not `a*b+c`, `mad` or `1-a*b`: all three give `v_fma_f32` in
-   the lab. Try dot2, lerp and the Xbox intrinsics.
-4. LDS (`ds_write2_b32` 119, `ds_write_b32` 86, `ds_swizzle` 30): groupshared memory. A research
-   agent found that declaration order does not decide the layout; its notes were lost, so start
-   over.
-5. Loop forms not lifted yet:
-   * entered under a partial EXEC (114);
-   * entered by a jump to the latch's test (79);
-   * `s_cbranch_execnz` back (waterfalls, NonUniformResourceIndex).
-6. Smaller ones:
-   * samplers from a table or the heap (104);
-   * `v_add_co_ci_u32`, 64-bit adds (82);
-   * a16/d16 images (74);
-   * ray tracing (PSV kind 16, 64);
-   * `v_perm_b32` (62);
-   * `v_mul_hi_u32`, division by a constant (51);
-   * structured and constant buffers from the heap, whose stride is not in the code (24).
-7. The 91 lifted programs that differ. Most differ in the order of independent values or in
-   registers, in larger programs (the layout rules). Look at the small ones in the lab first.
+**Next, by how many programs each stops (first thing met, 1,793 lift):**
+1. Structured and constant buffers from the heap (202). The console code does not depend on the
+   stride or size (lab), but the PC form needs the real one. **Needs the user's decision:** take
+   it from the game's descriptors at bind time, or lift the console form only (for the round
+   trip) and leave the PC form waiting.
+2. Ray tracing (PSV kind 16, 64): RayQuery's traversal; large.
+3. A descriptor chosen by a uniform branch, with the access after the join (49 samplers, about 30
+   `s[..] not a descriptor`). The back end sank `if (c) A.Store(..) else B.Store(..)` (or two
+   samples with different samplers) into one access with a descriptor phi. Plan: at the join keep
+   a choice (the paths' descriptors and a phi of the path number); at the access, emit an if/else
+   with one access each (the console compiler's jump threading should sink it again). `merge()`
+   turns such registers into Unknown today.
+4. `sN read as data (kind 0)` (36): mostly `s_ff1` + `v_readlane` loops written by hand (a loop
+   over the distinct values of a lane's value); the GDK's `__XB_S_FF1_U64`, `__XB_ReadLane` and
+   `__XB_Ballot64` are the likely source (try them in the lab).
+5. Loops: a divergent loop's exit inside an if that closes at the latch (27); `s_cbranch_execz`
+   back to a loop's tail above its header (20: the back end rotated and duplicated the loop);
+   EXEC widened inside a region (16).
+6. Smaller: `s_buffer_load` from a typed buffer (17); `image_gather4_l` (15: find where the LOD
+   comes from); constant-buffer `idxen` loads (29); `v_cmpx_ne_u64` (10); `v_add_co_u32` (9);
+   lane-0 mask arithmetic (`s129 used as a lane mask`, 9); division steps used by image loads (19).
+7. Lifted programs that differ (about 1,500). Causes seen: the order of independent values and
+   registers in larger programs (the layout rules); half dot products the game keeps packed
+   (`v_pk_mul_f16` / `v_pk_fma_f16`) where ours come back scalar (try `__XB_V_PK_MUL_F16`,
+   `__XB_V_PK_FMA_F16`, `__XB_V_DOT2_F32_F16` in the lab); a udiv and urem expanded twice;
+   the game spilling to scratch where the round trip does not.
 
 Then the other stages: pixel, vertex, and merged stages split back into one DX stage each.
 

@@ -61,6 +61,7 @@ constexpr XboxOp kMed3I32{"xbox.Med3_I32", 13};
 // __XB_Cube_ID / MA / SC / TC (v_cubeid / ma / sc / tc; dxc-xbox-intrinsics.md).
 constexpr XboxOp kCube[] = {{"xbox.Cube_ID", 17}, {"xbox.Cube_SC", 19}, {"xbox.Cube_TC", 20}, {"xbox.Cube_MA", 18}};
 constexpr XboxOp kMed3U32{"xbox.Med3_U32", 16};
+constexpr XboxOp kPackF32ToU8{"xbox.PackF32ToU8", 61};  // __XB_PackF32ToU8(value, byte, into)
 // ByteAddressBuffer.XB_TypedLoad(2,3,4)(byteOffset, typemask): one call for every width
 // (the components used say which), ResRet.i32 (dxc-xbox-intrinsics.md, "Typed memory access").
 constexpr XboxOp kTypedLoad{"xbox.TypedLoad.i32", 138};
@@ -148,6 +149,9 @@ struct Lifter {
   static constexpr uint32_t kHeapKindHint = 0x20000;
   // A sampler a compare sample uses (by its PSV0 resource): SamplerComparisonState.
   static constexpr uint32_t kSamplerCmpHint = 0x30000;
+  // A typed buffer the code reads or writes with d16 accesses (by its PSV0 resource): its elements
+  // min16float (DXIL component type F16; the lab: RWBuffer<min16float4>).
+  static constexpr uint32_t kHalfHint = 0x40000;
   // A heap descriptor the program's descriptor loads leave out (they list only some): its kind
   // and class from its first use, as the listed ones show them (docs/notes/decompile.md). Where
   // GetDimensions read it first (its kind guessed) and the use says otherwise, the use's kind is
@@ -198,6 +202,7 @@ struct Lifter {
   std::map<uint32_t, std::pair<Value, dxil::Block>> dims_calls;
 
   LoopHints* hints = nullptr;
+  const std::vector<int64_t>* origin = nullptr;  // each dword's place in the code before the relayouts
   bool retry = false;  // run() failed on a loop header's guess: hints learned more, lift again
   Lifter(const NativeProgram& prog, std::span<const uint32_t> c, const LiftInfo& i, LiftForm f, dxil::Module& mod, std::string& e)
       : p(prog), code(c), info(i), form(f), m(mod), error(e) {
@@ -571,6 +576,16 @@ struct Lifter {
       out = m.boolean(f == 193);
       return true;
     }
+    // A register set to 0 or to every lane (s_mov_b32 vcc_lo, 0).
+    uint32_t c = 1;
+    if (f < s.size() && s[f].kind == SKind::Value && constant(s[f].v, c) && (c == 0 || c == 0xFFFFFFFFu)) {
+      uint32_t hi = c;
+      const bool pair_ok = !wave64 || (f + 1 < s.size() && s[f + 1].kind == SKind::Value && constant(s[f + 1].v, hi) && hi == c);
+      if (pair_ok) {
+        out = m.boolean(c != 0);
+        return true;
+      }
+    }
     return fail("s" + std::to_string(f) + " used as a lane mask");
   }
 
@@ -683,6 +698,7 @@ struct Lifter {
     if (r != a && r != b && !m.is_constant(r) && !parts_of.count(r) && !not_of.count(r)) parts_of[r] = {op, a, b};
     return r;
   }
+  Value any_true(Value bit) { return mark(m.dx_call(113, "waveAnyTrue", kNone, m.i1(), {m.i1()}, dxil::Attr::None, {bit}), true); }
   bool exec_true() const {
     bool k;
     return s[kExecLo].kind == SKind::Mask && known(s[kExecLo].v, k) && k;
@@ -737,6 +753,7 @@ struct Lifter {
     scc = st.scc;
     spills = st.spills;
   }
+  size_t last_here = 0;  // the last instruction the walk met (for refusals that do not say)
   size_t pos = 0;  // the code offset a block made now starts at (its place in the function)
   dxil::Block new_block(dxil::Block dominator) {
     const dxil::Block b = m.block();
@@ -874,6 +891,15 @@ struct Lifter {
         out.s[r] = {SKind::Mask, merged != kNone ? merged : phi(m.i1(), [&](const State& st) { return st.s[r].v; })};
       } else if (first.kind == SKind::MaskHi) {
         out.s[r] = first;
+      } else if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::Value; }) &&
+                 std::all_of(in.begin(), in.end(), [&](const Edge& e) {
+                   const SKind k = e.st.s[r].kind;
+                   return k == SKind::Value || k == SKind::Desc || k == SKind::Unknown;
+                 })) {
+        // A value on some paths, no data on the others (a descriptor's word, nothing known): the
+        // source's variable undefined there (the back end reused the register). Undef on those.
+        const auto get = [&](const State& st) { return st.s[r].kind == SKind::Value ? st.s[r].v : kNone; };
+        out.s[r] = {SKind::Value, phi(m.i32(), get)};
       } else {
         out.s[r] = {SKind::Unknown};
       }
@@ -1013,7 +1039,7 @@ struct Lifter {
         ++atomics;
         continue;
       }
-      const bool ok = n.starts_with("s_bcnt1_i32") || n == "s_mul_i32" || n == "s_sub_i32" || n == "v_mov_b32" || n.starts_with("s_load_dword") ||
+      const bool ok = n.starts_with("s_bcnt1_i32") || n == "s_mul_i32" || n == "v_mul_u32_u24" || n == "v_mul_lo_u32" || n == "s_sub_i32" || n == "v_mov_b32" || n.starts_with("s_load_dword") ||
                       n == "s_mov_b32" || n == "s_nop" || n.starts_with("s_waitcnt") || n == "s_clause" ||
                       n.starts_with("s_buffer_load_dword") || n == "s_lshl_b32" || n == "s_add_i32" || n == "s_add_u32" || n == "s_addc_u32";
       if (!ok) return true;
@@ -1448,7 +1474,9 @@ struct Lifter {
         } else if (r.kind == 0 || r.kind > static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
           return fail("PSV0 resource kind " + std::to_string(r.kind));
         }
-        // A typed resource's elements are not in the program (the descriptor's format converts): f32 x 4.
+        // A typed resource's elements are not in the program (the descriptor's format converts): f32 x 4;
+        // min16float x 4 where an earlier attempt met d16 accesses.
+        if (hints && hints->count({0, kHalfHint + static_cast<uint32_t>(&r - info.resources.data())})) d.comp_type = 8;
       } else {
         return fail("PSV0 resource type " + std::to_string(r.type));
       }
@@ -1658,6 +1686,33 @@ struct Lifter {
     }
     return constant(x, bits);
   }
+  // A value below 256: a constant, a mask to a byte, a shift right by 24 or more, or the
+  // unsigned min or max (or a select) of such values.
+  bool fits_byte(Value x, int depth = 0) const {
+    uint32_t c = 0;
+    if (constant(x, c)) return c <= 0xFF;
+    if (depth > 6) return false;
+    Value a, b;
+    if (bin_of(x, dxil::Bin::And, a, b)) return (constant(a, c) && c <= 0xFF) || (constant(b, c) && c <= 0xFF) || fits_byte(a, depth + 1) || fits_byte(b, depth + 1);
+    if (bin_of(x, dxil::Bin::LShr, a, b)) return constant(b, c) && c >= 24 && c < 32;
+    std::vector<Value> args;
+    if (dx_args(x, 39, args) || dx_args(x, 40, args)) return args.size() == 2 && fits_byte(args[0], depth + 1) && fits_byte(args[1], depth + 1);
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    return in.op == dxil::Op::Select && in.ops.size() == 3 && fits_byte(in.ops[1], depth + 1) && fits_byte(in.ops[2], depth + 1);
+  }
+  // A value below 65536: below 256, f32tof16's bits, or a mask to 16 bits.
+  bool below_65536(Value x) const {
+    if (fits_byte(x)) return true;
+    std::vector<Value> args;
+    if (dx_args(x, 130, args)) return true;
+    Value a, b;
+    uint32_t c = 0;
+    if (bin_of(x, dxil::Bin::And, a, b)) return (constant(a, c) && c <= 0xFFFFu) || (constant(b, c) && c <= 0xFFFFu);
+    if (bin_of(x, dxil::Bin::LShr, a, b)) return (constant(b, c) && c >= 16 && c < 32) || (below_65536(a));
+    return false;
+  }
   bool dx_args(Value x, uint32_t opcode, std::vector<Value>& args) const {
     const dxil::ValueInfo& vi = m.value(peel(x));
     if (vi.kind != dxil::ValueKind::Inst) return false;
@@ -1700,7 +1755,15 @@ struct Lifter {
       if (fconst(args[1], k)) x = peel(args[0]);
       else if (fconst(args[0], k)) x = peel(args[1]);
       else return false;
-      if (!mul_of(t, tx, k2) || k2 != k || !same(tx, x)) return false;
+      if (!mul_of(t, tx, k2)) return false;
+      Value nx;
+      if (k2 == (k ^ 0x80000000u) && neg_of(tx, nx) && same(peel(nx), x)) {
+        // fma(x, -k, -trunc(-x * k)): the turns of -x (the back end folded the sign into k).
+        x = fneg(f32(x));
+        k = k2;
+      } else if (k2 != k || !same(tx, x)) {
+        return false;
+      }
     } else if (bin_of(r, dxil::Bin::Add, l, rr)) {  // mad: x * k + -trunc(x * k)
       if (!neg_of(rr, n) || !trunc_of(n, t) || !mul_of(l, x, k)) return false;
       if (!mul_of(t, tx, k2) || k2 != k || !same(tx, x)) return false;
@@ -1741,12 +1804,14 @@ struct Lifter {
   // 0x4f7ffffe); z += mulhi(z, -y * z); q = mulhi(x, z); r = x - q * y; then twice: where
   // r >= y, q + 1 and r - y. Each step's value is a stand-in tagged with what it is (dead once
   // the last select gives the udiv or urem); a step used by anything else stops the lift.
-  enum class Div : uint8_t { Rcp, Scaled, Z0, NegYZ, Hi, Z, Q0, QY, R0, Q0p1, R0mY, C1, Q1, R1, Q1p1, R1mY, C2, Magic, LaneLo, PrefixLo, AtomicOld, AtomicBase };
+  enum class Div : uint8_t { Rcp, Scaled, Z0, NegYZ, Hi, Z, Q0, QY, R0, Q0p1, R0mY, C1, Q1, R1, Q1p1, R1mY, C2, Magic, LaneLo, PrefixLo, AtomicOld, AtomicBase, SMagic, SMagicAdd, SShift, SSign };
   struct DivTag {
     Div step;
     Value x, y;  // x is kNone in the steps of 1 / y
     bool pol;    // a compare: true if its bit is r >= y, false if r < y
-    uint32_t k = 0;  // Magic: the multiplier
+    uint32_t k = 0;  // Magic, SMagic...: the multiplier
+    uint32_t sh = 0;   // SShift, SSign: the shift right
+    bool add = false;  // SMagic...: x added to mulhs
   };
   std::unordered_map<Value, DivTag> div_tags;
   static const char* div_name(Div d) {
@@ -1754,7 +1819,8 @@ struct Lifter {
                                         "q",          "q*y",        "r",                 "q+1",  "r-y",            "r>=y",
                                         "refined q",  "refined r",  "refined q+1",       "refined r-y", "refined r>=y",
                                         "mulhi(x, magic)", "mbcnt_lo(-1, 0)", "mbcnt_lo(mask, 0)",
-                                        "the first lane's atomic result", "the wave's atomic base"};
+                                        "the first lane's atomic result", "the wave's atomic base",
+                                        "mulhs(x, magic)", "mulhs(x, magic) + x", "a signed quotient's shift", "a signed quotient's sign"};
     return names[static_cast<int>(d)];
   }
   const DivTag* tag_of(Value x) const {
@@ -1794,10 +1860,15 @@ struct Lifter {
     }
     return true;
   }
-  bool negated(Value n, Value y) const {  // n is 0 - y
-    Value a, b;
+  bool negated(Value n, Value y) const {  // n is 0 - y, or ~(y - 1) where y is w + 1
+    Value a, b, w, one;
     uint32_t c = 1;
-    return bin_of(n, dxil::Bin::Sub, a, b) && constant(a, c) && c == 0 && same(b, y);
+    if (bin_of(n, dxil::Bin::Sub, a, b) && constant(a, c) && c == 0 && same(b, y)) return true;
+    if (!bin_of(n, dxil::Bin::Xor, a, b)) return false;
+    if (!constant(b, c)) std::swap(a, b);
+    if (!constant(b, c) || c != 0xFFFFFFFFu || !bin_of(y, dxil::Bin::Add, w, one)) return false;
+    if (!constant(one, c)) std::swap(w, one);
+    return constant(one, c) && c == 1 && same(w, a);
   }
   // A step of the division a register holds; nullptr if none.
   const DivTag* reg_tag(uint32_t f, bool vgpr) const {
@@ -1840,8 +1911,13 @@ struct Lifter {
       uint32_t n = std::max<uint32_t>(1, o.bits / 32);
       // A buffer access's address registers: the index, the offset, both, or none.
       if (x.encoding == rd::Encoding::Mubuf && o.field == Field::VADDR) n = (x.field(Field::IDXEN) != 0) + (x.field(Field::OFFEN) != 0);
+      // An image access's addresses not in sequence (NSA): the first, then one field each.
+      const bool nsa = x.encoding == rd::Encoding::Mimg && o.field == Field::VADDR && x.has_field(Field::NSA) && x.field(Field::NSA) != 0;
+      static const Field kNsa[] = {Field::VADDRA, Field::VADDRB, Field::VADDRC, Field::VADDRD, Field::VADDRE, Field::VADDRF,
+                                   Field::VADDRG, Field::VADDRH, Field::VADDRI, Field::VADDRJ, Field::VADDRK, Field::VADDRL};
       for (uint32_t j = 0; j < n; ++j) {
-        if (const DivTag* t = keep(reg_tag(f + j, vgpr))) return t;
+        const uint32_t r = nsa && j > 0 ? (j - 1 < 12 && x.has_field(kNsa[j - 1]) ? x.field(kNsa[j - 1]) : f) : f + j;
+        if (const DivTag* t = keep(reg_tag(r, vgpr))) return t;
       }
     }
     return nullptr;
@@ -1864,6 +1940,35 @@ struct Lifter {
     }
     return found;
   }
+  // LLVM's SignedDivisionByConstantInfo (Hacker's Delight): the multiplier and shift of d > 1.
+  static void signed_magic(uint32_t d, uint32_t& mag, uint32_t& shift_out) {
+    const uint32_t two31 = 0x80000000u, t = two31, anc = t - 1 - t % d;
+    uint32_t p = 31, q1 = two31 / anc, r1 = two31 - q1 * anc, q2 = two31 / d, r2 = two31 - q2 * d, delta;
+    do {
+      ++p;
+      q1 *= 2, r1 *= 2;
+      if (r1 >= anc) ++q1, r1 -= anc;
+      q2 *= 2, r2 *= 2;
+      if (r2 >= d) ++q2, r2 -= d;
+      delta = d - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    mag = q2 + 1;
+    shift_out = p - 32;
+  }
+  // The divisor d > 1 whose signed magic is (k, sh) with x added where k is negative; 0 if none.
+  static uint32_t signed_divisor(uint32_t k, uint32_t sh, bool add) {
+    if (add != ((k >> 31) != 0) || sh > 31) return 0;
+    const uint64_t eff = add ? (1ull << 32) + static_cast<int64_t>(static_cast<int32_t>(k)) : k;
+    if (eff == 0) return 0;
+    const uint64_t d0 = (1ull << (32 + sh)) / eff;
+    for (uint64_t d = d0 > 2 ? d0 - 1 : 2; d <= d0 + 2 && d < two31_limit; ++d) {
+      uint32_t mg = 0, s2 = 0;
+      signed_magic(static_cast<uint32_t>(d), mg, s2);
+      if (mg == k && s2 == sh) return static_cast<uint32_t>(d);
+    }
+    return 0;
+  }
+  static constexpr uint64_t two31_limit = 0x80000000ull;
   std::unordered_set<Value> lane_ids;  // WaveGetLaneIndex()'s values
   Value lane_index() {
     const Value r = mark(m.dx_call(111, "waveGetLaneIndex", kNone, m.i32(), {}, dxil::Attr::ReadOnly, {}), false);
@@ -1924,7 +2029,8 @@ struct Lifter {
     const bool rcp = name == "v_rcp_iflag_f32" || name == "v_rcp_f32";
     // A udiv by a constant (LLVM's BuildUDIV): mulhi(x, magic) >> s; the lane index (wave64):
     // mbcnt_hi(-1, mbcnt_lo(-1, 0)).
-    const bool start = !used && (name == "v_mul_hi_u32" || name == "s_mul_hi_u32" || name == "v_mbcnt_lo_u32_b32");
+    const bool start = !used && (name == "v_mul_hi_u32" || name == "s_mul_hi_u32" || name == "v_mul_hi_i32" || name == "s_mul_hi_i32" ||
+                                 name == "v_mbcnt_lo_u32_b32");
     // (A stand-in's own reads: mbcnt_hi of the low half.)
     if (!used && !scale && !rcp && !start) return true;
     // Copies keep the stand-in as it is (the usual paths copy what a register holds).
@@ -1938,7 +2044,9 @@ struct Lifter {
     const bool valu_op = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
                          x.encoding == rd::Encoding::Vopc;
     if (!salu && !valu_op) return refuse();
-    if (valu_op && x.form != rd::Form::Plain) return refuse();
+    // SDWA: a whole dword written; the stand-ins read whole (checked below, t).
+    const bool sdwa = x.form == rd::Form::Sdwa;
+    if (valu_op && x.form != rd::Form::Plain && !(sdwa && x.field(Field::DST_SEL) == 6 && x.field(Field::CLAMP) == 0)) return refuse();
     if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OMOD) || x.field(Field::CLAMP))) {
       if (!scale && !rcp) return refuse();
       handled = false;  // float arithmetic with 1 / y: the usual path
@@ -1947,6 +2055,24 @@ struct Lifter {
     const bool unary = x.encoding == rd::Encoding::Vop1 || rcp || name == "v_cvt_u32_f32" ||
                        name == "v_mov_b32" || name == "v_readfirstlane_b32";
     if (name == "v_mbcnt_lo_u32_b32" || name == "v_mbcnt_hi_u32_b32") return mbcnt(x, name) || refuse();
+    if (name == "v_mad_u32_u24" && x.encoding == rd::Encoding::Vop3) {
+      // The atomic optimizer's tail in one: prefix * v + base (the lane's own result).
+      Value a3[3];
+      if (!vop_sources(x, a3, 3)) return false;
+      const DivTag* tb = tag_of(a3[2]);
+      if (!tb || tb->step != Div::AtomicBase || tag_of(a3[0]) || tag_of(a3[1])) return refuse();
+      // (The value the atomic added: the count, 1 per thread, times v.)
+      Value y = tb->y, pa, pb;
+      uint32_t one = 0;
+      if (bin_of(y, dxil::Bin::Mul, pa, pb)) {
+        if (constant(pa, one) && one == 1) y = pb;
+        else if (constant(pb, one) && one == 1) y = pa;
+      }
+      const bool ok = (prefix_running.contains(a3[0]) && same(a3[1], y)) || (prefix_running.contains(a3[1]) && same(a3[0], y));
+      if (!ok) return fail(std::string("v_mad_u32_u24 of the atomic base, not its prefix times v") + (prefix_running.contains(a3[0]) || prefix_running.contains(a3[1]) ? "" : " (no prefix)"));
+      v[x.field(Field::VDST)] = mark(tb->x, false);
+      return true;
+    }
     Value a[2] = {kNone, kNone};
     if (salu) {
       if (!source(x.field(Field::SSRC0), x, a[0]) || !source(x.field(Field::SSRC1), x, a[1])) return false;
@@ -1954,6 +2080,14 @@ struct Lifter {
       return false;
     }
     const DivTag* t[2] = {tag_of(a[0]), unary ? nullptr : tag_of(a[1])};
+    if (sdwa) {
+      for (int k = 0; k < (unary ? 1 : 2); ++k) {
+        Value raw;
+        const uint32_t r = x.field(k == 0 ? Field::VSRC0 : Field::VSRC1), sgpr = x.field(k == 0 ? Field::S0 : Field::S1);
+        if (!source(sgpr ? r : 256 + r, x, raw)) return false;
+        if (tag_of(raw) && !t[k]) return refuse();  // a stand-in's part
+      }
+    }
     const auto write = [&](Value r) {
       if (salu) {
         if (name.starts_with("s_add") || name.starts_with("s_sub")) scc = kNone;
@@ -1985,16 +2119,56 @@ struct Lifter {
       return refuse();
     }
     if (start) {  // mulhi(x, K)
+      const bool sg = name.ends_with("_i32");
       for (int k = 0; k < 2; ++k) {
         uint32_t kk = 0;
         if (constant(a[k], kk) && !constant(a[1 - k], c)) {
-          const Value r = div_value(Div::Magic, a[1 - k], a[1 - k]);
+          const Value r = div_value(sg ? Div::SMagic : Div::Magic, a[1 - k], a[1 - k]);
           div_tags[r].k = kk;
           return write(r);
         }
       }
       handled = false;  // mulhi of two values: the usual path
       return true;
+    }
+    // A signed division by a constant (LLVM's BuildSDIV): q = mulhs(x, K) (+ x); q >>= s
+    // (arithmetic); q + (q >> 31) (the sign bit, of q before or after the shift).
+    if (t[0] && (t[0]->step == Div::SMagic || t[0]->step == Div::SMagicAdd || t[0]->step == Div::SShift || t[0]->step == Div::SSign) ||
+        (!unary && t[1] && (t[1]->step == Div::SMagic || t[1]->step == Div::SMagicAdd || t[1]->step == Div::SShift || t[1]->step == Div::SSign))) {
+      const auto put = [&](Div d, const DivTag& from, uint32_t shv) {
+        const Value r = div_value(d, from.x, from.y);
+        DivTag& nt = div_tags[r];
+        nt.k = from.k;
+        nt.add = from.add || d == Div::SMagicAdd;
+        nt.sh = shv;
+        if (salu) scc = kNone;
+        return write(r);
+      };
+      const bool add_op = name == "v_add_nc_u32" || name == "s_add_i32" || name == "s_add_u32";
+      if (add_op) {
+        for (int k = 0; k < 2; ++k) {
+          if (is(k, Div::SMagic) && !t[1 - k] && same(a[1 - k], t[k]->x)) return put(Div::SMagicAdd, *t[k], 0);
+          const bool quot = is(k, Div::SShift) || is(k, Div::SMagic) || is(k, Div::SMagicAdd);
+          if (quot && is(1 - k, Div::SSign) && same(t[0]->x, t[1]->x) && t[0]->k == t[1]->k) {
+            const DivTag& q = *t[k];
+            const uint32_t shv = q.step == Div::SShift ? q.sh : 0;
+            const uint32_t d = signed_divisor(q.k, shv, q.add);
+            if (!d) return fail("a signed division's mulhs by " + std::to_string(q.k) + " >> " + std::to_string(shv) + " (no divisor)");
+            if (salu) scc = kNone;
+            return write(mark(m.bin(dxil::Bin::SDiv, q.x, m.u32(d)), uniform(q.x)));
+          }
+        }
+        return refuse();
+      }
+      const bool ashr = name == "v_ashrrev_i32" || name == "s_ashr_i32", lshr = name == "v_lshrrev_b32" || name == "s_lshr_b32";
+      if (ashr || lshr) {
+        const int val = name.starts_with("s_") ? 0 : 1;
+        uint32_t shv = 0;
+        if (!t[val] || t[1 - val] || !constant(a[1 - val], shv) || shv > 31) return refuse();
+        if (ashr && (is(val, Div::SMagic) || is(val, Div::SMagicAdd))) return put(Div::SShift, *t[val], shv);
+        if (lshr && shv == 31 && (is(val, Div::SMagic) || is(val, Div::SMagicAdd) || is(val, Div::SShift))) return put(Div::SSign, *t[val], 0);
+      }
+      return refuse();
     }
     if (name == "v_lshrrev_b32" || name == "s_lshr_b32") {
       const int val = name == "s_lshr_b32" ? 0 : 1;
@@ -2028,8 +2202,10 @@ struct Lifter {
       return ok ? write(t[k]->x) : refuse();
     }
     if (name == "v_mov_b32" || name == "v_readfirstlane_b32") return write(a[0]);
-    if (name == "s_mul_i32" || name == "v_mul_lo_u32") {
+    if (name == "s_mul_i32" || name == "v_mul_lo_u32" || name == "v_mul_u32_u24") {
       for (int k = 0; k < 2; ++k) {
+        // q * y in 24 bits: the back end knows both fit (y below 256 here).
+        if (name == "v_mul_u32_u24" && !(is(k, Div::Q0) && fits_byte(t[k]->y))) continue;
         if (is(k, Div::Z0) && !t[1 - k] && negated(a[1 - k], t[k]->y)) return write(div_value(Div::NegYZ, kNone, t[k]->y));
         if (is(k, Div::Q0) && !t[1 - k] && same(a[1 - k], t[k]->y)) return write(div_value(Div::QY, t[k]->x, t[k]->y));
       }
@@ -2192,6 +2368,15 @@ struct Lifter {
       scc = m.boolean(true);
       return set_scalar(dst, m.u32(1));
     }
+    // WaveActiveCountBits(c): the count of a compare's lanes (v_cmp writes 0 for lanes not
+    // running, so the mask is the ballot); of EXEC, the running lanes (c true).
+    if (name == "s_bcnt1_i32" + std::string(width) && is_mask(src)) {
+      Value bit;
+      if (!mask(src, bit)) return false;
+      const Value r = m.dx_call(135, "waveAllOp", kNone, m.i32(), {m.i1()}, dxil::Attr::None, {bit});
+      scc = m.cmp(dxil::Pred::INe, r, m.u32(0));
+      return set_scalar(dst, mark(r, true));
+    }
     Value a;
     if (!source(src, x, a)) return false;
     if (name == "s_mov_b32") return set_scalar(dst, a);
@@ -2222,8 +2407,9 @@ struct Lifter {
     else if (name == "s_brev_b32") r = dx_i32(30, "unary", {a});           // Bfrev
     else if (name == "s_bcnt1_i32_b32") r = dx_i32(31, "unaryBits", {a});  // Countbits
     else if (name == "s_ff1_i32_b32") r = dx_i32(32, "unaryBits", {a});    // FirstbitLo
+    else if (name == "s_flbit_i32_b32") r = dx_i32(33, "unaryBits", {a});  // FirstbitHi (from the top; -1 for 0)
     if (r == kNone) return fail(std::string(name));
-    scc = name == "s_ff1_i32_b32" ? kNone : m.cmp(dxil::Pred::INe, r, m.u32(0));
+    scc = name == "s_ff1_i32_b32" || name == "s_flbit_i32_b32" ? kNone : m.cmp(dxil::Pred::INe, r, m.u32(0));
     return set_scalar(dst, r);
   }
 
@@ -2235,8 +2421,31 @@ struct Lifter {
       scc = m.boolean(false);
       return true;
     }
-    if (name == "s_addc_u32" && s0 < kVcc && s[s0].kind == SKind::CodeHi && s1 == 128) {
+    // Plus a byte offset (a uniform index's, 64 bits: s_lshl_b64 of its sign extension).
+    if (name == "s_add_u32" && s0 < kVcc && s1 < kVcc && (s[s0].kind == SKind::CodeLo) != (s[s1].kind == SKind::CodeLo)) {
+      const uint32_t c = s[s0].kind == SKind::CodeLo ? s0 : s1, o = c == s0 ? s1 : s0;
+      if (s[c].v != kNone || s[o].kind != SKind::Value) return fail(std::string(name) + " of a code address and no byte offset");
+      s[dst] = {SKind::CodeLo, s[o].v, s[c].a};
+      scc = kNone;
+      return true;
+    }
+    if (name == "s_addc_u32" && ((s0 < kVcc && s[s0].kind == SKind::CodeHi) || (s1 < kVcc && s[s1].kind == SKind::CodeHi))) {
       s[dst] = {SKind::CodeHi};
+      scc = kNone;
+      return true;
+    }
+    if (name == "s_lshl_b64" && s0 + 1 < kVcc && s[s0].kind == SKind::Value && s[s0 + 1].kind == SKind::Value) {
+      // A 32-bit index widened (its sign, `s_ashr_i32 hi, lo, 31`, or zero) and shifted: the low
+      // half the shift of the index; the high half is only an address's (s_addc_u32 above).
+      Value k, p0, p1;
+      uint32_t c = 0, sh = 0;
+      if (!source(s1, x, k) || !constant(k, sh) || sh > 31) return fail(std::string(name) + " by a variable");
+      const Value lo = s[s0].v, hi = s[s0 + 1].v;
+      const bool sext = bin_of(hi, dxil::Bin::AShr, p0, p1) && constant(p1, c) && c == 31 && same(p0, lo);
+      if (!sext && !(constant(hi, c) && c == 0)) return fail(std::string(name) + " of a 64-bit value");
+      const Value r = mark(shift(dxil::Bin::Shl, lo, m.u32(sh)), uniform(lo));
+      s[dst] = {SKind::Value, r};
+      s[dst + 1] = S{};
       scc = kNone;
       return true;
     }
@@ -2314,6 +2523,7 @@ struct Lifter {
     else if (name == "s_orn2_b32") r = m.or_(a, m.xor_(b, m.u32(0xFFFFFFFFu))), logic = true;
     else if (name == "s_xnor_b32") r = m.xor_(m.xor_(a, b), m.u32(0xFFFFFFFFu)), logic = true;
     else if (name == "s_lshl_b32") r = shift(dxil::Bin::Shl, a, b), logic = true;
+    else if (name == "s_bfm_b32") r = shift(dxil::Bin::Shl, m.bin(dxil::Bin::Sub, shift(dxil::Bin::Shl, m.u32(1), a), m.u32(1)), b), logic = true;
     else if (name == "s_lshr_b32") r = shift(dxil::Bin::LShr, a, b), logic = true;
     else if (name == "s_ashr_i32") r = shift(dxil::Bin::AShr, a, b), logic = true;
     else if (name == "s_lshl1_add_u32") r = m.add(shift(dxil::Bin::Shl, a, m.u32(1)), b);
@@ -2462,7 +2672,7 @@ struct Lifter {
     if (count != 4 && count != 8) return fail(std::string(name) + " from the heap");
     const DescriptorLoad* d = nullptr;
     for (const DescriptorLoad& e : p.descriptor_loads) {
-      if (e.code_offset == pos * 4) d = &e;
+      if (origin && pos < origin->size() && e.code_offset == (*origin)[pos] * 4) d = &e;
     }
     // (The list leaves some out: their kind comes from their first use, infer().)
     if (d && d->type != 2) return fail(std::string(name) + " from the heap, listed as from a table");
@@ -2528,6 +2738,26 @@ struct Lifter {
       const S hi = s[base + 1];
       uint32_t c = 1;
       if (lo.kind == SKind::Heap) return heap_load(x, name, lo, hi, dst, count, imm, soff);
+      // A table's address made in VGPRs, read by the first lane (v_readfirstlane_b32).
+      std::vector<Value> first;  // (or its waveReadLaneFirst where the lanes' addresses differ)
+      const Value tv = lo.kind == SKind::Value && dx_args(lo.v, 118, first) && first.size() == 1 ? first[0] : lo.v;
+      if (lo.kind == SKind::Value && table_ptr.contains(tv) && soff == kNull && count <= 16 && imm >= 0) {
+        const auto& tp = table_ptr.at(tv);
+        const Value off = tv == lo.v ? tp.second : m.dx_call(118, "waveReadLaneFirst", m.i32(), m.i32(), {m.i32()}, dxil::Attr::None, {tp.second});
+        Value out[16];
+        if (!table_read(name, tp.first + static_cast<uint32_t>(imm), off, count, out)) return false;
+        for (uint32_t k = 0; k < count; ++k) s[dst + k] = {SKind::Value, mark(out[k], true)};
+        return true;
+      }
+      // A static const table read at a uniform index (the code's address plus the byte offset).
+      if (lo.kind == SKind::CodeLo && hi.kind == SKind::CodeHi && soff == kNull && count <= 16) {
+        if (imm < 0) return fail(std::string(name) + " of a table at a negative offset");
+        const Value off = lo.v == kNone ? m.u32(0) : lo.v;
+        Value out[16];
+        if (!table_read(name, lo.a + static_cast<uint32_t>(imm), off, count, out)) return false;
+        for (uint32_t k = 0; k < count; ++k) s[dst + k] = {SKind::Value, mark(out[k], true)};
+        return true;
+      }
       if (soff != kNull) return fail(std::string(name) + " with a register offset");
       const bool hi_ok = (hi.kind == SKind::TableHi && hi.a == lo.a) || (hi.kind == SKind::Value && constant(hi.v, c) && c == 0);
       if (lo.kind != SKind::TableLo || !hi_ok) {
@@ -2621,7 +2851,9 @@ struct Lifter {
           return fail(std::string(name) + " at a register offset not a whole number of elements");
         }
         const uint32_t n = dynamic ? std::min(4u, count - k) : std::min({4u, count - k, (stride - in_element) / 4});
-        if (off != kNone && n < std::min(4u, count - k)) return fail(std::string(name) + " at a register offset, across elements");
+        // (An element's last dwords and the next one's first, adjacent: the back end merged
+        // them; read as the two elements' loads.)
+        if (dynamic && off != kNone && n < std::min(4u, count - k)) return fail(std::string(name) + " at a register offset, across elements");
         const Value h = use(index, dxil::ResourceKind::StructuredBuffer);
         if (h == kNone) return false;
         const Value rr = m.raw_load(m.i32(), h, e, (1u << n) - 1u, 4, o);
@@ -2655,7 +2887,30 @@ struct Lifter {
   // legacyF32ToF16 on the bits. A register a half went into holds the i32 its bits read as
   // (f32tof16: legacyF32ToF16 of the half's fpext, DXC's form) with the half beside it: whichever
   // the code reads stays, the module's dead code takes the other.
-  std::unordered_map<Value, Value> halves;
+  std::unordered_map<Value, Value> halves, halves_hi;  // a register's low / high half's f16
+  // Two halves in one register: its bits (f32tof16 of each, the high shifted up), each half known.
+  Value half_pair(Value lo, Value hi, bool is_uniform) {
+    const Value l = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, lo, m.f32())});
+    if (hi == kNone) {
+      halves[l] = lo;
+      return mark(l, is_uniform);
+    }
+    const Value h = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, hi, m.f32())});
+    const Value r = m.or_(l, shift(dxil::Bin::Shl, h, m.u32(16)));
+    halves[r] = lo;
+    halves_hi[r] = hi;
+    return mark(r, is_uniform);
+  }
+  // A register's low or high half as a min16float: the half it holds, else the fptrunc of its
+  // bits' f16tof32.
+  Value half_of(Value a, bool hi) {
+    const auto& map = hi ? halves_hi : halves;
+    if (const auto it = map.find(a); it != map.end()) return it->second;
+    uint32_t c = 0;
+    if (m.is_constant(a) && constant(a, c)) return m.const_float(m.f16(), hi ? c >> 16 : c & 0xFFFFu);
+    const Value bits = hi ? shift(dxil::Bin::LShr, a, m.u32(16)) : a;
+    return m.cast(dxil::Cast::FpTrunc, m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {bits}), m.f16());
+  }
   Value half_reg(Value h, bool is_uniform) {
     const Value r = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, h, m.f32())});
     halves[r] = h;
@@ -2682,6 +2937,8 @@ struct Lifter {
     }
     if (!hi) {
       if (const auto it = halves.find(a); it != halves.end()) return m.cast(dxil::Cast::FpExt, it->second, m.f32());
+    } else if (const auto it = halves_hi.find(a); it != halves_hi.end()) {
+      return m.cast(dxil::Cast::FpExt, it->second, m.f32());
     }
     const Value bits = hi ? shift(dxil::Bin::LShr, a, m.u32(16)) : a;
     return m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {bits});
@@ -2692,6 +2949,44 @@ struct Lifter {
   // (neg_lo) and abs (neg_hi); fma(s0, s1, s2) in f32: an fmul where s2 is +0, else FMad (as
   // v_fma_f32). v_fma_mixlo_f16: the same truncated to a half (fptrunc), into the low half.
   bool vop3p(const rd::Instruction& x, std::string_view name) {
+    if (name == "v_pk_add_f16" || name == "v_pk_mul_f16" || name == "v_pk_fma_f16" || name == "v_pk_max_f16" || name == "v_pk_min_f16") {
+      // min16float2 arithmetic: each half of the result from the sources' halves op_sel
+      // (low) and op_sel_hi (high) pick, negated by neg_lo / neg_hi.
+      const int n = name == "v_pk_fma_f16" ? 3 : 2;
+      if (x.field(Field::CLAMP)) return fail(std::string(name) + " with clamp");
+      const uint32_t sel = x.field(Field::OP_SEL), sel_hi = x.field(Field::OP_SEL_HI) | (x.field(Field::OP_SEL_HI_2) << 2);
+      const uint32_t neg = x.field(Field::NEG), neg_hi = x.field(Field::NEG_HI);
+      const Field f[] = {Field::SRC0, Field::SRC1, Field::SRC2};
+      Value src[3];
+      last_uniform = true;
+      for (int k = 0; k < n; ++k) {
+        const uint32_t field = x.field(f[k]);
+        if (field == 128 || (field >= 240 && field <= 247) || field == kLiteral) continue;  // f16 constants (f16_operand)
+        if (!source(field, x, src[k])) return false;
+        if (m.is_constant(src[k])) return fail(std::string(name) + " of an integer constant");
+        last_uniform = last_uniform && uniform(src[k]);
+      }
+      Value out[2];
+      for (int half = 0; half < 2; ++half) {
+        Value h[3];
+        for (int k = 0; k < n; ++k) {
+          const bool hi = (((half ? sel_hi : sel) >> k) & 1) != 0;
+          const uint32_t field = x.field(f[k]);
+          // An inline constant: its f16 value in either half; a literal: the half op_sel picks.
+          h[k] = field == kLiteral ? m.const_float(m.f16(), hi ? x.literal() >> 16 : x.literal() & 0xFFFFu)
+                 : field == 128 || (field >= 240 && field <= 247) ? f16_operand(field, x, false)
+                                                                    : half_of(src[k], hi);
+          if ((((half ? neg_hi : neg) >> k) & 1)) h[k] = m.bin(dxil::Bin::Sub, m.const_float(m.f16(), 0x8000u), h[k]);
+        }
+        out[half] = name == "v_pk_max_f16"   ? m.dx_call(35, "binary", m.f16(), m.f16(), {m.f16(), m.f16()}, dxil::Attr::ReadNone, {h[0], h[1]})
+                    : name == "v_pk_min_f16" ? m.dx_call(36, "binary", m.f16(), m.f16(), {m.f16(), m.f16()}, dxil::Attr::ReadNone, {h[0], h[1]})
+                    : name == "v_pk_add_f16" ? m.bin(dxil::Bin::Add, h[0], h[1], dxil::kFastMath)
+                    : name == "v_pk_mul_f16" ? m.bin(dxil::Bin::Mul, h[0], h[1], dxil::kFastMath)
+                                             : m.dx_call(46, "tertiary", m.f16(), m.f16(), {m.f16(), m.f16(), m.f16()}, dxil::Attr::ReadNone, {h[0], h[1], h[2]});
+      }
+      v[x.field(Field::VDST)] = half_pair(out[0], out[1], last_uniform);
+      return true;
+    }
     const bool mixlo = name == "v_fma_mixlo_f16";
     if (name != "v_fma_mix_f32" && !mixlo) return fail(std::string(name) + " (VOP3P)");
     const uint32_t sel = x.field(Field::OP_SEL), sel_hi = x.field(Field::OP_SEL_HI) | (x.field(Field::OP_SEL_HI_2) << 2);
@@ -2842,7 +3137,168 @@ struct Lifter {
     return write_v(x, r, true);
   }
 
+  // A quad permute (each lane of a quad reads lane q[i] of it) as HLSL's quad ops:
+  // QuadReadLaneAt when every lane reads the same one, QuadReadAcrossX / Y / Diagonal for the
+  // three swaps. Anything else is not a quad op HLSL has.
+  bool quad_perm(Value val, const uint32_t q[4], Value& r) {
+    const dxil::Type t = m.type_of(val) == m.f32() ? m.f32() : m.i32();
+    if (t == m.i32()) val = i32(val);
+    if (q[0] == q[1] && q[1] == q[2] && q[2] == q[3]) {
+      r = m.dx_call(122, "quadReadLaneAt", t, t, {t, m.i32()}, dxil::Attr::None, {val, m.u32(q[0])});
+      return true;
+    }
+    static const uint32_t kOps[3][4] = {{1, 0, 3, 2}, {2, 3, 0, 1}, {3, 2, 1, 0}};
+    for (uint32_t k = 0; k < 3; ++k) {
+      if (q[0] == kOps[k][0] && q[1] == kOps[k][1] && q[2] == kOps[k][2] && q[3] == kOps[k][3]) {
+        r = m.dx_call(123, "quadOp", t, t, {t, m.i8()}, dxil::Attr::None, {val, m.u8(static_cast<uint8_t>(k))});
+        return true;
+      }
+    }
+    return false;
+  }
+  // v_mov_b32 in DPP16 form with a quad_perm control and all rows and banks written: the quad
+  // ops (the GDK has no DPP intrinsic, so these come from HLSL's own quad reads).
+  bool dpp_mov(const rd::Instruction& x, std::string_view name) {
+    const uint32_t ctrl = x.field(Field::DPP_CTRL);
+    if (x.form != rd::Form::Dpp16 || ctrl > 0xFF || x.field(Field::ROW_MASK) != 0xF || x.field(Field::BANK_MASK) != 0xF ||
+        x.field(Field::SRC0_NEG) || x.field(Field::SRC0_ABS)) {
+      return fail(std::string(name) + " in DPP form (control " + std::to_string(ctrl) + ")");
+    }
+    const uint32_t src = x.field(Field::VSRC0), vd = x.field(Field::VDST);
+    const Value val = v[src];
+    if (val == kNone) return fail("v" + std::to_string(src) + " read before written");
+    const uint32_t q[4] = {ctrl & 3, (ctrl >> 2) & 3, (ctrl >> 4) & 3, (ctrl >> 6) & 3};
+    Value r;
+    if (!quad_perm(val, q, r)) return fail(std::string(name) + " of quad permute " + std::to_string(ctrl));
+    v[vd] = mark(r, false);
+    return true;
+  }
+
+  // An f16 operand as a min16float: an f16 inline constant (0, +-0.5, 1, 2, 4) or literal's low
+  // half; else a register's low or high half (half_of).
+  Value f16_operand(uint32_t field, const rd::Instruction& x, bool hi) {
+    static const uint16_t kInline[] = {0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400};
+    if (field == 128) return m.const_float(m.f16(), 0);
+    if (field >= 240 && field <= 247) return m.const_float(m.f16(), kInline[field - 240]);
+    if (field == kLiteral) return m.const_float(m.f16(), x.literal() & 0xFFFFu);
+    Value a;
+    if (!source(field, x, a)) return kNone;
+    last_uniform = last_uniform && uniform(a);
+    return half_of(a, hi);
+  }
+  // v_add / sub / subrev / mul / max / min / rcp / fma / fmac_f16 (VOP1, VOP2, VOP3, SDWA):
+  // min16float arithmetic on the sources' halves (SDWA WORD_1 or VOP3 op_sel: the high half),
+  // the result in the low half; the high half of the destination kept (GFX10) unless SDWA pads it
+  // with zeros. rcp: 1 / x (fdiv); fma, fmac (into the destination's low half): FMad.
+  bool f16_binary(const rd::Instruction& x, std::string_view name) {
+    const bool sdwa = x.form == rd::Form::Sdwa, vop3 = x.encoding == rd::Encoding::Vop3;
+    if (x.field(Field::CLAMP) || (vop3 && (x.field(Field::ABS) || x.field(Field::OMOD) || (x.field(Field::OP_SEL) & 8)))) {
+      return fail(std::string(name) + " with modifiers");
+    }
+    // SDWA's destination: the whole register (the high half zero), WORD_0 or WORD_1 with the
+    // other half kept (UNUSED_PRESERVE) or zero (UNUSED_PAD).
+    const uint32_t dsel = sdwa ? x.field(Field::DST_SEL) : 4, dunused = sdwa ? x.field(Field::DST_UNUSED) : 2;
+    if (sdwa && (x.field(Field::SRC0_ABS) || x.field(Field::SRC1_ABS) || x.field(Field::OMOD))) return fail(std::string(name) + " in SDWA form with abs");
+    if (dsel < 4 || dunused == 1 || (dsel == 5 && dunused != 2)) return fail(std::string(name) + " in SDWA form into a byte or sign-extended");
+    const bool into_hi = dsel == 5, keep = dsel != 6 && dunused == 2;
+    last_uniform = true;
+    const bool fmac = name == "v_fmac_f16";
+    static const std::pair<const char*, uint32_t> kUnary[] = {{"v_exp_f16", 21}, {"v_fract_f16", 22}, {"v_log_f16", 23}, {"v_sqrt_f16", 24}, {"v_rsq_f16", 25}};
+    uint32_t unary = 0;
+    for (const auto& [un, op] : kUnary) {
+      if (name == un) unary = op;
+    }
+    const int n = name == "v_rcp_f16" || unary ? 1 : name == "v_fma_f16" ? 3 : 2;
+    if (n == 3 && !vop3) return fail(std::string(name) + " outside VOP3");
+    Value h[3];
+    for (int k = 0; k < n; ++k) {
+      uint32_t field;
+      bool hi = false, neg = false;
+      if (sdwa) {
+        const uint32_t r = x.field(k == 0 ? Field::VSRC0 : Field::VSRC1);
+        field = x.field(k == 0 ? Field::S0 : Field::S1) ? r : 256 + r;
+        const uint32_t sel = x.field(k == 0 ? Field::SRC0_SEL : Field::SRC1_SEL);
+        if (sel < 4) return fail(std::string(name) + " of a byte (SDWA)");
+        hi = sel == 5;
+        neg = x.field(k == 0 ? Field::SRC0_NEG : Field::SRC1_NEG) != 0;
+      } else if (vop3) {
+        field = x.field(k == 0 ? Field::SRC0 : k == 1 ? Field::SRC1 : Field::SRC2);
+        hi = (x.field(Field::OP_SEL) >> k) & 1;
+        neg = (x.field(Field::NEG) >> k) & 1;
+      } else {
+        field = k == 0 ? x.field(Field::SRC0) : 256 + x.field(Field::VSRC1);
+      }
+      h[k] = f16_operand(field, x, hi);
+      if (h[k] == kNone) return false;
+      if (neg) h[k] = m.bin(dxil::Bin::Sub, m.const_float(m.f16(), 0x8000u), h[k]);
+    }
+    const auto binary = [&](uint32_t op, Value p, Value q) {
+      return m.dx_call(op, "binary", m.f16(), m.f16(), {m.f16(), m.f16()}, dxil::Attr::ReadNone, {p, q});
+    };
+    const auto fmad = [&](Value p, Value q, Value c) {
+      return m.dx_call(46, "tertiary", m.f16(), m.f16(), {m.f16(), m.f16(), m.f16()}, dxil::Attr::ReadNone, {p, q, c});
+    };
+    Value acc = kNone;
+    if (fmac) {
+      if (v[x.field(Field::VDST)] == kNone) return fail(std::string(name) + " into an unwritten register");
+      acc = half_of(v[x.field(Field::VDST)], vop3 && (x.field(Field::OP_SEL) & 4));
+      last_uniform = last_uniform && uniform(v[x.field(Field::VDST)]);
+    }
+    const Value r = unary                    ? m.dx_call(unary, "unary", m.f16(), m.f16(), {m.f16()}, dxil::Attr::ReadNone, {h[0]})
+                    : name == "v_rcp_f16"    ? m.bin(dxil::Bin::SDiv, m.const_float(m.f16(), 0x3C00u), h[0])
+                    : name == "v_fma_f16"    ? fmad(h[0], h[1], h[2])
+                    : fmac                   ? fmad(h[0], h[1], acc)
+                    : name == "v_add_f16"    ? m.bin(dxil::Bin::Add, h[0], h[1], dxil::kFastMath)
+                    : name == "v_sub_f16"    ? m.bin(dxil::Bin::Sub, h[0], h[1], dxil::kFastMath)
+                    : name == "v_subrev_f16" ? m.bin(dxil::Bin::Sub, h[1], h[0], dxil::kFastMath)
+                    : name == "v_mul_f16"    ? m.bin(dxil::Bin::Mul, h[0], h[1], dxil::kFastMath)
+                    : name == "v_max_f16"    ? binary(35, h[0], h[1])
+                                             : binary(36, h[0], h[1]);
+    const uint32_t dst = x.field(Field::VDST);
+    const Value old = v[dst];
+    uint32_t c = 0;
+    if (into_hi) {
+      // The result the high half, the low half kept.
+      if (old == kNone) return fail(std::string(name) + " into the high half of an unwritten register");
+      if (const auto it = halves.find(old); it != halves.end()) {
+        v[dst] = half_pair(it->second, r, last_uniform && uniform(old));
+        return true;
+      }
+      const Value hb = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, r, m.f32())});
+      const Value bits = m.or_(m.and_(old, m.u32(0xFFFFu)), shift(dxil::Bin::Shl, hb, m.u32(16)));
+      halves_hi[bits] = r;
+      v[dst] = mark(bits, last_uniform && uniform(old));
+      return true;
+    }
+    if (!keep || old == kNone || below_65536(old) || (constant(old, c) && c <= 0xFFFFu)) {
+      v[dst] = half_reg(r, last_uniform);
+    } else if (const auto it = halves_hi.find(old); it != halves_hi.end()) {
+      v[dst] = half_pair(r, it->second, last_uniform);
+    } else {
+      const Value lo = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, r, m.f32())});
+      const Value bits = m.or_(m.and_(old, m.u32(0xFFFF0000u)), lo);
+      halves[bits] = r;
+      v[dst] = mark(bits, last_uniform);
+    }
+    return true;
+  }
+
   bool valu(const rd::Instruction& x, std::string_view name) {
+    if (name == "v_add_f16" || name == "v_sub_f16" || name == "v_subrev_f16" || name == "v_mul_f16" || name == "v_max_f16" || name == "v_min_f16" ||
+        name == "v_rcp_f16" || name == "v_fma_f16" || name == "v_fmac_f16" || name == "v_exp_f16" || name == "v_fract_f16" || name == "v_log_f16" ||
+        name == "v_sqrt_f16" || name == "v_rsq_f16") {
+      if (x.form != rd::Form::Plain && x.form != rd::Form::Sdwa) return fail(std::string(name) + " in DPP form");
+      return f16_binary(x, name);
+    }
+    if (name == "v_swap_b32") {
+      // Two VGPRs exchanged (the back end's register shuffle).
+      if (x.form != rd::Form::Plain) return fail(std::string(name) + " in SDWA or DPP form");
+      const uint32_t s0 = x.field(Field::SRC0), vd = x.field(Field::VDST);
+      if (s0 < 256) return fail(std::string(name) + " of a non-VGPR");
+      std::swap(v[s0 - 256], v[vd]);
+      return true;
+    }
+    if (name == "v_mov_b32" && x.form != rd::Form::Plain && x.form != rd::Form::Sdwa) return dpp_mov(x, name);
     if (x.form != rd::Form::Plain && x.form != rd::Form::Sdwa) return fail(std::string(name) + " in DPP form");
     if (name == "v_writelane_b32" || name == "v_readlane_b32") return lane_spill(x, name);
     if (x.encoding == rd::Encoding::Vopc || name.starts_with("v_cmp")) return compare(x, name);
@@ -2870,13 +3326,15 @@ struct Lifter {
     }
     // An element of a static const table: the table's address (the code's) plus the byte offset,
     // as 64 bits (the carry into the high half).
-    if ((name == "v_add_co_u32" || name == "v_add_co_ci_u32") && x.encoding == rd::Encoding::Vop3) {
-      const uint32_t f0 = x.field(Field::SRC0), f1 = x.field(Field::SRC1);
+    if ((name == "v_add_co_u32" || name == "v_add_co_ci_u32") && (x.encoding == rd::Encoding::Vop3 || (x.encoding == rd::Encoding::Vop2 && x.form == rd::Form::Plain))) {
+      const bool v3 = x.encoding == rd::Encoding::Vop3;  // (VOP2: the carry in VCC)
+      const uint32_t f0 = x.field(Field::SRC0), f1 = v3 ? x.field(Field::SRC1) : 256 + x.field(Field::VSRC1);
       const SKind want = name == "v_add_co_u32" ? SKind::CodeLo : SKind::CodeHi;
       const int k = f0 < kVcc && s[f0].kind == want ? 0 : f1 < kVcc && s[f1].kind == want ? 1 : -1;
       if (k >= 0) {
         const uint32_t fc = k ? f1 : f0, fo = k ? f0 : f1;
-        const uint32_t co = x.field(Field::SDST), addr = s[fc].a;
+        if (s[fc].v != kNone) return fail(std::string(name) + " of a code address plus a scalar offset");
+        const uint32_t co = v3 ? x.field(Field::SDST) : kVcc, addr = s[fc].a;
         const auto drop_carry = [&] {  // (after the reads: the carry may go where the address was)
           if (co < s.size()) {
             s[co] = S{};
@@ -2886,7 +3344,7 @@ struct Lifter {
         if (name == "v_add_co_ci_u32") {
           uint32_t z = 1;
           Value o;
-          if (!source(fo, x, o) || !constant(o, z) || z != 0) return fail(std::string(name) + " of a code address's high half and a value");
+          if (!source(fo, x, o) || (!(constant(o, z) && z == 0) && !wide_hi.contains(o))) return fail(std::string(name) + " of a code address's high half and a value");
           drop_carry();
           v[x.field(Field::VDST)] = mark(m.u32(0), true);
           return true;
@@ -2943,7 +3401,7 @@ struct Lifter {
       uint32_t opcode;
       const char* klass;
     };
-    static const Int1 int1[] = {{"v_bfrev_b32", 30, "unary"}, {"v_bcnt_u32_b32", 31, "unaryBits"}, {"v_ffbl_b32", 32, "unaryBits"}};
+    static const Int1 int1[] = {{"v_bfrev_b32", 30, "unary"}, {"v_bcnt_u32_b32", 31, "unaryBits"}, {"v_ffbl_b32", 32, "unaryBits"}, {"v_ffbh_u32", 33, "unaryBits"}, {"v_ffbh_i32", 34, "unaryBits"}};
     for (const Int1& o : int1) {
       if (name == o.name) {
         if (!vop_sources(x, a, name == "v_bcnt_u32_b32" ? 2 : 1)) return false;
@@ -3020,18 +3478,48 @@ struct Lifter {
       uint32_t sel = 0;
       if (!constant(a[2], sel)) return fail("v_perm_b32 by a variable selector");
       uint32_t ma = 0, mb = 0;
+      bool moves = false;
       for (uint32_t j = 0; j < 4; ++j) {
         const uint32_t b = (sel >> (8 * j)) & 0xFF;
         if (b == j) mb |= 0xFFu << (8 * j);
         else if (b == j + 4) ma |= 0xFFu << (8 * j);
-        else if (b != 12) return fail("v_perm_b32 moving bytes (selector " + std::to_string(sel) + ")");
+        else if (b < 8) moves = true;
+        else if (b != 12) return fail("v_perm_b32 with a selector byte " + std::to_string(b));
       }
-      if (!ma || !mb) return fail("v_perm_b32 of one source");
-      return write_v(x, m.or_(m.and_(a[1], m.u32(mb)), m.and_(a[0], m.u32(ma))), false);
+      if (!moves) {
+        if (!ma || !mb) return fail("v_perm_b32 of one source");
+        return write_v(x, m.or_(m.and_(a[1], m.u32(mb)), m.and_(a[0], m.u32(ma))), false);
+      }
+      // Bytes moved (selector bytes 0-3: src1's, 4-7: src0's; 12: zero): per source and shift,
+      // the shifted source masked to the bytes it gives (no mask where the shift leaves only
+      // them), or'ed together (`(a << 8) | (b & 0xff)`).
+      Value r = kNone;
+      for (int src = 1; src >= 0; --src) {
+        for (int d = -3; d <= 3; ++d) {
+          uint32_t mk = 0;
+          for (int j = 0; j < 4; ++j) {
+            const uint32_t b = (sel >> (8 * j)) & 0xFF;
+            const int from = src == 1 ? static_cast<int>(b) : static_cast<int>(b) - 4;
+            if (b < 8 && (b < 4) == (src == 1) && j - from == d) mk |= 0xFFu << (8 * j);
+          }
+          if (!mk) continue;
+          const Value v0 = a[src == 1 ? 1 : 0];
+          const Value sh = d > 0 ? shift(dxil::Bin::Shl, v0, m.u32(8 * d)) : d < 0 ? shift(dxil::Bin::LShr, v0, m.u32(-8 * d)) : v0;
+          const uint32_t left = d > 0 ? (0xFFFFFFFFu << (8 * d)) : d < 0 ? (0xFFFFFFFFu >> (-8 * d)) : 0xFFFFFFFFu;  // bits the shift keeps
+          const Value term = (left & ~mk) ? m.and_(sh, m.u32(mk)) : sh;
+          r = r == kNone ? term : m.or_(term, r);
+        }
+      }
+      return write_v(x, r, false);
     }
     if (name == "v_not_b32") {
       if (!vop_sources(x, a, 1)) return false;
       return write_v(x, m.xor_(a[0], m.u32(0xFFFFFFFFu)), false);
+    }
+    if (name == "v_bfm_b32") {
+      // ((1 << width) - 1) << offset.
+      if (!vop_sources(x, a, 2)) return false;
+      return write_v(x, shift(dxil::Bin::Shl, m.bin(dxil::Bin::Sub, shift(dxil::Bin::Shl, m.u32(1), a[0]), m.u32(1)), a[1]), false);
     }
     if (name == "v_bfe_u32" || name == "v_bfe_i32") {
       if (!vop_sources(x, a, 3)) return false;
@@ -3061,7 +3549,9 @@ struct Lifter {
         n += sel <= 3 ? sel : sel == 5 ? 2 : 0;
         if (n > 3 || x.field(Field::SRC0_SEXT)) return fail(std::string(name) + " of a byte past the dword (SDWA)");
       }
-      const Value b = bitfield(a[0], 8 * n, 8, false);
+      // Byte 0 of a value the back end knows is below 256: the value itself (HLSL's float(u)).
+      Value b = n == 0 && fits_byte(a[0]) ? a[0] : kNone;
+      if (b == kNone) b = bitfield(a[0], 8 * n, 8, false);
       return b != kNone && write_v(x, m.cast(dxil::Cast::UiToFp, b, m.f32()), true);
     }
     if (name == "v_lshl_add_u32" || name == "v_add_lshl_u32" || name == "v_lshl_or_b32" || name == "v_and_or_b32" ||
@@ -3174,6 +3664,20 @@ struct Lifter {
       const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1])), p2 = fmod(x, 2, f32(a[2]));
       return write_v(x, dx_f32(op, {dx_f32(op, {p0, p1}), p2}), true);
     }
+    if (name == "v_cvt_pk_u8_f32") {
+      // __XB_PackF32ToU8(f, byte, u) (the GDK's intrinsics page; lab: the same code): f rounded
+      // to nearest even and saturated to a byte, into byte `byte & 3` of u.
+      if (!vop_sources(x, a, 3)) return false;
+      if (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::CLAMP) || x.field(Field::OMOD) || x.field(Field::OP_SEL)) {
+        return fail(std::string(name) + " with modifiers");
+      }
+      if (form == LiftForm::Console) return write_v(x, xbox_call(kPackF32ToU8, m.i32(), {f32(a[0]), a[1], a[2]}), false);
+      const Value f = dx_f32(36, {dx_f32(35, {dx_f32(26, {f32(a[0])}), m.f32c(0.0f)}), m.f32c(255.0f)});  // Round_ne, FMax, FMin
+      const Value b = m.cast(dxil::Cast::FpToUi, f, m.i32());
+      const Value sh = m.bin(dxil::Bin::Shl, m.and_(a[1], m.u32(3)), m.u32(3));
+      const Value hole = m.xor_(m.bin(dxil::Bin::Shl, m.u32(0xFFu), sh), m.u32(0xFFFFFFFFu));
+      return write_v(x, m.or_(m.and_(a[2], hole), m.bin(dxil::Bin::Shl, b, sh)), false);
+    }
     if (name == "v_med3_f32") {
       if (!vop_sources(x, a, 3)) return false;
       const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1])), p2 = fmod(x, 2, f32(a[2]));
@@ -3191,6 +3695,69 @@ struct Lifter {
       const Value f = fmod(x, 0, f32(a[0]));
       if (!write_v(x, m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {f}), false)) return false;
       halves[v[x.field(Field::VDST)]] = m.cast(dxil::Cast::FpTrunc, f, m.f16());
+      return true;
+    }
+    if (name == "v_lshlrev_b64") {
+      // A 32-bit index widened (its sign, `v_ashrrev_i32 hi, 31, lo`, or zero) and shifted into a
+      // byte offset: the low half the shift; the high half a stand-in only a table address's
+      // v_add_co_ci_u32 reads.
+      if (x.encoding != rd::Encoding::Vop3 || x.field(Field::SRC1) < 256) return fail(std::string(name) + " of a scalar pair");
+      Value k;
+      uint32_t sh = 0, c = 0;
+      if (!source(x.field(Field::SRC0), x, k) || !constant(k, sh) || sh > 31) return fail(std::string(name) + " by a variable");
+      const uint32_t r = x.field(Field::SRC1) - 256;
+      const Value lo = v[r], hi = r + 1 < v.size() ? v[r + 1] : kNone;
+      Value p0, p1;
+      if (lo == kNone || hi == kNone) return fail(std::string(name) + " of a register not written");
+      const bool sext = bin_of(hi, dxil::Bin::AShr, p0, p1) && constant(p1, c) && c == 31 && same(p0, lo);
+      if (!sext && !(constant(hi, c) && c == 0)) return fail(std::string(name) + " of a 64-bit value");
+      const uint32_t dst = x.field(Field::VDST);
+      const Value lr = mark(shift(dxil::Bin::Shl, lo, m.u32(sh)), uniform(lo));
+      const Value hr = mark(m.xor_(lr, m.u32(0x5E5E0000u)), uniform(lo));
+      wide_hi.insert(hr);
+      v[dst] = lr;
+      v[dst + 1] = hr;
+      return true;
+    }
+    if (name == "v_lshrrev_b16" || name == "v_lshlrev_b16") {
+      // A 16-bit shift of the low half (src0's low 4 bits the count); the high half of the
+      // destination kept (GFX10). HLSL's shift of a value below 65536 (f32tof16's bits): the
+      // 32-bit shift where the destination is that value or its high half is zero.
+      if (x.form != rd::Form::Plain) return fail(std::string(name) + " in SDWA or DPP form");
+      if (!vop_sources(x, a, 2)) return false;
+      if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::OP_SEL) || x.field(Field::CLAMP))) return fail(std::string(name) + " with op_sel");
+      const uint32_t dst = x.field(Field::VDST);
+      const Value old = v[dst];
+      const Value sh = m.and_(a[0], m.u32(15));
+      const Value lo = m.and_(a[1], m.u32(0xFFFFu));
+      Value r = name == "v_lshrrev_b16" ? m.bin(dxil::Bin::LShr, below_65536(a[1]) ? a[1] : lo, sh)
+                                        : m.and_(m.bin(dxil::Bin::Shl, a[1], sh), m.u32(0xFFFFu));
+      uint32_t c = 0;
+      if (old == kNone || below_65536(old) || (constant(old, c) && c <= 0xFFFFu)) return write_v(x, r, false);
+      r = m.or_(m.and_(old, m.u32(0xFFFF0000u)), r);
+      return write_v(x, r, false);
+    }
+    if (name == "v_pack_b32_f16") {
+      // Two halves into one register, src0 low: each a min16float (its half where the register
+      // holds one, else the fptrunc of its bits' f16tof32; op_sel picks a source's high half).
+      if (!vop_sources(x, a, 2)) return false;
+      if (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::CLAMP) || (x.field(Field::OP_SEL) & 8)) return fail(std::string(name) + " with modifiers");
+      const Field f[] = {Field::SRC0, Field::SRC1};
+      Value h[2];
+      for (int k = 0; k < 2; ++k) {
+        const bool hi = (x.field(Field::OP_SEL) >> k) & 1;
+        const auto& map = hi ? halves_hi : halves;
+        if (const auto it = map.find(a[k]); it != map.end()) {
+          h[k] = it->second;
+          continue;
+        }
+        uint32_t c = 0;
+        const bool zero = m.is_constant(a[k]) && constant(a[k], c) && ((hi ? c >> 16 : c) & 0xFFFFu) == 0;  // +0.0
+        const Value fv = zero ? m.f32c(0.0f) : f16_source(x.field(f[k]), x, a[k], hi);
+        if (fv == kNone) return false;
+        h[k] = m.cast(dxil::Cast::FpTrunc, fv, m.f16());
+      }
+      v[x.field(Field::VDST)] = half_pair(h[0], h[1], last_uniform);
       return true;
     }
     if (name == "v_cvt_f32_f16") {
@@ -3325,7 +3892,7 @@ struct Lifter {
       return compare_out(x, name, cmpx, mark(bit, last_uniform));
     }
     dxil::Pred pr;
-    const bool fl = type == "f32";
+    const bool f16 = type == "f16", fl = type == "f32" || f16;
     if (fl) {
       static const std::pair<const char*, dxil::Pred> fp[] = {
           {"lt", dxil::Pred::FOlt},  {"eq", dxil::Pred::FOeq},  {"le", dxil::Pred::FOle},  {"gt", dxil::Pred::FOgt},
@@ -3349,6 +3916,37 @@ struct Lifter {
       return fail(std::string(name));
     }
     Value l = fl ? fmod(x, 0, f32(a[0])) : a[0], r = fl ? fmod(x, 1, f32(a[1])) : a[1];
+    if (f16) {
+      // min16float compares: the sources' halves (VOP3 op_sel, SDWA WORD_1: the high one).
+      const bool sdwa = x.form == rd::Form::Sdwa, vop3 = x.encoding == rd::Encoding::Vop3;
+      if ((vop3 && x.field(Field::ABS)) || (sdwa && (x.field(Field::SRC0_ABS) || x.field(Field::SRC1_ABS)))) return fail(std::string(name) + " with abs");
+      const bool uni = last_uniform;
+      Value h[2];
+      for (int k = 0; k < 2; ++k) {
+        uint32_t field;
+        bool hi = false, neg = false;
+        if (sdwa) {
+          const uint32_t rg = x.field(k == 0 ? Field::VSRC0 : Field::VSRC1);
+          field = x.field(k == 0 ? Field::S0 : Field::S1) ? rg : 256 + rg;
+          const uint32_t sel = x.field(k == 0 ? Field::SRC0_SEL : Field::SRC1_SEL);
+          if (sel < 4) return fail(std::string(name) + " of a byte (SDWA)");
+          hi = sel == 5;
+          neg = x.field(k == 0 ? Field::SRC0_NEG : Field::SRC1_NEG) != 0;
+        } else if (vop3) {
+          field = x.field(k == 0 ? Field::SRC0 : Field::SRC1);
+          hi = (x.field(Field::OP_SEL) >> k) & 1;
+          neg = (x.field(Field::NEG) >> k) & 1;
+        } else {
+          field = k == 0 ? x.field(Field::SRC0) : 256 + x.field(Field::VSRC1);
+        }
+        h[k] = f16_operand(field, x, hi);
+        if (h[k] == kNone) return false;
+        if (neg) h[k] = m.bin(dxil::Bin::Sub, m.const_float(m.f16(), 0x8000u), h[k]);
+      }
+      last_uniform = uni;
+      l = h[0];
+      r = h[1];
+    }
     // A constant first is the back end's swap (VOPC's second operand is a VGPR); LLVM keeps
     // constants on the right, as DXC wrote them.
     if (m.is_constant(peel(l)) && !m.is_constant(peel(r))) {
@@ -3377,6 +3975,7 @@ struct Lifter {
   // the code and reads them with global loads at the code's address, s_getpc_b64; the lab) ----
   std::set<uint32_t> table_starts;  // byte offsets in the code, from each s_getpc_b64 + s_add_u32
   std::unordered_map<Value, std::pair<uint32_t, Value>> table_ptr;  // stand-in -> (code byte, offset)
+  std::unordered_set<Value> wide_hi;  // stand-ins: the high half of a widened byte offset (v_lshlrev_b64)
   std::map<uint32_t, std::pair<Value, dxil::Type>> tables;          // start -> (global, its type)
   bool global(const rd::Instruction& x, std::string_view name) {
     static const std::pair<const char*, uint32_t> kLoads[] = {
@@ -3384,10 +3983,65 @@ struct Lifter {
     const auto it = std::find_if(std::begin(kLoads), std::end(kLoads), [&](const auto& e) { return name == e.first; });
     if (it == std::end(kLoads)) return fail(std::string(name));
     if (x.field(Field::SADDR) != kNull) return fail(std::string(name) + " at a scalar address");
-    const auto pt = table_ptr.find(v[x.field(Field::ADDR)]);
-    if (pt == table_ptr.end()) return fail(std::string(name) + " not of a static const table");
+    uint32_t addr = 0;
+    Value off = kNone;
+    if (!table_of(v[x.field(Field::ADDR)], addr, off)) return fail(std::string(name) + " not of a static const table");
     const int32_t imm = static_cast<int32_t>(x.field(Field::OFFSET) << 20) >> 20;
-    const uint32_t at = pt->second.first + static_cast<uint32_t>(imm);
+    Value out[4];
+    if (!table_read(name, addr + static_cast<uint32_t>(imm), off, it->second, out)) return false;
+    for (uint32_t j = 0; j < it->second; ++j) v[x.field(Field::VDST) + j] = mark(out[j], uniform(v[x.field(Field::ADDR)]));
+    return true;
+  }
+  // `n` dwords of the table holding code byte `at` + the byte offset `off`.
+  // A table's address: a stand-in, or a loop's register holding them (a loop whose tail sets
+  // the address again): the register's offsets (each stand-in is offset ^ 0xC0DE0000), checked
+  // once the walk is done (table_vars_ok: every value the register gets is the same table's).
+  std::vector<std::pair<uint32_t, uint32_t>> table_vars;  // variable -> the table's code byte
+  bool table_of(Value tp, uint32_t& addr, Value& off) {
+    if (const auto it = table_ptr.find(tp); it != table_ptr.end()) {
+      addr = it->second.first;
+      off = it->second.second;
+      return true;
+    }
+    const dxil::ValueInfo& vi = m.value(tp);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Read) return false;
+    const uint32_t var = in.aux;
+    bool found = false;
+    for (const auto& [tv, a] : table_vars) {
+      if (tv == var) addr = a, found = true;
+    }
+    for (size_t k = 0; k < m.inst_count() && !found; ++k) {
+      const dxil::Inst& w = m.inst(static_cast<uint32_t>(k));
+      if (w.op != dxil::Op::Write || w.aux != var) continue;
+      if (const auto it = table_ptr.find(w.ops[0]); it != table_ptr.end()) {
+        addr = it->second.first;
+        table_vars.emplace_back(var, addr);
+        found = true;
+      }
+    }
+    if (found) off = m.xor_(tp, m.u32(0xC0DE0000u));
+    return found;
+  }
+  bool table_vars_ok() {
+    for (const auto& [var, a] : table_vars) {
+      for (size_t k = 0; k < m.inst_count(); ++k) {
+        const dxil::Inst& w = m.inst(static_cast<uint32_t>(k));
+        if (w.op != dxil::Op::Write || w.aux != var) continue;
+        const Value q = w.ops[0];
+        const auto it = table_ptr.find(q);
+        bool ok = it != table_ptr.end() && it->second.first == a;
+        if (!ok && m.value(q).kind == dxil::ValueKind::Inst) {
+          const dxil::Inst& r = m.inst(static_cast<uint32_t>(m.value(q).bits));
+          ok = r.op == dxil::Op::Read && std::any_of(table_vars.begin(), table_vars.end(), [&](const auto& e) { return e.first == r.aux && e.second == a; });
+        }
+        if (!ok) return fail("a loop's table address not always the same table's");
+      }
+    }
+    return true;
+  }
+  bool table_read(std::string_view name, uint32_t at, Value off, uint32_t n, Value* out) {
     // The table holding the address: the last start at or before it; it ends at the next start or
     // at the code's end padding (s_code_end).
     auto ts = table_starts.upper_bound(at);
@@ -3407,14 +4061,13 @@ struct Lifter {
     if (start % 4 || end <= start || end > code.size() * 4) return fail(std::string(name) + " of a table outside the code");
     auto tb = tables.find(start);
     if (tb == tables.end()) {
-      const uint32_t n = (end - start) / 4;
-      const dxil::Type t = m.array(m.i32(), n);
+      const uint32_t words = (end - start) / 4;
+      const dxil::Type t = m.array(m.i32(), words);
       std::vector<Value> elems;
-      for (uint32_t q = 0; q < n; ++q) elems.push_back(m.u32(code[start / 4 + q]));
+      for (uint32_t q = 0; q < words; ++q) elems.push_back(m.u32(code[start / 4 + q]));
       const Value g = m.global("am.table." + std::to_string(tables.size()), t, 0, 4, m.aggregate(t, elems));
       tb = tables.emplace(start, std::make_pair(g, t)).first;
     }
-    const Value off = pt->second.second;
     Value idx;
     uint32_t c = 0;
     const auto sh = shifted.find(off);
@@ -3428,11 +4081,10 @@ struct Lifter {
     }
     const uint32_t base = (at - start) / 4;
     if ((at - start) % 4) return fail(std::string(name) + " at a byte offset not a whole dword");
-    const bool uni = uniform(off);
-    for (uint32_t j = 0; j < it->second; ++j) {
+    for (uint32_t j = 0; j < n; ++j) {
       const Value i2 = base + j ? m.add(idx, m.u32(base + j)) : idx;
       const Value ptr = m.gep(tb->second.second, tb->second.first, {m.u32(0), i2});
-      v[x.field(Field::VDST) + j] = mark(m.load(m.i32(), ptr, 4), uni);
+      out[j] = m.load(m.i32(), ptr, 4);
     }
     return true;
   }
@@ -3477,17 +4129,7 @@ struct Lifter {
       };
       if (off & 0x8000) {
         const uint32_t q[4] = {off & 3, (off >> 2) & 3, (off >> 4) & 3, (off >> 6) & 3};
-        if (q[0] == q[1] && q[1] == q[2] && q[2] == q[3]) {
-          r = m.dx_call(122, "quadReadLaneAt", m.i32(), m.i32(), {m.i32(), m.i32()}, dxil::Attr::None, {vi, m.u32(q[0])});
-        } else if (q[0] == 1 && q[1] == 0 && q[2] == 3 && q[3] == 2) {
-          r = quad_op(0);
-        } else if (q[0] == 2 && q[1] == 3 && q[2] == 0 && q[3] == 1) {
-          r = quad_op(1);
-        } else if (q[0] == 3 && q[1] == 2 && q[2] == 1 && q[3] == 0) {
-          r = quad_op(2);
-        } else {
-          return fail("ds_swizzle_b32 of quad permute " + std::to_string(off & 0xFF));
-        }
+        if (!quad_perm(vi, q, r)) return fail("ds_swizzle_b32 of quad permute " + std::to_string(off & 0xFF));
       } else {
         const uint32_t am = off & 31, om = (off >> 5) & 31, xm = (off >> 10) & 31;
         if (am == 31 && om == 0 && xm >= 1 && xm <= 3) {
@@ -3603,10 +4245,13 @@ struct Lifter {
     const bool so_zero = constant(so, so_c) && so_c == 0;
     const bool format = name.find("_format_") != std::string_view::npos;
     infer(index,
-          format && idxen ? dxil::ResourceKind::TypedBuffer : idxen ? dxil::ResourceKind::StructuredBuffer : dxil::ResourceKind::RawBuffer,
+          format && !offen ? dxil::ResourceKind::TypedBuffer : idxen ? dxil::ResourceKind::StructuredBuffer : dxil::ResourceKind::RawBuffer,
           !name.starts_with("buffer_load"));
-    // 16-bit elements (two to a register): types the lift does not make yet.
-    if (name.find("_d16") != std::string_view::npos) return fail(std::string(name) + " (16-bit elements)");
+    // 16-bit elements (two to a register): typed loads only (below).
+    const bool d16 = name.find("_d16") != std::string_view::npos;
+    if (d16 && !((name.starts_with("buffer_load_format_d16_") || name.starts_with("buffer_store_format_d16_")) && format && !offen)) {
+      return fail(std::string(name) + " (16-bit elements)");
+    }
     const bool store = name.starts_with("buffer_store");
     const uint32_t comps = count_of(name);
     const auto vreg = [&](uint32_t r, Value& out) {
@@ -3629,8 +4274,9 @@ struct Lifter {
       const Value ui = m.undef(ti);
       Value c0 = kNone, c1 = ui, c2 = ui;
       if (kind == static_cast<uint32_t>(dxil::ResourceKind::TypedBuffer)) {
-        if (!idxen || offen || imm != 0 || !so_zero) return fail(std::string(name) + " on a typed buffer at an offset");
-        if (!vreg(vaddr, c0)) return false;
+        if (offen || imm != 0 || !so_zero) return fail(std::string(name) + " on a typed buffer at an offset");
+        c0 = m.u32(0);  // (no index: element 0)
+        if (idxen && !vreg(vaddr, c0)) return false;
       } else if (kind == static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
         // (No index: element 0, as the back end addresses `o[0]`.)
         Value at = kNone;
@@ -3667,25 +4313,50 @@ struct Lifter {
       }
       return true;
     }
-    if (format && idxen && !offen) {
-      // A typed buffer (Buffer, RWBuffer): the element at the index.
+    if (format && !offen) {
+      // A typed buffer (Buffer, RWBuffer): the element at the index (none: element 0, DXC's
+      // constant index folded).
       if (imm != 0 || !so_zero) return fail(std::string(name) + " with an offset into the element");
-      Value at;
-      if (!vreg(vaddr, at)) return false;
+      Value at = m.u32(0);
+      if (idxen && !vreg(vaddr, at)) return false;
       const Value h = use(index, dxil::ResourceKind::TypedBuffer);
       if (h == kNone) return false;
+      // d16: a min16float buffer (learned; the resources are declared ahead).
+      if (d16 || (!is_heap(index) && m.resource(decl[psv_of(index) - info.resources.data()]).comp_type == 8)) {
+        if (is_heap(index)) return fail(std::string(name) + " of a heap buffer (16-bit elements)");
+        const uint32_t k = static_cast<uint32_t>(psv_of(index) - info.resources.data());
+        if (!d16) return fail(std::string(name) + " of a min16float buffer without d16");
+        if (m.resource(decl[k]).comp_type != 8) {
+          if (hints) {
+            (*hints)[{0, kHalfHint + k}] = 'h';
+            retry = true;
+          }
+          return fail("a min16float typed buffer (learned; lifted again)");
+        }
+      }
       if (store) {
         if (comps != 4) return fail(std::string(name) + " (a store of fewer components)");
         std::vector<Value> vals(4);
         for (uint32_t k = 0; k < 4; ++k) {
-          if (!vreg(vdata + k, vals[k])) return false;
-          vals[k] = f32(vals[k]);
+          // 16-bit elements: min16floats, two to a register (low first): bufferStore.f16.
+          if (!vreg(vdata + (d16 ? k / 2 : k), vals[k])) return false;
+          vals[k] = d16 ? half_of(vals[k], k % 2 != 0) : f32(vals[k]);
         }
         m.buffer_store(h, at, vals, 15);
         wrote();
         return true;
       }
-      const Value rr = m.buffer_load(m.f32(), h, at);
+      const Value rr = m.buffer_load(d16 ? m.f16() : m.f32(), h, at);
+      if (d16) {
+        // min16float elements (bufferLoad.f16), two halves to a register, low first.
+        const uint32_t n = name.ends_with("_xyzw") ? 4 : name.ends_with("_xyz") ? 3 : name.ends_with("_xy") ? 2 : 1;
+        for (uint32_t k = 0; k < n; k += 2) {
+          const Value lo = m.extract(rr, k);
+          const Value hi = k + 1 < n ? m.extract(rr, k + 1) : kNone;
+          v[vdata + k / 2] = half_pair(lo, hi, uniform(at));
+        }
+        return true;
+      }
       for (uint32_t k = 0; k < comps; ++k) v[vdata + k] = mark(i32(m.extract(rr, k)), uniform(at));
       return true;
     }
@@ -3898,21 +4569,63 @@ struct Lifter {
     return fail("a comparison sampler (learned; lifted again)");
   }
 
+  // InterlockedAdd / And / Or / Xor / Min / Max / Exchange / CompareExchange on an RWTexture:
+  // atomicBinOp (78) / atomicCompareExchange (79) at the texel's coordinates (as the buffer
+  // atomics); GLC returns the value before.
+  bool image_atomic(const rd::Instruction& x, std::string_view name) {
+    const std::string nm(name);
+    const std::string_view op = name.substr(std::string_view("image_atomic_").size());
+    static const std::pair<const char*, uint32_t> kOps[] = {{"add", 0}, {"and", 1}, {"or", 2},   {"xor", 3},  {"smin", 4},
+                                                             {"smax", 5}, {"umin", 6}, {"umax", 7}, {"swap", 8}, {"cmpswap", 99}};
+    const auto it = std::find_if(std::begin(kOps), std::end(kOps), [&](const auto& e) { return op == e.first; });
+    if (it == std::end(kOps)) return fail(nm + " (MIMG)");
+    if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128) || x.field(Field::A16) || x.field(Field::D16)) return fail(nm + " with tfe, lwe, r128, a16 or d16");
+    const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
+    if (dim >= 6 || dim == 3) return fail(nm + " of a cube or multisampled texture");
+    if (dmask != (it->second == 99 ? 3u : 1u)) return fail(nm + " of dmask " + std::to_string(dmask));
+    static const uint32_t kCoords[] = {1, 2, 3, 3, 2, 3};
+    static const dxil::ResourceKind kKinds[] = {dxil::ResourceKind::Texture1D, dxil::ResourceKind::Texture2D, dxil::ResourceKind::Texture3D,
+                                                dxil::ResourceKind::TextureCube, dxil::ResourceKind::Texture1DArray, dxil::ResourceKind::Texture2DArray};
+    const bool nsa = x.has_field(Field::NSA) && x.field(Field::NSA) != 0;
+    static const Field kNsa[] = {Field::VADDRA, Field::VADDRB};
+    const dxil::Type ti = m.i32();
+    Value c[3] = {m.undef(ti), m.undef(ti), m.undef(ti)};
+    for (uint32_t j = 0; j < kCoords[dim]; ++j) {
+      const uint32_t r = nsa && j > 0 ? x.field(kNsa[j - 1]) : x.field(Field::VADDR) + j;
+      c[j] = v[r];
+      if (c[j] == kNone) return fail("v" + std::to_string(r) + " read before written");
+    }
+    uint32_t index = 0;
+    if (!descriptor(x.field(Field::SRSRC) * 4, 8, index)) return false;
+    infer(index, kKinds[dim], true);
+    const Value h = use(index, kKinds[dim]);
+    if (h == kNone) return false;
+    const Value val = v[vd], cmp = it->second == 99 ? v[vd + 1] : kNone;
+    if (val == kNone || (it->second == 99 && cmp == kNone)) return fail(nm + " of a register read before written");
+    const Value r = it->second == 99
+                        ? m.dx_call(79, "atomicCompareExchange", ti, ti, {m.handle_type(), ti, ti, ti, ti, ti}, dxil::Attr::None, {h, c[0], c[1], c[2], cmp, val})
+                        : m.dx_call(78, "atomicBinOp", ti, ti, {m.handle_type(), ti, ti, ti, ti, ti}, dxil::Attr::None, {h, m.u32(it->second), c[0], c[1], c[2], val});
+    wrote();
+    if (x.field(Field::GLC)) v[vd] = mark(r, false);
+    return true;
+  }
+
   bool mimg(const rd::Instruction& x, std::string_view name) {
     const std::string nm(name);
     if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128)) return fail(nm + " (tfe, lwe or r128)");
     const bool a16 = x.field(Field::A16) != 0;
     if (x.field(Field::D16)) return fail(nm + " with 16-bit data (not lifted yet)");
-    if (a16 && name != "image_load" && name != "image_load_mip") return fail(nm + " with 16-bit addresses (not lifted yet)");
+    if (a16 && name != "image_load" && name != "image_load_mip" && name != "image_store") return fail(nm + " with 16-bit addresses (not lifted yet)");
+    if (name.starts_with("image_atomic_")) return image_atomic(x, name);
     enum class K { Load, LoadMip, Store, Sample, SampleLz, SampleL, GatherLz, SampleCLz } k;
     if (name == "image_load") k = K::Load;
     else if (name == "image_load_mip") k = K::LoadMip;
     else if (name == "image_store") k = K::Store;
     else if (name == "image_sample") k = K::Sample;  // implicit LOD (compute: SM 6.6's quad derivatives)
-    else if (name == "image_sample_lz") k = K::SampleLz;
-    else if (name == "image_sample_l") k = K::SampleL;
-    else if (name == "image_gather4_lz") k = K::GatherLz;
-    else if (name == "image_sample_c_lz") k = K::SampleCLz;  // SampleCmpLevelZero: the compare value first
+    else if (name == "image_sample_lz" || name == "image_sample_lz_o") k = K::SampleLz;
+    else if (name == "image_sample_l" || name == "image_sample_l_o") k = K::SampleL;
+    else if (name == "image_gather4_lz" || name == "image_gather4_lz_o") k = K::GatherLz;
+    else if (name == "image_sample_c_lz" || name == "image_sample_c_lz_o") k = K::SampleCLz;  // SampleCmpLevelZero: the compare value first
     else return fail(nm + " (MIMG)");
     const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
     // dim: 1D, 2D, 3D, cube, 1D array, 2D array, 2D MSAA, 2D MSAA array.
@@ -3946,7 +4659,9 @@ struct Lifter {
       return true;
     };
     const bool sampled = k == K::Sample || k == K::SampleLz || k == K::SampleL || k == K::GatherLz || k == K::SampleCLz;
-    const uint32_t first = k == K::SampleCLz ? 1 : 0;  // the address registers before the coordinates
+    // The address registers before the coordinates: the offsets (_o), the compare value.
+    const bool offs = name.ends_with("_o");
+    const uint32_t first = (k == K::SampleCLz ? 1 : 0) + (offs ? 1 : 0);
     // (Loads and stores address texels: unnormalized, as they always are.)
     if (sampled && x.field(Field::UNORM)) return fail(nm + " with unnormalized coordinates");
     const uint32_t nc = kCoords[dim];
@@ -3956,7 +4671,17 @@ struct Lifter {
     }
     Value lod = kNone, compare = kNone;
     if ((k == K::LoadMip || k == K::SampleL) && !addr(first + nc, lod)) return false;
-    if (k == K::SampleCLz && !addr(0, compare)) return false;
+    if (k == K::SampleCLz && !addr(offs ? 1 : 0, compare)) return false;
+    // _o: the texel offsets, 6-bit signed fields at bits 0, 8, 16 of a constant (HLSL's
+    // immediate offsets).
+    int32_t texel_off[3] = {0, 0, 0};
+    if (offs) {
+      Value o;
+      uint32_t c = 0;
+      if (!addr(0, o)) return false;
+      if (!constant(o, c)) return fail(nm + " with offsets not constants (not lifted yet)");
+      for (uint32_t j = 0; j < 3; ++j) texel_off[j] = static_cast<int32_t>(((c >> (8 * j)) & 63u) << 26) >> 26;
+    }
     bool all_uniform = true;
     for (const Value c : co) all_uniform = all_uniform && uniform(c);
     if (lod != kNone) all_uniform = all_uniform && uniform(lod);
@@ -4016,7 +4741,7 @@ struct Lifter {
       if (sh == kNone) return false;
       // Offsets: 0 for the texture's dimensions, undef past them.
       const uint32_t dims = dim == 3 ? 0 : dim == 0 || dim == 4 ? 1 : dim == 2 ? 3 : 2;
-      const auto off = [&](uint32_t j) { return j < dims ? m.u32(0) : ui; };
+      const auto off = [&](uint32_t j) { return j < dims ? m.u32(static_cast<uint32_t>(texel_off[j])) : ui; };
       if (k == K::GatherLz) {
         if (dmask != 1 && dmask != 2 && dmask != 4 && dmask != 8) return fail(nm + " of dmask " + std::to_string(dmask));
         const uint32_t channel = dmask == 1 ? 0 : dmask == 2 ? 1 : dmask == 4 ? 2 : 3;
@@ -4093,7 +4818,7 @@ struct Lifter {
       } else if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
         Value bit;
         if (!mask(kVcc, bit)) return false;
-        if (!uniform(bit)) return fail(std::string(name) + " backwards on a VCC that differs between lanes");
+        if (!uniform(bit)) bit = any_true(bit);
         c = name == "s_cbranch_vccnz" ? bit : b_not(bit);
       } else if (name != "s_branch") {
         return fail(std::string(name) + " backwards (a loop on EXEC: not lifted yet)");
@@ -4165,7 +4890,9 @@ struct Lifter {
       // Whether any lane's VCC bit is set: the lane's own bit where it is the same in every lane.
       Value bit;
       if (!mask(kVcc, bit)) return false;
-      if (!uniform(bit)) return fail(std::string(name) + " on a VCC that differs between lanes");
+      // Not known the same in every lane: whether any running lane's is set (WaveActiveAnyTrue,
+      // 113; where the back end knew it uniform, the lane's own bit is the same).
+      if (!uniform(bit)) bit = any_true(bit);
       c = name == "s_cbranch_vccnz" ? bit : b_not(bit);
     } else {
       return fail(std::string(name));
@@ -4532,6 +5259,7 @@ struct Lifter {
       const std::string_view name = x.info->name;
       const size_t here = i;
       pos = here;
+      last_here = here;
       i += x.dwords;
       if (!reachable) continue;  // after an unconditional branch: no path here
       if (name == "s_endpgm") {
@@ -4567,7 +5295,7 @@ struct Lifter {
             m.at(ret_block);
             m.ret();
           }
-          return true;
+          return table_vars_ok();
         }
         continue;
       }
@@ -4884,7 +5612,7 @@ bool sopp_branch(uint32_t w, int64_t at, int64_t& target, bool& uncond) {
   uncond = op == 2;
   return true;
 }
-bool relayout_once(std::vector<uint32_t>& code) {
+bool relayout_once(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
   std::vector<size_t> starts;
   std::vector<uint32_t> len;
   for (size_t i = 0; i < code.size();) {
@@ -4978,6 +5706,117 @@ bool relayout_once(std::vector<uint32_t>& code) {
         out[static_cast<size_t>(nlit)] = static_cast<uint32_t>(static_cast<int64_t>(code[lit]) - delta);
       }
     }
+    {
+      std::vector<int64_t> o(out.size(), -1);
+      for (size_t q = 0; q < code.size(); ++q) {
+        const int64_t nq = map(static_cast<int64_t>(q));
+        if (nq >= 0 && static_cast<size_t>(nq) < o.size() && o[static_cast<size_t>(nq)] < 0) o[static_cast<size_t>(nq)] = origin[q];
+      }
+      origin = std::move(o);
+    }
+    code = std::move(out);
+    return true;
+  }
+  return false;
+}
+// A block the back end placed after the program's end (an s_endpgm): entered by one branch P
+// from the body, every way out of it a branch to one join M after P in the body. The walk goes
+// forward only, so the block goes back in front of M (`s_branch` over it where the code before M
+// falls through), as LLVM's code had it before block placement. Every branch's offset follows,
+// and each s_getpc_b64 + s_add_u32 pair's literal is computed again (code and data after the
+// block may move by the one dword).
+bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  std::vector<size_t> starts;
+  std::vector<uint32_t> len;
+  for (size_t i = 0; i < code.size();) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+    starts.push_back(i);
+    len.push_back(x.dwords);
+    i += x.dwords;
+  }
+  constexpr uint32_t kEndpgm = 0xBF810000u;
+  size_t first_end = 0;
+  for (size_t k = 0; k < starts.size() && !first_end; ++k) {
+    if (code[starts[k]] == kEndpgm) first_end = starts[k];
+  }
+  if (!first_end) return false;
+  std::vector<std::pair<size_t, int64_t>> branches;
+  for (size_t k = 0; k < starts.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t, u)) branches.push_back({starts[k], t});
+  }
+  const auto is_start = [&](int64_t q) { return q >= 0 && std::binary_search(starts.begin(), starts.end(), static_cast<size_t>(q)); };
+  for (const auto& [P, T] : branches) {
+    if (P >= first_end || T <= static_cast<int64_t>(first_end) || !is_start(T)) continue;
+    // U: the first unconditional branch at or after T (the block's end); no s_endpgm before it.
+    size_t U = 0;
+    bool ok = true;
+    for (size_t k = 0; k < starts.size() && ok && !U; ++k) {
+      if (static_cast<int64_t>(starts[k]) < T) continue;
+      if (code[starts[k]] == kEndpgm) ok = false;
+      int64_t t;
+      bool u;
+      if (len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t, u) && u) U = starts[k];
+    }
+    if (!ok || !U) continue;
+    int64_t M = -1;
+    for (const auto& [q, t] : branches) {
+      const bool from_in = static_cast<int64_t>(q) >= T && q <= U, to_in = t >= T && t <= static_cast<int64_t>(U);
+      if (!from_in && to_in && (q != P || t != T)) ok = false;  // entered only by P, at T
+      if (from_in && !to_in) {
+        if (M < 0) M = t;
+        else if (M != t) ok = false;  // one join
+      }
+    }
+    if (!ok || M <= static_cast<int64_t>(P) || M > static_cast<int64_t>(first_end) || !is_start(M)) continue;
+    // Whether the code before M falls through into it (then an s_branch over the block).
+    size_t before = 0;
+    for (size_t k = 0; k < starts.size() && static_cast<int64_t>(starts[k]) < M; ++k) before = k;
+    int64_t tt;
+    bool uu = false;
+    const bool falls = !(code[starts[before]] == kEndpgm || (len[before] == 1 && sopp_branch(code[starts[before]], static_cast<int64_t>(starts[before]), tt, uu) && uu));
+    const size_t ins = falls ? 1 : 0, blen = U + 1 - static_cast<size_t>(T);
+    // New order: [0, M) | s_branch | [T, U] | [M, T) | (U, end).
+    const auto map = [&](int64_t q) -> int64_t {
+      if (q < M) return q;
+      if (q >= T && q <= static_cast<int64_t>(U)) return M + static_cast<int64_t>(ins) + (q - T);
+      if (q < T) return q + static_cast<int64_t>(ins + blen);
+      return q + static_cast<int64_t>(ins);
+    };
+    std::vector<uint32_t> out(code.begin(), code.begin() + M);
+    if (falls) out.push_back(0xBF820000u | static_cast<uint32_t>(blen));  // s_branch over the block
+    out.insert(out.end(), code.begin() + T, code.begin() + static_cast<int64_t>(U) + 1);
+    out.insert(out.end(), code.begin() + M, code.begin() + T);
+    out.insert(out.end(), code.begin() + static_cast<int64_t>(U) + 1, code.end());
+    for (size_t k = 0; k < starts.size(); ++k) {
+      const size_t q = starts[k];
+      const int64_t nq = map(static_cast<int64_t>(q));
+      int64_t t;
+      bool u;
+      if (len[k] == 1 && sopp_branch(code[q], static_cast<int64_t>(q), t, u)) {
+        const int64_t d = map(t) - (nq + 1);
+        if (d < INT16_MIN || d > INT16_MAX) return false;
+        out[static_cast<size_t>(nq)] = (code[q] & 0xFFFF0000u) | (static_cast<uint32_t>(d) & 0xFFFFu);
+      }
+      if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < starts.size() && len[k + 1] == 2) {
+        // s_getpc_b64 then s_add_u32 sN, sN, literal: the address the pair made, where it is now.
+        const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
+        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+        if (target % 4 != 0) return false;
+        const int64_t nlit = map(static_cast<int64_t>(starts[k + 1])) + 1;
+        out[static_cast<size_t>(nlit)] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+      }
+    }
+    {
+      std::vector<int64_t> o(out.size(), -1);
+      for (size_t q = 0; q < code.size(); ++q) {
+        const int64_t nq = map(static_cast<int64_t>(q));
+        if (nq >= 0 && static_cast<size_t>(nq) < o.size() && o[static_cast<size_t>(nq)] < 0) o[static_cast<size_t>(nq)] = origin[q];
+      }
+      origin = std::move(o);
+    }
     code = std::move(out);
     return true;
   }
@@ -4988,7 +5827,10 @@ bool relayout_once(std::vector<uint32_t>& code) {
 bool lift(const NativeProgram& program, std::span<const uint32_t> original, const LiftInfo& info, LiftForm form, dxil::Module& m,
           std::string& error, std::vector<LiftSampler>* samplers) {
   std::vector<uint32_t> relaid(original.begin(), original.end());
-  for (int n = 0; n < 64 && relayout_once(relaid); ++n) {
+  // Each dword's place in the original code (the program's descriptor loads are listed by it).
+  std::vector<int64_t> origin(relaid.size());
+  for (size_t q = 0; q < origin.size(); ++q) origin[q] = static_cast<int64_t>(q);
+  for (int n = 0; n < 64 && (relayout_once(relaid, origin) || relayout_tail(relaid, origin)); ++n) {
   }
   const std::span<const uint32_t> code(relaid);
   // Lifted again while a loop header's guess was wrong (each attempt learns at least one more).
@@ -4999,6 +5841,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
     m.set_dxc_layout();
     Lifter l(program, code, info, form, m, error);
     l.hints = &hints;
+    l.origin = &origin;
     if (l.run() && !l.retry) {
       // A descriptor's dwords used as data other than GetDimensions' fields: not lifted.
       if (!l.stand_ins.empty()) {
@@ -5013,7 +5856,11 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
       if (samplers) *samplers = l.samplers;
       return true;
     }
-    if (!l.retry) return false;
+    if (!l.retry) {
+      // Where the walk was, if the refusal does not say.
+      if (!error.starts_with("dword ") && error.find("dword") == std::string::npos) error = "dword " + std::to_string(l.last_here) + ": " + error;
+      return false;
+    }
   }
 }
 

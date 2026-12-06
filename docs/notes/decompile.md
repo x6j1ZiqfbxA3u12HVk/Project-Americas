@@ -594,6 +594,94 @@ index into a table, 112) are next.
 
 **1275 lift, 209 identical** (compute, 2026-12-06; none lost against 208 of 1187).
 
+**Halves, bytes and division forms** (2026-12-06, same day):
+* `buffer_load_format_d16_*` / `buffer_store_format_d16_*` on a typed buffer: min16float elements,
+  DXC's fptrunc of each loaded f32 (lab: `bufferLoad.f16` gives the same code) and fpext of each
+  stored half; two halves to a register, low first.
+* `v_pack_b32_f16` (two halves into a register), `v_pk_add_f16` / `v_pk_mul_f16` /
+  `v_pk_fma_f16` (min16float2 arithmetic: op_sel picks the low result's source halves,
+  op_sel_hi the high's; neg_lo / neg_hi).
+* `v_lshrrev_b16` / `v_lshlrev_b16`: a shift of the low half that keeps the destination's high half
+  (GFX10; lobomfz--victory-xmem `write_half` does the same). On f32tof16's bits (R11G11B10
+  packing: `f32tof16(x) >> 5`) it is the plain 32-bit shift.
+* The back end converts a y it knows is below 256 with `v_cvt_f32_ubyte0` (a mask, a shift by 24,
+  umin / umax or a select of such): that is HLSL's float(y) of y itself. It writes -y as
+  `~(y - 1)` where y is w + 1, and q * y as `v_mul_u32_u24` for such a y; the division steps take
+  SDWA forms that read the step's register whole.
+* Image addresses not in sequence (NSA) are read one field each when looking for a division's
+  steps (it read a stale register next to the first address).
+* d16 typed accesses mean min16float elements: `RWBuffer<min16float4>` gives DXIL component type
+  F16 and `bufferStore.f16` / `bufferLoad.f16` (lab: identical; an f32 buffer stored from halves
+  compiles to the non-d16 store). Resources are declared ahead, so a d16 access learns "F16"
+  (kHalfHint) and the program is lifted again.
+* `static const` tables read with scalar loads at a uniform index: `s_lshl_b64` of the index's
+  sign extension, `s_add_u32` / `s_addc_u32` with the code address, `s_load_dword[xN]`; and in
+  VGPRs (`v_lshlrev_b64`, VOP2 or VOP3 adds, `v_readfirstlane` into `s_load`). A loop whose tail
+  sets the table address again reads it from the loop's register: the offsets' phi (each value
+  the register gets is checked to be the same table's).
+* Signed division by a constant (LLVM BuildSDIV): `mulhs(x, M)` (+ x), `ashr s`, plus the sign
+  bit (of the quotient before or after the shift): sdiv x, d, d found by recomputing the magic.
+* `s_flbit_i32_b32` is FirstbitHi (33); `sin` / `cos` of -x: the back end folds the sign into
+  -1/2pi.
+* `s_cbranch_vccnz` / `vccz` on a VCC the lifter cannot show uniform: WaveActiveAnyTrue of the
+  bit (whether any running lane's is set; where the back end knew it uniform, the same).
+  A VCC set to 0 or every lane (`s_mov_b32 vcc_lo, 0`) is a constant mask.
+* `v_cvt_pk_u8_f32` is `__XB_PackF32ToU8(f, byte, u)` (GDK intrinsics page; lab: identical code):
+  console form `xbox.PackF32ToU8` (61); PC form round to even, clamp to a byte, insert.
+* A typed access with no index register is element 0 (`o[0] = ...`).
+* Refusals that do not say where now carry the dword of the last instruction the walk met.
+* A value set on some paths into a forward join and not on the others (a descriptor or nothing
+  there): a phi with undef from those (LLVM's form of a variable set only in an if).
+* `v_perm_b32` with a constant selector moving whole bytes: shifts, masks and ors grouped per
+  source and shift (`(a << 8) | (b & 0xff)`, DXC's form of the byte packing).
+* Typed atomics with no index register act on element 0; `image_store` with 16-bit constant
+  addresses (a16); structured-buffer `s_buffer_load` spanning elements at a constant offset.
+
+### Tail blocks, quads, halves and offsets (1793 lift; 237 identical of the 1738 round-tripped)
+
+* **Blocks after the end.** LLVM's block placement puts a cold block (a switch case, an else)
+  after the program's `s_endpgm`: one branch P in the body goes to it, and every way out of it
+  is a branch to one join M after P. `relayout_tail()` moves it back in front of M (an
+  `s_branch` over it where the code before M falls through), rewriting every branch and each
+  `s_getpc_b64` + `s_add_u32` literal from a position map (the code and data after it may move
+  by the dword). The forward-only walk then sees an ordinary if/else. 10 of the first 12 such
+  programs lift.
+* **DPP quad permutes.** `v_mov_b32` with a `quad_perm` control (all rows and banks) is HLSL's
+  quad read: QuadReadLaneAt where all four lanes read one, QuadReadAcrossX / Y / Diagonal for
+  the swaps (the GDK has no DPP intrinsic, so these come from HLSL; the round trip gives the same
+  DPP moves back). `ds_swizzle_b32`'s quad mode shares the helper.
+* **Scalar f16.** `v_add / sub / subrev / mul / max / min / fma / fmac / rcp_f16`,
+  `v_exp / log / sqrt / rsq / fract_f16` and `v_cmp_*_f16` work on min16float halves (VOP3 op_sel
+  or SDWA WORD_1 the high half; f16 inline constants and literals as half constants). The result
+  goes into the low half with the high half kept (GFX10), or zero-padded (SDWA DWORD), or into the
+  high half with the low half kept (SDWA WORD_1, UNUSED_PRESERVE). Packed `v_pk_max / min_f16`
+  join add / mul / fma, and packed ops take f16 constants.
+* **Offsets.** `image_gather4_lz_o`, `image_sample_lz_o`, `_l_o`, `_c_lz_o`: the first address
+  register a constant of three 6-bit signed texel offsets (bits 0, 8, 16), HLSL's immediate
+  offsets.
+* `v_swap_b32` (the back end's register shuffle), `v_ffbh_u32` / `_i32` (FirstbitHi / SHi),
+  `s_bfm_b32` / `v_bfm_b32` (`((1 << w) - 1) << o`).
+* **WaveActiveCountBits.** `s_bcnt1_i32_b32 / _b64` of a lane mask (a compare's: v_cmp writes 0
+  for lanes not running, so it is the ballot; of EXEC: the running lanes) is
+  `waveAllOp` 135 (WaveAllBitCount) of the lane's bit.
+* **Atomic optimizer, value in a VGPR.** The head may multiply the count by v with
+  `v_mul_u32_u24` / `v_mul_lo_u32`, and the tail be one `v_mad_u32_u24 prefix, v, base`: the lane's
+  own result (the count is 1 per thread, so the atomic's value is `1 * v`).
+* **Texture atomics.** `image_atomic_<op>` (add, and, or, xor, s/umin, s/umax, swap, cmpswap) on
+  an RWTexture: atomicBinOp / atomicCompareExchange at the texel's coordinates.
+* **Offsets after a relayout.** The program's descriptor-load list is keyed by code offset; a
+  relayout moves code, so the lifter keeps each dword's original offset (`origin`) and looks the
+  list up by it (a moved heap load had found another load's record: "from the other heap than its
+  class", "listed as from a table").
+
+Seen, not done yet: the game's half dot products stay packed (`v_pk_mul_f16`, `v_pk_fma_f16`,
+then the two halves added) where ours come back as scalar f16 (the DXIL was probably a half
+`dot`); `image_gather4_l` (a gather at an explicit LOD in compute: where its LOD comes from is
+to find out); a sampler chosen by a uniform branch between two static samplers, the sample
+merged after it by the back end (49: the sample has to go back into both paths); the game
+spilling to scratch where the round trip does not; a udiv and urem of the same operands expanded
+twice where the game shares one expansion.
+
 ## The census (25,889 containers, the GDK's dump)
 
 Programs by hardware stage (all 26,084 programs, `summary.tsv`), and those with no branch and no
