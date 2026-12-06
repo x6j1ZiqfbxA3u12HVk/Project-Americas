@@ -484,6 +484,28 @@ struct Lifter {
       }
       return mark(m.read(var), all_uniform);
     };
+    // The same arithmetic of the same operands on every path (the back end copied DXC's one
+    // instruction into each, e.g. a row's `shl x, 4` before a constant buffer load): made again
+    // here (its operands, used on every path, are from before the paths split).
+    const auto remade = [&](auto get) -> Value {
+      const Value f = get(in[0].st);
+      if (f == kNone) return kNone;
+      const dxil::ValueInfo& vi = m.value(f);
+      if (vi.kind != dxil::ValueKind::Inst) return kNone;
+      const dxil::Inst first = m.inst(static_cast<uint32_t>(vi.bits));
+      if (first.op != dxil::Op::Bin) return kNone;
+      bool all_uniform = !divergent;
+      for (const Edge& e : in) {
+        const Value x = get(e.st);
+        if (x == kNone || m.value(x).kind != dxil::ValueKind::Inst) return kNone;
+        const dxil::Inst& o = m.inst(static_cast<uint32_t>(m.value(x).bits));
+        if (o.op != first.op || o.code != first.code || o.aux != first.aux || o.ops != first.ops) return kNone;
+        all_uniform = all_uniform && uniform(x);
+      }
+      const Value r = m.bin(static_cast<dxil::Bin>(first.code), first.ops[0], first.ops[1], first.aux);
+      if (const auto it = shifted.find(f); it != shifted.end()) shifted[r] = it->second;
+      return mark(r, all_uniform);
+    };
     for (size_t r = 0; r < v.size(); ++r) {
       bool same = true, imm = true;
       for (const Edge& e : in) {
@@ -492,7 +514,9 @@ struct Lifter {
       }
       out.v_imm[r] = imm;
       if (same) continue;
-      out.v[r] = phi(m.i32(), [&](const State& st) { return st.v[r]; });
+      const auto get = [&](const State& st) { return st.v[r]; };
+      const Value again = remade(get);
+      out.v[r] = again != kNone ? again : phi(m.i32(), get);
     }
     for (size_t r = 0; r < s.size(); ++r) {
       const S& first = in[0].st.s[r];
@@ -505,7 +529,9 @@ struct Lifter {
       }
       if (same) continue;
       if (values) {
-        out.s[r] = {SKind::Value, phi(m.i32(), [&](const State& st) { return st.s[r].v; })};
+        const auto get = [&](const State& st) { return st.s[r].v; };
+        const Value again = remade(get);
+        out.s[r] = {SKind::Value, again != kNone ? again : phi(m.i32(), get)};
       } else if (masks) {
         // Paths from inside a region against its skip edge: what each is there, by the condition.
         Value merged = kNone;
@@ -910,6 +936,379 @@ struct Lifter {
     return m.add(x, y);
   }
 
+  // A structured buffer's byte offset (element * stride + c, as the console compiler makes it
+  // from DXC's rawBufferLoad(element, c)) read back as the element and the byte in it: a constant
+  // peeled off (an add; an or below the stride's lowest set bit, where the bits do not meet),
+  // then the element from a shift or a multiply by the stride. Otherwise the code chose a place
+  // inside an element (an array in the struct, sb[k].a[i]): the offset is what it added to the
+  // constant's place in its element. `off` kNone: `imm` alone. `in_element`: the offset's
+  // constant part; `dynamic`: it has a register part too.
+  bool element_of(Value off, uint32_t imm, uint32_t stride, Value& element, Value& offset, uint32_t& in_element, bool& dynamic) {
+    dynamic = false;
+    uint32_t total = imm, c = 0;
+    Value base = off, a, b;
+    if (base != kNone && constant(base, c)) total += c, base = kNone;
+    if (base != kNone) {
+      if (bin_of(base, dxil::Bin::Add, a, b) && constant(b, c)) base = a, total += c;
+      else if (bin_of(base, dxil::Bin::Add, a, b) && constant(a, c)) base = b, total += c;
+      else if (bin_of(base, dxil::Bin::Or, a, b) && constant(b, c) && c < (stride & (0u - stride))) base = a, total += c;
+      const auto it = shifted.find(base);
+      if (it != shifted.end() && it->second.second < 32 && (1u << it->second.second) == stride) element = it->second.first;
+      else if (bin_of(base, dxil::Bin::Mul, a, b) && constant(b, c) && c == stride) element = a;
+      else if (bin_of(base, dxil::Bin::Mul, a, b) && constant(a, c) && c == stride) element = b;
+      else {
+        element = m.u32(total / stride);
+        in_element = total % stride;
+        offset = in_element ? m.add(base, m.u32(in_element)) : base;
+        dynamic = true;
+        return true;
+      }
+    }
+    const uint32_t first = total / stride;
+    in_element = total % stride;
+    offset = m.u32(in_element);
+    element = base == kNone ? m.u32(first) : first ? m.add(element, m.u32(first)) : element;
+    return true;
+  }
+
+  // ---- sine and cosine: the console compiler's range reduction read back ----
+  // sin(x) and cos(x) become v_sin_f32 / v_cos_f32 of x in turns, reduced: t = x * (1 / 2pi),
+  // r = t - trunc(t) (an fma of x, a mad, or a subtraction of t). DXC's constant factor is folded
+  // into t's multiply (sin(x * pi / 180): x * 1/360; sin(x * 2pi): x, no multiply at all).
+  Value peel(Value x) const {
+    Value f;
+    while (cast_of(x, dxil::Cast::Bitcast, f)) x = f;
+    return x;
+  }
+  bool fconst(Value x, uint32_t& bits) const {
+    x = peel(x);
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind == dxil::ValueKind::Float && m.type_of(x) == m.f32()) {
+      bits = static_cast<uint32_t>(vi.bits);
+      return true;
+    }
+    return constant(x, bits);
+  }
+  bool dx_args(Value x, uint32_t opcode, std::vector<Value>& args) const {
+    const dxil::ValueInfo& vi = m.value(peel(x));
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    uint32_t c = 0;
+    if (in.op != dxil::Op::Call || in.ops.size() < 2 || !constant(in.ops[1], c) || c != opcode) return false;
+    args.assign(in.ops.begin() + 2, in.ops.end());
+    return true;
+  }
+  // The angle `r` (in turns, reduced) is of.
+  bool turns(Value r, Value& angle) {
+    constexpr uint32_t kInv2Pi = 0x3e22f983u, kOne = 0x3f800000u;
+    const auto mul_of = [&](Value v, Value& x, uint32_t& k) {
+      Value a, b;
+      if (!bin_of(peel(v), dxil::Bin::Mul, a, b)) return false;
+      if (fconst(b, k)) x = peel(a);
+      else if (fconst(a, k)) x = peel(b);
+      else return false;
+      return true;
+    };
+    const auto neg_of = [&](Value v, Value& out) {
+      Value a, b;
+      uint32_t z = 0;
+      if (!bin_of(peel(v), dxil::Bin::Sub, a, b) || !fconst(a, z) || z != 0x80000000u) return false;
+      out = b;
+      return true;
+    };
+    const auto trunc_of = [&](Value v, Value& out) {  // Round_z
+      std::vector<Value> g;
+      if (!dx_args(v, 29, g) || g.size() != 1) return false;
+      out = peel(g[0]);
+      return true;
+    };
+    r = peel(r);
+    Value x = kNone, t, n, tx, l, rr;
+    uint32_t k = 0, k2 = 0;
+    std::vector<Value> args;
+    if (dx_args(r, 46, args) && args.size() == 3) {  // fma(x, k, -trunc(x * k))
+      if (!neg_of(args[2], n) || !trunc_of(n, t)) return false;
+      if (fconst(args[1], k)) x = peel(args[0]);
+      else if (fconst(args[0], k)) x = peel(args[1]);
+      else return false;
+      if (!mul_of(t, tx, k2) || k2 != k || !same(tx, x)) return false;
+    } else if (bin_of(r, dxil::Bin::Add, l, rr)) {  // mad: x * k + -trunc(x * k)
+      if (!neg_of(rr, n) || !trunc_of(n, t) || !mul_of(l, x, k)) return false;
+      if (!mul_of(t, tx, k2) || k2 != k || !same(tx, x)) return false;
+    } else if (bin_of(r, dxil::Bin::Sub, l, rr)) {  // t - trunc(t)
+      if (!trunc_of(rr, t) || !same(t, peel(l))) return false;
+      if (!mul_of(t, x, k)) x = t, k = kOne;
+    } else {
+      return false;
+    }
+    if (m.type_of(x) != m.f32()) x = f32(x);
+    if (k == kInv2Pi) {
+      angle = x;
+      return true;
+    }
+    // DXC's factor: a float whose product with 1 / 2pi rounds to k (any such one compiles the same).
+    float inv, kf;
+    std::memcpy(&inv, &kInv2Pi, 4);
+    std::memcpy(&kf, &k, 4);
+    const float guess = static_cast<float>(static_cast<double>(kf) / static_cast<double>(inv));
+    uint32_t gb;
+    std::memcpy(&gb, &guess, 4);
+    for (uint32_t d = 0; d < 64; ++d) {
+      const uint32_t cb = gb + ((d & 1) ? (d + 1) / 2 : 0u - d / 2);
+      float c;
+      std::memcpy(&c, &cb, 4);
+      const volatile float product = c * inv;
+      if (product == kf) {
+        angle = m.bin(dxil::Bin::Mul, x, m.const_float(m.f32(), cb), dxil::kFastMath);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ---- integer division: LLVM's expansion read back as the udiv / urem DXC wrote ----
+  // The console compiler expands a 32-bit udiv or urem (LLVM's AMDGPUTargetLowering::LowerUDIVREM,
+  // after Rodeheffer's "Software Integer Division"): z = cvt_u32(rcp_iflag(cvt_f32(y)) *
+  // 0x4f7ffffe); z += mulhi(z, -y * z); q = mulhi(x, z); r = x - q * y; then twice: where
+  // r >= y, q + 1 and r - y. Each step's value is a stand-in tagged with what it is (dead once
+  // the last select gives the udiv or urem); a step used by anything else stops the lift.
+  enum class Div : uint8_t { Rcp, Scaled, Z0, NegYZ, Hi, Z, Q0, QY, R0, Q0p1, R0mY, C1, Q1, R1, Q1p1, R1mY, C2 };
+  struct DivTag {
+    Div step;
+    Value x, y;  // x is kNone in the steps of 1 / y
+    bool pol;    // a compare: true if its bit is r >= y, false if r < y
+  };
+  std::unordered_map<Value, DivTag> div_tags;
+  static const char* div_name(Div d) {
+    static const char* const names[] = {"1/y",        "1/y scaled", "1/y as an integer", "-y*z", "mulhi(z, -y*z)", "z",
+                                        "q",          "q*y",        "r",                 "q+1",  "r-y",            "r>=y",
+                                        "refined q",  "refined r",  "refined q+1",       "refined r-y", "refined r>=y"};
+    return names[static_cast<int>(d)];
+  }
+  const DivTag* tag_of(Value x) const {
+    const auto it = div_tags.find(x);
+    return it == div_tags.end() ? nullptr : &it->second;
+  }
+  Value div_value(Div step, Value x, Value y, bool pol = true) {
+    // A stand-in of the register's type, unique (the module does not merge instructions).
+    const uint32_t k = 0xD1D00000u + static_cast<uint32_t>(step);
+    const bool boolean = step == Div::C1 || step == Div::C2;
+    const Value r = boolean ? m.cmp(dxil::Pred::IEq, y, m.u32(k)) : m.xor_(y, m.u32(k));
+    div_tags[r] = {step, x, y, pol};
+    return mark(r, uniform(y) && (x == kNone || uniform(x)));
+  }
+  bool cast_of(Value x, dxil::Cast c, Value& from) const {
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Cast || in.code != static_cast<uint8_t>(c)) return false;
+    from = in.ops[0];
+    return true;
+  }
+  // The same value, made twice (a root constant read again, the same arithmetic).
+  bool same(Value a, Value b, int depth = 0) const {
+    if (a == b) return true;
+    uint32_t ca = 0, cb = 0;
+    if (constant(a, ca) && constant(b, cb)) return ca == cb && m.type_of(a) == m.type_of(b);
+    if (depth > 4) return false;
+    const dxil::ValueInfo &va = m.value(a), &vb = m.value(b);
+    if (va.kind != dxil::ValueKind::Inst || vb.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst &ia = m.inst(static_cast<uint32_t>(va.bits)), &ib = m.inst(static_cast<uint32_t>(vb.bits));
+    if (ia.op != ib.op || ia.code != ib.code || ia.aux != ib.aux || ia.type != ib.type || ia.ops.size() != ib.ops.size()) return false;
+    if (ia.op == dxil::Op::Extract) return ia.ops[1] == ib.ops[1] && same(ia.ops[0], ib.ops[0], depth + 1);
+    if (ia.op != dxil::Op::Bin && ia.op != dxil::Op::Cast && ia.op != dxil::Op::Cmp) return false;
+    for (size_t k = 0; k < ia.ops.size(); ++k) {
+      if (!same(ia.ops[k], ib.ops[k], depth + 1)) return false;
+    }
+    return true;
+  }
+  bool negated(Value n, Value y) const {  // n is 0 - y
+    Value a, b;
+    uint32_t c = 1;
+    return bin_of(n, dxil::Bin::Sub, a, b) && constant(a, c) && c == 0 && same(b, y);
+  }
+  // A step of the division a register holds; nullptr if none.
+  const DivTag* reg_tag(uint32_t f, bool vgpr) const {
+    if (vgpr || f >= 256) {
+      const uint32_t r = vgpr ? f : f - 256;
+      return r < v.size() && v[r] != kNone ? tag_of(v[r]) : nullptr;
+    }
+    if (f < s.size() && (s[f].kind == SKind::Value || s[f].kind == SKind::Mask)) return tag_of(s[f].v);
+    return nullptr;
+  }
+  // The first step of a division an instruction reads (its inputs: registers, VCC, SCC); 1 / y
+  // only with `rcp_too` (it is a value of its own too: HLSL's 1.0 / float(u)).
+  const DivTag* reads_tag(const rd::Instruction& x, bool rcp_too = false) const {
+    const auto keep = [&](const DivTag* t) { return t && (rcp_too || t->step != Div::Rcp) ? t : nullptr; };
+    for (int k = 0; k < x.info->operand_count; ++k) {
+      const rd::OperandInfo& o = x.info->operands[k];
+      if (!(o.flags & rd::kIn)) continue;
+      if (o.type == rd::OperandType::OPR_SSRC_SPECIAL_SCC) {
+        if (scc != kNone && keep(tag_of(scc))) return tag_of(scc);
+        continue;
+      }
+      if (o.type == rd::OperandType::OPR_VCC) {
+        if (const DivTag* t = keep(reg_tag(kVcc, false))) return t;
+        continue;
+      }
+      if (o.flags & rd::kImplicit) continue;
+      // Registers only (not labels, immediates, counters).
+      using T = rd::OperandType;
+      const bool reg = o.type == T::OPR_SRC || o.type == T::OPR_SRC_NOLDS || o.type == T::OPR_SRC_VGPR || o.type == T::OPR_SREG ||
+                       o.type == T::OPR_SREG_M0_INL || o.type == T::OPR_SREG_NONULL || o.type == T::OPR_SSRC ||
+                       o.type == T::OPR_SSRC_LANESEL || o.type == T::OPR_SSRC_NOLDS || o.type == T::OPR_VGPR || o.type == T::OPR_VGPR_OR_LDS ||
+                       o.type == T::OPR_SDST;
+      if (!reg) continue;
+      const uint32_t f = x.field(o.field);
+      const bool vgpr = o.type == rd::OperandType::OPR_VGPR || (o.type == rd::OperandType::OPR_SRC_VGPR && f < 256);
+      uint32_t n = std::max<uint32_t>(1, o.bits / 32);
+      // A buffer access's address registers: the index, the offset, both, or none.
+      if (x.encoding == rd::Encoding::Mubuf && o.field == Field::VADDR) n = (x.field(Field::IDXEN) != 0) + (x.field(Field::OFFEN) != 0);
+      for (uint32_t j = 0; j < n; ++j) {
+        if (const DivTag* t = keep(reg_tag(f + j, vgpr))) return t;
+      }
+    }
+    return nullptr;
+  }
+
+  // `handled`: the instruction was a step of a division (or its start, v_rcp_iflag_f32).
+  bool division(const rd::Instruction& x, std::string_view name, bool& handled) {
+    handled = false;
+    const DivTag* used = reads_tag(x);
+    const bool scale = !used && (name == "v_mul_f32" || name == "v_mul_legacy_f32") && reads_tag(x, true);
+    if (!used && !scale && name != "v_rcp_iflag_f32") return true;
+    // Copies keep the stand-in as it is (the usual paths copy what a register holds).
+    if (name == "s_mov_b32" || name == "v_writelane_b32" || name == "v_readlane_b32") return true;
+    handled = true;
+    const auto refuse = [&] {
+      return fail(used ? std::string("a division's ") + div_name(used->step) + " used by " + std::string(name)
+                       : std::string(name) + " not of an unsigned integer's conversion");
+    };
+    const bool salu = x.encoding == rd::Encoding::Sop2 || x.encoding == rd::Encoding::Sopc;
+    const bool valu_op = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
+                         x.encoding == rd::Encoding::Vopc;
+    if (!salu && !valu_op) return refuse();
+    if (valu_op && x.form != rd::Form::Plain) return refuse();
+    if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OMOD) || x.field(Field::CLAMP))) {
+      if (!scale && name != "v_rcp_iflag_f32") return refuse();
+      handled = false;  // float arithmetic with 1 / y: the usual path
+      return true;
+    }
+    const bool unary = x.encoding == rd::Encoding::Vop1 || name == "v_rcp_iflag_f32" || name == "v_cvt_u32_f32" ||
+                       name == "v_mov_b32" || name == "v_readfirstlane_b32";
+    Value a[2] = {kNone, kNone};
+    if (salu) {
+      if (!source(x.field(Field::SSRC0), x, a[0]) || !source(x.field(Field::SSRC1), x, a[1])) return false;
+    } else if (!vop_sources(x, a, unary ? 1 : 2)) {
+      return false;
+    }
+    const DivTag* t[2] = {tag_of(a[0]), unary ? nullptr : tag_of(a[1])};
+    const auto write = [&](Value r) {
+      if (salu) {
+        if (name.starts_with("s_add") || name.starts_with("s_sub")) scc = kNone;
+        return set_scalar(x.field(Field::SDST), r);
+      }
+      if (name == "v_readfirstlane_b32") return set_scalar(x.field(Field::VDST), r);
+      v[x.field(Field::VDST)] = r;
+      return true;
+    };
+    const auto is = [&](int k, Div d) { return t[k] && t[k]->step == d; };
+    uint32_t c = 0;
+    if (name == "v_rcp_iflag_f32") {
+      // 1 / float(y) (the console compiler's reciprocal of an integer's conversion), as
+      // v_rcp_f32 lifts; of an unsigned y also the first step of a division.
+      const Value r = mark(i32(m.bin(dxil::Bin::SDiv, m.f32c(1.0f), f32(a[0]))), last_uniform);
+      Value f = a[0], y;
+      if (cast_of(f, dxil::Cast::Bitcast, y)) f = y;
+      if (cast_of(f, dxil::Cast::UiToFp, y)) div_tags[r] = {Div::Rcp, kNone, y, true};
+      return write(r);
+    }
+    if (name == "v_mul_f32" || name == "v_mul_legacy_f32") {
+      for (int k = 0; k < 2; ++k) {
+        if (is(k, Div::Rcp) && constant(a[1 - k], c) && c == 0x4f7ffffeu) return write(div_value(Div::Scaled, kNone, t[k]->y));
+      }
+      if (scale) {  // 1 / y in other arithmetic: the usual path
+        handled = false;
+        return true;
+      }
+      return refuse();
+    }
+    if (name == "v_cvt_u32_f32") return is(0, Div::Scaled) ? write(div_value(Div::Z0, kNone, t[0]->y)) : refuse();
+    if (name == "v_mov_b32" || name == "v_readfirstlane_b32") return write(a[0]);
+    if (name == "s_mul_i32" || name == "v_mul_lo_u32") {
+      for (int k = 0; k < 2; ++k) {
+        if (is(k, Div::Z0) && !t[1 - k] && negated(a[1 - k], t[k]->y)) return write(div_value(Div::NegYZ, kNone, t[k]->y));
+        if (is(k, Div::Q0) && !t[1 - k] && same(a[1 - k], t[k]->y)) return write(div_value(Div::QY, t[k]->x, t[k]->y));
+      }
+      return refuse();
+    }
+    if (name == "s_mul_hi_u32" || name == "v_mul_hi_u32") {
+      for (int k = 0; k < 2; ++k) {
+        if (is(k, Div::Z0) && is(1 - k, Div::NegYZ) && same(t[0]->y, t[1]->y)) return write(div_value(Div::Hi, kNone, t[k]->y));
+        if (is(k, Div::Z) && !t[1 - k]) return write(div_value(Div::Q0, a[1 - k], t[k]->y));
+      }
+      return refuse();
+    }
+    if (name == "s_add_i32" || name == "s_add_u32" || name == "v_add_nc_u32") {
+      for (int k = 0; k < 2; ++k) {
+        if (is(k, Div::Z0) && is(1 - k, Div::Hi) && same(t[0]->y, t[1]->y)) return write(div_value(Div::Z, kNone, t[k]->y));
+        if ((is(k, Div::Q0) || is(k, Div::Q1)) && !t[1 - k] && constant(a[1 - k], c) && c == 1) {
+          return write(div_value(t[k]->step == Div::Q0 ? Div::Q0p1 : Div::Q1p1, t[k]->x, t[k]->y));
+        }
+        if ((is(k, Div::R0) || is(k, Div::R1)) && !t[1 - k] && negated(a[1 - k], t[k]->y)) {
+          return write(div_value(t[k]->step == Div::R0 ? Div::R0mY : Div::R1mY, t[k]->x, t[k]->y));
+        }
+      }
+      return refuse();
+    }
+    if (name == "s_sub_i32" || name == "s_sub_u32" || name == "v_sub_nc_u32" || name == "v_subrev_nc_u32") {
+      const int l = name == "v_subrev_nc_u32" ? 1 : 0;  // the minuend
+      if (is(1 - l, Div::QY) && !t[l] && same(a[l], t[1 - l]->x)) return write(div_value(Div::R0, t[1 - l]->x, t[1 - l]->y));
+      if ((is(l, Div::R0) || is(l, Div::R1)) && !t[1 - l] && same(a[1 - l], t[l]->y)) {
+        return write(div_value(t[l]->step == Div::R0 ? Div::R0mY : Div::R1mY, t[l]->x, t[l]->y));
+      }
+      return refuse();
+    }
+    // r >= y (or r < y): s_cmp into SCC, v_cmp into VCC or a register pair.
+    if ((name.starts_with("s_cmp_") || name.starts_with("v_cmp_")) && name.ends_with("_u32")) {
+      const std::string_view op = name.substr(6, 2);
+      int r = -1;
+      bool pol = true;
+      if ((op == "le" || op == "gt") && t[1] && !t[0]) r = 1, pol = op == "le";  // y <= r, y > r
+      if ((op == "ge" || op == "lt") && t[0] && !t[1]) r = 0, pol = op == "ge";  // r >= y, r < y
+      if (r < 0 || !(is(r, Div::R0) || is(r, Div::R1)) || !same(a[1 - r], t[r]->y)) return refuse();
+      const Value bit = div_value(t[r]->step == Div::R0 ? Div::C1 : Div::C2, t[r]->x, t[r]->y, pol);
+      if (salu) {
+        scc = bit;
+        return true;
+      }
+      const uint32_t dst = x.encoding == rd::Encoding::Vop3 ? compare_dst(x) : kVcc;
+      if (dst >= kExecLo - 1) return refuse();
+      set_mask(dst, bit);
+      return true;
+    }
+    // The selects: q + 1 or q, r - y or r; the second pair's are the division's results.
+    if (name == "s_cselect_b32" || name == "v_cndmask_b32") {
+      Value cv = scc;
+      if (name == "v_cndmask_b32" && !mask(x.encoding == rd::Encoding::Vop3 ? x.field(Field::SRC2) : kVcc, cv)) return false;
+      const DivTag* ct = tag_of(cv);
+      if (!ct || (ct->step != Div::C1 && ct->step != Div::C2)) return refuse();
+      // s_cselect: SCC ? a0 : a1; v_cndmask: the bit ? a1 : a0.
+      const int on = (name == "s_cselect_b32") == ct->pol ? 0 : 1;
+      const DivTag *yes = t[on], *no = t[1 - on];
+      if (!yes || !no || !same(yes->x, ct->x) || !same(no->x, ct->x) || !same(yes->y, ct->y) || !same(no->y, ct->y)) return refuse();
+      const bool first = ct->step == Div::C1;
+      const auto pair = [&](Div y_step, Div n_step) { return yes->step == y_step && no->step == n_step; };
+      if (first && pair(Div::Q0p1, Div::Q0)) return write(div_value(Div::Q1, ct->x, ct->y));
+      if (first && pair(Div::R0mY, Div::R0)) return write(div_value(Div::R1, ct->x, ct->y));
+      const bool uni = uniform(ct->x) && uniform(ct->y);
+      if (!first && pair(Div::Q1p1, Div::Q1)) return write(mark(m.bin(dxil::Bin::UDiv, ct->x, ct->y), uni));
+      if (!first && pair(Div::R1mY, Div::R1)) return write(mark(m.bin(dxil::Bin::URem, ct->x, ct->y), uni));
+      return refuse();
+    }
+    return refuse();
+  }
+
   // ---- scalar instructions ----
 
   // Copies keep what a register holds (a table's address, a descriptor's words, a mask).
@@ -1087,6 +1486,15 @@ struct Lifter {
     if (name == "s_movk_i32") {
       return set_scalar(x.field(Field::SDST), m.u32(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(k)))));
     }
+    // D = D + k (SCC: the overflow), D = D * k.
+    if (name == "s_addk_i32" || name == "s_mulk_i32") {
+      const uint32_t d = x.field(Field::SDST);
+      Value a;
+      if (!source(d, x, a)) return false;
+      const Value kv = m.u32(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(k))));
+      if (name == "s_addk_i32") scc = kNone;
+      return set_scalar(d, name == "s_addk_i32" ? m.add(a, kv) : m.mul(a, kv));
+    }
     // The flat scratch base the console compiler sets in its own prologue.
     if (name == "s_setreg_imm32_b32" && ((k & 63) == kHwRegFlatScratchLo || (k & 63) == kHwRegFlatScratchHi)) return true;
     return fail(std::string(name) + (name.starts_with("s_setreg") ? " hwreg " + std::to_string(k & 63) : ""));
@@ -1189,19 +1597,34 @@ struct Lifter {
     const uint32_t res_kind = kind_of(index);
     if (res_kind == 0) return false;
     if (kind == 2) {
-      // A CBV: rows of 16 bytes. A register offset must be a whole number of rows (x << 4 or
-      // more), read back as the row index it was made from.
+      // A CBV: rows of 16 bytes. A register offset is a row (x << 4 or more, read back as the
+      // row index it was made from) or'ed or added with the component's place (DXC's
+      // cbufferLoadLegacy(row) and extractvalue; the back end shifts and or's).
       Value row_base = kNone;
+      uint32_t in_row = 0;
       if (off != kNone) {
+        Value a, b;
+        uint32_t c = 0;
+        if ((bin_of(off, dxil::Bin::Or, a, b) || bin_of(off, dxil::Bin::Add, a, b)) && (constant(b, c) || constant(a, c))) {
+          off = constant(b, c) ? a : b;
+          in_row = c;
+        }
         const auto it = shifted.find(off);
         if (it == shifted.end() || it->second.second < 4) return fail(std::string(name) + " at a register offset not a whole number of rows");
         row_base = it->second.second == 4 ? it->second.first : shift(dxil::Bin::Shl, it->second.first, m.u32(it->second.second - 4));
       }
+      // The next rows as DXC writes them: from the index itself (row + 1 of x + c is x + (c + 1)).
+      const auto row_plus = [&](uint32_t j) {
+        Value a, b;
+        uint32_t c = 0;
+        if (bin_of(row_base, dxil::Bin::Add, a, b) && constant(b, c)) return m.add(a, m.u32(c + j));
+        return m.add(row_base, m.u32(j));
+      };
       for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t at = static_cast<uint32_t>(imm) + 4 * k;
+        const uint32_t at = static_cast<uint32_t>(imm) + in_row + 4 * k;
         const Value h = use(index, dxil::ResourceKind::CBuffer);
         if (h == kNone) return false;
-        const Value row = row_base == kNone ? m.u32(at / 16) : (at / 16 ? m.add(row_base, m.u32(at / 16)) : row_base);
+        const Value row = row_base == kNone ? m.u32(at / 16) : (at / 16 ? row_plus(at / 16) : row_base);
         words.push_back(m.extract(cb_row(h, row), (at % 16) / 4));
       }
     } else if (kind == 0 && res_kind == static_cast<uint32_t>(dxil::ResourceKind::RawBuffer)) {
@@ -1216,36 +1639,24 @@ struct Lifter {
         for (uint32_t j = 0; j < n; ++j) words.push_back(m.extract(rr, j));
       }
     } else if (kind == 0 && res_kind == static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
-      // A StructuredBuffer read at a uniform element: the console compiler's byte address is
-      // element * stride + offset; read back as the element (a constant divided out, or the
-      // register offset's shift or multiply by the stride) and the offset in it. Loads of up to
-      // four dwords within an element (DXC's: a member or a vector each; the back end merges).
+      // A StructuredBuffer read at a uniform element (element_of). At a constant address the
+      // back end merges DXC's loads (a member or a vector each) up to four dwords within an
+      // element; at a register offset it does not: one load each.
       const uint32_t stride = p.used[index].stride;
       if (stride == 0 || stride % 4) return fail(std::string(name) + " from a structured buffer of stride " + std::to_string(stride));
-      Value element = kNone;
-      if (off != kNone) {
-        Value a, b;
-        uint32_t c = 0;
-        const auto it = shifted.find(off);
-        if (it != shifted.end() && it->second.second < 32 && (1u << it->second.second) == stride) {
-          element = it->second.first;
-        } else if (bin_of(off, dxil::Bin::Mul, a, b) && ((constant(b, c) && c == stride) || (constant(a, c) && c == stride))) {
-          element = constant(b, c) && c == stride ? a : b;
-        } else if (stride == 4 || stride == 1) {
-          return fail(std::string(name) + " at a register offset (structured, stride " + std::to_string(stride) + ")");
-        } else {
-          return fail(std::string(name) + " at a register offset not a whole number of elements");
-        }
-      }
       if (imm < 0) return fail(std::string(name) + " at offset " + std::to_string(imm));
       for (uint32_t k = 0; k < count;) {
-        const uint32_t at = static_cast<uint32_t>(imm) + 4 * k;
-        const uint32_t in_element = at % stride, first = at / stride;
-        const uint32_t n = std::min({4u, count - k, (stride - in_element) / 4});
-        Value e = element == kNone ? m.u32(first) : first ? m.add(element, m.u32(first)) : element;
+        Value e, o;
+        uint32_t in_element = 0;
+        bool dynamic = false;
+        if (!element_of(off, static_cast<uint32_t>(imm) + 4 * k, stride, e, o, in_element, dynamic)) {
+          return fail(std::string(name) + " at a register offset not a whole number of elements");
+        }
+        const uint32_t n = dynamic ? std::min(4u, count - k) : std::min({4u, count - k, (stride - in_element) / 4});
+        if (off != kNone && n < std::min(4u, count - k)) return fail(std::string(name) + " at a register offset, across elements");
         const Value h = use(index, dxil::ResourceKind::StructuredBuffer);
         if (h == kNone) return false;
-        const Value rr = m.raw_load(m.i32(), h, e, (1u << n) - 1u, 4, m.u32(in_element));
+        const Value rr = m.raw_load(m.i32(), h, e, (1u << n) - 1u, 4, o);
         for (uint32_t j = 0; j < n; ++j) words.push_back(m.extract(rr, j));
         k += n;
       }
@@ -1470,6 +1881,21 @@ struct Lifter {
       // The median of the three: max(min(a, b), min(max(a, b), c)).
       return write_v(x, dx_f32(35, {dx_f32(36, {p0, p1}), dx_f32(36, {dx_f32(35, {p0, p1}), p2})}), true);
     }
+    if (name == "v_cvt_f32_f16") {
+      // f16tof32(x): the low half as a float (DXIL legacyF16ToF32).
+      if (!vop_sources(x, a, 1)) return false;
+      if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OP_SEL))) {
+        return fail(std::string(name) + " with input modifiers");
+      }
+      return write_v(x, m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {a[0]}), true);
+    }
+    if (name == "v_cos_f32" || name == "v_sin_f32") {
+      if (!vop_sources(x, a, 1)) return false;
+      if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG))) return fail(std::string(name) + " with input modifiers");
+      Value angle;
+      if (!turns(a[0], angle)) return fail(std::string(name) + " not of the console compiler's range reduction");
+      return write_v(x, dx_f32(name == "v_cos_f32" ? 12 : 13, {angle}), true);  // Cos, Sin
+    }
     if (name == "v_rcp_f32") {
       if (!vop_sources(x, a, 1)) return false;
       return write_v(x, m.bin(dxil::Bin::SDiv, m.f32c(1.0f), fmod(x, 0, f32(a[0]))), true);  // fdiv
@@ -1485,6 +1911,32 @@ struct Lifter {
     }
     return fail(std::string(name));
   }
+
+  // The predicate with its operands swapped (a < b is b > a).
+  static dxil::Pred swapped(dxil::Pred pr) {
+    using P = dxil::Pred;
+    switch (pr) {
+      case P::IUgt: return P::IUlt;
+      case P::IUlt: return P::IUgt;
+      case P::IUge: return P::IUle;
+      case P::IUle: return P::IUge;
+      case P::ISgt: return P::ISlt;
+      case P::ISlt: return P::ISgt;
+      case P::ISge: return P::ISle;
+      case P::ISle: return P::ISge;
+      case P::FOgt: return P::FOlt;
+      case P::FOlt: return P::FOgt;
+      case P::FOge: return P::FOle;
+      case P::FOle: return P::FOge;
+      case P::FUgt: return P::FUlt;
+      case P::FUlt: return P::FUgt;
+      case P::FUge: return P::FUle;
+      case P::FUle: return P::FUge;
+      default: return pr;  // eq, ne, ord, uno
+    }
+  }
+  // A VOP3 compare's scalar destination: in the VDST bits (VOP3a: the layout has no SDST).
+  static uint32_t compare_dst(const rd::Instruction& x) { return x.has_field(Field::SDST) ? x.field(Field::SDST) : x.field(Field::VDST); }
 
   bool compare(const rd::Instruction& x, std::string_view name) {
     // v_cmp_<op>_<type>: the lane's bit into VCC (VOPC) or SDST (VOP3); v_cmpx_<op>_<type>:
@@ -1520,7 +1972,14 @@ struct Lifter {
     } else {
       return fail(std::string(name));
     }
-    const Value bit = mark(fl ? m.cmp(pr, fmod(x, 0, f32(a[0])), fmod(x, 1, f32(a[1]))) : m.cmp(pr, a[0], a[1]), last_uniform);
+    Value l = fl ? fmod(x, 0, f32(a[0])) : a[0], r = fl ? fmod(x, 1, f32(a[1])) : a[1];
+    // A constant first is the back end's swap (VOPC's second operand is a VGPR); LLVM keeps
+    // constants on the right, as DXC wrote them.
+    if (m.is_constant(l) && !m.is_constant(r)) {
+      std::swap(l, r);
+      pr = swapped(pr);
+    }
+    const Value bit = mark(m.cmp(pr, l, r), last_uniform);
     if (cmpx) {
       return write_exec([&](Value& e) {
         Value ex;
@@ -1529,7 +1988,7 @@ struct Lifter {
         return true;
       });
     }
-    const uint32_t dst = x.encoding == rd::Encoding::Vop3 ? x.field(Field::SDST) : kVcc;
+    const uint32_t dst = x.encoding == rd::Encoding::Vop3 ? compare_dst(x) : kVcc;
     if (dst == kExecLo) return fail(std::string(name) + " into EXEC (control flow)");
     set_mask(dst, mark(bit, last_uniform));
     return true;
@@ -1584,6 +2043,38 @@ struct Lifter {
     const bool structured = idxen;
     const uint32_t kind = kind_of(index);
     if (kind == 0) return false;
+    if (!structured && kind == static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
+      // A structured buffer at a byte offset the code made (element_of): its element and the
+      // byte in it, as DXC wrote them.
+      const uint32_t stride = p.used[index].stride;
+      Value off = kNone;
+      if (offen && !vreg(vaddr, off)) return false;
+      if (!so_zero) {
+        if (off != kNone) return fail(std::string(name) + " on a structured buffer at two register offsets");
+        off = so;
+      }
+      Value element, offset;
+      uint32_t in_element = 0;
+      bool dynamic = false;
+      if (stride == 0 || stride % 4 || !element_of(off, imm, stride, element, offset, in_element, dynamic)) {
+        return fail(std::string(name) + " on a structured buffer at an offset not a whole number of elements");
+      }
+      if (!dynamic && in_element + 4 * comps > stride) return fail(std::string(name) + " on a structured buffer, across elements");
+      const Value h = use(index, dxil::ResourceKind::StructuredBuffer);
+      if (h == kNone) return false;
+      if (store) {
+        std::vector<Value> vals(comps);
+        for (uint32_t k = 0; k < comps; ++k) {
+          if (!vreg(vdata + k, vals[k])) return false;
+        }
+        m.raw_store(h, element, vals, 4, offset);
+        wrote();
+        return true;
+      }
+      const Value rr = m.raw_load(m.i32(), h, element, (1u << comps) - 1u, 4, offset);
+      for (uint32_t k = 0; k < comps; ++k) v[vdata + k] = mark(m.extract(rr, k), uniform(element) && uniform(offset));
+      return true;
+    }
     const auto want = structured ? dxil::ResourceKind::StructuredBuffer : dxil::ResourceKind::RawBuffer;
     if (kind != static_cast<uint32_t>(want)) {
       return fail(std::string(name) + (structured ? " idxen" : "") + " on PSV0 kind " + std::to_string(kind));
@@ -1641,6 +2132,7 @@ struct Lifter {
     const int64_t to = static_cast<int64_t>(next) + static_cast<int16_t>(x.field(Field::SIMM16));
     if (to < static_cast<int64_t>(next)) return fail(std::string(name) + " backwards (a loop: not lifted yet)");
     const size_t target = static_cast<size_t>(to);
+    if (const DivTag* t = reads_tag(x)) return fail(std::string("a division's ") + div_name(t->step) + " used by " + std::string(name));
     pos = next;  // a block made here starts after the branch
     if (name == "s_branch") {
       go_to(target);
@@ -1688,9 +2180,17 @@ struct Lifter {
     return true;
   }
 
+  size_t endings = 0;              // the program's s_endpgm instructions
+  dxil::Block ret_block = kNone;   // the one return block, where there are several ends
   bool run() {
     idom.assign(1, 0);  // the entry
     if (!start()) return false;
+    for (size_t i = 0; i < code.size();) {
+      rd::Instruction x;
+      if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+      if (std::string_view(x.info->name) == "s_endpgm") ++endings;
+      i += x.dwords;
+    }
     size_t i = 0;
     while (i < code.size()) {
       if (!arrive(i)) return fail("dword " + std::to_string(i) + ": " + error);
@@ -1707,9 +2207,35 @@ struct Lifter {
         while (!open.empty()) {
           if (!join_open_region()) return fail("dword " + std::to_string(here) + ": " + error);
         }
-        m.ret();
+        // DXC's function has one return (LLVM's simplifycfg merges them); the back end copies
+        // it to each path's end. With several ends, each goes to one last block that returns:
+        // the first block that is only an end (where a skipped if's threads went), else one
+        // made after the code.
+        bool only_end = ret_block == kNone && m.current() != 0;
+        for (const uint32_t ii : m.block_info(m.current()).insts) only_end = only_end && m.inst(ii).op == dxil::Op::Read;
+        if (endings > 1 && only_end) {
+          ret_block = m.current();
+          m.set_layout(ret_block, code.size());
+          m.ret();
+        } else if (endings > 1) {
+          if (ret_block == kNone) {
+            const size_t keep = pos;
+            pos = code.size();
+            ret_block = new_block(0);
+            pos = keep;
+          }
+          m.br(ret_block);
+        } else {
+          m.ret();
+        }
         reachable = false;
-        if (targets.empty()) return true;
+        if (targets.empty()) {
+          if (ret_block != kNone && !m.terminated(ret_block)) {
+            m.at(ret_block);
+            m.ret();
+          }
+          return true;
+        }
         continue;
       }
       if (x.info->flags & rd::kBranch) {
@@ -1741,10 +2267,15 @@ struct Lifter {
       // (Lane moves are scalar work: they ignore EXEC.)
       const bool lanes = name == "v_writelane_b32" || name == "v_readlane_b32";
       if (vector && !lanes && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
-      bool ok = false;
+      bool ok = false, handled = false;
       const std::array<Value, 256> before = v;
       const std::array<S, 128> s_before = s;
-      switch (x.encoding) {
+      if (!division(x, name, handled)) {
+        error = "dword " + std::to_string(here) + ": " + error;
+        return false;
+      }
+      if (handled) ok = true;
+      else switch (x.encoding) {
         case rd::Encoding::Sop1: ok = sop1(x, name); break;
         case rd::Encoding::Sop2: ok = sop2(x, name); break;
         case rd::Encoding::Sopk: ok = sopk(x, name); break;

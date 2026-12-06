@@ -181,14 +181,58 @@ stride + offset: the element is read back from the register offset's shift or mu
 stride, or a constant divided by it; up to four dwords within one element per load). **78 lift,
 67 identical.**
 
-Left (11): 842e2e9f (the loop), 00dbce23 and others (the order of loads inside a branch: DXC's
-order there is not the "just before first use" rule's), to look at with the lab.
+2026-12-06: back-end expansions read back, and layout rules from the lab (three research
+agents ran HLSL guesses through the round trip; their scratch work is not kept):
+* **Integer division**: LLVM's AMDGPUTargetLowering::LowerUDIVREM (z =
+  cvt_u32(rcp_iflag(cvt_f32(y)) times 0x4f7ffffe); z += mulhi(z, -y*z); q = mulhi(x, z); r = x - q*y;
+  twice: where r >= y, q + 1 and r - y) is tagged step by step; the second select is the `udiv` / `urem` DXC wrote. A step used by
+  anything else stops the lift. `v_rcp_iflag_f32` of an int's conversion is also HLSL's
+  `1.0 / float(u)` (LLVM's rcp combine): a value of its own unless the 0x4f7ffffe scale follows.
+* **sin / cos**: `v_sin_f32` / `v_cos_f32` of x in turns, reduced as t = x * (1/2pi), r = t -
+  trunc(t) (an fma of x, a mad, or a subtraction); DXC's constant factor is folded into t's multiply
+  (`sin(x * pi/180)`: x * 1/360; `sin(x * 2pi)`: no multiply): lifted as Sin / Cos of x times a float
+  whose product with 1/2pi rounds to that factor.
+* **Structured buffers at a byte offset the code made** (scalar and vector, no idxen): element *
+  stride + c, c below the stride, added or or'ed (or: c below the stride's lowest set bit); the
+  element from a shift or multiply by the stride; otherwise an offset inside one element (`sb[k].a[i]`,
+  strides of 2044 / 2048): the constant's element and the register part plus the rest as the
+  offset. A register-offset scalar load is one rawBufferLoad (the back end merges only constant
+  addresses). `s_addk_i32` / `s_mulk_i32`.
+* **Constant buffers at a register offset**: `(row << 4) | 4*component` (or +): the row index as DXC
+  wrote it (`add idx, 49`; a struct's `mul idx, 3` then `add 6`); a row further on is `add x, c + j`
+  from the index itself.
+* **One return block**: DXC's function has one `ret`; the back end copies it to each path's end.
+  With several `s_endpgm`, a block that is only an end (where a skipped if's threads go) is that
+  return block, laid out last; other ends branch to it (9138c9e2 identical).
+* **Compares keep constants on the right** (VOPC's second operand must be a VGPR, so the back end
+  swaps a constant to the first; LLVM canonicalizes it back): b05ab128, cffbd121 identical.
+* **The same arithmetic on every path into a join** (the back end copied DXC's one `shl x, 4` into
+  each branch) is made once at the join, not a phi.
+* `f16tof32` (`v_cvt_f32_f16`, DXIL legacyF16ToF32 131). VOP3 compares write their mask to the VDST
+  bits (VOP3a has no SDST field: the lift read s0 for every one).
 
-What stops the rest (first thing met, compute): `v_rcp_iflag_f32` (LLVM's expansion of 32-bit
-udiv/urem) 456; `v_cos_f32` 346; constant buffer loads at a register offset not a whole row 341;
-`image_load` 301; structured loads at a register offset not a whole element 244; LDS ~140;
-`image_sample_lz` 72; ray tracing structures (PSV kind 16) 64; output modifiers 54; SDWA 42;
-`image_gather4_lz` 42; `image_store` 39; loops (backward branches) a few.
+**88 lift, 77 identical** (11 left: 842e2e9f the loop; the order of loads inside a branch,
+00dbce23, a144ec47 and others; to look at with the lab).
+
+What stops the rest (first thing met, compute, 2026-12-06): SDWA forms (`v_xor_b32 ... sel:WORD_1`
+and others) ~750; descriptors loaded at a register offset (`s_load_dwordx4` from a table at an
+index: resource arrays) 467; images 580 (`image_load` 363, `image_sample_lz` 90,
+`image_gather4_lz` 50, `image_store` 44, `image_sample_l` 35); LDS ~180; output modifiers 66; ray
+tracing structures (PSV kind 16) 64; `_d16` buffer forms 46; loops (backward branches) a few dozen.
+
+**Images (research, not lifted yet):** `image_load` = textureLoad (SRV mip `i32 0`, UAV mip
+undef), `image_load_mip` with the mip, `image_store` = textureStore (4 values, mask 15; DXC repeats
+scalars), `image_sample_lz`/`_l` = sampleLevel (constant 0 / the LOD), `image_gather4_lz` =
+textureGather (channel = log2 dmask), `_c` forms the compare variants, `image_gather4_l` the Xbox
+GatherLevel intrinsics; load offsets are adds on the coordinates; dmask picks which components
+the result registers hold; a float array slice gets `v_rndne_f32` (fold back); cube coordinates are
+expanded by `v_cube*` (fold back). Component type and count do not show (keep f32x4 as typed
+buffers do); `glc` on a UAV load/store is globallycoherent. Samplers in the refused programs are
+all static: S# words as immediates (word 0: address modes [2:0][5:3][8:6], log2 anisotropy
+[11:9], compare func - 1 [14:12], reduction [30:29]; word 1: min/max LOD u4.8; word 2: LOD bias
+s5.8 [13:0], mag/min filter [21:20][23:22], mip [27:26]; word 3 [31:30]: border colour); the root
+signature must give the same words. Annotations: the texture's annotate right before its call,
+then the sampler's; an annotate is reused until a store, atomic or barrier lies on a path between.
 
 ## The census (25,889 containers, the GDK's dump)
 
