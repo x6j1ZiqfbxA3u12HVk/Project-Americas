@@ -638,7 +638,21 @@ struct Lifter {
     }
     m.at(t.block);
     reachable = true;
-    if (loop_headers.count(at)) return enter_loop(at, t.in);
+    if (loop_headers.count(at)) {
+      bool region_ends = false;
+      for (const Edge& e : t.in) region_ends = region_ends || e.cond != kNone;
+      if (!region_ends) return enter_loop(at, t.in);
+      // A region ends where a loop starts: the paths meet first (the loop's preheader), then
+      // the header.
+      if (!merge(t.in)) return false;
+      const dxil::Block pre = m.current();
+      pos = at;
+      const dxil::Block header = new_block(pre);
+      m.br(header);
+      m.at(header);
+      std::vector<Edge> one{{pre, capture()}};
+      return enter_loop(at, one);
+    }
     return merge(t.in);
   }
 
@@ -2004,8 +2018,15 @@ struct Lifter {
   // VOP operands: src0 (9 bits), src1 (VOP2 / VOPC: a VGPR; VOP3: 9 bits), src2 (VOP3).
   // SDWA: a source's byte or word (sel 0-3 BYTE_n, 4 WORD_0, 5 WORD_1, 6 DWORD), zero- or
   // sign-extended, as the shifts and masks DXC wrote.
+  // f32tof16's result (DXIL legacyF32ToF16, zero-extended); `v_cvt_f16_f32` leaves the high half
+  // undefined, so the back end masks it (`v_and_b32 v, 0xffff, v`, SDWA WORD_0): no mask in DXIL.
+  bool f16_bits(Value x) const {
+    std::vector<Value> g;
+    return dx_args(x, 130, g);
+  }
   Value sdwa_sel(Value a, uint32_t sel, bool sext) {
     if (sel >= 6) return a;
+    if (sel == 4 && !sext && f16_bits(a)) return a;
     const uint32_t lo = sel <= 3 ? 8 * sel : (sel == 4 ? 0 : 16), bits = sel <= 3 ? 8 : 16;
     if (sext) {
       const Value up = lo + bits == 32 ? a : m.bin(dxil::Bin::Shl, a, m.u32(32 - lo - bits));
@@ -2114,6 +2135,8 @@ struct Lifter {
       if (name == o.name) {
         if (!vop_sources(x, a, 2)) return false;
         if (o.op == dxil::Bin::Add) return write_v(x, add(a[0], a[1]), false);
+        uint32_t c = 0;
+        if (o.op == dxil::Bin::And && constant(a[0], c) && c == 0xFFFFu && f16_bits(a[1])) return write_v(x, a[1], false);
         return write_v(x, o.swap ? m.bin(o.op, a[1], a[0]) : m.bin(o.op, a[0], a[1]), false);
       }
     }
@@ -2302,6 +2325,14 @@ struct Lifter {
       if (form == LiftForm::Console) return write_v(x, xbox_call(kMed3F32, m.f32(), {p0, p1, p2}), true);
       // The median of the three: max(min(a, b), min(max(a, b), c)).
       return write_v(x, dx_f32(35, {dx_f32(36, {p0, p1}), dx_f32(36, {dx_f32(35, {p0, p1}), p2})}), true);
+    }
+    if (name == "v_cvt_f16_f32") {
+      // f32tof16(x) (DXIL legacyF32ToF16): the half in the low 16 bits.
+      if (!vop_sources(x, a, 1)) return false;
+      if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OP_SEL) || x.field(Field::OMOD))) {
+        return fail(std::string(name) + " with modifiers");
+      }
+      return write_v(x, m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {fmod(x, 0, f32(a[0]))}), false);
     }
     if (name == "v_cvt_f32_f16") {
       // f16tof32(x): the low half as a float (DXIL legacyF16ToF32).

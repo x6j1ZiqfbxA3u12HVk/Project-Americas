@@ -319,14 +319,29 @@ a region ends (114). 29ea1239, b196735f, c3121b85 (nested) identical.
 **239 lift, 148 identical** (compute, 2026-12-06). The others that differ are mostly larger
 programs where independent values or registers come in another order (lab work).
 
-What stops the rest now (first thing met, compute): `v_cvt_f16_f32` (f32tof16) 240; a descriptor
-dword read as data (`s13 read as data (kind 6)`: a V#'s size or stride, GetDimensions?) ~250;
-`v_fma_legacy_f32` 143; LDS (`ds_write2_b32` 119, `ds_write_b32` 86, `ds_swizzle` 30); a loop's
-header where a region ends 114; samplers from a table 104; `v_fma_mix_f32` 89; `v_add_co_ci_u32`
-82; a loop no path enters 79; a16/d16 images 74; ray tracing structures (PSV kind 16) 64;
-`v_perm_b32` 62; a region still open where an outer one ends 54; `s_buffer_load_dwordx4` at a
-register offset across elements 52; `v_mul_hi_u32` 51; `s_cbranch_scc0` on an unknown SCC 48;
-`v_cmp_class_f32` 40; `v_bfi_b32` 35.
+Then (same day, lab with the GDK's dxc):
+* **f32tof16** is `v_cvt_f16_f32`, which leaves the high half undefined; DXIL's
+  `legacyF32ToF16` (130) zero-extends, so the back end masks it (`v_and_b32 v, 0xffff, v`, or
+  SDWA `src_sel:WORD_0` in a pack). Lifted as legacyF32ToF16 with those masks folded away; the
+  pack `f32tof16(a) | (f32tof16(b) << 16)` is `or (shl b, 16), a` (b's cvt with SDWA
+  `dst_sel:WORD_1`).
+* `a*b + c` (fast), `mad()`, `1 - a*b`, `saturate(...)` of them are all `v_fma_f32` (plus clamp);
+  `dot3` is `v_mul_legacy_f32` + `v_fmac_f32` x2. So `v_fma_legacy_f32` (143 programs, e.g.
+  002cbeed: `v_mad_legacy_f32 v18, -v18, v23, 1.0 clamp` in the GDK's disassembly) comes from
+  something else: dot2? lerp? an Xbox intrinsic? Not lifted yet.
+* A loop header where an EXEC region ends: the paths meet in a block of their own (the loop's
+  preheader, as LLVM's loops have one), then the header. These then stop at "a loop entered under a
+  partial EXEC" (114).
+
+What stops the rest now (first thing met, compute): a descriptor's dwords read as data (`s13 read
+as data (kind 6)` 253, `s14` 39: the back end decoding a T#'s fields, `s_lshr_b32 s, s13, 30`,
+`s_bfe_u32 s, s15, 0x4000c`: GetDimensions?); `v_fma_mix_f32` 212 and `v_fma_mixlo_f16` 47;
+`v_fma_legacy_f32` 143; LDS (`ds_write2_b32` 119, `ds_write_b32` 86, `ds_swizzle` 30); a loop
+entered under a partial EXEC 114; samplers from a table 104; `v_add_co_ci_u32` 82; a loop no path
+enters 79; a16/d16 images 74; ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62; a region
+still open where an outer one ends 54; `s_buffer_load_dwordx4` at a register offset across elements
+52; `v_mul_hi_u32` 51; `s_cbranch_scc0` on an unknown SCC 48; `v_cmp_class_f32` 40; `v_bfi_b32`
+35.
 
 ## The census (25,889 containers, the GDK's dump)
 

@@ -187,77 +187,93 @@ instructions "no hit" and our builder hangs the GPU: the way to the missing ligh
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-04 ~04:00 (12-03 afternoon to the night of 12-04, the user at the PC). No game run,
-lab or compile is running (the shader service in demand mode may still be up: small). All code is
-committed (8e90cca, 6c5ed3e are the last) and built (release); tests pass (150). Installed
-diagnostic variants: none (128f80d5 restored; `logs\lab\variants\128f80d5...` keeps
-original.dxil). The two last commits are **not yet run in the game**: the next run should be a
-normal one with the builder off, when the user is away.*
+*As of 2026-12-06 (12-04 to 12-06: the decompile, plan agreed with the user 2026-12-04, much of it
+while the user was away). No game run, lab or compile is running. All code is committed and built
+(release); tests pass (150). Installed diagnostic variants: none. No game run since 12-04: the game
+items below are as they were.*
 
-**The user (2026-12-04): no more heavy test runs while they use the PC.** Runs with
-`AMERICAS_BVH_BUILDER=1` made frames take 5-16 s of GPU time (0.2 fps) and the PC unusable. With
-the builder off a lab frame takes 0.53-0.6 s of GPU time, as before. Work on the builder by reading
-and reasoning; run only when the user is away and agrees. Cell labs capture at
-`AMERICAS_REPLAY=storage:165000` (not 163,000); when a run is slow use `storage:165000/300` so the
-30 s stall rule does not capture a loading frame.
+### The decompile (current work; docs/notes/decompile.md has every rule and finding)
+The user's direction: lift the console compiler's code back to the DXIL it came from, proven
+bit-identical by the console compiler's round trip (`am-shaders lift`, `scripts\roundtrip.py`;
+section 2, "Decompile"). Easy programs first; no measuring of identical ones; one batched recompile
+only with the user's OK. Compute only so far.
 
-### The structure builder (ray tracing; commit 8e90cca)
-The rooms are black because the title's ray-traced light needs the console's structure builder
-(XboxBvhBuilder: 52 programs, 53 pipelines, all with spilled user data). Done, modelled on #1
-(`ref\lobomfz--victory-xmem`):
-* All or none (pipeline.rs `Builder`): it runs only when all 53 pipelines are made, from the next
-  frame, and rests 2 frames when a stage cannot run (`list.cpp builder_runs/builder_rests`).
-* DispatchX flag 0x20 counts threads, not groups (draw.rs `THREAD_DIMENSIONS`): the thread count
-  goes to user dword 16, and translated builder programs (`TranslateInput::counted_in_threads`)
-  stop lanes past it. Lanes past it wrote bad parent links, so the refit (91cc80d5) climbed
-  forever: that was the GPU hang.
-* Builder atomics are fenced (lower.rs `builder_fences`). 51 builder programs were recompiled for
-  the counted form and 14 for the fences. Their markers were appended to `cache\d3d12\used.txt`
-  (backup `used.txt.bak-1204`) so `prebuild -What used` covers them.
-* **128f80d52805fe03's step was 0** in ~53 % of its writes (GPU probe, `lab-variant.py sgprs`):
-  it is a grid-stride copy loop whose step is a root constant (param 2, s20). With step 0 it spun
-  to the spin limit (~0.5 s a call, up to 16.5 s of GPU time a frame). Cause found by reasoning: in
-  D3D12, setting the root signature that is already set keeps the root arguments; ours cleared
-  them. Fixed (root state resets only at list reset), **not measured yet**.
-* With the builder on, the picture was worse (a dark diagonal band, red/cyan streaks): the
-  structures are wrong. Next: #1's bounds on packed structures (`packed_len`: version 6, marks
-  0x8100, `(nodes+1)*64` at most 64 MiB) and its unpack-once rule (memory.rs bounded stores).
+**State: 239 of 2,682 compute programs lift, 148 come back bit-identical.** Lifted so far:
+* code and control flow: straight code, forward branches and EXEC regions (thread view), uniform
+  loops (guessed headers, learned and lifted again: `LoopHints`);
+* resources: root constants, lane spills, structured / raw / typed buffers, constant buffers at
+  register offsets, images (load, store, sampleLevel, gather) with static samplers in the root
+  signature, descriptors from the heap (`ResourceDescriptorHeap[i]`);
+* arithmetic: integer division and sin/cos read back from their expansions, SDWA selections,
+  output modifiers, max3/min3/med3, f32tof16;
+* other: first-lane reads under whole quad mode, `XB_TypedLoad` from ByteAddressBuffers (an Xbox
+  intrinsic), DXC's layout rules (`Module::set_dxc_layout`).
 
-### Texture eviction (commit 6c5ed3e, the user: "how we discard textures is fucked")
-What a run holds in video memory (lab runs of 12-04, 13.2-13.6 GiB of a 14.1 GiB budget):
-targets 4.0 GiB (1,190), lazy-pool tiles 3.0-3.6 GiB (growing run to run), textures only
-2.4 GiB, buffers 0.8 GiB. About 2.4 GiB is not in the ledger: the memory line now shows it
-("not in the ledger"); find who holds it (pipelines, descriptor heaps, the lab).
-Drops: ~60,000 during the load, none of them for the budget (memory reused, larger levels held).
-In the replayed frame the budget then dropped textures the frame reads: ~650 textures (~450 MiB)
-were made again every 5 s. The cause: `Texture::last_use` changes only when a T# is named again
-or misses, so textures read through the binding table every frame look old. Changed:
-`drop_least_used` drops first the textures whose memory the GPU's page table no longer maps, then
-the least recently used, never one named in the last 4 frames (#1's IDLE_FRAMES). The memory line
-counts drops by cause and how many came back within 60 s ("by cause: ..."). Read those in the next
-run. If the budget's drops still come back, the real fix is a use mark per table entry (the image
-entry's words 12-15 are free), but that is a recompile of every program: the user's decision.
-RAM: under 1 GiB free in runs, commit 21-23 GiB (why the PC crawls during runs).
+The lift writes two forms: a console form (with Xbox intrinsics, for the round trip) and a PC form
+(validated).
 
-### Frame rate work (12-03 evening)
-Barriers: the title's own barriers order our work, and there is no barrier after each dispatch
-(bcbf741). CPU timing (`AMERICAS_CPU_TIMING=1`) covers the upkeep's phases. The live check's
-checksums run on all hardware threads. Next: replace the CPU live checksums with write watches.
+**Tools for the next agent:**
+* `am-shaders lift cs` lifts all compute programs; `lift <hash prefix> --raw <dir>` lifts one set.
+* `python -I scripts\roundtrip.py [dir]` runs the round trip.
+* `scripts\hlsl-guess.py` sends HLSL guesses through the GDK's dxc and the round trip, beside the
+  game's code.
+* `cache\shaders\xdump` holds the GDK's dumps (`dynamic/bound_descriptor_loads`, the disassembly).
+* Keep a copy of `roundtrip.tsv` before a change and compare after: no identical program may be
+  lost.
 
-### Next, in order
-1. A normal run with the builder off (user away): check that the root-signature change costs
-   nothing and read the new drop counts and "not in the ledger".
-2. Builder offline: packed-structure bounds and unpack-once as #1; then one lab with the builder on
-   (storage:165000/300) when the user agrees.
-3. Eviction: according to the drop counts; who holds the 2.4 GiB outside the ledger; lazy tiles
-   that only grow.
-4. Spiky meshes (character upper bodies).
-5. **Pending user decision:** a plain `prebuild.ps1` wanted 3,444 sources (stopped before
-   compiling anything). Also the whole-wave form for all 11,490 programs with sections.
-6. Older, still open: NaNs in the light target (c79d80d5 image read 14), fonts and menu bands
-   (`-Menus` run), memory steps ("not mapped" uploads, window parts, GPU-only data at load), the
-   GPU memory path redesign (lab prototypes only), motion vectors, mesh dispatches over 65,535
-   groups. Details in the git history of this file (bda607c and before).
+**Next, by how many programs each stops (first thing met):**
+1. A descriptor's dwords read as data (~290: `s13 read as data (kind 6)`). The back end is
+   decoding a T#'s fields (`s_lshr_b32 s, s13, 30`, `s_bfe_u32 s, s15, 0x4000c`), probably
+   GetDimensions. Read the GDK docs first, then guess in the lab.
+2. `v_fma_mix_f32` / `v_fma_mixlo_f16` (VOP3P, ~260): an FMA with f16 inputs or outputs.
+3. `v_fma_legacy_f32` (143). It is not `a*b+c`, `mad` or `1-a*b`: all three give `v_fma_f32` in
+   the lab. Try dot2, lerp and the Xbox intrinsics.
+4. LDS (`ds_write2_b32` 119, `ds_write_b32` 86, `ds_swizzle` 30): groupshared memory. A research
+   agent found that declaration order does not decide the layout; its notes were lost, so start
+   over.
+5. Loop forms not lifted yet:
+   * entered under a partial EXEC (114);
+   * entered by a jump to the latch's test (79);
+   * `s_cbranch_execnz` back (waterfalls, NonUniformResourceIndex).
+6. Smaller ones:
+   * samplers from a table or the heap (104);
+   * `v_add_co_ci_u32`, 64-bit adds (82);
+   * a16/d16 images (74);
+   * ray tracing (PSV kind 16, 64);
+   * `v_perm_b32` (62);
+   * `v_mul_hi_u32`, division by a constant (51);
+   * structured and constant buffers from the heap, whose stride is not in the code (24).
+7. The 91 lifted programs that differ. Most differ in the order of independent values or in
+   registers, in larger programs (the layout rules). Look at the small ones in the lab first.
+
+Then the other stages: pixel, vertex, and merged stages split back into one DX stage each.
+
+### Game runs (as of 12-04; none since)
+**The user (2026-12-04): no heavy test runs while they use the PC.** Cell labs capture at
+`AMERICAS_REPLAY=storage:165000` (`storage:165000/300` when a run is slow).
+* **Structure builder** (ray tracing, 8e90cca).
+  * Done: all-or-none, thread-counted dispatches, fenced atomics.
+  * 128f80d5's step-0 spin: the root arguments were cleared when the same root signature was set
+    again. Fixed, not measured.
+  * With the builder on, the picture got worse. Next: #1's bounds on packed structures and its
+    unpack-once rule.
+  * Builder runs make the PC unusable: run them only when the user is away and agrees.
+* **Texture eviction** (6c5ed3e).
+  * The memory line shows drops by cause and how many came back within 60 s.
+  * ~2.4 GiB of video memory is not in the ledger: find who holds it.
+  * Lazy-pool tiles only grow.
+* **Next for runs, in order:**
+  1. A normal run with the builder off (user away): check the root-signature change and read the
+     drop counts.
+  2. Builder work offline.
+  3. Eviction.
+  4. Spiky meshes.
+* **Pending user decisions:**
+  * A plain `prebuild.ps1` wanted 3,444 sources (stopped before compiling anything).
+  * The whole-wave form for all 11,490 programs with sections.
+* **Older open items** (details in this file's git history, bda607c and before): NaNs in the light
+  target, fonts and menu bands, memory steps, the GPU memory path redesign (lab prototypes only),
+  motion vectors, mesh dispatches over 65,535 groups.
 
 **Installed diagnostic variants:** none. **current-form.txt** holds 200 programs.
 
