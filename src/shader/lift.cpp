@@ -918,6 +918,7 @@ struct Lifter {
     State at_header;
   };
   std::unordered_set<size_t> loop_headers;  // code offsets a backward branch goes to
+  std::map<size_t, size_t> tails;           // a back-edge tail above its loop's header: its start -> the header
   std::map<size_t, Loop> loops;
   char hint(size_t at, uint32_t slot) const {
     if (!hints) return 0;
@@ -3262,18 +3263,34 @@ struct Lifter {
     pos = next;  // a block made here starts after the branch
     if (to < static_cast<int64_t>(next)) {
       // A loop's latch: back to its header while the condition holds.
-      if (name == "s_branch") return loop_back(target, kNone, next);
+      Value c = kNone;
       if (name == "s_cbranch_scc0" || name == "s_cbranch_scc1") {
         if (scc == kNone) return fail(std::string(name) + " backwards on an SCC the lifter does not know");
-        return loop_back(target, name == "s_cbranch_scc1" ? scc : b_not(scc), next);
-      }
-      if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
+        c = name == "s_cbranch_scc1" ? scc : b_not(scc);
+      } else if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
         Value bit;
         if (!mask(kVcc, bit)) return false;
         if (!uniform(bit)) return fail(std::string(name) + " backwards on a VCC that differs between lanes");
-        return loop_back(target, name == "s_cbranch_vccnz" ? bit : b_not(bit), next);
+        c = name == "s_cbranch_vccnz" ? bit : b_not(bit);
+      } else if (name != "s_branch") {
+        return fail(std::string(name) + " backwards (a loop on EXEC: not lifted yet)");
       }
-      return fail(std::string(name) + " backwards (a loop on EXEC: not lifted yet)");
+      const auto tail = tails.find(target);
+      if (tail == tails.end()) return loop_back(target, c, next);
+      // The tail laid out above the header: on the way back (its block between the latch and the
+      // way out, where DXC has the loop's latch).
+      if (c != kNone) {
+        const dxil::Block here_block = m.current();
+        targets[next].in.push_back({here_block, capture()});
+        const dxil::Block out = block_at(next);
+        const dxil::Block back = new_block(here_block);
+        m.set_layout(back, next - 1);
+        m.cond_br(c, back, out);
+        m.at(back);
+      }
+      if (!lift_tail(tail->first, tail->second)) return false;
+      pos = next;
+      return loop_back(tail->second, kNone, next);
     }
     if (name == "s_branch") {
       go_to(target);
@@ -3321,21 +3338,149 @@ struct Lifter {
     return true;
   }
 
+  // An instruction that is not a branch, an end or timing: the walk's body (also a loop's
+  // back-edge tail's, lifted at its latch).
+  bool step(const rd::Instruction& x, std::string_view name, size_t here) {
+    // Vector work under a narrowed EXEC: the paths split (a region, until EXEC is widened).
+    const bool vector = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
+                        x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf || x.encoding == rd::Encoding::Mtbuf ||
+                        x.encoding == rd::Encoding::Mimg || x.encoding == rd::Encoding::Vop3p;
+    // (Lane moves are scalar work: they ignore EXEC.)
+    const bool lanes = name == "v_writelane_b32" || name == "v_readlane_b32";
+    if (vector && !lanes && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
+    bool ok = false, handled = false;
+    const std::array<Value, 256> before = v;
+    const std::array<S, 128> s_before = s;
+    if (!division(x, name, handled)) {
+      error = "dword " + std::to_string(here) + ": " + error;
+      return false;
+    }
+    if (handled) ok = true;
+    else switch (x.encoding) {
+      case rd::Encoding::Sop1: ok = sop1(x, name); break;
+      case rd::Encoding::Sop2: ok = sop2(x, name); break;
+      case rd::Encoding::Sopk: ok = sopk(x, name); break;
+      case rd::Encoding::Sopc: ok = sopc(x, name); break;
+      case rd::Encoding::Smem: ok = smem(x, name); break;
+      case rd::Encoding::Vop1:
+      case rd::Encoding::Vop2:
+      case rd::Encoding::Vop3:
+      case rd::Encoding::Vopc: ok = valu(x, name); break;
+      case rd::Encoding::Mubuf: ok = mubuf(x, name); break;
+      case rd::Encoding::Mtbuf: ok = mtbuf(x, name); break;
+      case rd::Encoding::Mimg: ok = mimg(x, name); break;
+      case rd::Encoding::Vop3p: ok = vop3p(x, name); break;
+      default: ok = fail(std::string(name) + " (" + rd::encoding_name(x.encoding) + ")"); break;
+    }
+    if (!ok) {
+      error = "dword " + std::to_string(here) + ": " + error;
+      return false;
+    }
+    if (!desc_words.empty() && !read_back_dims(s_before, before)) return fail("dword " + std::to_string(here) + ": " + error);
+    // The scalar registers written inside the open regions (also with the value they held).
+    if (!open.empty()) {
+      std::array<bool, 128> wrote{};
+      for (size_t r = 0; r < s.size(); ++r) {
+        wrote[r] = s[r].kind != s_before[r].kind || s[r].v != s_before[r].v || s[r].a != s_before[r].a || s[r].b != s_before[r].b;
+      }
+      if (x.encoding == rd::Encoding::Sop1 || x.encoding == rd::Encoding::Sop2 || x.encoding == rd::Encoding::Sopk) {
+        const uint32_t d = x.field(Field::SDST);
+        if (d < s.size()) wrote[d] = true;
+        if (d + 1 < s.size() && name.find("64") != std::string_view::npos) wrote[d + 1] = true;
+      }
+      for (Region& r : open) {
+        for (size_t k = 0; k < s.size(); ++k) r.dirty[k] = r.dirty[k] || wrote[k];
+      }
+    }
+    // Which VGPRs a v_mov set from an immediate (not through a scalar register).
+    for (size_t r = 0; r < v.size(); ++r) {
+      if (v[r] != before[r]) v_imm[r] = false;
+    }
+    if (name == "v_mov_b32") {
+      const uint32_t src = x.field(Field::SRC0);
+      v_imm[x.field(Field::VDST)] = (src >= 128 && src <= 208) || (src >= 240 && src <= 248) || src == kLiteral;
+    }
+    return true;
+  }
+
+  // A loop's back-edge tail the back end laid out above the loop's header ([from, to)): lifted
+  // on the way back, after the latch.
+  bool lift_tail(size_t from, size_t to) {
+    for (size_t i = from; i < to;) {
+      rd::Instruction x;
+      if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return fail("undecodable at dword " + std::to_string(i));
+      const std::string_view name = x.info->name;
+      const size_t here = i;
+      i += x.dwords;
+      if ((x.info->flags & rd::kBranch) || name == "s_endpgm" || name == "s_waitcnt_vscnt") {
+        return fail(std::string(name) + " in a loop's back-edge tail");
+      }
+      if (name == "v_nop" || name == "s_inst_prefetch" || name == "s_nop" || name.starts_with("s_waitcnt") || name == "s_clause" ||
+          name == "s_code_end") {
+        continue;
+      }
+      pos = here;
+      if (!step(x, name, here)) return false;
+    }
+    return true;
+  }
+
   size_t endings = 0;              // the program's s_endpgm instructions
   dxil::Block ret_block = kNone;   // the one return block, where there are several ends
   bool run() {
     idom.assign(1, 0);  // the entry
     if (!start()) return false;
+    std::vector<size_t> starts;                  // where each instruction starts
+    std::map<size_t, std::vector<size_t>> into;  // a branch target -> the branches to it
     for (size_t i = 0; i < code.size();) {
       rd::Instruction x;
       if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
       const std::string_view nm = x.info->name;
       if (nm == "s_endpgm") ++endings;
+      starts.push_back(i);
       if (nm == "s_branch" || nm.starts_with("s_cbranch_")) {
         const int64_t to = static_cast<int64_t>(i + x.dwords) + static_cast<int16_t>(x.field(Field::SIMM16));
         if (to <= static_cast<int64_t>(i) && to >= 0) loop_headers.insert(static_cast<size_t>(to));
+        if (to >= 0) into[static_cast<size_t>(to)].push_back(i);
       }
       i += x.dwords;
+    }
+    // A loop whose back edge's tail the back end laid out above its header (LLVM's loop-top
+    // placement): `s_branch H2`, the tail [H, H2) only the latches branch to, then the header H2
+    // the way in jumps to (268 compute programs stopped at "a loop no path enters": a phi's copy,
+    // EXEC for the next round, loads). H2 is the header; the tail is lifted at the latch.
+    for (const size_t h : std::vector<size_t>(loop_headers.begin(), loop_headers.end())) {
+      size_t latch = 0;
+      bool only_back = true;
+      for (const size_t b : into[h]) {
+        if (b < h) only_back = false;
+        latch = std::max(latch, b);
+      }
+      const auto at = std::lower_bound(starts.begin(), starts.end(), h);
+      if (!only_back || at == starts.end() || *at != h || at == starts.begin()) continue;
+      rd::Instruction before;
+      bool found = false;
+      for (auto k = at; k != starts.begin();) {
+        --k;
+        size_t j = *k;
+        if (rd::decode(code, j, before) != rd::DecodeStatus::Ok || !before.info) break;
+        if (std::string_view(before.info->name) == "s_nop") continue;
+        found = std::string_view(before.info->name) == "s_branch";
+        if (found) {
+          const int64_t h2 = static_cast<int64_t>(*k + before.dwords) + static_cast<int16_t>(before.field(Field::SIMM16));
+          found = h2 > static_cast<int64_t>(h) && h2 <= static_cast<int64_t>(latch) &&
+                  std::binary_search(starts.begin(), starts.end(), static_cast<size_t>(h2));
+          if (found) {
+            for (auto t = into.upper_bound(h); t != into.end() && t->first < static_cast<size_t>(h2); ++t) found = false;
+          }
+          if (found) {
+            tails[h] = static_cast<size_t>(h2);
+            loop_headers.erase(h);
+            loop_headers.insert(static_cast<size_t>(h2));
+          }
+        }
+        break;
+      }
     }
     size_t i = 0;
     while (i < code.size()) {
@@ -3407,65 +3552,7 @@ struct Lifter {
           name == "s_clause" || name == "s_code_end") {
         continue;
       }
-      // Vector work under a narrowed EXEC: the paths split (a region, until EXEC is widened).
-      const bool vector = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
-                          x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf || x.encoding == rd::Encoding::Mtbuf ||
-                          x.encoding == rd::Encoding::Mimg || x.encoding == rd::Encoding::Vop3p;
-      // (Lane moves are scalar work: they ignore EXEC.)
-      const bool lanes = name == "v_writelane_b32" || name == "v_readlane_b32";
-      if (vector && !lanes && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
-      bool ok = false, handled = false;
-      const std::array<Value, 256> before = v;
-      const std::array<S, 128> s_before = s;
-      if (!division(x, name, handled)) {
-        error = "dword " + std::to_string(here) + ": " + error;
-        return false;
-      }
-      if (handled) ok = true;
-      else switch (x.encoding) {
-        case rd::Encoding::Sop1: ok = sop1(x, name); break;
-        case rd::Encoding::Sop2: ok = sop2(x, name); break;
-        case rd::Encoding::Sopk: ok = sopk(x, name); break;
-        case rd::Encoding::Sopc: ok = sopc(x, name); break;
-        case rd::Encoding::Smem: ok = smem(x, name); break;
-        case rd::Encoding::Vop1:
-        case rd::Encoding::Vop2:
-        case rd::Encoding::Vop3:
-        case rd::Encoding::Vopc: ok = valu(x, name); break;
-        case rd::Encoding::Mubuf: ok = mubuf(x, name); break;
-        case rd::Encoding::Mtbuf: ok = mtbuf(x, name); break;
-        case rd::Encoding::Mimg: ok = mimg(x, name); break;
-        case rd::Encoding::Vop3p: ok = vop3p(x, name); break;
-        default: ok = fail(std::string(name) + " (" + rd::encoding_name(x.encoding) + ")"); break;
-      }
-      if (!ok) {
-        error = "dword " + std::to_string(here) + ": " + error;
-        return false;
-      }
-      if (!desc_words.empty() && !read_back_dims(s_before, before)) return fail("dword " + std::to_string(here) + ": " + error);
-      // The scalar registers written inside the open regions (also with the value they held).
-      if (!open.empty()) {
-        std::array<bool, 128> wrote{};
-        for (size_t r = 0; r < s.size(); ++r) {
-          wrote[r] = s[r].kind != s_before[r].kind || s[r].v != s_before[r].v || s[r].a != s_before[r].a || s[r].b != s_before[r].b;
-        }
-        if (x.encoding == rd::Encoding::Sop1 || x.encoding == rd::Encoding::Sop2 || x.encoding == rd::Encoding::Sopk) {
-          const uint32_t d = x.field(Field::SDST);
-          if (d < s.size()) wrote[d] = true;
-          if (d + 1 < s.size() && name.find("64") != std::string_view::npos) wrote[d + 1] = true;
-        }
-        for (Region& r : open) {
-          for (size_t k = 0; k < s.size(); ++k) r.dirty[k] = r.dirty[k] || wrote[k];
-        }
-      }
-      // Which VGPRs a v_mov set from an immediate (not through a scalar register).
-      for (size_t r = 0; r < v.size(); ++r) {
-        if (v[r] != before[r]) v_imm[r] = false;
-      }
-      if (name == "v_mov_b32") {
-        const uint32_t src = x.field(Field::SRC0);
-        v_imm[x.field(Field::VDST)] = (src >= 128 && src <= 208) || (src >= 240 && src <= 248) || src == kLiteral;
-      }
+      if (!step(x, name, here)) return false;
     }
     return fail(targets.empty() ? "no s_endpgm" : "a branch past the program's end");
   }

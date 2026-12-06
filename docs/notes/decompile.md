@@ -433,17 +433,36 @@ without a negation (lab: HLSL through the GDK's dxc and the round trip; `1 - sat
 `x` a plain `fmul` gives it too, `saturate(1 - x)` does not). Lifted so (`Lifter::fma_legacy`); other forms (no clamp, 1 % of
 them) as a fast multiply and add.
 
-**297 lift, 174 identical** (compute, 2026-12-06; none lost against 169 of 285). Of the 125 that
-differ: 8 in registers only, 22 the same instructions in another order, 38 by 8 instructions or
-fewer, 56 by more.
+**Loops whose back edge's tail sits above the header** (LLVM's loop-top placement): `s_branch H2`,
+then the tail [H, H2) that only the latches branch to (a phi's copy, EXEC for the next round,
+loads), then the header H2 the way in jumps to. All 268 programs stopped at "a loop no path
+enters" had it. H2 is the header; the tail is lifted at the latch, on the way back (a conditional
+latch first splits: the tail's block between the latch and the way out). 6 more programs lift,
+none identical yet (4aa33ae7: nested loops over one count N; the guard `N == 0` is one value both
+loops' guards read, `s_cselect` once and `vccnz` twice. Keeping the jump's own condition for a
+branch past a loop matched that form, but lost three programs whose guard is read once
+(29ea1239), where the way on as the true side is DXC's. Open: a rule for the shared guard).
 
-What stops the rest now (first thing met, compute): a loop no path enters 268; `s_bitset0_b32`
-144; LDS (`ds_write2_b32` 125, `ds_write_b32` 93); heap descriptors at an offset that is not a
-whole number of slots (`s_load_dwordx4` 119, `x8` 66); a loop entered under a partial EXEC 116; a
-branch into a region 110; `v_add_co_ci_u32` 82; a16/d16 images 81; `s_buffer_load_dwordx4` at a
-register offset across elements 68; `s2` read as data (a descriptor dword) 68; a region still open
-where an outer one ends 66; ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62;
-`s_cmpk_eq_i32` 54; `v_mul_hi_u32` 53.
+**303 lift, 174 identical** (compute, 2026-12-06; none lost against 169 of 285). Of the 129 that
+differ: few in registers only, 22 the same instructions in another order, 38 by 8 instructions or
+fewer, the rest by more.
+
+**Against the old translator** (the 174 identical programs, all in the runtime's cache
+`rt6\<marker>.dxil`, so all used by the game; DXIL instructions counted from `dxc -dumpbin`):
+108,196 instructions old, 5,362 lifted (20x fewer; median 21x a program, up to 122x; 5 empty
+programs equal); memory operations 9,122 to 757; branches 7,345 to 334. The old code is mostly bit
+work and selects (descriptors read from memory and decoded, format decoding: 8ae8b9c4 has 62
+heap handles and 62 raw loads, lifted 7 reads). Instruction counts, not GPU time: the driver's
+compiler trims the old code and many of its branches are not taken. GPU timings are next (the
+replay lab, when the user is away).
+
+What stops the rest now (first thing met, compute): `s_bitset0_b32` 144; LDS (`ds_write2_b32` 126,
+`ds_write_b32` 98); heap descriptors at an offset that is not a whole number of slots
+(`s_load_dwordx4` 119, `x8` 66); a loop entered under a partial EXEC 116; a branch into a region
+110; `v_add_co_ci_u32` 82; a16/d16 images 81; a region still open where an outer one ends 69;
+`s_buffer_load_dwordx4` at a register offset across elements 68; a descriptor dword read as data
+(`s2` 68, `s12` 66); a backward branch on an SCC the lifter does not know 65 (and forward 60);
+ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62; `v_mul_hi_u32` 55; `s_cmpk_eq_i32` 54.
 
 ## The census (25,889 containers, the GDK's dump)
 
