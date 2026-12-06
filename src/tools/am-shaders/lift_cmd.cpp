@@ -35,7 +35,8 @@ void write_file(const fs::path& path, std::span<const uint8_t> bytes) {
 }
 
 // One container's programs: lifted, assembled and validated; the DXIL, its root signature and
-// the game's program written to `out_dir` as <name>.dxil, <name>.rs, <name>.game.bin.
+// the game's program written to `out_dir` as <name>.dxil, <name>.rs, <name>.game.bin (the
+// last for refused programs too).
 void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only, std::vector<Result>& results) {
   const std::string stem = narrow(file.stem().wstring());
   std::string error;
@@ -68,6 +69,8 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
       if (!shader::lift(p, code, info, shader::LiftForm::Pc, pc, error, &samplers)) {
         r.status = "refused";
         r.message = error;
+        // The game's program, to read the code around the stop (the lab).
+        write_file(out_dir / widen(r.name + ".game.bin"), bytes);
       } else if (!pc.finish(error) || !shader::lift(p, code, info, shader::LiftForm::Console, con, error) || !con.finish(error)) {
         r.status = "unfinished";
         r.message = error;

@@ -522,6 +522,49 @@ hwreg 1 (the float mode) 94; a structured or constant buffer from the heap 88; `
 85; `v_perm_b32` 70; `s_buffer_load_dwordx4` at a register offset across elements 68;
 `ds_swizzle_b32` 64; ray tracing structures (PSV kind 16) 64.
 
+**Memory, wave operations and the small ALU stops** (2026-12-06, same day):
+* Buffer atomics (`buffer_atomic_<op>`, `cmpswap`): DXIL atomicBinOp (78) / atomicCompareExchange
+  (79) on the resource's coordinates; GLC returns the old value.
+* LDS: one `[lds_bytes / 4 x i32]` addrspace(3) array addressed by dword (DXC declares one per
+  `groupshared` variable; the back end's layout is what the code shows). `ds_read / write` of 1-4
+  dwords, `read2 / write2` (offsets in dwords, `st64` in 64s), LDS atomics as atomicrmw /
+  cmpxchg. `s_barrier` is GroupMemoryBarrierWithGroupSync: barrier mode 9 (lab).
+* `s_setreg_imm32_b32 hwreg(MODE, 2, 2), 0` before f16 work: the back end's own, no-op.
+* Regions a jump from before their split goes around are joined where it lands.
+* A udiv by a constant (LLVM's BuildUDIV): `mulhi(x, K) >> s` is `udiv x, d` with K = ceil(2^(32+s)
+  / d) (the division's stand-ins; urem follows as `x - q * d`).
+* `v_bfi_b32 0x7fffffff, a, b` is `llvm.copysign.f32(a, b)`, which the GDK's dxc writes for
+  `sign(x)` (with `select(x == 0, 0, ...)`; lab); the PC form its bits. `v_perm_b32` of bytes that
+  stay in place: `(b & mb) | (a & ma)`.
+* Lane operations (all lab-checked through the GDK): `mbcnt_lo(-1, 0)` [`mbcnt_hi(-1, .)`] is
+  WaveGetLaneIndex (111); of a lane mask, WavePrefixCountBits (136; `__XB_MBCNT64(__XB_Ballot64)`
+  compiles the same); `s_ff1 exec == lane` is WaveIsFirstLane (110); `ds_swizzle_b32` is
+  `__XB_LaneSwizzle` (`@xbox.LaneSwizzle.<t>(53, v, offset)`; PC form QuadReadLaneAt / QuadReadAcross
+  / WaveReadLaneAt); `v_readlane` at a constant lane that is no spill is WaveReadLaneAt.
+* `v_add_co_ci_u32 0, u, c` / `v_subrev_co_ci_u32` are DXC's `add (zext c), u` / `sub u, (zext c)`.
+* VCC written by scalar work is a plain register (the back end's when SGPRs run short).
+* A break from a divergent loop: `s_andn2 sN, sN, exec`, `s_cbranch_scc0` to the exit; a thread
+  leaves while its loop bit is clear.
+* `am-shaders lift` writes the game's code (`<name>.game.bin`) for refused programs too.
+
+* The atomic optimizer (AMDGPUAtomicOptimizer) of an add / sub of a uniform value at a uniform
+  address: `if (WaveIsFirstLane()) old = atomic(countbits(EXEC) * v)`, the lane's result
+  `readfirstlane(old) + WavePrefixCountBits(true) * v` (lab). Undone: no region (each thread's
+  count is its one), the per-lane atomicBinOp's result read back. Structured atomics with no
+  index are element 0. (The varying-value form, a wave scan, is not undone yet.)
+* A heap slot loaded again reuses the descriptor only where the first load dominates.
+
+**1187 lift, 208 identical** (compute, 2026-12-06; none lost against 187 of 849). No PC form is
+refused by the validator.
+
+What stops the rest now (first thing met, compute): a loop entered under a partial EXEC 142;
+a16/d16 `image_load` 132; a structured or constant buffer from the heap 95;
+`s_buffer_load_dwordx4` at a register offset across elements 78; a region still open where an
+outer one ends 69 (after loop breaks); the varying-value atomic optimizer and `s_getpc_b64` jump
+tables (mask high halves read as data) 63; ray tracing structures (PSV kind 16) 64;
+`s_getpc_b64` 45; no `s_endpgm` (calls) 42; d16 buffer loads 61; a division's 1 / y used by
+`s_mul_i32` 31.
+
 ## The census (25,889 containers, the GDK's dump)
 
 Programs by hardware stage (all 26,084 programs, `summary.tsv`), and those with no branch and no
