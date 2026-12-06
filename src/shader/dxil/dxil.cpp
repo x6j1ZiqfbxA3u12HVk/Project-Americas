@@ -1590,6 +1590,16 @@ void Module::retype_floats() {
   count_users();
   const auto ends_with_i32 = [](const std::string& n) { return n.size() > 4 && n.compare(n.size() - 4, 4, ".i32") == 0; };
   const auto f32_name = [](const std::string& n) { return n.substr(0, n.size() - 4) + ".f32"; };
+  // An extract of a load's component only bitcast to f32.
+  const auto float_extract = [&](const Inst& e) {
+    const auto it = users.find(e.result);
+    if (it == users.end() || it->second.empty()) return false;
+    for (const uint32_t c : it->second) {
+      if (!is_bitcast(insts_[c]) || values_[insts_[c].result].type != f32_) return false;
+    }
+    return true;
+  };
+  std::vector<std::pair<uint32_t, std::vector<uint32_t>>> splits;  // a row read both ways: the call, its float extracts
   for (Block b : order_) {
     for (uint32_t ii : blocks_[b].insts) {
       Inst& in = insts_[ii];
@@ -1616,6 +1626,21 @@ void Module::retype_floats() {
             if (is_bitcast(ci) && values_[ci.result].type == f32_) any = true;
             else ok = false;
           }
+        }
+        if (!ok && any && base == "dx.op.cbufferLoadLegacy") {
+          // DXC reads a row once per type: its float members by cbufferLoadLegacy.f32, the others
+          // by .i32, two functions its GVN never merges (5 programs: the back end loaded a float
+          // member again in the block that reads it). The float components of a row read both
+          // ways get an f32 load of their own (below).
+          std::vector<uint32_t> floats;
+          bool extracts = true;
+          for (const uint32_t u : users[in.result]) {
+            const Inst& e = insts_[u];
+            if (e.op != Op::Extract) extracts = false;
+            else if (float_extract(e)) floats.push_back(u);
+          }
+          if (extracts && !floats.empty()) splits.emplace_back(ii, std::move(floats));
+          continue;
         }
         if (!ok || !any) continue;
         const bool cbuffer = base == "dx.op.cbufferLoadLegacy";
@@ -1656,6 +1681,60 @@ void Module::retype_floats() {
       }
     }
   }
+  // The f32 loads: where the first float component is read when that block dominates the
+  // others' (as DXC's GVN keeps the first of its loads), else beside the i32 load.
+  if (!splits.empty()) {
+    const std::vector<Block> idom = idoms();
+    std::vector<uint32_t> rank(blocks_.size(), UINT32_MAX);
+    for (size_t i = 0; i < order_.size(); ++i) rank[order_[i]] = static_cast<uint32_t>(i);
+    std::unordered_map<uint32_t, Block> block_of;
+    for (Block b : order_) {
+      for (uint32_t ii : blocks_[b].insts) block_of[ii] = b;
+    }
+    const auto dominates = [&](Block a, Block b) {
+      while (b != a) {
+        if (b == order_[0] || idom[b] == kNone) return false;
+        b = idom[b];
+      }
+      return true;
+    };
+    const auto position = [&](Block b, uint32_t ii) {
+      const auto& list = blocks_[b].insts;
+      return static_cast<size_t>(std::find(list.begin(), list.end(), ii) - list.begin());
+    };
+    for (auto& [ci, floats] : splits) {
+      uint32_t first = floats[0];
+      for (const uint32_t u : floats) {
+        const Block bu = block_of[u], bf = block_of[first];
+        if (rank[bu] < rank[bf] || (bu == bf && position(bu, u) < position(bf, first))) first = u;
+      }
+      bool dom = true;
+      for (const uint32_t u : floats) dom = dom && dominates(block_of[first], block_of[u]);
+      const Block at = dom ? block_of[first] : block_of[ci];
+      const size_t pos = dom ? position(at, first) : position(at, ci) + 1;
+      Inst call = insts_[ci];
+      const FunctionInfo fi = functions_[values_[call.ops[0]].bits];
+      const Type ret = named_struct("dx.types.CBufRet.f32", {f32_, f32_, f32_, f32_});
+      std::vector<Type> params(types_[fi.type].sub.begin() + 1, types_[fi.type].sub.end());
+      const Type ft = function(ret, params);
+      call.ops[0] = declare(f32_name(fi.name), ft, fi.attr);
+      call.type = ft;
+      const uint32_t index = static_cast<uint32_t>(insts_.size());
+      call.result = add_value(ValueKind::Inst, ret, index);
+      const Value r = call.result;
+      add_inst(std::move(call));
+      auto& list = blocks_[at].insts;
+      list.insert(list.begin() + static_cast<std::ptrdiff_t>(pos), index);
+      block_of[index] = at;
+      for (const uint32_t u : floats) {
+        Inst& e = insts_[u];
+        e.ops[0] = r;
+        e.type = f32_;
+        values_[e.result].type = f32_;
+        for (const uint32_t c : users[e.result]) fwd(insts_[c].result, e.result);
+      }
+    }
+  }
   // Casts and other pure values nothing reads any more.
   for (bool changed = true; changed;) {
     changed = false;
@@ -1688,6 +1767,18 @@ void Module::sink_to_uses() {
     return in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result);
   };
   const auto callee = [&](const Inst& in) -> const FunctionInfo& { return functions_[values_[in.ops[0]].bits]; };
+  // Math calls (dx.op.unary, binary, tertiary, ...). They keep their order, as the console code
+  // has them: moved to their uses like operators, they won 5 programs and lost 6 (the operand
+  // order DXC's reassociation leaves does not say which operand it computed first: 1104715c's
+  // 10 / w - 1; bdd3f447's weights, a vector DXC made whole that the code reads as scalars).
+  // A vector operation's calls go together (a group, below) where the last of them is.
+  const auto math_call = [&](const Inst& in) {
+    if (in.op != Op::Call || in.result == kNone) return false;
+    const std::string& n = callee(in).name;
+    return n.starts_with("dx.op.unary.") || n.starts_with("dx.op.unaryBits.") || n.starts_with("dx.op.binary.") ||
+           n.starts_with("dx.op.tertiary.") || n.starts_with("dx.op.quaternary.") || n.starts_with("dx.op.dot") ||
+           n.starts_with("dx.op.isSpecialFloat.") || n == "dx.op.legacyF32ToF16" || n == "dx.op.legacyF16ToF32";
+  };
   const auto movable = [&](const Inst& in) {
     switch (in.op) {
       case Op::Bin:
@@ -1813,6 +1904,117 @@ void Module::sink_to_uses() {
     for (auto& [leader, list_of] : parts) {
       std::stable_sort(list_of.begin(), list_of.end(), [&](uint32_t a, uint32_t c) { return index_of(a) < index_of(c); });
     }
+    // Vector operations: DXC scalarizes one into its components' instructions, one after another
+    // in component order, operation by operation (a5096b26: uitofp x, y, z, then fmul x, y, z,
+    // ...). Groups of like instructions, a lane each, move as one unit. Seeds: a store's values
+    // (component order); the two operands, each used once, of an instruction (a reduction such
+    // as min(v.x, v.y)). Grown through operands where the lanes' operands are like instructions
+    // (the same value in every lane is a scalar the operation shares; a vector may be used again
+    // elsewhere, 1104715c). A group not seeded by a store
+    // needs evidence that it was one operation: an operand shared by the lanes (an equal
+    // constant too), or the parts of one vector (extracts of one value) - else it may be scalar
+    // code, which DXC writes operand by operand (x * y + z * w).
+    std::unordered_map<uint32_t, uint32_t> group_of;  // instruction -> group
+    std::vector<std::vector<uint32_t>> groups;
+    const auto lane_math = [&](const Inst& in) {
+      if (in.result == kNone) return false;
+      if (in.op == Op::Bin) return !logic_node(in);
+      return in.op == Op::Cast || in.op == Op::Select || math_call(in);
+    };
+    const auto lane_of = [&](uint32_t op) -> uint32_t {
+      const Value v = resolve(op);
+      if (values_[v].kind != ValueKind::Inst) return kNone;
+      const uint32_t d = static_cast<uint32_t>(values_[v].bits);
+      return here.count(d) && lane_math(insts_[d]) && !group_of.count(d) ? d : kNone;
+    };
+    const auto like = [&](uint32_t a, uint32_t c) {
+      const Inst& x = insts_[a];
+      const Inst& y = insts_[c];
+      if (x.op != y.op || x.code != y.code || x.aux != y.aux || x.type != y.type || x.ops.size() != y.ops.size()) return false;
+      if (values_[x.result].type != values_[y.result].type) return false;
+      return x.op != Op::Call || (x.ops[0] == y.ops[0] && resolve(x.ops[1]) == resolve(y.ops[1]));
+    };
+    const auto first_operand = [&](const Inst& in) -> size_t { return in.op == Op::Call ? 2 : 0; };  // past a dx op's opcode
+    const auto evidence = [&](const std::vector<uint32_t>& lanes) {
+      const Inst& f = insts_[lanes[0]];
+      for (size_t k = first_operand(f); k < f.ops.size(); ++k) {
+        bool same = true, parts_of_one = true;
+        Value agg = kNone;
+        for (const uint32_t l : lanes) {
+          const Value v = resolve(insts_[l].ops[k]);
+          same = same && v == resolve(f.ops[k]);
+          const Inst* d = values_[v].kind == ValueKind::Inst ? &insts_[values_[v].bits] : nullptr;
+          if (!d || d->op != Op::Extract) {
+            parts_of_one = false;
+          } else {
+            if (agg == kNone) agg = resolve(d->ops[0]);
+            parts_of_one = parts_of_one && resolve(d->ops[0]) == agg;
+          }
+        }
+        if (same || parts_of_one) return true;
+      }
+      return false;
+    };
+    const auto try_group = [&](const std::vector<uint32_t>& lanes, bool need_evidence) {
+      if (lanes.size() < 2) return;
+      for (size_t a = 0; a < lanes.size(); ++a) {
+        if (lanes[a] == kNone || !like(lanes[0], lanes[a])) return;
+        for (size_t c = 0; c < a; ++c) {
+          if (lanes[a] == lanes[c]) return;
+        }
+      }
+      if (need_evidence && !evidence(lanes)) return;
+      const uint32_t g = static_cast<uint32_t>(groups.size());
+      for (const uint32_t l : lanes) group_of[l] = g;
+      groups.push_back(lanes);
+    };
+    for (size_t i = list.size() - 1; i-- > 0;) {
+      const Inst& in = insts_[list[i]];
+      if (!live(in)) continue;
+      size_t fv = 0, ev = 0;
+      if (in.op == Op::Call) {
+        const std::string& n = callee(in).name;
+        if (n.starts_with("dx.op.rawBufferStore.") || n.starts_with("dx.op.bufferStore.")) fv = 5, ev = 9;
+        else if (n.starts_with("dx.op.textureStore.")) fv = 6, ev = 10;
+      }
+      if (ev) {
+        std::vector<uint32_t> lanes;
+        for (size_t k = fv; k < ev && k < in.ops.size(); ++k) {
+          const Value v = resolve(in.ops[k]);
+          if (values_[v].kind != ValueKind::Inst) continue;  // a constant component
+          const uint32_t d = lane_of(in.ops[k]);
+          if (d == kNone) {
+            lanes.clear();
+            break;
+          }
+          if (std::find(lanes.begin(), lanes.end(), d) == lanes.end()) lanes.push_back(d);
+        }
+        try_group(lanes, false);
+      } else if (lane_math(in) && in.op != Op::Cast && in.ops.size() == first_operand(in) + 2) {
+        const size_t f = first_operand(in);
+        const uint32_t a = lane_of(in.ops[f]), c = lane_of(in.ops[f + 1]);
+        if (a != kNone && c != kNone && uses[insts_[a].result] == 1 && uses[insts_[c].result] == 1) try_group({a, c}, true);
+      }
+    }
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      const std::vector<uint32_t> lanes = groups[gi];
+      const Inst& f = insts_[lanes[0]];
+      for (size_t k = first_operand(f); k < f.ops.size(); ++k) {
+        bool same = true;
+        for (const uint32_t l : lanes) same = same && resolve(insts_[l].ops[k]) == resolve(f.ops[k]);
+        if (same) continue;
+        std::vector<uint32_t> next;
+        for (const uint32_t l : lanes) {
+          const uint32_t d = lane_of(insts_[l].ops[k]);
+          if (d == kNone) {
+            next.clear();
+            break;
+          }
+          next.push_back(d);
+        }
+        if (next.size() == lanes.size()) try_group(next, false);
+      }
+    }
     std::vector<uint32_t> placed;  // the block from the current point on, in order
     placed.reserve(list.size());
     placed.push_back(list.back());  // the terminator
@@ -1869,11 +2071,115 @@ void Module::sink_to_uses() {
     // Values no user in the block reads, and what was moved for them: they keep their order at
     // the block's end (b196735f: two loop-invariant products before the loops, x's first).
     std::unordered_set<uint32_t> tail;
-    for (size_t i = leaders.size(); i-- > 0;) {
-      const uint32_t ii = leaders[i];
-      std::vector<uint32_t> unit{ii};
-      if (const auto it = parts.find(ii); it != parts.end()) unit.insert(unit.end(), it->second.begin(), it->second.end());
-      if (const auto it = annotation.find(ii); it != annotation.end()) unit.insert(unit.begin(), it->second);
+    // The units: a group's lanes together (component order), else a leader each. Placed users
+    // first (each after every unit of this block that reads it), the latest ready one first, the
+    // unmovable ones in their order. Without groups that is the block's order backwards; with
+    // them a lane's users and the other lanes' operands, which may lie between the lanes, go
+    // first. Lanes that read each other (a cycle) leave the block without groups.
+    std::vector<std::vector<uint32_t>> units;
+    std::vector<uint32_t> unit_leader;
+    std::vector<size_t> unit_at;  // its latest leader's place in `leaders`
+    std::vector<uint32_t> order;  // units in the order they are placed
+    std::unordered_map<uint32_t, uint32_t> member_unit, member_lane;
+    std::vector<bool> is_group;
+    for (const bool with_groups : {true, false}) {
+      if (!with_groups && order.size() == units.size()) break;
+      units.clear();
+      unit_leader.clear();
+      unit_at.clear();
+      order.clear();
+      std::unordered_map<uint32_t, uint32_t> group_unit;
+      for (size_t i = 0; i < leaders.size(); ++i) {
+        const uint32_t ii = leaders[i];
+        const auto g = with_groups ? group_of.find(ii) : group_of.end();
+        if (g != group_of.end()) {
+          const auto [it, fresh] = group_unit.try_emplace(g->second, static_cast<uint32_t>(units.size()));
+          if (fresh) {
+            units.emplace_back();
+            unit_leader.push_back(ii);
+            unit_at.push_back(i);
+          }
+          unit_at[it->second] = i;
+          continue;
+        }
+        units.emplace_back();
+        unit_leader.push_back(ii);
+        unit_at.push_back(i);
+      }
+      member_unit.clear();
+      member_lane.clear();
+      is_group.assign(units.size(), false);
+      const auto add_lane = [&](uint32_t u, uint32_t l, uint32_t lane) {
+        std::vector<uint32_t>& unit = units[u];
+        const size_t from = unit.size();
+        if (const auto it = annotation.find(l); it != annotation.end()) unit.push_back(it->second);
+        unit.push_back(l);
+        if (const auto it = parts.find(l); it != parts.end()) unit.insert(unit.end(), it->second.begin(), it->second.end());
+        for (size_t k = from; k < unit.size(); ++k) {
+          member_unit[unit[k]] = u;
+          member_lane[unit[k]] = lane;
+        }
+      };
+      for (size_t u = 0; u < units.size(); ++u) {
+        const auto g = with_groups ? group_of.find(unit_leader[u]) : group_of.end();
+        if (g != group_of.end()) {
+          is_group[u] = true;
+          uint32_t lane = 0;
+          for (const uint32_t l : groups[g->second]) add_lane(static_cast<uint32_t>(u), l, lane++);
+        } else {
+          add_lane(static_cast<uint32_t>(u), unit_leader[u], 0);
+        }
+      }
+      std::unordered_map<Value, uint32_t> made_by;  // a member's result -> its unit
+      for (size_t u = 0; u < units.size(); ++u) {
+        for (const uint32_t m : units[u]) {
+          if (insts_[m].result != kNone) made_by[insts_[m].result] = static_cast<uint32_t>(u);
+        }
+      }
+      std::vector<std::vector<uint32_t>> reads_from(units.size());  // the units a unit reads (and the unmovable one before it)
+      std::vector<uint32_t> waiting(units.size(), 0);                // users (and the next unmovable unit) not placed yet
+      uint32_t last_fixed = kNone;
+      for (size_t u = 0; u < units.size(); ++u) {
+        std::unordered_set<uint32_t> from;
+        for (const uint32_t m : units[u]) {
+          const Inst& in = insts_[m];
+          const size_t n = in.op == Op::Extract ? 1 : in.ops.size();
+          for (size_t k = in.op == Op::Call ? 1 : 0; k < n; ++k) {
+            const auto it = made_by.find(resolve(in.ops[k]));
+            if (it != made_by.end() && it->second != u) from.insert(it->second);
+          }
+        }
+        if (!movable(insts_[unit_leader[u]])) {
+          if (last_fixed != kNone) from.insert(last_fixed);
+          last_fixed = static_cast<uint32_t>(u);
+        }
+        for (const uint32_t f : from) {
+          reads_from[u].push_back(f);
+          ++waiting[f];
+        }
+      }
+      std::vector<uint32_t> ready;  // a heap by place
+      const auto later = [&](uint32_t a, uint32_t c) { return unit_at[a] < unit_at[c]; };
+      for (size_t u = 0; u < units.size(); ++u) {
+        if (waiting[u] == 0) ready.push_back(static_cast<uint32_t>(u));
+      }
+      std::make_heap(ready.begin(), ready.end(), later);
+      while (!ready.empty()) {
+        std::pop_heap(ready.begin(), ready.end(), later);
+        const uint32_t u = ready.back();
+        ready.pop_back();
+        order.push_back(u);
+        for (const uint32_t f : reads_from[u]) {
+          if (--waiting[f] == 0) {
+            ready.push_back(f);
+            std::push_heap(ready.begin(), ready.end(), later);
+          }
+        }
+      }
+    }
+    for (const uint32_t un : order) {
+      const uint32_t ii = unit_leader[un];
+      const std::vector<uint32_t>& unit = units[un];
       if (!movable(insts_[ii])) {
         placed.insert(placed.begin(), unit.begin(), unit.end());
         continue;
@@ -1903,10 +2209,25 @@ void Module::sink_to_uses() {
           }
         }
       }
+      // A group's operands go before its first lane (DXC makes the operand vectors first), by
+      // operand, then lane (a vector built of unlike parts: uint2(p & 0xffff, p >> 16)).
+      const auto user_unit = found ? member_unit.find(placed[at]) : member_unit.end();
+      const bool to_group = user_unit != member_unit.end() && is_group[user_unit->second];
+      if (to_group) {
+        while (at > 0 && member_unit.count(placed[at - 1]) && member_unit[placed[at - 1]] == user_unit->second) --at;
+      }
       // Before the annotateHandle calls written right at that use, and before the chains of the
       // operands already moved there that rank after this one.
       const uint32_t user = placed[at];
-      const uint32_t mine = rank(user, unit);
+      uint32_t mine = rank(user, unit) * 64;
+      if (to_group) {
+        mine = UINT32_MAX;
+        for (const uint32_t m : units[user_unit->second]) {
+          const uint32_t r = rank(m, unit);
+          if (r != 100000) mine = std::min(mine, r * 64 + member_lane[m]);
+        }
+        if (mine == UINT32_MAX) mine = 100000 * 64;
+      }
       // A condition made of and / or (a tree): its leaves (compares) first, inner trees' before
       // outer ones', each tree's in operand order; then its and / or, inner first. DXC's order
       // for `all(id < d)`, a vector compare scalarized: x, y, z, then `and z, (and x, y)` after

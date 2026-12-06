@@ -2477,6 +2477,37 @@ struct Lifter {
     return true;
   }
 
+  // v_fma_legacy_f32 (the GDK's v_mad_legacy_f32): what the back end makes of 1 - saturate(a * b)
+  // (a / b is a * rcp(b)): -a, b, 1.0 clamp, the product's first operand in src0 unless it is a
+  // constant (the constant goes first and the negation to the other); 1 - saturate(-(a * b)) is
+  // the same without a negation. Otherwise a fast multiply and add (or subtract).
+  bool fma_legacy(const rd::Instruction& x, Value (&a)[3]) {
+    if (!vop_sources(x, a, 3)) return false;
+    const uint32_t neg = x.field(Field::NEG), abs = x.field(Field::ABS);
+    const auto operand = [&](int k) {
+      const Value f = f32(a[k]);
+      return (abs >> k) & 1 ? dx_f32(6, {f}) : f;  // FAbs
+    };
+    Value p0 = operand(0), p1 = operand(1);
+    if (m.is_constant(peel(p0)) && !m.is_constant(peel(p1))) std::swap(p0, p1);
+    const Value product = m.bin(dxil::Bin::Mul, p0, p1, dxil::kFastMath);
+    const bool negated = ((neg ^ (neg >> 1)) & 1) != 0;
+    uint32_t c = 0;
+    if (x.field(Field::CLAMP) && !x.field(Field::OMOD) && !((neg | abs) & 4) && constant(a[2], c) && c == 0x3f800000u) {
+      const Value t = negated ? product : m.bin(dxil::Bin::Sub, m.const_float(m.f32(), 0x80000000u), product, dxil::kFastMath);
+      const Value r = m.bin(dxil::Bin::Sub, m.f32c(1.0f), dx_f32(7, {t}), dxil::kFastMath);  // 1 - Saturate
+      v[x.field(Field::VDST)] = mark(i32(r), last_uniform);
+      return true;
+    }
+    if ((neg & 4) && negated) return fail("v_fma_legacy_f32 of -(a * b) - c");
+    const Value c2 = operand(2);
+    Value r;
+    if (negated) r = m.bin(dxil::Bin::Sub, c2, product, dxil::kFastMath);
+    else if (neg & 4) r = m.bin(dxil::Bin::Sub, product, c2, dxil::kFastMath);
+    else r = m.bin(dxil::Bin::Add, product, c2, dxil::kFastMath);
+    return write_v(x, r, true);
+  }
+
   bool valu(const rd::Instruction& x, std::string_view name) {
     if (x.form != rd::Form::Plain && x.form != rd::Form::Sdwa) return fail(std::string(name) + " in DPP form");
     if (name == "v_writelane_b32" || name == "v_readlane_b32") return lane_spill(x, name);
@@ -2686,6 +2717,7 @@ struct Lifter {
       const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1])), p2 = fmod(x, 2, f32(a[2]));
       return write_v(x, m.bin(dxil::Bin::Add, m.bin(dxil::Bin::Mul, p0, p1), p2), true);
     }
+    if (name == "v_fma_legacy_f32") return fma_legacy(x, a);
     if (name == "v_max3_f32" || name == "v_min3_f32") {
       if (!vop_sources(x, a, 3)) return false;
       const uint32_t op = name == "v_max3_f32" ? 35 : 36;

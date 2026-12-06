@@ -114,11 +114,33 @@ the round trip) and kept in `Module::set_dxc_layout()`:
   system values); a structured or typed buffer's once, at its first use (subscripts); a
   ByteAddressBuffer's at every method call. Never merged (our CSE keeps them).
 * **Constant buffer rows**: one `cbufferLoadLegacy` per row until a store (DXC's loads are
-  read-only calls; a store keeps two apart).
+  read-only calls; a store keeps two apart), **per type**: a row's float members are read by
+  `cbufferLoadLegacy.f32`, the others by `.i32`, two functions DXC's GVN never merges. A row read
+  both ways gets an f32 load where its first float member is read (`Module::retype_floats`): the
+  back end then loads that member again in the block that reads it (`0x724` in the entry, `0x720`
+  in the branch: a5096b26, 95982bea; the guess with `float scale; uint size;` is identical).
 * **Order**: each value is computed just before its first use; a vector's extracts right after
   the call that makes it; operands in operand order (left to right), except a store's value
   before its address (14fbdec2: computing the address first swaps the two descriptor loads);
   loads go to their first use but never past a store.
+* **Vector operations**: DXC scalarizes a vector operation into one instruction per component,
+  written one after another in component order, operation by operation (a5096b26's guess:
+  `uitofp` x, y, z, then `fmul` x, y, z, `fadd` x, y, z, ...). The lift finds them as groups of
+  like instructions, a lane each (`sink_to_uses`): seeded by a store's values (component order) or
+  by the two operands, used once, of an instruction (a reduction such as `min(v.x, v.y)`), grown
+  through the lanes' operands where those are like instructions (the same value in every lane is a
+  scalar the operation shares). A group not seeded by a store needs evidence: a shared operand (an
+  equal constant too) or the parts of one vector; else scalar code (`x * y + z * w`, written
+  operand by operand) would be taken for one. A group moves as one unit, its operands before its
+  first lane, by operand, then lane (a vector built of unlike parts, `uint2(p & 0xffff, p >> 16)`).
+  Units are placed users first (each after every unit that reads it, the latest ready one first,
+  the unmovable ones in their order), so lanes that lie apart in the console code come together;
+  lanes that read each other leave the block without groups.
+* **Math calls** (`dx.op.unary` / `binary` / `tertiary`: exp, log, saturate, FMad, ...) keep the
+  console code's order; a group of them goes together where the last of its lanes is. Moved to
+  their uses like operators they won 5 programs and lost 6: DXC's reassociation leaves operands
+  in an order that does not say which one it computed first (1104715c's `10 / w - 1`, computed
+  early), and a vector DXC made whole may be read as scalars only (bdd3f447's weights).
 * **Types**: a load whose components are only used as floats is the `.f32` overload, a store of
   floats too, constants of their type (no `bitcast i32 K to float`): with the `.i32` forms the
   registers differ (72173f3a).
@@ -403,12 +425,25 @@ arithmetic (`v_mul_f16` and others, rare), `v_fma_mixhi_f16`, packed `v_pk_*`.
 identical: the others are larger, and differ in order and registers (f3b7a0b9: the same
 instructions, the two gathers' coordinates computed in another order).
 
-What stops the rest now (first thing met, compute): `v_fma_legacy_f32` 518; a loop no path enters
-153; LDS (`ds_write2_b32` 125, `ds_write_b32` 92); a loop entered under a partial EXEC 114; heap
-descriptors at an offset that is not a whole number of slots (`s_load_dwordx4` 93, `x8` 66);
-`v_add_co_ci_u32` 82; a16/d16 images 80; `s_buffer_load_dwordx4` at a register offset across
-elements 68; a region still open where an outer one ends 64; ray tracing structures (PSV kind 16)
-64; `v_perm_b32` 62; `v_mul_hi_u32` 53.
+**`v_fma_legacy_f32`** (the GDK's dumps call it `v_mad_legacy_f32`; 518 programs stopped at it) is
+what the back end makes of `1 - saturate(a * b)`: `-a, b, 1.0 clamp` (a division `a / b` is
+`a * rcp(b)`, a legacy multiply). The product's first operand is src0 unless it is a constant
+(the constant goes to src0 and the negation to the other); `1 - saturate(-(a * b))` is the form
+without a negation (lab: HLSL through the GDK's dxc and the round trip; `1 - saturate(x)` with
+`x` a plain `fmul` gives it too, `saturate(1 - x)` does not). Lifted so (`Lifter::fma_legacy`); other forms (no clamp, 1 % of
+them) as a fast multiply and add.
+
+**297 lift, 174 identical** (compute, 2026-12-06; none lost against 169 of 285). Of the 125 that
+differ: 8 in registers only, 22 the same instructions in another order, 38 by 8 instructions or
+fewer, 56 by more.
+
+What stops the rest now (first thing met, compute): a loop no path enters 268; `s_bitset0_b32`
+144; LDS (`ds_write2_b32` 125, `ds_write_b32` 93); heap descriptors at an offset that is not a
+whole number of slots (`s_load_dwordx4` 119, `x8` 66); a loop entered under a partial EXEC 116; a
+branch into a region 110; `v_add_co_ci_u32` 82; a16/d16 images 81; `s_buffer_load_dwordx4` at a
+register offset across elements 68; `s2` read as data (a descriptor dword) 68; a region still open
+where an outer one ends 66; ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62;
+`s_cmpk_eq_i32` 54; `v_mul_hi_u32` 53.
 
 ## The census (25,889 containers, the GDK's dump)
 
