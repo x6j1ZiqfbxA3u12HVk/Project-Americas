@@ -56,10 +56,25 @@ struct UsedResource {
   uint32_t table_offset = 0, reg = 0, stride = 0;
 };
 
+// A descriptor the code loads, as the console compiler records it (the GDK dump's
+// bound_descriptor_loads / dynamic_descriptor_loads): u32 at record + 0x70 is B (in the payload);
+// at B: u64 0xDEADBEEFDEADBEEF, u32 the list (B + 0x18), u32 0, u32 the list's bytes, u32 7;
+// 16-byte entries, not aligned: u32 the load's byte offset in the code, u8 type (1 from a table,
+// 2 from the heap), u8 class (0 SRV, 1 UAV, 2 CBV, 3 sampler: not UsedResource's order), u16
+// DXIL resource kind, u32 register, u32 space (both 0 from the heap). Checked against the dump on
+// all 2,652 compute programs that have one (docs/notes/decompile.md).
+struct DescriptorLoad {
+  uint32_t code_offset = 0;
+  uint8_t type = 0, cls = 0;
+  uint16_t kind = 0;
+  uint32_t reg = 0, space = 0;
+};
+
 struct NativeProgram {
   HwStage stage = HwStage::Vs;
   std::vector<RootArrival> root_layout;
   std::vector<UsedResource> used;
+  std::vector<DescriptorLoad> descriptor_loads;
   uint64_t record_offset = 0;  // in the payload
   uint64_t code_offset = 0;
   uint64_t code_size = 0;

@@ -162,6 +162,27 @@ bool read_blob(std::span<const uint8_t> blob, NativeBlob& out, std::string& erro
         }
       }
     }
+    // The descriptors it loads (console_program.h, DescriptorLoad); none: B is 0 or past the end.
+    {
+      uint32_t b = 0, list = 0, zero = 0, bytes = 0;
+      uint64_t magic = 0;
+      if (read(p, record + 0x70, b) && b && read(p, b, magic) && magic == kAbsent && read(p, b + 8, list) && read(p, b + 12, zero) &&
+          read(p, b + 16, bytes) && list <= p.size() && p.size() - list >= bytes) {
+        for (uint32_t k = 0; k + 16 <= bytes; k += 16) {
+          DescriptorLoad d;
+          const uint64_t at = uint64_t{list} + k;
+          uint16_t kind = 0;
+          read(p, at, d.code_offset);
+          d.type = p[at + 4];
+          d.cls = p[at + 5];
+          read(p, at + 6, kind);
+          d.kind = kind;
+          read(p, at + 8, d.reg);
+          read(p, at + 12, d.space);
+          prog.descriptor_loads.push_back(d);
+        }
+      }
+    }
     prog.wave32 = (prog.flags >> 5) & 1;
     prog.vgprs = regs & 0x3FF;
     prog.sgprs = (regs >> 20) & 0xFF;

@@ -32,6 +32,8 @@ enum class SKind : uint8_t {
   RootHi,
   RootConst,  // dword b of root parameter a's 32-bit constants
   Heap,       // a directly indexed heap's address (a: 5 resources, 6 samplers)
+  FirstLane,  // the first lane running (s_ff1 of a mask every running lane has: EXEC and the
+              // lanes live at the start; under whole quad mode the back end's readfirstlane)
 };
 
 struct S {
@@ -101,6 +103,28 @@ struct Lifter {
   std::vector<Value> handle;
   std::vector<Value> shared;  // its one annotateHandle, where DXC writes one for all uses (use())
   std::vector<dxil::Block> shared_at;  // the block it is in
+  // Descriptors loaded from the heap (ResourceDescriptorHeap[i], SamplerDescriptorHeap[i]):
+  // descriptor index p.used.size() + k. Their class (UsedResource's: 0 SRV, 1 sampler, 2 CBV, 3
+  // UAV) and DXIL kind from the program's descriptor loads, the heap index the code made.
+  struct HeapDesc {
+    Value index = kNone;
+    uint8_t cls = 0;
+    uint32_t kind = 0;
+    Value shared = kNone;
+    dxil::Block shared_at = 0;
+  };
+  std::vector<HeapDesc> heap;
+  bool is_heap(uint32_t index) const { return index >= p.used.size(); }
+  // A heap descriptor the program's descriptor loads leave out (they list only some): its kind
+  // and class from its first use, as the listed ones show them (docs/notes/decompile.md).
+  void infer(uint32_t index, dxil::ResourceKind kind, bool write) {
+    if (!is_heap(index)) return;
+    HeapDesc& d = heap[index - p.used.size()];
+    if (d.kind) return;
+    d.kind = static_cast<uint32_t>(kind);
+    d.cls = write ? 3 : 0;
+  }
+  uint8_t cls_of(uint32_t index) const { return is_heap(index) ? heap[index - p.used.size()].cls : p.used[index].kind; }
   // Constant buffer rows read since the last write (the block each is in, the row).
   std::map<std::pair<Value, Value>, std::pair<dxil::Block, Value>> rows;
   // Per VGPR: last set by a v_mov from an immediate. Stores of such registers only were single
@@ -742,6 +766,7 @@ struct Lifter {
 
   // The handle of used resource `index`, annotated for this use, if PSV0 says it is of `kind`.
   Value use(uint32_t index, dxil::ResourceKind kind) {
+    if (is_heap(index)) return use_heap(index - p.used.size(), kind);
     const LiftResource* r = psv_of(index);
     if (!r) return kNone;
     if (r->kind != static_cast<uint32_t>(kind)) {
@@ -773,12 +798,44 @@ struct Lifter {
   // texture, sampler or UAV again at its next use (it reuses one only up to such a write).
   void wrote() {
     rows.clear();
+    for (HeapDesc& d : heap) d.shared = kNone;
     for (size_t k = 0; k < shared.size(); ++k) {
       if (info.resources[k].kind != static_cast<uint32_t>(dxil::ResourceKind::CBuffer)) shared[k] = kNone;
     }
   }
 
+  // A heap descriptor's handle for this use: createHandleFromHeap and its annotateHandle, as DXC
+  // writes them where the code uses it (a ByteAddressBuffer at each call; others shared until a
+  // write, where the first dominates). Properties as for bound resources: the kind, the UAV bit;
+  // a typed resource's elements f32 x 4 (not in the code).
+  Value use_heap(size_t k, dxil::ResourceKind kind) {
+    HeapDesc& d = heap[k];
+    if (d.kind != static_cast<uint32_t>(kind)) {
+      fail("a heap descriptor of kind " + std::to_string(d.kind) + " where the code accesses kind " + std::to_string(static_cast<int>(kind)));
+      return kNone;
+    }
+    const bool raw = kind == dxil::ResourceKind::RawBuffer;
+    if (!raw && d.shared != kNone && dominates(d.shared_at, m.current())) return d.shared;
+    uint32_t p0 = d.kind, p1 = 0;
+    if (d.cls == 3) p0 |= 0x1000;  // UAV
+    if (kind == dxil::ResourceKind::StructuredBuffer || kind == dxil::ResourceKind::CBuffer) {
+      fail("a structured or constant buffer from the heap (its size is not in the code; not lifted yet)");
+      return kNone;
+    }
+    if (!raw && kind != dxil::ResourceKind::Sampler) p1 = 9 | (4u << 8);
+    const Value h = m.heap_handle(d.index, d.cls == 1, false, p0, p1);
+    if (!raw) {
+      d.shared = h;
+      d.shared_at = m.current();
+    }
+    return h;
+  }
+
   uint32_t kind_of(uint32_t index) {
+    if (is_heap(index)) {
+      if (heap[index - p.used.size()].kind == 0) fail("a heap descriptor the program's descriptor loads do not list, used by vector memory");
+      return heap[index - p.used.size()].kind;
+    }
     const LiftResource* r = psv_of(index);
     return r ? r->kind : 0;
   }
@@ -894,6 +951,16 @@ struct Lifter {
   // its own. A lane chosen by a register is a wave operation (not lifted yet).
   bool lane_spill(const rd::Instruction& x, std::string_view name) {
     const uint32_t lane_f = x.field(Field::SRC1);
+    if (name == "v_readlane_b32" && lane_f < s.size() && s[lane_f].kind == SKind::FirstLane) {
+      // The first running lane's value: as it is when every lane has it, else WaveReadLaneFirst.
+      const uint32_t src = x.field(Field::SRC0), sd = x.field(Field::VDST);
+      if (src < 256) return fail("v_readlane_b32 of a scalar operand");
+      const Value a = v[src - 256];
+      if (a == kNone) return fail("v" + std::to_string(src - 256) + " read before written");
+      if (sd >= kVcc) return fail("v_readlane_b32 to s" + std::to_string(sd));
+      const Value r = uniform(a) ? a : m.dx_call(118, "waveReadLaneFirst", m.i32(), m.i32(), {m.i32()}, dxil::Attr::None, {a});
+      return set_scalar(sd, r);
+    }
     if (lane_f < 128 || lane_f > 191) return fail(std::string(name) + " at a lane a register chooses");
     const uint32_t lane = lane_f - 128;
     if (name == "v_writelane_b32") {
@@ -1385,6 +1452,16 @@ struct Lifter {
       scc = kNone;
       return true;
     }
+    if (name == "s_ff1_i32_b32" && is_mask(src)) {
+      Value bit;
+      bool k = false;
+      if (!mask(src, bit)) return false;
+      if (!known(bit, k) || !k) return fail("s_ff1_i32_b32 of a lane mask not every running lane has (WaveReadLaneAt: not lifted yet)");
+      if (dst >= kVcc) return fail("s_ff1_i32_b32 to s" + std::to_string(dst));
+      s[dst] = {SKind::FirstLane};
+      scc = kNone;
+      return true;
+    }
     Value a;
     if (!source(src, x, a)) return false;
     if (name == "s_mov_b32") return set_scalar(dst, a);
@@ -1561,16 +1638,65 @@ struct Lifter {
     return o + w == 32 ? l : m.and_(l, m.u32(w == 32 ? 0xFFFFFFFFu : (1u << w) - 1u));
   }
 
+  // A descriptor from the heap: s_load_dwordx4 / x8 from the heap's address (its high half 0) at
+  // the index times the slot (32 bytes a resource, 16 a sampler): a register offset the code
+  // shifted, or a constant (SamplerDescriptorHeap[K]). Its class and kind are in the program's
+  // descriptor loads, at this load's place.
+  bool heap_load(const rd::Instruction& x, std::string_view name, const S& lo, const S& hi, uint32_t dst, uint32_t count,
+                 int32_t imm, uint32_t soff) {
+    uint32_t c = 1;
+    if (hi.kind != SKind::Value || !constant(hi.v, c) || c != 0) return fail(std::string(name) + " from the heap without its high half 0");
+    if (count != 4 && count != 8) return fail(std::string(name) + " from the heap");
+    const DescriptorLoad* d = nullptr;
+    for (const DescriptorLoad& e : p.descriptor_loads) {
+      if (e.code_offset == pos * 4) d = &e;
+    }
+    // (The list leaves some out: their kind comes from their first use, infer().)
+    if (d && d->type != 2) return fail(std::string(name) + " from the heap, listed as from a table");
+    static const uint8_t kCls[] = {0, 3, 2, 1};  // SRV, UAV, CBV, sampler -> UsedResource's classes
+    if (d && d->cls > 3) return fail(std::string(name) + " of descriptor class " + std::to_string(d->cls));
+    const bool sampler = lo.a == 6;
+    if (d && sampler != (d->cls == 3)) return fail(std::string(name) + " from the other heap than its class");
+    const uint32_t slot = sampler ? 4 : 5;  // log2 of the slot's bytes
+    if (imm < 0 || imm % (1 << slot)) return fail(std::string(name) + " from the heap at offset " + std::to_string(imm));
+    Value index = kNone;
+    if (soff != kNull) {
+      Value off;
+      if (!source(soff, x, off)) return false;
+      uint32_t k = 0;
+      if (constant(off, k)) {
+        if (k % (1u << slot)) return fail(std::string(name) + " from the heap at offset " + std::to_string(k));
+        index = m.u32(k >> slot);
+      } else {
+        const auto it = shifted.find(off);
+        if (it == shifted.end() || it->second.second < slot) return fail(std::string(name) + " from the heap at an offset not a whole number of slots");
+        index = it->second.second == slot ? it->second.first : shift(dxil::Bin::Shl, it->second.first, m.u32(it->second.second - slot));
+      }
+      if (imm) index = m.add(index, m.u32(static_cast<uint32_t>(imm) >> slot));
+    } else {
+      index = m.u32(static_cast<uint32_t>(imm) >> slot);
+    }
+    HeapDesc h;
+    h.index = index;
+    h.cls = d ? kCls[d->cls] : sampler ? 1 : 0;
+    h.kind = d ? d->kind : sampler ? static_cast<uint32_t>(dxil::ResourceKind::Sampler) : 0;  // 0: from its first use (infer)
+    const uint32_t id = static_cast<uint32_t>(p.used.size() + heap.size());
+    heap.push_back(h);
+    for (uint32_t k = 0; k < count; ++k) s[dst + k] = {SKind::Desc, kNone, id, k};
+    return true;
+  }
+
   bool smem(const rd::Instruction& x, std::string_view name) {
     const uint32_t base = x.field(Field::SBASE) * 2, dst = x.field(Field::SDATA), count = count_of(name);
     const int32_t imm = static_cast<int32_t>(x.field(Field::OFFSET) << 11) >> 11;
     const uint32_t soff = x.field(Field::SOFFSET);
     if (name.starts_with("s_load_dword")) {
-      if (soff != kNull) return fail(std::string(name) + " with a register offset");
       // Copies: the load may write over its own address (s_load_dwordx4 s[0:3], s[2:3]).
       const S lo = s[base];
       const S hi = s[base + 1];
       uint32_t c = 1;
+      if (lo.kind == SKind::Heap) return heap_load(x, name, lo, hi, dst, count, imm, soff);
+      if (soff != kNull) return fail(std::string(name) + " with a register offset");
       const bool hi_ok = (hi.kind == SKind::TableHi && hi.a == lo.a) || (hi.kind == SKind::Value && constant(hi.v, c) && c == 0);
       if (lo.kind != SKind::TableLo || !hi_ok) {
         return fail(std::string(name) + " from s[" + std::to_string(base) + ":" + std::to_string(base + 1) + "] (not a root table)");
@@ -1602,7 +1728,8 @@ struct Lifter {
       if (constant(off, c) && c == 0) off = kNone;
     }
     std::vector<Value> words;
-    const uint8_t kind = p.used[index].kind;
+    infer(index, dxil::ResourceKind::RawBuffer, false);
+    const uint8_t kind = cls_of(index);
     const uint32_t res_kind = kind_of(index);
     if (res_kind == 0) return false;
     if (kind == 2) {
@@ -1651,7 +1778,7 @@ struct Lifter {
       // A StructuredBuffer read at a uniform element (element_of). At a constant address the
       // back end merges DXC's loads (a member or a vector each) up to four dwords within an
       // element; at a register offset it does not: one load each.
-      const uint32_t stride = p.used[index].stride;
+      const uint32_t stride = is_heap(index) ? 0 : p.used[index].stride;
       if (stride == 0 || stride % 4) return fail(std::string(name) + " from a structured buffer of stride " + std::to_string(stride));
       if (imm < 0) return fail(std::string(name) + " at offset " + std::to_string(imm));
       for (uint32_t k = 0; k < count;) {
@@ -1681,8 +1808,32 @@ struct Lifter {
   // ---- vector instructions ----
 
   // VOP operands: src0 (9 bits), src1 (VOP2 / VOPC: a VGPR; VOP3: 9 bits), src2 (VOP3).
+  // SDWA: a source's byte or word (sel 0-3 BYTE_n, 4 WORD_0, 5 WORD_1, 6 DWORD), zero- or
+  // sign-extended, as the shifts and masks DXC wrote.
+  Value sdwa_sel(Value a, uint32_t sel, bool sext) {
+    if (sel >= 6) return a;
+    const uint32_t lo = sel <= 3 ? 8 * sel : (sel == 4 ? 0 : 16), bits = sel <= 3 ? 8 : 16;
+    if (sext) {
+      const Value up = lo + bits == 32 ? a : m.bin(dxil::Bin::Shl, a, m.u32(32 - lo - bits));
+      return m.bin(dxil::Bin::AShr, up, m.u32(32 - bits));
+    }
+    if (lo + bits == 32) return m.bin(dxil::Bin::LShr, a, m.u32(lo));
+    const Value sh = lo ? m.bin(dxil::Bin::LShr, a, m.u32(lo)) : a;
+    return m.and_(sh, m.u32((1u << bits) - 1));
+  }
+  bool sdwa_raw = false;  // vop_sources: SDWA sources without their selection
   bool vop_sources(const rd::Instruction& x, Value* out, int n) {
     last_uniform = true;
+    if (x.form == rd::Form::Sdwa) {
+      if (n > 2) return fail("three sources in SDWA form");
+      for (int k = 0; k < n; ++k) {
+        const uint32_t r = x.field(k == 0 ? Field::VSRC0 : Field::VSRC1), sgpr = x.field(k == 0 ? Field::S0 : Field::S1);
+        if (!source(sgpr ? r : 256 + r, x, out[k])) return false;
+        if (!sdwa_raw) out[k] = sdwa_sel(out[k], x.field(k == 0 ? Field::SRC0_SEL : Field::SRC1_SEL), x.field(k == 0 ? Field::SRC0_SEXT : Field::SRC1_SEXT) != 0);
+        last_uniform = last_uniform && uniform(out[k]);
+      }
+      return true;
+    }
     if (x.encoding == rd::Encoding::Vop3) {
       const Field f[] = {Field::SRC0, Field::SRC1, Field::SRC2};
       for (int k = 0; k < n; ++k) {
@@ -1705,6 +1856,11 @@ struct Lifter {
 
   // VOP3's float input modifiers on source k (|x| then -x).
   Value fmod(const rd::Instruction& x, int k, Value f) {
+    if (x.form == rd::Form::Sdwa) {
+      if (x.field(k == 0 ? Field::SRC0_ABS : Field::SRC1_ABS)) f = dx_f32(6, {f});
+      if (x.field(k == 0 ? Field::SRC0_NEG : Field::SRC1_NEG)) f = m.bin(dxil::Bin::Sub, m.const_float(m.f32(), 0x80000000u), f);
+      return f;
+    }
     if (x.encoding != rd::Encoding::Vop3) return f;
     if ((x.field(Field::ABS) >> k) & 1) f = dx_f32(6, {f});  // FAbs
     if ((x.field(Field::NEG) >> k) & 1) f = m.bin(dxil::Bin::Sub, m.const_float(m.f32(), 0x80000000u), f);
@@ -1712,8 +1868,31 @@ struct Lifter {
   }
 
   bool write_v(const rd::Instruction& x, Value r, bool is_float) {
+    if (x.form == rd::Form::Sdwa) {
+      if (const uint32_t o = x.field(Field::OMOD)) {
+        if (!is_float) return fail("an output modifier on an integer (SDWA)");
+        r = m.bin(dxil::Bin::Mul, r, m.f32c(o == 1 ? 2.0f : o == 2 ? 4.0f : 0.5f), dxil::kFastMath);
+      }
+      if (x.field(Field::CLAMP)) {
+        if (!is_float) return fail("an integer clamp (SDWA)");
+        r = dx_f32(7, {r});
+      }
+      const uint32_t sel = x.field(Field::DST_SEL), unused = x.field(Field::DST_UNUSED);
+      if (sel < 6) {
+        if (unused != 0) return fail(unused == 2 ? "SDWA dst_unused:UNUSED_PRESERVE (16-bit halves)" : "SDWA dst_unused:UNUSED_SEXT");
+        Value ri = is_float ? i32(r) : r;
+        if (sel == 5) ri = m.bin(dxil::Bin::Shl, ri, m.u32(16));
+        else if (sel == 4) ri = m.and_(ri, m.u32(0xffff));
+        else if (sel == 3) ri = m.bin(dxil::Bin::Shl, ri, m.u32(24));
+        else if (sel == 0) ri = m.and_(ri, m.u32(0xff));
+        else ri = m.bin(dxil::Bin::Shl, m.and_(ri, m.u32(0xff)), m.u32(8 * sel));
+        v[x.field(Field::VDST)] = mark(ri, last_uniform);
+        return true;
+      }
+    }
     if (is_float && x.encoding == rd::Encoding::Vop3) {
-      if (x.field(Field::OMOD)) return fail("an output modifier");
+      // The output modifier: DXC's multiply by 2, 4 or 0.5 (x / 2) the back end folded in.
+      if (const uint32_t o = x.field(Field::OMOD)) r = m.bin(dxil::Bin::Mul, r, m.f32c(o == 1 ? 2.0f : o == 2 ? 4.0f : 0.5f), dxil::kFastMath);
       if (x.field(Field::CLAMP)) r = dx_f32(7, {r});  // Saturate
     }
     v[x.field(Field::VDST)] = mark(is_float ? i32(r) : r, last_uniform);
@@ -1721,7 +1900,7 @@ struct Lifter {
   }
 
   bool valu(const rd::Instruction& x, std::string_view name) {
-    if (x.form != rd::Form::Plain) return fail(std::string(name) + " in SDWA or DPP form");
+    if (x.form != rd::Form::Plain && x.form != rd::Form::Sdwa) return fail(std::string(name) + " in DPP form");
     if (name == "v_writelane_b32" || name == "v_readlane_b32") return lane_spill(x, name);
     if (x.encoding == rd::Encoding::Vopc || name.starts_with("v_cmp")) return compare(x, name);
     Value a[3];
@@ -1784,6 +1963,25 @@ struct Lifter {
         return write_v(x, dx_i32(op, "binary", {a[0], a[1]}), false);
       }
     }
+    // Three-operand forms the back end makes of two (performMinMaxCombine): max(max(a, b), c);
+    // med3 of a value and two constants lo <= hi is clamp(x, lo, hi): min(max(x, lo), hi).
+    static const std::pair<const char*, uint32_t> minmax3[] = {
+        {"v_max3_i32", 37}, {"v_min3_i32", 38}, {"v_max3_u32", 39}, {"v_min3_u32", 40}};
+    for (const auto& [n, op] : minmax3) {
+      if (name == n) {
+        if (!vop_sources(x, a, 3)) return false;
+        return write_v(x, dx_i32(op, "binary", {dx_i32(op, "binary", {a[0], a[1]}), a[2]}), false);
+      }
+    }
+    if (name == "v_med3_i32" || name == "v_med3_u32") {
+      if (!vop_sources(x, a, 3)) return false;
+      const bool sg = name == "v_med3_i32";
+      uint32_t lo = 0, hi = 0;
+      if (!constant(a[1], lo) || !constant(a[2], hi) || (sg ? static_cast<int32_t>(lo) > static_cast<int32_t>(hi) : lo > hi)) {
+        return fail(std::string(name) + " not a clamp to constants");
+      }
+      return write_v(x, dx_i32(sg ? 38 : 40, "binary", {dx_i32(sg ? 37 : 39, "binary", {a[0], a[1]}), a[2]}), false);
+    }
     if (name == "v_not_b32") {
       if (!vop_sources(x, a, 1)) return false;
       return write_v(x, m.xor_(a[0], m.u32(0xFFFFFFFFu)), false);
@@ -1797,8 +1995,16 @@ struct Lifter {
     }
     if (name.starts_with("v_cvt_f32_ubyte")) {
       // Byte n of a, as a float: shifts and a mask (as HLSL writes them), then the conversion.
-      if (!vop_sources(x, a, 1)) return false;
-      const uint32_t n = static_cast<uint32_t>(name.back() - '0');
+      sdwa_raw = true;
+      const bool got = vop_sources(x, a, 1);
+      sdwa_raw = false;
+      if (!got) return false;
+      uint32_t n = static_cast<uint32_t>(name.back() - '0');
+      if (x.form == rd::Form::Sdwa) {
+        const uint32_t sel = x.field(Field::SRC0_SEL);
+        n += sel <= 3 ? sel : sel == 5 ? 2 : 0;
+        if (n > 3 || x.field(Field::SRC0_SEXT)) return fail(std::string(name) + " of a byte past the dword (SDWA)");
+      }
       const Value b = bitfield(a[0], 8 * n, 8, false);
       return b != kNone && write_v(x, m.cast(dxil::Cast::UiToFp, b, m.f32()), true);
     }
@@ -1890,6 +2096,12 @@ struct Lifter {
       const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1])), p2 = fmod(x, 2, f32(a[2]));
       return write_v(x, m.bin(dxil::Bin::Add, m.bin(dxil::Bin::Mul, p0, p1), p2), true);
     }
+    if (name == "v_max3_f32" || name == "v_min3_f32") {
+      if (!vop_sources(x, a, 3)) return false;
+      const uint32_t op = name == "v_max3_f32" ? 35 : 36;
+      const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1])), p2 = fmod(x, 2, f32(a[2]));
+      return write_v(x, dx_f32(op, {dx_f32(op, {p0, p1}), p2}), true);
+    }
     if (name == "v_med3_f32") {
       if (!vop_sources(x, a, 3)) return false;
       const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1])), p2 = fmod(x, 2, f32(a[2]));
@@ -1952,7 +2164,10 @@ struct Lifter {
     }
   }
   // A VOP3 compare's scalar destination: in the VDST bits (VOP3a: the layout has no SDST).
-  static uint32_t compare_dst(const rd::Instruction& x) { return x.has_field(Field::SDST) ? x.field(Field::SDST) : x.field(Field::VDST); }
+  static uint32_t compare_dst(const rd::Instruction& x) {
+    if (x.form == rd::Form::Sdwa) return x.field(Field::SD) ? x.field(Field::SDST) : kVcc;
+    return x.has_field(Field::SDST) ? x.field(Field::SDST) : x.field(Field::VDST);
+  }
 
   bool compare(const rd::Instruction& x, std::string_view name) {
     // v_cmp_<op>_<type>: the lane's bit into VCC (VOPC) or SDST (VOP3); v_cmpx_<op>_<type>:
@@ -2004,7 +2219,7 @@ struct Lifter {
         return true;
       });
     }
-    const uint32_t dst = x.encoding == rd::Encoding::Vop3 ? compare_dst(x) : kVcc;
+    const uint32_t dst = x.encoding == rd::Encoding::Vop3 || x.form == rd::Form::Sdwa ? compare_dst(x) : kVcc;
     if (dst == kExecLo) return fail(std::string(name) + " into EXEC (control flow)");
     set_mask(dst, mark(bit, last_uniform));
     return true;
@@ -2022,6 +2237,9 @@ struct Lifter {
     uint32_t so_c = 1;
     const bool so_zero = constant(so, so_c) && so_c == 0;
     const bool format = name.find("_format_") != std::string_view::npos;
+    infer(index,
+          format && idxen ? dxil::ResourceKind::TypedBuffer : idxen ? dxil::ResourceKind::StructuredBuffer : dxil::ResourceKind::RawBuffer,
+          !name.starts_with("buffer_load"));
     // 16-bit elements (two to a register): types the lift does not make yet.
     if (name.find("_d16") != std::string_view::npos) return fail(std::string(name) + " (16-bit elements)");
     const bool store = name.starts_with("buffer_store");
@@ -2062,7 +2280,7 @@ struct Lifter {
     if (!structured && kind == static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
       // A structured buffer at a byte offset the code made (element_of): its element and the
       // byte in it, as DXC wrote them.
-      const uint32_t stride = p.used[index].stride;
+      const uint32_t stride = is_heap(index) ? 0 : p.used[index].stride;
       Value off = kNone;
       if (offen && !vreg(vaddr, off)) return false;
       if (!so_zero) {
@@ -2226,7 +2444,8 @@ struct Lifter {
     uint32_t index = 0;
     if (!descriptor(x.field(Field::SRSRC) * 4, 8, index)) return false;
     const dxil::ResourceKind want = kKinds[dim];
-    const bool uav = p.used[index].kind == 3;
+    infer(index, want, k == K::Store);
+    const bool uav = cls_of(index) == 3;
     const dxil::Type ti = m.i32(), f32t = m.f32();
     const Value ui = m.undef(ti), uf = m.undef(f32t);
     const auto coord = [&](uint32_t j, bool fl) { return j < nc ? co[j] : fl ? uf : ui; };

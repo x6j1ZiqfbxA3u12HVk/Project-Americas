@@ -244,31 +244,60 @@ min/max LOD u4.8; word 2: LOD bias s5.8 [13:0], mag/min filter [21:20][23:22], m
 
 **204 lift, 141 identical** (compute, 2026-12-06).
 
-What stops the rest now (first thing met, compute): SDWA forms (`v_xor_b32 ... sel:WORD_1` and
-others) 704 (+58 `v_cvt_f32_u32` SDWA); descriptors loaded at a register offset 467 (heap
-indexing, below); LDS (`ds_write2_b32` 117, `ds_write_b32` 90, ...); samplers from the heap 93;
-output modifiers 84; image a16/d16 73; ray tracing structures (PSV kind 16) 64; `s_cbranch_scc0`
-on an SCC the lift does not know 50; `v_mul_hi_u32` (division by a constant) 49; loops (backward
-branches) ~36; a region still open where an outer one ends 33.
+What stopped the rest at 141 / 204: SDWA forms 704; descriptors at a register offset 467 (heap
+indexing); LDS ~200; samplers from the heap 93; output modifiers 84; the rest below.
 
-**Descriptors from the heap** (research 2026-12-06, not lifted yet; `ResourceDescriptorHeap[i]` /
-`SamplerDescriptorHeap[i]`, SM 6.6): all 467 register-offset `s_load_dwordx4/x8` refusals are heap
-indexing, none are resource arrays (PSV0, the used-resource list and the root layout leave heap
+**Descriptors from the heap** (2026-12-06, lifted; `ResourceDescriptorHeap[i]` /
+`SamplerDescriptorHeap[i]`, SM 6.6): all 467 register-offset `s_load_dwordx4/x8` refusals were heap
+indexing, none resource arrays (PSV0, the used-resource list and the root layout leave heap
 resources out, apart from the two heap-pointer user SGPRs, root layout types 5 and 6). The load is
 `s_load_dwordx4/x8 s[..], s[heap:heap+1], sOff` with the pointer's high half 0 (the back end may
-reuse the other heap's SGPR for that 0: `s_mov` must carry the heap kind); resource slots are 32
+reuse the other heap's SGPR for that 0: `s_mov` carries the heap kind); resource slots are 32
 bytes (`s_lshl_b32 sOff, idx, 5`), sampler slots 16 (`<< 4`; `SamplerDescriptorHeap[K]` is an
 immediate offset 16*K; no resource load uses an immediate). x8 is an image T#, x4 a buffer V# or a
-sampler S#. DXIL: `createHandleFromHeap(218, idx, i1 sampler, i1 nonuniform)` then
-`annotateHandle(216, h, props)` at the use. `NonUniformResourceIndex` is a waterfall loop in the
-console code (`v_readfirstlane`, `v_cmpx_eq_u32 exec`, ..., `s_cbranch_execnz` back): one handle
-with nonuniform true in DXIL; `v_readfirstlane` with no `cmpx` after it is a uniform index that sat
-in a VGPR. The class and kind of each load are in the program's record: u32 at record+0x70 = B (in
-the payload): u64 0xDEADBEEFDEADBEEF, u32 list offset (B+0x18), u32 0, u32 list bytes, u32 7; then
-16-byte entries (not aligned): u32 code byte offset, u8 load type (1 table, 2 heap), u8 class (0
-SRV, 1 UAV, 2 CBV, 3 sampler), u16 DXIL resource kind, u32 register, u32 space (0 for heap loads).
-Shader flags gain bit 30 (resource heap indexing). An HLSL guess for 9e6396bd
-(`ByteAddressBuffer h = ResourceDescriptorHeap[T71[R.w].heap]; h.Load(84)`) is identical.
+sampler S#. Lifted as `createHandleFromHeap(218, idx, i1 sampler, i1 false)` +
+`annotateHandle(216, h, props)` where the code uses it (a ByteAddressBuffer at each call, others
+shared until a write, as bound ones; `Lifter::heap_load`, `use_heap`; 9e6396bd identical).
+`NonUniformResourceIndex` is a waterfall loop in the console code (`v_readfirstlane`, `v_cmpx_eq_u32
+exec`, ..., `s_cbranch_execnz` back): one handle with nonuniform true in DXIL (with loops; not yet).
+Class and kind: the program's record lists some descriptor loads (`NativeProgram::descriptor_loads`:
+u32 at record+0x70 = B in the payload; u64 0xDEADBEEFDEADBEEF, u32 list offset (B+0x18), u32 0, u32
+list bytes, u32 7; 16-byte entries, not aligned: u32 code byte offset, u8 load type (1 table, 2
+heap), u8 class (0 SRV, 1 UAV, 2 CBV, 3 sampler), u16 DXIL resource kind, u32 register, u32
+space). The list leaves many loads out (no rule found: listed and unlisted ones feed the same
+instructions), so an unlisted one takes its kind from its first use, as the listed ones show it
+(all compute dumps): `s_buffer_load` a ByteAddressBuffer SRV; `buffer_load_dword*` without idxen
+raw, with idxen structured; `_format_` with idxen typed; stores and atomics UAV; images by their dim;
+the sampler heap a sampler. Structured and constant buffers from the heap wait (their stride or size
+is not in the code). An HLSL guess for 9e6396bd (`ByteAddressBuffer h =
+ResourceDescriptorHeap[T71[R.w].heap]; h.Load(84)`) is identical, and so is the lift.
+
+**SDWA** (2026-12-06, from a research agent's survey and patch): a source's `src_sel` BYTE_n /
+WORD_n is DXC's shift and mask (`lshr x, 16`; `and x, 0xffff`; `and (lshr x, 8), 255`; sext: `ashr`),
+`dst_sel` with UNUSED_PAD a shift or mask of the result (UNUSED_PRESERVE, 16-bit halves, refused);
+SDWA compares write VCC or SDST (the SD bit). The game's HLSL behind the common forms: `x ^= x >>
+16` (`v_xor_b32 ... src0_sel:WORD_1`), `float(u >> 16)` (`v_cvt_f32_u32 ... WORD_1`), `w & (u >>
+16)`, `(uint(f) << 16) | (u & 0xffff)` (`dst_sel:WORD_1`). DPP forms (`row_mirror`, `dpp8`,
+`row_shr`) are wave reductions (WaveActiveSum/BitOr...): not yet.
+
+**Output modifiers**: `mul:2`, `mul:4`, `div:2` are DXC's `fmul fast x, 2.0 / 4.0 / 0.5` folded
+into the instruction (before the clamp). **Whole quad mode**: programs that sample keep the
+lanes live at the start (`s_mov_b32 s104, exec_lo; s_wqm_b32 exec_lo, exec_lo`); the back end's
+readfirstlane is then `s_and_b32 s0, s104, exec_lo; s_ff1_i32_b32 s0, s0; v_readlane_b32 s0, v, s0`
+(the first live lane running): lifted as readfirstlane (the value, or WaveReadLaneFirst where
+lanes differ). **max3 / min3** are `max(max(a, b), c)` (AMDGPU's performMinMaxCombine), int `med3`
+of constants lo <= hi is `min(max(x, lo), hi)` (clamp).
+
+**223 lift, 145 identical** (compute, 2026-12-06). The new ones that differ are larger programs
+where the order of independent values or registers differ (lab work).
+
+What stops the rest now (first thing met, compute): loops (backward branches: `s_cbranch_scc0`
+329, `s_branch` 295, others) ~650; `tbuffer_load_format_xy ... format:[BUF_FMT_16_16_SNORM] offen`
+on a ByteAddressBuffer 379 (two snorm16 to floats from a raw buffer: an Xbox intrinsic? to read in
+the GDK docs); LDS (`ds_write2_b32` 118, `ds_write_b32` 91, `ds_swizzle` 27); samplers from a table
+105; `v_add_co_ci_u32` (64-bit adds) 82; a16/d16 images 74; ray tracing structures (PSV kind 16)
+64; `v_perm_b32` 62; `v_mul_hi_u32` (division by a constant) 53; `s_cbranch_scc0` on an unknown SCC
+50; `v_fma_mix_f32` 45; a region still open where an outer one ends 41.
 
 ## The census (25,889 containers, the GDK's dump)
 
