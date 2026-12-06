@@ -674,13 +674,80 @@ index into a table, 112) are next.
   list up by it (a moved heap load had found another load's record: "from the other heap than its
   class", "listed as from a table").
 
-Seen, not done yet: the game's half dot products stay packed (`v_pk_mul_f16`, `v_pk_fma_f16`,
+### Descriptors chosen by the path, tails merged into regions, scans, gathers at a level (2,093 lift)
+
+* **Tail merging of accesses.** Lab (GDK dxc + round trip): the back end never sinks two
+  accesses on its own (`if (c) A[id] = v; else B[id] = v;` keeps a store and an `s_endpgm` on each
+  side), DXC refuses a resource chosen by a branch ("local resource not guaranteed to map to unique
+  global resource"), and a resource array or heap index chosen by the branch gives one load at a
+  register offset. So the game's one access after a join, with the descriptor loaded at a
+  different constant offset on each path, is LLVM's tail merging after register allocation of
+  two accesses that came out alike. Undone: at a uniform join, a descriptor register that holds a
+  different descriptor on each path becomes a choice (`SKind::Choice`, with a phi of the path's
+  number); an image, buffer or `s_buffer_load` access through a choice is lifted once per path
+  (`split_access`: a branch on the path number, every choice of that join resolved to the path's
+  descriptor) and the results joined.
+* **Tails merged into a region** (was the largest stop after the heap buffers, 131 programs): a
+  uniform `s_branch` from one path jumps to the last straight stretch of another path, which runs
+  there inside an EXEC region it opened, up to the `s_mov exec, sN` that ends it (the cubic solver
+  in 0a7ce145: the linear case's `t = |d| >= eps ? t : -1` jumps into the quadratic case's
+  identical `v_cndmask`). The same tail merging. Undone: the refusal (`arrive`) records the target
+  (`kDupHint`) and the program is lifted again; then the jump lifts its own copy of the stretch
+  (`tail_copy`, straight code only) and goes to the EXEC restore, as a jump past the region does.
+  The round trip merges the tails again. 126 of the 131 lift; 5 stop at loops entered under a
+  partial EXEC.
+* **A divergent loop's exit inside an if that ends at the latch** (`if (c) { x = 0; break; }` as
+  the loop's last statement: the if's threads drop themselves from the loop's mask and EXEC is
+  only restored by the back-edge tail): the ifs opened inside the loop join at the latch first.
+* **The atomic optimizer of a value that differs between lanes** (26 programs): the whole-wave
+  section's DPP reduction (`WaveActiveSum`, wave_reduce) feeds the first lane's atomic, and each
+  lane's result is the first lane's plus a whole-wave **prefix sum**: `v_cndmask vT, 0, vX`, a copy,
+  DPP `row_shr` 1, 2, 4, 8 adds, `v_permlanex16` under EXEC 0xffff0000, (wave64) lane 31's total
+  added to the high half, then `v_sub vU, vU, vT` (exclusive): `WavePrefixSum(x)` (wave_scan).
+  Undone like the uniform form: each thread adds its own x, and the tail `readfirstlane(old) +
+  WavePrefixSum(x)` is the thread's own result. The dead `WaveActiveSum` goes. Two came back
+  bit-identical.
+* **`XB_GatherLevel`** (`image_gather4_l`, `_l_o`; dxc-xbox-extensions.md "gather-level"): a
+  gather at a mip level, `xbox.GatherLevelRed/Green/Blue/Alpha.float` (ops 256-259; 260 is
+  `XB_GatherLevel`, the same as Red), arguments as `textureGather`'s, the offsets undef without
+  them, the level last. D3D has no gather at a level, so the **PC form** reads the footprint's four
+  texels with `sampleLevel` at their centres, at the mip the level rounds to (Round_ne of
+  max(level, 0)), through the same sampler (so its addressing and border apply), in the gather's
+  order (x: (u0, v1), y: (u1, v1), z: (u1, v0), w: (u0, v0)); cubes are not lifted in the PC form
+  yet. Not checked on the GPU yet: the rounding of a level halfway between mips, and the sampler's
+  own LOD clamp.
+* **Bit fields with a variable field.** `__XB_UBFE(width, offset, value)` / `__XB_IBFE` are DXIL's
+  `Ubfe` / `Ibfe` (ops 52 / 51; lab), valid on PC too: `s_bfe` of `width << 16` (or that ORed
+  with an offset) lifts to them. A field `offset | width << 16` with a constant width (an OR, or
+  `s_bitset1` of the width's bits) stays `(x >> o) & mask`, now for any offset (the back end fused
+  it only where it knew the offset's bits 16-22 clear, e.g. `(i % 4) * 8` of a counter it knows
+  is not negative: a byte of a packed word).
+
+* **One end several paths share.** The relayout leaves one `s_endpgm` that later paths jump back
+  to (`s_branch` or `s_cbranch_execz` backwards): no loop. `s_branch` back to it ends the path
+  (its open regions end with it, as at `s_endpgm`); `s_cbranch_execz` back to it ends the threads
+  EXEC leaves out (they wait out the rest of the wave's code); a uniform `s_cbranch_scc` / `vcc`
+  back to it, with no region open, is a return. All go to the one return block (22 programs that
+  stopped as "a loop entered under a partial EXEC").
+* **A flag tested after a join.** `found = false; if (c) { load ...; found = ...; } if (found) {
+  use }`: on the path that skipped the loads the register holds other data (a descriptor word, one
+  chosen by the path, a lane mask, the first lane's number), and that path never reaches the use
+  (the flag sends it away). The merge's rule for a value on some paths and no data on the others
+  (a phi with undef there) now takes those kinds too (46 programs that stopped as "sN read as data
+  (kind 0)": none of them were the hand-written lane loops).
+* **A constant buffer's array at a row a lane chooses** (`a[i]`, `b[i]` after it): `buffer_load
+  idxen` of the CBV. The lab: the back end's V# for a root CBV gets a 16-byte stride (`s_bitset1
+  s5, 20`), so the index is the row (`b[i]` after `float4 a[64]` is row `64 + i`) and the offset
+  the place in it: `cbufferLoadLegacy(row + offset / 16)`, component `(offset % 16) / 4` (27 of 36
+  programs; the rest stop later).
+
+Seen, not done yet: a `Buffer<T>` read with `s_buffer_load` (19; a uniform index into a typed
+buffer gives `buffer_load_format` in the lab, so the source is something else); 16-bit LDS
+accesses (`ds_read_u16`, `ds_write_b16`, 13: the LDS is modelled as dwords; check DXC's layout of
+a 16-bit groupshared array first). The game's half dot products stay packed (`v_pk_mul_f16`, `v_pk_fma_f16`,
 then the two halves added) where ours come back as scalar f16 (the DXIL was probably a half
-`dot`); `image_gather4_l` (a gather at an explicit LOD in compute: where its LOD comes from is
-to find out); a sampler chosen by a uniform branch between two static samplers, the sample
-merged after it by the back end (49: the sample has to go back into both paths); the game
-spilling to scratch where the round trip does not; a udiv and urem of the same operands expanded
-twice where the game shares one expansion.
+`dot`); the game spilling to scratch where the round trip does not; a udiv and urem of the same
+operands expanded twice where the game shares one expansion.
 
 ## The census (25,889 containers, the GDK's dump)
 

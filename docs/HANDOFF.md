@@ -198,7 +198,7 @@ bit-identical by the console compiler's round trip (`am-shaders lift`, `scripts\
 section 2, "Decompile"). Easy programs first; no measuring of identical ones; one batched recompile
 only with the user's OK. Compute only so far.
 
-**State: 1,793 of 2,682 compute programs lift; 237 come back bit-identical** (none lost). Lifted so far, besides the
+**State: 2,093 of 2,682 compute programs lift; 239 come back bit-identical (none lost).** Lifted so far, besides the
 earlier list (straight code, EXEC regions, uniform and divergent loops, waterfalls, LDS, wave ops,
 buffers, images, division and sin/cos expansions, the atomic optimizer):
 * blocks the back end placed after `s_endpgm`, moved back in front of their join
@@ -209,14 +209,26 @@ buffers, images, division and sin/cos expansions, the atomic optimizer):
 * `static const` tables (scalar and vector loads from the code), signed division by a constant,
   `v_perm_b32` byte moves, `v_cvt_pk_u8_f32` (`__XB_PackF32ToU8`), DPP quad permutes (quad reads),
   WaveActiveCountBits (`s_bcnt1` of a mask), texture atomics, gathers and samples with constant
-  offsets, VCC branches that differ between lanes (WaveActiveAnyTrue).
+  offsets, VCC branches that differ between lanes (WaveActiveAnyTrue);
+* the back end's tail merging undone: an access after a uniform join through a descriptor that
+  differs by path (`SKind::Choice`, `split_access`), and a uniform jump into another path's
+  straight tail inside an EXEC region (`tail_copy`, after a retry with `kDupHint`);
+* a divergent loop's exit inside an if ending at the latch;
+* the atomic optimizer of a value that differs between lanes (`WaveActiveSum` + a whole-wave
+  `WavePrefixSum`, wave_scan): each thread's own atomic again;
+* `XB_GatherLevel` (`image_gather4_l`: `xbox.GatherLevel*` in the console form; four
+  `sampleLevel`s at the texel centres in the PC form) and `__XB_UBFE` / `__XB_IBFE` (DXIL
+  Ubfe / Ibfe, a variable width);
+* one `s_endpgm` several paths jump back to (no loop: a return); a flag tested after a join (a
+  register holding other data on the paths the flag sends away: undef there); a constant
+  buffer's array at a row a lane chooses (`buffer_load idxen` of a CBV: `cbufferLoadLegacy`).
 
 **Tools for the next agent:**
 * `am-shaders lift cs` lifts all compute programs into `cache\shaders\lift`. The round trip reads
   that folder, so do not lift there while it runs. `lift <hash prefix> --raw <dir>` lifts one
   program into a scratch folder.
 * `python -I scripts\roundtrip.py [dir]` runs the round trip (about 45 minutes for 1,800 programs;
-  run it in the background). Keep a copy of `roundtrip.tsv` before a change and compare after: no
+  run it in the background; about an hour for 2,000). Keep a copy of `roundtrip.tsv` before a change and compare after: no
   identical program may be lost.
 * One program: `xbox-roundtrip.exe compute X.dxil X.rt.bin X.rs`, then compare from byte 24 on;
   llvm-mc (`tools\llvm-amdgpu-23.1.6`, `-mcpu=gfx1030`) disassembles both.
@@ -224,32 +236,29 @@ buffers, images, division and sin/cos expansions, the atomic optimizer):
   game's code.
 * `cache\shaders\xdump` holds the GDK's dumps (`dynamic/bound_descriptor_loads`, the disassembly).
 
-**Next, by how many programs each stops (first thing met, 1,793 lift):**
+**Next, by how many programs each stops (first thing met, 2,093 lift):**
 1. Structured and constant buffers from the heap (202). The console code does not depend on the
    stride or size (lab), but the PC form needs the real one. **Needs the user's decision:** take
    it from the game's descriptors at bind time, or lift the console form only (for the round
    trip) and leave the PC form waiting.
 2. Ray tracing (PSV kind 16, 64): RayQuery's traversal; large.
-3. A descriptor chosen by a uniform branch, with the access after the join (49 samplers, about 30
-   `s[..] not a descriptor`). The back end sank `if (c) A.Store(..) else B.Store(..)` (or two
-   samples with different samplers) into one access with a descriptor phi. Plan: at the join keep
-   a choice (the paths' descriptors and a phi of the path number); at the access, emit an if/else
-   with one access each (the console compiler's jump threading should sink it again). `merge()`
-   turns such registers into Unknown today.
-4. `sN read as data (kind 0)` (36): mostly `s_ff1` + `v_readlane` loops written by hand (a loop
-   over the distinct values of a lane's value); the GDK's `__XB_S_FF1_U64`, `__XB_ReadLane` and
-   `__XB_Ballot64` are the likely source (try them in the lab).
-5. Loops: a divergent loop's exit inside an if that closes at the latch (27); `s_cbranch_execz`
-   back to a loop's tail above its header (20: the back end rotated and duplicated the loop);
-   EXEC widened inside a region (16).
-6. Smaller: `s_buffer_load` from a typed buffer (17); `image_gather4_l` (15: find where the LOD
-   comes from); constant-buffer `idxen` loads (29); `v_cmpx_ne_u64` (10); `v_add_co_u32` (9);
-   lane-0 mask arithmetic (`s129 used as a lane mask`, 9); division steps used by image loads (19).
-7. Lifted programs that differ (about 1,500). Causes seen: the order of independent values and
+3. Loops and layouts: a loop entered under a partial EXEC (27: far-placed then-bodies reached by
+   `s_cbranch_execz 2; s_branch N` and jumps back into them); `s_cbranch_execz` back to a loop's
+   tail above its header (21: the back end rotated and duplicated the loop); EXEC widened to part
+   of a region's skipped threads (16).
+4. A `Buffer<T>` read with `s_buffer_load` (19): not what a uniform index gives in the lab
+   (`buffer_load_format`); find the source form (a GDK intrinsic?).
+5. Smaller: `sN used as a lane mask` (15: lane-0 mask arithmetic); undecodable instructions (12);
+   `v_cmpx_ne_u64` (10); `v_add_co_u32` (10); division steps used by image loads (about 30);
+   16-bit LDS accesses (13: `ds_read_u16`, `ds_write_b16`); `s_cselect_b64` on an unknown
+   condition (7); `v_movrels` / `v_movreld` (11: indexed register arrays); `s_abs_i32` (5).
+6. Lifted programs that differ (about 1,850). Causes seen: the order of independent values and
    registers in larger programs (the layout rules); half dot products the game keeps packed
    (`v_pk_mul_f16` / `v_pk_fma_f16`) where ours come back scalar (try `__XB_V_PK_MUL_F16`,
-   `__XB_V_PK_FMA_F16`, `__XB_V_DOT2_F32_F16` in the lab); a udiv and urem expanded twice;
-   the game spilling to scratch where the round trip does not.
+   `__XB_V_PK_FMA_F16`, `__XB_V_DOT2_F32_F16` in the lab); a udiv and urem expanded twice; the
+   game spilling to scratch where the round trip does not.
+7. The `XB_GatherLevel` PC form is unchecked on the GPU (a level halfway between mips, the
+   sampler's own LOD clamp); cubes have no PC form yet.
 
 Then the other stages: pixel, vertex, and merged stages split back into one DX stage each.
 
