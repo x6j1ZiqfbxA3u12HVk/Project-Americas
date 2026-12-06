@@ -366,13 +366,49 @@ program lifted again.
 
 **250 lift, 165 identical** (compute, 2026-12-06; 17 more identical than before, none lost).
 
-What stops the rest now (first thing met, compute): `v_fma_mix_f32` 371 and `v_fma_mixlo_f16` 57;
-`image_sample_c_lz` 168 (compare samplers); `v_fma_legacy_f32` 143; LDS (`ds_write2_b32` 120,
-`ds_write_b32` 86, `ds_swizzle` 30); samplers from a table 116; a loop entered under a partial EXEC
-114; `v_add_co_ci_u32` 82; a loop no path enters 82; a16/d16 images 75; `s_buffer_load_dwordx4` at a
-register offset across elements 68; ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62;
-`v_cmp_class_f32` 55; a region still open where an outer one ends 54; `v_mul_hi_u32` 51;
-`s_cbranch_scc0` on an unknown SCC 48; `v_bfi_b32` 38.
+**Halves** (2026-12-06, lab with the GDK's dxc; `v_fma_mix_f32` is in 1,412 of the 2,682 compute
+containers, f16 arithmetic in a few dozen): `min16float` is DXIL's `half` (min precision: shader
+flag 0x20, LowPrecisionPresent), with `fptrunc` / `fpext` and half arithmetic (`fmul fast half`).
+The back end computes it in f16 or folds the conversions into the mix forms:
+* `v_cvt_f16_f32` is `fptrunc float to half` (or f32tof16, legacyF32ToF16, on the bits);
+  `v_cvt_f32_f16` is `fpext` (or f16tof32, legacyF16ToF32).
+* `v_fma_mix_f32 d, a, b, c`: each source f32, or f16 where op_sel_hi says so, from its low or high
+  half (op_sel); neg_lo negates, neg_hi is abs. `min16float a * float y + z` is `fpext(a) * y + z`
+  (op_sel_hi [0,1,0], the f32 operand first); `f16tof32(u) * f16tof32(v >> 16) + z` is mix with
+  op_sel [1,0,0] (legacyF16ToF32 of `lshr v, 16`); `(float)(ha * hb)` is mix with c = 0.
+* `v_fma_mixlo_f16`: `fptrunc` of the f32 result into the low half (`(min16float)(x * y)`); its
+  f32tof16 is then only `and 0xffff`.
+Lifted: a register a half went into holds the i32 its bits read as (f32tof16 of the half's
+fpext, DXC's form) with the half beside it (`Lifter::halves`); a reader takes the one it needs (an
+f16 source the half's fpext; data the i32) and the module's dead code removes the other. A mix
+source with no half beside it is f16tof32 of the register (its high half: of `lshr x, 16`); the
+operation an `fmul fast` where c is +0, else FMad (as `v_fma_f32`); clamp is saturate. Not yet: f16
+arithmetic (`v_mul_f16` and others, rare), `v_fma_mixhi_f16`, packed `v_pk_*`.
+
+**Also lifted** (same day, lab checked):
+* `isnan` / `isinf` / `isfinite` are DXIL isSpecialFloat (IsNaN 8, IsInf 9, IsFinite 10); the back
+  end's `v_cmp_class_f32` masks 3, 0x204, 0x1f8.
+* `v_fmaak_f32` / `v_fmamk_f32` (a multiply-add with a literal: DXC's `fmul fast` + `fadd fast`
+  with a constant) as FMad.
+* **SampleCmpLevelZero** (`image_sample_c_lz`: the compare value is the first address register):
+  DXIL `sampleCmpLevelZero` (65). Its sampler is a SamplerComparisonState: metadata sampler type 1,
+  annotateHandle properties with bit 15 (0x800E), a COMPARISON filter in the root signature's
+  static sampler (the S# has the compare function only). The declaration comes before the code is
+  read: a compare sample learns it (`LoopHints`, `kSamplerCmpHint`) and the program is lifted again.
+* Constants the back end makes from inline ones: `s_brev_b32 s, 1` (0x80000000, an S#'s last word),
+  `s_not_b32` of a constant, `v_bfrev_b32` of a constant are constants (432 programs stopped at "an
+  S# not made of immediate words" only for that).
+
+**285 lift, 169 identical** (compute, 2026-12-06; none lost). Of the 35 newly lifted, 4 are
+identical: the others are larger, and differ in order and registers (f3b7a0b9: the same
+instructions, the two gathers' coordinates computed in another order).
+
+What stops the rest now (first thing met, compute): `v_fma_legacy_f32` 518; a loop no path enters
+153; LDS (`ds_write2_b32` 125, `ds_write_b32` 92); a loop entered under a partial EXEC 114; heap
+descriptors at an offset that is not a whole number of slots (`s_load_dwordx4` 93, `x8` 66);
+`v_add_co_ci_u32` 82; a16/d16 images 80; `s_buffer_load_dwordx4` at a register offset across
+elements 68; a region still open where an outer one ends 64; ray tracing structures (PSV kind 16)
+64; `v_perm_b32` 62; `v_mul_hi_u32` 53.
 
 ## The census (25,889 containers, the GDK's dump)
 

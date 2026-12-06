@@ -82,6 +82,12 @@ const LiftResource* psv_for(const LiftInfo& info, uint8_t console_kind, uint32_t
   return found;
 }
 
+uint32_t bit_reverse(uint32_t x) {
+  uint32_t r = 0;
+  for (int k = 0; k < 32; ++k) r |= ((x >> k) & 1u) << (31 - k);
+  return r;
+}
+
 uint32_t count_of(std::string_view name) {
   return name.ends_with("x16") ? 16 : name.ends_with("x8") ? 8 : name.ends_with("x4") || name.ends_with("xyzw") ? 4
        : name.ends_with("x3") || name.ends_with("xyz")    ? 3
@@ -129,6 +135,8 @@ struct Lifter {
   // A heap descriptor's kind learned by an earlier attempt (LoopHints, by its load's place):
   // kind | 0x40 for a UAV.
   static constexpr uint32_t kHeapKindHint = 0x20000;
+  // A sampler a compare sample uses (by its PSV0 resource): SamplerComparisonState.
+  static constexpr uint32_t kSamplerCmpHint = 0x30000;
   // A heap descriptor the program's descriptor loads leave out (they list only some): its kind
   // and class from its first use, as the listed ones show them (docs/notes/decompile.md). Where
   // GetDimensions read it first (its kind guessed) and the use says otherwise, the use's kind is
@@ -1300,6 +1308,8 @@ struct Lifter {
       d.kind = static_cast<dxil::ResourceKind>(r.kind);
       if (r.type == 1) {
         d.c = dxil::ResourceClass::Sampler;
+        // A comparison sampler, as an earlier attempt learned from a compare sample.
+        d.cmp = hints && hints->count({0, kSamplerCmpHint + static_cast<uint32_t>(&r - info.resources.data())}) != 0;
       } else if (r.type == 2) {
         d.c = dxil::ResourceClass::CBuffer;
         // Root constants: their count; a buffer: the largest a CBV can be (the code reads within it).
@@ -1920,6 +1930,14 @@ struct Lifter {
       return set_scalar(dst, a) && set_scalar(dst + 1, m.u32(src >= 193 && src <= 208 ? 0xFFFFFFFFu : 0u));
     }
     Value r = kNone;
+    // A constant the back end made from an inline one (`s_brev_b32 s, 1`: 0x80000000, an S#'s
+    // last word or a sign mask) is that constant.
+    uint32_t k = 0;
+    if ((name == "s_brev_b32" || name == "s_not_b32") && constant(a, k)) {
+      const uint32_t r2 = name == "s_not_b32" ? ~k : bit_reverse(k);
+      scc = m.boolean(r2 != 0);
+      return set_scalar(dst, m.u32(r2));
+    }
     if (name == "s_not_b32") r = m.xor_(a, m.u32(0xFFFFFFFFu));
     else if (name == "s_brev_b32") r = dx_i32(30, "unary", {a});           // Bfrev
     else if (name == "s_bcnt1_i32_b32") r = dx_i32(31, "unaryBits", {a});  // Countbits
@@ -2296,6 +2314,79 @@ struct Lifter {
     std::vector<Value> g;
     return dx_args(x, 130, g);
   }
+
+  // ---- 16-bit floats (docs/notes/decompile.md, "Halves") ----
+  // min16float is DXIL's half (fptrunc, fpext, half arithmetic; the back end computes it in f16
+  // or folds the conversions into v_fma_mix); f16tof32 / f32tof16 are legacyF16ToF32 /
+  // legacyF32ToF16 on the bits. A register a half went into holds the i32 its bits read as
+  // (f32tof16: legacyF32ToF16 of the half's fpext, DXC's form) with the half beside it: whichever
+  // the code reads stays, the module's dead code takes the other.
+  std::unordered_map<Value, Value> halves;
+  Value half_reg(Value h, bool is_uniform) {
+    const Value r = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, h, m.f32())});
+    halves[r] = h;
+    return mark(r, is_uniform);
+  }
+  // An f16 source as a float: a half's fpext; else f16tof32 of the register's low or high half; a
+  // constant's value.
+  Value f16_source(uint32_t field, const rd::Instruction& x, Value a, bool hi) {
+    if (field >= 240 && field <= 248) return f32(a);  // 0.5 ... 1/2pi: the same values as f16
+    if (field == 128) return m.f32c(0.0f);
+    if (field == kLiteral) {
+      const uint32_t h = hi ? x.literal() >> 16 : x.literal() & 0xffff;
+      const uint32_t sign = (h >> 15) << 31, e = (h >> 10) & 31, man = h & 0x3ff;
+      if (e == 31 || (e == 0 && man != 0)) {
+        fail("an f16 literal that is not a normal number");
+        return kNone;
+      }
+      const uint32_t bits = e == 0 ? sign : sign | ((e + 112) << 23) | (man << 13);
+      return m.const_float(m.f32(), bits);
+    }
+    if (m.is_constant(a)) {
+      fail("an f16 source of an integer constant");
+      return kNone;
+    }
+    if (!hi) {
+      if (const auto it = halves.find(a); it != halves.end()) return m.cast(dxil::Cast::FpExt, it->second, m.f32());
+    }
+    const Value bits = hi ? shift(dxil::Bin::LShr, a, m.u32(16)) : a;
+    return m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {bits});
+  }
+  Value fneg(Value f) { return m.bin(dxil::Bin::Sub, m.const_float(m.f32(), 0x80000000u), f); }
+
+  // v_fma_mix_f32: each source an f32 or an f16 (op_sel_hi), its low or high half (op_sel), neg
+  // (neg_lo) and abs (neg_hi); fma(s0, s1, s2) in f32: an fmul where s2 is +0, else FMad (as
+  // v_fma_f32). v_fma_mixlo_f16: the same truncated to a half (fptrunc), into the low half.
+  bool vop3p(const rd::Instruction& x, std::string_view name) {
+    const bool mixlo = name == "v_fma_mixlo_f16";
+    if (name != "v_fma_mix_f32" && !mixlo) return fail(std::string(name) + " (VOP3P)");
+    const uint32_t sel = x.field(Field::OP_SEL), sel_hi = x.field(Field::OP_SEL_HI) | (x.field(Field::OP_SEL_HI_2) << 2);
+    const uint32_t neg = x.field(Field::NEG), abs = x.field(Field::NEG_HI);
+    if (mixlo && (sel & 4)) return fail(std::string(name) + " with op_sel on the result");
+    const Field f[] = {Field::SRC0, Field::SRC1, Field::SRC2};
+    Value s3[3];
+    last_uniform = true;
+    for (int k = 0; k < 3; ++k) {
+      const uint32_t field = x.field(f[k]);
+      Value a;
+      if (!source(field, x, a)) return false;
+      last_uniform = last_uniform && uniform(a);
+      Value fv = (sel_hi >> k) & 1 ? f16_source(field, x, a, (sel >> k) & 1) : f32(a);
+      if (fv == kNone) return false;
+      if ((abs >> k) & 1) fv = dx_f32(6, {fv});  // FAbs
+      if ((neg >> k) & 1) fv = fneg(fv);
+      s3[k] = fv;
+    }
+    const bool plus_zero = x.field(Field::SRC2) == 128 && !(neg & 4) && !(abs & 4);
+    Value r = plus_zero ? m.bin(dxil::Bin::Mul, s3[0], s3[1], dxil::kFastMath) : dx_f32(46, {s3[0], s3[1], s3[2]});
+    if (x.field(Field::CLAMP)) r = dx_f32(7, {r});  // Saturate
+    if (mixlo) {
+      v[x.field(Field::VDST)] = half_reg(m.cast(dxil::Cast::FpTrunc, r, m.f16()), last_uniform);
+      return true;
+    }
+    v[x.field(Field::VDST)] = mark(i32(r), last_uniform);
+    return true;
+  }
   Value sdwa_sel(Value a, uint32_t sel, bool sext) {
     if (sel >= 6) return a;
     if (sel == 4 && !sext && f16_bits(a)) return a;
@@ -2436,6 +2527,8 @@ struct Lifter {
     for (const Int1& o : int1) {
       if (name == o.name) {
         if (!vop_sources(x, a, name == "v_bcnt_u32_b32" ? 2 : 1)) return false;
+        uint32_t k = 0;
+        if (name == "v_bfrev_b32" && constant(a[0], k)) return write_v(x, m.u32(bit_reverse(k)), false);  // a constant made from an inline one
         Value r = dx_i32(o.opcode, o.klass, {a[0]});
         if (name == "v_bcnt_u32_b32") {
           uint32_t c = 1;
@@ -2580,6 +2673,14 @@ struct Lifter {
       if (name == "v_fmac_f32") return write_v(x, dx_f32(46, {p0, p1, f32(acc)}), true);
       return write_v(x, m.bin(dxil::Bin::Add, m.bin(dxil::Bin::Mul, p0, p1), f32(acc)), true);
     }
+    // A multiply-add with a literal: a * b + K (fmaak), a * K + b (fmamk); FMad as v_fma_f32 (DXC's
+    // `fmul fast` + `fadd fast` give the same code).
+    if (name == "v_fmaak_f32" || name == "v_fmamk_f32") {
+      if (!vop_sources(x, a, 2)) return false;
+      const Value k = m.u32(x.literal());
+      const Value p0 = f32(a[0]), p1 = f32(a[1]);
+      return write_v(x, name == "v_fmaak_f32" ? dx_f32(46, {p0, p1, f32(k)}) : dx_f32(46, {p0, f32(k), p1}), true);
+    }
     if (name == "v_mad_f32") {
       if (!vop_sources(x, a, 3)) return false;
       const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1])), p2 = fmod(x, 2, f32(a[2]));
@@ -2604,7 +2705,11 @@ struct Lifter {
       if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OP_SEL) || x.field(Field::OMOD))) {
         return fail(std::string(name) + " with modifiers");
       }
-      return write_v(x, m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {fmod(x, 0, f32(a[0]))}), false);
+      // Or a min16float made of it (fptrunc): the half beside the register (halves).
+      const Value f = fmod(x, 0, f32(a[0]));
+      if (!write_v(x, m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {f}), false)) return false;
+      halves[v[x.field(Field::VDST)]] = m.cast(dxil::Cast::FpTrunc, f, m.f16());
+      return true;
     }
     if (name == "v_cvt_f32_f16") {
       // f16tof32(x): the low half as a float (DXIL legacyF16ToF32).
@@ -2612,6 +2717,8 @@ struct Lifter {
       if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OP_SEL))) {
         return fail(std::string(name) + " with input modifiers");
       }
+      // A min16float's fpext where the register holds a half.
+      if (const auto it = halves.find(a[0]); it != halves.end()) return write_v(x, m.cast(dxil::Cast::FpExt, it->second, m.f32()), true);
       return write_v(x, m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {a[0]}), true);
     }
     if (name == "v_cos_f32" || name == "v_sin_f32") {
@@ -2676,6 +2783,16 @@ struct Lifter {
     const std::string_view op = name.substr(at, u1 - at), type = name.substr(u1 + 1);
     Value a[2];
     if (!vop_sources(x, a, 2)) return false;
+    // isnan / isinf / isfinite: DXIL isSpecialFloat (IsNaN 8, IsInf 9, IsFinite 10), the class
+    // masks the back end makes of them (quiet and signalling NaN; both infinities; the rest).
+    if (op == "class" && type == "f32") {
+      uint32_t mk = 0;
+      if (!constant(a[1], mk)) return fail(std::string(name) + " of a variable class");
+      const uint32_t opc = mk == 0x3 ? 8 : mk == 0x204 ? 9 : mk == 0x1f8 ? 10 : 0;
+      if (!opc) return fail(std::string(name) + " of class mask " + std::to_string(mk));
+      const Value bit = m.dx_call(opc, "isSpecialFloat", m.f32(), m.i1(), {m.f32()}, dxil::Attr::ReadNone, {fmod(x, 0, f32(a[0]))});
+      return compare_out(x, name, cmpx, mark(bit, last_uniform));
+    }
     dxil::Pred pr;
     const bool fl = type == "f32";
     if (fl) {
@@ -2707,7 +2824,10 @@ struct Lifter {
       std::swap(l, r);
       pr = swapped(pr);
     }
-    const Value bit = mark(m.cmp(pr, l, r), last_uniform);
+    return compare_out(x, name, cmpx, mark(m.cmp(pr, l, r), last_uniform));
+  }
+  // A compare's bit: EXEC narrowed to it (v_cmpx), else into VCC or the scalar destination.
+  bool compare_out(const rd::Instruction& x, std::string_view name, bool cmpx, Value bit) {
     if (cmpx) {
       return write_exec([&](Value& e) {
         Value ex;
@@ -2958,17 +3078,36 @@ struct Lifter {
     return true;
   }
 
+  // A compare sample's sampler: SamplerComparisonState (declared so where an earlier attempt
+  // learned it; otherwise learned now and the program lifted again), a COMPARISON filter in the
+  // root signature.
+  bool comparison_sampler(uint32_t si) {
+    const LiftResource* r = psv_of(si);
+    if (!r) return false;
+    const uint32_t k = static_cast<uint32_t>(r - info.resources.data());
+    for (LiftSampler& sm : samplers) {
+      if (sm.reg == p.used[si].reg) sm.cmp = true;
+    }
+    if (m.resource(decl[k]).cmp) return true;
+    if (hints) {
+      (*hints)[{0, kSamplerCmpHint + k}] = 'c';
+      retry = true;
+    }
+    return fail("a comparison sampler (learned; lifted again)");
+  }
+
   bool mimg(const rd::Instruction& x, std::string_view name) {
     const std::string nm(name);
     if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128)) return fail(nm + " (tfe, lwe or r128)");
     if (x.field(Field::A16) || x.field(Field::D16)) return fail(nm + " with 16-bit addresses or data (not lifted yet)");
-    enum class K { Load, LoadMip, Store, SampleLz, SampleL, GatherLz } k;
+    enum class K { Load, LoadMip, Store, SampleLz, SampleL, GatherLz, SampleCLz } k;
     if (name == "image_load") k = K::Load;
     else if (name == "image_load_mip") k = K::LoadMip;
     else if (name == "image_store") k = K::Store;
     else if (name == "image_sample_lz") k = K::SampleLz;
     else if (name == "image_sample_l") k = K::SampleL;
     else if (name == "image_gather4_lz") k = K::GatherLz;
+    else if (name == "image_sample_c_lz") k = K::SampleCLz;  // SampleCmpLevelZero: the compare value first
     else return fail(nm + " (MIMG)");
     const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
     // dim: 1D, 2D, 3D, cube, 1D array, 2D array, 2D MSAA, 2D MSAA array.
@@ -2990,19 +3129,22 @@ struct Lifter {
       out = v[r];
       return out != kNone || fail("v" + std::to_string(r) + " read before written");
     };
-    const bool sampled = k == K::SampleLz || k == K::SampleL || k == K::GatherLz;
+    const bool sampled = k == K::SampleLz || k == K::SampleL || k == K::GatherLz || k == K::SampleCLz;
+    const uint32_t first = k == K::SampleCLz ? 1 : 0;  // the address registers before the coordinates
     // (Loads and stores address texels: unnormalized, as they always are.)
     if (sampled && x.field(Field::UNORM)) return fail(nm + " with unnormalized coordinates");
     const uint32_t nc = kCoords[dim];
     std::vector<Value> co(nc);
     for (uint32_t j = 0; j < nc; ++j) {
-      if (!addr(j, co[j])) return false;
+      if (!addr(first + j, co[j])) return false;
     }
-    Value lod = kNone;
-    if ((k == K::LoadMip || k == K::SampleL) && !addr(nc, lod)) return false;
+    Value lod = kNone, compare = kNone;
+    if ((k == K::LoadMip || k == K::SampleL) && !addr(first + nc, lod)) return false;
+    if (k == K::SampleCLz && !addr(0, compare)) return false;
     bool all_uniform = true;
     for (const Value c : co) all_uniform = all_uniform && uniform(c);
     if (lod != kNone) all_uniform = all_uniform && uniform(lod);
+    if (compare != kNone) all_uniform = all_uniform && uniform(compare);
     if (sampled) {
       for (Value& c : co) c = f32(c);
       // A float array slice: the back end rounds it (v_rndne_f32); DXC's is the slice itself.
@@ -3043,6 +3185,7 @@ struct Lifter {
     } else {
       uint32_t si = 0;
       if (!sampler_of(x.field(Field::SSAMP) * 4, si)) return false;
+      if (k == K::SampleCLz && !comparison_sampler(si)) return false;
       const Value sh = use(si, dxil::ResourceKind::Sampler);
       if (sh == kNone) return false;
       // Offsets: 0 for the texture's dimensions, undef past them.
@@ -3056,8 +3199,13 @@ struct Lifter {
         for (uint32_t j = 0; j < 4; ++j) v[vd + j] = mark(i32(m.extract(result, j)), all_uniform);
         return true;
       }
-      const Value l = k == K::SampleLz ? m.f32c(0.0f) : f32(lod);
-      result = m.dx_call(62, "sampleLevel", f32t, rr,
+      if (k == K::SampleCLz) {
+        result = m.dx_call(65, "sampleCmpLevelZero", f32t, rr,
+                           {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
+                           {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), f32(compare)});
+      }
+      const Value l = k == K::SampleLz ? m.f32c(0.0f) : lod != kNone ? f32(lod) : kNone;
+      if (k != K::SampleCLz) result = m.dx_call(62, "sampleLevel", f32t, rr,
                          {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
                          {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), l});
     }
@@ -3230,7 +3378,7 @@ struct Lifter {
       // Vector work under a narrowed EXEC: the paths split (a region, until EXEC is widened).
       const bool vector = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
                           x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf || x.encoding == rd::Encoding::Mtbuf ||
-                          x.encoding == rd::Encoding::Mimg;
+                          x.encoding == rd::Encoding::Mimg || x.encoding == rd::Encoding::Vop3p;
       // (Lane moves are scalar work: they ignore EXEC.)
       const bool lanes = name == "v_writelane_b32" || name == "v_readlane_b32";
       if (vector && !lanes && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
@@ -3255,6 +3403,7 @@ struct Lifter {
         case rd::Encoding::Mubuf: ok = mubuf(x, name); break;
         case rd::Encoding::Mtbuf: ok = mtbuf(x, name); break;
         case rd::Encoding::Mimg: ok = mimg(x, name); break;
+        case rd::Encoding::Vop3p: ok = vop3p(x, name); break;
         default: ok = fail(std::string(name) + " (" + rd::encoding_name(x.encoding) + ")"); break;
       }
       if (!ok) {
@@ -3483,7 +3632,9 @@ std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs) {
       static const uint32_t address[8] = {1 /* wrap */, 2 /* mirror */, 3 /* clamp */, 5 /* mirror once */, 3, 3, 4 /* border */, 3};
       const uint32_t mag = (w2 >> 20) & 3, min = (w2 >> 22) & 3, mip = ((w2 >> 26) & 3) == 2 ? 1u : 0u;
       const uint32_t reduction = (w0 >> 29) & 3;  // 1 minimum, 2 maximum: D3D12's 2, 3
-      const uint32_t red = reduction ? reduction + 1 : 0;
+      // A comparison sampler's filter is a COMPARISON one (reduction 1; the S# only has the
+      // compare function, the instruction says it compares).
+      const uint32_t red = reduction ? reduction + 1 : sm.cmp ? 1 : 0;
       desc[0] = (mag == 3 || min == 3) ? (0x55u | red << 7) : ((min & 1) << 4 | (mag & 1) << 2 | mip | red << 7);
       desc[1] = address[w0 & 7];
       desc[2] = address[(w0 >> 3) & 7];

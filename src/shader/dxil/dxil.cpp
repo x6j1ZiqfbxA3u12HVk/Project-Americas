@@ -38,6 +38,7 @@ constexpr uint64_t kFlagDoubleExtensions = 1ull << 6;
 constexpr uint64_t kFlagTiledResources = 1ull << 12;
 constexpr uint64_t kFlagBarycentrics = 1ull << 22;
 constexpr uint64_t kFlagRawBuffers = 1ull << 4;
+constexpr uint64_t kFlagLowPrecision = 1ull << 5;  // min precision (half without native 16-bit types)
 constexpr uint64_t kFlagUavsEveryStage = 1ull << 16;
 constexpr uint64_t kFlagWaveOps = 1ull << 19;
 constexpr uint64_t kFlagInt64 = 1ull << 20;
@@ -499,6 +500,7 @@ Value Module::flat_thread_id_in_group() { return dx_call(96, "flattenedThreadIdI
 namespace {
 // DXIL's resource properties (the annotateHandle constant): kind in bits 0-7, UAV bit 12.
 constexpr uint32_t kPropsUav = 1u << 12;
+constexpr uint32_t kPropsSamplerCmp = 1u << 15;  // a comparison sampler
 }  // namespace
 
 uint32_t Module::declare_resource(const Resource& r) {
@@ -510,10 +512,11 @@ uint32_t Module::declare_resource(const Resource& r) {
     cbuffers_.push_back(md_node({md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(r.space), md_u32(r.reg), md_u32(1),
                                  md_u32(rows * 16), kNone}));
   } else if (r.c == ResourceClass::Sampler) {
-    const Type st = named_struct("struct.SamplerState", {i32_});
+    // Sampler type: 0 default, 1 comparison.
+    const Type st = named_struct(r.cmp ? "struct.SamplerComparisonState" : "struct.SamplerState", {i32_});
     const uint32_t id = static_cast<uint32_t>(samplers_.size());
     samplers_.push_back(md_node({md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(r.space), md_u32(r.reg), md_u32(1),
-                                 md_u32(0), kNone}));
+                                 md_u32(r.cmp ? 1 : 0), kNone}));
   } else {
     Type st = 0;
     Md ext = kNone;
@@ -564,7 +567,7 @@ Value Module::annotate(Value handle, uint32_t resource) {
     p0 = static_cast<uint32_t>(ResourceKind::CBuffer);
     p1 = (r.bytes + 15) / 16 * 16;
   } else if (r.c == ResourceClass::Sampler) {
-    p0 = static_cast<uint32_t>(ResourceKind::Sampler);
+    p0 = static_cast<uint32_t>(ResourceKind::Sampler) | (r.cmp ? kPropsSamplerCmp : 0u);
   } else if (r.kind == ResourceKind::StructuredBuffer) {
     p1 = r.bytes;
   } else if (r.kind != ResourceKind::RawBuffer) {
@@ -793,6 +796,7 @@ bool Module::finish(std::string& error) {
       if (in.result != kNone) {
         const Type t = values_[in.result].type;
         if (t == i64_) flags_ |= kFlagInt64;
+        if (t == f16_) flags_ |= kFlagLowPrecision;
         if (t == f64_) flags_ |= kFlagDouble;
         // Double division and conversions between doubles and integers need DXIL's double
         // extensions (as DXC decides it).

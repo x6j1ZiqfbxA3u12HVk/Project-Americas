@@ -80,6 +80,7 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
           for (const shader::LiftSampler& u : samplers) {
             if (u.reg == sm.reg) {
               sm.known = true;
+              sm.cmp = u.cmp;
               std::copy(u.words, u.words + 4, sm.words);
             }
           }

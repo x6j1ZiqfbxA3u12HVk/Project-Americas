@@ -67,6 +67,7 @@ struct LiftSampler {
   uint32_t reg = 0, space = 0;
   bool known = false;
   uint32_t words[4] = {};
+  bool cmp = false;  // a comparison sampler (SamplerComparisonState: a COMPARISON filter)
 };
 struct LiftRootSignature {
   std::vector<LiftParameter> parameters;
