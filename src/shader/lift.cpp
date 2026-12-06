@@ -107,6 +107,8 @@ struct Lifter {
   // dword stores in the source, merged by the console compiler (it puts the constants of one
   // store of several dwords in scalar registers first).
   std::array<bool, 256> v_imm{};
+  // Scalar registers spilled to a lane of a vector register (lane_spill), by vgpr * 64 + lane.
+  std::map<uint32_t, S> spills;
   // Values the same in every lane (scalar registers, constants, and what is made only of them).
   std::unordered_set<Value> uniform_values;
   bool last_uniform = false;  // the operands vop_sources read last were all uniform
@@ -182,8 +184,9 @@ struct Lifter {
       if (!root_constants(x.a, index)) return false;
       const Value h = use(index, dxil::ResourceKind::CBuffer);
       if (h == kNone) return false;
+      // (The register stays a root constant: read where it is used, the row shared where it
+      // dominates; a read on one path of a branch does not make it a value of that path.)
       out = mark(m.extract(cb_row(h, m.u32(x.b / 4)), x.b % 4), true);
-      x = {SKind::Value, out};
       return true;
     }
     if (x.kind == SKind::TableHi) {
@@ -377,6 +380,7 @@ struct Lifter {
     std::array<Value, 256> v;
     std::array<bool, 256> v_imm;
     Value scc;
+    std::map<uint32_t, S> spills;
   };
   struct Edge {
     dxil::Block from;
@@ -401,12 +405,13 @@ struct Lifter {
   bool reachable = true;             // false after an unconditional branch, until a target
   std::vector<dxil::Block> idom;     // each block's immediate dominator (as the lift makes them)
 
-  State capture() const { return {s, v, v_imm, scc}; }
+  State capture() const { return {s, v, v_imm, scc, spills}; }
   void restore(const State& st) {
     s = st.s;
     v = st.v;
     v_imm = st.v_imm;
     scc = st.scc;
+    spills = st.spills;
   }
   size_t pos = 0;  // the code offset a block made now starts at (its place in the function)
   dxil::Block new_block(dxil::Block dominator) {
@@ -522,6 +527,23 @@ struct Lifter {
       } else {
         out.s[r] = {SKind::Unknown};
       }
+    }
+    // Spill slots: kept where every path holds the same; a value that differs becomes a phi.
+    out.spills.clear();
+    for (const auto& [slot, first] : in[0].st.spills) {
+      bool same = true, values = true;
+      for (const Edge& e : in) {
+        const auto it = e.st.spills.find(slot);
+        if (it == e.st.spills.end()) {
+          same = values = false;
+          break;
+        }
+        const S& x = it->second;
+        same = same && x.kind == first.kind && x.v == first.v && x.a == first.a && x.b == first.b;
+        values = values && x.kind == SKind::Value;
+      }
+      if (same) out.spills[slot] = first;
+      else if (values) out.spills[slot] = {SKind::Value, phi(m.i32(), [&](const State& st) { return st.spills.at(slot).v; })};
     }
     bool scc_same = true, scc_known = true;
     for (const Edge& e : in) {
@@ -829,6 +851,35 @@ struct Lifter {
     for (uint32_t axis = 0; axis < 3; ++axis) {
       if (gid_v[axis] != kNone && tid_v[axis] != kNone) dispatch_v[axis] = m.thread_id(axis);
     }
+    return true;
+  }
+
+  // A scalar register kept in a lane of a vector register (the console compiler's spills:
+  // `v_writelane_b32 v128, s16, 0` ... `v_readlane_b32 s16, v128, 0`): the lane is a register of
+  // its own. A lane chosen by a register is a wave operation (not lifted yet).
+  bool lane_spill(const rd::Instruction& x, std::string_view name) {
+    const uint32_t lane_f = x.field(Field::SRC1);
+    if (lane_f < 128 || lane_f > 191) return fail(std::string(name) + " at a lane a register chooses");
+    const uint32_t lane = lane_f - 128;
+    if (name == "v_writelane_b32") {
+      const uint32_t src = x.field(Field::SRC0), vd = x.field(Field::VDST);
+      S val;
+      if (src < kVcc || (src < s.size() && (s[src].kind == SKind::Mask || s[src].kind == SKind::MaskHi))) {
+        val = s[src];
+      } else {
+        Value c;
+        if (!source(src, x, c)) return false;
+        val = {SKind::Value, mark(c, true)};
+      }
+      spills[vd * 64 + lane] = val;
+      return true;
+    }
+    const uint32_t src = x.field(Field::SRC0), sd = x.field(Field::VDST);
+    if (src < 256) return fail("v_readlane_b32 of a scalar operand");
+    const auto it = spills.find((src - 256) * 64 + lane);
+    if (it == spills.end()) return fail("v_readlane_b32 of a lane no v_writelane_b32 wrote");
+    if (sd >= kVcc) return fail("v_readlane_b32 to s" + std::to_string(sd));
+    s[sd] = it->second;
     return true;
   }
 
@@ -1164,6 +1215,40 @@ struct Lifter {
         const Value rr = m.raw_load(m.i32(), h, address, (1u << n) - 1u, 4);
         for (uint32_t j = 0; j < n; ++j) words.push_back(m.extract(rr, j));
       }
+    } else if (kind == 0 && res_kind == static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
+      // A StructuredBuffer read at a uniform element: the console compiler's byte address is
+      // element * stride + offset; read back as the element (a constant divided out, or the
+      // register offset's shift or multiply by the stride) and the offset in it. Loads of up to
+      // four dwords within an element (DXC's: a member or a vector each; the back end merges).
+      const uint32_t stride = p.used[index].stride;
+      if (stride == 0 || stride % 4) return fail(std::string(name) + " from a structured buffer of stride " + std::to_string(stride));
+      Value element = kNone;
+      if (off != kNone) {
+        Value a, b;
+        uint32_t c = 0;
+        const auto it = shifted.find(off);
+        if (it != shifted.end() && it->second.second < 32 && (1u << it->second.second) == stride) {
+          element = it->second.first;
+        } else if (bin_of(off, dxil::Bin::Mul, a, b) && ((constant(b, c) && c == stride) || (constant(a, c) && c == stride))) {
+          element = constant(b, c) && c == stride ? a : b;
+        } else if (stride == 4 || stride == 1) {
+          return fail(std::string(name) + " at a register offset (structured, stride " + std::to_string(stride) + ")");
+        } else {
+          return fail(std::string(name) + " at a register offset not a whole number of elements");
+        }
+      }
+      if (imm < 0) return fail(std::string(name) + " at offset " + std::to_string(imm));
+      for (uint32_t k = 0; k < count;) {
+        const uint32_t at = static_cast<uint32_t>(imm) + 4 * k;
+        const uint32_t in_element = at % stride, first = at / stride;
+        const uint32_t n = std::min({4u, count - k, (stride - in_element) / 4});
+        Value e = element == kNone ? m.u32(first) : first ? m.add(element, m.u32(first)) : element;
+        const Value h = use(index, dxil::ResourceKind::StructuredBuffer);
+        if (h == kNone) return false;
+        const Value rr = m.raw_load(m.i32(), h, e, (1u << n) - 1u, 4, m.u32(in_element));
+        for (uint32_t j = 0; j < n; ++j) words.push_back(m.extract(rr, j));
+        k += n;
+      }
     } else {
       return fail(std::string(name) + " from a resource of class " + std::to_string(kind) + ", kind " + std::to_string(res_kind));
     }
@@ -1217,6 +1302,7 @@ struct Lifter {
 
   bool valu(const rd::Instruction& x, std::string_view name) {
     if (x.form != rd::Form::Plain) return fail(std::string(name) + " in SDWA or DPP form");
+    if (name == "v_writelane_b32" || name == "v_readlane_b32") return lane_spill(x, name);
     if (x.encoding == rd::Encoding::Vopc || name.starts_with("v_cmp")) return compare(x, name);
     Value a[3];
     struct Int2 {
@@ -1652,7 +1738,9 @@ struct Lifter {
       // Vector work under a narrowed EXEC: the paths split (a region, until EXEC is widened).
       const bool vector = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
                           x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf;
-      if (vector && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
+      // (Lane moves are scalar work: they ignore EXEC.)
+      const bool lanes = name == "v_writelane_b32" || name == "v_readlane_b32";
+      if (vector && !lanes && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
       bool ok = false;
       const std::array<Value, 256> before = v;
       const std::array<S, 128> s_before = s;

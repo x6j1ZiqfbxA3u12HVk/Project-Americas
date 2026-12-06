@@ -173,13 +173,22 @@ EXEC and the else lanes fold away). Annotations and constant buffer rows are sha
 the first dominates. Refused: `s_cbranch_execnz` under a partial EXEC, a branch into an open
 region, `_d16` buffer forms (16-bit elements, two to a register: types not made yet).
 
-Left (9): 842e2e9f (the loop), 00dbce23 and others (the order of loads inside a branch: DXC's
+Then (same day): root constants stay root constants (read where used, the row shared where it
+dominates: a read on one path is not a value of that path); scalar spills to vector lanes
+(`v_writelane_b32` / `v_readlane_b32` at a constant lane: each lane a register of its own, merged
+at joins like registers); scalar loads from StructuredBuffer SRVs (the byte address is element *
+stride + offset: the element is read back from the register offset's shift or multiply by the
+stride, or a constant divided by it; up to four dwords within one element per load). **78 lift,
+67 identical.**
+
+Left (11): 842e2e9f (the loop), 00dbce23 and others (the order of loads inside a branch: DXC's
 order there is not the "just before first use" rule's), to look at with the lab.
 
-What stops the rest (first thing met, compute, 2026-12-05): scalar loads from structured SRVs
-(PSV kind 12) ~600; constant buffer loads at a register offset not a whole row 341; root
-a scalar register the lift does not model read as data (`s7`, 314); `v_writelane` 253; images ~400; LDS ~150;
-`v_rcp_iflag_f32` 96; ray tracing structures (PSV kind 16) 64; loops (backward branches) a few.
+What stops the rest (first thing met, compute): `v_rcp_iflag_f32` (LLVM's expansion of 32-bit
+udiv/urem) 456; `v_cos_f32` 346; constant buffer loads at a register offset not a whole row 341;
+`image_load` 301; structured loads at a register offset not a whole element 244; LDS ~140;
+`image_sample_lz` 72; ray tracing structures (PSV kind 16) 64; output modifiers 54; SDWA 42;
+`image_gather4_lz` 42; `image_store` 39; loops (backward branches) a few.
 
 ## The census (25,889 containers, the GDK's dump)
 
