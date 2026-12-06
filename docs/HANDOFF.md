@@ -198,7 +198,7 @@ bit-identical by the console compiler's round trip (`am-shaders lift`, `scripts\
 section 2, "Decompile"). Easy programs first; no measuring of identical ones; one batched recompile
 only with the user's OK. Compute only so far.
 
-**State: 2,093 of 2,682 compute programs lift; 239 come back bit-identical (none lost).** Lifted so far, besides the
+**State: 2,111 of 2,682 compute programs lift; 240 come back bit-identical (none lost; the 2 "pc invalid" fail in the round trip too: the open bug).** Lifted so far, besides the
 earlier list (straight code, EXEC regions, uniform and divergent loops, waterfalls, LDS, wave ops,
 buffers, images, division and sin/cos expansions, the atomic optimizer):
 * blocks the back end placed after `s_endpgm`, moved back in front of their join
@@ -221,7 +221,8 @@ buffers, images, division and sin/cos expansions, the atomic optimizer):
   Ubfe / Ibfe, a variable width);
 * one `s_endpgm` several paths jump back to (no loop: a return); a flag tested after a join (a
   register holding other data on the paths the flag sends away: undef there); a constant
-  buffer's array at a row a lane chooses (`buffer_load idxen` of a CBV: `cbufferLoadLegacy`).
+  buffer's array at a row a lane chooses (`buffer_load idxen` of a CBV: `cbufferLoadLegacy`);
+  a uniform bool in every bit used as data; carry-out adds; 64-bit compares with 0.
 
 **Tools for the next agent:**
 * `am-shaders lift cs` lifts all compute programs into `cache\shaders\lift`. The round trip reads
@@ -236,7 +237,7 @@ buffers, images, division and sin/cos expansions, the atomic optimizer):
   game's code.
 * `cache\shaders\xdump` holds the GDK's dumps (`dynamic/bound_descriptor_loads`, the disassembly).
 
-**Next, by how many programs each stops (first thing met, 2,093 lift):**
+**Next, by how many programs each stops (first thing met, 2,111 lift):**
 1. Structured and constant buffers from the heap (202). The console code does not depend on the
    stride or size (lab), but the PC form needs the real one. **Needs the user's decision:** take
    it from the game's descriptors at bind time, or lift the console form only (for the round
@@ -248,8 +249,9 @@ buffers, images, division and sin/cos expansions, the atomic optimizer):
    of a region's skipped threads (16).
 4. A `Buffer<T>` read with `s_buffer_load` (19): not what a uniform index gives in the lab
    (`buffer_load_format`); find the source form (a GDK intrinsic?).
-5. Smaller: `sN used as a lane mask` (15: lane-0 mask arithmetic); undecodable instructions (12);
-   `v_cmpx_ne_u64` (10); `v_add_co_u32` (10); division steps used by image loads (about 30);
+5. The open bug in decompile.md (2 programs, "pc invalid": a handle used where it does not
+   dominate). Smaller: undecodable instructions (12); division steps used by image loads (about 30);
+   `image_sample_lz` with 16-bit data;
    16-bit LDS accesses (13: `ds_read_u16`, `ds_write_b16`); `s_cselect_b64` on an unknown
    condition (7); `v_movrels` / `v_movreld` (11: indexed register arrays); `s_abs_i32` (5).
 6. Lifted programs that differ (about 1,850). Causes seen: the order of independent values and

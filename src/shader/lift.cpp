@@ -2512,7 +2512,13 @@ struct Lifter {
     // Lane mask logic: the lanes' bits.
     const std::string_view width = wave64 ? "_b64" : "_b32";
     // A lane mask chosen by SCC (LLVM: a uniform condition as a mask, `s_cselect_b64 s, exec, 0`).
-    if (name == "s_cselect" + std::string(width) && (is_mask(s0) || is_mask(s1) || s0 == 128 || s0 == 193)) {
+    // (Both sides lane masks, or 0 / every lane: `s_cselect s, 0, 6` is data.)
+    const auto mask_like = [&](uint32_t f) {
+      uint32_t c = 1;
+      return is_mask(f) || f == 128 || f == 193 ||
+             (f < s.size() && s[f].kind == SKind::Value && constant(s[f].v, c) && (c == 0 || c == 0xFFFFFFFFu));
+    };
+    if (name == "s_cselect" + std::string(width) && (is_mask(s0) || is_mask(s1) || s0 == 128 || s0 == 193) && mask_like(s0) && mask_like(s1)) {
       if (scc == kNone) return fail(std::string(name) + " on a condition the lifter does not know");
       const Value sc = vcmp_form(scc);
       Value a, b;
@@ -2530,7 +2536,12 @@ struct Lifter {
       if ((s0 == 193 || s0 == 128) && (s1 == 193 || s1 == 128)) s[dst].a = 1;
       return true;
     }
-    if (name.ends_with(width) && (is_mask(s0) || is_mask(s1))) {
+    // A uniform bool in every bit (`s_cselect s, -1, 0`) with a value: data (`c ? x : 0` as
+    // `x & mask`), not lane mask logic; the bool reads as its sign extension (source).
+    const auto all_bits = [&](uint32_t f) { return f < s.size() && s[f].kind == SKind::Mask && s[f].a == 1; };
+    const auto value_reg = [&](uint32_t f) { return f < s.size() && s[f].kind == SKind::Value; };
+    const bool flag_data = !wave64 && ((all_bits(s0) && value_reg(s1)) || (all_bits(s1) && value_reg(s0)));
+    if (name.ends_with(width) && (is_mask(s0) || is_mask(s1)) && !flag_data) {
       const std::string_view op = name.substr(2, name.size() - 6);
       const auto compute = [&, op](Value& r) {
         Value a, b;
@@ -3446,6 +3457,23 @@ struct Lifter {
         return true;
       }
     }
+    // A 32-bit add or subtract with its carry (borrow) out: the sum, and the carry as a lane's bit
+    // (`sum < a`; a borrow `a < b`), for a v_add_co_ci or a compare that may read it.
+    if (name == "v_add_co_u32" || name == "v_sub_co_u32" || name == "v_subrev_co_u32") {
+      const bool v3 = x.encoding == rd::Encoding::Vop3;
+      if (v3 && x.field(Field::CLAMP)) return fail(std::string(name) + " with clamp");
+      if (!vop_sources(x, a, 2)) return false;
+      const bool sub = name != "v_add_co_u32", rev = name == "v_subrev_co_u32";
+      const Value l = rev ? a[1] : a[0], r2 = rev ? a[0] : a[1];
+      const Value r = sub ? m.sub(l, r2) : m.add(l, r2);
+      const Value carry = sub ? m.cmp(dxil::Pred::IUlt, l, r2) : m.cmp(dxil::Pred::IUlt, r, l);
+      const uint32_t co = v3 ? compare_dst(x) : kVcc;
+      if (co >= kExecLo - 1 && co != kNull) return fail(std::string(name) + " carry into EXEC");
+      const bool uni = uniform(a[0]) && uniform(a[1]);
+      if (!write_v(x, r, false)) return false;
+      if (co < s.size()) set_mask(co, mark(carry, uni));
+      return true;
+    }
     // A bool added or taken away (DXC's `add (zext c), u` / `sub u, (zext c)`; the lab): the
     // carry in is the compare's bit; the carry out is not read.
     if (name == "v_add_co_ci_u32" || name == "v_sub_co_ci_u32" || name == "v_subrev_co_ci_u32") {
@@ -3966,6 +3994,21 @@ struct Lifter {
         last_uniform = false;
         return compare_out(x, name, cmpx, mark(bit, false));
       }
+    }
+    // A register pair against 0 (eq / ne of 64 bits: the back end's merge of `lo != 0 || hi != 0`,
+    // or of a uint64 compare): whether either half is set.
+    if ((type == "u64" || type == "i64") && (op == "eq" || op == "ne") && x.form == rd::Form::Plain) {
+      const uint32_t f0 = x.field(Field::SRC0);
+      const uint32_t f1 = x.encoding == rd::Encoding::Vopc ? 256 + x.field(Field::VSRC1) : x.field(Field::SRC1);
+      for (int k = 0; k < 2; ++k) {
+        const uint32_t fz = k ? f1 : f0, fp = k ? f0 : f1;
+        if (fz != 128 || fp < 256 || fp + 1 >= 512) continue;
+        const Value lo = v[fp - 256], hi = v[fp - 255];
+        if (lo == kNone || hi == kNone) return fail(std::string(name) + " of a pair read before written");
+        const Value bit = m.cmp(op == "eq" ? dxil::Pred::IEq : dxil::Pred::INe, m.or_(lo, hi), m.u32(0));
+        return compare_out(x, name, cmpx, mark(bit, uniform(lo) && uniform(hi)));
+      }
+      return fail(std::string(name) + " not against 0");
     }
     Value a[2];
     if (!vop_sources(x, a, 2)) return false;

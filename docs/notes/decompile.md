@@ -674,7 +674,7 @@ index into a table, 112) are next.
   list up by it (a moved heap load had found another load's record: "from the other heap than its
   class", "listed as from a table").
 
-### Descriptors chosen by the path, tails merged into regions, scans, gathers at a level (2,093 lift)
+### Descriptors chosen by the path, tails merged into regions, scans, gathers at a level (2,111 lift)
 
 * **Tail merging of accesses.** Lab (GDK dxc + round trip): the back end never sinks two
   accesses on its own (`if (c) A[id] = v; else B[id] = v;` keeps a store and an `s_endpgm` on each
@@ -740,6 +740,16 @@ index into a table, 112) are next.
   s5, 20`), so the index is the row (`b[i]` after `float4 a[64]` is row `64 + i`) and the offset
   the place in it: `cbufferLoadLegacy(row + offset / 16)`, component `(offset % 16) / 4` (27 of 36
   programs; the rest stop later).
+
+* **Smaller ones:** a uniform bool kept in every bit (`s_cselect s, -1, 0`) ANDed with a value is
+  data (`c ? x : 0`), not lane-mask logic; `s_cselect_b32 s, 0, 6` is data too (the lane-mask
+  select needs both sides masks or 0 / every lane); `v_add_co_u32` / `v_sub_co_u32` with the carry
+  as a lane's bit; a 64-bit `v_cmp(x)_eq/ne_u64` against 0 is `(lo | hi) != 0`.
+* **Open bug:** 8f3de9fb and c4478a23 lift with a handle annotation used in a block it does not
+  dominate (the validator refuses the PC form: "pc invalid"; the console form goes to the round
+  trip). An edge's recorded `from` block is not the real predecessor somewhere on the path through
+  a flag tested twice (block 1558 branches again on the condition 1467 already took); find which
+  construct records it.
 
 Seen, not done yet: a `Buffer<T>` read with `s_buffer_load` (19; a uniform index into a typed
 buffer gives `buffer_load_format` in the lab, so the source is something else); 16-bit LDS
