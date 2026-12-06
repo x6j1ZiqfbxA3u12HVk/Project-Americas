@@ -456,13 +456,40 @@ heap handles and 62 raw loads, lifted 7 reads). Instruction counts, not GPU time
 compiler trims the old code and many of its branches are not taken. GPU timings are next (the
 replay lab, when the user is away).
 
-What stops the rest now (first thing met, compute): `s_bitset0_b32` 144; LDS (`ds_write2_b32` 126,
-`ds_write_b32` 98); heap descriptors at an offset that is not a whole number of slots
-(`s_load_dwordx4` 119, `x8` 66); a loop entered under a partial EXEC 116; a branch into a region
-110; `v_add_co_ci_u32` 82; a16/d16 images 81; a region still open where an outer one ends 69;
-`s_buffer_load_dwordx4` at a register offset across elements 68; a descriptor dword read as data
-(`s2` 68, `s12` 66); a backward branch on an SCC the lifter does not know 65 (and forward 60);
-ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62; `v_mul_hi_u32` 55; `s_cmpk_eq_i32` 54.
+**Divergent loops, wave reductions, cubes and more** (2026-12-06, lab checked where noted):
+* `s_bitset0_b32` / `s_bitset1_b32 d, n`: the back end's shrink of `and d, ~(1 << n)` /
+  `or d, 1 << n` (it saves the literal); likewise `s_andn2` / `s_orn2` / `s_xnor` of an inline
+  constant are the one operator on its complement.
+* A uniform bool the back end keeps in every bit of an SGPR (`s_cselect s, -1, 0`), copied to a
+  VGPR as data (`v_mov v, s`, read back by `v_cmp_eq_u32 -1, v`): `sext i1 to i32`.
+* **Divergent loops** (the back end's form): `s6` holds the loop's lanes (EXEC at the entry); the
+  latch narrows EXEC to the lanes leaving (`s_and_saveexec`), drops them (`s_andn2 s6, s6, exec`)
+  and goes back while any is left (`s_cbranch_scc1` to a back-edge tail that starts
+  `s_and exec, s2, s6`, so a lane whose bit is clear stays out). Per thread: back while its own bit
+  of `s6` is set; the masks fold on each side of that branch (`Lifter::assume_all`). The tail's
+  `s_and exec` is checked, so the rule applies only where the lanes leaving stay out.
+* **HLSL `clamp`** on ints is the GDK's `__XB_Med3_I32` / `_U32` (`@xbox.Med3_I32(i32 13, ...)`,
+  `_U32` 16; dxc-xbox-intrinsics.md), `min(max())` written out is IMax / IMin (lab). A clamp to
+  constants stays IMax / IMin (identical already); other bounds the console form writes the call.
+* **Wave reductions** (`WaveActiveBitOr` / `And` / `Xor`, `WaveActiveSum` / `Min` / `Max`): whole-wave
+  mode (`s_or_saveexec s, -1`), the lanes left out given the op's identity (`v_cndmask`), DPP8,
+  row_mirror and `v_permlanex16` butterflies, wave64 adding lane 32's half, `v_readlane 0`. One
+  DXIL `waveActiveBit` (120) / `waveActiveOp` (119) of the value (lab: the GDK's dxc writes the
+  plain DXIL ops; a uint sum is sop 1). `Lifter::wave_reduce`; the prefix form (row_shr) not yet.
+* **Cube textures**: `v_cubeid` / `sc` / `tc` / `ma` are stand-ins the cube's sample reads the
+  direction back from (face from cubeid, s and t made of cubesc / cubetc); the module's dead code
+  removes them, and the lift fails if one is left.
+* `v_madak_f32` / `v_madmk_f32`: an unfused multiply-add with a literal, as `v_mad_f32`.
+
+**351 lift, 180 identical** (compute, 2026-12-06; none lost against 174 of 303).
+
+What stops the rest now (first thing met, compute): a loop no path enters 166; `s_mul_hi_u32`
+162; LDS (`ds_write2_b32` 127, `ds_write_b32` 105); heap descriptors at an offset that is not a
+whole number of slots (`s_load_dwordx4` 123, `x8` 113); a loop entered under a partial EXEC 116; a
+branch into a region 110; `v_add_co_ci_u32` 84; a16/d16 images 81; a region still open where an
+outer one ends 81; an SCC the lifter does not know (forward `s_cbranch_scc0`) 77;
+`s_buffer_load_dwordx4` at a register offset across elements 68; `s_cmpk_eq_i32` 64; ray tracing
+structures (PSV kind 16) 64.
 
 ## The census (25,889 containers, the GDK's dump)
 
