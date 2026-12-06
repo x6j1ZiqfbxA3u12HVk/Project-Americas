@@ -565,6 +565,35 @@ tables (mask high halves read as data) 63; ray tracing structures (PSV kind 16) 
 `s_getpc_b64` 45; no `s_endpgm` (calls) 42; d16 buffer loads 61; a division's 1 / y used by
 `s_mul_i32` 31.
 
+**Layout, tables and packed addresses** (2026-12-06, same day):
+* Lifter dword offsets count the program's 24-byte hash header (6 dwords); listings made with
+  `dis.py` (which skips it) are 6 lower.
+* An if's true side laid out after the false side's start: `P: s_branch B` over the else's EXEC
+  flip H, the true side [B, J) ending `J: s_branch T`, T past the program's end a lone
+  `s_branch H` (LLVM's block placement). The walk only goes forward (it took the jump back for a
+  loop entered under a partial EXEC: 110 programs), so before the walk the true side is moved back
+  to P, falling into H (`lift.cpp` relayout_once). The length stays (the removed branches are
+  s_nop), branch offsets and s_getpc table addresses are recomputed; only clean cases move
+  (nothing else enters or leaves the true side). Messages give the relaid offsets.
+* NonUniformResourceIndex waterfalls are found before the loop-tail pass (which took a waterfall
+  for a loop whose tail was laid out above it).
+* `static const` arrays: DXC's `internal constant [N x T]`; the back end puts them after the code
+  and reads them with `global_load_dword[xN]` at `s_getpc_b64` + offset (lab). Lifted as one
+  constant i32 array per table start (a table ends at the next start or at the s_code_end padding).
+* `image_load` with a16: the back end packs constant coordinates that fit 16 bits two to a
+  register (lab: `Load(int3(0, 0, 0))`): the constant's halves.
+* A break inside an if (`if (c) { ...; break; }`): the if ends at the break; the threads it
+  skipped go on.
+* VCC as data, `v_readlane` WaveReadLaneAt, the loop-break region fix: see above.
+
+Heap structured / constant buffers (195 programs): the console code does not depend on the stride
+or size (lab: strides 20, 36, 52 give the same code), but a PC driver may compute addresses from
+the DXIL stride, so the PC form needs the real one: from the game's descriptors at bind time (to
+decide), not guessed. Resource arrays indexed by a uniform value (`s_lshl_b64` of a sign-extended
+index into a table, 112) are next.
+
+**1275 lift, 209 identical** (compute, 2026-12-06; none lost against 208 of 1187).
+
 ## The census (25,889 containers, the GDK's dump)
 
 Programs by hardware stage (all 26,084 programs, `summary.tsv`), and those with no branch and no
