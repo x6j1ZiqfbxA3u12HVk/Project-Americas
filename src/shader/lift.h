@@ -60,8 +60,13 @@ struct LiftParameter {
   uint32_t reg = 0, space = 0, count = 0;  // constants: count 32-bit values
   std::vector<LiftRange> ranges;
 };
+// A static sampler: its state as the program's immediate S# words (words[], `known`), which the
+// console compiler bakes into the code from the root signature's description; without them a
+// default state (a sampler the code does not use).
 struct LiftSampler {
-  uint32_t reg = 0, space = 0;  // the state is not known yet (it does not change the code)
+  uint32_t reg = 0, space = 0;
+  bool known = false;
+  uint32_t words[4] = {};
 };
 struct LiftRootSignature {
   std::vector<LiftParameter> parameters;
@@ -75,7 +80,8 @@ std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs);
 
 // Lifts `program` (`code`: its code) into `m` (then m.finish() and dxil::write_bitcode).
 enum class LiftForm : uint8_t { Console, Pc };
+// `samplers`: the static samplers the code uses, with their S# words (for the root signature).
 bool lift(const NativeProgram& program, std::span<const uint32_t> code, const LiftInfo& info, LiftForm form, dxil::Module& m,
-          std::string& error);
+          std::string& error, std::vector<LiftSampler>* samplers = nullptr);
 
 }  // namespace am::shader

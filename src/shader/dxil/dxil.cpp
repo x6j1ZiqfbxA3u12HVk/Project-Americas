@@ -1694,7 +1694,7 @@ void Module::sink_to_uses() {
       case Op::Call: {
         const std::string& n = callee(in).name;
         return n.starts_with("dx.op.cbufferLoadLegacy.") || n.starts_with("dx.op.rawBufferLoad.") || n.starts_with("dx.op.bufferLoad.") ||
-               n.starts_with("dx.op.textureLoad.");
+               n.starts_with("dx.op.textureLoad.") || n.starts_with("dx.op.sampleLevel.") || n.starts_with("dx.op.textureGather.");
       }
       default: return false;
     }
@@ -1714,6 +1714,36 @@ void Module::sink_to_uses() {
   };
   const auto is_read = [&](const Inst& in) { return in.op == Op::Call && callee(in).attr == Attr::ReadOnly; };
   const auto is_annotation = [&](const Inst& in) { return in.op == Op::Call && callee(in).name == "dx.op.annotateHandle"; };
+  // The annotateHandle a resource read takes its handle from (kNone if none): ops[2].
+  const auto annotation_of = [&](const Inst& in) -> uint32_t {
+    if (in.op != Op::Call || in.ops.size() < 3) return kNone;
+    const Value h = resolve(in.ops[2]);
+    if (values_[h].kind != ValueKind::Inst) return kNone;
+    const uint32_t a = static_cast<uint32_t>(values_[h].bits);
+    return is_annotation(insts_[a]) ? a : kNone;
+  };
+  // A read of an SRV (a texture or buffer the dispatch cannot write): DXC may have written it
+  // after a store to a UAV, which the console compiler moved it above.
+  const auto srv_read = [&](const Inst& in) {
+    const std::string& n = callee(in).name;
+    if (n.starts_with("dx.op.cbufferLoadLegacy.")) return false;
+    const uint32_t a = annotation_of(in);
+    if (a == kNone) return false;
+    const Value props = resolve(insts_[a].ops[3]);
+    if (values_[props].kind != ValueKind::Aggregate) return false;
+    uint64_t p0 = 0;
+    return constant_int(aggregate_elements(props)[0], p0) && (p0 & kPropsUav) == 0;
+  };
+  // How many instructions use each value (an annotation used by one read moves with it).
+  std::unordered_map<Value, uint32_t> uses;
+  for (const Block b : order_) {
+    for (const uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      if (!live(in)) continue;
+      const size_t n = in.op == Op::Extract ? 1 : in.ops.size();
+      for (size_t k = in.op == Op::Call ? 1 : 0; k < n; ++k) ++uses[resolve(in.ops[k])];
+    }
+  }
   const auto reads = [&](const Inst& user, Value v) {
     const size_t n = user.op == Op::Extract ? 1 : user.ops.size();
     for (size_t k = user.op == Op::Call ? 1 : 0; k < n; ++k) {
@@ -1728,10 +1758,21 @@ void Module::sink_to_uses() {
     // made in this block, which joins its maker's.
     std::vector<uint32_t> dead;
     std::unordered_map<uint32_t, std::vector<uint32_t>> parts;  // leader -> its extracts
+    std::unordered_map<uint32_t, uint32_t> annotation;           // a read -> the annotation it alone uses
     std::vector<uint32_t> leaders;
-    std::unordered_set<uint32_t> here;
+    std::unordered_set<uint32_t> here, carried;
     for (size_t i = 0; i + 1 < list.size(); ++i) {
       if (live(insts_[list[i]])) here.insert(list[i]);
+    }
+    // The texture's annotation goes right before its read (DXC writes them together).
+    for (size_t i = 0; i + 1 < list.size(); ++i) {
+      const Inst& in = insts_[list[i]];
+      if (!live(in) || !movable(in) || in.op != Op::Call) continue;
+      const uint32_t a = annotation_of(in);
+      if (a != kNone && here.count(a) && uses[insts_[a].result] == 1) {
+        annotation[list[i]] = a;
+        carried.insert(a);
+      }
     }
     for (size_t i = 0; i + 1 < list.size(); ++i) {
       const uint32_t ii = list[i];
@@ -1740,6 +1781,7 @@ void Module::sink_to_uses() {
         dead.push_back(ii);
         continue;
       }
+      if (carried.count(ii)) continue;
       if (in.op == Op::Extract) {
         const Value agg = resolve(in.ops[0]);
         if (values_[agg].kind == ValueKind::Inst && here.count(static_cast<uint32_t>(values_[agg].bits))) {
@@ -1793,6 +1835,7 @@ void Module::sink_to_uses() {
       const uint32_t ii = leaders[i];
       std::vector<uint32_t> unit{ii};
       if (const auto it = parts.find(ii); it != parts.end()) unit.insert(unit.end(), it->second.begin(), it->second.end());
+      if (const auto it = annotation.find(ii); it != annotation.end()) unit.insert(unit.begin(), it->second);
       if (!movable(insts_[ii])) {
         placed.insert(placed.begin(), unit.begin(), unit.end());
         continue;
@@ -1805,8 +1848,8 @@ void Module::sink_to_uses() {
             break;
           }
         }
-        // A read stops at the first write after it.
-        if (at == placed.size() - 1 && is_read(insts_[ii]) && writes(insts_[placed[k]])) at = k;
+        // A read stops at the first write after it (an SRV's read only where it is used).
+        if (at == placed.size() - 1 && is_read(insts_[ii]) && !srv_read(insts_[ii]) && writes(insts_[placed[k]])) at = k;
       }
       // Before the annotateHandle calls written right at that use, and before the chains of the
       // operands already moved there that rank after this one.

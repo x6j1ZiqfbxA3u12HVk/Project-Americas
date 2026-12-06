@@ -114,6 +114,8 @@ struct Lifter {
   bool last_uniform = false;  // the operands vop_sources read last were all uniform
   // x << c by its result (to read a register offset back as the index it was made from).
   std::map<Value, std::pair<Value, uint32_t>> shifted;
+  // The static samplers the code uses: each S# (its immediate words) given a register.
+  std::vector<LiftSampler> samplers;
 
   Lifter(const NativeProgram& prog, std::span<const uint32_t> c, const LiftInfo& i, LiftForm f, dxil::Module& mod, std::string& e)
       : p(prog), code(c), info(i), form(f), m(mod), error(e) {
@@ -767,7 +769,14 @@ struct Lifter {
     rows[key] = {m.current(), r};
     return r;
   }
-  void wrote() { rows.clear(); }
+  // A store, atomic or barrier: constant buffer rows are read again, and DXC annotates a
+  // texture, sampler or UAV again at its next use (it reuses one only up to such a write).
+  void wrote() {
+    rows.clear();
+    for (size_t k = 0; k < shared.size(); ++k) {
+      if (info.resources[k].kind != static_cast<uint32_t>(dxil::ResourceKind::CBuffer)) shared[k] = kNone;
+    }
+  }
 
   uint32_t kind_of(uint32_t index) {
     const LiftResource* r = psv_of(index);
@@ -1815,6 +1824,13 @@ struct Lifter {
       if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG))) {
         return write_v(x, m.select(bit, i32(fmod(x, 1, f32(a[1]))), i32(fmod(x, 0, f32(a[0])))), false);
       }
+      // A select of floats (a float value, the other a float or a constant) is DXC's float
+      // select; anything else stays on i32.
+      const auto is_float = [&](Value v) { return m.type_of(peel(v)) == m.f32() && !m.is_constant(peel(v)); };
+      const auto float_or_const = [&](Value v) { return is_float(v) || m.is_constant(peel(v)); };
+      if ((is_float(a[0]) || is_float(a[1])) && float_or_const(a[0]) && float_or_const(a[1])) {
+        return write_v(x, i32(m.select(bit, f32(a[1]), f32(a[0]))), false);
+      }
       return write_v(x, m.select(bit, a[1], a[0]), false);
     }
     // Float operations: see lift.h for which flags each carries.
@@ -1975,7 +1991,7 @@ struct Lifter {
     Value l = fl ? fmod(x, 0, f32(a[0])) : a[0], r = fl ? fmod(x, 1, f32(a[1])) : a[1];
     // A constant first is the back end's swap (VOPC's second operand is a VGPR); LLVM keeps
     // constants on the right, as DXC wrote them.
-    if (m.is_constant(l) && !m.is_constant(r)) {
+    if (m.is_constant(peel(l)) && !m.is_constant(peel(r))) {
       std::swap(l, r);
       pr = swapped(pr);
     }
@@ -2122,6 +2138,150 @@ struct Lifter {
     return true;
   }
 
+  // ---- images ----
+  // The T# from a table (a used resource of 8 dwords), the S# from immediate words (a static
+  // sampler: its words go to the root signature). DXIL as DXC writes HLSL's Load, operator[],
+  // SampleLevel, GatherRed..Alpha and stores (docs/notes/decompile.md, Images).
+  bool sampler_of(uint32_t first, uint32_t& index) {
+    if (first < s.size() && s[first].kind == SKind::Desc) return descriptor(first, 4, index);  // from a table
+    uint32_t w[4];
+    for (uint32_t k = 0; k < 4; ++k) {
+      if (first + k >= s.size() || s[first + k].kind != SKind::Value || !constant(s[first + k].v, w[k])) {
+        return fail("an S# not made of immediate words (a sampler from a table or the heap: not lifted yet)");
+      }
+    }
+    // Each S# a static sampler of the used ones, in the order the code first uses them (which
+    // gets which does not change the code; the root signature gives each its words).
+    size_t n = 0;
+    for (; n < samplers.size(); ++n) {
+      if (std::equal(w, w + 4, samplers[n].words)) break;
+    }
+    std::vector<uint32_t> statics;
+    for (uint32_t u = 0; u < p.used.size(); ++u) {
+      if (p.used[u].kind == 1 && p.used[u].root == 4) statics.push_back(u);
+    }
+    if (n >= statics.size()) return fail("more S#s than the program's static samplers");
+    if (n == samplers.size()) {
+      LiftSampler sm;
+      sm.reg = p.used[statics[n]].reg;
+      sm.known = true;
+      std::copy(w, w + 4, sm.words);
+      samplers.push_back(sm);
+    }
+    index = statics[n];
+    return true;
+  }
+
+  bool mimg(const rd::Instruction& x, std::string_view name) {
+    const std::string nm(name);
+    if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128)) return fail(nm + " (tfe, lwe or r128)");
+    if (x.field(Field::A16) || x.field(Field::D16)) return fail(nm + " with 16-bit addresses or data (not lifted yet)");
+    enum class K { Load, LoadMip, Store, SampleLz, SampleL, GatherLz } k;
+    if (name == "image_load") k = K::Load;
+    else if (name == "image_load_mip") k = K::LoadMip;
+    else if (name == "image_store") k = K::Store;
+    else if (name == "image_sample_lz") k = K::SampleLz;
+    else if (name == "image_sample_l") k = K::SampleL;
+    else if (name == "image_gather4_lz") k = K::GatherLz;
+    else return fail(nm + " (MIMG)");
+    const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
+    // dim: 1D, 2D, 3D, cube, 1D array, 2D array, 2D MSAA, 2D MSAA array.
+    static const uint32_t kCoords[] = {1, 2, 3, 3, 2, 3, 3, 4};
+    static const dxil::ResourceKind kKinds[] = {dxil::ResourceKind::Texture1D,      dxil::ResourceKind::Texture2D,
+                                                dxil::ResourceKind::Texture3D,      dxil::ResourceKind::TextureCube,
+                                                dxil::ResourceKind::Texture1DArray, dxil::ResourceKind::Texture2DArray,
+                                                dxil::ResourceKind::Texture2DMS,    dxil::ResourceKind::Texture2DMSArray};
+    if (dim == 3 || dim >= 6) return fail(nm + (dim == 3 ? " of a cube (not lifted yet)" : " of a multisampled texture (not lifted yet)"));
+    const bool nsa = x.has_field(Field::NSA) && x.field(Field::NSA) != 0;
+    static const Field kNsa[] = {Field::VADDRA, Field::VADDRB, Field::VADDRC, Field::VADDRD, Field::VADDRE, Field::VADDRF,
+                                 Field::VADDRG, Field::VADDRH, Field::VADDRI, Field::VADDRJ, Field::VADDRK, Field::VADDRL};
+    const auto addr = [&](uint32_t j, Value& out) {
+      uint32_t r = x.field(Field::VADDR) + j;
+      if (nsa && j > 0) {
+        if (j - 1 >= 12) return fail(nm + " address");
+        r = x.field(kNsa[j - 1]);
+      }
+      out = v[r];
+      return out != kNone || fail("v" + std::to_string(r) + " read before written");
+    };
+    const bool sampled = k == K::SampleLz || k == K::SampleL || k == K::GatherLz;
+    // (Loads and stores address texels: unnormalized, as they always are.)
+    if (sampled && x.field(Field::UNORM)) return fail(nm + " with unnormalized coordinates");
+    const uint32_t nc = kCoords[dim];
+    std::vector<Value> co(nc);
+    for (uint32_t j = 0; j < nc; ++j) {
+      if (!addr(j, co[j])) return false;
+    }
+    Value lod = kNone;
+    if ((k == K::LoadMip || k == K::SampleL) && !addr(nc, lod)) return false;
+    bool all_uniform = true;
+    for (const Value c : co) all_uniform = all_uniform && uniform(c);
+    if (lod != kNone) all_uniform = all_uniform && uniform(lod);
+    if (sampled) {
+      for (Value& c : co) c = f32(c);
+      // A float array slice: the back end rounds it (v_rndne_f32); DXC's is the slice itself.
+      std::vector<Value> g;
+      if ((dim == 4 || dim == 5) && dx_args(co[nc - 1], 26, g) && g.size() == 1) co[nc - 1] = g[0];
+    }
+    uint32_t index = 0;
+    if (!descriptor(x.field(Field::SRSRC) * 4, 8, index)) return false;
+    const dxil::ResourceKind want = kKinds[dim];
+    const bool uav = p.used[index].kind == 3;
+    const dxil::Type ti = m.i32(), f32t = m.f32();
+    const Value ui = m.undef(ti), uf = m.undef(f32t);
+    const auto coord = [&](uint32_t j, bool fl) { return j < nc ? co[j] : fl ? uf : ui; };
+    const dxil::Type rr = m.named_struct("dx.types.ResRet.f32", {f32t, f32t, f32t, f32t, ti});
+    Value result = kNone;
+    if (k == K::Store) {
+      if (dmask != 15) return fail(nm + " of dmask " + std::to_string(dmask));
+      std::vector<Value> vals(4);
+      for (uint32_t j = 0; j < 4; ++j) {
+        vals[j] = v[vd + j];
+        if (vals[j] == kNone) return fail("v" + std::to_string(vd + j) + " read before written");
+        vals[j] = f32(vals[j]);
+      }
+      const Value h = use(index, want);
+      if (h == kNone) return false;
+      m.dx_call(67, "textureStore", f32t, m.void_type(), {m.handle_type(), ti, ti, ti, f32t, f32t, f32t, f32t, m.i8()},
+                dxil::Attr::None, {h, coord(0, false), coord(1, false), coord(2, false), vals[0], vals[1], vals[2], vals[3], m.u8(15)});
+      wrote();
+      return true;
+    }
+    const Value h = use(index, want);
+    if (h == kNone) return false;
+    if (k == K::Load || k == K::LoadMip) {
+      const Value mip = k == K::LoadMip ? lod : uav ? ui : m.u32(0);
+      result = m.dx_call(66, "textureLoad", f32t, rr, {m.handle_type(), ti, ti, ti, ti, ti, ti, ti}, dxil::Attr::ReadOnly,
+                         {h, mip, coord(0, false), coord(1, false), coord(2, false), ui, ui, ui});
+    } else {
+      uint32_t si = 0;
+      if (!sampler_of(x.field(Field::SSAMP) * 4, si)) return false;
+      const Value sh = use(si, dxil::ResourceKind::Sampler);
+      if (sh == kNone) return false;
+      // Offsets: 0 for the texture's dimensions, undef past them.
+      const uint32_t dims = dim == 0 || dim == 4 ? 1 : dim == 2 ? 3 : 2;
+      const auto off = [&](uint32_t j) { return j < dims ? m.u32(0) : ui; };
+      if (k == K::GatherLz) {
+        if (dmask != 1 && dmask != 2 && dmask != 4 && dmask != 8) return fail(nm + " of dmask " + std::to_string(dmask));
+        const uint32_t channel = dmask == 1 ? 0 : dmask == 2 ? 1 : dmask == 4 ? 2 : 3;
+        result = m.dx_call(73, "textureGather", f32t, rr, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti},
+                           dxil::Attr::ReadOnly, {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), m.u32(channel)});
+        for (uint32_t j = 0; j < 4; ++j) v[vd + j] = mark(i32(m.extract(result, j)), all_uniform);
+        return true;
+      }
+      const Value l = k == K::SampleLz ? m.f32c(0.0f) : f32(lod);
+      result = m.dx_call(62, "sampleLevel", f32t, rr,
+                         {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
+                         {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), l});
+    }
+    // The result registers hold the components dmask selects, in order.
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < 4; ++j) {
+      if (dmask >> j & 1) v[vd + n++] = mark(i32(m.extract(result, j)), all_uniform);
+    }
+    return true;
+  }
+
   // A branch forward (backwards: a loop, not lifted yet). `next`: the offset after it.
   void go_to(size_t target) {
     targets[target].in.push_back({m.current(), capture()});
@@ -2263,7 +2423,7 @@ struct Lifter {
       }
       // Vector work under a narrowed EXEC: the paths split (a region, until EXEC is widened).
       const bool vector = x.encoding == rd::Encoding::Vop1 || x.encoding == rd::Encoding::Vop2 || x.encoding == rd::Encoding::Vop3 ||
-                          x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf;
+                          x.encoding == rd::Encoding::Vopc || x.encoding == rd::Encoding::Mubuf || x.encoding == rd::Encoding::Mimg;
       // (Lane moves are scalar work: they ignore EXEC.)
       const bool lanes = name == "v_writelane_b32" || name == "v_readlane_b32";
       if (vector && !lanes && !name.starts_with("v_cmpx") && !exec_true()) open.push_back(split());
@@ -2286,6 +2446,7 @@ struct Lifter {
         case rd::Encoding::Vop3:
         case rd::Encoding::Vopc: ok = valu(x, name); break;
         case rd::Encoding::Mubuf: ok = mubuf(x, name); break;
+        case rd::Encoding::Mimg: ok = mimg(x, name); break;
         default: ok = fail(std::string(name) + " (" + rd::encoding_name(x.encoding) + ")"); break;
       }
       if (!ok) {
@@ -2499,10 +2660,32 @@ std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs) {
   set32(p, 16, static_cast<uint32_t>(p.size()));
   for (const LiftSampler& sm : rs.static_samplers) {
     const float max_lod = 3.402823466e+38f;
-    uint32_t max_lod_bits = 0;
-    std::memcpy(&max_lod_bits, &max_lod, 4);
-    const uint32_t desc[13] = {0x15 /* linear */, 1, 1, 1, 0, 16, 4 /* LESS_EQUAL */, 2 /* opaque white */, 0, max_lod_bits,
-                               sm.reg, sm.space, 0};
+    const auto fbits = [](float f) {
+      uint32_t b = 0;
+      std::memcpy(&b, &f, 4);
+      return b;
+    };
+    uint32_t desc[13] = {0x15 /* linear */, 1, 1, 1, 0, 16, 4 /* LESS_EQUAL */, 2 /* opaque white */, 0, fbits(max_lod),
+                         sm.reg, sm.space, 0};
+    if (sm.known) {
+      // The S# words back to D3D12_STATIC_SAMPLER_DESC (calibrated with the GDK's compiler:
+      // docs/notes/decompile.md, Images).
+      const uint32_t w0 = sm.words[0], w1 = sm.words[1], w2 = sm.words[2], w3 = sm.words[3];
+      static const uint32_t address[8] = {1 /* wrap */, 2 /* mirror */, 3 /* clamp */, 5 /* mirror once */, 3, 3, 4 /* border */, 3};
+      const uint32_t mag = (w2 >> 20) & 3, min = (w2 >> 22) & 3, mip = ((w2 >> 26) & 3) == 2 ? 1u : 0u;
+      const uint32_t reduction = (w0 >> 29) & 3;  // 1 minimum, 2 maximum: D3D12's 2, 3
+      const uint32_t red = reduction ? reduction + 1 : 0;
+      desc[0] = (mag == 3 || min == 3) ? (0x55u | red << 7) : ((min & 1) << 4 | (mag & 1) << 2 | mip | red << 7);
+      desc[1] = address[w0 & 7];
+      desc[2] = address[(w0 >> 3) & 7];
+      desc[3] = address[(w0 >> 6) & 7];
+      desc[4] = fbits(static_cast<float>(static_cast<int32_t>((w2 & 0x3fff) << 18) >> 18) / 256.0f);
+      desc[5] = 1u << ((w0 >> 9) & 7);
+      desc[6] = ((w0 >> 12) & 7) + 1;
+      desc[7] = (w3 >> 30) & 3;
+      desc[8] = fbits(static_cast<float>(w1 & 0xfff) / 256.0f);
+      desc[9] = (w1 >> 12 & 0xfff) == 0xfff ? fbits(max_lod) : fbits(static_cast<float>(w1 >> 12 & 0xfff) / 256.0f);
+    }
     for (const uint32_t w : desc) put32(p, w);
   }
   // The DXBC container: magic, hash (zero), version 1, size, one part.
@@ -2521,11 +2704,13 @@ std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs) {
 }
 
 bool lift(const NativeProgram& program, std::span<const uint32_t> code, const LiftInfo& info, LiftForm form, dxil::Module& m,
-          std::string& error) {
+          std::string& error, std::vector<LiftSampler>* samplers) {
   error.clear();
   m.set_dxc_layout();
   Lifter l(program, code, info, form, m, error);
-  return l.run();
+  if (!l.run()) return false;
+  if (samplers) *samplers = l.samplers;
+  return true;
 }
 
 }  // namespace am::shader

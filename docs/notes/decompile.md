@@ -220,19 +220,55 @@ index: resource arrays) 467; images 580 (`image_load` 363, `image_sample_lz` 90,
 `image_gather4_lz` 50, `image_store` 44, `image_sample_l` 35); LDS ~180; output modifiers 66; ray
 tracing structures (PSV kind 16) 64; `_d16` buffer forms 46; loops (backward branches) a few dozen.
 
-**Images (research, not lifted yet):** `image_load` = textureLoad (SRV mip `i32 0`, UAV mip
-undef), `image_load_mip` with the mip, `image_store` = textureStore (4 values, mask 15; DXC repeats
-scalars), `image_sample_lz`/`_l` = sampleLevel (constant 0 / the LOD), `image_gather4_lz` =
-textureGather (channel = log2 dmask), `_c` forms the compare variants, `image_gather4_l` the Xbox
-GatherLevel intrinsics; load offsets are adds on the coordinates; dmask picks which components
-the result registers hold; a float array slice gets `v_rndne_f32` (fold back); cube coordinates are
-expanded by `v_cube*` (fold back). Component type and count do not show (keep f32x4 as typed
-buffers do); `glc` on a UAV load/store is globallycoherent. Samplers in the refused programs are
-all static: S# words as immediates (word 0: address modes [2:0][5:3][8:6], log2 anisotropy
-[11:9], compare func - 1 [14:12], reduction [30:29]; word 1: min/max LOD u4.8; word 2: LOD bias
-s5.8 [13:0], mag/min filter [21:20][23:22], mip [27:26]; word 3 [31:30]: border colour); the root
-signature must give the same words. Annotations: the texture's annotate right before its call,
-then the sampler's; an annotate is reused until a store, atomic or barrier lies on a path between.
+**Images** (same day, lifted): `image_load` = textureLoad (SRV mip `i32 0`, UAV mip undef),
+`image_load_mip` with the mip, `image_store` = textureStore (4 values, mask 15; DXC repeats
+scalars), `image_sample_lz`/`_l` = sampleLevel (constant 0 / the LOD; offsets 0 for the texture's
+dimensions, undef past them), `image_gather4_lz` = textureGather (channel = log2 dmask); dmask
+picks which components the result registers hold (`ResRet.f32`); a float array slice's
+`v_rndne_f32` is folded back. Not yet: `_c` forms (compare samplers), `image_gather4_l` (the Xbox
+GatherLevel intrinsics), cube coordinates (`v_cube*`), a16/d16, MSAA, samplers from the heap.
+Component type and count do not show (kept f32x4 as typed buffers are); `glc` on a UAV load/store
+is globallycoherent. **Static samplers**: their S# words are immediates in the code, decoded into
+the root signature's D3D12_STATIC_SAMPLER_DESC (`LiftSampler`; word 0: address modes
+[2:0][5:3][8:6], log2 anisotropy [11:9], compare func - 1 [14:12], reduction [30:29]; word 1:
+min/max LOD u4.8; word 2: LOD bias s5.8 [13:0], mag/min filter [21:20][23:22], mip [27:26]; word
+3 [31:30]: border colour): the round trip then makes the same words.
+* **DXC's order around reads** (`set_dxc_layout`'s sink): an SRV read (an annotation without the
+  UAV bit, not a constant buffer) may move past stores to its first use (stores cannot alias it);
+  UAV reads stop at a store. An annotation used once moves with its read (DXC writes it at the
+  use). sampleLevel and textureGather move like loads. A store clears the lift's shared
+  annotations of everything but constant buffers.
+* **Float selects**: `v_cndmask` of a float and a float or constant is DXC's `select float`, not an
+  `i32` select between bitcasts (6a775c38); a compare's constant is a constant through its
+  bitcast too (kept on the right).
+
+**204 lift, 141 identical** (compute, 2026-12-06).
+
+What stops the rest now (first thing met, compute): SDWA forms (`v_xor_b32 ... sel:WORD_1` and
+others) 704 (+58 `v_cvt_f32_u32` SDWA); descriptors loaded at a register offset 467 (heap
+indexing, below); LDS (`ds_write2_b32` 117, `ds_write_b32` 90, ...); samplers from the heap 93;
+output modifiers 84; image a16/d16 73; ray tracing structures (PSV kind 16) 64; `s_cbranch_scc0`
+on an SCC the lift does not know 50; `v_mul_hi_u32` (division by a constant) 49; loops (backward
+branches) ~36; a region still open where an outer one ends 33.
+
+**Descriptors from the heap** (research 2026-12-06, not lifted yet; `ResourceDescriptorHeap[i]` /
+`SamplerDescriptorHeap[i]`, SM 6.6): all 467 register-offset `s_load_dwordx4/x8` refusals are heap
+indexing, none are resource arrays (PSV0, the used-resource list and the root layout leave heap
+resources out, apart from the two heap-pointer user SGPRs, root layout types 5 and 6). The load is
+`s_load_dwordx4/x8 s[..], s[heap:heap+1], sOff` with the pointer's high half 0 (the back end may
+reuse the other heap's SGPR for that 0: `s_mov` must carry the heap kind); resource slots are 32
+bytes (`s_lshl_b32 sOff, idx, 5`), sampler slots 16 (`<< 4`; `SamplerDescriptorHeap[K]` is an
+immediate offset 16*K; no resource load uses an immediate). x8 is an image T#, x4 a buffer V# or a
+sampler S#. DXIL: `createHandleFromHeap(218, idx, i1 sampler, i1 nonuniform)` then
+`annotateHandle(216, h, props)` at the use. `NonUniformResourceIndex` is a waterfall loop in the
+console code (`v_readfirstlane`, `v_cmpx_eq_u32 exec`, ..., `s_cbranch_execnz` back): one handle
+with nonuniform true in DXIL; `v_readfirstlane` with no `cmpx` after it is a uniform index that sat
+in a VGPR. The class and kind of each load are in the program's record: u32 at record+0x70 = B (in
+the payload): u64 0xDEADBEEFDEADBEEF, u32 list offset (B+0x18), u32 0, u32 list bytes, u32 7; then
+16-byte entries (not aligned): u32 code byte offset, u8 load type (1 table, 2 heap), u8 class (0
+SRV, 1 UAV, 2 CBV, 3 sampler), u16 DXIL resource kind, u32 register, u32 space (0 for heap loads).
+Shader flags gain bit 30 (resource heap indexing). An HLSL guess for 9e6396bd
+(`ByteAddressBuffer h = ResourceDescriptorHeap[T71[R.w].heap]; h.Load(84)`) is identical.
 
 ## The census (25,889 containers, the GDK's dump)
 
@@ -258,8 +294,6 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
 
 * Typed resources' element type (`RWBuffer<uint4>` or `<float4>`) does not show in the code (the
   format is in the descriptor): the round trip cannot tell, PC views need the right one.
-* Static samplers: their state is baked into the code as immediate S# words; the root signature
-  for the round trip has to give the same words.
 * Merged stages (ES + GS, LS + HS) and NGG programs (PRS): split back into one DirectX stage each.
 * Memory: buffers whose address is loaded from memory (16 % of V# uses in the survey); decided
   after the decompile, with the game-code chokepoints.

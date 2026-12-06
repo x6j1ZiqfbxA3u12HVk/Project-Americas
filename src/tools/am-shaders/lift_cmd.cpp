@@ -64,7 +64,8 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
       // the shader flags the validator settled on.
       shader::dxil::Module pc, con;
       shader::LiftRootSignature rs;
-      if (!shader::lift(p, code, info, shader::LiftForm::Pc, pc, error)) {
+      std::vector<shader::LiftSampler> samplers;
+      if (!shader::lift(p, code, info, shader::LiftForm::Pc, pc, error, &samplers)) {
         r.status = "refused";
         r.message = error;
       } else if (!pc.finish(error) || !shader::lift(p, code, info, shader::LiftForm::Console, con, error) || !con.finish(error)) {
@@ -74,6 +75,15 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
         r.status = "root signature";
         r.message = error;
       } else {
+        // The static samplers' state, from the S# words the code holds.
+        for (shader::LiftSampler& sm : rs.static_samplers) {
+          for (const shader::LiftSampler& u : samplers) {
+            if (u.reg == sm.reg) {
+              sm.known = true;
+              std::copy(u.words, u.words + 4, sm.words);
+            }
+          }
+        }
         host::CompileResult a = host::assemble_dxil(shader::dxil::write_bitcode(pc));
         uint64_t flags = 0;
         if (!a.ok && shader::dxil::validator_flags(a.messages, flags)) {
