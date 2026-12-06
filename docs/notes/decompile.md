@@ -333,15 +333,46 @@ Then (same day, lab with the GDK's dxc):
   preheader, as LLVM's loops have one), then the header. These then stop at "a loop entered under a
   partial EXEC" (114).
 
-What stops the rest now (first thing met, compute): a descriptor's dwords read as data (`s13 read
-as data (kind 6)` 253, `s14` 39: the back end decoding a T#'s fields, `s_lshr_b32 s, s13, 30`,
-`s_bfe_u32 s, s15, 0x4000c`: GetDimensions?); `v_fma_mix_f32` 212 and `v_fma_mixlo_f16` 47;
-`v_fma_legacy_f32` 143; LDS (`ds_write2_b32` 119, `ds_write_b32` 86, `ds_swizzle` 30); a loop
-entered under a partial EXEC 114; samplers from a table 104; `v_add_co_ci_u32` 82; a loop no path
-enters 79; a16/d16 images 74; ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62; a region
-still open where an outer one ends 54; `s_buffer_load_dwordx4` at a register offset across elements
-52; `v_mul_hi_u32` 51; `s_cbranch_scc0` on an unknown SCC 48; `v_cmp_class_f32` 40; `v_bfi_b32`
-35.
+**GetDimensions** (2026-12-06, lab `GetDimensions` in 15 forms through the GDK's dxc and the round
+trip): DXIL `getDimensions(72, h, mip)` (mip `i32 0` for every texture, also without a mip
+argument and for UAVs; undef for buffers). The back end expands it:
+* a texture at mip 0 into scalar decoding of the T# (w0..w7 its dwords; base = `bfe(w3, 12, 4)`,
+  BASE_LEVEL): width `((((w1 >> 30) | (w2 << 2)) & 0xffff) + 1) >> base`, height `(bfe(w2, 14, 16)
+  + 1) >> base`, a Texture3D's depth `(w4 & 0xffff) + 1` (not shifted), a 2D array's size `(w4 &
+  0xffff) + 1 - bfe(w4, 16, 13)`, levels `bfe(w3, 16, 4) + 1`. A float result is `sitofp` (DXC's
+  form; `v_cvt_f32_i32`).
+* a texture at any other mip (constant or not) into `image_get_resinfo` (not lifted yet).
+* a buffer (typed, structured, raw) into the V#'s dword 2 itself (elements; bytes for a raw
+  buffer); a structured buffer's stride is a constant.
+Lifted (`Lifter::desc_word`, `dims_field`, `read_back_dims`): a texture descriptor's dword read as
+data is a stand-in (`xor undef, k`); after every instruction a register made of one descriptor's
+stand-ins (integer arithmetic only) is evaluated for six sets of random dwords and compared with
+the formulas; a match is that member of one getDimensions call (one per descriptor until a write).
+A value that holds a member inside (`s_bfe_u32 s48, s31, s48`, the field `base | 3 << 16`: the back
+end folded `width & 7` into the expansion's last shift) is made again with the member. `s_bfe_u32`
+with a variable offset (`o | width << 16`, o masked to 5 bits) is `(x >> o) & mask`. No stand-in may
+be left once the module's dead code is gone (`lift()` checks). A heap descriptor the program's list
+leaves out and GetDimensions reads before its first use gets a guessed kind (x8: Texture2D, x4:
+ByteAddressBuffer); a later use that says otherwise is learned (`LoopHints`, `kHeapKindHint`) and the
+program lifted again.
+* **getDimensions goes to its first use**, past stores (it reads the descriptor, not memory): the
+  lift makes it where the back end decoded the T#, often above a store DXC had it after
+  (2a082263).
+* **Conditions made of and / or** (`set_dxc_layout`): the leaf compares first, an inner tree's before
+  the outer one's, each tree's in operand order; then the and / or, inner first. `all(id < d)`, a
+  vector compare scalarized, is `x, y, z, and x y, and z (and x y)` after LLVM's reassociation
+  (2a082263; the operand-order rule had z first), and `and x, y` stays x, y where the back end swapped
+  the compares (0e96362d).
+
+**250 lift, 165 identical** (compute, 2026-12-06; 17 more identical than before, none lost).
+
+What stops the rest now (first thing met, compute): `v_fma_mix_f32` 371 and `v_fma_mixlo_f16` 57;
+`image_sample_c_lz` 168 (compare samplers); `v_fma_legacy_f32` 143; LDS (`ds_write2_b32` 120,
+`ds_write_b32` 86, `ds_swizzle` 30); samplers from a table 116; a loop entered under a partial EXEC
+114; `v_add_co_ci_u32` 82; a loop no path enters 82; a16/d16 images 75; `s_buffer_load_dwordx4` at a
+register offset across elements 68; ray tracing structures (PSV kind 16) 64; `v_perm_b32` 62;
+`v_cmp_class_f32` 55; a region still open where an outer one ends 54; `v_mul_hi_u32` 51;
+`s_cbranch_scc0` on an unknown SCC 48; `v_bfi_b32` 38.
 
 ## The census (25,889 containers, the GDK's dump)
 

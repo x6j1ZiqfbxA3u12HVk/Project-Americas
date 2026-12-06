@@ -1694,11 +1694,22 @@ void Module::sink_to_uses() {
       case Op::Call: {
         const std::string& n = callee(in).name;
         return n.starts_with("dx.op.cbufferLoadLegacy.") || n.starts_with("dx.op.rawBufferLoad.") || n.starts_with("dx.op.bufferLoad.") ||
-               n.starts_with("dx.op.textureLoad.") || n.starts_with("dx.op.sampleLevel.") || n.starts_with("dx.op.textureGather.");
+               n.starts_with("dx.op.textureLoad.") || n.starts_with("dx.op.sampleLevel.") || n.starts_with("dx.op.textureGather.") ||
+               n == "dx.op.getDimensions";
       }
       default: return false;
     }
   };
+  // getDimensions reads the descriptor, not memory: it goes to its use past writes (the lift
+  // makes it where the back end decoded the descriptor, often above them; 2a082263).
+  const auto is_dims = [&](const Inst& in) { return in.op == Op::Call && callee(in).name == "dx.op.getDimensions"; };
+  // An and / or of conditions.
+  const auto logic_node = [&](const Inst& in) {
+    if (in.op != Op::Bin || in.result == kNone || values_[in.result].type != i1_) return false;
+    const Bin b = static_cast<Bin>(in.code);
+    return b == Bin::And || b == Bin::Or;
+  };
+  constexpr uint32_t kNode = UINT32_MAX;
   // What a read may not move past: a call that writes or synchronizes, an atomic, a store.
   const auto writes = [&](const Inst& in) {
     switch (in.op) {
@@ -1831,6 +1842,26 @@ void Module::sink_to_uses() {
     };
     std::unordered_map<uint32_t, uint32_t> rank_of;  // a moved unit's leader -> its rank at its user
     std::unordered_map<uint32_t, uint32_t> leader_of;
+    // Conditions made of and / or in this block, by their root: each leaf's place in the order
+    // DXC has them, kNode for the and / or (inner trees, used once, belong to the root's).
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, uint32_t>> trees;
+    const auto inst_here = [&](uint32_t op) -> uint32_t {
+      const Value v = resolve(op);
+      if (values_[v].kind != ValueKind::Inst) return kNone;
+      const uint32_t d = static_cast<uint32_t>(values_[v].bits);
+      return here.count(d) ? d : kNone;
+    };
+    const auto inner = [&](uint32_t d) { return d != kNone && logic_node(insts_[d]) && uses[insts_[d].result] == 1; };
+    const auto flatten = [&](auto& self, uint32_t node, std::unordered_map<uint32_t, uint32_t>& flat, uint32_t& next) -> void {
+      flat[node] = kNode;
+      const Inst& in = insts_[node];
+      for (size_t k = 0; k < 2; ++k) {
+        if (const uint32_t d = inst_here(in.ops[k]); inner(d)) self(self, d, flat, next);
+      }
+      for (size_t k = 0; k < 2; ++k) {
+        if (const uint32_t d = inst_here(in.ops[k]); d != kNone && !inner(d) && !flat.count(d)) flat[d] = next++;
+      }
+    };
     // Values no user in the block reads, and what was moved for them: they keep their order at
     // the block's end (b196735f: two loop-invariant products before the loops, x's first).
     std::unordered_set<uint32_t> tail;
@@ -1854,7 +1885,7 @@ void Module::sink_to_uses() {
           }
         }
         // A read stops at the first write after it (an SRV's read only where it is used).
-        if (at == placed.size() - 1 && is_read(insts_[ii]) && !srv_read(insts_[ii]) && writes(insts_[placed[k]])) {
+        if (at == placed.size() - 1 && is_read(insts_[ii]) && !srv_read(insts_[ii]) && !is_dims(insts_[ii]) && writes(insts_[placed[k]])) {
           at = k;
           found = true;
         }
@@ -1872,6 +1903,35 @@ void Module::sink_to_uses() {
       // operands already moved there that rank after this one.
       const uint32_t user = placed[at];
       const uint32_t mine = rank(user, unit);
+      // A condition made of and / or (a tree): its leaves (compares) first, inner trees' before
+      // outer ones', each tree's in operand order; then its and / or, inner first. DXC's order
+      // for `all(id < d)`, a vector compare scalarized: x, y, z, then `and z, (and x, y)` after
+      // reassociation (2a082263); `and x, y` is x, y (0e96362d).
+      if (logic_node(insts_[user])) {
+        uint32_t root = user;
+        for (auto it = moved_for.find(root); it != moved_for.end() && logic_node(insts_[it->second]); it = moved_for.find(it->second)) {
+          root = it->second;
+        }
+        auto& flat = trees[root];
+        if (flat.empty()) {
+          uint32_t next = 0;
+          flatten(flatten, root, flat, next);
+        }
+        const auto mine_at = flat.find(ii);
+        if (mine_at != flat.end()) {
+          std::unordered_set<uint32_t> above{user};
+          for (auto it = moved_for.find(user); it != moved_for.end() && above.insert(it->second).second; it = moved_for.find(it->second)) {}
+          const bool leaf = mine_at->second != kNode;
+          while (at > 0) {
+            const uint32_t prev = placed[at - 1];
+            const auto p = flat.find(prev);
+            if (p == flat.end()) break;
+            const bool before = p->second == kNode ? above.count(prev) == 0 : leaf && p->second > mine_at->second;
+            if (!before) break;
+            --at;
+          }
+        }
+      }
       while (at > 0) {
         const uint32_t prev = placed[at - 1];
         if (is_annotation(insts_[prev]) && reads(insts_[user], insts_[prev].result)) {

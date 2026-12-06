@@ -120,14 +120,29 @@ struct Lifter {
     uint32_t kind = 0;
     Value shared = kNone;
     dxil::Block shared_at = 0;
+    size_t at = 0;          // its load's place
+    uint32_t dwords = 0;    // 4 or 8
+    bool guessed = false;   // the kind guessed (GetDimensions read it before its first use)
   };
   std::vector<HeapDesc> heap;
   bool is_heap(uint32_t index) const { return index >= p.used.size(); }
+  // A heap descriptor's kind learned by an earlier attempt (LoopHints, by its load's place):
+  // kind | 0x40 for a UAV.
+  static constexpr uint32_t kHeapKindHint = 0x20000;
   // A heap descriptor the program's descriptor loads leave out (they list only some): its kind
-  // and class from its first use, as the listed ones show them (docs/notes/decompile.md).
+  // and class from its first use, as the listed ones show them (docs/notes/decompile.md). Where
+  // GetDimensions read it first (its kind guessed) and the use says otherwise, the use's kind is
+  // learned and the program lifted again.
   void infer(uint32_t index, dxil::ResourceKind kind, bool write) {
     if (!is_heap(index)) return;
     HeapDesc& d = heap[index - p.used.size()];
+    if (d.kind && d.guessed && (d.kind != static_cast<uint32_t>(kind) || (write && d.cls != 3)) && hints) {
+      (*hints)[{d.at, kHeapKindHint}] = static_cast<char>(static_cast<uint32_t>(kind) | (write ? 0x40u : 0u));
+      d.guessed = false;
+      retry = true;
+      fail("a heap descriptor's kind guessed for GetDimensions (learned; lifted again)");
+      return;
+    }
     if (d.kind) return;
     d.kind = static_cast<uint32_t>(kind);
     d.cls = write ? 3 : 0;
@@ -148,6 +163,16 @@ struct Lifter {
   std::map<Value, std::pair<Value, uint32_t>> shifted;
   // The static samplers the code uses: each S# (its immediate words) given a register.
   std::vector<LiftSampler> samplers;
+  // A texture descriptor's dwords read as data: the back end's expansion of GetDimensions at mip
+  // 0 (it decodes the T#'s fields). Each dword read becomes a stand-in (`xor undef, k`), each
+  // scalar result made of one descriptor's stand-ins is compared with the fields' formulas
+  // (dims_field), and a match becomes getDimensions' member. No stand-in may be left in the
+  // program (lift() checks after the module's dead code is gone).
+  std::map<Value, std::pair<uint32_t, uint32_t>> desc_words;  // stand-in -> (descriptor, dword)
+  std::vector<Value> stand_ins;
+  // Per descriptor: its getDimensions call and the block it is in (one until a write, as DXC's
+  // read-only calls are merged where one dominates).
+  std::map<uint32_t, std::pair<Value, dxil::Block>> dims_calls;
 
   LoopHints* hints = nullptr;
   bool retry = false;  // run() failed on a loop header's guess: hints learned more, lift again
@@ -230,7 +255,220 @@ struct Lifter {
       out = m.u32(0);
       return true;
     }
+    if (x.kind == SKind::Desc && desc_word(x.a, x.b, out)) return true;
+    if (!error.empty()) return false;
+    if (x.kind == SKind::Desc) {
+      const uint32_t kind = is_heap(x.a) ? heap[x.a - p.used.size()].kind
+                          : psv_for(info, p.used[x.a].kind, p.used[x.a].reg) ? psv_for(info, p.used[x.a].kind, p.used[x.a].reg)->kind
+                                                                              : 99;
+      return fail("dword " + std::to_string(x.b) + " of a descriptor of kind " + std::to_string(kind) + (is_heap(x.a) ? " (heap)" : "") +
+                  " read as data");
+    }
     return fail("s" + std::to_string(r) + " read as data (kind " + std::to_string(static_cast<int>(x.kind)) + ")");
+  }
+
+  // ---- GetDimensions: a descriptor's fields read back (docs/notes/decompile.md) ----
+
+  static bool is_texture(uint32_t kind) { return kind >= 1 && kind <= 9; }
+  static bool is_buffer(uint32_t kind) { return kind >= 10 && kind <= 12; }
+
+  // Dword k of descriptor `index` read as data: a buffer's dword 2 (its V#'s record count) is
+  // GetDimensions' count (typed: elements; structured: elements, the stride a constant; raw:
+  // bytes); a texture's dwords are stand-ins. False (no error) for what is neither.
+  bool desc_word(uint32_t index, uint32_t k, Value& out) {
+    uint32_t kind = 0;
+    if (is_heap(index)) {
+      // Not listed and not used yet: guessed from its size (a Texture2D, a ByteAddressBuffer);
+      // a later use that says otherwise corrects it (infer()).
+      HeapDesc& d = heap[index - p.used.size()];
+      if (d.kind == 0 && d.cls != 1) {
+        d.kind = static_cast<uint32_t>(d.dwords == 8 ? dxil::ResourceKind::Texture2D : dxil::ResourceKind::RawBuffer);
+        d.guessed = true;
+      }
+      kind = d.kind;
+    } else if (const LiftResource* r = psv_for(info, p.used[index].kind, p.used[index].reg)) {
+      kind = r->kind;
+    }
+    if (is_buffer(kind) && k == 2) {
+      const Value d = dims_call(index, static_cast<dxil::ResourceKind>(kind));
+      if (d == kNone) return false;
+      out = mark(m.extract(d, 0), true);
+      return true;
+    }
+    if (!is_texture(kind) || k >= 8) return false;
+    out = mark(m.xor_(m.undef(m.i32()), m.u32(0xde5c0000u | static_cast<uint32_t>(stand_ins.size()))), true);
+    desc_words[out] = {index, k};
+    stand_ins.push_back(out);
+    return true;
+  }
+
+  // getDimensions of a descriptor (mip 0 for a texture, undef for a buffer, as DXC writes them).
+  Value dims_call(uint32_t index, dxil::ResourceKind kind) {
+    if (const auto it = dims_calls.find(index); it != dims_calls.end() && dominates(it->second.second, m.current())) return it->second.first;
+    const Value h = use(index, kind);
+    if (h == kNone) return kNone;
+    const dxil::Type i = m.i32();
+    const Value mip = is_buffer(static_cast<uint32_t>(kind)) ? m.undef(i) : m.u32(0);
+    const Value d = m.dx_call(72, "getDimensions", kNone, m.named_struct("dx.types.Dimensions", {i, i, i, i}), {m.handle_type(), i},
+                              dxil::Attr::ReadOnly, {h, mip});
+    dims_calls[index] = {d, m.current()};
+    return d;
+  }
+
+  // x evaluated for kTrials sets of descriptor dwords (the stand-ins of one descriptor, constants
+  // and integer arithmetic only; `budget` bounds the walk).
+  static constexpr int kTrials = 6;
+  using Trials = std::array<uint32_t, kTrials>;
+  static uint32_t trial_word(int t, uint32_t k) {
+    uint32_t z = 0x9e3779b9u * static_cast<uint32_t>(t + 1) ^ (0x85ebca6bu * (k + 1));
+    z ^= z >> 16;
+    z *= 0x7feb352du;
+    z ^= z >> 15;
+    z *= 0x846ca68bu;
+    return z ^ (z >> 16);
+  }
+  bool eval(Value x, Trials& out, uint32_t& desc, int& budget) const {
+    if (--budget < 0) return false;
+    if (const auto it = desc_words.find(x); it != desc_words.end()) {
+      if (desc != UINT32_MAX && desc != it->second.first) return false;
+      desc = it->second.first;
+      for (int t = 0; t < kTrials; ++t) out[t] = trial_word(t, it->second.second);
+      return true;
+    }
+    uint32_t c = 0;
+    if (constant(x, c)) {
+      out.fill(c);
+      return true;
+    }
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Bin || m.type_of(x) != m.i32()) return false;
+    Trials a{}, b{};
+    if (!eval(in.ops[0], a, desc, budget) || !eval(in.ops[1], b, desc, budget)) return false;
+    for (int t = 0; t < kTrials; ++t) {
+      switch (static_cast<dxil::Bin>(in.code)) {
+        case dxil::Bin::Add: out[t] = a[t] + b[t]; break;
+        case dxil::Bin::Sub: out[t] = a[t] - b[t]; break;
+        case dxil::Bin::Mul: out[t] = a[t] * b[t]; break;
+        case dxil::Bin::And: out[t] = a[t] & b[t]; break;
+        case dxil::Bin::Or: out[t] = a[t] | b[t]; break;
+        case dxil::Bin::Xor: out[t] = a[t] ^ b[t]; break;
+        case dxil::Bin::Shl:
+          if (b[t] > 31) return false;
+          out[t] = a[t] << b[t];
+          break;
+        case dxil::Bin::LShr:
+          if (b[t] > 31) return false;
+          out[t] = a[t] >> b[t];
+          break;
+        default: return false;
+      }
+    }
+    return true;
+  }
+
+  // The getDimensions member x is (the back end's formulas, from the GDK's compiler at mip 0:
+  // the T#'s width, height, BASE_LEVEL, LAST_LEVEL, DEPTH and BASE_ARRAY fields), if it is one.
+  bool dims_field(Value x, uint32_t& index, uint32_t& member) const {
+    Trials got{};
+    uint32_t desc = UINT32_MAX;
+    int budget = 256;
+    if (!eval(x, got, desc, budget) || desc == UINT32_MAX) return false;
+    uint32_t kind = 0;
+    if (is_heap(desc)) kind = heap[desc - p.used.size()].kind;
+    else if (const LiftResource* r = psv_for(info, p.used[desc].kind, p.used[desc].reg)) kind = r->kind;
+    using K = dxil::ResourceKind;
+    const auto formula = [&](int f, int t) -> uint32_t {
+      uint32_t w[8];
+      for (uint32_t k = 0; k < 8; ++k) w[k] = trial_word(t, k);
+      const uint32_t base = (w[3] >> 12) & 15;
+      switch (f) {
+        case 0: return ((((w[1] >> 30) | (w[2] << 2)) & 0xffff) + 1) >> base;  // width
+        case 1: return (((w[2] >> 14) & 0xffff) + 1) >> base;                  // height
+        case 2: return (w[4] & 0xffff) + 1;                                     // a Texture3D's depth
+        case 3: return (w[4] & 0xffff) + 1 - ((w[4] >> 16) & 0x1fff);           // a 2D array's size
+        default: return ((w[3] >> 16) & 15) + 1;                                // levels
+      }
+    };
+    for (int f = 0; f < 5; ++f) {
+      if (f == 1 && (kind == static_cast<uint32_t>(K::Texture1D) || kind == static_cast<uint32_t>(K::Texture1DArray))) continue;
+      if (f == 2 && kind != static_cast<uint32_t>(K::Texture3D)) continue;
+      if (f == 3 && kind != static_cast<uint32_t>(K::Texture2DArray)) continue;
+      bool all = true;
+      for (int t = 0; t < kTrials && all; ++t) all = got[t] == formula(f, t);
+      if (!all) continue;
+      index = desc;
+      member = f == 0 ? 0 : f == 1 ? 1 : f <= 3 ? 2 : 3;
+      return true;
+    }
+    return false;
+  }
+
+  // Whether integer arithmetic made x of stand-ins (as far as `budget` goes).
+  bool has_stand_in(Value x, int& budget) const {
+    if (--budget < 0) return false;
+    if (desc_words.count(x) != 0) return true;
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    return in.op == dxil::Op::Bin && (has_stand_in(in.ops[0], budget) || has_stand_in(in.ops[1], budget));
+  }
+
+  // getDimensions' member of a descriptor (kNone and an error if its handle cannot be made).
+  Value dims_member(uint32_t index, uint32_t member) {
+    uint32_t kind = 0;
+    if (is_heap(index)) kind = heap[index - p.used.size()].kind;
+    else if (const LiftResource* res = psv_of(index)) kind = res->kind;
+    else return kNone;
+    const Value d = dims_call(index, static_cast<dxil::ResourceKind>(kind));
+    return d == kNone ? kNone : mark(m.extract(d, member), true);
+  }
+
+  // x with the getDimensions members made of stand-ins in it read back: x itself, or what uses
+  // one (`width & 7`, which the back end makes one s_bfe_u32 of its expansion), made again.
+  Value read_back(Value x, int& budget, std::map<Value, Value>& done) {
+    if (const auto it = done.find(x); it != done.end()) return it->second;
+    if (--budget < 0 || desc_words.count(x) != 0) return x;
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return x;
+    const dxil::Inst in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Bin) return x;
+    uint32_t index = 0, member = 0;
+    Value r = x;
+    if (dims_field(x, index, member)) {
+      r = dims_member(index, member);
+    } else {
+      const Value a = read_back(in.ops[0], budget, done), b = read_back(in.ops[1], budget, done);
+      if (a == kNone || b == kNone) return kNone;
+      if (a != in.ops[0] || b != in.ops[1]) r = mark(m.bin(static_cast<dxil::Bin>(in.code), a, b, in.aux), uniform(a) && uniform(b));
+    }
+    done[x] = r;
+    return r;
+  }
+
+  // After each instruction: registers now holding values made of stand-ins hold what they read
+  // back to.
+  bool read_back_dims(const std::array<S, 128>& s_before, const std::array<Value, 256>& v_before) {
+    std::map<Value, Value> done;
+    const auto one = [&](Value& x) {
+      int budget = 256;
+      if (!has_stand_in(x, budget)) return true;
+      budget = 256;
+      const Value r = read_back(x, budget, done);
+      if (r == kNone) return false;
+      x = r;
+      return true;
+    };
+    for (size_t r = 0; r < s.size(); ++r) {
+      if (s[r].kind != SKind::Value || (s_before[r].kind == SKind::Value && s_before[r].v == s[r].v)) continue;
+      if (!one(s[r].v)) return false;
+    }
+    for (size_t r = 0; r < v.size(); ++r) {
+      if (v[r] == kNone || v[r] == v_before[r]) continue;
+      if (!one(v[r])) return false;
+    }
+    return true;
   }
 
   // A 9-bit source operand (SSRC, SRC0..2): registers, inline constants, the literal.
@@ -1009,6 +1247,7 @@ struct Lifter {
   // texture, sampler or UAV again at its next use (it reuses one only up to such a write).
   void wrote() {
     rows.clear();
+    dims_calls.clear();
     for (HeapDesc& d : heap) d.shared = kNone;
     for (size_t k = 0; k < shared.size(); ++k) {
       if (info.resources[k].kind != static_cast<uint32_t>(dxil::ResourceKind::CBuffer)) shared[k] = kNone;
@@ -1769,9 +2008,17 @@ struct Lifter {
     else if (name == "s_max_i32") r = dx_i32(37, "binary", {a, b});  // IMax
     else if (name == "s_bfe_u32" || name == "s_bfe_i32") {
       uint32_t c = 0;
-      if (!constant(b, c)) return fail(std::string(name) + " with a variable field");
-      r = bitfield(a, c & 31, (c >> 16) & 127, name == "s_bfe_i32");
-      if (r == kNone) return false;
+      if (constant(b, c)) {
+        r = bitfield(a, c & 31, (c >> 16) & 127, name == "s_bfe_i32");
+        if (r == kNone) return false;
+      } else {
+        // A variable offset: `(x >> o) & mask` with o below 32, the field `o | width << 16`.
+        Value o = kNone;
+        uint32_t w = 0;
+        if (name != "s_bfe_u32" || !offset_and_width(b, o, w)) return fail(std::string(name) + " with a variable field");
+        const Value l = shift(dxil::Bin::LShr, a, o);
+        r = w == 32 ? l : m.and_(l, m.u32((1u << w) - 1u));
+      }
       logic = true;
     }
     if (r == kNone) return fail(std::string(name));
@@ -1832,6 +2079,24 @@ struct Lifter {
     return mark(m.cmp(swapped(static_cast<dxil::Pred>(in.code)), in.ops[1], in.ops[0]), uniform(c));
   }
 
+  // A bit field operand made as `o | width << 16` with o known to be below 32 (a mask of at most
+  // 5 bits, or a constant): o and the width.
+  bool offset_and_width(Value f, Value& o, uint32_t& w) const {
+    const dxil::ValueInfo& vi = m.value(f);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    uint32_t k = 0;
+    if (in.op != dxil::Op::Bin || static_cast<dxil::Bin>(in.code) != dxil::Bin::Or || !constant(in.ops[1], k) || (k & 0xffffu) != 0) return false;
+    w = (k >> 16) & 127;
+    if (w == 0 || w > 32 || (k >> 23) != 0) return false;
+    o = in.ops[0];
+    const dxil::ValueInfo& oi = m.value(o);
+    if (oi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& on = m.inst(static_cast<uint32_t>(oi.bits));
+    uint32_t mask = 0;
+    return on.op == dxil::Op::Bin && static_cast<dxil::Bin>(on.code) == dxil::Bin::And && constant(on.ops[1], mask) && mask <= 31;
+  }
+
   // Bits [o, o + w) of a: unsigned, or sign-extended; as HLSL writes it (shifts and a mask).
   Value bitfield(Value a, uint32_t o, uint32_t w, bool sign) {
     if (w == 0 || o + w > 32) {
@@ -1888,6 +2153,13 @@ struct Lifter {
     h.index = index;
     h.cls = d ? kCls[d->cls] : sampler ? 1 : 0;
     h.kind = d ? d->kind : sampler ? static_cast<uint32_t>(dxil::ResourceKind::Sampler) : 0;  // 0: from its first use (infer)
+    h.at = pos;
+    h.dwords = count;
+    // What an earlier attempt learned of a descriptor GetDimensions read before its first use.
+    if (const auto it = hints ? hints->find({pos, kHeapKindHint}) : LoopHints::iterator{}; hints && it != hints->end() && h.kind == 0) {
+      h.kind = static_cast<uint8_t>(it->second) & 0x3f;
+      h.cls = (it->second & 0x40) ? 3 : 0;
+    }
     const uint32_t id = static_cast<uint32_t>(p.used.size() + heap.size());
     heap.push_back(h);
     for (uint32_t k = 0; k < count; ++k) s[dst + k] = {SKind::Desc, kNone, id, k};
@@ -2989,6 +3261,7 @@ struct Lifter {
         error = "dword " + std::to_string(here) + ": " + error;
         return false;
       }
+      if (!desc_words.empty() && !read_back_dims(s_before, before)) return fail("dword " + std::to_string(here) + ": " + error);
       // The scalar registers written inside the open regions (also with the value they held).
       if (!open.empty()) {
         std::array<bool, 128> wrote{};
@@ -3249,7 +3522,17 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> code, const Li
     m.set_dxc_layout();
     Lifter l(program, code, info, form, m, error);
     l.hints = &hints;
-    if (l.run()) {
+    if (l.run() && !l.retry) {
+      // A descriptor's dwords used as data other than GetDimensions' fields: not lifted.
+      if (!l.stand_ins.empty()) {
+        if (!m.finish(error)) return false;
+        for (const Value x : l.stand_ins) {
+          if (m.resolve(x) == x) {
+            error = "a texture descriptor's dwords used as data (not GetDimensions at mip 0)";
+            return false;
+          }
+        }
+      }
       if (samplers) *samplers = l.samplers;
       return true;
     }
