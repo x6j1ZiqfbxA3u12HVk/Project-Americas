@@ -806,6 +806,55 @@ struct Lifter {
     return t.block;
   }
 
+  // The last `s_and vcc, exec, m` / `s_andn2 vcc, exec, m`: its result, m, its block, andn2.
+  struct VccOf {
+    Value result = kNone, kept = kNone;
+    dxil::Block block = kNone;
+    bool negated = false;
+  } vcc_of;
+
+  // If / else sides the back end's block placement swapped (scc0 / vccz on an if / else): in
+  // DXC's IR the jump's side [mid, hi) came before the way on [lo, mid); unswap_ifs() puts it back.
+  struct Swapped {
+    size_t lo, mid, hi;
+  };
+  std::vector<Swapped> swapped_ifs;
+  // The way on [from, x) of a branch to x is an if's side that ends in `s_branch j` past x (the
+  // other side [x, j), then the join j): j, else 0.
+  size_t else_join(size_t from, size_t x) const {
+    size_t q = from, last = SIZE_MAX;
+    while (q < x) {
+      rd::Instruction y;
+      if (rd::decode(code, q, y) != rd::DecodeStatus::Ok || !y.info) return 0;
+      last = q;
+      q += y.dwords;
+    }
+    if (q != x || last == SIZE_MAX) return 0;
+    rd::Instruction y;
+    if (rd::decode(code, last, y) != rd::DecodeStatus::Ok || !y.info || std::string_view(y.info->name) != "s_branch") return 0;
+    const int64_t j = static_cast<int64_t>(x) + static_cast<int16_t>(y.field(Field::SIMM16));
+    return j > static_cast<int64_t>(x) ? static_cast<size_t>(j) : 0;
+  }
+  void unswap_ifs() {
+    if (swapped_ifs.empty()) return;
+    std::vector<size_t> order(code.size() + 1);
+    for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+    for (const Swapped& w : swapped_ifs) {
+      const auto in = [&](size_t o) { return o >= w.lo && o < w.hi; };
+      const auto first = std::find_if(order.begin(), order.end(), in);
+      auto last = first;
+      while (last != order.end() && in(*last)) ++last;
+      if (std::find_if(last, order.end(), in) != order.end()) continue;  // not one stretch: left as it is
+      std::stable_partition(first, last, [&](size_t o) { return o >= w.mid; });
+    }
+    std::vector<uint64_t> rank(order.size());
+    for (size_t k = 0; k < order.size(); ++k) rank[order[k]] = k;
+    for (dxil::Block b = 0; b < m.layout_count(); ++b) {
+      const uint64_t key = m.layout_key(b);
+      if (key < rank.size()) m.set_layout(b, rank[key]);
+    }
+  }
+
   // The innermost open region's skip edge goes to `join` (made now, or a code offset's block).
   void close_branch(Region& r, dxil::Block join) {
     const dxil::Block here = m.current();
@@ -2638,6 +2687,13 @@ struct Lifter {
       Value r;
       if (!compute(r)) return false;
       set_mask(dst, r);
+      // ISel's branch on a bool kept as a lane mask: `s_and vcc, exec, m` (on m) or
+      // `s_andn2 vcc, exec, m` (on !m); the branch's form says which (branch()).
+      Value kept;
+      if (dst == kVcc && ((op == "and" && (s0 == kExecLo || s1 == kExecLo)) || (op == "andn2" && s0 == kExecLo)) &&
+          mask(s0 == kExecLo ? s1 : s0, kept)) {
+        vcc_of = {r, kept, m.current(), op == "andn2"};
+      }
       scc = kNone;  // whether any lane is set: a wave operation (not modelled)
       if (op == "andn2" && s1 == kExecLo && s0 == dst && dst < kVcc) scc_any = dst;
       return true;
@@ -5401,18 +5457,45 @@ struct Lifter {
       m.at(on);
       return true;
     }
-    Value c = kNone;
+    // The IR's branch, from how the console compiler makes code of `br cond, T, F` (lab5,
+    // docs/notes/decompile.md "Branch polarity and layout"): ISel jumps to the side that does not
+    // follow in the IR (the compare inverted where the true side follows; on a kept bool,
+    // `s_andn2 vcc, exec, m` for !m, `s_and` for m); block placement then puts the likelier side
+    // first (a tie: the true side; `x == 0` and `x < 0` are unlikely) and, where that swaps the
+    // IR's order, turns the branch round (scc1 <-> scc0, vccnz <-> vccz) with the compare as it was.
+    // So scc0 and vccz came from an IR with the jump's side first.
+    Value c = kNone;       // the jump's condition
+    Value cond = kNone;    // the IR's branch condition (kNone: !c, the way on its true side)
+    bool to_true = false;  // the jump goes to cond's true side
+    bool turned = false;   // placement turned the branch round
     if (name == "s_cbranch_scc0" || name == "s_cbranch_scc1") {
       if (scc == kNone) return fail("dword " + std::to_string(next - 1) + ": " + std::string(name) + " on an SCC the lifter does not know");
       c = name == "s_cbranch_scc1" ? scc : b_not(scc);
+      turned = name == "s_cbranch_scc0";
+      // scc0 `s_cmp_lg x, 0`: DXC's `br (x == 0), X, on` (the bool a lane mask may share: e68e4cd9).
+      // Other scc0: `br P, on, X` (P the s_cmp's, X first in the IR: c4, c14 of lab5).
+      if (turned) {
+        cond = eq_zero(c) ? c : scc;
+        to_true = cond == c;
+      }
     } else if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
       // Whether any lane's VCC bit is set: the lane's own bit where it is the same in every lane.
       Value bit;
       if (!mask(kVcc, bit)) return false;
-      // Not known the same in every lane: whether any running lane's is set (WaveActiveAnyTrue,
-      // 113; where the back end knew it uniform, the lane's own bit is the same).
-      if (!uniform(bit)) bit = any_true(bit);
-      c = name == "s_cbranch_vccnz" ? bit : b_not(bit);
+      const bool nz = name == "s_cbranch_vccnz";
+      if (uniform(bit) && bit == vcc_of.result && vcc_of.block == m.current()) {
+        // A branch on a kept bool m: `br m, X, on` for and + vccnz and andn2 + vccz, else
+        // `br m, on, X` (lab4: E and N).
+        c = nz ? bit : b_not(bit);
+        cond = vcc_of.kept;
+        to_true = vcc_of.negated != nz;
+        turned = !nz;
+      } else {
+        // Not known the same in every lane: whether any running lane's is set (WaveActiveAnyTrue,
+        // 113; where the back end knew it uniform, the lane's own bit is the same).
+        if (!uniform(bit)) bit = any_true(bit);
+        c = nz ? bit : b_not(bit);
+      }
     } else {
       return fail(std::string(name));
     }
@@ -5422,13 +5505,31 @@ struct Lifter {
       return true;
     }
     // The way on is the branch's true side (DXC's `if`: the console compiler lays the true side
-    // out first, the branch jumping past it).
+    // out first, the branch jumping past it), but where the IR's condition says otherwise.
     const dxil::Block here = m.current();
     targets[target].in.push_back({here, capture()});
     const dxil::Block on = new_block(here);
-    m.cond_br(b_not(c), on, block_at(target));
+    if (cond == kNone) m.cond_br(b_not(c), on, block_at(target));
+    else if (to_true) m.cond_br(cond, block_at(target), on);
+    else m.cond_br(cond, on, block_at(target));
+    // Turned round on an if / else: the jump's side before the way on in the IR.
+    if (turned) {
+      if (const size_t j = else_join(next, target)) {
+        m.set_layout(on, next);
+        swapped_ifs.push_back({next, target, j});
+      }
+    }
     m.at(on);
     return true;
+  }
+  // `icmp eq x, 0`.
+  bool eq_zero(Value b) const {
+    const dxil::ValueInfo& vi = m.value(b);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    uint32_t z = 1;
+    return in.op == dxil::Op::Cmp && static_cast<dxil::Pred>(in.code) == dxil::Pred::IEq && in.ops.size() >= 2 &&
+           (constant(in.ops[1], z) || constant(in.ops[0], z)) && z == 0;
   }
 
   // The back end's tail merge into a region: a uniform jump to the straight stretch [at, end) that
@@ -5977,6 +6078,16 @@ struct Lifter {
       }
     }
     size_t i = 0;
+    size_t loads_waited_at = SIZE_MAX;  // the dword after the last `s_waitcnt vmcnt(0)`
+    // Whether `at` starts an s_barrier, past waits and nops.
+    const auto barrier_at = [&](size_t at) {
+      for (rd::Instruction y; at < code.size() && rd::decode(code, at, y) == rd::DecodeStatus::Ok && y.info; at += y.dwords) {
+        const std::string_view n = y.info->name;
+        if (n == "s_barrier") return true;
+        if (!n.starts_with("s_waitcnt") && n != "s_nop") return false;
+      }
+      return false;
+    };
     while (i < code.size()) {
       if (!arrive(i)) return fail("dword " + std::to_string(i) + ": " + error);
       rd::Instruction x;
@@ -6031,8 +6142,10 @@ struct Lifter {
       }
       // Waiting for the stores to land: a memory fence, DeviceMemoryBarrier() (DXIL barrier
       // mode 2, UAV fence global: `s_waitcnt vmcnt(0) lgkmcnt(0)`, `s_waitcnt_vscnt null, 0`;
-      // with no group shared memory AllMemoryBarrier(), 2 | 8, is the same code). The console
-      // compiler waits on stores for nothing else.
+      // with no group shared memory AllMemoryBarrier(), 2 | 8, is the same code). Before an
+      // s_barrier the console compiler waits on stores for the barrier alone (lab: a group of
+      // several waves, GroupMemoryBarrierWithGroupSync: `lgkmcnt(0)`, `vscnt`, `s_barrier`): a
+      // fence there only where the loads were waited on too.
       // GroupMemoryBarrierWithGroupSync (sync and group shared fence, 1 | 8).
       if (name == "s_barrier") {
         if (!exec_true() || !open.empty()) return fail("dword " + std::to_string(here) + ": s_barrier under a narrowed EXEC");
@@ -6045,9 +6158,16 @@ struct Lifter {
           error = "dword " + std::to_string(here) + ": s_waitcnt_vscnt with a count";
           return false;
         }
-        m.dx_call(80, "barrier", kNone, m.void_type(), {m.i32()}, dxil::Attr::NoDuplicate, {m.u32(2)});
-        wrote();
+        if (loads_waited_at == here || !barrier_at(i)) {
+          m.dx_call(80, "barrier", kNone, m.void_type(), {m.i32()}, dxil::Attr::NoDuplicate, {m.u32(2)});
+          wrote();
+        }
         continue;
+      }
+      if (name == "s_waitcnt") {
+        // vmcnt: SIMM16 bits 3:0 and 15:14.
+        const uint32_t k = x.field(Field::SIMM16);
+        if (((k & 15) | ((k >> 14) & 3) << 4) == 0) loads_waited_at = i;
       }
       // The program's first two instructions (v_nop in VOP3 form: the GDK's v_nop_xbox_data) hold
       // the DXIL's hash; the rest of these only time the hardware.
@@ -6578,10 +6698,12 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
     error.clear();
     m = dxil::Module();
     m.set_dxc_layout();
+    m.set_branch_hints();
     Lifter l(program, code, info, form, m, error);
     l.hints = &hints;
     l.origin = &origin;
     if (l.run() && !l.retry) {
+      l.unswap_ifs();
       if (program.stage == HwStage::Ps && !m.finish(error)) return false;
       // A quad read used other than by a derivative: made there on the next attempt.
       bool again = false;

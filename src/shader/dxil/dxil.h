@@ -171,6 +171,8 @@ class Module {
     if (layout_.size() <= b) layout_.resize(b + 1, UINT64_MAX);
     layout_[b] = key;
   }
+  uint64_t layout_key(Block b) const { return b < layout_.size() ? layout_[b] : UINT64_MAX; }
+  size_t layout_count() const { return layout_.size(); }
   void at(Block b) { cur_ = b; }
   Block current() const { return cur_; }
   bool terminated(Block b) const;
@@ -305,7 +307,7 @@ class Module {
     bool used = true;    // after finish(): an instruction left uses it
   };
   struct MdInfo {
-    enum Kind : uint8_t { String, Value, Node } kind = String;
+    enum Kind : uint8_t { String, Value, Node, Distinct } kind = String;  // Distinct: may name itself
     std::string text;
     uint32_t value = 0;
     std::vector<Md> ops;
@@ -337,9 +339,22 @@ class Module {
   // given, so the decompile's round trip needs it (docs/notes/decompile.md); the translator's
   // output is unchanged.
   void set_dxc_layout() { dxc_layout_ = true; }
+  // Every forward conditional branch as HLSL's `[branch] if` (DXC's `!dx.controlflow.hints`
+  // {1}): the console compiler keeps it a branch, where it would make small arms selects. A
+  // branch in console code is one the source kept, so the decompile marks them all (lab:
+  // docs/notes/decompile.md, "[branch]").
+  void set_branch_hints() { branch_hints_ = true; }
+  // After finish(): the hint's node (kNone: no branch has it).
+  Md branch_hint() const { return branch_hint_; }
 
  private:
   bool dxc_layout_ = false;
+  bool branch_hints_ = false;
+  Md branch_hint_ = kNone;
+  // dxc_layout_: flags kept in a VGPR as 0 / -1 (the back end's form of an i1 phi): i32 phis of 0,
+  // -1 and each other, read only by eq / ne against 0 or -1, as i1 phis of false / true (HLSL's
+  // `bool valid = false; if (...) valid = true;`; lab: docs/notes/decompile.md).
+  void bool_flags();
   void retype_floats();  // dxc_layout_: float loads and stores as floats, constants of their type
   void sink_to_uses();   // dxc_layout_: values just before their first use
   std::string producer_ = "Project Americas DXIL writer";

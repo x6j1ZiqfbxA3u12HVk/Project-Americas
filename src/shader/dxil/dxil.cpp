@@ -754,6 +754,7 @@ bool Module::finish(std::string& error) {
   // AM_DXIL_NO_OPT=1: the module as made (to compare what the optimizer does).
   if (!GetEnvironmentVariableA("AM_DXIL_NO_OPT", nullptr, 0)) optimize();
   if (dxc_layout_) {
+    bool_flags();
     retype_floats();
     sink_to_uses();
   }
@@ -762,6 +763,24 @@ bool Module::finish(std::string& error) {
   if (!layout_.empty() && !order_.empty()) {
     const auto key = [&](Block b) { return b < layout_.size() ? layout_[b] : UINT64_MAX; };
     std::stable_sort(order_.begin() + 1, order_.end(), [&](Block a, Block b) { return key(a) < key(b); });
+  }
+  // [branch] on each conditional branch whose targets both come later (an if, not a loop's
+  // latch): its aux 1, and one distinct node {itself, "dx.controlflow.hints", 1} for them all.
+  if (branch_hints_) {
+    std::vector<uint32_t> at(blocks_.size(), UINT32_MAX);
+    for (size_t i = 0; i < order_.size(); ++i) at[order_[i]] = static_cast<uint32_t>(i);
+    for (size_t i = 0; i < order_.size(); ++i) {
+      Inst& t = insts_[blocks_[order_[i]].insts.back()];
+      if (t.op != Op::CondBr) continue;
+      const uint32_t a = at[t.ops[1]], b = at[t.ops[2]];
+      t.aux = a != UINT32_MAX && b != UINT32_MAX && a > i && b > i ? 1 : 0;
+      if (t.aux && branch_hint_ == kNone) {
+        const Md s = md_string("dx.controlflow.hints"), one = md_u32(1);
+        md_.push_back({MdInfo::Distinct, {}, 0, {kNone, s, one}});
+        branch_hint_ = static_cast<Md>(md_.size() - 1);
+        md_[branch_hint_].ops[0] = branch_hint_;
+      }
+    }
   }
   // Declarations and globals something left uses (an instruction dropped may have been their last).
   for (auto& f : functions_) f.used = f.body;
@@ -1541,6 +1560,112 @@ void Module::cse() {
 // a bitcast of a constant is that constant; a load whose components are only used as floats is
 // the .f32 overload (its extracts floats, the casts gone); a store of floats (each value a
 // bitcast of a float, or undef) is the .f32 overload; casts nothing uses any more are dropped.
+void Module::bool_flags() {
+  forward_.resize(values_.size(), kNone);
+  const auto live = [&](const Inst& in) {
+    return in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result);
+  };
+  std::unordered_map<Value, std::vector<uint32_t>> users;
+  std::unordered_set<Value> cand;
+  for (Block b : order_) {
+    for (const auto* list : {&blocks_[b].phis, &blocks_[b].insts}) {
+      for (uint32_t ii : *list) {
+        const Inst& in = insts_[ii];
+        if (!live(in)) continue;
+        if (in.op == Op::Phi && values_[in.result].type == i32_) cand.insert(in.result);
+        switch (in.op) {
+          case Op::Br: break;
+          case Op::CondBr:
+          case Op::Switch: users[resolve(in.ops[0])].push_back(ii); break;
+          case Op::Phi:
+            for (size_t k = 0; k < in.ops.size(); k += 2) users[resolve(in.ops[k])].push_back(ii);
+            break;
+          case Op::Extract: users[resolve(in.ops[0])].push_back(ii); break;
+          case Op::Call:
+            for (size_t k = 1; k < in.ops.size(); ++k) users[resolve(in.ops[k])].push_back(ii);
+            break;
+          default:
+            for (const uint32_t o : in.ops) users[resolve(o)].push_back(ii);
+            break;
+        }
+      }
+    }
+  }
+  const auto flag_const = [&](Value v, bool& set) {
+    uint64_t c = 0;
+    if (!constant_int(v, c)) return false;
+    set = c != 0;
+    return c == 0 || c == 0xFFFFFFFFull;
+  };
+  // A compare of a flag with 0 or -1, eq or ne: the flag's other operand (kNone: not one).
+  const auto flag_cmp = [&](const Inst& c, Value flag, bool& when_set) {
+    if (c.op != Op::Cmp) return false;
+    const Pred p = static_cast<Pred>(c.code);
+    if (p != Pred::IEq && p != Pred::INe) return false;
+    const Value a = resolve(c.ops[0]), b = resolve(c.ops[1]);
+    const Value other = a == flag ? b : b == flag ? a : kNone;
+    bool set = false;
+    if (other == kNone || other == flag || !flag_const(other, set)) return false;
+    when_set = (p == Pred::IEq) == set;  // true when the compare is true exactly for a set flag
+    return true;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto it = cand.begin(); it != cand.end();) {
+      const Value p = *it;
+      const Inst& ph = insts_[values_[p].bits];
+      bool ok = true;
+      for (size_t k = 0; ok && k < ph.ops.size(); k += 2) {
+        const Value x = resolve(ph.ops[k]);
+        bool set = false;
+        ok = cand.count(x) || flag_const(x, set);
+      }
+      for (const uint32_t u : ok ? users[p] : std::vector<uint32_t>{}) {
+        const Inst& ui = insts_[u];
+        bool w = false;
+        if ((ui.op == Op::Phi && cand.count(ui.result)) || flag_cmp(ui, p, w)) continue;
+        ok = false;
+        break;
+      }
+      if (!ok) {
+        it = cand.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (cand.empty()) return;
+  const Value t = const_int(i1_, 1), f = const_int(i1_, 0);
+  for (const Value p : cand) {
+    Inst& ph = insts_[values_[p].bits];
+    ph.type = i1_;
+    values_[p].type = i1_;
+    for (size_t k = 0; k < ph.ops.size(); k += 2) {
+      const Value x = resolve(ph.ops[k]);
+      bool set = false;
+      if (!cand.count(x) && flag_const(x, set)) ph.ops[k] = set ? t : f;
+    }
+  }
+  for (const Value p : cand) {
+    for (const uint32_t u : users[p]) {
+      Inst& ui = insts_[u];
+      bool when_set = false;
+      if (!flag_cmp(ui, p, when_set)) continue;
+      if (when_set) {
+        forward_.resize(values_.size(), kNone);
+        forward_[ui.result] = p;
+      } else {
+        // The flag clear: `xor flag, true` where the compare was.
+        ui.op = Op::Bin;
+        ui.code = static_cast<uint8_t>(Bin::Xor);
+        ui.aux = 0;
+        ui.ops = {p, t};
+      }
+    }
+  }
+}
+
 void Module::retype_floats() {
   forward_.resize(values_.size(), kNone);
   const auto fwd = [&](Value from, Value to) {

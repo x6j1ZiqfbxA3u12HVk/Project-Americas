@@ -146,10 +146,41 @@ the round trip) and kept in `Module::set_dxc_layout()`:
   registers differ (72173f3a).
 * **Commutative operators**: a constant on the right (LLVM's canonical form).
 * **Blocks** in console code order (`Module::set_layout`; the lift branches only forward, so
-  that order has dominators first). A branch's **true** side is the one the back end lays out
-  first: the way on after a scalar branch is the true side, its condition the inverse of the
-  jump's (`icmp eq` for `s_cmp_lg` + `s_cbranch_scc1`, not `xor (icmp ne), true`; ab71e8e2). The
+  that order has dominators first), but for the if / else sides placement swapped (below). The
   console code's branches are DXC's: no if-conversion of the lift's branches into selects.
+* **Branch polarity and layout** (lab5: one `[branch] if (cond) {A} else {B}` per condition,
+  14 conditions, and lab4; `Lifter::branch`). How the back end makes code of `br c, T, F`:
+  1. ISel jumps to the side that does not follow in the IR. Where T follows, it inverts the
+     condition: `s_cmp` of the inverse predicate (`k == 5`: `s_cmp_lg k, 5; s_cbranch_scc1 B`),
+     or `s_andn2 vcc, exec, m` for a bool kept as a lane mask. Where F follows, the predicate as
+     it is (`s_cmp_eq; scc1 T`; `s_and vcc, exec, m`).
+  2. Block placement then puts the likelier side first: LLVM's branch weights make `x == 0` and
+     `x < 0` unlikely (and `x != 0`, `x > -1` likely); on a tie, the **true** side goes first.
+     Where that swaps the IR's order it turns the branch round (scc1 to scc0, vccnz to vccz) and
+     keeps the compare. So `s_cmp_lg k, 0; s_cbranch_scc0 X` is `br (k == 0), X, B` with X
+     first in the IR (c1); `s_cmp_eq k, 5; s_cbranch_scc0 X` is `br (k == 5), B, X`, X first (c4).
+  The lift reads it back: scc1 is `br !P, on, X` (P the s_cmp's predicate); scc0 is `br P, on,
+  X` (`br (x == 0), X, on` where P is `x != 0`, so a lane mask may share the compare: e68e4cd9);
+  `s_and` / `s_andn2 vcc, exec, m` with vccnz / vccz is a branch on m itself (`br m, X, on` for
+  and + vccnz and andn2 + vccz, else `br m, on, X`), not on a new compare made in the branch's
+  block. scc0 and vccz on an if / else (the way on ends in `s_branch J` past the target) put the
+  target's side before the way on in the IR (`Lifter::unswap_ifs`). None of the 240 identical
+  programs has a forward scc0 or vccz; about 1,000 differing ones do.
+* **`[branch]`**: DXC writes `!dx.controlflow.hints !{distinct self, "dx.controlflow.hints", 1}`
+  on the `br` of a `[branch] if`; with it the back end keeps small uniform ifs as branches,
+  without it they become selects. The game's code has them as branches: the lift marks every
+  forward conditional branch (`Module::set_branch_hints`; the bitcode writer's METADATA_KIND
+  block and a METADATA_ATTACHMENT block per function, LLVM 3.7's records).
+* **Flags**: `bool valid = false; if (..) valid = true; if (valid)` is an i1 phi; the back end
+  keeps it in a VGPR as 0 / -1 (`v_mov 0`, `v_mov -1`, `v_cmpx_eq_u32 -1`). The lift sees i32
+  phis of 0 / -1 read only by `icmp eq/ne` with 0 or -1 and makes them i1 again
+  (`Module::bool_flags`). In e68e4cd9 this fixed the first difference that 819 programs shared
+  (the game's `v_lshl_add_u32` against our `v_mov 0`).
+* **A store wait before `s_barrier`**: `GroupMemoryBarrierWithGroupSync()` in a multi-wave group
+  is `s_waitcnt lgkmcnt(0); s_waitcnt_vscnt null, 0; s_barrier`, so that `vscnt` wait is part
+  of the sync, not a `DeviceMemoryBarrier()`; only where the `s_waitcnt` before it also waited
+  vmcnt(0) was a device barrier there (lab3 bar*.hlsl: modes 3, 11 and 2 + 9 add vmcnt; SM 6.8's
+  `Barrier()` crashes the GDK's dxc). 4 programs became identical with it.
 * **Scalar compares** of two registers are written the other way round from the IR: `s_cmp_gt_u32
   cb, gid` is `icmp ult gid, cb` (02421fab); a constant stays on the right.
 * **SV_DispatchThreadID** is `dx.op.threadId`; the back end expands it into `group id * group

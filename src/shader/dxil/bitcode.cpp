@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
 
 #include "shader/dxil/dxil.h"
@@ -27,7 +28,17 @@ enum : unsigned {
   kTypeStructNamed = 20, kTypeFunction = 21,
 };
 enum : unsigned { kCstSetType = 1, kCstNull = 2, kCstUndef = 3, kCstInteger = 4, kCstFloat = 6, kCstAggregate = 7 };
-enum : unsigned { kMdString = 1, kMdValue = 2, kMdNode = 3, kMdName = 4, kMdNamedNode = 10 };
+enum : unsigned {
+  kMdString = 1, kMdValue = 2, kMdNode = 3, kMdName = 4, kMdDistinctNode = 5, kMdKind = 6, kMdNamedNode = 10,
+  kMdAttachment = 11,
+};
+constexpr unsigned kMetadataAttachmentBlock = 16;
+// LLVM 3.7's fixed metadata kinds (ids 0-13), then ours: written as LLVM writes a module's kinds.
+const char* const kMdKinds[] = {
+    "dbg", "tbaa", "prof", "fpmath", "range", "tbaa.struct", "invariant.load", "alias.scope", "noalias", "nontemporal",
+    "llvm.mem.parallel_loop_access", "nonnull", "dereferenceable", "dereferenceable_or_null", "dx.controlflow.hints",
+};
+constexpr unsigned kKindControlFlowHints = 14;
 enum : unsigned { kVstEntry = 1 };
 enum : unsigned {
   kFnDeclareBlocks = 1, kFnBinop = 2, kFnCast = 3, kFnRet = 10, kFnBr = 11, kFnSwitch = 12, kFnUnreachable = 15,
@@ -275,10 +286,11 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
     switch (md.kind) {
       case Module::MdInfo::String: w.text(kMdString, md.text); break;
       case Module::MdInfo::Value: w.record(kMdValue, {m.type_of(md.value), vid(md.value)}); break;
-      case Module::MdInfo::Node: {
+      case Module::MdInfo::Node:
+      case Module::MdInfo::Distinct: {
         std::vector<uint64_t> ops;
         for (Md o : md.ops) ops.push_back(o == kNone ? 0 : static_cast<uint64_t>(o) + 1);
-        w.record(kMdNode, ops);
+        w.record(md.kind == Module::MdInfo::Node ? kMdNode : kMdDistinctNode, ops);
         break;
       }
     }
@@ -289,6 +301,12 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
     w.record(kMdNamedNode, ops);
   }
   w.exit();
+  // The kinds of instruction metadata (a metadata block of their own), when a branch has a hint.
+  if (m.branch_hint() != kNone) {
+    w.enter(kMetadataBlock);
+    for (unsigned k = 0; k < std::size(kMdKinds); ++k) w.text(kMdKind, kMdKinds[k], {k});
+    w.exit();
+  }
 
   w.enter(kValueSymtabBlock);
   for (const auto& g : m.globals()) {
@@ -336,12 +354,19 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
     ops.push_back(static_cast<uint32_t>(next - x));
     if (x >= next) ops.push_back(m.type_of(m.resolve(v)));
   };
+  // Instruction metadata: [the instruction's number in the function, kind, node].
+  std::vector<std::vector<uint64_t>> attachments;
+  uint64_t inst_number = 0;
   for (Block b : order) {
     const BlockInfo& bi = m.block_info(b);
     for (int pass = 0; pass < 2; ++pass) {
       for (uint32_t ii : pass == 0 ? bi.phis : bi.insts) {
         const Inst& in = m.inst(ii);
         if (!live(in)) continue;
+        if (in.op == Op::CondBr && in.aux == 1 && m.branch_hint() != kNone) {
+          attachments.push_back({inst_number, kKindControlFlowHints, m.branch_hint()});
+        }
+        ++inst_number;
         ops.clear();
         unsigned code = 0;
         switch (in.op) {
@@ -460,6 +485,11 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
         if (in.result != kNone) ++next;
       }
     }
+  }
+  if (!attachments.empty()) {
+    w.enter(kMetadataAttachmentBlock);
+    for (const auto& a : attachments) w.record(kMdAttachment, a);
+    w.exit();
   }
   w.exit();
   w.exit();
