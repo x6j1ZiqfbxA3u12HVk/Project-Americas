@@ -177,6 +177,10 @@ class Module {
   void at(Block b) { cur_ = b; }
   Block current() const { return cur_; }
   bool terminated(Block b) const;
+  // The current block's instruction count; its instructions from `from` on put in `order`
+  // (places counted from `from`): what the lifter just made, in the order DXC writes it.
+  size_t mark() const { return blocks_[cur_].insts.size(); }
+  void permute(size_t from, const std::vector<size_t>& order);
   size_t block_count() const { return blocks_.size(); }
   const BlockInfo& block_info(Block b) const { return blocks_[b]; }
   const Inst& inst(uint32_t i) const { return insts_[i]; }
@@ -358,6 +362,7 @@ class Module {
   // `bool valid = false; if (...) valid = true;`; lab: docs/notes/decompile.md).
   void bool_flags();
   void retype_floats();  // dxc_layout_: float loads and stores as floats, constants of their type
+  void hoist_common();   // dxc_layout_: what both sides of an if compute alike, made before it
   void sink_to_uses();   // dxc_layout_: values just before their first use
   std::string producer_ = "Project Americas DXIL writer";
   std::string triple_ = "dxil-ms-dx";

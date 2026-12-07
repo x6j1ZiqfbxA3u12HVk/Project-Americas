@@ -866,7 +866,7 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
 * Where the layout rules are unsure (a `fadd` that was `precise`, operand order of intrinsics),
   a program can be lifted in a few layouts and the round trip picks the identical one.
 
-## Findings 2026-12-07 (class tables of the full runs; not yet in the lifter)
+## Findings 2026-12-07 (class tables of the full runs; each says whether it is in the lifter)
 
 * **Packed halves are Xbox intrinsics in DXC's DXIL** (lab8 `h4.hlsl`, `h5.hlsl`, GDK dxc with
   `-enable-16bit-types`): the front end packs `float16_t` vector arithmetic itself into calls on
@@ -883,6 +883,60 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   PackedFSub16({-0, -0}, x) first, `v_pk_fma_f16` a packed multiply then add (DXC's `mad`);
   halves negated differently stay scalar. 8 of the 33 became identical, none lost (3823becb,
   023ff4a4, 15ddb70a, 24dc3ed5, 5ac52a9c, 9f037fd4, d0626bc8, d9ee52e3).
+* **Packed pairs in component order, step by step** (lab9 `pm1.hlsl`, `pm2.hlsl` on 18a2c386,
+  `max(s * x, x)` of a `half4`): DXC makes a vector operation's pairs one step at a time, both
+  pairs per step, the xy pair first: the operand pairs, then the calls, then the results'
+  halves. The console's scheduler may emit zw first (18a2c386, b3edfcf7: the zw multiply, the
+  xy multiply, the zw max, the xy max), and gives zw first back for DXC's order, xy first for
+  ours. In the lifter: a packed instruction right after one of the same operation and modifiers
+  that does not read its result pairs with it, and both are made again step by step, the one
+  whose operands stand first in the function first (`Module::permute` reorders what was just
+  made). A half the instruction converted itself (a scalar's f16tof32, made again for each)
+  stands where its register's value does. 18a2c386 and b3edfcf7 became identical.
+* **Halves through a join are `phi half`** (lab9 `br1.hlsl`: a `half4` multiplied on both sides
+  of an if / else, four `phi half` after it, x, y, z, w). We joined the registers as i32 and
+  repacked them (`v_pack_b32_f16`, `v_perm_b32` in 15 programs). In the lifter (`merge`): a
+  register holding two known halves on every path joins as a phi of each half, its bits made
+  again after them.
+* **DXC hoists what both sides of an if compute alike** (`-Odump`: `dxil-gvn-hoist` runs after
+  `gvn`; its source, DxilSimpleGVNHoist.cpp, read in `tools\downloads\dxc-src`). The packing
+  pass runs much earlier (`replace-with-xbox-packed-op`, before mem2reg), so the pairs both
+  sides build from a load made before the if are hoisted above it; built in each side, the
+  back end packs them again there (697c20c4: a `v_pack_b32_f16` per pair on each side). The
+  rule (our words): at a conditional branch whose two targets have no other way in, number the
+  targets' pure instructions (then target, then else target) by operation, flags, types and
+  operand numbers (commutative operands and compares sorted); in the else target's order, each
+  number the then target has too, whose instructions all have the very same operands, moves
+  (the then target's copy) to the end of the branching block, the copies replaced. Pure:
+  operators, casts, compares, selects, GEPs, insert / extractvalue, readnone calls, and the
+  readonly dx.ops the pass lists (cbufferLoadLegacy, Sample, SampleBias, SampleCmp,
+  SampleCmpLevel, SampleCmpLevelZero, SampleGrad, TextureLoad, TextureGather(Cmp),
+  GetDimensions, CheckAccessFullyMapped, CalculateLOD, the MS sample position and count);
+  not SampleLevel, not buffer loads; annotateHandle does not exist yet then (each use's own).
+  Blocks in postorder. `Module::hoist_common`, after `retype_floats`, before `sink_to_uses`.
+  Not where either side's dominated region holds a loop: the back end splits a loop guard's
+  skip edge into a block of its copies (a0c4da85: `tid.y << 2` there and before the loop), so
+  the lift has two sides where DXC's guard went straight to the loop's exit (two ways in, no
+  hoist); hoisting them moved six packed programs' first difference to the program's start.
+  First full run with the pass (no loop rule): 942 programs' DXIL changed, 0 gained, 0 lost.
+* **Halves a loop carries are `phi half` too** (f1216add, a `half4` sum over a loop: the game
+  keeps x, y, z, w each in a register's low half and packs them with `v_pack_b32_f16` at the
+  loop's top). In the lifter: a latch that finds a register changed whose low half is known
+  there and at the header learns hint `h` (programs with packed halves only: elsewhere such a
+  register may be DXC's uint of an f32tof16); the retry makes `phi half` variables of the low
+  half and, where every entering path knows it, the high half; a back edge without them
+  learns `p` (a plain phi). Open in this family (f1216add, 32eb40d7, 69925028): the game
+  stores the halves to group shared memory packed (`v_pack_b32_f16`, `ds_write2_b32`: DXC's
+  `half` stores merged), we store integer bits. DXC's form (lab9 `gs1.hlsl`, `groupshared
+  float16_t4 gs[64]`): one global `[256 x half]` in address space 3, a `store half` / `load half`
+  per component through `getelementptr` at `add i32 k, (mul i32 i, 4)` (left unfolded: the
+  multi-dim-one-dim pass runs after the last instcombine), alignment 4 on even components and
+  2 on odd. Needs an LDS model of the program's variables with their element types (ours is
+  one i32 array of dwords).
+* **697c20c4's family** (697c20c4, 7adf28fb, cd2473ae, e30009cd) now match in their packed part;
+  they still differ in the scalar order of `(n & -((f >> 1) & 1)) + (f & 1)` (`s_bfe_u32` then
+  `s_and_b32 f, 1` before the `s_sub_i32`); guesses with `?:`, `*` and either operand order
+  (lab9 `br1`..`br5`) do not give the game's order either. Open.
 * **`s_setreg_imm32_b32 hwreg(HW_REG_SHADER_FLAT_SCRATCH_LO/HI)`** at a pixel program's start
   (the GDK's dump names them so; 0 and 0x400) heads the largest pixel classes (about 3,000
   programs) but is a symptom: it appears in large programs (median 1,500 to 6,500 DXIL

@@ -952,6 +952,22 @@ struct Lifter {
       if (same) continue;
       const auto get = [&](const State& st) { return st.v[r]; };
       const Value again = remade(get);
+      // Two halves in the register on every path (a packed result, a pair of loaded halves):
+      // DXC's phis are of the halves (lab9 br1.hlsl: a half4 through an if / else is four
+      // `phi half`), the register's bits made again after them.
+      bool two_halves = again == kNone;
+      bool all_uniform = !divergent;
+      for (const Edge& e : in) {
+        const Value x = e.st.v[r];
+        two_halves = two_halves && x != kNone && halves.count(x) && halves_hi.count(x);
+        all_uniform = all_uniform && x != kNone && uniform(x);
+      }
+      if (two_halves) {
+        const Value lo = phi(m.f16(), [&](const State& st) { return halves.at(st.v[r]); });
+        const Value hi = phi(m.f16(), [&](const State& st) { return halves_hi.at(st.v[r]); });
+        out.v[r] = half_pair(lo, hi, all_uniform);
+        continue;
+      }
       out.v[r] = again != kNone ? again : phi(m.i32(), get);
       // (A pixel program's barycentrics joined with what a then arm wrote: lift_ps.cpp, joined.)
       if (p.stage == HwStage::Ps && again == kNone) {
@@ -1159,6 +1175,7 @@ struct Lifter {
     uint32_t slot, var;
     dxil::Type type;
     bool uniform;
+    uint8_t half = 0;  // a register's low (1) or high (2) half as a `phi half` (hint 'h')
   };
   struct Loop {
     dxil::Block header = kNone;
@@ -1260,8 +1277,8 @@ struct Lifter {
   }
   bool learned = false;  // this latch found a wrong guess
   void learn(size_t at, uint32_t slot, char h) {
-    // A guess only grows: kept -> a phi -> one that differs -> not held.
-    const auto rank = [](char c) { return c == 'p' ? 1 : c == 'd' ? 2 : c == 'u' ? 3 : 0; };
+    // A guess only grows: kept -> phis of its halves -> a phi -> one that differs -> not held.
+    const auto rank = [](char c) { return c == 'h' ? 1 : c == 'p' ? 2 : c == 'd' ? 3 : c == 'u' ? 4 : 0; };
     if (hints && rank(h) > rank(hint(at, slot))) {
       (*hints)[{at, slot}] = h;
       retry = true;
@@ -1305,6 +1322,33 @@ struct Lifter {
         continue;
       }
       out.v_imm[r] = false;
+      // Halves the loop carries (hint 'h', learned at the latch): DXC's loop phis are of the
+      // halves (f1216add: four `phi half` of a half4 sum), the low half's and, where every
+      // entering path knows it too, the high half's; the register made again from them.
+      if (any && h == 'h') {
+        bool lo_all = true, hi_all = true, uni = true;
+        for (const Edge& e : in) {
+          Value lo = kNone, hi = kNone;
+          lo_all = lo_all && known_halves(e.st.v[r], lo, hi);
+          hi_all = hi_all && hi != kNone;
+          uni = uni && e.st.v[r] != kNone && uniform(e.st.v[r]);
+        }
+        if (lo_all) {
+          Value part[2] = {kNone, kNone};
+          for (int k = 0; k < (hi_all ? 2 : 1); ++k) {
+            const uint32_t var = m.variable(m.f16());
+            for (const Edge& e : in) {
+              Value lo = kNone, hi = kNone;
+              known_halves(e.st.v[r], lo, hi);
+              m.write_before_end(e.from, var, k ? hi : lo);
+            }
+            lp.vars.push_back({r, var, m.f16(), uni, static_cast<uint8_t>(k + 1)});
+            part[k] = m.read(var);
+          }
+          out.v[r] = part[1] != kNone ? half_pair(part[0], part[1], uni) : half_reg(part[0], uni);
+          continue;
+        }
+      }
       out.v[r] = !any || h == 'u' ? kNone : make(r, m.i32(), [&](const State& st) { return st.v[r]; });
       // (The hardware's barycentrics into a loop that writes the register: lift_ps.cpp, joined.)
       if (p.stage == HwStage::Ps && out.v[r] != kNone) {
@@ -1386,6 +1430,17 @@ struct Lifter {
       bool ok = true;
       if (lv.slot < 256) {
         x = v[lv.slot];
+        if (lv.half) {
+          // Its half on the back edge: a register without it there is a plain phi after all.
+          Value lo = kNone, hi = kNone;
+          if (!known_halves(x, lo, hi) || (lv.half == 2 && hi == kNone)) {
+            learn(target, lv.slot, 'p');
+            continue;
+          }
+          if (lv.uniform && !uniform(x)) learn(target, lv.slot, 'd');
+          writes.push_back({lv.var, lv.half == 1 ? lo : hi});
+          continue;
+        }
       } else if (lv.slot < 400) {
         const S& r = s[lv.slot - 256];
         ok = r.kind == (lv.type == m.i1() ? SKind::Mask : SKind::Value);
@@ -1404,8 +1459,14 @@ struct Lifter {
     // Registers guessed to stay: the same on the back edge (a value or mask that changed: a phi;
     // anything else: not held at the header).
     const State& hd = lp.at_header;
+    // (A register with a known low half both at the header and here, in a program with packed
+    // halves: its halves, hint 'h'. Only there: elsewhere such a register may be DXC's uint of an
+    // f32tof16, whose phi is the uint's.)
     for (uint32_t r = 0; r < 256; ++r) {
-      if (!is_var.count(r) && hd.v[r] != kNone && v[r] != hd.v[r]) learn(target, r, v[r] == kNone ? 'u' : 'p');
+      if (is_var.count(r) || hd.v[r] == kNone || v[r] == hd.v[r]) continue;
+      Value lo = kNone, hi = kNone, lo2 = kNone, hi2 = kNone;
+      const bool carried = seen_packed && known_halves(v[r], lo, hi) && known_halves(hd.v[r], lo2, hi2);
+      learn(target, r, v[r] == kNone ? 'u' : carried ? 'h' : 'p');
     }
     for (uint32_t r = 0; r < 128; ++r) {
       const S& h = hd.s[r];
@@ -3254,6 +3315,24 @@ struct Lifter {
     halves_hi[r] = hi;
     return mark(r, is_uniform);
   }
+  // A register's halves where they are known values: its low half's, and its high half's when
+  // known too (else kNone); a constant's both.
+  bool known_halves(Value x, Value& lo, Value& hi) {
+    lo = hi = kNone;
+    if (x == kNone) return false;
+    uint32_t c = 0;
+    if (m.is_constant(x) && constant(x, c)) {
+      lo = m.const_float(m.f16(), c & 0xFFFFu);
+      hi = m.const_float(m.f16(), c >> 16);
+      return true;
+    }
+    const auto l = halves.find(x);
+    if (l == halves.end()) return false;
+    lo = l->second;
+    if (const auto h = halves_hi.find(x); h != halves_hi.end()) hi = h->second;
+    return true;
+  }
+  bool seen_packed = false;  // the program has packed half arithmetic (v_pk_*_f16)
   // A register's low or high half as a min16float: the half it holds, else the fptrunc of its
   // bits' f16tof32.
   Value half_of(Value a, bool hi) {
@@ -3271,9 +3350,37 @@ struct Lifter {
   // source is PackedFSub16({-0, -0}, x) first (DXC's `-r + x`). fma is DXC's mad: a packed
   // multiply, then the add.
   std::unordered_map<Value, Value> pairs;  // a register's value -> the pair a packed call made
+  // DXC splits a half4 operation into its xy and zw pairs and makes each step for both pairs
+  // before the next: the operand pairs, then each call, then the results' halves, the xy pair
+  // first (lab9 pm2.hlsl). The console's scheduler may put zw first (18a2c386, b3edfcf7). So an
+  // instruction right after one of the same operation and modifiers, not reading its result,
+  // pairs with it: the two are made again step by step, the one whose operands stand first in
+  // the function first (the xy pair's halves, or the pair made from them, come before zw's).
+  struct Packed {
+    dxil::Block block = UINT32_MAX;
+    size_t after = SIZE_MAX;  // the dword after the instruction
+    std::string_view name;
+    uint32_t negs = 0;
+    Value out = kNone;
+    std::vector<size_t> bounds;  // each step's first instruction in the block, then the end
+    std::vector<int64_t> key;    // where its operands stand
+  };
+  Packed last_packed;
+  // Where a value stands as written: one of the current block after any of an earlier block,
+  // a constant first.
+  int64_t written_at(Value x) const {
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return -1;
+    const auto& list = m.block_info(m.current()).insts;
+    for (size_t k = list.size(); k-- > 0;) {
+      if (list[k] == vi.bits) return (int64_t{1} << 40) + static_cast<int64_t>(k);
+    }
+    return static_cast<int64_t>(x);
+  }
   bool packed_halves(const rd::Instruction& x, std::string_view name, int n, const Value* src, uint32_t sel, uint32_t sel_hi, uint32_t negs) {
     const dxil::Type pair_t = m.literal_struct({m.f16(), m.f16()});
     const Field f[] = {Field::SRC0, Field::SRC1, Field::SRC2};
+    Packed cur{m.current(), pos + x.dwords, name, negs, kNone, {m.mark()}, {}};
     Value pr[3];
     for (int k = 0; k < n; ++k) {
       const uint32_t field = x.field(f[k]);
@@ -3286,8 +3393,17 @@ struct Lifter {
       const auto it = src[k] == kNone ? pairs.end() : pairs.find(src[k]);
       if (it != pairs.end() && !lo_hi && hi_hi) {
         pr[k] = it->second;
+        cur.key.insert(cur.key.end(), 2, written_at(pr[k]));
       } else {
         const Value lo = half_at(lo_hi), hi = half_at(hi_hi);
+        // (A half this instruction made, f16tof32 of a register's bits: where the register's
+        // value stands; each instruction converts a scalar again, the module keeps one.)
+        const auto place = [&](Value h) {
+          const int64_t w = written_at(h);
+          return w >= (int64_t{1} << 40) + static_cast<int64_t>(cur.bounds[0]) && src[k] != kNone ? written_at(src[k]) : w;
+        };
+        cur.key.push_back(place(lo));
+        cur.key.push_back(place(hi));
         if (m.is_constant(lo) && m.is_constant(hi)) {
           pr[k] = m.aggregate(pair_t, {lo, hi});
         } else {
@@ -3295,26 +3411,52 @@ struct Lifter {
         }
       }
     }
+    cur.bounds.push_back(m.mark());
     const Value minus_zero = m.aggregate(pair_t, {m.const_float(m.f16(), 0x8000u), m.const_float(m.f16(), 0x8000u)});
-    const auto negate = [&](int k) { pr[k] = xbox_call(kPackedFSub16, pair_t, {minus_zero, pr[k]}); };
+    const auto call = [&](const XboxOp& op, Value a, Value b) {
+      const Value r = xbox_call(op, pair_t, {a, b});
+      cur.bounds.push_back(m.mark());
+      return r;
+    };
+    const auto negate = [&](int k) { pr[k] = call(kPackedFSub16, minus_zero, pr[k]); };
     Value r = kNone;
     if (name == "v_pk_add_f16" && negs == 2) {
-      r = xbox_call(kPackedFSub16, pair_t, {pr[0], pr[1]});
+      r = call(kPackedFSub16, pr[0], pr[1]);
     } else if (name == "v_pk_fma_f16") {
       if (negs & 1) negate(0);
       if (negs & 2) negate(1);
-      const Value prod = xbox_call(kPkMulF16, pair_t, {pr[0], pr[1]});
-      r = (negs & 4) ? xbox_call(kPackedFSub16, pair_t, {prod, pr[2]}) : xbox_call(kPkAddF16, pair_t, {prod, pr[2]});
+      const Value prod = call(kPkMulF16, pr[0], pr[1]);
+      r = (negs & 4) ? call(kPackedFSub16, prod, pr[2]) : call(kPkAddF16, prod, pr[2]);
     } else {
       for (int k = 0; k < n; ++k) {
         if ((negs >> k) & 1) negate(k);
       }
       const XboxOp& op = name == "v_pk_add_f16" ? kPkAddF16 : name == "v_pk_mul_f16" ? kPkMulF16 : name == "v_pk_min_f16" ? kPkMinF16 : kPkMaxF16;
-      r = xbox_call(op, pair_t, {pr[0], pr[1]});
+      r = call(op, pr[0], pr[1]);
     }
     const Value out = half_pair(m.extract(r, 0), m.extract(r, 1), last_uniform);
+    cur.bounds.push_back(m.mark());
+    cur.out = out;
     pairs[out] = r;
     v[x.field(Field::VDST)] = out;
+    const Packed& a = last_packed;
+    bool with = a.block == cur.block && a.after == pos && a.name == name && a.negs == negs && a.bounds.back() == cur.bounds[0] &&
+                a.bounds.size() == cur.bounds.size();
+    for (int k = 0; k < n; ++k) with = with && src[k] != a.out;
+    if (!with) {
+      last_packed = std::move(cur);
+      return true;
+    }
+    const Packed& first = cur.key < a.key ? cur : a;
+    const Packed& second = cur.key < a.key ? a : cur;
+    std::vector<size_t> order;
+    for (size_t step = 0; step + 1 < cur.bounds.size(); ++step) {
+      for (const Packed* q : {&first, &second}) {
+        for (size_t k = q->bounds[step]; k < q->bounds[step + 1]; ++k) order.push_back(k - a.bounds[0]);
+      }
+    }
+    m.permute(a.bounds[0], order);
+    last_packed = {};
     return true;
   }
 
@@ -3390,6 +3532,7 @@ struct Lifter {
       // min16float2 arithmetic: each half of the result from the sources' halves op_sel
       // (low) and op_sel_hi (high) pick, negated by neg_lo / neg_hi.
       const int n = name == "v_pk_fma_f16" ? 3 : 2;
+      seen_packed = true;
       if (x.field(Field::CLAMP)) return fail(std::string(name) + " with clamp");
       const uint32_t sel = x.field(Field::OP_SEL), sel_hi = x.field(Field::OP_SEL_HI) | (x.field(Field::OP_SEL_HI_2) << 2);
       const uint32_t neg = x.field(Field::NEG), neg_hi = x.field(Field::NEG_HI);

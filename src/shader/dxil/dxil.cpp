@@ -441,6 +441,19 @@ void Module::write(uint32_t var, Value v) {
   emit(Op::Write, void_, {v}, 0, var, var_types_[var]);
 }
 
+void Module::permute(size_t from, const std::vector<size_t>& order) {
+  need(!finished_, "an instruction after finish()");
+  auto& list = blocks_[cur_].insts;
+  need(from + order.size() == list.size(), "a permutation of other than a block's last instructions");
+  const std::vector<uint32_t> was(list.begin() + static_cast<std::ptrdiff_t>(from), list.end());
+  std::vector<bool> seen(order.size());
+  for (size_t k = 0; k < order.size(); ++k) {
+    need(order[k] < order.size() && !seen[order[k]], "a permutation that is not one");
+    seen[order[k]] = true;
+    list[from + k] = was[order[k]];
+  }
+}
+
 void Module::write_before_end(Block b, uint32_t var, Value v) {
   need(!finished_, "an instruction after finish()");
   need(b < blocks_.size() && terminated(b), "a write before the end of a block not ended");
@@ -768,6 +781,7 @@ bool Module::finish(std::string& error) {
   if (dxc_layout_) {
     bool_flags();
     retype_floats();
+    hoist_common();
     sink_to_uses();
   }
   // Blocks in the order the maker gave (where it gave one; the entry first; dominators must come
@@ -1905,6 +1919,181 @@ void Module::retype_floats() {
           changed = true;
         }
       }
+    }
+  }
+}
+
+// DXC's dxil-gvn-hoist (DxilSimpleGVNHoist.cpp; it runs after GVN, docs/notes/decompile.md): at a
+// conditional branch whose two targets have no other way in, an instruction both targets compute
+// from the very same operands is made once, before the branch. The targets' instructions are
+// numbered by what they compute (the then target's, then the else target's; operators, casts,
+// compares, selects, insert / extractvalue, readnone calls and the reads the pass counts safe:
+// constant buffers, textures through Sample / Load / Gather, dimensions; not SampleLevel nor
+// buffer loads); in the else target's order, each the then target has too goes up (the then
+// target's copy, to the end of the branching block) and the copies use it. Blocks in postorder:
+// an inner if's first, so what rose out of it may rise again. 697c20c4: both sides of an if
+// build the same { half, half } pairs from a load made before it (lab9 br1.hlsl).
+void Module::hoist_common() {
+  forward_.resize(values_.size(), kNone);
+  const auto callee = [&](const Inst& in) -> const FunctionInfo& { return functions_[values_[in.ops[0]].bits]; };
+  const auto numbered = [&](const Inst& in) {
+    if (in.result == kNone || in.op == Op::Read || in.op == Op::Write || resolve(in.result) != in.result) return false;
+    switch (in.op) {
+      case Op::Bin:
+      case Op::Cast:
+      case Op::Cmp:
+      case Op::Select:
+      case Op::Gep:
+      case Op::Insert:
+      case Op::Extract: return true;
+      case Op::Call: {
+        const FunctionInfo& f = callee(in);
+        // (Handles are annotated after the pass, at each use; wave operations are not pure.)
+        if (f.name == "dx.op.annotateHandle" || f.name.starts_with("dx.op.wave") || f.name.starts_with("dx.op.quad")) return false;
+        if (f.attr == Attr::ReadNone) return true;
+        if (f.attr != Attr::ReadOnly) return false;
+        static const char* const safe[] = {"dx.op.cbufferLoadLegacy.", "dx.op.sample.", "dx.op.sampleBias.", "dx.op.sampleCmp.",
+                                           "dx.op.sampleCmpLevel.", "dx.op.sampleCmpLevelZero.", "dx.op.sampleGrad.",
+                                           "dx.op.checkAccessFullyMapped.", "dx.op.getDimensions", "dx.op.textureLoad.",
+                                           "dx.op.textureGather.", "dx.op.textureGatherCmp.", "dx.op.texture2DMSGetSamplePosition",
+                                           "dx.op.renderTargetGetSampleCount", "dx.op.renderTargetGetSamplePosition", "dx.op.calculateLOD."};
+        for (const char* s : safe) {
+          if (f.name.starts_with(s)) return true;
+        }
+        return false;
+      }
+      default: return false;
+    }
+  };
+  const auto swapped = [](Pred p) {
+    switch (p) {
+      case Pred::FOgt: return Pred::FOlt;
+      case Pred::FOlt: return Pred::FOgt;
+      case Pred::FOge: return Pred::FOle;
+      case Pred::FOle: return Pred::FOge;
+      case Pred::FUgt: return Pred::FUlt;
+      case Pred::FUlt: return Pred::FUgt;
+      case Pred::FUge: return Pred::FUle;
+      case Pred::FUle: return Pred::FUge;
+      case Pred::IUgt: return Pred::IUlt;
+      case Pred::IUlt: return Pred::IUgt;
+      case Pred::IUge: return Pred::IUle;
+      case Pred::IUle: return Pred::IUge;
+      case Pred::ISgt: return Pred::ISlt;
+      case Pred::ISlt: return Pred::ISgt;
+      case Pred::ISge: return Pred::ISle;
+      case Pred::ISle: return Pred::ISge;
+      default: return p;
+    }
+  };
+  const auto operands = [](const Inst& in) { return in.op == Op::Extract ? size_t{1} : in.op == Op::Insert ? size_t{2} : in.ops.size(); };
+  // Not where a side holds a loop: the back end splits a loop guard's skip edge into a block of
+  // its copies (a0c4da85: `tid.y << 2` in the skip block and before the loop), so the lift has
+  // two sides there where DXC's guard went straight to the loop's exit (two ways in: no hoist).
+  // The dominator tree's intervals say what a side dominates; a back edge is one to a block that
+  // dominates its source.
+  const std::vector<Block> idom = idoms();
+  const size_t nb = blocks_.size();
+  std::vector<uint32_t> enter(nb, 0), leave(nb, 0);
+  {
+    std::vector<std::vector<Block>> kids(nb);
+    for (const Block b : order_) {
+      if (b != order_[0] && idom[b] != kNone) kids[idom[b]].push_back(b);
+    }
+    uint32_t clock = 0;
+    std::vector<std::pair<Block, size_t>> stack{{order_[0], 0}};
+    enter[order_[0]] = clock++;
+    while (!stack.empty()) {
+      auto& [b, k] = stack.back();
+      if (k < kids[b].size()) {
+        const Block c = kids[b][k++];
+        enter[c] = clock++;
+        stack.push_back({c, 0});
+      } else {
+        leave[b] = clock++;
+        stack.pop_back();
+      }
+    }
+  }
+  const auto dominates = [&](Block a, Block b) { return enter[a] <= enter[b] && leave[b] <= leave[a]; };
+  std::vector<Block> loop_heads;  // a back edge's target
+  for (const Block b : order_) {
+    each_successor(insts_[blocks_[b].insts.back()], [&](uint32_t h) {
+      if (dominates(h, b)) loop_heads.push_back(h);
+    });
+  }
+  const auto holds_loop = [&](Block side) {
+    return std::any_of(loop_heads.begin(), loop_heads.end(), [&](Block h) { return dominates(side, h); });
+  };
+  std::string key;
+  for (auto bi = order_.rbegin(); bi != order_.rend(); ++bi) {
+    const Block bb = *bi;
+    const Inst& t = insts_[blocks_[bb].insts.back()];
+    if (t.op != Op::CondBr) continue;
+    const Block s0 = t.ops[1], s1 = t.ops[2];
+    if (s0 == s1 || s0 == bb || s1 == bb || blocks_[s0].preds.size() != 1 || blocks_[s1].preds.size() != 1) continue;
+    if (holds_loop(s0) || holds_loop(s1)) continue;
+    std::unordered_map<Value, uint32_t> number;
+    std::unordered_map<std::string, uint32_t> exprs;
+    uint32_t next = 1;
+    const auto number_of = [&](Value v) {
+      const auto [it, fresh] = number.try_emplace(resolve(v), next);
+      if (fresh) ++next;
+      return it->second;
+    };
+    std::unordered_map<uint32_t, std::vector<uint32_t>> made;  // a number -> its instructions (s0's, then s1's)
+    std::vector<uint32_t> candidates;
+    for (const Block s : {s0, s1}) {
+      for (const uint32_t ii : blocks_[s].insts) {
+        const Inst& in = insts_[ii];
+        if (!numbered(in)) continue;
+        const size_t nv = operands(in);
+        std::vector<uint32_t> ops(in.ops.size());
+        for (size_t k = 0; k < in.ops.size(); ++k) ops[k] = k < nv ? number_of(in.ops[k]) : in.ops[k];
+        uint8_t code = in.code;
+        const bool commutative = in.op == Op::Bin && (static_cast<Bin>(in.code) == Bin::Add || static_cast<Bin>(in.code) == Bin::Mul ||
+                                                      static_cast<Bin>(in.code) == Bin::And || static_cast<Bin>(in.code) == Bin::Or ||
+                                                      static_cast<Bin>(in.code) == Bin::Xor);
+        if ((commutative || in.op == Op::Cmp) && ops.size() == 2 && ops[0] > ops[1]) {
+          std::swap(ops[0], ops[1]);
+          if (in.op == Op::Cmp) code = static_cast<uint8_t>(swapped(static_cast<Pred>(in.code)));
+        }
+        key.assign(1, static_cast<char>(in.op));
+        key += static_cast<char>(code);
+        key_u32(key, in.aux);
+        key_u32(key, in.type);
+        key_u32(key, values_[in.result].type);
+        for (const uint32_t o : ops) key_u32(key, o);
+        const auto [it, fresh] = exprs.try_emplace(key, next);
+        if (fresh) ++next;
+        number[in.result] = it->second;
+        if (s == s0) {
+          made[it->second].push_back(ii);
+        } else if (const auto m = made.find(it->second); m != made.end()) {
+          m->second.push_back(ii);
+          candidates.push_back(it->second);
+        }
+      }
+    }
+    std::unordered_set<uint32_t> done;
+    for (const uint32_t c : candidates) {
+      if (!done.insert(c).second) continue;
+      const std::vector<uint32_t>& group = made[c];
+      const Inst& first = insts_[group[0]];
+      bool same = true;
+      for (size_t g = 1; g < group.size() && same; ++g) {
+        const Inst& o = insts_[group[g]];
+        same = o.ops.size() == first.ops.size();
+        for (size_t k = 0; k < first.ops.size() && same; ++k) {
+          same = k < operands(first) ? resolve(o.ops[k]) == resolve(first.ops[k]) : o.ops[k] == first.ops[k];
+        }
+      }
+      if (!same) continue;
+      auto& from = blocks_[s0].insts;
+      from.erase(std::find(from.begin(), from.end(), group[0]));
+      auto& to = blocks_[bb].insts;
+      to.insert(to.end() - 1, group[0]);
+      for (size_t g = 1; g < group.size(); ++g) forward_[insts_[group[g]].result] = first.result;
     }
   }
 }

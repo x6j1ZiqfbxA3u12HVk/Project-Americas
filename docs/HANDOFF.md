@@ -202,7 +202,7 @@ identical. One batched recompile of the game's shaders only with the user's OK.
 
 | Stage | Programs | Lift | Round trip identical | Lift time (8 threads) |
 |---|---|---|---|---|
-| Compute | 2,682 | 2,150 (532 refused) | **253** (245 + 8 by packed halves, later on 12-07) | 290 s |
+| Compute | 2,682 | 2,150 (532 refused) | **255** (245 + 8 + 2 by packed halves, later on 12-07) | 370 s |
 | Vertex | 2,191 | 2,054 (136 refused, 1 pc invalid) | **780** of 2,055 (1 compile failed) | 10 s |
 | Pixel | 12,056 | 10,940 (1,114 refused, 2 pc invalid) | **1,274** of 10,942 (3 compile failed) | 235 s |
 
@@ -227,9 +227,16 @@ change the lifter, `check.py --guard <class list>` (gained / lost against the fu
 several classes, then one full run of the stage (cache: only changed programs compile), commit.
 A long job writes to `C:\Project Americas\logs\work.log`, which the progress console follows.
 
-**Packed halves (12-07, last batch):** DXC packs `float16_t` vector arithmetic into Xbox calls on
+**Packed halves (12-07, two batches):** DXC packs `float16_t` vector arithmetic into Xbox calls on
 `{half, half}` pairs (`xbox.V_PK_ADD_F16` and friends); the console form now does the same
-(`packed_halves`, `insertvalue` in our IR): 8 more compute programs identical, none lost.
+(`packed_halves`, `insertvalue` in our IR): 8 more compute programs identical. Second batch
+(decompile.md, "Findings 2026-12-07"): a vector operation's two pairs made step by step in
+component order (`Module::permute`; 18a2c386, b3edfcf7 identical); halves through an if / else
+and through loops as `phi half` (loops: hint `h`, packed programs only); DXC's `dxil-gvn-hoist`
+modelled (`Module::hoist_common`: what both sides of an if compute alike goes above it; not where
+a side holds a loop, whose skip edge the back end split). Vertex and pixel: every identical program
+kept, their DXIL unchanged. Open in the packed family: group shared `half` arrays (f1216add's
+three), the scalar order in 697c20c4's four.
 
 **Compute classes (first differing instruction other than registers, game's | ours; 1,897 differ):**
 1. `v_lshrrev_b32 | v_and_b32` (233), `s_waitcnt | v_and_b32` (52), `s_buffer_load_dword |
@@ -241,8 +248,12 @@ A long job writes to `C:\Project Americas\logs\work.log`, which the progress con
    in VCC or not). Next: split the class by the first differing instruction with operands.
 2. `v_writelane_b32 | s_mul_i32` (217): the game spills scalar registers to lanes in large
    programs (013174cc: 16,915 instructions); register allocation. Leave for later.
-3. `s_mov_b32 | s_waitcnt` (132), `s_mov_b32 | s_setreg_imm32_b32` (64) and the reverse (58): the
-   float mode set at the start and the first moves; not looked at yet.
+3. `s_mov_b32 | s_waitcnt` (129), `s_mov_b32 | s_setreg_imm32_b32` (61) and the reverse (58).
+   077f2d04 (the smallest): the game keeps a loop counter scalar, we a vector register. Cause:
+   the lift makes an else side (`s_andn2 exec, saved, exec`) a second `if` on the negated
+   condition, so a register's stale value (the counter) flows into the first `if`'s phi and lives
+   on. The same cause is behind the largest "fewer" class: 1,084 programs have fewer `s_andn2`
+   (30,666 in all). Next: real if / else in the lift (see the untested vertex patch above).
 4. `s_cmp_eq_u32 | s_load_dwordx4` (49), `s_load_dwordx8 | s_waitcnt` (34), `s_load_dwordx4 |
    v_rcp_f32` (32): descriptor loads' place; not looked at yet.
 Near-identical programs (an opcode gap of 4 or less: 213) spread over many small classes; 24
