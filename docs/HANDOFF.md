@@ -96,7 +96,7 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Read a run log (seconds) | `python -I scripts\analyze-run.py <log> [more logs] [--from-frame 2100] [--sections threads,queues,timeline,pipelines,device,targets] [--full]`: threads (`sample:`, named, grouped by wait and lock), unmet waits and their writer chains, the `trace:` queue timeline, skipped draws and `gpu timing:`, DRED, target dumps; names need the map of the build that ran (`<log>.map` beside the log wins; it warns when the map does not match) |
 | One program's HLSL/DXIL | `C:\Project Americas\build\release\bin\am-shaders.exe translate <48-digit marker> --raw <dir>` |
 | Disassemble a program | `am-shaders.exe disasm <marker or container prefix> --raw <dir>` |
-| **Decompile** (docs/notes/decompile.md) | Lift: `am-shaders.exe lift <container hash prefix \| cs>` (console programs back to DXIL in `<cache>\shaders\lift`, `lift.tsv` says what stopped each). Proof: `python -I scripts\roundtrip.py` (every lifted program through the console compiler, `xbox-roundtrip.exe`: build it with `cmake --build --preset release --target xbox-roundtrip`; `roundtrip.tsv`, identical or the first differing dword). Lab: `python -I scripts\hlsl-guess.py <lift dir>\<name>.game.bin <guess.hlsl> ...` (HLSL guesses through the GDK's dxc and the round trip, side by side with the game's code). The GDK's dump of every container: `python -I scripts\xdump.py` (`cache\shaders\xdump`, `summary.tsv`). GDK tools only for understanding the compiler; never in the build |
+| **Decompile** (docs/notes/decompile.md) | Lift: `am-shaders.exe lift <container hash prefix \| cs>` (console programs back to DXIL in `<cache>\shaders\lift`, `lift.tsv` says what stopped each). Proof: `python -I scripts\roundtrip.py` (every lifted program through the console compiler, `xbox-roundtrip.exe`: build it with `cmake --build --preset release --target xbox-roundtrip`; `roundtrip.tsv`, identical or the first differing dword; `--stage vs | ps` for graphics. Compiled programs are kept by the hash of their inputs and the tool in `<cache>\shaders\roundtrip`, shared by every run and worker: a run compiles only the programs whose DXIL changed; `--fresh` compiles all again). Lab: `python -I scripts\hlsl-guess.py <lift dir>\<name>.game.bin <guess.hlsl> ...` (HLSL guesses through the GDK's dxc and the round trip, side by side with the game's code). The GDK's dump of every container: `python -I scripts\xdump.py` (`cache\shaders\xdump`, `summary.tsv`). GDK tools only for understanding the compiler; never in the build |
 
 **Game runs** (`scripts\run-game.ps1`): a console window of its own (the user watches it), the
 menu script to the world (`scripts-run\to-world.txt`), DRED on, a commit cap of what Windows has free to commit at start (the PC's
@@ -228,9 +228,10 @@ buffers, images, division and sin/cos expansions, the atomic optimizer):
 * `am-shaders lift cs` lifts all compute programs into `cache\shaders\lift`. The round trip reads
   that folder, so do not lift there while it runs. `lift <hash prefix> --raw <dir>` lifts one
   program into a scratch folder.
-* `python -I scripts\roundtrip.py [dir]` runs the round trip (about 45 minutes for 1,800 programs;
-  run it in the background; about an hour for 2,000). Keep a copy of `roundtrip.tsv` before a change and compare after: no
-  identical program may be lost.
+* `python -I scripts\roundtrip.py [dir]` runs the round trip. A program compiled before with the
+  same inputs comes from the cache (`cache\shaders\roundtrip`), so a run costs only the programs a
+  change touched (all 2,154 compute programs compiled: about 80 minutes). Keep a copy of
+  `roundtrip.tsv` before a change and compare after: no identical program may be lost.
 * One program: `xbox-roundtrip.exe compute X.dxil X.rt.bin X.rs`, then compare from byte 24 on;
   llvm-mc (`tools\llvm-amdgpu-23.1.6`, `-mcpu=gfx1030`) disassembles both.
 * `scripts\hlsl-guess.py` sends HLSL guesses through the GDK's dxc and the round trip, beside the
