@@ -760,6 +760,26 @@ void Module::set_mesh(uint32_t x, uint32_t y, uint32_t z, uint32_t max_vertices,
   mesh_topology_ = topology;
 }
 
+void Module::set_geometry(uint32_t input_primitive, uint32_t max_vertices, uint32_t topology) {
+  stage_ = Stage::Geometry;
+  gs_input_ = input_primitive;
+  gs_max_vertices_ = max_vertices;
+  gs_topology_ = topology;
+}
+
+Value Module::load_input_vertex(uint32_t id, uint8_t col, uint32_t vertex, bool is_float) {
+  const Type t = is_float ? f32_ : i32_;
+  return dx_call(4, "loadInput", t, t, {i32_, i32_, i8_, i32_}, Attr::ReadNone, {u32(id), u32(0), u8(col), u32(vertex)});
+}
+
+void Module::emit_stream(uint8_t stream) {
+  dx_call(97, "emitStream", kNone, void_, {i8_}, Attr::None, {u8(stream)});
+}
+
+void Module::cut_stream(uint8_t stream) {
+  dx_call(98, "cutStream", kNone, void_, {i8_}, Attr::None, {u8(stream)});
+}
+
 void Module::store_vertex_output(uint32_t id, uint8_t col, Value v, Value vertex) {
   const Type t = type_of(v);
   dx_call(171, "storeVertexOutput", t, void_, {i32_, i32_, i8_, t, i32_}, Attr::None, {u32(id), u32(0), u8(col), v, vertex});
@@ -1025,7 +1045,7 @@ void Module::entry_metadata() {
   // Validator 1.6 (1.7): the first for the shader model, so any newer validator takes the module.
   // Derivatives in compute (SM 6.6) pass only validator 1.8's per-stage operation masks.
   named_metadata("dx.valver", {md_node({md_u32(1), md_u32(stage_ == Stage::Compute && derivatives_ ? 8u : minor)})});
-  const char* kind = stage_ == Stage::Compute ? "cs" : stage_ == Stage::Vertex ? "vs" : stage_ == Stage::Pixel ? "ps" : "ms";
+  const char* kind = stage_ == Stage::Compute ? "cs" : stage_ == Stage::Vertex ? "vs" : stage_ == Stage::Pixel ? "ps" : stage_ == Stage::Geometry ? "gs" : "ms";
   named_metadata("dx.shaderModel", {md_node({md_string(kind), md_u32(6), md_u32(minor)})});
   Md resources = kNone;
   if (!srvs_.empty() || !uavs_.empty() || !cbuffers_.empty() || !samplers_.empty()) {
@@ -1044,6 +1064,11 @@ void Module::entry_metadata() {
     props.push_back(md_u32(9));
     props.push_back(md_node({md_node({md_u32(threads_[0]), md_u32(threads_[1]), md_u32(threads_[2])}), md_u32(mesh_vertices_),
                              md_u32(mesh_primitives_), md_u32(mesh_topology_), md_u32(0)}));
+  }
+  if (stage_ == Stage::Geometry) {
+    // The geometry state: {input primitive, most vertices, stream mask, topology, instances}.
+    props.push_back(md_u32(1));
+    props.push_back(md_node({md_u32(gs_input_), md_u32(gs_max_vertices_), md_u32(1), md_u32(gs_topology_), md_u32(1)}));
   }
   if (wave_size_) {
     props.push_back(md_u32(11));

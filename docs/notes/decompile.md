@@ -1334,6 +1334,20 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
   (double), readlanes of both halves: waveActiveOp of i64 / double; `v_add_f16` / min / max:
   of half. `s_setreg` of MODE in the section skipped; copies of the partial results allowed.
   `v_cvt_f32_f64`, `v_cvt_i32_f64`, `v_cvt_u32_f64`.
+* **ES and GS (geometry pipelines; 195 containers, each an ES + VS and a GS + copy VS)**: the
+  merged ES-GS stage run as one vertex (ES, a DXIL vertex shader) or one primitive (GS, a DXIL
+  geometry shader: triangles in, triangle strips out, the record's most vertices at stage data
+  E + 0x284, its vertex dwords at E + 0x28c) an invocation, as the reference does
+  (reterrydavis--revictory io.rs / native.rs `gs_patches`): the prologue's EXEC from s3 goes, the
+  lane (mbcnt) and the ring offsets are 0, so the LDS ring addresses fold to constants
+  (`fold`). Ring dword d is row d / 4, component d % 4 of the signature (ES: OSG1, GS: ISG1 for
+  its input vertex k at dword k x 0x1000, OSG1 for its output vertex d / vertex dwords); each
+  `s_sendmsg` GS emit stores the next output vertex and EmitStream(0), cut CutStream(0). The ES's
+  vertex id is v5, its instance v8; its fetch call `s_swappc s[12:13]`; its jump to the GS half
+  (`s_barrier`, `s_setpc`) goes. All 390 lift; the copy VS is not needed on the PC (the
+  runtime's pipeline: ES lift as the VS, the GS lift as the GS; not wired yet).
+* **A 2D array of cube faces**: a dim 5 sample whose slice is v_cubeid's but whose s, t are the
+  program's own (not v_cubesc / tc over |ma| + 1.5) stays a 2D array sample.
 * Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
   with each dword's origin) and prints the first layout's refusal where the reverse post-order
   layout is tried next.

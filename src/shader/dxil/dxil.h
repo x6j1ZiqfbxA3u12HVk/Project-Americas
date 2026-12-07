@@ -94,7 +94,7 @@ enum class ResourceKind : uint8_t {
 };
 enum class ResourceClass : uint8_t { Srv, Uav, CBuffer, Sampler };
 
-enum class Stage : uint8_t { Compute, Vertex, Pixel, Mesh };
+enum class Stage : uint8_t { Compute, Vertex, Pixel, Mesh, Geometry };
 
 // A signature element, in DXIL's terms: semantic name (without its index) and index, component
 // type (9 f32, 5 u32, 4 i32), semantic kind (0 arbitrary, 1 vertex id, 2 instance id,
@@ -288,6 +288,10 @@ class Module {
   bool helper_lanes() const { return helper_lanes_; }
   // A mesh shader: its group, most vertices and primitives, topology (1 lines, 2 triangles).
   void set_mesh(uint32_t x, uint32_t y, uint32_t z, uint32_t max_vertices, uint32_t max_primitives, uint32_t topology);
+  // A geometry shader (one stream): its input primitive (DXIL's: 1 points, 2 lines, 3 triangles,
+  // 6 / 7 with adjacency), most vertices out, output topology (1 points, 3 line strips, 5
+  // triangle strips).
+  void set_geometry(uint32_t input_primitive, uint32_t max_vertices, uint32_t topology);
   // Signatures: elements in order (their ids), packed by the caller. Usage masks are found in
   // finish() from the loads and stores.
   uint32_t add_input(const SigElement& e);
@@ -295,6 +299,9 @@ class Module {
   const std::vector<SigElement>& inputs() const { return inputs_; }
   const std::vector<SigElement>& outputs() const { return outputs_; }
   Value load_input(uint32_t id, uint8_t col, bool is_float);  // f32 or i32
+  Value load_input_vertex(uint32_t id, uint8_t col, uint32_t vertex, bool is_float);  // a geometry shader's input vertex
+  void emit_stream(uint8_t stream);  // EmitStream / CutStream (geometry)
+  void cut_stream(uint8_t stream);
   void store_output(uint32_t id, uint8_t col, Value v);
   Value attribute_at_vertex(uint32_t id, uint8_t col, uint8_t vertex);  // f32
   void store_vertex_output(uint32_t id, uint8_t col, Value v, Value vertex);  // mesh: vertex `vertex`'s output
@@ -440,6 +447,7 @@ class Module {
   uint32_t threads_[3] = {1, 1, 1};
   uint32_t wave_size_ = 0;
   uint32_t mesh_vertices_ = 0, mesh_primitives_ = 0, mesh_topology_ = 2;
+  uint32_t gs_input_ = 3, gs_max_vertices_ = 0, gs_topology_ = 5;
   uint64_t flags_ = 0;
   Md flags_md_ = kNone;
 };

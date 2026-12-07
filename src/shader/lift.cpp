@@ -2282,15 +2282,27 @@ struct Lifter {
   // ---- the program's start ----
 
   bool start() {
-    if (p.stage != HwStage::Cs && p.stage != HwStage::Ps && p.stage != HwStage::Vs && p.stage != HwStage::Ms) {
-      return fail(std::string("stage ") + hw_stage_name(p.stage) + " (compute, pixel, vertex and mesh only so far)");
+    if (p.stage != HwStage::Cs && p.stage != HwStage::Ps && p.stage != HwStage::Vs && p.stage != HwStage::Ms && p.stage != HwStage::Es &&
+        p.stage != HwStage::Gs) {
+      return fail(std::string("stage ") + hw_stage_name(p.stage) + " (compute, pixel, vertex, mesh, ES and GS only so far)");
     }
     wave64 = !p.wave32;
     if (p.stage == HwStage::Ps) {
       m.set_graphics(dxil::Stage::Pixel);
-    } else if (p.stage == HwStage::Vs) {
+    } else if (p.stage == HwStage::Vs || p.stage == HwStage::Es) {
+      // (An ES program is the vertex program of a pipeline with a geometry stage: its outputs go
+      // to the ES-GS ring in LDS, ring_ds.)
       m.set_graphics(dxil::Stage::Vertex);
       if (!vs_declare(m, info.vs, vs, error)) return false;
+    } else if (p.stage == HwStage::Gs) {
+      // A geometry program (the GS half of the merged ES-GS stage): triangles in, triangle strips
+      // out on stream 0 (every one of the game's), its most vertices the record's.
+      if (p.gs_max_vertices == 0 || p.gs_max_vertices > 1024 || p.gs_vertex_dwords == 0 || p.gs_vertex_dwords > 128) {
+        return fail("a geometry program without its stage data");
+      }
+      m.set_geometry(3, p.gs_max_vertices, 5);
+      if (!vs_declare(m, info.vs, vs, error)) return false;
+      gs_out.assign(p.gs_max_vertices, std::vector<Value>(p.gs_vertex_dwords, kNone));
     } else if (p.stage == HwStage::Ms) {
       // A mesh program (the NGG pipeline's PRS stage, mesh-shader mode; ms-scarlett.md): its
       // group of lanes, the record's most vertices and primitives; the vertex outputs are OSG1's,
@@ -2363,7 +2375,13 @@ struct Lifter {
     set_mask(kExecLo, m.boolean(true));
     // Root parameters: where each arrives (console_program.h, RootArrival).
     // (A mesh program's user data starts at s8, past its eight system SGPRs.)
-    const uint32_t user_base = p.stage == HwStage::Ms ? 8 : 0;
+    const uint32_t user_base = p.stage == HwStage::Ms || p.stage == HwStage::Es || p.stage == HwStage::Gs ? 8 : 0;
+    // A merged ES or GS program's system SGPRs and the driver's user data (its ring table): s3's
+    // lane counts and wave index, the ring offsets, all 0 (one vertex or primitive an invocation,
+    // ring addresses from 0: ring_ds); the prologue's EXEC from them goes (merged_patches).
+    if (p.stage == HwStage::Es || p.stage == HwStage::Gs) {
+      for (uint32_t r = 0; r < user_base + 16 && r < kVcc; ++r) s[r] = {SKind::Value, mark(m.u32(0), true)};
+    }
     for (RootArrival r : p.root_layout) {
       if (r.root == 4 || r.sgprs == 0) continue;
       r.user = static_cast<uint8_t>(r.user + user_base);
@@ -2391,6 +2409,19 @@ struct Lifter {
     if (p.stage == HwStage::Ps) return ps.begin(p, info, m, v, error);
     // A vertex program's inputs: system values and the fetch shader's attributes in VGPRs.
     if (p.stage == HwStage::Vs) return vs_inputs(m, info.vs, vs, v.data(), error);
+    // A merged ES: the vertex id in v5, the instance in v8 (after the GS half's five VGPRs).
+    if (p.stage == HwStage::Es) return vs_inputs(m, info.vs, vs, v.data(), error, 5, 8);
+    if (p.stage == HwStage::Gs) {
+      // v0, v1: the input vertices' ES-GS ring offsets in dwords, 16 bits each (vertices 0 and
+      // 1, 2 and 3), v2 the primitive id, v3 the instance: vertex k at dword k * 0x1000 (ring_ds
+      // reads its place back).
+      v[0] = m.u32(kGsVertexDwords << 16);
+      v[1] = m.u32(2 * kGsVertexDwords);
+      v[2] = m.dx_call(108, "primitiveID", m.i32(), m.i32(), {}, dxil::Attr::ReadNone, {});
+      v[3] = m.u32(0);
+      v[4] = m.u32(0);
+      return true;
+    }
     if (p.stage == HwStage::Ms) {
       // s3 bits 24-27: the wave's index in the group; v5: the group's id times its size (the
       // most of lanes, vertices and primitives; translate.cpp's mesh entry). A lane is the
@@ -2960,6 +2991,11 @@ struct Lifter {
   bool mbcnt(const rd::Instruction& x, std::string_view name) {
     if (x.encoding != rd::Encoding::Vop3 || x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::CLAMP)) return false;
     const uint32_t f0 = x.field(Field::SRC0), vd = x.field(Field::VDST);
+    // A merged ES or GS program's lane only places its vertex in the rings: one an invocation, 0.
+    if ((p.stage == HwStage::Es || p.stage == HwStage::Gs) && f0 == 193) {
+      v[vd] = m.u32(0);
+      return true;
+    }
     Value b;
     if (!source(x.field(Field::SRC1), x, b)) return false;
     if (name == "v_mbcnt_lo_u32_b32") {
@@ -2994,6 +3030,11 @@ struct Lifter {
   // `handled`: the instruction was a step of a division (or its start, v_rcp_iflag_f32).
   bool division(const rd::Instruction& x, std::string_view name, bool& handled) {
     handled = false;
+    // (A merged ES or GS program's lane is 0: mbcnt.)
+    if ((p.stage == HwStage::Es || p.stage == HwStage::Gs) && name.starts_with("v_mbcnt")) {
+      handled = true;
+      return mbcnt(x, name) || fail(std::string(name));
+    }
     const DivTag* used = reads_tag(x);
     const bool scale = !used && (name == "v_mul_f32" || name == "v_mul_legacy_f32") && reads_tag(x, true);
     // (v_rcp_f32 of an unsigned conversion: the same 1 / y, where the back end shared DXC's own
@@ -3444,8 +3485,11 @@ struct Lifter {
   // A vertex program's call of the fetch shader (its address and return in s[4:5]): the
   // attributes are in their VGPRs from the start (vs_inputs).
   bool fetch_call(const rd::Instruction& x) {
-    if (p.stage != HwStage::Vs || x.field(Field::SDST) != 4 || x.field(Field::SSRC0) != 4 || info.vs.attrs.empty()) return false;
-    s[4] = s[5] = S{};
+    const uint32_t at = p.stage == HwStage::Es ? 12 : 4;  // (a merged ES: past the eight system SGPRs)
+    if ((p.stage != HwStage::Vs && p.stage != HwStage::Es) || x.field(Field::SDST) != at || x.field(Field::SSRC0) != at || info.vs.attrs.empty()) {
+      return false;
+    }
+    s[at] = s[at + 1] = S{};
     return true;
   }
 
@@ -5984,8 +6028,182 @@ struct Lifter {
     v[vd] = mark(r, false);
     return true;
   }
+  // ---- a merged ES or GS program's rings (LDS on the console) ----
+  // A geometry program's input vertex k at ring dword k * kGsVertexDwords (start()).
+  static constexpr uint32_t kGsVertexDwords = 0x1000;
+  // A geometry program's output vertices: the GS-VS ring dwords each emit sends (gs_message).
+  std::vector<std::vector<Value>> gs_out;
+  uint32_t gs_emitted = 0;
+  // The bits arithmetic on constants makes (the ring addresses, from a lane and wave of 0).
+  bool fold(Value x, uint32_t& c, int depth = 0) const {
+    if (depth > 48) return false;
+    x = peel(x);
+    if (constant(x, c)) return true;
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    uint32_t a = 0, b = 0, d = 0;
+    if (in.op == dxil::Op::Bin) {
+      if (!fold(in.ops[0], a, depth + 1) || !fold(in.ops[1], b, depth + 1)) return false;
+      switch (static_cast<dxil::Bin>(in.code)) {
+        case dxil::Bin::Add: c = a + b; return true;
+        case dxil::Bin::Sub: c = a - b; return true;
+        case dxil::Bin::Mul: c = a * b; return true;
+        case dxil::Bin::Shl: c = a << (b & 31); return true;
+        case dxil::Bin::LShr: c = a >> (b & 31); return true;
+        case dxil::Bin::AShr: c = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31)); return true;
+        case dxil::Bin::And: c = a & b; return true;
+        case dxil::Bin::Or: c = a | b; return true;
+        case dxil::Bin::Xor: c = a ^ b; return true;
+        default: return false;
+      }
+    }
+    if (in.op == dxil::Op::Cast) {
+      if (!fold(in.ops[0], a, depth + 1)) return false;
+      const dxil::Type to = m.type_of(x), from = m.type_of(in.ops[0]);
+      const auto width = [&](dxil::Type t) { return t == m.i1() ? 1u : t == m.i8() ? 8u : t == m.i16() ? 16u : t == m.i32() ? 32u : 0u; };
+      const uint32_t wt = width(to), wf = width(from);
+      if (!wt || !wf) return false;
+      if (static_cast<dxil::Cast>(in.code) == dxil::Cast::Trunc || static_cast<dxil::Cast>(in.code) == dxil::Cast::ZExt) {
+        const uint32_t w = std::min(wt, wf);
+        c = w == 32 ? a : a & ((1u << w) - 1);
+        return true;
+      }
+      if (static_cast<dxil::Cast>(in.code) == dxil::Cast::SExt) {
+        c = wf == 32 ? a : static_cast<uint32_t>(static_cast<int32_t>(a << (32 - wf)) >> (32 - wf));
+        return true;
+      }
+      return false;
+    }
+    std::vector<Value> g;
+    if ((dx_args(x, 48, g) || dx_args(x, 49, g)) && g.size() == 3) {  // IMad, UMad
+      if (!fold(g[0], a, depth + 1) || !fold(g[1], b, depth + 1) || !fold(g[2], d, depth + 1)) return false;
+      c = a * b + d;
+      return true;
+    }
+    if ((dx_args(x, 51, g) || dx_args(x, 52, g)) && g.size() == 3) {  // Ibfe, Ubfe (width, offset, value)
+      if (!fold(g[0], a, depth + 1) || !fold(g[1], b, depth + 1) || !fold(g[2], d, depth + 1)) return false;
+      a &= 31;
+      b &= 31;
+      if (a == 0) {
+        c = 0;
+        return true;
+      }
+      const uint32_t f = (d >> b) & (a + b >= 32 ? 0xFFFFFFFFu >> b : (1u << a) - 1);
+      const uint32_t w = std::min(a, 32 - b);
+      c = dx_args(x, 51, g) && w < 32 ? static_cast<uint32_t>(static_cast<int32_t>(f << (32 - w)) >> (32 - w)) : f;
+      return true;
+    }
+    return false;
+  }
+  // The signature element (index) that holds register `reg`'s component `col`, or SIZE_MAX.
+  static size_t sig_at(const std::vector<LiftSig>& sig, uint32_t reg, uint32_t col) {
+    for (size_t k = 0; k < sig.size(); ++k) {
+      if (sig[k].reg == reg && ((sig[k].mask >> col) & 1u)) return k;
+    }
+    return SIZE_MAX;
+  }
+  // Ring dword d of an ES program's vertex or a GS program's output vertex: its output element's
+  // component (row d / 4, component d % 4); a dword no element holds is not read.
+  bool ring_output(uint32_t d, Value val) {
+    const size_t k = sig_at(info.vs.outputs, d / 4, d % 4);
+    if (k == SIZE_MAX || vs.out_id[k] == kDropped) return true;
+    const LiftSig& e = info.vs.outputs[k];
+    if (e.precision != 0 || (e.type != 1 && e.type != 2 && e.type != 3)) return fail("a ring output " + e.name + " of type " + std::to_string(e.type));
+    uint32_t lo = 0;
+    while (!((e.mask >> lo) & 1u)) ++lo;
+    m.store_output(vs.out_id[k], static_cast<uint8_t>(d % 4 - lo), e.type == 3 ? f32(i32(val)) : i32(val));
+    return true;
+  }
+  // A GS program's input vertex `vertex`, its ring dword d (as ring_output's).
+  bool ring_input(uint32_t vertex, uint32_t d, Value& out) {
+    if (vertex >= 3) return fail("a geometry program's input vertex " + std::to_string(vertex));
+    const size_t k = sig_at(info.vs.inputs, d / 4, d % 4);
+    if (k == SIZE_MAX) return fail("ring dword " + std::to_string(d) + " of no input element");
+    const LiftSig& e = info.vs.inputs[k];
+    if (e.precision != 0 || (e.type != 1 && e.type != 2 && e.type != 3)) return fail("a ring input " + e.name + " of type " + std::to_string(e.type));
+    uint32_t lo = 0;
+    while (!((e.mask >> lo) & 1u)) ++lo;
+    const Value x = m.load_input_vertex(vs.in_id[k], static_cast<uint8_t>(d % 4 - lo), vertex, e.type == 3);
+    out = e.type == 3 ? i32(x) : x;
+    return true;
+  }
+  // The ES-GS ring: an ES program writes its vertex's outputs at their signature's places (ring
+  // dword d: row d / 4, component d % 4, as the reference's io.rs models it), a GS program reads
+  // its input vertices' there; a GS program's writes are its output vertices' (vertex d / the
+  // record's vertex dwords), stored at each emit (gs_message).
+  bool ring_ds(const rd::Instruction& x, std::string_view name) {
+    const uint32_t o0 = x.field(Field::OFFSET0), o1 = x.field(Field::OFFSET1);
+    const uint32_t addr_r = x.field(Field::ADDR), d0 = x.field(Field::DATA0), d1 = x.field(Field::DATA1), vd = x.field(Field::VDST);
+    if (!exec_true() || !open.empty()) return fail(std::string(name) + " of a ring under a narrowed EXEC");
+    uint32_t base = 0;
+    if (v[addr_r] == kNone || !fold(v[addr_r], base)) return fail(std::string(name) + ": a ring address not a constant");
+    const bool write = name.starts_with("ds_write");
+    std::vector<std::pair<uint32_t, uint32_t>> dw;  // (byte address, register)
+    static const std::pair<const char*, uint32_t> kOne[] = {{"ds_write_b32", 1}, {"ds_write_b64", 2}, {"ds_write_b96", 3}, {"ds_write_b128", 4},
+                                                            {"ds_read_b32", 1},  {"ds_read_b64", 2},  {"ds_read_b96", 3},  {"ds_read_b128", 4}};
+    static const struct {
+      const char* n;
+      uint32_t dwords, scale;
+    } kTwo[] = {{"ds_write2_b32", 1, 4},       {"ds_write2_b64", 2, 8},       {"ds_write2st64_b32", 1, 256}, {"ds_write2st64_b64", 2, 512},
+                {"ds_read2_b32", 1, 4},        {"ds_read2_b64", 2, 8},        {"ds_read2st64_b32", 1, 256},  {"ds_read2st64_b64", 2, 512}};
+    for (const auto& [n, k] : kOne) {
+      if (name != n) continue;
+      for (uint32_t j = 0; j < k; ++j) dw.push_back({base + (o0 | o1 << 8) + 4 * j, (write ? d0 : vd) + j});
+    }
+    for (const auto& t : kTwo) {
+      if (name != t.n) continue;
+      for (uint32_t j = 0; j < t.dwords; ++j) dw.push_back({base + o0 * t.scale + 4 * j, (write ? d0 : vd) + j});
+      for (uint32_t j = 0; j < t.dwords; ++j) dw.push_back({base + o1 * t.scale + 4 * j, (write ? d1 : vd + t.dwords) + j});
+    }
+    if (dw.empty()) return fail(std::string(name) + " on a ring");
+    std::vector<std::pair<uint32_t, Value>> reads;
+    for (const auto& [a, r] : dw) {
+      if (a % 4 || r >= 256) return fail(std::string(name) + " of a ring at byte " + std::to_string(a));
+      const uint32_t d = a / 4;
+      if (!write) {
+        if (p.stage != HwStage::Gs) return fail("an ES program's ring read");
+        Value val;
+        if (!ring_input(d / kGsVertexDwords, d % kGsVertexDwords, val)) return false;
+        reads.push_back({r, val});
+        continue;
+      }
+      if (v[r] == kNone) return fail("v" + std::to_string(r) + " read before written");
+      if (p.stage == HwStage::Es) {
+        if (!ring_output(d, v[r])) return false;
+        continue;
+      }
+      const uint32_t vert = d / p.gs_vertex_dwords;
+      if (vert >= gs_out.size()) return fail("a GS output vertex past the most (" + std::to_string(vert) + ")");
+      gs_out[vert][d % p.gs_vertex_dwords] = v[r];
+    }
+    for (const auto& [r, val] : reads) v[r] = mark(val, false);
+    return true;
+  }
+  // s_sendmsg MSG_GS (EmitStream, CutStream: stream in bits 8-9) and MSG_GS_DONE (the end).
+  bool gs_message(uint32_t simm) {
+    const uint32_t msg = simm & 0xF, op = (simm >> 4) & 3, stream = (simm >> 8) & 3;
+    if (msg == 3) return true;
+    if (!exec_true() || !open.empty()) return fail("a GS message under a narrowed EXEC");
+    if (stream != 0) return fail("a GS stream past 0");
+    if (op == 1) {
+      m.cut_stream(0);
+      return true;
+    }
+    if (op != 2) return fail("GS message op " + std::to_string(op));
+    if (gs_emitted >= gs_out.size()) return fail("more GS emits than the most vertices");
+    for (uint32_t d = 0; d < p.gs_vertex_dwords; ++d) {
+      const Value val = gs_out[gs_emitted][d];
+      if (val != kNone && !ring_output(d, val)) return false;
+    }
+    m.emit_stream(0);
+    ++gs_emitted;
+    return true;
+  }
+
   bool ds(const rd::Instruction& x, std::string_view name) {
     if (x.field(Field::GDS)) return fail(std::string(name) + " (GDS)");
+    if (p.stage == HwStage::Es || p.stage == HwStage::Gs) return ring_ds(x, name);
     const uint32_t o0 = x.field(Field::OFFSET0), o1 = x.field(Field::OFFSET1);
     const uint32_t addr_r = x.field(Field::ADDR), d0 = x.field(Field::DATA0), d1 = x.field(Field::DATA1), vd = x.field(Field::VDST);
     const auto vreg = [&](uint32_t r, Value& out) {
@@ -6751,6 +6969,7 @@ struct Lifter {
       // index): the face and the index taken apart (an add of v_cubeid and the index x 8, an
       // FMad of the index, 8 and the face, or the face alone: index 0).
       Value cube_slice = kNone;
+      const std::vector<Value> co_2d = co;  // a 2D array's own (the game's own cube math, below)
       if (dim == 5) {
         const Value z = peel(co[2]);
         const auto is_face = [&](Value f) {
@@ -6782,6 +7001,14 @@ struct Lifter {
         if (cube_slice != kNone) {
           uint32_t zc = 0;
           if (fconst(cube_slice, zc) && zc == 0) cube_slice = m.f32c(0.0f);
+          // The s, t of the back end's cube form, or a 2D array the program maps faces onto itself
+          // (its slice v_cubeid's, its s, t its own: sampled as the 2D array it is).
+          const auto face = cube_of.find(peel(co[2]));
+          int budget = 16;
+          if (face == cube_of.end() || !cube_in(co[0], 1, face->second, budget) || !cube_in(co[1], 2, face->second, budget)) {
+            cube_slice = kNone;
+            co = co_2d;
+          }
         }
       }
       // A cube: the back end's face (v_cubeid) and the face's s, t (v_cubesc, v_cubetc over
@@ -8350,6 +8577,10 @@ struct Lifter {
         if (!mesh_counts()) return fail("dword " + std::to_string(here) + ": " + error);
         continue;
       }
+      if (name == "s_sendmsg" && p.stage == HwStage::Gs && ((x.field(Field::SIMM16) & 0xF) == 2 || (x.field(Field::SIMM16) & 0xF) == 3)) {
+        if (!gs_message(x.field(Field::SIMM16))) return fail("dword " + std::to_string(here) + ": " + error);
+        continue;
+      }
       if (name == "s_barrier") {
         if (!exec_true() || !open.empty()) return fail("dword " + std::to_string(here) + ": s_barrier under a narrowed EXEC");
         m.dx_call(80, "barrier", kNone, m.void_type(), {m.i32()}, dxil::Attr::NoDuplicate, {m.u32(9)});
@@ -9395,6 +9626,32 @@ bool relayout_rotate(std::vector<uint32_t>& code, std::vector<int64_t>&) {
 // `S: s_sleep ... s_cbranch_scc0 S` right before L, the loop on src_pops_exiting_wave_id. DXIL has
 // no wait (its UAVs are rasterizer ordered): the jump becomes `s_branch L` and the loop s_nops (the
 // length kept, so no offset moves).
+// A merged ES or GS program run as one vertex or primitive an invocation (as the reference's
+// gs_patches, reterrydavis--revictory native.rs): the prologue's EXEC from s3's lane count
+// (`s_bfm_b64 exec, sN, 0`, `s_cselect_b64 exec, -1, exec`) goes, every lane runs; a GS's load of
+// its GS-VS ring offset from the driver's table (`s_load_dword sN, s[..], 0xb8`) reads 0; an ES's
+// jump to the GS half at its end (`s_barrier`, `s_setpc_b64`) goes, the program ends there.
+void merged_patches(HwStage stage, std::vector<uint32_t>& code) {
+  bool ring_load = false;
+  size_t count = 0;
+  for (size_t i = 0; i < code.size(); ++count) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return;
+    const std::string_view n = x.info->name;
+    const bool prologue = count < 12;
+    if (prologue && (n == "s_bfm_b64" || n == "s_bfm_b32" || n == "s_cselect_b64" || n == "s_cselect_b32") && x.field(Field::SDST) == kExecLo) {
+      for (uint32_t k = 0; k < x.dwords; ++k) code[i + k] = 0xBF800000u;
+    } else if (stage == HwStage::Es && (n == "s_barrier" || n == "s_setpc_b64")) {
+      for (uint32_t k = 0; k < x.dwords; ++k) code[i + k] = 0xBF800000u;
+    } else if (stage == HwStage::Gs && !ring_load && n == "s_load_dword" && x.field(Field::OFFSET) == 0xB8 && x.dwords == 2) {
+      code[i] = 0xBE800380u | (x.field(Field::SDATA) << 16);  // s_mov_b32 sN, 0
+      code[i + 1] = 0xBF800000u;
+      ring_load = true;
+    }
+    i += x.dwords;
+  }
+}
+
 void pops_unwait(std::vector<uint32_t>& code) {
   std::vector<size_t> starts;
   for (size_t i = 0; i < code.size();) {
@@ -9682,6 +9939,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   // A pixel program's exports in their 32-bit form (lift_ps.cpp).
   if (program.stage == HwStage::Ps && !PsLift::patch_exports(program, relaid, error)) return false;
   if (program.stage == HwStage::Ps && ((program.ps_rsrc2 >> 25) & 1) != 0) pops_unwait(relaid);
+  if (program.stage == HwStage::Es || program.stage == HwStage::Gs) merged_patches(program.stage, relaid);
   // Each dword's place in the original code (the program's descriptor loads are listed by it).
   std::vector<int64_t> origin(relaid.size());
   for (size_t q = 0; q < origin.size(); ++q) origin[q] = static_cast<int64_t>(q);

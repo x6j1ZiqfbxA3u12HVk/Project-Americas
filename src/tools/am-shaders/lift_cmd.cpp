@@ -143,7 +143,8 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       if (only && p.stage != *only) continue;
       if (!picked.empty() && std::find(picked.begin(), picked.end(), at) == picked.end()) continue;
       // A vertex program's interface: its signatures and the fetch shader's attribute map.
-      if ((p.stage == shader::HwStage::Vs || p.stage == shader::HwStage::Ms) && !shader::read_vs_io(view->bytes(), b.record(p), info.vs, error)) {
+      if ((p.stage == shader::HwStage::Vs || p.stage == shader::HwStage::Ms || p.stage == shader::HwStage::Es || p.stage == shader::HwStage::Gs) &&
+          !shader::read_vs_io(view->bytes(), b.record(p), info.vs, error)) {
         results.push_back({r.name, r.stage, "unreadable", error});
         continue;
       }
@@ -294,6 +295,8 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
   if (wanted == "ps") only = shader::HwStage::Ps;
   if (wanted == "vs") only = shader::HwStage::Vs;
   if (wanted == "ms") only = shader::HwStage::Ms;
+  if (wanted == "es") only = shader::HwStage::Es;
+  if (wanted == "gs") only = shader::HwStage::Gs;
   std::map<std::string, std::vector<int>> listed;  // container (lower case) -> programs (empty: all)
   std::vector<std::string> prefixes;
   if (wanted.starts_with("@")) {

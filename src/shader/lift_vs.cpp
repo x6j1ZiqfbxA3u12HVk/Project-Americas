@@ -205,7 +205,8 @@ bool vs_declare(dxil::Module& m, const LiftVsIo& io, VsLift& out, std::string& e
   return true;
 }
 
-bool vs_inputs(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, dxil::Value* v, std::string& error) {
+bool vs_inputs(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, dxil::Value* v, std::string& error, uint32_t vertex_id_vgpr,
+               uint32_t instance_id_vgpr) {
   // Each input register's components: the VGPR the fetch shader or the hardware puts them in.
   struct Slot {
     size_t element;
@@ -215,9 +216,9 @@ bool vs_inputs(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, dxil::Valu
   for (size_t k = 0; k < io.inputs.size(); ++k) {
     const LiftSig& s = io.inputs[k];
     if (s.system_value == 6) {
-      slots.push_back({k, 0, 0});  // SV_VertexID: v0
+      slots.push_back({k, 0, vertex_id_vgpr});  // SV_VertexID: v0 (a merged ES: v5)
     } else if (s.system_value == 8) {
-      slots.push_back({k, 0, 3});  // SV_InstanceID: v3
+      slots.push_back({k, 0, instance_id_vgpr});  // SV_InstanceID: v3 (a merged ES: v8)
     } else if (s.system_value) {
       error = "vertex input system value " + std::to_string(s.system_value);
       return false;

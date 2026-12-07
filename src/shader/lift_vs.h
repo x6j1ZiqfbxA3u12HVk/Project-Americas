@@ -73,7 +73,8 @@ struct VsLift {
 bool vs_declare(dxil::Module& m, const LiftVsIo& io, VsLift& out, std::string& error);
 // The inputs at the entry: the VGPRs the hardware and the fetch shader fill, as i32 values (a
 // float's bits), in `v` (VGPRs 0-255).
-bool vs_inputs(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, dxil::Value* v, std::string& error);
+bool vs_inputs(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, dxil::Value* v, std::string& error, uint32_t vertex_id_vgpr = 0,
+               uint32_t instance_id_vgpr = 3);
 // `exp` to target `tgt` (12-15 pos0-3, 32+ paramN) of the four registers' values `src` (i32;
 // kNone where a register was not written) where `en` enables them. `halves`, `halves_hi`: the
 // f16 a register's low / high half holds, where the lifter knows it (a 16-bit output's value).

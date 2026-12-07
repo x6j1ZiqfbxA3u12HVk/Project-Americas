@@ -137,6 +137,11 @@ bool read_blob(std::span<const uint8_t> blob, NativeBlob& out, std::string& erro
       prog.ms_user_sgprs = static_cast<uint32_t>((info >> 48) & 0xFF);
       prog.ms_topology = static_cast<uint32_t>((info >> 56) & 0xFF);
     }
+    if (s.stage == HwStage::Gs) {
+      const uint64_t e = record + kRecordSize;
+      read(p, e + 0x284, prog.gs_max_vertices);  // 0 when short
+      read(p, e + 0x28c, prog.gs_vertex_dwords);
+    }
     // Where the root signature's parameters arrive: record + 0x28 the table (payload-relative),
     // + 0x38 its count; 20-byte entries: u32 root type (0 constants, 1 a 64-bit address, 3 a
     // table, 4 a static sampler, 5 / 6 the resource / sampler heap), u32 table offset, u32 user
