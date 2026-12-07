@@ -1203,3 +1203,7 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   store's address `i + 2` before its value) identical; both against rules that hold elsewhere
   (texture coordinates y before x in general: 4 gained, 35 lost; 14fbdec2's value-first store).
   The source's choice again.
+* **Tried, not kept (12-07 evening): pure values stop at the first store after them** (eb16d6c4:
+  the game's three texture stores all after the mip arithmetic; ours interleaved, the arithmetic
+  for the last store moved past the first two). For every value: 5 gained, 23 lost (2e7cac7b: a
+  store's own address `i | 1` belongs right before it); for vector groups only: 1 lost, no gain.
