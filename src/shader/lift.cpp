@@ -3949,6 +3949,22 @@ struct Lifter {
         {"v_sqrt_f32", 24, 1}, {"v_rsq_f32", 25, 1},  {"v_fract_f32", 22, 1}, {"v_rndne_f32", 26, 1}, {"v_floor_f32", 27, 1},
         {"v_ceil_f32", 28, 1}, {"v_trunc_f32", 29, 1},
     };
+    // c - a * k (DXC: `fmul fast` + `fsub fast`): the back end fuses it into v_fma_f32 with the
+    // constant negated. As FMad it allocates registers differently (lab: 1 - y * 2 is identical,
+    // mad(y, -2, 1) is not).
+    if (name == "v_fma_f32" && x.encoding == rd::Encoding::Vop3 && !x.field(Field::ABS) && !x.field(Field::NEG) && !x.field(Field::OMOD) &&
+        !x.field(Field::CLAMP)) {
+      const uint32_t f0 = x.field(Field::SRC0), f1 = x.field(Field::SRC1);
+      const auto negative = [](uint32_t f) { return f == 241 || f == 243 || f == 245 || f == 247; };  // -0.5, -1, -2, -4
+      if (negative(f0) != negative(f1)) {
+        if (!vop_sources(x, a, 3)) return false;
+        const int kc = negative(f0) ? 0 : 1;
+        const uint32_t f = kc == 0 ? f0 : f1;
+        const float k = f == 241 ? 0.5f : f == 243 ? 1.0f : f == 245 ? 2.0f : 4.0f;
+        const Value prod = m.bin(dxil::Bin::Mul, f32(a[1 - kc]), m.f32c(k), dxil::kFastMath);
+        return write_v(x, m.bin(dxil::Bin::Sub, f32(a[2]), prod, dxil::kFastMath), true);
+      }
+    }
     for (const FCall& o : calls) {
       if (name == o.name) {
         if (!vop_sources(x, a, o.args)) return false;

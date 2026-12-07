@@ -116,6 +116,35 @@ code, 77 come out shorter), compile failed 1 (1ac97ab9: a handle that does not d
 the open dominance bug of docs/notes/decompile.md). The coordinator's 240 identical compute
 programs stay identical with these core changes.
 
+### The code differences (batch 2)
+
+The first difference by opcode sequence, registers left out (each program's listing up to the
+end; llvm-mc stalls on 54 programs' trailing bytes, so the scan disassembles with a time limit).
+The first differing instruction alone mostly shows register allocation, which is a symptom.
+Two causes fixed:
+
+- **`c - a * k`**: `v_fma_f32 a, -k, c` with a negative inline constant multiplier is DXC's
+  `fsub fast(c, fmul fast(a, k))` (HLSL `1 - y * 2`), not FMad: lab f1-f3 on 4b2bc3f9 (`mad(y, -2,
+  1)` differs, `1 - y * 2` is identical; the x lane's form does not matter). 130 programs
+  (the class `v_fma_f32 | v_cndmask`), 127 now identical.
+- **Output stores are not memory writes**: the layout pass held every read above the first
+  `storeOutput` (its attribute is None, so it counted as a write). DXC loads a cbuffer row at its
+  first use, in source order (lab e1-e4 on 16f436d3: rows 0 then 1; the stores' order and the
+  outputs' member order do not change the code).
+
+Round trip after both (2,052 lifted): **identical 779** (from 431), different 1,272, compile failed 1.
+Two programs were lost (77702371, a3f3181e): with the old barrier their cbuffer rows were loaded
+above the first output store in reverse order (3, 2, 1, 0), which matched; DXC's true place is
+the source's, which neither rule knows. Compute (the 240) and the pixel sample (63) stay identical.
+
+Open classes (count, first opcode pair game | ours): `s_mov_b32 | s_load_dwordx4` 230,
+`s_or_b32 | s_load_dwordx4` 155, `s_cmp_gt_i32 | s_cmp_lt_i32` 129 (branch polarity: the
+coordinator's branch() work), `s_or_b32 | s_mov_b32` 98, registers only 84, `s_mov_b32 |
+s_mov_b64` 66, `s_waitcnt | exp` 66, `s_load_dwordx4 | s_mov_b32` 60, `v_mov_b32 | s_waitcnt` 54.
+236 differing programs start with a lane-0 preamble (`if (SV_VertexID == 0)` stores cbuffer row
+0's y, z, w at index x of a RWStructuredBuffer); its lift alone round-trips identically (lab p1),
+so their differences are later in the program.
+
 The references (ranking lobomfz--victory-xmem, reterrydavis--revictory, vesper-main) translate,
 not round-trip: lobomfz--victory-xmem `crates\victory-shader\src\io.rs` (header) has the hardware
 VS's inputs as vertex id v0, primitive id v2, instance id v3, and attribute channel k in its VGPR

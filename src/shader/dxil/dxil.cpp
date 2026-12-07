@@ -1946,13 +1946,16 @@ void Module::sink_to_uses() {
       case Op::AtomicRmw:
       case Op::CmpXchg: return true;
       case Op::Call: {
+        // A stage's output is not memory: a read may come after it (DXC loads a cbuffer row at
+        // its first use, after outputs stored before it: 16f436d3).
+        if (callee(in).name.starts_with("dx.op.storeOutput.")) return false;
         const Attr a = callee(in).attr;
         return a != Attr::ReadNone && a != Attr::ReadOnly;
       }
       default: return false;
     }
   };
-  const auto is_read = [&](const Inst& in) { return in.op == Op::Call && callee(in).attr == Attr::ReadOnly; };
+  const auto is_read =[&](const Inst& in) { return in.op == Op::Call && callee(in).attr == Attr::ReadOnly; };
   const auto is_annotation = [&](const Inst& in) { return in.op == Op::Call && callee(in).name == "dx.op.annotateHandle"; };
   // The annotateHandle a resource read takes its handle from (kNone if none): ops[2].
   const auto annotation_of = [&](const Inst& in) -> uint32_t {
