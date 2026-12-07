@@ -865,3 +865,30 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   same amount, the first pass with its zero term folded away).
 * Where the layout rules are unsure (a `fadd` that was `precise`, operand order of intrinsics),
   a program can be lifted in a few layouts and the round trip picks the identical one.
+
+## Findings 2026-12-07 (class tables of the full runs; not yet in the lifter)
+
+* **Packed halves are Xbox intrinsics in DXC's DXIL** (lab8 `h4.hlsl`, `h5.hlsl`, GDK dxc with
+  `-enable-16bit-types`): the front end packs `float16_t` vector arithmetic itself into calls on
+  `{half, half}` pairs, all `readnone`: `xbox.V_PK_ADD_F16` (219), `V_PK_MUL_F16` (220),
+  `V_PK_MIN_F16` (223), `V_PK_MAX_F16` (224), `xbox.PackedFSub16` (333, also negation:
+  `PackedFSub16({-0, -0}, r)`), `PackedFDiv16` (346); `mad` is a packed multiply then a packed
+  add. Pairs are built with `insertvalue` (x, y | z, w) and read with `extractvalue`; a packed
+  result feeds the next packed call as the pair. 3823becb (`half4 a - b`, two `v_pk_add_f16`
+  with neg) comes out in the game's order only that way (`fsub` per half, our form, gives the
+  pairs swapped). 33 compute programs have packed f16 ops (none in vertex or pixel). Needs
+  `insertvalue` in our IR (`Op::Extract`'s special cases: ops after the first are numbers).
+* **`s_setreg_imm32_b32 hwreg(HW_REG_SHADER_FLAT_SCRATCH_LO/HI)`** at a pixel program's start
+  (the GDK's dump names them so; 0 and 0x400) heads the largest pixel classes (about 3,000
+  programs) but is a symptom: it appears in large programs (median 1,500 to 6,500 DXIL
+  instructions) and on our side almost never in the same programs as on the game's (148 both,
+  1,284 ours only, 1,769 the game's only); no scratch is used, flat input reads match exactly.
+  Fix the programs' other differences; do not chase it.
+* **Interpolation order** (pixel, `v_interp_p1 attr1.x | attr1.y` 273, `attr1.x | attr0.y` 294):
+  0f878d16 loads row 2 `x, y` first in our DXIL (decompile-ps.md's rule) yet the back end
+  interpolates `y` first, the game `x`. Open: the attribute-to-row mapping and a lab with a
+  partner VS.
+* **Large compute families**: `v_lshrrev_b32 | v_and_b32` (232) is mostly one family of 13,000 to
+  16,000 instruction programs (377a9028, 00599c3a, 83e3bc9b): `p >> 16`, `p & 0xffff` of a loaded
+  value inside a branch, merged by phis whose order differs (DXC's mem2reg puts each phi at the
+  block's front: a block's phis in reverse declaration order, lab8 `phiA`..`phiD`).

@@ -9,7 +9,8 @@
 #   kind   registers (same instructions, other registers: allocation), operands (same opcodes in
 #          the same order, other operands: operand order, constants, modifiers), order (the same
 #          opcodes in another order: scheduling, placement), instructions (other opcodes)
-#   first  the first instruction that differs, `game's | ours` (opcodes; operands for `operands`)
+#   first  the first instruction that differs other than in register numbers, `game's | ours`
+#          (opcodes with their encoding; the operands where the opcodes are the same)
 #   fewer  the opcodes the round trip has fewer of than the game, the largest gaps first
 #   more   the opcodes it has more of
 # Writes classes.tsv (one line a program) and classes\<class>.txt name lists beside roundtrip.tsv:
@@ -94,8 +95,14 @@ def one(job):
             return name, len(a), len(b), "registers", "", fewer, more
         k = next(i for i in range(len(sa)) if sa[i] != sb[i])
         return name, len(a), len(b), "operands", f"{sa[k]} | {sb[k]}", fewer, more
-    k = next((i for i in range(min(len(oa), len(ob))) if oa[i] != ob[i]), min(len(oa), len(ob)))
-    first = f"{oa[k] if k < len(oa) else '(end)'} | {ob[k] if k < len(ob) else '(end)'}"
+    # The first instruction that differs other than in register numbers: its opcode with the
+    # encoding (`v_cmp_eq_u32_e32` against `_e64`: a result kept in VCC or not), or with the same
+    # opcode its operands (14d14b74, classed by opcodes alone under a later difference).
+    sa, sb = [shape(t) for t in a], [shape(t) for t in b]
+    k = next((i for i in range(min(len(sa), len(sb))) if sa[i] != sb[i]), min(len(sa), len(sb)))
+    x, y = (a[k] if k < len(a) else ""), (b[k] if k < len(b) else "")
+    fx, fy = (x.split()[0] if x else "(end)"), (y.split()[0] if y else "(end)")
+    first = f"{fx} | {fy}" if fx != fy else f"{shape(x)} | {shape(y)}"
     return name, len(a), len(b), "order" if ca == cb else "instructions", first, fewer, more
 
 
