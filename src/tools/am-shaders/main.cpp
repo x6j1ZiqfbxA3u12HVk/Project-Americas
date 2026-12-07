@@ -13,7 +13,7 @@
 //   am-shaders disasm <hash prefix> [--out <dir>] [--raw <dir>]
 //       A listing of one container's console programs; --raw also writes their code bytes.
 //   am-shaders uses <instruction name prefix>: the markers of the programs that use it
-//   am-shaders lift <hash prefix | cs> [--out <dir>] [--raw <dir>]
+//   am-shaders lift <hash prefix | cs | vs> [--out <dir>] [--raw <dir>]
 //       The decompile: programs lifted back to DXIL (shader/lift.h), with their root signatures
 //       and the game's code, in <cache>\shaders\lift for the round trip (scripts\roundtrip.py).
 //   am-shaders translate <hash prefix> [--out <dir>] [--raw <hlsl dir>]
@@ -69,7 +69,7 @@ int usage() {
                "       am-shaders disasm <hash prefix> [--out <dir>] [--raw <dir>]\n"
                "       am-shaders uses <instruction name prefix> [--out <dir>]\n"
                "       am-shaders intent <used.txt> [--out <dir>]\n"
-               "       am-shaders lift <hash prefix | cs> [--out <dir>] [--raw <lift dir>]\n"
+               "       am-shaders lift <hash prefix | cs | vs> [--out <dir>] [--raw <lift dir>]\n"
                "       am-shaders translate <hash prefix> [--out <dir>] [--raw <hlsl dir>]\n"
                "       am-shaders tsurvey [<programs to compile>] [--out <dir>] [--raw <hlsl dir>]\n"
                "       am-shaders ours-survey [<one container in N>] [--out <dir>]\n"

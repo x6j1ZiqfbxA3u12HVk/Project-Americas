@@ -213,6 +213,8 @@ struct Lifter {
   // read-only calls are merged where one dominates).
   std::map<uint32_t, std::pair<Value, dxil::Block>> dims_calls;
 
+  VsLift vs;  // a vertex program's signatures (lift_vs.cpp)
+
   LoopHints* hints = nullptr;
   const std::vector<int64_t>* origin = nullptr;  // each dword's place in the code before the relayouts
   bool retry = false;  // run() failed on a loop header's guess: hints learned more, lift again
@@ -1459,13 +1461,18 @@ struct Lifter {
   // a typed resource's elements f32 x 4 (not in the code).
   Value use_heap(size_t k, dxil::ResourceKind kind) {
     HeapDesc& d = heap[k];
-    if (d.kind != static_cast<uint32_t>(kind)) {
+    // One heap index used as two kinds (`Buffer<float> a = ResourceDescriptorHeap[i]` on one
+    // path, `ByteAddressBuffer b = ResourceDescriptorHeap[i]` on another; the back end loads the
+    // descriptor once): a handle of this use's kind, not shared. Samplers and resources never
+    // mix (the heaps differ).
+    const bool other = d.kind != static_cast<uint32_t>(kind);
+    if (other && (d.kind == static_cast<uint32_t>(dxil::ResourceKind::Sampler) || kind == dxil::ResourceKind::Sampler)) {
       fail("a heap descriptor of kind " + std::to_string(d.kind) + " where the code accesses kind " + std::to_string(static_cast<int>(kind)));
       return kNone;
     }
     const bool raw = kind == dxil::ResourceKind::RawBuffer;
-    if (!raw && d.shared != kNone && dominates(d.shared_at, m.current())) return d.shared;
-    uint32_t p0 = d.kind, p1 = 0;
+    if (!raw && !other && d.shared != kNone && dominates(d.shared_at, m.current())) return d.shared;
+    uint32_t p0 = static_cast<uint32_t>(kind), p1 = 0;
     if (d.cls == 3) p0 |= 0x1000;  // UAV
     if (kind == dxil::ResourceKind::StructuredBuffer || kind == dxil::ResourceKind::CBuffer) {
       fail("a structured or constant buffer from the heap (its size is not in the code; not lifted yet)");
@@ -1474,7 +1481,7 @@ struct Lifter {
     if (!raw && kind != dxil::ResourceKind::Sampler) p1 = 9 | (4u << 8);
     // A per-lane index (NonUniformResourceIndex: the back end's waterfall loop).
     const Value h = m.heap_handle(d.index, d.cls == 1, !uniform(d.index), p0, p1);
-    if (!raw) {
+    if (!raw && !other) {
       d.shared = h;
       d.shared_at = m.current();
     }
@@ -1544,9 +1551,14 @@ struct Lifter {
   // ---- the program's start ----
 
   bool start() {
-    if (p.stage != HwStage::Cs) return fail(std::string("stage ") + hw_stage_name(p.stage) + " (compute only so far)");
+    if (p.stage != HwStage::Cs && p.stage != HwStage::Vs) return fail(std::string("stage ") + hw_stage_name(p.stage) + " (compute and vertex only so far)");
     wave64 = !p.wave32;
-    m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
+    if (p.stage == HwStage::Vs) {
+      m.set_graphics(dxil::Stage::Vertex);
+      if (!vs_declare(m, info.vs, vs, error)) return false;
+    } else {
+      m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
+    }
     // The console compiler takes wave32 from the front end's options, not WaveSize: the
     // GDK's `-D__XBOX_ENABLE_WAVE32=1` (gpu-overview.md, "Xbox shader compiler directive") is
     // `!xbox.compiler.options = !{!{!"__XBOX_ENABLE_WAVE32", !"1"}}` in the DXIL, read under the
@@ -1582,6 +1594,8 @@ struct Lifter {
           return fail("root type " + std::to_string(r.root));
       }
     }
+    // A vertex program's inputs: system values and the fetch shader's attributes in VGPRs.
+    if (p.stage == HwStage::Vs) return vs_inputs(m, info.vs, vs, v.data(), error);
     // COMPUTE_PGM_RSRC2: the user SGPRs, then the group ids enabled (x, y, z), then the group
     // info; the thread ids in v0 (x), v1 (y), v2 (z) as TIDIG_COMP_CNT enables them.
     const uint32_t rsrc2 = p.cs_rsrc2;
@@ -2338,6 +2352,24 @@ struct Lifter {
   // Copies keep what a register holds (a table's address, a descriptor's words, a mask).
   bool copyable(uint32_t src) const { return src < kVcc || is_mask(src) || (src < s.size() && s[src].kind == SKind::MaskHi); }
 
+  // A vertex program's exports (lift_vs.cpp); every running lane exports.
+  bool export_(const rd::Instruction& x) {
+    if (p.stage != HwStage::Vs) return fail(std::string("exp in stage ") + hw_stage_name(p.stage));
+    if (!exec_true()) return fail("exp under a partial EXEC");
+    const Field f[4] = {Field::VSRC0, Field::VSRC1, Field::VSRC2, Field::VSRC3};
+    Value src[4];
+    for (int k = 0; k < 4; ++k) src[k] = v[x.field(f[k])];
+    return vs_export(m, info.vs, vs, x.field(Field::TGT), x.field(Field::EN), x.field(Field::COMPR) != 0, src, halves, halves_hi, error);
+  }
+
+  // A vertex program's call of the fetch shader (its address and return in s[4:5]): the
+  // attributes are in their VGPRs from the start (vs_inputs).
+  bool fetch_call(const rd::Instruction& x) {
+    if (p.stage != HwStage::Vs || x.field(Field::SDST) != 4 || x.field(Field::SSRC0) != 4 || info.vs.attrs.empty()) return false;
+    s[4] = s[5] = S{};
+    return true;
+  }
+
   bool sop1(const rd::Instruction& x, std::string_view name) {
     const uint32_t dst = x.field(Field::SDST), src = x.field(Field::SSRC0);
     if (name == "s_getpc_b64") {
@@ -2891,7 +2923,9 @@ struct Lifter {
     std::vector<Value> words;
     infer(index, dxil::ResourceKind::RawBuffer, false);
     const uint8_t kind = cls_of(index);
-    const uint32_t res_kind = kind_of(index);
+    // From the heap, s_buffer_load is a ByteAddressBuffer's read, whatever else the same index
+    // is used as (use_heap).
+    const uint32_t res_kind = is_heap(index) && kind == 0 ? static_cast<uint32_t>(dxil::ResourceKind::RawBuffer) : kind_of(index);
     if (res_kind == 0) return false;
     if (kind == 2) {
       // A CBV: rows of 16 bytes. A register offset is a row (x << 4 or more, read back as the
@@ -3010,6 +3044,35 @@ struct Lifter {
     const Value bits = hi ? shift(dxil::Bin::LShr, a, m.u32(16)) : a;
     return m.cast(dxil::Cast::FpTrunc, m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {bits}), m.f16());
   }
+  // A half into register `dst`'s high half, its low half kept (SDWA WORD_1, op_sel, mixhi).
+  bool half_into_hi(uint32_t dst, Value r, std::string_view name) {
+    const Value old = v[dst];
+    if (old == kNone) return fail(std::string(name) + " into the high half of an unwritten register");
+    if (const auto it = halves.find(old); it != halves.end()) {
+      v[dst] = half_pair(it->second, r, last_uniform && uniform(old));
+      return true;
+    }
+    const Value hb = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, r, m.f32())});
+    const Value bits = m.or_(m.and_(old, m.u32(0xFFFFu)), shift(dxil::Bin::Shl, hb, m.u32(16)));
+    halves_hi[bits] = r;
+    v[dst] = mark(bits, last_uniform && uniform(old));
+    return true;
+  }
+  // A half into register `dst`'s low half, its high half kept where `keep` (else zero).
+  void half_into_lo(uint32_t dst, Value r, bool keep) {
+    const Value old = v[dst];
+    uint32_t c = 0;
+    if (!keep || old == kNone || below_65536(old) || (constant(old, c) && c <= 0xFFFFu)) {
+      v[dst] = half_reg(r, last_uniform);
+    } else if (const auto it = halves_hi.find(old); it != halves_hi.end()) {
+      v[dst] = half_pair(r, it->second, last_uniform);
+    } else {
+      const Value lo = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, r, m.f32())});
+      const Value bits = m.or_(m.and_(old, m.u32(0xFFFF0000u)), lo);
+      halves[bits] = r;
+      v[dst] = mark(bits, last_uniform);
+    }
+  }
   Value half_reg(Value h, bool is_uniform) {
     const Value r = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, h, m.f32())});
     halves[r] = h;
@@ -3046,7 +3109,8 @@ struct Lifter {
 
   // v_fma_mix_f32: each source an f32 or an f16 (op_sel_hi), its low or high half (op_sel), neg
   // (neg_lo) and abs (neg_hi); fma(s0, s1, s2) in f32: an fmul where s2 is +0, else FMad (as
-  // v_fma_f32). v_fma_mixlo_f16: the same truncated to a half (fptrunc), into the low half.
+  // v_fma_f32). v_fma_mixlo_f16: the same truncated to a half (fptrunc), into the low half; mixhi into the high
+  // half, the low half kept.
   bool vop3p(const rd::Instruction& x, std::string_view name) {
     if (name == "v_pk_add_f16" || name == "v_pk_mul_f16" || name == "v_pk_fma_f16" || name == "v_pk_max_f16" || name == "v_pk_min_f16") {
       // min16float2 arithmetic: each half of the result from the sources' halves op_sel
@@ -3086,11 +3150,11 @@ struct Lifter {
       v[x.field(Field::VDST)] = half_pair(out[0], out[1], last_uniform);
       return true;
     }
-    const bool mixlo = name == "v_fma_mixlo_f16";
-    if (name != "v_fma_mix_f32" && !mixlo) return fail(std::string(name) + " (VOP3P)");
+    const bool mixlo = name == "v_fma_mixlo_f16", mixhi = name == "v_fma_mixhi_f16";
+    if (name != "v_fma_mix_f32" && !mixlo && !mixhi) return fail(std::string(name) + " (VOP3P)");
     const uint32_t sel = x.field(Field::OP_SEL), sel_hi = x.field(Field::OP_SEL_HI) | (x.field(Field::OP_SEL_HI_2) << 2);
     const uint32_t neg = x.field(Field::NEG), abs = x.field(Field::NEG_HI);
-    if (mixlo && (sel & 4)) return fail(std::string(name) + " with op_sel on the result");
+    if ((mixlo || mixhi) && (sel & 4)) return fail(std::string(name) + " with op_sel on the result");
     const Field f[] = {Field::SRC0, Field::SRC1, Field::SRC2};
     Value s3[3];
     last_uniform = true;
@@ -3112,6 +3176,7 @@ struct Lifter {
       v[x.field(Field::VDST)] = half_reg(m.cast(dxil::Cast::FpTrunc, r, m.f16()), last_uniform);
       return true;
     }
+    if (mixhi) return half_into_hi(x.field(Field::VDST), m.cast(dxil::Cast::FpTrunc, r, m.f16()), name);
     v[x.field(Field::VDST)] = mark(i32(r), last_uniform);
     return true;
   }
@@ -3354,31 +3419,8 @@ struct Lifter {
                     : name == "v_max_f16"    ? binary(35, h[0], h[1])
                                              : binary(36, h[0], h[1]);
     const uint32_t dst = x.field(Field::VDST);
-    const Value old = v[dst];
-    uint32_t c = 0;
-    if (into_hi) {
-      // The result the high half, the low half kept.
-      if (old == kNone) return fail(std::string(name) + " into the high half of an unwritten register");
-      if (const auto it = halves.find(old); it != halves.end()) {
-        v[dst] = half_pair(it->second, r, last_uniform && uniform(old));
-        return true;
-      }
-      const Value hb = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, r, m.f32())});
-      const Value bits = m.or_(m.and_(old, m.u32(0xFFFFu)), shift(dxil::Bin::Shl, hb, m.u32(16)));
-      halves_hi[bits] = r;
-      v[dst] = mark(bits, last_uniform && uniform(old));
-      return true;
-    }
-    if (!keep || old == kNone || below_65536(old) || (constant(old, c) && c <= 0xFFFFu)) {
-      v[dst] = half_reg(r, last_uniform);
-    } else if (const auto it = halves_hi.find(old); it != halves_hi.end()) {
-      v[dst] = half_pair(r, it->second, last_uniform);
-    } else {
-      const Value lo = m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {m.cast(dxil::Cast::FpExt, r, m.f32())});
-      const Value bits = m.or_(m.and_(old, m.u32(0xFFFF0000u)), lo);
-      halves[bits] = r;
-      v[dst] = mark(bits, last_uniform);
-    }
+    if (into_hi) return half_into_hi(dst, r, name);
+    half_into_lo(dst, r, keep);
     return true;
   }
 
@@ -3420,7 +3462,12 @@ struct Lifter {
         if (o.op == dxil::Bin::Add) return write_v(x, add(a[0], a[1]), false);
         uint32_t c = 0;
         if (o.op == dxil::Bin::And && constant(a[0], c) && c == 0xFFFFu && f16_bits(a[1])) return write_v(x, a[1], false);
-        return write_v(x, o.swap ? m.bin(o.op, a[1], a[0]) : m.bin(o.op, a[0], a[1]), false);
+        if (!write_v(x, o.swap ? m.bin(o.op, a[1], a[0]) : m.bin(o.op, a[0], a[1]), false)) return false;
+        // A register's low half alone (a half two to a register, e.g. a 16-bit sample's): the half.
+        if (o.op == dxil::Bin::And && c == 0xFFFFu && x.form == rd::Form::Plain) {
+          if (const auto it = halves.find(a[1]); it != halves.end()) halves[v[x.field(Field::VDST)]] = it->second;
+        }
+        return true;
       }
     }
     // An element of a static const table: the table's address (the code's) plus the byte offset,
@@ -3500,7 +3547,13 @@ struct Lifter {
     if (name == "v_lshlrev_b32" || name == "v_lshrrev_b32" || name == "v_ashrrev_i32") {
       if (!vop_sources(x, a, 2)) return false;
       const dxil::Bin op = name == "v_lshlrev_b32" ? dxil::Bin::Shl : name == "v_lshrrev_b32" ? dxil::Bin::LShr : dxil::Bin::AShr;
-      return write_v(x, shift(op, a[1], a[0]), false);
+      if (!write_v(x, shift(op, a[1], a[0]), false)) return false;
+      // A register's high half moved down: the half it held.
+      uint32_t c = 0;
+      if (op == dxil::Bin::LShr && constant(a[0], c) && c == 16 && x.form == rd::Form::Plain) {
+        if (const auto it = halves_hi.find(a[1]); it != halves_hi.end()) halves[v[x.field(Field::VDST)]] = it->second;
+      }
+      return true;
     }
     if (name == "v_mov_b32") {
       if (!vop_sources(x, a, 1)) return false;
@@ -3809,6 +3862,14 @@ struct Lifter {
       }
       // Or a min16float made of it (fptrunc): the half beside the register (halves).
       const Value f = fmod(x, 0, f32(a[0]));
+      if (x.form == rd::Form::Sdwa && x.field(Field::DST_UNUSED) == 2 && (x.field(Field::DST_SEL) == 4 || x.field(Field::DST_SEL) == 5)) {
+        // SDWA into one half, the other kept (UNUSED_PRESERVE): a min16float into that half.
+        if (x.field(Field::OMOD) || x.field(Field::CLAMP)) return fail(std::string(name) + " in SDWA form with modifiers");
+        const Value h = m.cast(dxil::Cast::FpTrunc, f, m.f16());
+        if (x.field(Field::DST_SEL) == 5) return half_into_hi(x.field(Field::VDST), h, name);
+        half_into_lo(x.field(Field::VDST), h, true);
+        return true;
+      }
       if (!write_v(x, m.dx_call(130, "legacyF32ToF16", kNone, m.i32(), {m.f32()}, dxil::Attr::ReadNone, {f}), false)) return false;
       halves[v[x.field(Field::VDST)]] = m.cast(dxil::Cast::FpTrunc, f, m.f16());
       return true;
@@ -4499,7 +4560,10 @@ struct Lifter {
     // Raw (ByteAddressBuffer: a byte address) or structured (StructuredBuffer: an element and
     // a byte in it): dwords.
     const bool structured = idxen;
-    const uint32_t kind = kind_of(index);
+    // A heap descriptor's kind is this access's (an index used as two kinds: use_heap).
+    const uint32_t kind = is_heap(index) && heap[index - p.used.size()].kind != static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)
+                              ? static_cast<uint32_t>(structured ? dxil::ResourceKind::StructuredBuffer : dxil::ResourceKind::RawBuffer)
+                              : kind_of(index);
     if (kind == 0) return false;
     if (!structured && kind == static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
       // A structured buffer at a byte offset the code made (element_of): its element and the
@@ -4624,7 +4688,7 @@ struct Lifter {
     uint32_t index = 0;
     if (!descriptor(x.field(Field::SRSRC) * 4, 4, index)) return false;
     infer(index, dxil::ResourceKind::RawBuffer, false);
-    if (kind_of(index) != static_cast<uint32_t>(dxil::ResourceKind::RawBuffer)) return fail(nm + " not on a ByteAddressBuffer");
+    if (!is_heap(index) && kind_of(index) != static_cast<uint32_t>(dxil::ResourceKind::RawBuffer)) return fail(nm + " not on a ByteAddressBuffer");
     Value so;
     if (!source(x.field(Field::SOFFSET), x, so)) return false;
     uint32_t c = 1;
@@ -4766,7 +4830,7 @@ struct Lifter {
     const std::string nm(name);
     if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128)) return fail(nm + " (tfe, lwe or r128)");
     const bool a16 = x.field(Field::A16) != 0;
-    if (x.field(Field::D16)) return fail(nm + " with 16-bit data (not lifted yet)");
+    const bool d16 = x.field(Field::D16) != 0;
     if (a16 && name != "image_load" && name != "image_load_mip" && name != "image_store") return fail(nm + " with 16-bit addresses (not lifted yet)");
     if (name.starts_with("image_atomic_")) return image_atomic(x, name);
     enum class K { Load, LoadMip, Store, Sample, SampleLz, SampleL, GatherLz, GatherL, SampleCLz } k;
@@ -4780,6 +4844,8 @@ struct Lifter {
     else if (name == "image_gather4_l" || name == "image_gather4_l_o") k = K::GatherL;  // XB_GatherLevel
     else if (name == "image_sample_c_lz" || name == "image_sample_c_lz_o") k = K::SampleCLz;  // SampleCmpLevelZero: the compare value first
     else return fail(nm + " (MIMG)");
+    // d16: a Texture<half4>'s sample (DXIL's f16 overload), two components to a register.
+    if (d16 && k != K::Sample && k != K::SampleLz && k != K::SampleL) return fail(nm + " with 16-bit data (not lifted yet)");
     const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
     // dim: 1D, 2D, 3D, cube, 1D array, 2D array, 2D MSAA, 2D MSAA array.
     static const uint32_t kCoords[] = {1, 2, 3, 3, 2, 3, 3, 4};
@@ -4947,14 +5013,29 @@ struct Lifter {
                            {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
                            {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), f32(compare)});
       }
-      if (k == K::Sample) {
+      if (k == K::Sample && !d16) {
         result = m.dx_call(60, "sample", f32t, rr, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t},
                            dxil::Attr::ReadOnly, {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), uf});
       }
       const Value l = k == K::SampleLz ? m.f32c(0.0f) : lod != kNone ? f32(lod) : kNone;
-      if (k != K::SampleCLz && k != K::Sample) result = m.dx_call(62, "sampleLevel", f32t, rr,
+      const dxil::Type over = d16 ? m.f16() : f32t;
+      const dxil::Type ret = d16 ? m.named_struct("dx.types.ResRet.f16", {over, over, over, over, ti}) : rr;
+      if (k == K::Sample && d16) {
+        result = m.dx_call(60, "sample", over, ret, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t},
+                           dxil::Attr::ReadOnly, {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), uf});
+      }
+      if (k != K::SampleCLz && k != K::Sample) result = m.dx_call(62, "sampleLevel", over, ret,
                          {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
                          {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), l});
+    }
+    if (d16) {
+      // The halves dmask selects, two to a register (the first low).
+      std::vector<Value> hs;
+      for (uint32_t j = 0; j < 4; ++j) {
+        if (dmask >> j & 1) hs.push_back(m.extract(result, j));
+      }
+      for (size_t j = 0; j < hs.size(); j += 2) v[vd + j / 2] = half_pair(hs[j], j + 1 < hs.size() ? hs[j + 1] : kNone, all_uniform);
+      return true;
     }
     // The result registers hold the components dmask selects, in order.
     uint32_t n = 0;
@@ -5294,6 +5375,7 @@ struct Lifter {
       case rd::Encoding::Vop3p: ok = vop3p(x, name); break;
       case rd::Encoding::Ds: ok = ds(x, name); break;
       case rd::Encoding::FlatGlobal: ok = global(x, name); break;
+      case rd::Encoding::Exp: ok = export_(x); break;
       default: ok = fail(std::string(name) + " (" + rd::encoding_name(x.encoding) + ")"); break;
     }
     return ok;
@@ -5750,6 +5832,7 @@ struct Lifter {
         }
         continue;
       }
+      if (name == "s_swappc_b64" && fetch_call(x)) continue;
       if (x.info->flags & rd::kBranch) {
         if (!branch(x, name, i)) return fail("dword " + std::to_string(here) + ": " + error);
         continue;
@@ -5889,6 +5972,8 @@ bool read_psv0(std::span<const uint8_t> d, LiftInfo& out, std::string& error) {
 
 bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error) {
   out = {};
+  // A VS may have an input layout (the flag does not change its code: lab, decompile-vs.md).
+  out.input_layout = program.stage == HwStage::Vs;
   // D3D12's range types from the console's classes (0 SRV, 1 sampler, 2 CBV, 3 UAV).
   static const uint8_t range_type[] = {0, 3, 2, 1};
   uint32_t slots = 0, spare_space = 1000;
@@ -5970,6 +6055,7 @@ std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs) {
   uint32_t flags = 0;
   if (rs.resource_heap) flags |= 0x400;  // D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
   if (rs.sampler_heap) flags |= 0x800;   // D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+  if (rs.input_layout) flags |= 0x1;     // D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
   put32(p, flags);
   const size_t headers = p.size();
   for (uint32_t k = 0; k < n; ++k) {

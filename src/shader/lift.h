@@ -29,6 +29,7 @@
 
 #include "shader/console_program.h"
 #include "shader/dxil/dxil.h"
+#include "shader/lift_vs.h"
 
 namespace am::shader {
 
@@ -44,6 +45,7 @@ struct LiftInfo {
   std::vector<LiftResource> resources;
   uint32_t threads[3] = {0, 0, 0};
   std::string entry;
+  LiftVsIo vs;  // a vertex program's interface (lift_vs.h; read_vs_io)
 };
 bool read_psv0(std::span<const uint8_t> psv0, LiftInfo& out, std::string& error);
 
@@ -73,6 +75,7 @@ struct LiftRootSignature {
   std::vector<LiftParameter> parameters;
   std::vector<LiftSampler> static_samplers;
   bool resource_heap = false, sampler_heap = false;  // directly indexed heaps
+  bool input_layout = false;  // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT (a VS)
 };
 bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error);
 // As D3D12 serializes it: a DXBC container with one RTS0 part (version 1.1), for

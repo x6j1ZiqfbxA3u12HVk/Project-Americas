@@ -9,6 +9,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -37,7 +38,8 @@ void write_file(const fs::path& path, std::span<const uint8_t> bytes) {
 // One container's programs: lifted, assembled and validated; the DXIL, its root signature and
 // the game's program written to `out_dir` as <name>.dxil, <name>.rs, <name>.game.bin (the
 // last for refused programs too).
-void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only, std::vector<Result>& results) {
+// `only`: lift only programs of that stage (cs, vs), or all.
+void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shader::HwStage> only, std::vector<Result>& results) {
   const std::string stem = narrow(file.stem().wstring());
   std::string error;
   auto view = FileView::open(file, error);
@@ -58,7 +60,12 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
   for (const shader::NativeBlob& b : console->blobs) {
     for (const shader::NativeProgram& p : b.programs) {
       Result r{stem + "_" + std::to_string(index++), shader::hw_stage_name(p.stage)};
-      if (compute_only && p.stage != shader::HwStage::Cs) continue;
+      if (only && p.stage != *only) continue;
+      // A vertex program's interface: its signatures and the fetch shader's attribute map.
+      if (p.stage == shader::HwStage::Vs && !shader::read_vs_io(view->bytes(), b.record(p), info.vs, error)) {
+        results.push_back({r.name, r.stage, "unreadable", error});
+        continue;
+      }
       const auto bytes = b.code(p);
       const std::span<const uint32_t> code(reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / 4);
       // The PC form, validated; then the console form (Xbox intrinsics, for the round trip) with
@@ -96,9 +103,13 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
         }
         if (flags) con.set_flags(flags);
         host::CompileResult cf = host::assemble_dxil(shader::dxil::write_bitcode(con), false);
-        // The front end's options the console compiler needs (its wave size).
-        if (cf.ok && p.wave32) {
-          auto with = shader::with_console_options(cf.dxil, {{shader::kOptionWave32, "1"}}, error);
+        // The front end's options the console compiler needs (its wave size; a vertex program's
+        // signature packing).
+        std::vector<shader::ConsoleOption> options;
+        if (p.wave32) options.push_back({shader::kOptionWave32, "1"});
+        if (p.stage == shader::HwStage::Vs && info.vs.packed()) options.push_back({shader::kOptionSignaturePacking, "1"});
+        if (cf.ok && !options.empty()) {
+          auto with = shader::with_console_options(cf.dxil, options, error);
           if (with) cf.dxil = std::move(*with);
           else cf = {false, {}, "console options: " + error};
         }
@@ -139,11 +150,14 @@ std::string reason(const std::string& message) {
 
 int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& out_dir) {
   std::vector<fs::path> files;
-  const bool every_compute = wanted == "cs";
+  // `cs` / `vs`: every program of that stage; else containers whose name starts with `wanted`.
+  std::optional<shader::HwStage> only;
+  if (wanted == "cs") only = shader::HwStage::Cs;
+  if (wanted == "vs") only = shader::HwStage::Vs;
   std::error_code ec;
   for (const auto& e : fs::directory_iterator(pack_dir, ec)) {
     if (e.path().extension() != L".dxbc") continue;
-    if (every_compute || istarts_with_ascii(narrow(e.path().filename().wstring()), wanted)) files.push_back(e.path());
+    if (only || istarts_with_ascii(narrow(e.path().filename().wstring()), wanted)) files.push_back(e.path());
   }
   std::sort(files.begin(), files.end());
   if (files.empty()) {
@@ -160,7 +174,7 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
     workers.emplace_back([&] {
       for (size_t i; (i = next++) < files.size();) {
         std::vector<Result> mine;
-        lift_file(files[i], out_dir, every_compute, mine);
+        lift_file(files[i], out_dir, only, mine);
         const std::lock_guard<std::mutex> g(lock);
         results.insert(results.end(), mine.begin(), mine.end());
       }

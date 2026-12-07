@@ -59,6 +59,63 @@ stream output. `roundtrip.py --stage vs` uses no PS.
 (no inputs: vertex pulling from SV_VertexID / SV_InstanceID and buffers); no stream output, no
 global table, no primitive id; `exp pos0` in all, `pos1` too in 31; branches in 1,160.
 
+## The lift (`am-shaders lift vs`)
+
+`am-shaders lift vs --raw "C:\Project Americas\cache\shaders\lift-vs"` lifts the legacy VS
+programs (src/shader/lift_vs.cpp: the stage's interface; lift.cpp's core for the code). The
+interface, all from the program's container and record:
+
+- **Inputs**: the ISG1 signature. SV_VertexID is v0, SV_InstanceID v3 (as given: no base added).
+  A VS with an input layout first calls the fetch shader (`s_swappc_b64 s[4:5], s[4:5]`, the
+  lifter skips it); attribute k's components are then in the VGPRs the record's attribute map
+  names (record + 0x78, 5-byte entries until a 0 type: type, register, mask, VGPR, components - 1).
+  DXIL: loadInput of every input at the entry, the last row first, each row's columns in order
+  (DXC's order). 16-bit inputs are not lifted yet.
+- **Outputs**: `exp pos0` is SV_Position. `exp paramN` is parameter N. Clip and cull distances go
+  out as pos1 / pos2 **and** as parameters (lab), so they count as parameters and the pos1-3
+  exports are dropped. A VS with no parameters still exports a dummy param0 (0, 0, 0, 1). The
+  back end fills unwritten components with 0 / 1.0 (0x3c00 for a half).
+- **Parameters**: the record's output table (record + 0x11c, 6-byte entries until a 0 usage: usage
+  (6), register, parameter, the register again, 0, flags: bit 0 fp16_mode, bit 1 fp16_pack2). Without
+  packing, parameter N is the N-th register other than SV_Position's.
+- **Packed halves** (447 game containers): `-D__XBOX_ENABLE_SIGNATURE_PACKING=1` (GDKX *Getting the
+  most from the Xbox shader compiler*: "Pack two float16_t4 parameters into each float4 parameter")
+  puts two 16-bit registers in one parameter. The GDK's dxc records it as console option 0x2a6
+  ("1"); the lift writes that option (beside wave32's 0x273) into the container. The game's
+  containers carry no options; the record's fp16_pack2 flag says which were packed. Lab
+  (`hlsl-guess.py --dxc -enable-16bit-types -D __XBOX_ENABLE_SIGNATURE_PACKING=1`, t12-t15): halves
+  two to a dword (component c in dword c / 2, the high half where c is odd); a register takes
+  hi / 2 + 1 dwords; pairs form in register order among 16-bit registers of one interpolation
+  mode, the first register's dwords then the second's; a register may be packed alone. The
+  table names only a pair's first register; the lift gives each unnamed register to the nearest
+  packed parameter before it.
+- **Signature**: rows = registers, columns from the mask. Component types: 1 uint, 2 sint, 3 float,
+  4 uint16, 5 sint16, 6 float16 (the game's halves are native: -enable-16bit-types, precision 0;
+  min16float is type 6 with precision 1, and gives the same code). Interpolation as DXC writes a
+  VS's: SV_Position 4, floats 2, integers 1. A float that shares a register with an integer is 1
+  too, because DXC packs only elements of one mode into a register.
+
+The core (lift.cpp) learnt along the way, for both stages:
+
+- One heap index can be used as two kinds (a typed buffer on one path, a ByteAddressBuffer on
+  another, after the back end hoisted the descriptor load). Each kind gets its own handle.
+- v_fma_mixhi_f16, v_cvt_f16_f32 SDWA into one half with the other kept (UNUSED_PRESERVE), and
+  16-bit image samples (d16: the f16 overload, two components to a register). The half a register
+  holds survives `v_and_b32 0xffff` and `v_lshrrev_b32 16`.
+- The layout pass (dxil.cpp set_dxc_layout) seeds a vector group from an output element's
+  storeOutputs (its components in order), as it does from a buffer store's values.
+
+Census (2026-12-07, 2,191 VS): lifted 2,051, pc invalid 1, refused 139. The refusals by count:
+heap descriptor dword 3 read as data 30; 16-bit outputs from raw buffer dwords (two halves a
+dword: 16-bit buffer loads, not lifted yet) 48; v_movrels_b32 14; v_sin range 11; division forms
+17; scalar registers read as data 8; loops under a partial EXEC 2; the rest one each.
+
+Round trip (`roundtrip.py --stage vs`, 2,052 lifted programs, about 75 minutes on all cores, so
+background runs need the 2-hour limit): **identical 431**, different 1,620 (1,543 differ in
+code, 77 come out shorter), compile failed 1 (1ac97ab9: a handle that does not dominate its use,
+the open dominance bug of docs/notes/decompile.md). The coordinator's 240 identical compute
+programs stay identical with these core changes.
+
 The references (ranking lobomfz--victory-xmem, reterrydavis--revictory, vesper-main) translate,
 not round-trip: lobomfz--victory-xmem `crates\victory-shader\src\io.rs` (header) has the hardware
 VS's inputs as vertex id v0, primitive id v2, instance id v3, and attribute channel k in its VGPR

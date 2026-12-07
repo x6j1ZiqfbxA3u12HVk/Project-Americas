@@ -15,6 +15,8 @@
 #   --rt "<options>"             graphics options for xbox-roundtrip (--input, --rtv, --dsv,
 #                                --topology, --ngg, --blend, --so: see its main.cpp)
 #   -D NAME[=V]                  a define for dxc (repeatable)
+#   --dxc "<options>"            more dxc options (e.g. -enable-16bit-types: the game's native
+#                                halves, whose 16-bit outputs pack in pairs)
 #
 # `precompile` in place of the game's program compares with dxc's own precompiled program of the
 # same stage (the GDK's dxc precompiles as the game's build did; -dumpbin shows it): which
@@ -95,6 +97,8 @@ def main():
             rt_opts = shlex.split(args.pop(0), posix=False)
         elif opt == "-D":
             defines += ["-D", args.pop(0)]
+        elif opt == "--dxc":
+            defines += shlex.split(args.pop(0), posix=False)
         else:
             sys.exit(f"unknown option {opt}")
     target = args[0]
