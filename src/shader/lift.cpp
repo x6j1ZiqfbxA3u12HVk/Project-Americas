@@ -64,6 +64,9 @@ constexpr XboxOp kMed3I32{"xbox.Med3_I32", 13};
 // __XB_Cube_ID / MA / SC / TC (v_cubeid / ma / sc / tc; dxc-xbox-intrinsics.md).
 constexpr XboxOp kCube[] = {{"xbox.Cube_ID", 17}, {"xbox.Cube_SC", 19}, {"xbox.Cube_TC", 20}, {"xbox.Cube_MA", 18}};
 constexpr XboxOp kMed3U32{"xbox.Med3_U32", 16};
+// RWTexture1D/2D/3D<uint2>.XB_AtomicOp64b(coord, value, op | kind << 24) (dxc-xbox-extensions.md,
+// "RWTexture Atomics"): (handle, x, y, z, i64 value, opcode word) -> ResRet.i64.
+constexpr XboxOp kImageAtomicOp64b{"xbox.ImageAtomicOp64b", 186};
 constexpr XboxOp kPackF32ToU8{"xbox.PackF32ToU8", 61};  // __XB_PackF32ToU8(value, byte, into)
 // ByteAddressBuffer.XB_TypedLoad(2,3,4)(byteOffset, typemask): one call for every width
 // (the components used say which), ResRet.i32 (dxc-xbox-intrinsics.md, "Typed memory access").
@@ -161,6 +164,9 @@ struct Lifter {
   // A typed buffer the code reads or writes with d16 accesses (by its PSV0 resource): its elements
   // min16float (DXIL component type F16; the lab: RWBuffer<min16float4>).
   static constexpr uint32_t kHalfHint = 0x40000;
+  // A typed UAV a 64-bit atomic met (InterlockedMax on an RWTexture2D<uint64_t>): its elements
+  // are u64 (learned, by its PSV0 resource; the program lifted again).
+  static constexpr uint32_t kU64Hint = 0x70000;
   // A target a uniform jump reaches inside a region opened after the jump (by its offset): the
   // back end's tail merge of a straight stretch up to an EXEC restore. The jumping path lifts its
   // own copy of the stretch (tail_copy).
@@ -297,6 +303,10 @@ struct Lifter {
     if (x.kind == SKind::Mask && x.a == 1) {
       // A uniform bool in every bit (`s_cselect s, -1, 0`) read as data: sext i1 to i32.
       out = mark(m.cast(dxil::Cast::SExt, x.v, m.i32()), true);
+      return true;
+    }
+    if (x.kind == SKind::MaskHi && x.v != kNone) {
+      out = x.v;  // a value some paths into a join had (merge)
       return true;
     }
     if (x.kind == SKind::TableHi) {
@@ -981,8 +991,18 @@ struct Lifter {
         }
         if (id == choices.size()) choices.push_back({path_number, idx});
         out.s[r] = {SKind::Choice, path_number, static_cast<uint32_t>(id), first.b};
-      } else if (first.kind == SKind::MaskHi) {
-        out.s[r] = first;
+      } else if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::MaskHi; }) &&
+                 std::none_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::Value; })) {
+        out.s[r] = {SKind::MaskHi};
+      } else if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::MaskHi; }) &&
+                 std::all_of(in.begin(), in.end(), [&](const Edge& e) {
+                   const SKind k = e.st.s[r].kind;
+                   return k == SKind::Value || k == SKind::MaskHi || k == SKind::Unknown || k == SKind::Mask;
+                 })) {
+        // A mask's high half on some paths, a value on others (the register reused): still the
+        // mask's half, and the value (undefined on the mask's paths) for a read as data.
+        const auto get = [&](const State& st) { return st.s[r].kind == SKind::Value ? st.s[r].v : kNone; };
+        out.s[r] = {SKind::MaskHi, phi(m.i32(), get)};
       } else if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::Value; }) &&
                  std::all_of(in.begin(), in.end(), [&](const Edge& e) {
                    const SKind k = e.st.s[r].kind;
@@ -1623,6 +1643,12 @@ struct Lifter {
         // A typed resource's elements are not in the program (the descriptor's format converts): f32 x 4;
         // min16float x 4 where an earlier attempt met d16 accesses.
         if (hints && hints->count({0, kHalfHint + static_cast<uint32_t>(&r - info.resources.data())})) d.comp_type = 8;
+        // A texture of 64-bit atomics: the PC form's uint64_t elements (SM 6.6); the console form's
+        // uint2, which the Xbox extension XB_AtomicOp64b takes (dxc-xbox-extensions.md).
+        if (hints && hints->count({0, kU64Hint + static_cast<uint32_t>(&r - info.resources.data())})) {
+          d.comp_type = form == LiftForm::Console ? 5 : 7;
+          d.comps = form == LiftForm::Console ? 2 : 1;
+        }
       } else {
         return fail("PSV0 resource type " + std::to_string(r.type));
       }
@@ -3864,6 +3890,10 @@ struct Lifter {
         return write_v(x, m.and_(a[0], m.add(shift(dxil::Bin::Shl, m.u32(1), a[2]), m.u32(0xFFFFFFFFu))), false);
       }
       if (!ko || !kw) return fail(std::string(name) + " with a variable field");
+      // A field of a pixel system value's register (the ancillary's sample index).
+      if (p.stage == HwStage::Ps && name == "v_bfe_u32") {
+        if (const Value f = ps.system_field(a[0], o & 31, w & 31); f != kNone) return write_v(x, f, false);
+      }
       const Value r = bitfield(a[0], o & 31, w & 31, name == "v_bfe_i32");
       return r != kNone && write_v(x, r, false);
     }
@@ -4164,7 +4194,8 @@ struct Lifter {
       cube_of[r] = {kind, dir[0], dir[1], dir[2]};
       return write_v(x, i32(r), true);
     }
-    if (name == "v_rcp_f32") {
+    // (v_rcp_iflag_f32: LLVM's performRcpCombine turns the rcp of a uint-to-float into it; the same 1 / x.)
+    if (name == "v_rcp_f32" || name == "v_rcp_iflag_f32") {
       if (!vop_sources(x, a, 1)) return false;
       return write_v(x, m.bin(dxil::Bin::SDiv, m.f32c(1.0f), fmod(x, 0, f32(a[0]))), true);  // fdiv
     }
@@ -4982,7 +5013,9 @@ struct Lifter {
     if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128) || x.field(Field::A16) || x.field(Field::D16)) return fail(nm + " with tfe, lwe, r128, a16 or d16");
     const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
     if (dim >= 6 || dim == 3) return fail(nm + " of a cube or multisampled texture");
-    if (dmask != (it->second == 99 ? 3u : 1u)) return fail(nm + " of dmask " + std::to_string(dmask));
+    // dmask 3 (15 for cmpswap): a 64-bit atomic, two registers a value (low first).
+    const bool wide = dmask == (it->second == 99 ? 15u : 3u);
+    if (dmask != (it->second == 99 ? 3u : 1u) && !wide) return fail(nm + " of dmask " + std::to_string(dmask));
     static const uint32_t kCoords[] = {1, 2, 3, 3, 2, 3};
     static const dxil::ResourceKind kKinds[] = {dxil::ResourceKind::Texture1D, dxil::ResourceKind::Texture2D, dxil::ResourceKind::Texture3D,
                                                 dxil::ResourceKind::TextureCube, dxil::ResourceKind::Texture1DArray, dxil::ResourceKind::Texture2DArray};
@@ -4998,8 +5031,53 @@ struct Lifter {
     uint32_t index = 0;
     if (!descriptor(x.field(Field::SRSRC) * 4, 8, index)) return false;
     infer(index, kKinds[dim], true);
+    if (wide) {
+      if (is_heap(index)) return fail(nm + " (64-bit) of a heap texture");
+      const uint32_t k = static_cast<uint32_t>(psv_of(index) - info.resources.data());
+      if (m.resource(decl[k]).comp_type != (form == LiftForm::Console ? 5 : 7) || m.resource(decl[k]).comps != (form == LiftForm::Console ? 2 : 1)) {
+        if (hints) {
+          (*hints)[{0, kU64Hint + k}] = 'q';
+          retry = true;
+        }
+        return fail("a 64-bit texture atomic (u64 elements learned; lifted again)");
+      }
+    }
     const Value h = use(index, kKinds[dim]);
     if (h == kNone) return false;
+    if (wide) {
+      // The value (and the compare) as i64 from two registers.
+      const dxil::Type tl = m.i64();
+      const auto pair = [&](uint32_t r0, Value& out) {
+        if (v[r0] == kNone || v[r0 + 1] == kNone) return false;
+        const Value lo = m.cast(dxil::Cast::ZExt, i32(v[r0]), tl), hi = m.cast(dxil::Cast::ZExt, i32(v[r0 + 1]), tl);
+        out = m.or_(lo, m.bin(dxil::Bin::Shl, hi, m.u64(32)));
+        return true;
+      };
+      Value val = kNone, cmp = kNone;
+      if (!pair(vd, val) || (it->second == 99 && !pair(vd + 2, cmp))) return fail(nm + " of a register read before written");
+      Value r = kNone;
+      if (form == LiftForm::Console) {
+        // XB_AtomicOp64b(uint3 coord, uint64_t value, op | kind << 24) (dxc-xbox-extensions.md,
+        // "RWTexture Atomics"; the GDK's dxc: xbox.ImageAtomicOp64b, ResRet.i64): Texture1D, 2D
+        // and 3D (DXIL's kind numbers), no compare-exchange.
+        if (it->second == 99 || (dim != 0 && dim != 1 && dim != 2)) return fail(nm + " (64-bit) with no Xbox texture atomic");
+        for (uint32_t j = kCoords[dim]; j < 3; ++j) c[j] = m.u32(0);
+        const dxil::Type rr = m.named_struct("dx.types.ResRet.i64", {tl, tl, tl, tl, ti});
+        const Value call = xbox_call(kImageAtomicOp64b, rr, {h, c[0], c[1], c[2], val, m.u32(it->second | static_cast<uint32_t>(kKinds[dim]) << 24)},
+                                     dxil::Attr::None);
+        r = m.extract(call, 0);
+      } else {
+        r = it->second == 99
+                          ? m.dx_call(79, "atomicCompareExchange", tl, tl, {m.handle_type(), ti, ti, ti, tl, tl}, dxil::Attr::None, {h, c[0], c[1], c[2], cmp, val})
+                          : m.dx_call(78, "atomicBinOp", tl, tl, {m.handle_type(), ti, ti, ti, ti, tl}, dxil::Attr::None, {h, m.u32(it->second), c[0], c[1], c[2], val});
+      }
+      wrote();
+      if (x.field(Field::GLC)) {
+        v[vd] = mark(m.cast(dxil::Cast::Trunc, r, ti), false);
+        v[vd + 1] = mark(m.cast(dxil::Cast::Trunc, m.bin(dxil::Bin::LShr, r, m.u64(32)), ti), false);
+      }
+      return true;
+    }
     const Value val = v[vd], cmp = it->second == 99 ? v[vd + 1] : kNone;
     if (val == kNone || (it->second == 99 && cmp == kNone)) return fail(nm + " of a register read before written");
     const Value r = it->second == 99
@@ -5405,6 +5483,12 @@ struct Lifter {
         if (!mask(kVcc, bit)) return false;
         if (!uniform(bit)) bit = any_true(bit);
         c = name == "s_cbranch_vccnz" ? bit : b_not(bit);
+      } else if (name == "s_cbranch_execz" && tail != tails.end() && tail_gives_exec_back(tail->first)) {
+        // An if in the loop whose skipped threads go straight back (`if (c) { ... }` at the
+        // loop's end): to the tail, whose first instruction gives EXEC back (the if's end). The
+        // region stays open; the latch after it lifts the tail, which joins it.
+        if (!exec_true()) open.push_back(split());
+        return true;
       } else if (name != "s_branch") {
         return fail(std::string(name) + " backwards (a loop on EXEC: not lifted yet)");
       }
@@ -5949,6 +6033,18 @@ struct Lifter {
     }
     return false;
   }
+  // A back-edge tail whose first instruction (s_nop before it) writes EXEC back from a saved mask.
+  bool tail_gives_exec_back(size_t from) const {
+    for (size_t i = from; i < code.size();) {
+      rd::Instruction x;
+      if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return false;
+      const std::string_view name = x.info->name;
+      i += x.dwords;
+      if (name == "s_nop") continue;
+      return (name == (wave64 ? "s_mov_b64" : "s_mov_b32") || name == (wave64 ? "s_or_b64" : "s_or_b32")) && x.field(Field::SDST) == kExecLo;
+    }
+    return false;
+  }
   bool lift_tail(size_t from, size_t to) {
     for (size_t i = from; i < to;) {
       rd::Instruction x;
@@ -6021,7 +6117,13 @@ struct Lifter {
       const auto at = std::lower_bound(starts.begin(), starts.end(), h);
       if (at == starts.end() || *at != h || into[h].size() != 1) continue;
       rd::Instruction a, b, c, d;
-      size_t j = h;
+      size_t j = h, head = h;
+      // (`s_mov_b32 null, 0` or s_nop first: the back end's hazard fillers)
+      while (rd::decode(code, j, a) == rd::DecodeStatus::Ok && a.info &&
+             (std::string_view(a.info->name) == "s_nop" || (std::string_view(a.info->name) == "s_mov_b32" && a.field(Field::SDST) == kNull))) {
+        j += a.dwords;
+        head = j;
+      }
       if (rd::decode(code, j, a) != rd::DecodeStatus::Ok || !a.info || std::string_view(a.info->name) != "v_readfirstlane_b32") continue;
       j += a.dwords;
       if (rd::decode(code, j, b) != rd::DecodeStatus::Ok || !b.info || std::string_view(b.info->name) != "v_cmpx_eq_u32") continue;
@@ -6044,7 +6146,7 @@ struct Lifter {
       }
       if (!ok) continue;
       loop_headers.erase(h);
-      waterfall_heads.insert(h);
+      waterfall_heads.insert(head);
       waterfall_latches.insert(*k);
     }
     // A loop whose back edge's tail the back end laid out above its header (LLVM's loop-top
@@ -6609,11 +6711,11 @@ bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
     i += x.dwords;
   }
   constexpr uint32_t kEndpgm = 0xBF810000u;
-  size_t first_end = 0;
-  for (size_t k = 0; k < starts.size() && !first_end; ++k) {
-    if (code[starts[k]] == kEndpgm) first_end = starts[k];
+  std::vector<size_t> ends;  // the s_endpgm instructions
+  for (size_t k = 0; k < starts.size(); ++k) {
+    if (code[starts[k]] == kEndpgm) ends.push_back(starts[k]);
   }
-  if (!first_end) return false;
+  if (ends.empty()) return false;
   std::vector<std::pair<size_t, int64_t>> branches;
   for (size_t k = 0; k < starts.size(); ++k) {
     int64_t t;
@@ -6622,6 +6724,11 @@ bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
   }
   const auto is_start = [&](int64_t q) { return q >= 0 && std::binary_search(starts.begin(), starts.end(), static_cast<size_t>(q)); };
   for (const auto& [P, T] : branches) {
+    // The end the block is after: the last s_endpgm before it (an early one, e.g. a discard's
+    // exit, may come before the code the block goes back to).
+    const auto e = std::lower_bound(ends.begin(), ends.end(), static_cast<size_t>(std::max<int64_t>(T, 0)));
+    if (e == ends.begin()) continue;
+    const size_t first_end = *std::prev(e);
     if (P >= first_end || T <= static_cast<int64_t>(first_end) || !is_start(T)) continue;
     // U: the first unconditional branch at or after T (the block's end); no s_endpgm before it.
     size_t U = 0;
@@ -6695,6 +6802,101 @@ bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
   }
   return false;
 }
+// Code the back end shared between two paths (LLVM's tail merging: two switch cases with the
+// same body): one path ends `P: s_branch B` back into the other's copy [B, J], which leaves by
+// `J: s_branch T` past P. The walk goes forward only, so the shared code is copied back in place
+// of P, as DXC's program had it on each path; the branches between J and P into [B, J] (the
+// second path's region ends) go to the copy. The copy's dwords keep their origin (the descriptor
+// loads listed by it).
+bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  std::vector<size_t> starts;
+  std::vector<uint32_t> len;
+  for (size_t i = 0; i < code.size();) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+    starts.push_back(i);
+    len.push_back(x.dwords);
+    i += x.dwords;
+  }
+  constexpr uint32_t kEndpgm = 0xBF810000u;
+  std::vector<std::pair<size_t, int64_t>> branches;
+  for (size_t k = 0; k < starts.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t, u)) branches.push_back({starts[k], t});
+  }
+  const auto is_start = [&](int64_t q) { return q >= 0 && std::binary_search(starts.begin(), starts.end(), static_cast<size_t>(q)); };
+  for (const auto& [P, B] : branches) {
+    int64_t t0;
+    bool u0;
+    sopp_branch(code[P], static_cast<int64_t>(P), t0, u0);
+    if (!u0 || B >= static_cast<int64_t>(P) || !is_start(B)) continue;
+    // J: the first unconditional branch at or after B, before P, to T past P.
+    size_t J = 0;
+    bool ok = true;
+    for (size_t k = 0; k < starts.size() && ok && !J; ++k) {
+      const size_t q = starts[k];
+      if (static_cast<int64_t>(q) < B) continue;
+      if (q >= P || code[q] == kEndpgm || (code[q] & 0xFF80FFFFu) == 0xBE801F00u) ok = false;  // (no end, no s_getpc_b64)
+      int64_t t;
+      bool u;
+      if (ok && len[k] == 1 && sopp_branch(code[q], static_cast<int64_t>(q), t, u) && u) J = q;
+    }
+    if (!ok || !J) continue;
+    int64_t T;
+    bool u;
+    sopp_branch(code[J], static_cast<int64_t>(J), T, u);
+    if (T <= static_cast<int64_t>(P)) continue;
+    // The copy's branches stay inside it or go past P; nothing else goes back to B (a loop).
+    for (const auto& [q, t] : branches) {
+      const bool from_in = static_cast<int64_t>(q) >= B && q <= J, to_in = t >= B && t <= static_cast<int64_t>(J);
+      if (from_in && !to_in && t <= static_cast<int64_t>(P)) ok = false;
+      if (q != P && q > J && t == B) ok = false;
+    }
+    if (!ok) continue;
+    const size_t blen = J + 1 - static_cast<size_t>(B);
+    const auto map = [&](int64_t q) -> int64_t { return q <= static_cast<int64_t>(P) ? q : q + static_cast<int64_t>(blen) - 1; };
+    const auto copy = [&](int64_t q) -> int64_t { return static_cast<int64_t>(P) + (q - B); };
+    std::vector<uint32_t> out(code.begin(), code.begin() + static_cast<int64_t>(P));
+    out.insert(out.end(), code.begin() + B, code.begin() + static_cast<int64_t>(J) + 1);
+    out.insert(out.end(), code.begin() + static_cast<int64_t>(P) + 1, code.end());
+    std::vector<int64_t> o(out.size(), -1);
+    for (size_t k = 0; k < starts.size(); ++k) {
+      const size_t q = starts[k];
+      const bool in = static_cast<int64_t>(q) >= B && q <= J;
+      // The original (not P) and, for [B, J], its copy.
+      for (int pass = 0; pass < (in ? 2 : 1); ++pass) {
+        if (pass == 0 && q == P) continue;
+        const int64_t nq = pass ? copy(static_cast<int64_t>(q)) : map(static_cast<int64_t>(q));
+        for (uint32_t w = 0; w < len[k]; ++w) o[static_cast<size_t>(nq) + w] = origin[q + w];
+        int64_t t;
+        bool uu;
+        if (len[k] == 1 && sopp_branch(code[q], static_cast<int64_t>(q), t, uu)) {
+          const bool to_in = t >= B && t <= static_cast<int64_t>(J);
+          const bool to_copy = to_in && (pass == 1 || (q > J && q < P));
+          const int64_t d = (to_copy ? copy(t) : map(t)) - (nq + 1);
+          if (d < INT16_MIN || d > INT16_MAX) return false;
+          out[static_cast<size_t>(nq)] = (code[q] & 0xFFFF0000u) | (static_cast<uint32_t>(d) & 0xFFFFu);
+        }
+        if (pass == 0 && (code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < starts.size() && len[k + 1] == 2) {
+          // s_getpc_b64 then s_add_u32 sN, sN, literal: the address the pair made, where it is now.
+          const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
+          const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+          if (target % 4 != 0) return false;
+          out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+        }
+      }
+    }
+    // Data after the code (no instruction starts there) keeps its origin.
+    for (size_t q = 0; q < code.size(); ++q) {
+      if (static_cast<int64_t>(q) > static_cast<int64_t>(P) && o[static_cast<size_t>(map(static_cast<int64_t>(q)))] < 0) o[static_cast<size_t>(map(static_cast<int64_t>(q)))] = origin[q];
+    }
+    origin = std::move(o);
+    code = std::move(out);
+    return true;
+  }
+  return false;
+}
 }  // namespace
 
 bool lift(const NativeProgram& program, std::span<const uint32_t> original, const LiftInfo& info, LiftForm form, dxil::Module& m,
@@ -6705,7 +6907,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   // Each dword's place in the original code (the program's descriptor loads are listed by it).
   std::vector<int64_t> origin(relaid.size());
   for (size_t q = 0; q < origin.size(); ++q) origin[q] = static_cast<int64_t>(q);
-  for (int n = 0; n < 64 && (relayout_once(relaid, origin) || relayout_tail(relaid, origin)); ++n) {
+  for (int n = 0; n < 64 && (relayout_once(relaid, origin) || relayout_tail(relaid, origin) || relayout_unshare(relaid, origin)); ++n) {
   }
   const std::span<const uint32_t> code(relaid);
   // Lifted again while a loop header's guess was wrong (each attempt learns at least one more).

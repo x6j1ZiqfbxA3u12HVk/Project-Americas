@@ -228,17 +228,39 @@ bool PsLift::begin(const NativeProgram& p, const LiftInfo& info, dxil::Module& m
           x = m.xor_(m.undef(m.i32()), m.u32(next_tag_++));
           stand_ins_.push_back(x);
         }
+      } else if (bit == 12) {
+        // Front face: SV_IsFrontFace (a u32, nonzero for a front face; the lab: dxc's `icmp eq
+        // %ff, 0` is v_cmp_eq_u32 0 of the register).
+        for (size_t id = 0; id < info.inputs.size(); ++id) {
+          if (info.inputs[id].kind == 13 && info.inputs[id].comp == 5) x = load(static_cast<uint32_t>(id), 0, 0);
+        }
+        if (x == kNone) {
+          x = m.xor_(m.undef(m.i32()), m.u32(next_tag_++));
+          stand_ins_.push_back(x);
+          system_[x] = bit;
+        }
       } else {
-        // Front face, ancillary (sample index), coverage, fixed-point position, line stipple:
-        // not lifted yet.
+        // Ancillary (its fields: system_field), coverage, fixed-point position, line stipple:
+        // stand-ins.
         x = m.xor_(m.undef(m.i32()), m.u32(next_tag_++));
         stand_ins_.push_back(x);
+        system_[x] = bit;
       }
       v[r + k] = x;
     }
     r += kVgprs[bit];
   }
   return true;
+}
+
+Value PsLift::system_field(Value reg, uint32_t offset, uint32_t width) {
+  const auto it = system_.find(reg);
+  if (it == system_.end()) return kNone;
+  dxil::Module& m = *m_;
+  // The ancillary (RDNA 2's SPI_PS_INPUT_ADDR bit 13): bits 8-11 the sample index (the lab: dxc's
+  // dx.op.sampleIndex is v_bfe_u32 of it, 8, 4).
+  if (it->second == 13 && offset == 8 && width == 4) return m.dx_call(90, "sampleIndex", m.i32(), m.i32(), {}, dxil::Attr::ReadNone, {});
+  return kNone;
 }
 
 Value PsLift::load(uint32_t id, uint32_t row, uint32_t col) {
@@ -533,7 +555,13 @@ bool PsLift::stand_ins_gone(const dxil::Module& m, std::string& error) const {
     if (m.resolve(x) != x) continue;
     if (bary_.count(x)) error = "barycentrics read other than by v_interp";
     else if (partial_.count(x)) error = "v_interp_p1_f32 without its p2";
-    else error = "a pixel system value read (front face, sample index, coverage, fixed-point position; not lifted yet)";
+    else if (const auto it = system_.find(x); it != system_.end()) {
+      static const char* const kNames[16] = {"", "", "", "", "", "", "", "line stipple", "", "", "", "", "front face", "ancillary (sample index)",
+                                             "sample coverage", "fixed-point position"};
+      error = std::string("a pixel system value read: ") + kNames[it->second] + " (not lifted yet)";
+    } else {
+      error = "SV_Position read where the signature has none";
+    }
     return false;
   }
   return true;

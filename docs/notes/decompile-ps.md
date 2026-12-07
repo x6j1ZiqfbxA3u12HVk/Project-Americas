@@ -88,6 +88,66 @@ Implicit-LOD sampling: `image_sample` (sample, 60), `_b` (sampleBias, 61), `_d` 
 offset, bias, compare (a dword each), then the gradients, then the coordinates and lod; with A16
 the gradients and the coordinates are packed two to a register, each group starting a register.
 
+## Loops, EXEC and the code's layout (batch 2)
+
+The console compiler's structurizer leaves shapes the compute path had not met (each change is in
+lift.cpp, shared with compute):
+
+- **A loop's body shared with code after it** (`relayout_unshare`): an unconditional `s_branch B`
+  backwards at P, where [B, J] (J the first unconditional branch from B) is a block that also
+  runs before P. The lift copies [B, J] in place of the branch (the copy's branches stay in the
+  copy, branches from between J and P into [B, J] go to the copy, `s_getpc` literals are
+  recomputed), so each copy has one predecessor chain. This gave most of the "loop entered under
+  a partial EXEC" stops (757 -> 150).
+- **`relayout_tail` with an early exit**: a back-edge tail placed after a discard's own
+  `s_endpgm` takes the last `s_endpgm` before its target, not the first in the program.
+- **`s_cbranch_execz` backwards into a tail that gives EXEC back** (`s_mov`/`s_or exec, sN` its
+  first instruction): the loop's "no lane left" exit, read as a region split (398 + 149 -> 0
+  as first stop).
+- **Waterfall loops** skip `s_nop` and `s_mov_b32 null, 0` before their `v_readfirstlane`.
+- **A mask's high half joined with a value** (`merge`): any `MaskHi` among the incoming states with
+  a `Value` keeps a phi of the values (undef where a path had none), read as data only by a path
+  that wrote one ("sN read as data kind 3": 364 -> 0).
+
+## 64-bit texture atomics
+
+`image_atomic_* dmask 3` (two registers a value) is the Xbox extension
+`RWTexture1D/2D/3D<uint2>.XB_AtomicOp64b(uint3 coord, uint64_t value, op | kind << 24)` (GDKX
+*DXC Xbox extensions*, "RWTexture Atomics"); the game's PSV0 lists the texture without
+`UsedByAtomic64`, so it was not SM 6.6's `RWTexture2D<uint64_t>`. The GDK's dxc (lab) writes
+`%dx.types.ResRet.i64 @xbox.ImageAtomicOp64b(i32 186, handle, x, y, z, i64 value, i32 opcode)` on
+a U32 x 2 texture (a `uint2` coordinate does not compile: the method takes `uint3`). The console
+form writes exactly that (`kImageAtomicOp64b`); the PC form is SM 6.6's `atomicBinOp` on a
+`uint64_t` texture, tagged for 64-bit atomics (DXC's `kDxilAtomic64UseTag`, metadata tag 3, which
+the validator's PSV0 check needs). The texture's element type is learned (`kU64Hint`) and the
+program lifted again. No compare-exchange exists for textures (`dmask 15` stays refused).
+
+`v_rcp_iflag_f32` (LLVM's `performRcpCombine`: an rcp of a uint-to-float) outside a division is the
+plain reciprocal; with `mul:4` it is DXC's `4.0 / float(y)` with the multiply folded into the
+output modifier.
+
+## Pixel system values
+
+Lab (`scripts\hlsl-guess.py --stage ps precompile`):
+
+- **Front face** (SPI_PS_INPUT_ADDR bit 12): dxc loads SV_IsFrontFace as `loadInput.i32` (U32) and
+  `icmp eq %ff, 0` is `v_cmp(x)_eq_u32 0, v`: the register is that u32. The lift loads it there.
+- **Sample index**: `dx.op.sampleIndex` (90) is `v_bfe_u32 ancillary, 8, 4` (bit 13's register,
+  bits 8-11). The lift gives a constant-field `v_bfe_u32` of the ancillary to
+  `PsLift::system_field`.
+- **Coverage** (`dx.op.coverage`): a long expansion of the coverage register with the sample count
+  from an SGPR and ancillary bits 2 and 4 (not lifted yet). The fixed-point position is not what
+  an integer conversion of SV_Position reads (that is `v_cvt_i32_f32` of the position).
+
+A refusal now names the system value read.
+
+## Quad reads reused (open)
+
+The "quad permute 160 / 245" stops (007cd54a...) are fine derivatives the back end distributed
+under fast math: `ddx_fine(a) * b` became `a[1,1,3,3] * b` and `- a[0,0,2,2] * b` in two fma
+chains, so no `v_sub_f32` of the two reads exists. Lifting them needs the products found and
+regrouped; not done.
+
 ## The round trip
 
 `roundtrip.py --stage ps` compiles `<name>.partner.dxil` + `<name>.dxil` through one graphics
@@ -124,7 +184,21 @@ as the PC form; 2 "pc invalid": a descriptor index loaded on one path used after
 (407): **63 identical (15%)**, 343 different, 1 not compiled (the pc-invalid one). Big programs take
 minutes each in the console compiler, so a full run is hours.
 
-Top stops (refusals, by reason):
+Batch 2 (2026-12-07, on main 923b1db): **9,683 lift** (the same 2 pc invalid), 2,371 refused. Round trip
+of every 20th lifted program (485): **57 identical (12%)**, 428 different; the newly lifted are
+mostly big programs with loops. All 63 identical in batch 1's sample are still identical. Gone as
+first stops: s_cbranch_execz / execnz backwards (398 + 149), sN read as data kind 3 (364),
+image_atomic_umax dmask 3 (376), the pixel system values (195, front face and sample index; no
+program here stopped at coverage), v_rcp_iflag_f32 with an output modifier; a loop under a
+partial EXEC 757 -> 150. Compute (2,682): 2,127 -> 2,154 lift, 37 lifted programs' DXIL changed,
+none of them identical before or after (no identical program lost).
+
+Batch 2's top stops: s_bfe_u32 with a variable field 505, image_get_resinfo 379, a division's 1/y
+as an integer used by s_mul_i32 211, barycentrics the hardware did not give 206, a loop under a
+partial EXEC 150, s_cbranch_scc1 in a back-edge tail 130, v_interp_p1 without p2 118, f32 interp of
+a 16-bit attribute 94, quad permute 160 / 245 87 + 33, s_cmp_eq_u64 76.
+
+Batch 1's top stops (refusals, by reason):
 
 | Count | Stop |
 |---:|---|
