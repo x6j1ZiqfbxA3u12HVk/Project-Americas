@@ -1958,7 +1958,7 @@ void Module::sink_to_uses() {
       default: return false;
     }
   };
-  const auto is_read =[&](const Inst& in) { return in.op == Op::Call && callee(in).attr == Attr::ReadOnly; };
+  const auto is_read = [&](const Inst& in) { return in.op == Op::Call && callee(in).attr == Attr::ReadOnly; };
   const auto is_annotation = [&](const Inst& in) { return in.op == Op::Call && callee(in).name == "dx.op.annotateHandle"; };
   // The annotateHandle a resource read takes its handle from (kNone if none): ops[2].
   const auto annotation_of = [&](const Inst& in) -> uint32_t {
@@ -2000,6 +2000,19 @@ void Module::sink_to_uses() {
   for (Block b : order_) {
     std::vector<uint32_t>& list = blocks_[b].insts;
     if (list.size() < 3) continue;
+    // A vertex program's outputs: DXC stores them at the return (the entry's returned struct),
+    // after all the code, in their order (lab a1 on c82ac5b6).
+    if (stage_ == Stage::Vertex && insts_[list.back()].op == Op::Ret) {
+      std::vector<uint32_t> rest, outs;
+      for (size_t i = 0; i + 1 < list.size(); ++i) {
+        const Inst& in = insts_[list[i]];
+        const bool out = in.op == Op::Call && callee(in).name.starts_with("dx.op.storeOutput.");
+        (out ? outs : rest).push_back(list[i]);
+      }
+      rest.insert(rest.end(), outs.begin(), outs.end());
+      rest.push_back(list.back());
+      list = std::move(rest);
+    }
     // Units: each live instruction but the terminator leads one, except an extract of a value
     // made in this block, which joins its maker's.
     std::vector<uint32_t> dead;
@@ -2182,7 +2195,26 @@ void Module::sink_to_uses() {
           }
           next.push_back(d);
         }
-        if (next.size() == lanes.size()) try_group(next, false);
+        // Lanes with unlike constants at one operand (`id & -2`, `(id << 1) & 2`) are scalar parts
+        // of a vector built from them, each written in turn (lab a1 / a3 on c82ac5b6).
+        bool unlike_constants = false;
+        if (next.size() == lanes.size() && stage_ == Stage::Vertex) {
+          const Inst& g = insts_[next[0]];
+          for (size_t j = first_operand(g); j < g.ops.size() && !unlike_constants; ++j) {
+            bool all_constant = true, differ = false;
+            for (const uint32_t l : next) {
+              if (j >= insts_[l].ops.size()) {
+                all_constant = false;  // not like lanes (try_group refuses them)
+                break;
+              }
+              const Value v = resolve(insts_[l].ops[j]);
+              all_constant = all_constant && (values_[v].kind == ValueKind::Int || values_[v].kind == ValueKind::Float);
+              differ = differ || v != resolve(g.ops[j]);
+            }
+            unlike_constants = all_constant && differ;
+          }
+        }
+        if (next.size() == lanes.size() && !unlike_constants) try_group(next, false);
       }
     }
     std::vector<uint32_t> placed;  // the block from the current point on, in order

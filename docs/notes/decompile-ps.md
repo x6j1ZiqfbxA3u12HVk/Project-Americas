@@ -141,6 +141,36 @@ Lab (`scripts\hlsl-guess.py --stage ps precompile`):
 
 A refusal now names the system value read.
 
+## Batch 3: fields, sizes, divisions, barycentrics
+
+- **`s_bfe_u32` of a field ORed from two constants** (`s_or_b32 s6, 9, 0x90000` then `s_bfe_u32
+  s11, s5, s6`): the field is that constant (the lifter does not fold constants elsewhere, so the
+  s_bfe path does).
+- **`image_get_resinfo`**: `GetDimensions` at a mip level in a register (at mip 0 the back end
+  reads the descriptor: `dims_field`). Its four results are DXIL's `Dimensions` members in order
+  (width, height, depth or array size, levels); the dmask picks which come back. Round trip: the
+  same number of `image_get_resinfo` as the game's code in all 12 programs tried.
+- **A division whose y fits a byte**: the back end converts y with `v_cvt_f32_ubyte0` (read as
+  `uitofp(y & 0xff)`) and negates y itself (`s_not_b32 w` for y = w + 1). The `-y * z` step says
+  which: the division's y is the unmasked one (`div_tags` of z rewritten there).
+- **A loop entered under a narrowed EXEC with no skip** (`v_cmpx` then the loop, no
+  `s_cbranch_execz`: a loop whose body the back end emptied, its counter left): the region opens
+  at the loop, as an execz skip's would.
+- **A loop-top tail after a discard's exit block**: the jump past the tail is the unconditional
+  branch before the exit block (`exp null; s_endpgm`), which only branches enter.
+- **Barycentrics an else arm reads after a then arm wrote their VGPRs**: the join's phi of the
+  register has the hardware's barycentrics as one incoming value. The lanes a `v_interp` runs on
+  hold the hardware's value (else the game's code would be wrong), so a phi (of a join or of a
+  loop's header) with exactly one barycentric among its values is that barycentric for
+  `v_interp` (`PsLift::joined`). A loop's phi web of the register can stay in the module after
+  `v_interp` took the barycentrics; it is read by nothing else (`read_beyond_phis`), and the
+  stand-ins are made of defined values (`xor 0, tag`) so that web validates (the console compiler
+  drops it).
+
+Still open from these classes: an out-of-line block that the back end tail-merged into the middle
+of another path's region (0af5916c...: `s_cbranch_scc0` to a block after `s_endpgm` that jumps
+back into the region at 1101 or past it): read as a loop under a partial EXEC.
+
 ## Quad reads reused (open)
 
 The "quad permute 160 / 245" stops (007cd54a...) are fine derivatives the back end distributed

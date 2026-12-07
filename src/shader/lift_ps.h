@@ -46,9 +46,15 @@ class PsLift {
   // A bit field (v_bfe_u32 of a constant offset, width) of a system value's register, as DXIL
   // gives it: the ancillary's bits 8-11, the sample index (dx.op.sampleIndex). kNone if not one.
   dxil::Value system_field(dxil::Value reg, uint32_t offset, uint32_t width);
+  // A join of a VGPR (`phi`, made of `incoming`): when exactly one of the values is a barycentric
+  // stand-in, the phi is that barycentric for v_interp (an else arm's lanes after a then arm that
+  // wrote the register: the lanes v_interp runs on hold the hardware's value). Anything else that
+  // reads the phi keeps the stand-in live, which stand_ins_gone() refuses.
+  void joined(dxil::Value phi, const std::vector<dxil::Value>& incoming);
   // After the module's finish(): no stand-in is left (else something read the hardware's inputs
   // in a way not lifted yet).
   bool stand_ins_gone(const dxil::Module& m, std::string& error) const;
+  static bool read_beyond_phis(const dxil::Module& m, dxil::Value x);
 
  private:
   struct Bary {

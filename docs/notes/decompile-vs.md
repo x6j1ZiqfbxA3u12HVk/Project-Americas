@@ -145,6 +145,30 @@ s_mov_b64` 66, `s_waitcnt | exp` 66, `s_load_dwordx4 | s_mov_b32` 60, `v_mov_b32
 0's y, z, w at index x of a RWStructuredBuffer); its lift alone round-trips identically (lab p1),
 so their differences are later in the program.
 
+### Batch 3 (rasbora's last work, merged by the coordinator 2026-12-07)
+
+- **Outputs at the return**: in a vertex program's block that ends in `ret`, every
+  `dx.op.storeOutput` moves to just before the `ret`, in its order: DXC writes a VS's outputs at
+  the end, from the entry's returned struct (lab a1 on c82ac5b6). `Module::sink_to_uses`.
+- **Lanes with unlike constants are not a vector**: where every lane holds a different Int or
+  Float constant at one operand (`id & -2`, `(id << 1) & 2`), the lanes are scalar parts of a
+  vector built from them, each written in turn; the group growth leaves them apart (lab a1 / a3
+  on c82ac5b6).
+- Both checked against the 779 identical VS plus c82ac5b6: 780 of 780 identical (c82ac5b6
+  gained). A third rule tried with them, placing instructions above runs of output stores, lost
+  163 (616 identical in a full run) and was dropped.
+- **Not merged: the if/else lift** (`C:\Project Americas\patches\rasbora-ifelse-untested.patch`).
+  Where the console's else flip `s_andn2 exec, saved, exec` follows a then side, one `br c, then,
+  else` with a single join instead of an if on c and a second if on !c (lab3 ie1 / ie2: the game's
+  `s_andn2` form comes from a real `if (c) A else B`; two ifs give our `v_cmpx` and EXEC restore
+  each). On 016f0c4a the else then matched the game's code. Untested on the VS family (about 150
+  programs lack an `s_andn2_b64` against the game), on compute and on pixel programs, where its
+  lift ended with no output (perhaps a crash). Verify before merging.
+- Not started: **16-bit cbuffer values** (about 60 programs: the game reads the merged row's
+  dword with `s_bfe_i32`, ours a separate dword load then `s_sext_i32_i16` / `s_ashr_i32`) and the
+  **setup copies** (`s2 = s11` pair copies). The `s_cmp_gt_i32 | s_cmp_lt_i32` class (129) is to be
+  measured again after 923b1db's branch polarity.
+
 The references (ranking lobomfz--victory-xmem, reterrydavis--revictory, vesper-main) translate,
 not round-trip: lobomfz--victory-xmem `crates\victory-shader\src\io.rs` (header) has the hardware
 VS's inputs as vertex id v0, primitive id v2, instance id v3, and attribute channel k in its VGPR

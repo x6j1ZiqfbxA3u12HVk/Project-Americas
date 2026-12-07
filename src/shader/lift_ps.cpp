@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 namespace am::shader {
 namespace {
@@ -214,7 +215,9 @@ bool PsLift::begin(const NativeProgram& p, const LiftInfo& info, dxil::Module& m
     for (uint32_t k = 0; k < kVgprs[bit] && r + k < v.size(); ++k) {
       Value x = kNone;
       if (bit < 7) {
-        x = m.xor_(m.undef(m.i32()), m.u32(next_tag_++));
+        // (Of defined values: a loop's phi of the register, dead once v_interp took the
+        // barycentrics, may keep it; read_beyond_phis.)
+        x = m.xor_(m.u32(0), m.u32(next_tag_++));
         bary_[x] = {bit, k};
         stand_ins_.push_back(x);
       } else if (bit >= 8 && bit <= 11) {
@@ -251,6 +254,17 @@ bool PsLift::begin(const NativeProgram& p, const LiftInfo& info, dxil::Module& m
     r += kVgprs[bit];
   }
   return true;
+}
+
+void PsLift::joined(Value phi, const std::vector<Value>& incoming) {
+  const Bary* one = nullptr;
+  for (const Value x : incoming) {
+    const auto it = bary_.find(x);
+    if (it == bary_.end()) continue;
+    if (one && (one->bit != it->second.bit || one->part != it->second.part)) return;
+    one = &it->second;
+  }
+  if (one) bary_[phi] = *one;
 }
 
 Value PsLift::system_field(Value reg, uint32_t offset, uint32_t width) {
@@ -550,10 +564,35 @@ bool PsLift::exp(const rd::Instruction& x, Vgprs& v, std::string& error) {
   return error = "exp to target " + std::to_string(tgt) + " in a pixel program", false;
 }
 
+// Whether x is read by an instruction other than phis (through phis: the web of phis it is in).
+bool PsLift::read_beyond_phis(const dxil::Module& m, Value x) {
+  std::vector<Value> of_inst(m.inst_count(), kNone);
+  for (Value r = 0; r < m.value_count(); ++r) {
+    if (m.value(r).kind == dxil::ValueKind::Inst && m.value(r).bits < of_inst.size()) of_inst[m.value(r).bits] = r;
+  }
+  std::vector<Value> work{x};
+  std::set<Value> seen{x};
+  for (size_t w = 0; w < work.size(); ++w) {
+    for (uint32_t i = 0; i < m.inst_count(); ++i) {
+      const dxil::Inst& in = m.inst(i);
+      if (in.op == dxil::Op::Read || in.op == dxil::Op::Write) continue;  // variables: gone in finish()
+      if (std::find(in.ops.begin(), in.ops.end(), work[w]) == in.ops.end()) continue;
+      if (in.op != dxil::Op::Phi || of_inst[i] == kNone) return true;
+      if (seen.insert(of_inst[i]).second) work.push_back(of_inst[i]);
+    }
+  }
+  return false;
+}
+
 bool PsLift::stand_ins_gone(const dxil::Module& m, std::string& error) const {
   for (const Value x : stand_ins_) {
     if (m.resolve(x) != x) continue;
-    if (bary_.count(x)) error = "barycentrics read other than by v_interp";
+    if (bary_.count(x)) {
+      // (Kept only by phis nothing else reads: a loop's phis of a register the hardware's
+      // barycentrics entered, all of its reads aliased to them.)
+      if (!read_beyond_phis(m, x)) continue;
+      error = "barycentrics read other than by v_interp";
+    }
     else if (partial_.count(x)) error = "v_interp_p1_f32 without its p2";
     else if (const auto it = system_.find(x); it != system_.end()) {
       static const char* const kNames[16] = {"", "", "", "", "", "", "", "line stipple", "", "", "", "", "front face", "ancillary (sample index)",

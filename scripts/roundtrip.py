@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -38,6 +39,17 @@ def keep(src, dst):
     # Copied beside, then renamed: a reader (another run) never sees half a file.
     tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
     shutil.copyfile(src, tmp)
+    # Two programs with the same inputs, kept at the same moment by two workers: Windows refuses
+    # the second rename while the first is in progress. The other copy is the same.
+    for _ in range(100):
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if dst.exists():
+                os.unlink(tmp)
+                return
+            time.sleep(0.05)
     os.replace(tmp, dst)
 
 
@@ -110,10 +122,19 @@ def main():
     # What the last `am-shaders lift` lifted (files of earlier lifts may remain beside them).
     lines = (lift / "lift.tsv").read_text().splitlines()[1:]
     files = [lift / (l.split("\t")[0] + ".dxil") for l in lines if l.split("\t")[2] in ("lifted", "pc invalid")]
+    # The largest programs first and one at a time: the long compiles start at once and no worker
+    # is left alone with one at the end. The results are written by name.
+    files.sort(key=lambda f: -f.stat().st_size)
+    # A line a program as it finishes, on stderr (a progress console follows it; stdout keeps the
+    # summary for scripts).
     results = []
     with ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
-        for res in pool.map(check, [(f, tool, tool_id, stage, fresh) for f in files], chunksize=4):
+        for res in pool.map(check, [(f, tool, tool_id, stage, fresh) for f in files], chunksize=1):
             results.append(res)
+            name, result, detail, cached = res
+            print(f"round trip {stage} {len(results)}/{len(files)}  {name}  {result}{' ' + detail if detail else ''}"
+                  f"  ({'cache' if cached else 'compiled'})", file=sys.stderr, flush=True)
+    results.sort(key=lambda r: r[0])
     with open(lift / "roundtrip.tsv", "w") as f:
         f.write("program\tresult\tdetail\n")
         for name, result, detail, _ in results:

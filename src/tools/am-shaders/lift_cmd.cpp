@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -32,6 +33,26 @@ struct Result {
   std::string stage, status, message;
 };
 
+// Where the lift's time goes, summed over the threads (microseconds), for the summary.
+enum Phase { kRead, kLiftPc, kFinishPc, kLiftConsole, kFinishConsole, kValidate, kAssemble, kPartner, kPhases };
+const char* const kPhaseNames[kPhases] = {"read", "lift pc", "finish pc", "lift console", "finish console", "validate pc", "assemble console", "partner"};
+std::atomic<uint64_t> phase_us[kPhases];
+// AMERICAS_LIFT_SEPARATE=1: each form's lift learns on its own (the check of the carried hints).
+const bool separate = [] {
+  char buf[8] = {};
+  return GetEnvironmentVariableA("AMERICAS_LIFT_SEPARATE", buf, sizeof buf) > 0 && buf[0] == '1';
+}();
+uint64_t since(std::chrono::steady_clock::time_point t0) {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+}
+template <typename F>
+auto timed(Phase ph, F&& f) {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto r = f();
+  phase_us[ph] += since(t0);
+  return r;
+}
+
 void write_file(const fs::path& path, std::span<const uint8_t> bytes) {
   std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 }
@@ -39,15 +60,19 @@ void write_file(const fs::path& path, std::span<const uint8_t> bytes) {
 // One container's programs: lifted, assembled and validated; the DXIL, its root signature and
 // the game's program written to `out_dir` as <name>.dxil, <name>.rs, <name>.game.bin (the
 // last for refused programs too).
-// `only`: lift only programs of that stage (cs, ps, vs), or all.
-void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shader::HwStage> only, std::vector<Result>& results) {
+// `only`: lift only programs of that stage (cs, ps, vs), or all. `picked`: only these programs'
+// indices (a name list's), or all when empty.
+void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shader::HwStage> only, const std::vector<int>& picked,
+               std::vector<Result>& results) {
   const std::string stem = narrow(file.stem().wstring());
   std::string error;
+  const auto t0 = std::chrono::steady_clock::now();
   auto view = FileView::open(file, error);
   const auto c = view ? shader::parse_container(view->bytes(), error) : std::nullopt;
   const shader::Part* dxil = c ? c->find("DXIL") : nullptr;
   const shader::Part* psv = c ? c->find("PSV0") : nullptr;
   const auto console = dxil ? shader::read_console_shader(dxil->data, error) : std::nullopt;
+  phase_us[kRead] += since(t0);
   if (!console) {
     results.push_back({stem, "", "unreadable", error});
     return;
@@ -60,8 +85,11 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
   int index = 0;
   for (const shader::NativeBlob& b : console->blobs) {
     for (const shader::NativeProgram& p : b.programs) {
-      Result r{stem + "_" + std::to_string(index++), shader::hw_stage_name(p.stage)};
+      const int at = index++;
+      const auto p0 = std::chrono::steady_clock::now();
+      Result r{stem + "_" + std::to_string(at), shader::hw_stage_name(p.stage)};
       if (only && p.stage != *only) continue;
+      if (!picked.empty() && std::find(picked.begin(), picked.end(), at) == picked.end()) continue;
       // A vertex program's interface: its signatures and the fetch shader's attribute map.
       if (p.stage == shader::HwStage::Vs && !shader::read_vs_io(view->bytes(), b.record(p), info.vs, error)) {
         results.push_back({r.name, r.stage, "unreadable", error});
@@ -74,12 +102,19 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       shader::dxil::Module pc, con;
       shader::LiftRootSignature rs;
       std::vector<shader::LiftSampler> samplers;
-      if (!shader::lift(p, code, info, shader::LiftForm::Pc, pc, error, &samplers)) {
+      // The console form starts from what the PC form's lift learned (the same DXIL as learning it
+      // again: checked on every program with AMERICAS_LIFT_SEPARATE=1, which lifts each form on
+      // its own as before).
+      shader::LiftLearned learned;
+      shader::LiftLearned* const carry = separate ? nullptr : &learned;
+      if (!timed(kLiftPc, [&] { return shader::lift(p, code, info, shader::LiftForm::Pc, pc, error, &samplers, carry); })) {
         r.status = "refused";
         r.message = error;
         // The game's program, to read the code around the stop (the lab).
         write_file(out_dir / widen(r.name + ".game.bin"), bytes);
-      } else if (!pc.finish(error) || !shader::lift(p, code, info, shader::LiftForm::Console, con, error) || !con.finish(error)) {
+      } else if (!timed(kFinishPc, [&] { return pc.finish(error); }) ||
+                 !timed(kLiftConsole, [&] { return shader::lift(p, code, info, shader::LiftForm::Console, con, error, nullptr, carry); }) ||
+                 !timed(kFinishConsole, [&] { return con.finish(error); })) {
         r.status = "unfinished";
         r.message = error;
       } else if (!shader::lift_root_signature(p, info, rs, error)) {
@@ -96,14 +131,14 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
             }
           }
         }
-        host::CompileResult a = host::assemble_dxil(shader::dxil::write_bitcode(pc));
+        host::CompileResult a = timed(kValidate, [&] { return host::assemble_dxil(shader::dxil::write_bitcode(pc)); });
         uint64_t flags = 0;
         if (!a.ok && shader::dxil::validator_flags(a.messages, flags)) {
           pc.set_flags(flags);
-          a = host::assemble_dxil(shader::dxil::write_bitcode(pc));
+          a = timed(kValidate, [&] { return host::assemble_dxil(shader::dxil::write_bitcode(pc)); });
         }
         if (flags) con.set_flags(flags);
-        host::CompileResult cf = host::assemble_dxil(shader::dxil::write_bitcode(con), false);
+        host::CompileResult cf = timed(kAssemble, [&] { return host::assemble_dxil(shader::dxil::write_bitcode(con), false); });
         // The front end's options the console compiler needs (its wave size; a vertex program's
         // signature packing).
         std::vector<shader::ConsoleOption> options;
@@ -132,8 +167,8 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
           if (p.stage == shader::HwStage::Ps) {
             shader::dxil::Module vs;
             std::string why;
-            if (shader::partner_vs(info, shader::LiftForm::Console, vs, why) && vs.finish(why)) {
-              const host::CompileResult pv = host::assemble_dxil(shader::dxil::write_bitcode(vs), false);
+            if (timed(kPartner, [&] { return shader::partner_vs(info, shader::LiftForm::Console, vs, why) && vs.finish(why); })) {
+              const host::CompileResult pv = timed(kPartner, [&] { return host::assemble_dxil(shader::dxil::write_bitcode(vs), false); });
               if (pv.ok) write_file(out_dir / widen(r.name + ".partner.dxil"), pv.dxil);
               else why = pv.messages.substr(0, 300);
             }
@@ -146,6 +181,10 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       for (char& ch : r.message) {
         if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
       }
+      // A line a program as it is done, on stderr (a progress console follows it; stdout keeps
+      // the summary for scripts).
+      std::fprintf(stderr, "lift %s  %s  %s  %.1f s%s%.100s\n", r.stage.c_str(), r.name.c_str(), r.status.c_str(),
+                   static_cast<double>(since(p0)) / 1e6, r.message.empty() ? "" : "  ", r.message.c_str());
       results.push_back(std::move(r));
     }
   }
@@ -165,22 +204,59 @@ std::string reason(const std::string& message) {
 
 int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& out_dir) {
   std::vector<fs::path> files;
-  // `cs` / `ps` / `vs`: every program of that stage; else containers whose name starts with `wanted`.
+  // `cs` / `ps` / `vs`: every program of that stage; `@<file>`: the programs a name list gives
+  // (`<container>_<n>` a line, or a container's hash prefix for all of its programs; a class's
+  // list from scripts\classes.py, an identical set); else containers whose name starts with `wanted`.
   std::optional<shader::HwStage> only;
   if (wanted == "cs") only = shader::HwStage::Cs;
   if (wanted == "ps") only = shader::HwStage::Ps;
   if (wanted == "vs") only = shader::HwStage::Vs;
+  std::map<std::string, std::vector<int>> listed;  // container (lower case) -> programs (empty: all)
+  std::vector<std::string> prefixes;
+  if (wanted.starts_with("@")) {
+    std::ifstream in(fs::path(widen(wanted.substr(1))));
+    if (!in) {
+      std::fprintf(stderr, "cannot read the name list %s\n", wanted.substr(1).c_str());
+      return 1;
+    }
+    for (std::string line; std::getline(in, line);) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+      line = line.substr(0, line.find('\t'));
+      if (line.empty() || line.starts_with("#")) continue;
+      for (char& ch : line) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      const size_t us = line.rfind('_');
+      if (us != std::string::npos && us + 1 < line.size() && line.find_first_not_of("0123456789", us + 1) == std::string::npos) {
+        listed[line.substr(0, us)].push_back(std::stoi(line.substr(us + 1)));
+      } else {
+        prefixes.push_back(line);
+      }
+    }
+  }
   std::error_code ec;
   for (const auto& e : fs::directory_iterator(pack_dir, ec)) {
     if (e.path().extension() != L".dxbc") continue;
-    if (only || istarts_with_ascii(narrow(e.path().filename().wstring()), wanted)) files.push_back(e.path());
+    std::string stem = narrow(e.path().stem().wstring());
+    for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (wanted.starts_with("@")) {
+      const bool by_prefix = std::any_of(prefixes.begin(), prefixes.end(), [&](const std::string& pre) { return stem.starts_with(pre); });
+      if (by_prefix) listed[stem].clear();
+      if (by_prefix || listed.contains(stem)) files.push_back(e.path());
+    } else if (only || istarts_with_ascii(narrow(e.path().filename().wstring()), wanted)) {
+      files.push_back(e.path());
+    }
   }
-  std::sort(files.begin(), files.end());
+  // The largest containers first: the long lifts start at once and the last ones are short (no
+  // worker left alone at the end). The results are sorted by name below, as before.
+  std::vector<std::pair<uintmax_t, fs::path>> by_size;
+  for (const fs::path& f : files) by_size.emplace_back(fs::file_size(f, ec), f);
+  std::sort(by_size.begin(), by_size.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+  for (size_t i = 0; i < files.size(); ++i) files[i] = by_size[i].second;
   if (files.empty()) {
     std::fprintf(stderr, "no container starts with %s\n", wanted.c_str());
     return 1;
   }
   fs::create_directories(out_dir, ec);
+  const auto started = std::chrono::steady_clock::now();
   std::vector<Result> results;
   std::mutex lock;
   std::atomic<size_t> next{0};
@@ -190,7 +266,10 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
     workers.emplace_back([&] {
       for (size_t i; (i = next++) < files.size();) {
         std::vector<Result> mine;
-        lift_file(files[i], out_dir, only, mine);
+        std::string stem = narrow(files[i].stem().wstring());
+        for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const auto it = listed.find(stem);
+        lift_file(files[i], out_dir, only, it == listed.end() ? std::vector<int>{} : it->second, mine);
         const std::lock_guard<std::mutex> g(lock);
         results.insert(results.end(), mine.begin(), mine.end());
       }
@@ -220,6 +299,10 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
   for (size_t i = 0; i < sorted.size() && i < 40; ++i) {
     std::printf("  %6zu  %s  (e.g. %s)\n", sorted[i].first, sorted[i].second.c_str(), reasons[sorted[i].second].second.c_str());
   }
+  std::printf("time: %.0f s on %u threads; thread seconds:", static_cast<double>(since(started)) / 1e6, n);
+  for (int ph = 0; ph < kPhases; ++ph) std::printf(" %s %.0f,", kPhaseNames[ph], static_cast<double>(phase_us[ph].load()) / 1e6);
+  std::printf(" %llu lift attempts", static_cast<unsigned long long>(shader::lift_attempts()));
+  std::printf("\n");
   std::printf("wrote %s\n", narrow((out_dir / L"lift.tsv").wstring()).c_str());
   return 0;
 }

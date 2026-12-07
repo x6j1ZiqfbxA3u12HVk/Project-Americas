@@ -23,6 +23,7 @@
 // first thing met that is not, never guessed.
 
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -92,8 +93,19 @@ std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs);
 
 // Lifts `program` (`code`: its code) into `m` (then m.finish() and dxil::write_bitcode).
 enum class LiftForm : uint8_t { Console, Pc };
+// What lift() learned about a program over its attempts (a loop header's registers, a heap's
+// kind, 16-bit and 64-bit resources, quad reads): facts of the program, not of the form. Given to
+// the console form's lift after the PC form's, it starts where the PC form ended instead of
+// lifting the program again for each of them (about 15 attempts a program).
+struct LiftLearned {
+  std::map<std::pair<size_t, uint32_t>, char> hints;
+};
 // `samplers`: the static samplers the code uses, with their S# words (for the root signature).
+// `learned`: what earlier lifts of this program learned (in) and what this one did (out).
 bool lift(const NativeProgram& program, std::span<const uint32_t> code, const LiftInfo& info, LiftForm form, dxil::Module& m,
-          std::string& error, std::vector<LiftSampler>* samplers = nullptr);
+          std::string& error, std::vector<LiftSampler>* samplers = nullptr, LiftLearned* learned = nullptr);
+// How many attempts lift() has made in this process (each lifts the program from the start), for
+// am-shaders lift's summary.
+uint64_t lift_attempts();
 
 }  // namespace am::shader

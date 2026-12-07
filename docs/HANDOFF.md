@@ -96,7 +96,8 @@ tool call is a fresh shell: enter the developer shell in the same command.
 | Read a run log (seconds) | `python -I scripts\analyze-run.py <log> [more logs] [--from-frame 2100] [--sections threads,queues,timeline,pipelines,device,targets] [--full]`: threads (`sample:`, named, grouped by wait and lock), unmet waits and their writer chains, the `trace:` queue timeline, skipped draws and `gpu timing:`, DRED, target dumps; names need the map of the build that ran (`<log>.map` beside the log wins; it warns when the map does not match) |
 | One program's HLSL/DXIL | `C:\Project Americas\build\release\bin\am-shaders.exe translate <48-digit marker> --raw <dir>` |
 | Disassemble a program | `am-shaders.exe disasm <marker or container prefix> --raw <dir>` |
-| **Decompile** (docs/notes/decompile.md) | Lift: `am-shaders.exe lift <container hash prefix \| cs>` (console programs back to DXIL in `<cache>\shaders\lift`, `lift.tsv` says what stopped each). Proof: `python -I scripts\roundtrip.py` (every lifted program through the console compiler, `xbox-roundtrip.exe`: build it with `cmake --build --preset release --target xbox-roundtrip`; `roundtrip.tsv`, identical or the first differing dword; `--stage vs | ps` for graphics. Compiled programs are kept by the hash of their inputs and the tool in `<cache>\shaders\roundtrip`, shared by every run and worker: a run compiles only the programs whose DXIL changed; `--fresh` compiles all again). Lab: `python -I scripts\hlsl-guess.py <lift dir>\<name>.game.bin <guess.hlsl> ...` (HLSL guesses through the GDK's dxc and the round trip, side by side with the game's code). The GDK's dump of every container: `python -I scripts\xdump.py` (`cache\shaders\xdump`, `summary.tsv`). GDK tools only for understanding the compiler; never in the build |
+| **Decompile** (docs/notes/decompile.md) | Lift: `am-shaders.exe lift <container hash prefix \| cs>` (console programs back to DXIL in `<cache>\shaders\lift`, `lift.tsv` says what stopped each). Proof: `python -I scripts\roundtrip.py` (every lifted program through the console compiler, `xbox-roundtrip.exe`: build it with `cmake --build --preset release --target xbox-roundtrip`; `roundtrip.tsv`, identical or the first differing dword; `--stage vs | ps` for graphics. Compiled programs are kept by the hash of their inputs and the tool in `<cache>\shaders\roundtrip`, shared by every run and worker: a run compiles only the programs whose DXIL changed; `--fresh` compiles all again). Working in batches (docs/notes/decompile.md): `python -I scripts\classes.py [--stage cs \| vs \| ps]` after a full run ranks the differing programs' classes (`classes.tsv`, name lists `classes\<class>.txt`); `am-shaders lift @<name list>` lifts a list; `python -I scripts\check.py [--stage] [--guard] <list> ... <dir>` lifts and round-trips lists against the last full run (gained, lost, first difference moved; `--guard` adds its identical programs); one full run ends each batch. Lab: `python -I scripts\hlsl-guess.py <lift dir>\<name>.game.bin <guess.hlsl> ...` (HLSL guesses through the GDK's dxc and the round trip, side by side with the game's code). The GDK's dump of every container: `python -I scripts\xdump.py` (`cache\shaders\xdump`, `summary.tsv`). GDK tools only for understanding the compiler; never in the build |
+| **Progress console** (user, 2026-12-07: they follow the work there, not in chat) | `start powershell -NoExit -ExecutionPolicy Bypass -File scripts\progress.ps1 [-FromStart] [<log> ...]`: follows `C:\Project Americas\logs\work.log` (or the logs given) in colour: every program lifted (`am-shaders lift`, a stderr line a program), every round trip (`roundtrip.py`, a stderr line a program: identical / different / compiled or from the cache), the summaries. Long decompile jobs send stdout and stderr there (`>> "C:\Project Americas\logs\work.log" 2>&1`); open the console when one starts |
 
 **Game runs** (`scripts\run-game.ps1`): a console window of its own (the user watches it), the
 menu script to the world (`scripts-run\to-world.txt`), DRED on, a commit cap of what Windows has free to commit at start (the PC's
@@ -187,83 +188,67 @@ instructions "no hit" and our builder hangs the GPU: the way to the missing ligh
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-06 (12-04 to 12-06: the decompile, plan agreed with the user 2026-12-04, much of it
-while the user was away). No game run, lab or compile is running. All code is committed and built
-(release); tests pass (150). Installed diagnostic variants: none. No game run since 12-04: the game
-items below are as they were.*
+*As of 2026-12-07 (12-04 to 12-07: the decompile; plan agreed with the user 2026-12-04). No game
+run, lab or compile is running. All verified code is committed and built (release); tests pass
+(150). Installed diagnostic variants: none. No game run since 12-04: the game items below are as
+they were.*
 
-### The decompile (current work; docs/notes/decompile.md has every rule and finding)
+### The decompile (current work; docs/notes/decompile.md, decompile-vs.md, decompile-ps.md)
 The user's direction: lift the console compiler's code back to the DXIL it came from, proven
-bit-identical by the console compiler's round trip (`am-shaders lift`, `scripts\roundtrip.py`;
-section 2, "Decompile"). Easy programs first; no measuring of identical ones; one batched recompile
-only with the user's OK. Compute only so far.
+bit-identical by the console compiler's round trip (section 2, "Decompile"). Goal: every program
+identical. One batched recompile of the game's shaders only with the user's OK.
 
-**State: 2,111 of 2,682 compute programs lift; 240 come back bit-identical (none lost; the 2 "pc invalid" fail in the round trip too: the open bug).** Lifted so far, besides the
-earlier list (straight code, EXEC regions, uniform and divergent loops, waterfalls, LDS, wave ops,
-buffers, images, division and sin/cos expansions, the atomic optimizer):
-* blocks the back end placed after `s_endpgm`, moved back in front of their join
-  (`relayout_tail`; the older if/else relayout is `relayout_once`). Both keep a map to the
-  original offsets (`origin`), which the program's descriptor-load list is keyed by;
-* halves: d16 typed loads / stores (F16 resources), scalar and packed f16 arithmetic and compares
-  (GFX10's high-half rules), `v_pack_b32_f16`, 16-bit shifts;
-* `static const` tables (scalar and vector loads from the code), signed division by a constant,
-  `v_perm_b32` byte moves, `v_cvt_pk_u8_f32` (`__XB_PackF32ToU8`), DPP quad permutes (quad reads),
-  WaveActiveCountBits (`s_bcnt1` of a mask), texture atomics, gathers and samples with constant
-  offsets, VCC branches that differ between lanes (WaveActiveAnyTrue);
-* the back end's tail merging undone: an access after a uniform join through a descriptor that
-  differs by path (`SKind::Choice`, `split_access`), and a uniform jump into another path's
-  straight tail inside an EXEC region (`tail_copy`, after a retry with `kDupHint`);
-* a divergent loop's exit inside an if ending at the latch;
-* the atomic optimizer of a value that differs between lanes (`WaveActiveSum` + a whole-wave
-  `WavePrefixSum`, wave_scan): each thread's own atomic again;
-* `XB_GatherLevel` (`image_gather4_l`: `xbox.GatherLevel*` in the console form; four
-  `sampleLevel`s at the texel centres in the PC form) and `__XB_UBFE` / `__XB_IBFE` (DXIL
-  Ubfe / Ibfe, a variable width);
-* one `s_endpgm` several paths jump back to (no loop: a return); a flag tested after a join (a
-  register holding other data on the paths the flag sends away: undef there); a constant
-  buffer's array at a row a lane chooses (`buffer_load idxen` of a CBV: `cbufferLoadLegacy`);
-  a uniform bool in every bit used as data; carry-out adds; 64-bit compares with 0.
+**State (full lift and round trip of every stage, 2026-12-07; none of the earlier identical lost):**
 
-**Tools for the next agent:**
-* `am-shaders lift cs` lifts all compute programs into `cache\shaders\lift`. The round trip reads
-  that folder, so do not lift there while it runs. `lift <hash prefix> --raw <dir>` lifts one
-  program into a scratch folder.
-* `python -I scripts\roundtrip.py [dir]` runs the round trip. A program compiled before with the
-  same inputs comes from the cache (`cache\shaders\roundtrip`), so a run costs only the programs a
-  change touched (all 2,154 compute programs compiled: about 80 minutes). Keep a copy of
-  `roundtrip.tsv` before a change and compare after: no identical program may be lost.
-* One program: `xbox-roundtrip.exe compute X.dxil X.rt.bin X.rs`, then compare from byte 24 on;
-  llvm-mc (`tools\llvm-amdgpu-23.1.6`, `-mcpu=gfx1030`) disassembles both.
-* `scripts\hlsl-guess.py` sends HLSL guesses through the GDK's dxc and the round trip, beside the
-  game's code.
-* `cache\shaders\xdump` holds the GDK's dumps (`dynamic/bound_descriptor_loads`, the disassembly).
+| Stage | Programs | Lift | Round trip identical | Lift time (8 threads) |
+|---|---|---|---|---|
+| Compute | 2,682 | 2,150 (532 refused) | **245** | 290 s |
+| Vertex | 2,191 | 2,054 (136 refused, 1 pc invalid) | **780** of 2,055 (1 compile failed) | 10 s |
+| Pixel | 12,056 | 10,940 (1,114 refused, 2 pc invalid) | **1,274** of 10,942 (3 compile failed) | 235 s |
 
-**Next, by how many programs each stops (first thing met, 2,111 lift):**
-1. Structured and constant buffers from the heap (202). The console code does not depend on the
-   stride or size (lab), but the PC form needs the real one. **Needs the user's decision:** take
-   it from the game's descriptors at bind time, or lift the console form only (for the round
-   trip) and leave the PC form waiting.
-2. Ray tracing (PSV kind 16, 64): RayQuery's traversal; large.
-3. Loops and layouts: a loop entered under a partial EXEC (27: far-placed then-bodies reached by
-   `s_cbranch_execz 2; s_branch N` and jumps back into them); `s_cbranch_execz` back to a loop's
-   tail above its header (21: the back end rotated and duplicated the loop); EXEC widened to part
-   of a region's skipped threads (16).
-4. A `Buffer<T>` read with `s_buffer_load` (19): not what a uniform index gives in the lab
-   (`buffer_load_format`); find the source form (a GDK intrinsic?).
-5. The open bug in decompile.md (2 programs, "pc invalid": a handle used where it does not
-   dominate). Smaller: undecodable instructions (12); division steps used by image loads (about 30);
-   `image_sample_lz` with 16-bit data;
-   16-bit LDS accesses (13: `ds_read_u16`, `ds_write_b16`); `s_cselect_b64` on an unknown
-   condition (7); `v_movrels` / `v_movreld` (11: indexed register arrays); `s_abs_i32` (5).
-6. Lifted programs that differ (about 1,850). Causes seen: the order of independent values and
-   registers in larger programs (the layout rules); half dot products the game keeps packed
-   (`v_pk_mul_f16` / `v_pk_fma_f16`) where ours come back scalar (try `__XB_V_PK_MUL_F16`,
-   `__XB_V_PK_FMA_F16`, `__XB_V_DOT2_F32_F16` in the lab); a udiv and urem expanded twice; the
-   game spilling to scratch where the round trip does not.
-7. The `XB_GatherLevel` PC form is unchecked on the GPU (a level halfway between mips, the
-   sampler's own LOD clamp); cubes have no PC form yet.
+The full results are in `cache\shaders\lift`, `lift-vs`, `lift-ps` (`lift.tsv`, `roundtrip.tsv`,
+`classes.tsv`, `classes\*.txt`).
 
-Then the other stages: pixel, vertex, and merged stages split back into one DX stage each.
+**12-07:** the two workers (compute and pixel, vertex) were stopped and their work merged into
+main; work goes on in one session (the user: no more parallel workers). Merged: pixel's batch 3
+(decompile-ps.md), the vertex batch 3 rules that kept every identical program (outputs stored at
+the return; unlike constants not a vector; decompile-vs.md). Not merged: the vertex if/else
+patch (`C:\Project Americas\patches\rasbora-ifelse-untested.patch`, untested). New in the lifter:
+24-bit multiplies (`xbox.MadU24` / `MulU24` where the factors are not known to fit; no new
+identical program, the first differences lie earlier) and the loop hints the PC form's lift
+learned carried to the console form's (`LiftLearned`: same output, checked on all 16,929 programs
+with `AMERICAS_LIFT_SEPARATE=1`; a compute lift 446 s -> 290 s). New tools (section 2): the
+round-trip cache, name lists (`lift @list`), largest first, `classes.py`, `check.py`, the
+progress console.
+
+**How to work (user, 2026-12-07: faster iterations, same end result):** take a class from the
+last full run's `classes.py` tables, find its rule in the lab (`hlsl-guess.py`: what DXC writes),
+change the lifter, `check.py --guard <class list>` (gained / lost against the full run), batch
+several classes, then one full run of the stage (cache: only changed programs compile), commit.
+A long job writes to `C:\Project Americas\logs\work.log`, which the progress console follows.
+
+**Compute classes (first differing instruction, game's | ours; 1,905 differ):**
+1. `v_lshrrev_b32 | v_and_b32` (233), `s_waitcnt | v_and_b32` (52), `s_buffer_load_dword |
+   v_and_b32` (39): the order of values a source variable holds. Lab8 (f42e6029): DXC keeps
+   `y = x >> 7; x = x & 127` where the source declared them (the top), the lift moved `y` to its
+   first use (the branch's condition). Two rules tried, neither kept (decompile.md, "Order":
+   instcombine's sink into a successor; variables with the tail values); the class mixes causes
+   (classes.py compares opcodes without their encoding: 14d14b74 differs first in a compare kept
+   in VCC or not). Next: split the class by the first differing instruction with operands.
+2. `v_writelane_b32 | s_mul_i32` (217): the game spills scalar registers to lanes in large
+   programs (013174cc: 16,915 instructions); register allocation. Leave for later.
+3. `s_mov_b32 | s_waitcnt` (132), `s_mov_b32 | s_setreg_imm32_b32` (64) and the reverse (58): the
+   float mode set at the start and the first moves; not looked at yet.
+4. `s_cmp_eq_u32 | s_load_dwordx4` (49), `s_load_dwordx8 | s_waitcnt` (34), `s_load_dwordx4 |
+   v_rcp_f32` (32): descriptor loads' place; not looked at yet.
+Near-identical programs (an opcode gap of 4 or less: 213) spread over many small classes; 24
+differ only in registers.
+
+**Other open items:** structured and constant buffers from the heap (202 compute programs
+refused; **needs the user's decision**: take the stride from the game's descriptors at bind
+time, or lift the console form only); ray tracing (64); the loop layouts and the smaller refusals
+listed in decompile.md; vertex: 16-bit constant buffers (~60), setup copies, `s_cmp_gt|lt` to
+re-measure (decompile-vs.md); pixel: decompile-ps.md's list.
 
 ### Game runs (as of 12-04; none since)
 **The user (2026-12-04): no heavy test runs while they use the PC.** Cell labs capture at

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <set>
@@ -64,6 +65,10 @@ constexpr XboxOp kMed3I32{"xbox.Med3_I32", 13};
 // __XB_Cube_ID / MA / SC / TC (v_cubeid / ma / sc / tc; dxc-xbox-intrinsics.md).
 constexpr XboxOp kCube[] = {{"xbox.Cube_ID", 17}, {"xbox.Cube_SC", 19}, {"xbox.Cube_TC", 20}, {"xbox.Cube_MA", 18}};
 constexpr XboxOp kMed3U32{"xbox.Med3_U32", 16};
+// __XB_MadU24 / __XB_MulU24 (v_mad_u32_u24 / v_mul_u32_u24 of the low 24 bits of their operands;
+// dxc-xbox-intrinsics.md): (a, b, c) and (a, b), in the source's order.
+constexpr XboxOp kMadU24{"xbox.MadU24", 22};
+constexpr XboxOp kMulU24{"xbox.MulU24", 28};
 // RWTexture1D/2D/3D<uint2>.XB_AtomicOp64b(coord, value, op | kind << 24) (dxc-xbox-extensions.md,
 // "RWTexture Atomics"): (handle, x, y, z, i64 value, opcode word) -> ResRet.i64.
 constexpr XboxOp kImageAtomicOp64b{"xbox.ImageAtomicOp64b", 186};
@@ -941,6 +946,12 @@ struct Lifter {
       const auto get = [&](const State& st) { return st.v[r]; };
       const Value again = remade(get);
       out.v[r] = again != kNone ? again : phi(m.i32(), get);
+      // (A pixel program's barycentrics joined with what a then arm wrote: lift_ps.cpp, joined.)
+      if (p.stage == HwStage::Ps && again == kNone) {
+        std::vector<Value> incoming;
+        for (const Edge& e : in) incoming.push_back(e.st.v[r]);
+        ps.joined(out.v[r], incoming);
+      }
     }
     for (size_t r = 0; r < s.size(); ++r) {
       const S& first = in[0].st.s[r];
@@ -1098,6 +1109,25 @@ struct Lifter {
     if (loop_headers.count(at)) {
       bool region_ends = false;
       for (const Edge& e : t.in) region_ends = region_ends || e.cond != kNone;
+      // A loop entered under a narrowed EXEC with no skip before it (the back end's `v_cmpx` then
+      // the loop, its threads' `if` around it): the region opens at the loop, as an
+      // s_cbranch_execz's would.
+      bool narrowed = !region_ends;
+      for (const Edge& e : t.in) {
+        const S& x = e.st.s[kExecLo];
+        bool k = false;
+        narrowed = narrowed && x.kind == SKind::Mask && x.v == t.in[0].st.s[kExecLo].v && x.v != kNone && !(known(x.v, k) && k);
+      }
+      if (narrowed) {
+        if (!merge(t.in)) return false;
+        open.push_back(split());
+        pos = at;
+        const dxil::Block header = new_block(m.current());
+        std::vector<Edge> one{{m.current(), capture()}};
+        m.br(header);
+        m.at(header);
+        return enter_loop(at, one);
+      }
       if (!region_ends) return enter_loop(at, t.in);
       // A region ends where a loop starts: the paths meet first (the loop's preheader), then
       // the header.
@@ -1269,6 +1299,12 @@ struct Lifter {
       }
       out.v_imm[r] = false;
       out.v[r] = !any || h == 'u' ? kNone : make(r, m.i32(), [&](const State& st) { return st.v[r]; });
+      // (The hardware's barycentrics into a loop that writes the register: lift_ps.cpp, joined.)
+      if (p.stage == HwStage::Ps && out.v[r] != kNone) {
+        std::vector<Value> incoming;
+        for (const Edge& e : in) incoming.push_back(e.st.v[r]);
+        ps.joined(out.v[r], incoming);
+      }
     }
     for (uint32_t r = 0; r < 128; ++r) {
       const uint32_t slot = 256 + r;
@@ -1895,6 +1931,41 @@ struct Lifter {
     if (bin_of(x, dxil::Bin::LShr, a, b)) return (constant(b, c) && c >= 16 && c < 32) || (below_65536(a));
     return false;
   }
+  // A value of 24 bits or fewer, as far as the back end can tell (AMDGPU's isU24, by known bits):
+  // below 65536, a constant or a mask of 24 bits, a shift right by 8 or more, a thread's index in
+  // its group, or a select of such values.
+  bool fits_24(Value x, int depth = 0) const {
+    uint32_t c = 0;
+    if (constant(x, c)) return c <= 0xFFFFFFu;
+    if (depth > 6) return false;
+    if (below_65536(x)) return true;
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+      if (tid_v[axis] != kNone && x == tid_v[axis]) return true;
+    }
+    Value a, b;
+    if (bin_of(x, dxil::Bin::And, a, b)) {
+      return (constant(a, c) && c <= 0xFFFFFFu) || (constant(b, c) && c <= 0xFFFFFFu) || fits_24(a, depth + 1) || fits_24(b, depth + 1);
+    }
+    if (bin_of(x, dxil::Bin::LShr, a, b)) return (constant(b, c) && c >= 8 && c < 32) || fits_24(a, depth + 1);
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    return in.op == dxil::Op::Select && in.ops.size() == 3 && fits_24(in.ops[1], depth + 1) && fits_24(in.ops[2], depth + 1);
+  }
+  // v_mul_u32_u24 / v_mad_u32_u24 (c kNone: the multiply alone): the low 24 bits of a and b.
+  // Operands the back end can tell fit: the plain multiply it came from (it picks the 24-bit form
+  // itself). Otherwise the source asked for it: __XB_MulU24 / __XB_MadU24 (e68e4cd9's hash: 1,055
+  // compute programs have 24-bit multiplies, ours were v_mul_lo_u32), a constant operand second as
+  // the source writes it (v * 12616645u); the PC form masks the operands to 24 bits.
+  Value mul24(Value a, Value b, Value c) {
+    if (fits_24(a) && fits_24(b)) return c == kNone ? m.mul(a, b) : add(m.mul(a, b), c);
+    uint32_t k = 0;
+    if (constant(a, k) && !constant(b, k)) std::swap(a, b);
+    if (form == LiftForm::Console) return c == kNone ? xbox_call(kMulU24, m.i32(), {a, b}) : xbox_call(kMadU24, m.i32(), {a, b, c});
+    const Value low = m.u32(0xFFFFFFu);
+    const Value r = m.mul(fits_24(a) ? a : m.and_(a, low), fits_24(b) ? b : m.and_(b, low));
+    return c == kNone ? r : m.add(r, c);
+  }
   bool dx_args(Value x, uint32_t opcode, std::vector<Value>& args) const {
     const dxil::ValueInfo& vi = m.value(peel(x));
     if (vi.kind != dxil::ValueKind::Inst) return false;
@@ -2396,6 +2467,14 @@ struct Lifter {
         // q * y in 24 bits: the back end knows both fit (y below 256 here).
         if (name == "v_mul_u32_u24" && !(is(k, Div::Q0) && fits_byte(t[k]->y))) continue;
         if (is(k, Div::Z0) && !t[1 - k] && negated(a[1 - k], t[k]->y)) return write(div_value(Div::NegYZ, kNone, t[k]->y));
+        // (1 / y of `y & 0xff`: v_cvt_f32_ubyte0 of a y the back end knew fits a byte. -y of y
+        // itself says which: the division's y is that.)
+        Value w, mask;
+        uint32_t ff = 0;
+        if (is(k, Div::Z0) && !t[1 - k] && bin_of(t[k]->y, dxil::Bin::And, w, mask) && constant(mask, ff) && ff == 0xffu && negated(a[1 - k], w)) {
+          div_tags[a[k]].y = w;
+          return write(div_value(Div::NegYZ, kNone, w));
+        }
         if (is(k, Div::Q0) && !t[1 - k] && same(a[1 - k], t[k]->y)) return write(div_value(Div::QY, t[k]->x, t[k]->y));
       }
       return refuse();
@@ -2761,6 +2840,11 @@ struct Lifter {
     else if (name == "s_max_i32") r = dx_i32(37, "binary", {a, b});  // IMax
     else if (name == "s_bfe_u32" || name == "s_bfe_i32") {
       uint32_t c = 0;
+      // (A field the code ORs together from two constants, `s_or_b32 sN, offset, width << 16`: that
+      // constant.)
+      Value f0, f1;
+      uint32_t c0 = 0, c1 = 0;
+      if (bin_of(b, dxil::Bin::Or, f0, f1) && constant(f0, c0) && constant(f1, c1)) b = m.u32(c0 | c1);
       if (constant(b, c)) {
         r = bitfield(a, c & 31, (c >> 16) & 127, name == "s_bfe_i32");
         if (r == kNone) return false;
@@ -3631,6 +3715,10 @@ struct Lifter {
     if (name == "v_writelane_b32" || name == "v_readlane_b32") return lane_spill(x, name);
     if (x.encoding == rd::Encoding::Vopc || name.starts_with("v_cmp")) return compare(x, name);
     Value a[3];
+    if (name == "v_mul_u32_u24") {
+      if (!vop_sources(x, a, 2)) return false;
+      return write_v(x, mul24(a[0], a[1], kNone), false);
+    }
     struct Int2 {
       const char* name;
       dxil::Bin op;
@@ -3640,8 +3728,6 @@ struct Lifter {
         {"v_add_nc_u32", dxil::Bin::Add, false}, {"v_sub_nc_u32", dxil::Bin::Sub, false}, {"v_subrev_nc_u32", dxil::Bin::Sub, true},
         {"v_and_b32", dxil::Bin::And, false},    {"v_or_b32", dxil::Bin::Or, false},      {"v_xor_b32", dxil::Bin::Xor, false},
         {"v_mul_lo_u32", dxil::Bin::Mul, false},
-        // 24-bit multiplies: the compiler proved both operands fit; the multiply it came from.
-        {"v_mul_u32_u24", dxil::Bin::Mul, false},
     };
     for (const Int2& o : int2) {
       if (name == o.name) {
@@ -3924,7 +4010,7 @@ struct Lifter {
       else if (name == "v_and_or_b32") r = m.or_(m.and_(a[0], a[1]), a[2]);
       else if (name == "v_or3_b32") r = m.or_(m.or_(a[0], a[1]), a[2]);
       else if (name == "v_add3_u32") r = m.add(m.add(a[0], a[1]), a[2]);
-      else if (name == "v_mad_u32_u24") r = add(m.mul(a[0], a[1]), a[2]);
+      else if (name == "v_mad_u32_u24") r = mul24(a[0], a[1], a[2]);
       else r = m.add(m.xor_(a[0], a[1]), a[2]);
       return write_v(x, r, false);
     }
@@ -5088,6 +5174,34 @@ struct Lifter {
     return true;
   }
 
+  // image_get_resinfo: GetDimensions at a mip level in a register (at mip 0 the back end reads the
+  // descriptor instead: dims_field). The hardware's four results are DXIL's Dimensions members in
+  // order (width, height, depth or array size, levels); the dmask picks which come back.
+  bool resinfo(const rd::Instruction& x, std::string_view name) {
+    const std::string nm(name);
+    const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA), va = x.field(Field::VADDR);
+    if (dim >= 6) return fail(nm + " of a multisampled texture");
+    if (dmask == 0) return fail(nm + " of dmask 0");
+    static const dxil::ResourceKind kKinds[] = {dxil::ResourceKind::Texture1D, dxil::ResourceKind::Texture2D, dxil::ResourceKind::Texture3D,
+                                                dxil::ResourceKind::TextureCube, dxil::ResourceKind::Texture1DArray, dxil::ResourceKind::Texture2DArray};
+    const Value mip = v[va];
+    if (mip == kNone) return fail("v" + std::to_string(va) + " read before written");
+    uint32_t index = 0;
+    if (!descriptor(x.field(Field::SRSRC) * 4, 8, index)) return false;
+    infer(index, kKinds[dim], false);
+    const Value h = use(index, kKinds[dim]);
+    if (h == kNone) return false;
+    const dxil::Type i = m.i32();
+    const Value d = m.dx_call(72, "getDimensions", kNone, m.named_struct("dx.types.Dimensions", {i, i, i, i}), {m.handle_type(), i},
+                              dxil::Attr::ReadOnly, {h, i32(mip)});
+    const bool u = uniform(mip) && !is_heap(index);
+    uint32_t r = vd;
+    for (uint32_t k = 0; k < 4; ++k) {
+      if ((dmask >> k) & 1) v[r++] = mark(m.extract(d, k), u);
+    }
+    return true;
+  }
+
   bool mimg(const rd::Instruction& x, std::string_view name) {
     const std::string nm(name);
     if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128)) return fail(nm + " (tfe, lwe or r128)");
@@ -5098,6 +5212,7 @@ struct Lifter {
       return fail(nm + " with 16-bit addresses (not lifted yet)");
     }
     if (name.starts_with("image_atomic_")) return image_atomic(x, name);
+    if (name == "image_get_resinfo") return resinfo(x, name);
     enum class K { Load, LoadMip, Store, Sample, SampleLz, SampleL, GatherLz, GatherL, SampleCLz, SampleB, SampleD, SampleC, GetLod } k;
     if (name == "image_load") k = K::Load;
     else if (name == "image_load_mip") k = K::LoadMip;
@@ -6164,12 +6279,21 @@ struct Lifter {
       if (!only_back || at == starts.end() || *at != h || at == starts.begin()) continue;
       rd::Instruction before;
       bool found = false;
+      // (A block that ends the program, a discard's exit, may sit between the jump and the tail:
+      // only branches enter it, so the jump is the unconditional branch before it.)
+      bool exit_block = false;
       for (auto k = at; k != starts.begin();) {
         --k;
         size_t j = *k;
         if (rd::decode(code, j, before) != rd::DecodeStatus::Ok || !before.info) break;
-        if (std::string_view(before.info->name) == "s_nop") continue;
-        found = std::string_view(before.info->name) == "s_branch";
+        const std::string_view bn = before.info->name;
+        if (bn == "s_nop") continue;
+        if (!exit_block && bn == "s_endpgm") {
+          exit_block = true;
+          continue;
+        }
+        if (exit_block && bn != "s_branch" && !bn.starts_with("s_cbranch") && bn != "s_endpgm" && !bn.starts_with("s_setpc")) continue;
+        found = bn == "s_branch";
         if (found) {
           int64_t h2 = static_cast<int64_t>(*k + before.dwords) + static_cast<int16_t>(before.field(Field::SIMM16));
           found = h2 > static_cast<int64_t>(h) && h2 <= static_cast<int64_t>(latch) &&
@@ -6899,8 +7023,14 @@ bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin)
 }
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> attempts{0};
+}  // namespace
+
+uint64_t lift_attempts() { return attempts.load(); }
+
 bool lift(const NativeProgram& program, std::span<const uint32_t> original, const LiftInfo& info, LiftForm form, dxil::Module& m,
-          std::string& error, std::vector<LiftSampler>* samplers) {
+          std::string& error, std::vector<LiftSampler>* samplers, LiftLearned* learned) {
   std::vector<uint32_t> relaid(original.begin(), original.end());
   // A pixel program's exports in their 32-bit form (lift_ps.cpp).
   if (program.stage == HwStage::Ps && !PsLift::patch_exports(program, relaid, error)) return false;
@@ -6911,8 +7041,10 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   }
   const std::span<const uint32_t> code(relaid);
   // Lifted again while a loop header's guess was wrong (each attempt learns at least one more).
-  LoopHints hints;
+  LoopHints own;
+  LoopHints& hints = learned ? learned->hints : own;
   for (;;) {
+    ++attempts;
     error.clear();
     m = dxil::Module();
     m.set_dxc_layout();

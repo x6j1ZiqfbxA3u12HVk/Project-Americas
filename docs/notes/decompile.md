@@ -45,6 +45,27 @@ be run to understand how HLSL becomes console code; nothing of them is copied in
   code as `dxc`'s own precompile. (`dxc` itself precompiles only from HLSL: `-dumpbin` +
   `-setrootsignature` does not compile, and `-link` wants a root signature it cannot find.)
 
+### Working in batches (the CPU is the limit; user, 2026-12-07)
+
+The proof stays what it was: a batch ends with the full lift of the stage and the full round
+trip, compared with the last full run (no identical program lost). Everything else only gets
+there sooner; none of it changes a result.
+* **The round trip's cache** (`scripts\roundtrip.py`, `cache\shaders\roundtrip`): the console
+  compiler's output depends only on its inputs (a fresh compile of e68e4cd9 is byte-identical to
+  the kept one), so it is kept by their hash and the tool's. A full run compiles only the
+  programs whose DXIL the batch changed (pixel's batch 2: 37 of 2,154 compute programs); the
+  identical guard after a merge costs nothing for programs it did not touch. Largest first.
+* **Classes** (`scripts\classes.py`) after each full run: every differing program's kind
+  (registers, operands, order, instructions), first differing instruction (`game's | ours`) and
+  the instructions it has fewer or more of, ranked by programs, with a name list per class. A
+  batch takes the largest classes. (The 24-bit multiplies were such a class: `v_mad_u32_u24`
+  fewer, `v_mul_lo_u32` more, in 986 programs.)
+* **Lab first**: a class's source form from an HLSL guess (`scripts\hlsl-guess.py`, the GDK's dxc
+  for console intrinsics: `-Fc` shows the `xbox.*` call) before the lifter changes: seconds a guess.
+* **Per-class checks** while working: `am-shaders lift @<list>` lifts only a list's programs (one
+  process, all cores); `scripts\check.py <list> <dir>` lifts and round-trips them against the last
+  full run, `--guard` with every identical program of it. Several fixes, then one full run.
+
 ## Calibration: the toolchain reproduces Rockstar's code
 
 `ClearHistogramCS` (container `1c9515e7...`, 16x16 threads, wave64) written by hand as HLSL
@@ -123,6 +144,18 @@ the round trip) and kept in `Module::set_dxc_layout()`:
   the call that makes it; operands in operand order (left to right), except a store's value
   before its address (14fbdec2: computing the address first swaps the two descriptor loads);
   loads go to their first use but never past a store.
+  Tried 2026-12-07, neither kept (`C:\Project Americas\patches\layout-experiments-1207.patch`):
+  (1) **instcombine's sink into a successor**, which DXC does (lab8 `limits.hlsl`: a value with
+  one use, in a successor with no other predecessor, moves to that block's top; the sunk values
+  in reverse source order, each chain in its order; cbuffer rows and buffer reads too; handles
+  and system values never, they are made later): on the class `v_lshrrev_b32 | v_and_b32` plus
+  the identical set it gained none and lost 8 (handles moved; excluded since, not re-measured).
+  (2) **A variable (a value used in another block) kept with the block's tail values** in place
+  of its first use: f42e6029's first difference moved from instruction 9 to 27 (lab8
+  `yfirst2.hlsl`: DXC keeps `y = x >> 7; x &= 127` at the top, in source order), but on 569
+  programs it gained none, moved 4 later, 3 earlier, and lost 6. The class mixes causes: classes.py
+  compares opcodes without their encoding (14d14b74 differs first in `v_cmp_e32 vcc` against
+  `v_cmp_e64 s0`, a compare result kept in VCC or not).
 * **Vector operations**: DXC scalarizes a vector operation into one instruction per component,
   written one after another in component order, operation by operation (a5096b26's guess:
   `uitofp` x, y, z, then `fmul` x, y, z, `fadd` x, y, z, ...). The lift finds them as groups of
@@ -502,6 +535,17 @@ replay lab, when the user is away).
 * **HLSL `clamp`** on ints is the GDK's `__XB_Med3_I32` / `_U32` (`@xbox.Med3_I32(i32 13, ...)`,
   `_U32` 16; dxc-xbox-intrinsics.md), `min(max())` written out is IMax / IMin (lab). A clamp to
   constants stays IMax / IMin (identical already); other bounds the console form writes the call.
+* **24-bit multiplies** (`v_mad_u32_u24`, `v_mul_u32_u24`: the low 24 bits of the two factors).
+  The back end picks them itself only where known bits show both factors fit (AMDGPU's isU24);
+  elsewhere the source asked: `__XB_MadU24(a, b, c)` / `__XB_MulU24(a, b)` (dxc-xbox-intrinsics.md;
+  the GDK's dxc: `@xbox.MadU24(i32 22, a, b, c)`, `@xbox.MulU24(i32 28, a, b)`, scalar only, in the
+  source's order; `MadI24` 21, `MulI24` 26, `MulI24Hi` 27, `MulU24Hi` 29; lab7). e68e4cd9's hash is
+  one `__XB_MadU24(v.x, 12616645u, 1013904223u)` per component and `v.x = __XB_MadU24(v.y, v.z,
+  v.x)` steps on full 32-bit values. Before this, 986 of 1,055 compute programs with 24-bit
+  multiplies came back with fewer (30,294 gone, 28,905 `v_mul_lo_u32` more). `Lifter::mul24`: factors
+  `fits_24` shows (a constant or mask of 24 bits, a shift right by 8 or more, below 65536, a
+  thread's index in its group, a select of such) stay the plain multiply; others are the call
+  (console form, a constant factor second) or the multiply of the factors masked to 24 bits (PC).
 * **Wave reductions** (`WaveActiveBitOr` / `And` / `Xor`, `WaveActiveSum` / `Min` / `Max`): whole-wave
   mode (`s_or_saveexec s, -1`), the lanes left out given the op's identity (`v_cndmask`), DPP8,
   row_mirror and `v_permlanex16` butterflies, wave64 adding lane 32's half, `v_readlane 0`. One
