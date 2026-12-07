@@ -188,7 +188,7 @@ instructions "no hit" and our builder hangs the GPU: the way to the missing ligh
 
 ## 4. State and next steps (replace this section every session)
 
-*As of 2026-12-07 (12-04 to 12-07: the decompile; plan agreed with the user 2026-12-04). No game
+*As of 2026-12-07 night (12-04 to 12-07: the decompile; plan agreed with the user 2026-12-04). No game
 run, lab or compile is running. All verified code is committed and built (release); tests pass
 (150). Installed diagnostic variants: none. No game run since 12-04: the game items below are as
 they were.*
@@ -247,28 +247,37 @@ division steps where they are read (as many as the dimension takes). Compute: 37
 lift, 5 more identical, none lost; the "fewer `s_andn2`" class (1,084 programs) is gone.
 Vertex 780 / 780 and pixel 1,274 / 1,274 kept (their DXIL unchanged).
 
-**Compute classes (first differing instruction other than registers, game's | ours; 1,927 differ):**
-1. `v_lshrrev_b32 | v_and_b32` (233), `s_waitcnt | v_and_b32` (52), `s_buffer_load_dword |
-   v_and_b32` (39): the order of values a source variable holds. Lab8 (f42e6029): DXC keeps
-   `y = x >> 7; x = x & 127` where the source declared them (the top), the lift moved `y` to its
-   first use (the branch's condition). Two rules tried, neither kept (decompile.md, "Order":
-   instcombine's sink into a successor; variables with the tail values); the class mixes causes
-   (classes.py compares opcodes without their encoding: 14d14b74 differs first in a compare kept
-   in VCC or not). Next: split the class by the first differing instruction with operands.
-2. `v_writelane_b32 | s_mul_i32` (217): the game spills scalar registers to lanes in large
-   programs (013174cc: 16,915 instructions); register allocation. Leave for later.
-3. `s_mov_b32 | s_waitcnt` (129), `s_mov_b32 | s_setreg_imm32_b32` (61) and the reverse (58).
-   077f2d04 (the smallest): the game keeps a loop counter scalar, we a vector register. Cause:
-   the lift makes an else side (`s_andn2 exec, saved, exec`) a second `if` on the negated
-   condition, so a register's stale value (the counter) flows into the first `if`'s phi and lives
-   on. Fixed by the if / else above (077f2d04 now differs at dword 115 of 208, its last loop),
-   yet the class is still 129: its members have other causes; next: split it again. 077f2d04's
-   next difference: a 25-iteration loop the console unrolled by 5 is lifted with five bodies and
-   unrolled again; the lift must re-roll it (decompile.md; a proxy scan finds ~75 programs).
-4. `s_cmp_eq_u32 | s_load_dwordx4` (49), `s_load_dwordx8 | s_waitcnt` (34), `s_load_dwordx4 |
-   v_rcp_f32` (32): descriptor loads' place; not looked at yet.
-Near-identical programs (an opcode gap of 4 or less: 213) spread over many small classes; 24
-differ only in registers.
+**12-07 evening and night (commits 7ed791e .. bbb25f9; decompile.md, the entries from "bools at
+outer joins" on):** bools across if joins and outer joins (`kept_bools`), waterfall indices,
+float merges (`retype_floats`: i32 phis of extracted floats made f32), empty blocks (SI_ELSE else
+blocks kept: `keep_block`), a reduced vector compare's operands as whole vectors, and tonight:
+if / else ties (`Lifter::weighted`: `br (xor m, true), on, X` where branch weights tie),
+derivatives in compute (stand-ins as in pixel programs: the back end then enters whole quad mode
+like the game's 12), and `try_group` refusing lanes that read each other (made e06b8767's DXIL
+invalid; probably the "open dominance bug" of pixel groups). Tried, not kept: texture coordinates
+y before x (lost 35), pure values stopping at the first store (lost 23).
+
+**Compute classes (full run 12-07 night, 2,179 differ; first differing instruction, game's | ours):**
+1. `v_lshrrev_b32 | v_and_b32` (267): source order of a variable's values (lab8, f42e6029); two
+   rules tried (decompile.md, "Order"). `scripts\orders.py` finds single moves that fix some
+   (b422d94b y before x, f88189ee address before value): source choices, no rule yet.
+2. `v_writelane_b32 | s_mul_i32` (247): scalar spills to lanes in large programs (register
+   pressure). Leave for later.
+3. `s_mov_b32 | s_waitcnt` (149), the setreg prologue pair (135): mixed causes, symptoms.
+4. `v_lshl_add_u32 | v_mov_b32` / `s_mov_b32 | v_lshl_add_u32` (70): the game loads descriptor
+   table entries later (0390372e), scheduling.
+5. Descriptor load order (`s_load_dwordx8 0xc0 | 0x960`, 32). Lead, not confirmed: the console
+   compiler sinks a texture load into the branch that uses it unless an `s_getpc` code-table read
+   (side effects) follows it in the block; in 13f8426c the game's code has the table read after
+   both texture loads, our IR before (`sink_to_uses` puts the table chain first as the fadd's
+   operand 0). The AM_MOVE test could not move the annotateHandle across the read; next: let the
+   lab move an annotation with its load, or test with a hand-edited .ll.
+6. Small ones: `s_add_i32 | s_sub_i32` (7, udiv steps' register order), `s_mov s, 0x10000 |
+   s_mov s, 0` (6, constant order).
+
+**Proposal needing the user's OK:** a per-program learned-move search (orders.py's single moves
+kept as per-program hints) would make the source-order class identical without a rule; it is
+a lookup table, not a decompile rule, so ask first.
 
 **Other open items:** structured and constant buffers from the heap (202 compute programs
 refused; **needs the user's decision**: take the stride from the game's descriptors at bind

@@ -1221,3 +1221,9 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
 * **Lanes that read each other are no group** (`sink_to_uses`' try_group): a group is laid out in
   lane order, so `[x * k, y * k, k]` put k after its users (e06b8767: invalid DXIL once the
   reduced-compare seed made that group). Likely the "open dominance bug" of pixel groups too.
+* **Open lead, descriptor load order** (`s_load_dwordx8 0xc0 | 0x960`, 32 programs; 13f8426c):
+  the game loads a texture's descriptor at the start and reads it right after another texture
+  load; ours sinks both into the branch that uses the value. In the game's code an `s_getpc`
+  code-table read (side effects: no load is sunk past it) follows both texture loads; in our IR
+  the table chain comes first (operand 0 of the fadd that also reads the first texture). Not
+  confirmed: AM_MOVE refuses to move the annotateHandle across the table load.
