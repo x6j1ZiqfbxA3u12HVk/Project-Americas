@@ -69,6 +69,9 @@ constexpr XboxOp kMed3U32{"xbox.Med3_U32", 16};
 // dxc-xbox-intrinsics.md): (a, b, c) and (a, b), in the source's order.
 constexpr XboxOp kMadU24{"xbox.MadU24", 22};
 constexpr XboxOp kMulU24{"xbox.MulU24", 28};
+// __XB_MadI24 / __XB_MulI24 (v_mad_i32_i24 / v_mul_i32_i24: the low 24 bits sign-extended).
+constexpr XboxOp kMadI24{"xbox.MadI24", 21};
+constexpr XboxOp kMulI24{"xbox.MulI24", 26};
 // Packed halves: DXC's front end packs float16_t vector arithmetic into these calls on { half,
 // half } pairs (lab8 h5.hlsl; docs/notes/decompile.md, "Findings 2026-12-07").
 constexpr XboxOp kPkAddF16{"xbox.V_PK_ADD_F16", 219};
@@ -777,6 +780,9 @@ struct Lifter {
     uint32_t id;
     std::array<bool, 128> dirty{};  // scalar registers written since the split
     bool jump = false;  // an else: `from` (the then side's end) jumps to the join, unconditional
+    // The instruction that made it (an else's flip): what it changed is the else's start, not a
+    // write inside it (after_step).
+    size_t made_at = SIZE_MAX;
   };
   std::map<size_t, Target> targets;  // by code offset (dwords)
   // A descriptor the paths into a uniform join hold different ones of (Choice): each path's
@@ -930,7 +936,7 @@ struct Lifter {
   }
   // The else of that form: the then side (now) runs the copies with D2 its EXEC; the else (the
   // skipped threads, c false: D true) has D2 false.
-  bool begin_or_else(Value c, const State& skipped, dxil::Block e, uint32_t d2, size_t xor_at,
+  bool begin_or_else(Value c, const State& skipped, dxil::Block e, size_t or_at, uint32_t d2, size_t xor_at,
                      const std::vector<std::pair<size_t, rd::Instruction>>& between) {
     set_mask(d2, m.boolean(true));
     for (const auto& [q, z] : between) {
@@ -943,6 +949,7 @@ struct Lifter {
     if (!open.empty()) {  // (not a write in the else: the then lanes' D2 stays true)
       open.back().dirty[d2] = false;
       if (wave64) open.back().dirty[d2 + 1] = false;
+      open.back().made_at = or_at;
     }
     else_flip_done = xor_at;
     return true;
@@ -971,6 +978,7 @@ struct Lifter {
     r.from = m.current();
     r.skip = capture();
     r.jump = true;
+    r.made_at = flip;
     r.then = e;
     r.id = ++region_ids;
     r.cond = b_not(c);
@@ -1235,6 +1243,14 @@ struct Lifter {
     if (it == targets.end()) return true;
     Target t = std::move(it->second);
     targets.erase(it);
+    // No path here: dead code (an else no thread runs, set_exec; a loop inside it).
+    if (t.in.empty() && !reachable) {
+      if (t.block != kNone) {
+        m.at(t.block);
+        m.unreachable();
+      }
+      return true;
+    }
     // An outer region ends here (its skip edge arrives) while regions opened inside it are still
     // open: the back end widens EXEC once, for all of them (the outer's saved EXEC holds the
     // inner's threads), so they end here too, on the path that falls through.
@@ -1289,7 +1305,7 @@ struct Lifter {
       if (or_else_at(at, d2, d, xor_at, between) && or_else_ok(t.in[0].cond, t.in[0].st, d)) {
         idom[t.block] = t.in[0].from;
         const Edge in = t.in[0];
-        if (!begin_or_else(in.cond, in.st, t.block, d2, xor_at, between)) return false;
+        if (!begin_or_else(in.cond, in.st, t.block, at, d2, xor_at, between)) return false;
         or_else_done = at;
         return true;
       }
@@ -1585,7 +1601,8 @@ struct Lifter {
     return true;
   }
   // The latch: a backward branch to `target` (taken where `c` is true; kNone: always).
-  bool loop_back(size_t target, Value c, size_t next) {
+  // `out`: the state on the way out (default: as at the latch).
+  bool loop_back(size_t target, Value c, size_t next, const State* out = nullptr) {
     const auto it = loops.find(target);
     if (it == loops.end() || it->second.header == kNone) return fail("a backward branch to no loop header");
     Loop& lp = it->second;
@@ -1644,6 +1661,10 @@ struct Lifter {
       if (is_var.count(256 + r) || h.kind == SKind::Unknown || r == kExecLo || r == kExecHi) continue;
       const S& x = s[r];
       if (x.kind == h.kind && x.v == h.v && x.a == h.a && x.b == h.b) continue;
+      // A break mask: 0 on the way in (s_mov sB, 0), no lane on the way back.
+      uint32_t c0 = 1;
+      bool kx = true;
+      if (h.kind == SKind::Value && x.kind == SKind::Mask && constant(h.v, c0) && known(x.v, kx) && (c0 == 0 ? !kx : c0 == 0xFFFFFFFFu && kx)) continue;
       learn(target, 256 + r, (h.kind == SKind::Value || h.kind == SKind::Mask) && x.kind == h.kind ? 'p' : 'u');
     }
     if (!is_var.count(400) && hd.scc != kNone && scc != hd.scc) learn(target, 400, scc == kNone ? 'u' : 'p');
@@ -1660,7 +1681,7 @@ struct Lifter {
       reachable = false;
       return true;
     }
-    targets[next].in.push_back({m.current(), capture()});
+    targets[next].in.push_back({m.current(), out ? *out : capture()});
     m.cond_br(c, lp.header, block_at(next));
     reachable = false;
     return true;
@@ -1686,7 +1707,19 @@ struct Lifter {
   // EXEC becomes `e` (a thread's bit; the paths split later, see above).
   bool set_exec(Value e) {
     bool k;
-    if (known(e, k) && !k) return fail("EXEC emptied");
+    if (known(e, k) && !k) {
+      // The back end's else of an if on a mask every running thread has (a saved EXEC: 4efd015d,
+      // `s_and_saveexec s[2:3], s[0:1]`, then `s_andn2 exec, s[2:3], exec`): no thread runs it,
+      // and the s_cbranch_execz right after always jumps over it (branch()).
+      rd::Instruction y, z;
+      size_t q = last_here;
+      if (rd::decode(code, q, y) != rd::DecodeStatus::Ok || !y.info) return fail("EXEC emptied");
+      q += y.dwords;
+      if (rd::decode(code, q, z) != rd::DecodeStatus::Ok || !z.info || std::string_view(z.info->name) != "s_cbranch_execz" ||
+          static_cast<int16_t>(z.field(Field::SIMM16)) <= 0) {
+        return fail("EXEC emptied");
+      }
+    }
     set_mask(kExecLo, e);
     return true;
   }
@@ -1728,6 +1761,12 @@ struct Lifter {
       Value e = kNone;
       const bool ok = compute(e);
       error = kept_error;
+      // On the skip path the region's condition is false (`s_xor sD, exec, sS` at the if: sD
+      // is its complement, the skipped threads).
+      if (ok && e != kNone) {
+        const int a = assume(e, r.cond, false);
+        if (a >= 0) e = m.boolean(a == 1);
+      }
       restore(keep);
       bool k;
       if (!ok || (known(e, k) && !k)) break;  // they stay out (an inner region's end)
@@ -1736,7 +1775,11 @@ struct Lifter {
     }
     Value e;
     if (!compute(e)) return false;
-    scc = kNone;  // SCC: whether any lane is left (a wave property)
+    // SCC: whether any lane is left (a wave property); s_mov leaves it as it was.
+    rd::Instruction y;
+    size_t q = last_here;
+    const bool move = rd::decode(code, q, y) == rd::DecodeStatus::Ok && y.info && std::string_view(y.info->name).starts_with("s_mov_b");
+    if (!move) scc = kNone;
     return set_exec(e);
   }
 
@@ -2045,6 +2088,14 @@ struct Lifter {
         val = {SKind::Value, mark(c, true)};
       }
       spills[vd * 64 + lane] = val;
+      // The wave writes the lane whatever EXEC is: an open region's skipped threads have it too
+      // when the register held the same at the split (a value from before the region).
+      if (src < s.size()) {
+        for (Region& r : open) {
+          const S& h = r.skip.s[src];
+          if (h.kind == val.kind && h.v == val.v && h.a == val.a && h.b == val.b) r.skip.spills[vd * 64 + lane] = val;
+        }
+      }
       return true;
     }
     const uint32_t src = x.field(Field::SRC0), sd = x.field(Field::VDST);
@@ -2205,6 +2256,16 @@ struct Lifter {
     if (form == LiftForm::Console) return c == kNone ? xbox_call(kMulU24, m.i32(), {a, b}) : xbox_call(kMadU24, m.i32(), {a, b, c});
     const Value low = m.u32(0xFFFFFFu);
     const Value r = m.mul(fits_24(a) ? a : m.and_(a, low), fits_24(b) ? b : m.and_(b, low));
+    return c == kNone ? r : m.add(r, c);
+  }
+  // v_mul_i32_i24 / v_mad_i32_i24: the same with the low 24 bits sign-extended (the source's
+  // __XB_MulI24 / __XB_MadI24; the PC form sign-extends them).
+  Value mul_i24(Value a, Value b, Value c) {
+    uint32_t k = 0;
+    if (constant(a, k) && !constant(b, k)) std::swap(a, b);
+    if (form == LiftForm::Console) return c == kNone ? xbox_call(kMulI24, m.i32(), {a, b}) : xbox_call(kMadI24, m.i32(), {a, b, c});
+    const auto sext24 = [&](Value v) { return m.bin(dxil::Bin::AShr, m.bin(dxil::Bin::Shl, v, m.u32(8)), m.u32(8)); };
+    const Value r = m.mul(sext24(a), sext24(b));
     return c == kNone ? r : m.add(r, c);
   }
   bool dx_args(Value x, uint32_t opcode, std::vector<Value>& args) const {
@@ -2845,7 +2906,7 @@ struct Lifter {
         const dxil::Block e = new_block(r.from);
         close_branch(r, e);
         scc = kNone;
-        return begin_or_else(r.cond, r.skip, e, d2, xor_at, between);
+        return begin_or_else(r.cond, r.skip, e, pos, d2, xor_at, between);
       }
     }
     // EXEC saved and changed in one (LLVM's SI_IF: s_and_saveexec; SI_ELSE: s_or_saveexec):
@@ -2913,8 +2974,7 @@ struct Lifter {
       if (!mask(src, bit)) return false;
       if (!known(bit, k) || !k) return fail(std::string(name) + " of a lane mask not every running lane has (WaveReadLaneAt: not lifted yet)");
       if (dst >= kVcc) return fail(std::string(name) + " to s" + std::to_string(dst));
-      s[dst] = {SKind::FirstLane};
-      scc = kNone;
+      s[dst] = {SKind::FirstLane};  // (SCC stays: s_ff1 does not write it)
       return true;
     }
     // The atomic optimizer's count of the running lanes (atomic_head): per thread, its one.
@@ -2965,7 +3025,8 @@ struct Lifter {
     else if (name == "s_ff1_i32_b32") r = dx_i32(32, "unaryBits", {a});    // FirstbitLo
     else if (name == "s_flbit_i32_b32") r = dx_i32(33, "unaryBits", {a});  // FirstbitHi (from the top; -1 for 0)
     if (r == kNone) return fail(std::string(name));
-    scc = name == "s_ff1_i32_b32" || name == "s_flbit_i32_b32" ? kNone : m.cmp(dxil::Pred::INe, r, m.u32(0));
+    // (s_ff1, s_flbit and s_brev leave SCC as it was; s_not and s_bcnt1 set it to D != 0.)
+    if (name != "s_ff1_i32_b32" && name != "s_flbit_i32_b32" && name != "s_brev_b32") scc = m.cmp(dxil::Pred::INe, r, m.u32(0));
     return set_scalar(dst, r);
   }
 
@@ -4140,6 +4201,12 @@ struct Lifter {
       if (!vop_sources(x, a, 2)) return false;
       return write_v(x, mul24(a[0], a[1], kNone), false);
     }
+    if (name == "v_mul_i32_i24" || name == "v_mad_i32_i24") {
+      const bool mad = name == "v_mad_i32_i24";
+      if (!vop_sources(x, a, mad ? 3 : 2)) return false;
+      if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::CLAMP) || x.field(Field::OMOD))) return fail(std::string(name) + " with clamp");
+      return write_v(x, mul_i24(a[0], a[1], mad ? a[2] : kNone), false);
+    }
     struct Int2 {
       const char* name;
       dxil::Bin op;
@@ -4654,19 +4721,18 @@ struct Lifter {
     if (name == "v_cvt_f32_f16") {
       // f16tof32(x): the low half as a float (DXIL legacyF16ToF32).
       if (!vop_sources(x, a, 1)) return false;
-      if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OP_SEL))) {
-        return fail(std::string(name) + " with input modifiers");
-      }
-      // A min16float's fpext where the register holds a half.
-      if (const auto it = halves.find(a[0]); it != halves.end()) return write_v(x, m.cast(dxil::Cast::FpExt, it->second, m.f32()), true);
-      return write_v(x, m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {a[0]}), true);
+      if (x.encoding == rd::Encoding::Vop3 && x.field(Field::OP_SEL)) return fail(std::string(name) + " of a high half");
+      // A min16float's fpext where the register holds a half. (|x| and -x on the half: the same
+      // after the exact conversion, the back end's fold of fabs / fneg into the source.)
+      if (const auto it = halves.find(a[0]); it != halves.end()) return write_v(x, fmod(x, 0, m.cast(dxil::Cast::FpExt, it->second, m.f32())), true);
+      return write_v(x, fmod(x, 0, m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {a[0]})), true);
     }
     if (name == "v_cos_f32" || name == "v_sin_f32") {
       if (!vop_sources(x, a, 1)) return false;
-      if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG))) return fail(std::string(name) + " with input modifiers");
       Value angle;
       if (!turns(a[0], angle)) return fail(std::string(name) + " not of the console compiler's range reduction");
-      return write_v(x, dx_f32(name == "v_cos_f32" ? 12 : 13, {angle}), true);  // Cos, Sin
+      // (|t| and -t on the turns: of the angle, the scale's sign folded into the source.)
+      return write_v(x, dx_f32(name == "v_cos_f32" ? 12 : 13, {fmod(x, 0, angle)}), true);  // Cos, Sin
     }
     if (name == "v_cubeid_f32" || name == "v_cubesc_f32" || name == "v_cubetc_f32" || name == "v_cubema_f32") {
       if (!vop_sources(x, a, 3)) return false;
@@ -5984,26 +6050,39 @@ struct Lifter {
       // (`s_andn2 sN, sN, exec`); the wave goes back while any is left, and the back-edge tail
       // starts `s_and exec, sA, sN`, so a lane whose bit is clear stays out. A thread goes back
       // while its own bit is set.
-      if (name == "s_cbranch_scc1" && scc == kNone && scc_any != kNone && tail != tails.end() && loop_mask_tail(tail->first, scc_any)) {
+      // The other form (LLVM's SI_LOOP on a break mask): `s_or sB, sC, sB` gathers the lanes
+      // leaving (sB is 0 on the way in), `s_andn2 exec, exec, sB` drops them, `s_cbranch_execnz`
+      // goes back while any is left, and `s_or exec, exec, sB` after the loop gives them back. A
+      // thread goes back while its EXEC bit is set; on the way out it runs again (EXEC true).
+      const bool on_scc = name == "s_cbranch_scc1" && scc == kNone && scc_any != kNone && tail != tails.end() && loop_mask_tail(tail->first, scc_any);
+      const bool on_exec = name == "s_cbranch_execnz" && s[kExecLo].kind == SKind::Mask && !exec_true();
+      if (on_scc || on_exec) {
         // An if opened inside the loop and still open at the latch (`if (c) { ...; break; }` at
         // the loop's end: its threads dropped themselves from the loop's mask): it joins here.
-        if (const auto lit = loops.find(tail->second); lit != loops.end() && lit->second.header != kNone) {
+        // (A region open around the whole loop stays open: inside it EXEC is true.)
+        bool around = false;
+        if (const auto lit = loops.find(on_scc ? tail->second : target); lit != loops.end() && lit->second.header != kNone) {
           while (!open.empty() && dominates(lit->second.header, open.back().from)) {
             if (!join_open_region()) return false;
           }
+          around = on_exec;
         }
-        if (!open.empty()) return fail("a divergent loop's latch inside a region");
-        if (s[scc_any].kind != SKind::Mask) return fail("a divergent loop's latch on a mask the join lost");
-        c = s[scc_any].v;
+        if (!open.empty() && !around) return fail("a divergent loop's latch inside a region");
+        const uint32_t lanes = on_scc ? scc_any : kExecLo;
+        if (s[lanes].kind != SKind::Mask) return fail("a divergent loop's latch on a mask the join lost");
+        c = s[lanes].v;
         bool k = false;
         if (known(c, k)) return fail("a divergent loop's latch on a known lane mask");
         // The way out: the masks as they are where the thread's bit is clear.
         const State keep = capture();
         assume_all(c, false);
-        const dxil::Block here_block = m.current();
-        targets[next].in.push_back({here_block, capture()});
+        if (on_exec) set_mask(kExecLo, m.boolean(true));
+        const State leaving = capture();
         restore(keep);
         assume_all(c, true);
+        if (on_exec && tail == tails.end()) return loop_back(target, c, next, &leaving);
+        const dxil::Block here_block = m.current();
+        targets[next].in.push_back({here_block, leaving});
         const dxil::Block out = block_at(next);
         const dxil::Block back = new_block(here_block);
         m.set_layout(back, next - 1);
@@ -6045,6 +6124,11 @@ struct Lifter {
       if (!lift_tail(tail->first, tail->second)) return false;
       pos = next;
       return loop_back(tail->second, kNone, next);
+    }
+    // EXEC empty (set_exec): the jump is always taken.
+    if (bool k = true; name == "s_cbranch_execz" && s[kExecLo].kind == SKind::Mask && known(s[kExecLo].v, k) && !k) {
+      go_to(target);
+      return true;
     }
     if (name == "s_branch") {
       if (hint(target, kDupHint)) {
@@ -6325,7 +6409,26 @@ struct Lifter {
         if (d < s.size()) wrote[d] = true;
         if (d + 1 < s.size() && name.find("64") != std::string_view::npos) wrote[d + 1] = true;
       }
+      // `s_mov d, s` of what s held at a region's split: the wave copies it whatever EXEC is, so
+      // the skipped threads have it too (a saved mask, 0e25c0c0's siblings).
+      const bool move = name == (wave64 ? "s_mov_b64" : "s_mov_b32") && x.field(Field::SDST) < s.size() && x.field(Field::SSRC0) < s.size();
       for (Region& r : open) {
+        if (r.made_at == here) continue;
+        if (move) {
+          const uint32_t d = x.field(Field::SDST), f = x.field(Field::SSRC0);
+          const S& h = r.skip.s[f];
+          const bool same = !r.dirty[f] && h.kind == s[d].kind && h.v == s[d].v && h.a == s[d].a && h.b == s[d].b &&
+                            (!wave64 || (d + 1 < s.size() && f + 1 < s.size() && !r.dirty[f + 1] && r.skip.s[f + 1].kind == s[d + 1].kind &&
+                                         r.skip.s[f + 1].v == s[d + 1].v));
+          if (same) {
+            r.skip.s[d] = s[d];
+            if (wave64) r.skip.s[d + 1] = s[d + 1];
+            for (size_t k = 0; k < s.size(); ++k) {
+              if (k != d && !(wave64 && k == d + 1)) r.dirty[k] = r.dirty[k] || wrote[k];
+            }
+            continue;
+          }
+        }
         for (size_t k = 0; k < s.size(); ++k) r.dirty[k] = r.dirty[k] || wrote[k];
       }
     }
@@ -6948,7 +7051,8 @@ struct Lifter {
       if (waterfall_latches.count(here)) {
         // The lanes done leave; per thread the loop is over (the branch back is not taken).
         set_mask(x.field(Field::SDST), m.boolean(false));
-        scc = kNone;
+        // SCC: whether a lane is left, which it is not where the wave leaves (6477bea8 reads it).
+        scc = m.boolean(false);
         size_t q = i;
         for (;;) {
           rd::Instruction nx;

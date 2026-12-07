@@ -826,6 +826,39 @@ index into a table, 112) are next.
 * **A divergent loop's exit inside an if that ends at the latch** (`if (c) { x = 0; break; }` as
   the loop's last statement: the if's threads drop themselves from the loop's mask and EXEC is
   only restored by the back-edge tail): the ifs opened inside the loop join at the latch first.
+* **A divergent loop on a break mask** (LLVM's SI_LOOP; 36 refused compute programs, 2026-12-07):
+  `s_or sB, sC, sB` gathers the threads leaving (sB is 0 on the way in), `s_andn2 exec, exec, sB`
+  drops them, `s_cbranch_execnz` goes back while any is left, `s_or exec, exec, sB` after the loop
+  gives them back. Per thread: back while its EXEC bit is set; on the way out EXEC is true again
+  (the masks there as they are where the bit is clear). The break mask, 0 on the way in and no
+  lane on the way back, is the same register at the header (no phi). A region open around the
+  whole loop stays open (inside it EXEC is true). With it, what the walk met next:
+  - an if whose skipped threads come back by `s_or exec, exec, sD` with `sD = exec ^ saved` (no
+    execz): on the skip path the region's condition is false, so sD is known (write_exec);
+  - the instruction that makes an else (the flip, `s_or_saveexec`) counted its own changes (the
+    restored masks, D2) as writes inside the else, so the skipped side lost them: a region now
+    ignores the instruction that made it (`made_at`);
+  - `v_writelane` (a spill) and `s_mov d, s` inside a region run for the whole wave: where the
+    source held the same at the split, the skipped side has the slot / register too.
+  35 of the 36 lift; 6f126182's is an if whose join the back end laid out above it.
+* **Dead else** (4efd015d and 12 more): `s_and_saveexec s[2:3], s[0:1]` with s[0:1] a saved EXEC
+  (every running thread in it), then the else's `s_andn2 exec, s[2:3], exec`: EXEC is empty and
+  the `s_cbranch_execz` after it always jumps. Lifted as that jump; blocks only the dead code
+  reaches end `unreachable`. Ours are shorter than the game's (its else is kept).
+* **SCC kept** where the hardware keeps it: `s_ff1`, `s_flbit`, `s_brev` and `s_mov` to EXEC do
+  not write SCC (the lifter forgot it after the first three and every EXEC write; `s_brev` was even
+  modelled as setting it); after a waterfall SCC is 0 (the wave leaves when no lane is left;
+  6477bea8 selects on it). Input modifiers on `v_cvt_f32_f16` and `v_sin` / `v_cos` are the same
+  after the exact conversion: fabs / fneg of its result (14 programs). `v_mad_i32_i24` /
+  `v_mul_i32_i24` are `xbox.MadI24` / `MulI24` (PC form: the low 24 bits sign-extended).
+* **Blocks the back end moved** (the next refusal group, "a loop entered under a partial EXEC",
+  37 programs): `v_cmpx; s_cbranch_execz 1; s_branch far` puts the then side at the program's end,
+  and it jumps back up (6477bea8: chains of such blocks). The linear walk takes the join for a
+  loop header. The relayout before the walk (`relayout_once`) already puts such a then side back;
+  it missed a then side that jumps straight back (no trampoline past the end), trampolines whose
+  `s_endpgm` earlier steps had moved away, and stopped after 64 steps.
+Full compute run with these (2026-12-07): 2,384 lifted (+82), 298 refused, 268 identical kept;
+the hunk distance of 3 programs closer, 4 further; vertex / pixel guard 1274 / 1274.
 * **The atomic optimizer of a value that differs between lanes** (26 programs): the whole-wave
   section's DPP reduction (`WaveActiveSum`, wave_reduce) feeds the first lane's atomic, and each
   lane's result is the first lane's plus a whole-wave **prefix sum**: `v_cndmask vT, 0, vX`, a copy,

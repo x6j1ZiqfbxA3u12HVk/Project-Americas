@@ -202,7 +202,7 @@ identical. One batched recompile of the game's shaders only with the user's OK.
 
 | Stage | Programs | Lift | Round trip identical | Lift time (8 threads) |
 |---|---|---|---|---|
-| Compute | 2,682 | 2,302 (380 refused; 12-07: heap sizes from uses, SI_ELSE `s_or_saveexec` form, mul_hi on a loop counter) | **268** (245 + 10 packed halves + 5 if / else + 1 LDS fence + 7 LDS address at its use, 12-07) | ~370 s |
+| Compute | 2,682 | 2,384 (298 refused; 12-07: heap sizes from uses, both SI_ELSE forms, break-mask loops, dead elses, SCC kept, 24-bit signed multiplies) | **268** (245 + 10 packed halves + 5 if / else + 1 LDS fence + 7 LDS address at its use, 12-07) | ~370 s |
 | Vertex | 2,191 | 2,054 (136 refused, 1 pc invalid) | **780** of 2,055 (1 compile failed) | 10 s |
 | Pixel | 12,056 | 10,940 (1,114 refused, 2 pc invalid) | **1,274** of 10,942 (3 compile failed) | 235 s |
 
