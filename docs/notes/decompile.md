@@ -1226,4 +1226,5 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   load; ours sinks both into the branch that uses the value. In the game's code an `s_getpc`
   code-table read (side effects: no load is sunk past it) follows both texture loads; in our IR
   the table chain comes first (operand 0 of the fadd that also reads the first texture). Not
-  confirmed: AM_MOVE refuses to move the annotateHandle across the table load.
+  confirmed: AM_MOVE cannot test it (its moves apply before `optimize` and `sink_to_uses`, which
+  place the block again); a test needs a switch in `sink_to_uses` itself.

@@ -270,8 +270,8 @@ y before x (lost 35), pure values stopping at the first store (lost 23).
    compiler sinks a texture load into the branch that uses it unless an `s_getpc` code-table read
    (side effects) follows it in the block; in 13f8426c the game's code has the table read after
    both texture loads, our IR before (`sink_to_uses` puts the table chain first as the fadd's
-   operand 0). The AM_MOVE test could not move the annotateHandle across the read; next: let the
-   lab move an annotation with its load, or test with a hand-edited .ll.
+   operand 0). AM_MOVE cannot test it (it moves before `optimize` / `sink_to_uses`, which place
+   the block again); next: a lab switch inside `sink_to_uses`.
 6. Small ones: `s_add_i32 | s_sub_i32` (7, udiv steps' register order), `s_mov s, 0x10000 |
    s_mov s, 0` (6, constant order).
 
