@@ -12,7 +12,8 @@
 # Vertex programs (--stage vs) go through a graphics pipeline with no PS (lab: the VS's code is
 # the same with or without one) and the input layout the VS's signature gives (xbox-roundtrip
 # graphics; docs/notes/decompile-vs.md); <name>.rt.vs.bin is compared. Pixel programs (--stage
-# ps) need a VS whose outputs match their inputs: <name>.partner.dxil beside them.
+# ps) need a VS whose outputs match their inputs: <name>.partner.dxil beside them, and take their
+# render targets' formats from <name>.rtv where there is one (docs/notes/decompile-ps.md).
 import os
 import subprocess
 import sys
@@ -38,6 +39,10 @@ def check(job):
             cmd = [tool, "graphics", str(dxil), "-", str(prefix), str(rs)]
         elif partner.exists():
             cmd = [tool, "graphics", str(partner), str(dxil), str(prefix), str(rs)]
+            # The render targets' formats the game's export patches show (am-shaders lift).
+            rtv = dxil.with_suffix(".rtv")
+            if rtv.exists():
+                cmd += ["--rtv", rtv.read_text().strip()]
         else:
             return name, "compile failed", "no partner VS (<name>.partner.dxil)"
     r = subprocess.run(cmd, capture_output=True, text=True, creationflags=BELOW_NORMAL)

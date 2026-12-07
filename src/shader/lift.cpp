@@ -10,6 +10,7 @@
 #include <string_view>
 #include <unordered_set>
 
+#include "shader/lift_ps.h"
 #include "shader/rdna2.h"
 
 namespace am::shader {
@@ -205,6 +206,7 @@ struct Lifter {
   // program (lift() checks after the module's dead code is gone).
   std::map<Value, std::pair<uint32_t, uint32_t>> desc_words;  // stand-in -> (descriptor, dword)
   std::vector<Value> stand_ins;
+  PsLift ps;  // a pixel program's interface (lift_ps.cpp)
   // v_cubeid / sc / tc / ma (kind 0-3) of a direction: __XB_Cube_*, which a cube texture's sample
   // reads the direction back from (DXC's TextureCube coordinates; the calls left unused go).
   struct Cube { int kind; Value x, y, z; };
@@ -1066,6 +1068,46 @@ struct Lifter {
   // then per lane `readfirstlane(old) + WavePrefixCountBits(true) * v` (the lab). Undone: no
   // region (every thread does its own atomic: the count is its one), the result read back.
   size_t atomic_end = 0;  // while in a head: where EXEC comes back
+  // A pixel program's discard (LLVM's SI_KILL as the back end lowers it; docs/notes/decompile-ps.md):
+  // `s_andn2 live, live, cond` (the lanes still live, the entry EXEC's copy, lose those that
+  // discard: EXEC under v_cmpx or a region, or a compare's mask), then `s_cbranch_scc0` to the
+  // early exit (no lane left: EXEC moves, `exp null done vm`, s_endpgm). DXIL discard(cond); a
+  // thread that runs on is live, so the live mask stays true (the back end's `s_wqm t, live` and
+  // `s_and exec, saved, t` after it give EXEC back as it was). `i`: past the branch.
+  bool kill(const rd::Instruction& x, size_t& i, bool& matched) {
+    matched = false;
+    const uint32_t d = x.field(Field::SDST);
+    if (x.field(Field::SSRC0) != d || !is_mask(d)) return true;
+    bool live = false;
+    if (!known(s[d].v, live) || !live) return true;
+    rd::Instruction br;
+    size_t j = i;
+    if (rd::decode(code, j, br) != rd::DecodeStatus::Ok || !br.info || std::string_view(br.info->name) != "s_cbranch_scc0") return true;
+    j += br.dwords;
+    // The exit: only EXEC moves before `exp null` and s_endpgm.
+    size_t q = static_cast<size_t>(static_cast<int64_t>(j) + static_cast<int16_t>(br.field(Field::SIMM16)));
+    for (bool exported = false;;) {
+      rd::Instruction y;
+      if (q <= i || rd::decode(code, q, y) != rd::DecodeStatus::Ok || !y.info) return true;
+      const std::string_view yn = y.info->name;
+      q += y.dwords;
+      if (yn == "s_endpgm") {
+        if (!exported) return true;
+        break;
+      }
+      if (yn == "exp" && y.field(Field::TGT) == 9 && !exported) exported = true;
+      else if ((yn.starts_with("s_and_b") || yn.starts_with("s_mov_b")) && y.field(Field::SDST) == kExecLo && !exported) continue;
+      else if (yn != "s_nop" && !yn.starts_with("s_waitcnt")) return true;
+    }
+    Value cond;
+    if (!mask(x.field(Field::SSRC1), cond)) return false;
+    m.dx_call(82, "discard", kNone, m.void_type(), {m.i1()}, dxil::Attr::None, {cond});
+    set_mask(d, m.boolean(true));
+    scc = kNone;
+    i = j;
+    matched = true;
+    return true;
+  }
   bool atomic_head(const rd::Instruction& x, size_t& i, bool& matched) {
     matched = false;
     if (x.encoding != rd::Encoding::Vopc) return true;
@@ -1544,9 +1586,10 @@ struct Lifter {
   // ---- the program's start ----
 
   bool start() {
-    if (p.stage != HwStage::Cs) return fail(std::string("stage ") + hw_stage_name(p.stage) + " (compute only so far)");
+    if (p.stage != HwStage::Cs && p.stage != HwStage::Ps) return fail(std::string("stage ") + hw_stage_name(p.stage) + " (compute and pixel only so far)");
     wave64 = !p.wave32;
-    m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
+    if (p.stage == HwStage::Ps) m.set_graphics(dxil::Stage::Pixel);
+    else m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
     // The console compiler takes wave32 from the front end's options, not WaveSize: the
     // GDK's `-D__XBOX_ENABLE_WAVE32=1` (gpu-overview.md, "Xbox shader compiler directive") is
     // `!xbox.compiler.options = !{!{!"__XBOX_ENABLE_WAVE32", !"1"}}` in the DXIL, read under the
@@ -1582,6 +1625,7 @@ struct Lifter {
           return fail("root type " + std::to_string(r.root));
       }
     }
+    if (p.stage == HwStage::Ps) return ps.begin(p, info, m, v, error);
     // COMPUTE_PGM_RSRC2: the user SGPRs, then the group ids enabled (x, y, z), then the group
     // info; the thread ids in v0 (x), v1 (y), v2 (z) as TIDIG_COMP_CNT enables them.
     const uint32_t rsrc2 = p.cs_rsrc2;
@@ -2661,7 +2705,9 @@ struct Lifter {
     }
     // MODE's f16 / f64 rounding (bits 2-3) set to nearest even before a conversion to f16: the
     // back end's way to round as DXIL's f32tof16 / fptrunc do (the DXIL op says it already).
-    if (name == "s_setreg_imm32_b32" && k == (1u | 2u << 6 | 1u << 11) && x.literal() == 0) return true;
+    // Toward zero (3) around a pixel program's 16-bit interpolation (v_interp_p2_f16), as the back
+    // end sets it for that instruction alone.
+    if (name == "s_setreg_imm32_b32" && k == (1u | 2u << 6 | 1u << 11) && (x.literal() == 0 || (x.literal() == 3 && p.stage == HwStage::Ps))) return true;
     // The flat scratch base the console compiler sets in its own prologue.
     if (name == "s_setreg_imm32_b32" && ((k & 63) == kHwRegFlatScratchLo || (k & 63) == kHwRegFlatScratchHi)) return true;
     return fail(std::string(name) + (name.starts_with("s_setreg") ? " hwreg " + std::to_string(k & 63) : ""));
@@ -3236,6 +3282,45 @@ struct Lifter {
     return write_v(x, r, true);
   }
 
+  // A pixel program's derivatives (ddx / ddy: DXIL DerivCoarseX / Y, DerivFineX / Y, ops 83-86):
+  // the back end reads lanes of the quad (ds_swizzle or DPP quad_perm) and subtracts them. A quad
+  // read in a pixel program is first a stand-in (the value and the pattern, quad_reads); a
+  // v_sub_f32 of two of one value in a derivative's patterns is the derivative (derivative()); a
+  // stand-in still used otherwise is learned (kQuadHint, by its place) and the program lifted
+  // again with the quad read made there (docs/notes/decompile-ps.md).
+  static constexpr uint32_t kQuadHint = 0x60000;
+  struct QuadRead {
+    Value val = kNone;
+    uint32_t pattern = 0;  // q0 | q1 << 2 | q2 << 4 | q3 << 6 (DPP's quad_perm control)
+    size_t at = 0;
+  };
+  std::map<Value, QuadRead> quad_reads;
+  bool quad_stand_in(Value val, const uint32_t q[4], Value& r) {
+    if (p.stage != HwStage::Ps || !hints || hints->count({pos, kQuadHint})) return false;
+    r = m.xor_(m.undef(m.i32()), m.u32(0x9ad00000u | static_cast<uint32_t>(quad_reads.size())));
+    quad_reads[r] = {val, q[0] | q[1] << 2 | q[2] << 4 | q[3] << 6, pos};
+    return true;
+  }
+  bool derivative(const rd::Instruction& x, std::string_view name, bool& done) {
+    done = false;
+    if (quad_reads.empty() || x.form != rd::Form::Plain) return true;
+    const bool v3 = x.encoding == rd::Encoding::Vop3;
+    if (v3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OMOD) || x.field(Field::CLAMP))) return true;
+    uint32_t f0 = x.field(Field::SRC0), f1 = v3 ? x.field(Field::SRC1) : 256 + x.field(Field::VSRC1);
+    if (f0 < 256 || f1 < 256) return true;
+    if (name == "v_subrev_f32") std::swap(f0, f1);
+    const auto a = quad_reads.find(v[f0 - 256]), b = quad_reads.find(v[f1 - 256]);
+    if (a == quad_reads.end() || b == quad_reads.end() || a->second.val != b->second.val) return true;
+    // (minuend, subtrahend) patterns: coarse x [1,1,1,1] - [0,0,0,0], coarse y [2,2,2,2] - [0,0,0,0],
+    // fine x [1,1,3,3] - [0,0,2,2], fine y [2,3,2,3] - [0,1,0,1].
+    static const uint32_t kDerivs[4][3] = {{0x55, 0x00, 83}, {0xAA, 0x00, 84}, {0xF5, 0xA0, 85}, {0xEE, 0x44, 86}};
+    for (const auto& d : kDerivs) {
+      if (a->second.pattern != d[0] || b->second.pattern != d[1]) continue;
+      done = true;
+      return write_v(x, dx_f32(d[2], {f32(a->second.val)}), true);
+    }
+    return true;
+  }
   // A quad permute (each lane of a quad reads lane q[i] of it) as HLSL's quad ops:
   // QuadReadLaneAt when every lane reads the same one, QuadReadAcrossX / Y / Diagonal for the
   // three swaps. Anything else is not a quad op HLSL has.
@@ -3268,6 +3353,10 @@ struct Lifter {
     if (val == kNone) return fail("v" + std::to_string(src) + " read before written");
     const uint32_t q[4] = {ctrl & 3, (ctrl >> 2) & 3, (ctrl >> 4) & 3, (ctrl >> 6) & 3};
     Value r;
+    if (quad_stand_in(val, q, r)) {
+      v[vd] = r;
+      return true;
+    }
     if (!quad_perm(val, q, r)) return fail(std::string(name) + " of quad permute " + std::to_string(ctrl));
     v[vd] = mark(r, false);
     return true;
@@ -3383,6 +3472,21 @@ struct Lifter {
   }
 
   bool valu(const rd::Instruction& x, std::string_view name) {
+    if (name == "v_sub_f32" || name == "v_subrev_f32") {
+      bool done = false;
+      if (!derivative(x, name, done)) return false;
+      if (done) return true;
+    }
+    // A pixel program's interpolation in VOP3 form (16-bit attributes; lift_ps.cpp): an f16 result
+    // is a min16float's register (half_reg).
+    if (name.starts_with("v_interp_")) {
+      if (p.stage != HwStage::Ps) return fail(std::string(name) + " outside a pixel program");
+      Value r = kNone;
+      bool half = false;
+      if (!ps.interp_vop3(x, name, v, r, half, error)) return false;
+      v[x.field(Field::VDST)] = half ? half_reg(r, false) : r;
+      return true;
+    }
     if (name == "v_add_f16" || name == "v_sub_f16" || name == "v_subrev_f16" || name == "v_mul_f16" || name == "v_max_f16" || name == "v_min_f16" ||
         name == "v_rcp_f16" || name == "v_fma_f16" || name == "v_fmac_f16" || name == "v_exp_f16" || name == "v_fract_f16" || name == "v_log_f16" ||
         name == "v_sqrt_f16" || name == "v_rsq_f16") {
@@ -4248,6 +4352,13 @@ struct Lifter {
   // Diagonal, else WaveReadLaneAt of the lane the masks give.
   bool swizzle(Value val, uint32_t off, uint32_t vd) {
     Value r;
+    if (off & 0x8000) {
+      const uint32_t q[4] = {off & 3, (off >> 2) & 3, (off >> 4) & 3, (off >> 6) & 3};
+      if (quad_stand_in(val, q, r)) {
+        v[vd] = r;
+        return true;
+      }
+    }
     if (form == LiftForm::Console) {
       const bool fl = m.type_of(val) == m.f32();
       const dxil::Type t = fl ? m.f32() : m.i32();
@@ -4767,9 +4878,12 @@ struct Lifter {
     if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128)) return fail(nm + " (tfe, lwe or r128)");
     const bool a16 = x.field(Field::A16) != 0;
     if (x.field(Field::D16)) return fail(nm + " with 16-bit data (not lifted yet)");
-    if (a16 && name != "image_load" && name != "image_load_mip" && name != "image_store") return fail(nm + " with 16-bit addresses (not lifted yet)");
+    if (a16 && name != "image_load" && name != "image_load_mip" && name != "image_store" && name != "image_sample" && name != "image_sample_b" &&
+        name != "image_sample_d" && name != "image_sample_lz" && name != "image_sample_l" && name != "image_gather4_lz") {
+      return fail(nm + " with 16-bit addresses (not lifted yet)");
+    }
     if (name.starts_with("image_atomic_")) return image_atomic(x, name);
-    enum class K { Load, LoadMip, Store, Sample, SampleLz, SampleL, GatherLz, GatherL, SampleCLz } k;
+    enum class K { Load, LoadMip, Store, Sample, SampleLz, SampleL, GatherLz, GatherL, SampleCLz, SampleB, SampleD, SampleC, GetLod } k;
     if (name == "image_load") k = K::Load;
     else if (name == "image_load_mip") k = K::LoadMip;
     else if (name == "image_store") k = K::Store;
@@ -4779,6 +4893,12 @@ struct Lifter {
     else if (name == "image_gather4_lz" || name == "image_gather4_lz_o") k = K::GatherLz;
     else if (name == "image_gather4_l" || name == "image_gather4_l_o") k = K::GatherL;  // XB_GatherLevel
     else if (name == "image_sample_c_lz" || name == "image_sample_c_lz_o") k = K::SampleCLz;  // SampleCmpLevelZero: the compare value first
+    // Implicit derivatives (pixel programs; compute: SM 6.6's quad derivatives): SampleBias, SampleGrad
+    // (its gradients before the coordinates), SampleCmp, CalculateLevelOfDetail(Unclamped).
+    else if (name == "image_sample_b" || name == "image_sample_b_o") k = K::SampleB;
+    else if (name == "image_sample_d" || name == "image_sample_d_o") k = K::SampleD;
+    else if (name == "image_sample_c" || name == "image_sample_c_o") k = K::SampleC;
+    else if (name == "image_get_lod") k = K::GetLod;
     else return fail(nm + " (MIMG)");
     const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
     // dim: 1D, 2D, 3D, cube, 1D array, 2D array, 2D MSAA, 2D MSAA array.
@@ -4792,11 +4912,38 @@ struct Lifter {
     const bool nsa = x.has_field(Field::NSA) && x.field(Field::NSA) != 0;
     static const Field kNsa[] = {Field::VADDRA, Field::VADDRB, Field::VADDRC, Field::VADDRD, Field::VADDRE, Field::VADDRF,
                                  Field::VADDRG, Field::VADDRH, Field::VADDRI, Field::VADDRJ, Field::VADDRK, Field::VADDRL};
+    const bool sampled = k == K::Sample || k == K::SampleLz || k == K::SampleL || k == K::GatherLz || k == K::GatherL || k == K::SampleCLz ||
+                         k == K::SampleB || k == K::SampleD || k == K::SampleC || k == K::GetLod;
+    // The address registers, in GFX10's order: the offsets (_o), the bias (_b), the compare value
+    // (_c), a dword each; the gradients (_d); the coordinates and the level. With a16 the gradients
+    // and the coordinates are 16 bits, two to a register, each group from a register of its own.
+    const bool offs = name.ends_with("_o");
+    const uint32_t extras = (offs ? 1 : 0) + (k == K::SampleB ? 1 : 0) + (k == K::SampleCLz || k == K::SampleC ? 1 : 0);
+    const uint32_t grad_dims = dim == 0 || dim == 4 ? 1 : dim == 2 ? 3 : 2;
+    const uint32_t grads = k == K::SampleD ? 2 * grad_dims : 0;
+    if (k == K::SampleD && dim == 3) return fail(nm + " of a cube (not lifted yet)");
+    // Address j's register (from VADDR, or the NSA list) and half (-1: the whole register).
+    const auto slot = [&](uint32_t j, uint32_t& dword, int& half) {
+      half = -1;
+      if (!a16 || (sampled && j < extras)) {
+        dword = j;
+        return;
+      }
+      if (!sampled) {
+        dword = j / 2, half = static_cast<int>(j % 2);
+        return;
+      }
+      const uint32_t g = j - extras;
+      if (g < grads) dword = extras + g / 2, half = static_cast<int>(g % 2);
+      else dword = extras + (grads + 1) / 2 + (g - grads) / 2, half = static_cast<int>((g - grads) % 2);
+    };
     const auto addr = [&](uint32_t j, Value& out) {
       // a16: two to a register, each 16 bits. The back end packs constants that fit (the lab:
-      // Load(int3(0, 0, 0))): the halves of the constant.
-      const uint32_t half = a16 ? j % 2 : 0;
-      if (a16) j /= 2;
+      // Load(int3(0, 0, 0))): the halves of the constant. A sampled address is a min16float's
+      // fpext (DXC's: the back end folds it into a16).
+      int half_i = -1;
+      slot(j, j, half_i);
+      const uint32_t half = half_i > 0 ? 1u : 0u;
       uint32_t r = x.field(Field::VADDR) + j;
       if (nsa && j > 0) {
         if (j - 1 >= 12) return fail(nm + " address");
@@ -4804,17 +4951,18 @@ struct Lifter {
       }
       out = v[r];
       if (out == kNone) return fail("v" + std::to_string(r) + " read before written");
-      if (a16) {
+      if (half_i >= 0 && sampled) {
+        out = m.cast(dxil::Cast::FpExt, half_of(out, half != 0), m.f32());
+        return true;
+      }
+      if (half_i >= 0) {
         uint32_t c = 0;
         if (!constant(out, c)) return fail(nm + " with 16-bit addresses not constants (not lifted yet)");
         out = m.u32(half ? c >> 16 : c & 0xFFFFu);
       }
       return true;
     };
-    const bool sampled = k == K::Sample || k == K::SampleLz || k == K::SampleL || k == K::GatherLz || k == K::GatherL || k == K::SampleCLz;
-    // The address registers before the coordinates: the offsets (_o), the compare value.
-    const bool offs = name.ends_with("_o");
-    const uint32_t first = (k == K::SampleCLz ? 1 : 0) + (offs ? 1 : 0);
+    const uint32_t first = extras + grads;
     // (Loads and stores address texels: unnormalized, as they always are.)
     if (sampled && x.field(Field::UNORM)) return fail(nm + " with unnormalized coordinates");
     const uint32_t nc = kCoords[dim];
@@ -4822,9 +4970,14 @@ struct Lifter {
     for (uint32_t j = 0; j < nc; ++j) {
       if (!addr(first + j, co[j])) return false;
     }
-    Value lod = kNone, compare = kNone;
+    Value lod = kNone, compare = kNone, bias = kNone;
     if ((k == K::LoadMip || k == K::SampleL || k == K::GatherL) && !addr(first + nc, lod)) return false;
-    if (k == K::SampleCLz && !addr(offs ? 1 : 0, compare)) return false;
+    if ((k == K::SampleCLz || k == K::SampleC) && !addr(extras - 1, compare)) return false;
+    if (k == K::SampleB && !addr(offs ? 1 : 0, bias)) return false;
+    std::vector<Value> grad(grads);
+    for (uint32_t j = 0; j < grads; ++j) {
+      if (!addr(extras + j, grad[j])) return false;
+    }
     // _o: the texel offsets, 6-bit signed fields at bits 0, 8, 16 of a constant (HLSL's
     // immediate offsets).
     int32_t texel_off[3] = {0, 0, 0};
@@ -4839,8 +4992,13 @@ struct Lifter {
     for (const Value c : co) all_uniform = all_uniform && uniform(c);
     if (lod != kNone) all_uniform = all_uniform && uniform(lod);
     if (compare != kNone) all_uniform = all_uniform && uniform(compare);
+    if (bias != kNone) all_uniform = all_uniform && uniform(bias);
+    for (const Value g : grad) all_uniform = all_uniform && uniform(g);
+    // (A16's halves come as floats already.)
+    const auto fl = [&](Value a) { return m.type_of(a) == m.f32() ? a : f32(a); };
     if (sampled) {
-      for (Value& c : co) c = f32(c);
+      for (Value& c : co) c = fl(c);
+      for (Value& g : grad) g = fl(g);
       // A float array slice: the back end rounds it (v_rndne_f32); DXC's is the slice itself.
       std::vector<Value> g;
       if ((dim == 4 || dim == 5) && dx_args(co[nc - 1], 26, g) && g.size() == 1) co[nc - 1] = g[0];
@@ -4889,7 +5047,7 @@ struct Lifter {
     } else {
       uint32_t si = 0;
       if (!sampler_of(x.field(Field::SSAMP) * 4, si)) return false;
-      if (k == K::SampleCLz && !comparison_sampler(si)) return false;
+      if ((k == K::SampleCLz || k == K::SampleC) && !comparison_sampler(si)) return false;
       const Value sh = use(si, dxil::ResourceKind::Sampler);
       if (sh == kNone) return false;
       // Offsets: 0 for the texture's dimensions, undef past them.
@@ -4945,14 +5103,46 @@ struct Lifter {
       if (k == K::SampleCLz) {
         result = m.dx_call(65, "sampleCmpLevelZero", f32t, rr,
                            {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
-                           {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), f32(compare)});
+                           {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), fl(compare)});
       }
       if (k == K::Sample) {
         result = m.dx_call(60, "sample", f32t, rr, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t},
                            dxil::Attr::ReadOnly, {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), uf});
       }
-      const Value l = k == K::SampleLz ? m.f32c(0.0f) : lod != kNone ? f32(lod) : kNone;
-      if (k != K::SampleCLz && k != K::Sample) result = m.dx_call(62, "sampleLevel", f32t, rr,
+      if (k == K::SampleB) {
+        result = m.dx_call(61, "sampleBias", f32t, rr, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t},
+                           dxil::Attr::ReadOnly,
+                           {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), fl(bias), uf});
+      }
+      if (k == K::SampleC) {
+        result = m.dx_call(64, "sampleCmp", f32t, rr, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t},
+                           dxil::Attr::ReadOnly,
+                           {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), fl(compare), uf});
+      }
+      if (k == K::SampleD) {
+        // ddx's components, then ddy's; undef past the texture's dimensions.
+        const auto g = [&](uint32_t axis, uint32_t c) { return c < grad_dims ? grad[axis * grad_dims + c] : uf; };
+        result = m.dx_call(63, "sampleGrad", f32t, rr,
+                           {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t, f32t, f32t, f32t, f32t, f32t},
+                           dxil::Attr::ReadOnly,
+                           {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), g(0, 0), g(0, 1), g(0, 2),
+                            g(1, 0), g(1, 1), g(1, 2), uf});
+      }
+      if (k == K::GetLod) {
+        // x: the level clamped to the texture's (CalculateLevelOfDetail), y: unclamped.
+        if (dmask & ~3u) return fail(nm + " of dmask " + std::to_string(dmask));
+        if (dim == 4 || dim == 5) return fail(nm + " of an array (not lifted yet)");
+        uint32_t n = 0;
+        for (uint32_t j = 0; j < 2; ++j) {
+          if (!(dmask >> j & 1)) continue;
+          const Value lv = m.dx_call(81, "calculateLOD", f32t, f32t, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, m.i1()}, dxil::Attr::ReadOnly,
+                                     {h, sh, coord(0, true), coord(1, true), coord(2, true), m.boolean(j == 0)});
+          v[vd + n++] = mark(i32(lv), all_uniform);
+        }
+        return true;
+      }
+      const Value l = k == K::SampleLz ? m.f32c(0.0f) : lod != kNone ? fl(lod) : kNone;
+      if (k == K::SampleLz || k == K::SampleL) result = m.dx_call(62, "sampleLevel", f32t, rr,
                          {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
                          {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), l});
     }
@@ -5294,6 +5484,8 @@ struct Lifter {
       case rd::Encoding::Vop3p: ok = vop3p(x, name); break;
       case rd::Encoding::Ds: ok = ds(x, name); break;
       case rd::Encoding::FlatGlobal: ok = global(x, name); break;
+      case rd::Encoding::Vintrp: ok = ps.interp(x, name, v, error); break;
+      case rd::Encoding::Exp: ok = exec_true() ? ps.exp(x, v, error) : fail("exp under a narrowed EXEC"); break;
       default: ok = fail(std::string(name) + " (" + rd::encoding_name(x.encoding) + ")"); break;
     }
     return ok;
@@ -5807,6 +5999,11 @@ struct Lifter {
         continue;
       }
       if (atomic_end && here >= atomic_end) atomic_end = 0;
+      if (p.stage == HwStage::Ps && name == (wave64 ? "s_andn2_b64" : "s_andn2_b32")) {
+        bool matched = false;
+        if (!kill(x, i, matched)) return fail("dword " + std::to_string(here) + ": " + error);
+        if (matched) continue;
+      }
       if (name == "v_cmpx_eq_i32" || name == "v_cmpx_eq_u32") {
         bool matched = false;
         if (!atomic_head(x, i, matched)) return fail("dword " + std::to_string(here) + ": " + error);
@@ -6281,6 +6478,8 @@ bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
 bool lift(const NativeProgram& program, std::span<const uint32_t> original, const LiftInfo& info, LiftForm form, dxil::Module& m,
           std::string& error, std::vector<LiftSampler>* samplers) {
   std::vector<uint32_t> relaid(original.begin(), original.end());
+  // A pixel program's exports in their 32-bit form (lift_ps.cpp).
+  if (program.stage == HwStage::Ps && !PsLift::patch_exports(program, relaid, error)) return false;
   // Each dword's place in the original code (the program's descriptor loads are listed by it).
   std::vector<int64_t> origin(relaid.size());
   for (size_t q = 0; q < origin.size(); ++q) origin[q] = static_cast<int64_t>(q);
@@ -6297,6 +6496,14 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
     l.hints = &hints;
     l.origin = &origin;
     if (l.run() && !l.retry) {
+      if (program.stage == HwStage::Ps && !m.finish(error)) return false;
+      // A quad read used other than by a derivative: made there on the next attempt.
+      bool again = false;
+      for (const auto& [x, q] : l.quad_reads) {
+        if (m.resolve(x) == x) again = hints.emplace(std::make_pair(q.at, Lifter::kQuadHint), char{1}).second || again;
+      }
+      if (again) continue;
+      if (program.stage == HwStage::Ps && !l.ps.stand_ins_gone(m, error)) return false;
       // A descriptor's dwords used as data other than GetDimensions' fields: not lifted.
       if (!l.stand_ins.empty()) {
         if (!m.finish(error)) return false;

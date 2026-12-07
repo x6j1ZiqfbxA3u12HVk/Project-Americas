@@ -896,6 +896,11 @@ void Module::entry_metadata() {
     };
     signatures = md_node({list(inputs_, input_masks_), list(outputs_, output_masks_), kNone});
   }
+  if (!view_id_state_.empty()) {
+    std::vector<Value> words;
+    for (const uint32_t w : view_id_state_) words.push_back(u32(w));
+    named_metadata("dx.viewIdState", {md_node({md_value(aggregate(array(i32_, static_cast<uint32_t>(words.size())), words))})});
+  }
   const Md entry = md_node({md_value(main_), md_string("main"), signatures, resources, md_node(props)});
   named_metadata("dx.entryPoints", {entry});
 }

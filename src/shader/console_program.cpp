@@ -100,7 +100,30 @@ bool read_blob(std::span<const uint8_t> blob, NativeBlob& out, std::string& erro
         return false;
       }
     }
-    if (s.stage == HwStage::Ps) read(p, record + kRecordSize + 0x134, prog.ps_input_addr);  // 0 when short
+    if (s.stage == HwStage::Ps) {
+      // Left empty when the record is shorter (the program's other stages still load).
+      const uint64_t e = record + kRecordSize;
+      read(p, e + 0x134, prog.ps_input_addr);  // 0 when short
+      uint32_t count = 0;
+      if (read(p, e + 0x124, count) && count <= 32 && e + 0x24 + uint64_t{count} * 8 <= p.size()) {
+        for (uint32_t k = 0; k < count; ++k) {
+          const uint8_t* q = p.data() + e + 0x24 + k * 8;
+          prog.ps_inputs.push_back({q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]});
+        }
+      }
+      read(p, e + 0x128, prog.ps_rsrc2);
+      read(p, e + 0x138, prog.ps_db_shader_control);
+      if (read(p, e + 0x148, prog.ps_patch_dwords) && prog.ps_patch_dwords <= 10) {
+        for (uint32_t mrt = 0; mrt < 8; ++mrt) {
+          const uint64_t at = e + 0x14c + uint64_t{mrt} * 404;
+          NativeProgram::ExportPatch patch;
+          patch.mrt = mrt;
+          if (!read(p, at, patch.offset) || patch.offset == 0xFFFFFFFFu || at + 404 > p.size()) continue;
+          std::memcpy(patch.code, p.data() + at + 4, sizeof(patch.code));
+          prog.ps_patches.push_back(patch);
+        }
+      }
+    }
     if (s.stage == HwStage::Ms) {
       // E + 0x18c + 16: SPI_SHADER_PGM_RSRC2_GS; E + 0x448: u16 lanes, u16 maximum vertices, u16
       // maximum primitives, u8 user SGPRs, u8 output topology (2: triangles).

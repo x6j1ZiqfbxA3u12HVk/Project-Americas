@@ -95,6 +95,27 @@ struct NativeProgram {
   // position x y z w, front face, ancillary, sample coverage, fixed-point position). The same
   // offset in ref\VIctory-7900XTX-main crates\victory-shader\src\native.rs.
   uint32_t ps_input_addr = 0;
+  // Pixel only, the rest of the stage data (E = record + 0x54; the layout lobomfz--victory-xmem
+  // crates\victory-shader\src\native.rs `ps_io` documents, checked against the GDK's dump):
+  // E + 0x24 up to 32 inputs of 8 bytes (usage, signature register, component mask, the v_interp
+  // attribute, default value, second register of a packed pair, parameter slot, flags: bit 0 flat,
+  // 1 linear, 3 fp16, 4 two fp16 values a dword), E + 0x124 their count, E + 0x128
+  // SPI_SHADER_PGM_RSRC2_PS (user SGPRs in bits 1-5), E + 0x138 DB_SHADER_CONTROL, E + 0x148 the
+  // export patches' size in dwords, E + 0x14c one patch per render target: u32 its place in the
+  // code (dwords, -1: none), then the export code for each color export format in 10 slots of 10
+  // dwords (ZERO, 32_R, 32_GR, 32_AR, FP16_ABGR, UNORM16, SNORM16, UINT16, SINT16, 32_ABGR). The
+  // console's pipeline creation copies one slot into the code for the target's format (GDKX
+  // graphics-pso-overview.md, "Constraints on Derived Pipeline State Objects").
+  struct PsInput {
+    uint8_t usage = 0, reg = 0, mask = 0, attr = 0, def = 0, reg2 = 0, slot = 0, flags = 0;
+  };
+  struct ExportPatch {
+    uint32_t mrt = 0, offset = 0;
+    uint32_t code[10][10] = {};
+  };
+  std::vector<PsInput> ps_inputs;
+  uint32_t ps_rsrc2 = 0, ps_db_shader_control = 0, ps_patch_dwords = 0;
+  std::vector<ExportPatch> ps_patches;
 };
 
 struct NativeBlob {

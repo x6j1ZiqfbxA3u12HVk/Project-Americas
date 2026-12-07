@@ -9,6 +9,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "shader/console_program.h"
 #include "shader/container.h"
 #include "shader/lift.h"
+#include "shader/lift_ps.h"
 #include "survey.h"
 
 namespace fs = std::filesystem;
@@ -37,7 +39,8 @@ void write_file(const fs::path& path, std::span<const uint8_t> bytes) {
 // One container's programs: lifted, assembled and validated; the DXIL, its root signature and
 // the game's program written to `out_dir` as <name>.dxil, <name>.rs, <name>.game.bin (the
 // last for refused programs too).
-void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only, std::vector<Result>& results) {
+// `only`: the one hardware stage to lift (every stage when not set).
+void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shader::HwStage> only, std::vector<Result>& results) {
   const std::string stem = narrow(file.stem().wstring());
   std::string error;
   auto view = FileView::open(file, error);
@@ -50,7 +53,7 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
     return;
   }
   shader::LiftInfo info;
-  if (!psv || !shader::read_psv0(psv->data, info, error)) {
+  if (!psv || !shader::read_psv0(psv->data, info, error) || !shader::read_psv0_signatures(psv->data, info, error)) {
     results.push_back({stem, "", "unreadable", psv ? error : "no PSV0 part"});
     return;
   }
@@ -58,7 +61,7 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
   for (const shader::NativeBlob& b : console->blobs) {
     for (const shader::NativeProgram& p : b.programs) {
       Result r{stem + "_" + std::to_string(index++), shader::hw_stage_name(p.stage)};
-      if (compute_only && p.stage != shader::HwStage::Cs) continue;
+      if (only && p.stage != *only) continue;
       const auto bytes = b.code(p);
       const std::span<const uint32_t> code(reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / 4);
       // The PC form, validated; then the console form (Xbox intrinsics, for the round trip) with
@@ -115,6 +118,20 @@ void lift_file(const fs::path& file, const fs::path& out_dir, bool compute_only,
           else write_file(out_dir / widen(r.name + ".pc.bad.bc"), shader::dxil::write_bitcode(pc));
           write_file(out_dir / widen(r.name + ".rs"), shader::serialize_root_signature(rs));
           write_file(out_dir / widen(r.name + ".game.bin"), bytes);
+          // A pixel program's round trip (scripts/roundtrip.py --stage ps): its partner vertex
+          // program and its render targets' formats.
+          if (p.stage == shader::HwStage::Ps) {
+            shader::dxil::Module vs;
+            std::string why;
+            if (shader::partner_vs(info, shader::LiftForm::Console, vs, why) && vs.finish(why)) {
+              const host::CompileResult pv = host::assemble_dxil(shader::dxil::write_bitcode(vs), false);
+              if (pv.ok) write_file(out_dir / widen(r.name + ".partner.dxil"), pv.dxil);
+              else why = pv.messages.substr(0, 300);
+            }
+            if (!why.empty()) r.message = "partner: " + why;
+            const std::string rtv = shader::rtv_formats(p, code, info);
+            if (!rtv.empty()) write_file(out_dir / widen(r.name + ".rtv"), std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rtv.data()), rtv.size()));
+          }
         }
       }
       for (char& ch : r.message) {
@@ -139,11 +156,15 @@ std::string reason(const std::string& message) {
 
 int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& out_dir) {
   std::vector<fs::path> files;
-  const bool every_compute = wanted == "cs";
+  // `cs` / `ps`: every compute / pixel program.
+  std::optional<shader::HwStage> only;
+  if (wanted == "cs") only = shader::HwStage::Cs;
+  if (wanted == "ps") only = shader::HwStage::Ps;
+  const bool every = only.has_value();
   std::error_code ec;
   for (const auto& e : fs::directory_iterator(pack_dir, ec)) {
     if (e.path().extension() != L".dxbc") continue;
-    if (every_compute || istarts_with_ascii(narrow(e.path().filename().wstring()), wanted)) files.push_back(e.path());
+    if (every || istarts_with_ascii(narrow(e.path().filename().wstring()), wanted)) files.push_back(e.path());
   }
   std::sort(files.begin(), files.end());
   if (files.empty()) {
@@ -160,7 +181,7 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
     workers.emplace_back([&] {
       for (size_t i; (i = next++) < files.size();) {
         std::vector<Result> mine;
-        lift_file(files[i], out_dir, every_compute, mine);
+        lift_file(files[i], out_dir, only, mine);
         const std::lock_guard<std::mutex> g(lock);
         results.insert(results.end(), mine.begin(), mine.end());
       }

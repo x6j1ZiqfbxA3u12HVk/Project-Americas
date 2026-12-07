@@ -44,8 +44,16 @@ struct LiftInfo {
   std::vector<LiftResource> resources;
   uint32_t threads[3] = {0, 0, 0};
   std::string entry;
+  // Graphics stages (read_psv0_signatures, lift_ps.cpp): PSV0's signature elements, as DXIL's
+  // signature metadata has them (name, index, component type, semantic kind, interpolation, rows,
+  // columns, start row and column), and a pixel shader's depth output and sample frequency.
+  std::vector<dxil::SigElement> inputs, outputs;
+  uint8_t depth_output = 0, sample_frequency = 0;
+  // DXIL's dx.viewIdState from PSV0's input-output dependency table (empty: not given).
+  std::vector<uint32_t> view_id_state;
 };
 bool read_psv0(std::span<const uint8_t> psv0, LiftInfo& out, std::string& error);
+bool read_psv0_signatures(std::span<const uint8_t> psv0, LiftInfo& out, std::string& error);
 
 // The root signature a program was compiled against, rebuilt from its root layout, used
 // resources and PSV0: D3D12's terms (version 1.1). A range's class and space are the used

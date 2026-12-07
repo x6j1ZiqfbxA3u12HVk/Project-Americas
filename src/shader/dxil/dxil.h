@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace am::shader::dxil {
@@ -326,6 +327,8 @@ class Module {
   // The target triple: "dxil-ms-dx" (PC); the console's front end writes "dxil-ms-xb2" (Xbox
   // Series), and its compiler reads the front end's options (!xbox.compiler.options) only then.
   void set_triple(std::string_view t) { triple_ = t; }
+  // dx.viewIdState (graphics): input scalars, output scalars, each input scalar's output mask.
+  void set_view_id_state(std::vector<uint32_t> v) { view_id_state_ = std::move(v); }
   const std::string& triple() const { return triple_; }
   // Before any instruction: lay the module out as DXC writes it. Every annotateHandle call kept
   // (one per use, never merged); a constant operand of a commutative operator on the right; and
@@ -341,6 +344,7 @@ class Module {
   void sink_to_uses();   // dxc_layout_: values just before their first use
   std::string producer_ = "Project Americas DXIL writer";
   std::string triple_ = "dxil-ms-dx";
+  std::vector<uint32_t> view_id_state_;
   Type intern(TypeInfo t);
   Value constant(ValueKind k, Type t, uint64_t bits);
   Value add_value(ValueKind k, Type t, uint64_t bits);
