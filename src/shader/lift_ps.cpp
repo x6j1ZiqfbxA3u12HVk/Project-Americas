@@ -472,6 +472,33 @@ bool PsLift::interp_vop3(const rd::Instruction& x, std::string_view name, Vgprs&
   return error = std::string(name) + " (not yet)", false;
 }
 
+bool PsLift::mov_halves(const rd::Instruction& x, Value& lo, Value& hi, bool& is16, std::string& error) {
+  is16 = false;
+  const NativeProgram::PsInput* in = input_of(x.field(Field::ATTR), error);
+  if (!in) return false;
+  if (!(in->flags & 0x18)) return true;
+  is16 = true;
+  if (x.field(Field::VSRC) != 2) return error = "v_interp_mov_f32 of P1" + std::to_string(x.field(Field::VSRC)) + " of a 16-bit attribute (not yet)", false;
+  const uint32_t chan = x.field(Field::ATTRCHAN);
+  Value out[2] = {kNone, kNone};
+  for (uint32_t k = 0; k < 2; ++k) {
+    // Halves 2c and 2c + 1 of the attribute (one a dword: the high half is no element's).
+    uint32_t reg = 0, comp = 0, id = 0, row = 0, col = 0;
+    std::string why;
+    if (!half_of(*in, 2 * chan + k, reg, comp, why) || !element_at(reg, comp, id, row, col, why)) {
+      if (k == 0) return error = why, false;
+      continue;
+    }
+    const dxil::SigElement& e = info_->inputs[id];
+    if (e.comp != 8) return error = "a 16-bit attribute's half in a 32-bit element", false;
+    if (e.interp != 1) return error = "v_interp_mov_f32 of an interpolated 16-bit element", false;
+    out[k] = load(id, row, col);
+  }
+  lo = out[0];
+  hi = out[1];
+  return true;
+}
+
 bool PsLift::interp(const rd::Instruction& x, std::string_view name, Vgprs& v, std::string& error) {
   dxil::Module& m = *m_;
   const uint32_t vd = x.field(Field::VDST), src = x.field(Field::VSRC);

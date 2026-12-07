@@ -260,7 +260,21 @@ bool vs_inputs(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, dxil::Valu
 
 bool vs_export(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, uint32_t tgt, uint32_t en, bool compr, const dxil::Value (&src)[4],
                const std::unordered_map<dxil::Value, dxil::Value>& halves, const std::unordered_map<dxil::Value, dxil::Value>& halves_hi,
-               std::string& error) {
+               std::string& error, dxil::Value vertex) {
+  // A mesh program's lane writes vertex `vertex` (kNone: a vertex program's one output).
+  const auto store = [&](uint32_t id, uint8_t col, dxil::Value val) {
+    if (vertex == dxil::kNone) m.store_output(id, col, val);
+    else m.store_vertex_output(id, col, val, vertex);
+  };
+  // The half a register's low or high half holds: the lifter's where it knows it, else its
+  // bits' (f16tof32, then to half: the same value; a register a join merged, a phi).
+  const auto half_in = [&](dxil::Value r, bool hi) {
+    const auto& map = hi ? halves_hi : halves;
+    if (const auto it = map.find(r); it != map.end()) return it->second;
+    const dxil::Value bits = hi ? m.bin(dxil::Bin::LShr, r, m.u32(16)) : r;
+    const dxil::Value f = m.dx_call(131, "legacyF16ToF32", dxil::kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {bits});
+    return m.cast(dxil::Cast::FpTrunc, f, m.f16());
+  };
   if (compr) {
     error = "a 16-bit export (exp compr)";
     return false;
@@ -310,13 +324,7 @@ bool vs_export(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, uint32_t t
               error = "exp of a register not written";
               return false;
             }
-            const auto& map = c % 2 ? halves_hi : halves;
-            const auto it = map.find(src[d]);
-            if (it == map.end()) {
-              error = "a packed 16-bit output (" + s.name + ") of a register holding no known half";
-              return false;
-            }
-            m.store_output(vs.out_id[k], static_cast<uint8_t>(c - lo), it->second);
+            store(vs.out_id[k], static_cast<uint8_t>(c - lo), half_in(src[d], c % 2 != 0));
           }
         }
       }
@@ -352,18 +360,13 @@ bool vs_export(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, uint32_t t
       dxil::Value val = src[c];
       if (comp == 8) {
         // A half: the one the register's low half holds (exported in a 32-bit register each).
-        const auto it = halves.find(src[c]);
-        if (it == halves.end()) {
-          error = "a 16-bit output (" + s.name + ") of a register holding no known half";
-          return false;
-        }
-        val = it->second;
+        val = half_in(src[c], false);
       } else if (is_16(comp)) {
         val = m.cast(dxil::Cast::Trunc, src[c], m.i16());
       } else if (comp == 9) {
         val = m.bitcast(src[c], m.f32());
       }
-      m.store_output(vs.out_id[k], static_cast<uint8_t>(c - lo), val);
+      store(vs.out_id[k], static_cast<uint8_t>(c - lo), val);
     }
   }
   return true;

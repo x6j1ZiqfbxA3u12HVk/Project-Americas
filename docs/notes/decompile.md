@@ -1238,3 +1238,40 @@ repository), which
 `am-shaders lift` applies to the console form (`AMERICAS_LIFT_MOVES=0`: rules only). The order
 does not change what a program computes. State: `cache\shaders\order-search\state.tsv`. First:
 6ba1e5d9 identical with one move (1:19:20), in 5 s.
+
+## Lifting everything (12-08; the user: every program lifts first, identity after)
+Valid DXIL (the PC form validates) for every program is the gate; bit-identity comes back after.
+Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 11,753 + 47 /
+12,056, MS 8,664 / 8,765 (mesh new); ES+GS (390) not yet.
+* **Mesh programs** (`lift ms`): user data from s8; s3 = (flat id >> 6 or 5) << 24; v5 = group id
+  x max(threads, vertices, primitives); the lane is `flat & (wave - 1)`. `s_sendmsg` GS_ALLOC_REQ
+  (SIMM16 & 0xF == 9) takes M0 = prims << 12 | verts: `SetMeshOutputCounts`. The `v_cmpx` region
+  that holds it runs for all lanes (its dummy `exp pos0` with no components skipped, its dummy
+  `exp prim` an `emitIndices(0, 0, 0, 0)`). `exp prim`: `emitIndices(flat, the 9-bit fields at
+  bits 0, 10, 20)`, zero where bit 31 is set. pos / param exports: `storeVertexOutput` at vertex
+  = flat. DXC's limit: sum(element columns) x 4 x align32(max vertices) <= 32 KiB; where it does
+  not fit the maxima are capped to the lane count and the counts UMin'd (71 programs still over:
+  65-71 components at 128 vertices; to drop at pipeline creation the outputs the PS does not read).
+* **Per-lane descriptors** (`vcopy`): `v_mov_b32 vN, sK` of a descriptor dword keeps the S
+  (not a value); `v_readfirstlane` gives it back. A descriptor waterfall (`v_readfirstlane sK+j,
+  vI+j` x 4 or 8, `v_cmp_eq_u64`, `s_and_saveexec`, the body, `s_xor exec` latch) is
+  NonUniformResourceIndex of the heap index. Heap descriptors of one kind meeting at a join: one
+  descriptor whose index is a phi.
+* **Back-edge tails with a way out** (`lift_tail`): `for (...; ++i < n;)` checks the count in the
+  tail laid out above the header; a uniform forward branch past the latch there is lifted as
+  anywhere else (71 pixel programs).
+* **Joins laid out before a way in** (`kJoinDomHint`): a branch back from code the "loop header"
+  does not dominate is the back end's tail merge, no loop. The header's dominator is learned with
+  that way counted and the program lifted again (values made on the other way no longer reused
+  there: the 19 "annotateHandle does not dominate" invalid programs). A check that refused such
+  branches instead lost 1,009 compute programs: these lift fine as joins with phis.
+* **A shared body after an out-of-line block** (`relayout_tail_body`): a block past the program's
+  end that leaves by `s_branch M1` into code [M1, M2) another path runs too, and by conditional
+  jumps to M2, gets its own copy of [M1, M2) (as before LLVM's tail merge); relayout_tail then
+  places it (47 pixel programs: `if (a) { if (c) body } else { if (d) body }`).
+* Smaller: `s_cmp_eq/lg_u64`, 64-bit vector compares, any `quad_perm`, d16 image loads,
+  `image_sample_d_cl`, 16-bit attributes through `v_interp_mov`, `v_lshlrev_b64` of any pair,
+  `s_bitset1` on a root's high dword.
+* Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
+  with each dword's origin) and prints the first layout's refusal where the reverse post-order
+  layout is tried next.

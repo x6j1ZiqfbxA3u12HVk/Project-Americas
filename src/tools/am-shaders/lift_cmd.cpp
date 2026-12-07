@@ -124,9 +124,14 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       if (only && p.stage != *only) continue;
       if (!picked.empty() && std::find(picked.begin(), picked.end(), at) == picked.end()) continue;
       // A vertex program's interface: its signatures and the fetch shader's attribute map.
-      if (p.stage == shader::HwStage::Vs && !shader::read_vs_io(view->bytes(), b.record(p), info.vs, error)) {
+      if ((p.stage == shader::HwStage::Vs || p.stage == shader::HwStage::Ms) && !shader::read_vs_io(view->bytes(), b.record(p), info.vs, error)) {
         results.push_back({r.name, r.stage, "unreadable", error});
         continue;
+      }
+      // (A mesh program fetches nothing; its record's output table is a vertex program's.)
+      if (p.stage == shader::HwStage::Ms) {
+        info.vs.attrs.clear();
+        info.vs.inputs.clear();
       }
       const auto bytes = b.code(p);
       const std::span<const uint32_t> code(reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / 4);
@@ -182,7 +187,7 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
         // signature packing).
         std::vector<shader::ConsoleOption> options;
         if (p.wave32) options.push_back({shader::kOptionWave32, "1"});
-        if (p.stage == shader::HwStage::Vs && info.vs.packed()) options.push_back({shader::kOptionSignaturePacking, "1"});
+        if ((p.stage == shader::HwStage::Vs || p.stage == shader::HwStage::Ms) && info.vs.packed()) options.push_back({shader::kOptionSignaturePacking, "1"});
         if (cf.ok && !options.empty()) {
           auto with = shader::with_console_options(cf.dxil, options, error);
           if (with) cf.dxil = std::move(*with);
@@ -267,6 +272,7 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
   if (wanted == "cs") only = shader::HwStage::Cs;
   if (wanted == "ps") only = shader::HwStage::Ps;
   if (wanted == "vs") only = shader::HwStage::Vs;
+  if (wanted == "ms") only = shader::HwStage::Ms;
   std::map<std::string, std::vector<int>> listed;  // container (lower case) -> programs (empty: all)
   std::vector<std::string> prefixes;
   if (wanted.starts_with("@")) {

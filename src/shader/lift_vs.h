@@ -73,6 +73,6 @@ bool vs_inputs(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, dxil::Valu
 // f16 a register's low / high half holds, where the lifter knows it (a 16-bit output's value).
 bool vs_export(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, uint32_t tgt, uint32_t en, bool compr, const dxil::Value (&src)[4],
                const std::unordered_map<dxil::Value, dxil::Value>& halves, const std::unordered_map<dxil::Value, dxil::Value>& halves_hi,
-               std::string& error);
+               std::string& error, dxil::Value vertex = dxil::kNone);  // vertex: a mesh lane's (lane n: vertex n)
 
 }  // namespace am::shader

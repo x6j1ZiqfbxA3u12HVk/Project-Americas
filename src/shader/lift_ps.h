@@ -38,6 +38,9 @@ class PsLift {
   bool begin(const NativeProgram& p, const LiftInfo& info, dxil::Module& m, Vgprs& v, std::string& error);
   // v_interp_p1_f32 / p2_f32 / mov_f32 (VINTRP).
   bool interp(const rdna2::Instruction& x, std::string_view name, Vgprs& v, std::string& error);
+  // v_interp_mov_f32 of a 16-bit attribute (`is16`): the dword's two halves (f16; `hi` kNone
+  // where nothing holds it), the provoking vertex's.
+  bool mov_halves(const rdna2::Instruction& x, dxil::Value& lo, dxil::Value& hi, bool& is16, std::string& error);
   // v_interp_p1ll_f16 / p2_f16 (VOP3: 16-bit attributes, one or two halves a dword). `half`: `out`
   // is a min16float (the lifter keeps its register's bits beside it).
   bool interp_vop3(const rdna2::Instruction& x, std::string_view name, Vgprs& v, dxil::Value& out, bool& half, std::string& error);
