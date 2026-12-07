@@ -734,6 +734,14 @@ struct Lifter {
     return (l < 0 || r < 0) ? -1 : (l ^ r);
   }
   std::unordered_map<Value, std::tuple<char, Value, Value>> parts_of;  // and/or/xor of masks
+  // Whether x is true wherever c is: x is c, or a side of an and c is made of.
+  bool implies(Value c, Value x, int depth = 0) const {
+    if (c == x || assume(x, c, true) == 1) return true;
+    if (depth > 6) return false;
+    const auto it = parts_of.find(c);
+    if (it == parts_of.end() || std::get<0>(it->second) != 'a') return false;
+    return implies(std::get<1>(it->second), x, depth + 1) || implies(std::get<2>(it->second), x, depth + 1);
+  }
   Value b_op(char op, Value a, Value b) {
     const Value r = op == 'a' ? b_and(a, b) : op == 'o' ? b_or(a, b) : b_xor(a, b);
     if (r != a && r != b && !m.is_constant(r) && !parts_of.count(r) && !not_of.count(r)) parts_of[r] = {op, a, b};
@@ -1160,6 +1168,8 @@ struct Lifter {
           if (t == 1 && f == 0) merged = c;
           else if (t == 0 && f == 1) merged = b_not(c);
           else if (t >= 0 && t == f) merged = m.boolean(t == 1);
+          // (True inside, and the skip path's own value is true wherever c is: that value.)
+          else if (t == 1 && f < 0 && implies(c, in[skip].st.s[r].v)) merged = in[skip].st.s[r].v;
         }
         out.s[r] = {SKind::Mask, merged != kNone ? merged : phi(m.i1(), [&](const State& st) { return st.s[r].v; })};
       } else if (!divergent && std::all_of(in.begin(), in.end(), [&](const Edge& e) {
@@ -1770,7 +1780,14 @@ struct Lifter {
       restore(keep);
       bool k;
       if (!ok || (known(e, k) && !k)) break;  // they stay out (an inner region's end)
-      if (!known(e, k)) return fail("EXEC widened to part of a region's skipped threads");
+      if (!known(e, k)) {
+        // Part of them: two narrowings with no vector work between (`v_cmpx a; s_mov sI, exec;
+        // v_cmpx b`, one region on a && b) and the inner one's end (`s_mov exec, sI`: a). Where
+        // the region's condition implies it, the paths join and EXEC stays narrowed to it.
+        if (!implies(open.back().cond, e)) return fail("EXEC widened to part of a region's skipped threads");
+        if (!join_open_region()) return false;
+        break;
+      }
       if (!join_open_region()) return false;
     }
     Value e;
@@ -3016,10 +3033,11 @@ struct Lifter {
     uint32_t k = 0;
     if ((name == "s_brev_b32" || name == "s_not_b32") && constant(a, k)) {
       const uint32_t r2 = name == "s_not_b32" ? ~k : bit_reverse(k);
-      scc = m.boolean(r2 != 0);
+      if (name == "s_not_b32") scc = m.boolean(r2 != 0);
       return set_scalar(dst, m.u32(r2));
     }
     if (name == "s_not_b32") r = m.xor_(a, m.u32(0xFFFFFFFFu));
+    else if (name == "s_abs_i32") r = dx_i32(37, "binary", {a, m.sub(m.u32(0), a)});  // abs(x): IMax(x, -x)
     else if (name == "s_brev_b32") r = dx_i32(30, "unary", {a});           // Bfrev
     else if (name == "s_bcnt1_i32_b32") r = dx_i32(31, "unaryBits", {a});  // Countbits
     else if (name == "s_ff1_i32_b32") r = dx_i32(32, "unaryBits", {a});    // FirstbitLo
@@ -4201,6 +4219,10 @@ struct Lifter {
       if (!vop_sources(x, a, 2)) return false;
       return write_v(x, mul24(a[0], a[1], kNone), false);
     }
+    if (name == "v_xnor_b32") {  // ~(a ^ b)
+      if (!vop_sources(x, a, 2)) return false;
+      return write_v(x, m.xor_(m.xor_(a[0], a[1]), m.u32(0xFFFFFFFFu)), false);
+    }
     if (name == "v_mul_i32_i24" || name == "v_mad_i32_i24") {
       const bool mad = name == "v_mad_i32_i24";
       if (!vop_sources(x, a, mad ? 3 : 2)) return false;
@@ -4378,11 +4400,12 @@ struct Lifter {
     }
     // The 64 bits a:b shifted right by a constant, the low half: (b >> c) | (a << (32 - c)) (HLSL's
     // funnel of two words; the back end's of a T#'s width field across dwords 1 and 2).
-    if (name == "v_alignbit_b32") {
+    // (v_alignbyte_b32: the same by whole bytes.)
+    if (name == "v_alignbit_b32" || name == "v_alignbyte_b32") {
       if (!vop_sources(x, a, 3)) return false;
       uint32_t c = 0;
-      if (!constant(a[2], c)) return fail("v_alignbit_b32 by a variable amount");
-      c &= 31;
+      if (!constant(a[2], c)) return fail(std::string(name) + " by a variable amount");
+      c = name == "v_alignbyte_b32" ? (c & 3) * 8 : c & 31;
       if (c == 0) return write_v(x, a[1], false);
       return write_v(x, m.or_(shift(dxil::Bin::LShr, a[1], m.u32(c)), shift(dxil::Bin::Shl, a[0], m.u32(32 - c))), false);
     }
@@ -7372,22 +7395,34 @@ bool relayout_once(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
     if (!J) continue;
     int64_t T;
     sopp_branch(code[J], static_cast<int64_t>(J), T, u);
-    if (T <= static_cast<int64_t>(J) || !is_start(T)) continue;
-    size_t tb2 = static_cast<size_t>(T);
-    while (tb2 < code.size() && (code[tb2] == kSnop || (code[tb2] >> 16) == 0xBF8C)) ++tb2;  // s_nop, s_waitcnt
-    int64_t back;
-    if (tb2 >= code.size() || !sopp_branch(code[tb2], static_cast<int64_t>(tb2), back, u) || !u || back != static_cast<int64_t>(H)) continue;
-    bool after_end = false;
-    for (size_t q = static_cast<size_t>(T) >= 3 ? static_cast<size_t>(T) - 3 : 0; q < static_cast<size_t>(T); ++q) after_end = after_end || code[q] == 0xBF810000u;
-    if (!after_end) continue;
+    // (Or J goes straight back to H: 6477bea8, a second if laid out so after the first's move.)
+    const bool direct = T == static_cast<int64_t>(H);
+    size_t tb2 = SIZE_MAX;
+    if (!direct) {
+      if (T <= static_cast<int64_t>(J) || !is_start(T)) continue;
+      tb2 = static_cast<size_t>(T);
+      while (tb2 < code.size() && (code[tb2] == kSnop || (code[tb2] >> 16) == 0xBF8C)) ++tb2;  // s_nop, s_waitcnt
+      int64_t back;
+      if (tb2 >= code.size() || !sopp_branch(code[tb2], static_cast<int64_t>(tb2), back, u) || !u || back != static_cast<int64_t>(H)) continue;
+      // After the end: back over s_nop, s_waitcnt and the other trampolines (`s_branch`; earlier
+      // steps made some s_nop) to an s_endpgm.
+      size_t q = static_cast<size_t>(T);
+      int64_t tt;
+      bool uq = false;
+      while (q > 0 && (code[q - 1] == kSnop || (code[q - 1] >> 16) == 0xBF8C ||
+                       (sopp_branch(code[q - 1], static_cast<int64_t>(q - 1), tt, uq) && uq))) {
+        --q;
+      }
+      if (q == 0 || code[q - 1] != 0xBF810000u) continue;
+    }
     // The true side is entered only by P and branches only inside itself (and J); nothing else
-    // goes to T.
+    // goes to T (the trampoline; H itself is the skip's target).
     bool clean = true;
     for (const auto& [q, t] : branches) {
       const bool from_in = q >= static_cast<size_t>(B) && q < J, to_in = t >= B && t <= static_cast<int64_t>(J);
       if (q == P || q == J || q == tb2) continue;
       if (from_in != to_in && !(from_in && t == static_cast<int64_t>(J))) clean = false;
-      if (t == T || t == static_cast<int64_t>(tb2)) clean = false;
+      if (!direct && (t == T || t == static_cast<int64_t>(tb2))) clean = false;
     }
     for (size_t q = static_cast<size_t>(B); q < J && clean; ++q) clean = code[q] != 0xBF810000u;  // no s_endpgm in it
     if (!clean) continue;
@@ -7404,7 +7439,7 @@ bool relayout_once(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
     out[P + ylen] = kSnop;
     for (size_t q = P + 1; q < static_cast<size_t>(B); ++q) out[q + ylen] = code[q];
     out[J] = kSnop;
-    out[tb2] = kSnop;
+    if (!direct) out[tb2] = kSnop;
     // Branch offsets and s_getpc_b64 + s_add_u32 literals.
     for (size_t k = 0; k < starts.size(); ++k) {
       const size_t q = starts[k];
@@ -7657,7 +7692,9 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   // Each dword's place in the original code (the program's descriptor loads are listed by it).
   std::vector<int64_t> origin(relaid.size());
   for (size_t q = 0; q < origin.size(); ++q) origin[q] = static_cast<int64_t>(q);
-  for (int n = 0; n < 64 && (relayout_once(relaid, origin) || relayout_tail(relaid, origin) || relayout_unshare(relaid, origin)); ++n) {
+  // (Each step makes a branch an s_nop, moves a block or unshares one: bounded by the code.)
+  const size_t steps = relaid.size();
+  for (size_t n = 0; n < steps && (relayout_once(relaid, origin) || relayout_tail(relaid, origin) || relayout_unshare(relaid, origin)); ++n) {
   }
   const std::span<const uint32_t> code(relaid);
   // Lifted again while a loop header's guess was wrong (each attempt learns at least one more).

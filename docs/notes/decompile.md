@@ -856,7 +856,23 @@ index into a table, 112) are next.
   and it jumps back up (6477bea8: chains of such blocks). The linear walk takes the join for a
   loop header. The relayout before the walk (`relayout_once`) already puts such a then side back;
   it missed a then side that jumps straight back (no trampoline past the end), trampolines whose
-  `s_endpgm` earlier steps had moved away, and stopped after 64 steps.
+  `s_endpgm` earlier steps had moved away, and stopped after 64 steps (now: bounded by the
+  code's size). Still refused (33): the code after a join jumping into the middle of a moved
+  then side (270edd9c and 4 more), moved blocks into tail-merged code (15da2851), a `for`
+  loop's condition copied into the latch tail, which jumps into the body (9f5259a0). These need
+  a general reordering of the blocks (a CFG layout pass), not one more shape.
+* **Two narrowings, one region** (179531c8 and 9 more): `v_cmpx a; s_mov sI, exec; v_cmpx b` with
+  no vector work between makes one region on a && b; the inner end `s_mov exec, sI` gives EXEC
+  `a`, part of the skipped threads. Where the region's condition implies the new EXEC (`implies`:
+  a side of the and), the paths join and EXEC stays narrowed (the next vector work splits on
+  it); in the join a mask true inside and implied by the condition keeps its skip-path value.
+* Small ones: `s_abs_i32` (IMax(x, -x); SCC = D != 0), `v_xnor_b32`, `v_alignbyte_b32` (alignbit
+  by whole bytes). Not yet: `ds_write_b16` / `ds_read_u16` (16-bit groupshared; the LDS model is
+  dwords, a read-modify-write would race), `v_movrels` / `v_movreld` (registers by index), the
+  integer division's variants (29: selects of the divisor, the atomic base), ray queries (64:
+  PSV0 resource kind 16, RTAccelerationStructure).
+  Full compute run (2026-12-07): 2,409 lifted (+25), 273 refused, 268 identical kept; hunk
+  distance 3 closer, 2 further; vertex / pixel guard 1274 / 1274.
 Full compute run with these (2026-12-07): 2,384 lifted (+82), 298 refused, 268 identical kept;
 the hunk distance of 3 programs closer, 4 further; vertex / pixel guard 1274 / 1274.
 * **The atomic optimizer of a value that differs between lanes** (26 programs): the whole-wave
