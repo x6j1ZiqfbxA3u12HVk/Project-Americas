@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <unordered_set>
 
 namespace am::shader::dxil {
@@ -1976,6 +1977,7 @@ void Module::sink_to_uses() {
       for (const uint32_t l : lanes) group_of[l] = g;
       groups.push_back(lanes);
     };
+    std::set<std::pair<uint64_t, uint64_t>> stored_outputs;  // the output elements (id, row) grouped
     for (size_t i = list.size() - 1; i-- > 0;) {
       const Inst& in = insts_[list[i]];
       if (!live(in)) continue;
@@ -1984,6 +1986,35 @@ void Module::sink_to_uses() {
         const std::string& n = callee(in).name;
         if (n.starts_with("dx.op.rawBufferStore.") || n.starts_with("dx.op.bufferStore.")) fv = 5, ev = 9;
         else if (n.starts_with("dx.op.textureStore.")) fv = 6, ev = 10;
+        else if (stage_ == Stage::Vertex && n.starts_with("dx.op.storeOutput.") && in.ops.size() == 6) {
+          // A vertex program's output vector: a storeOutput per component, the element's last
+          // seeds the group of the element's values in component order (054982396142). Vertex
+          // only: in pixel programs the group can go above a value its members share
+          // (02e03d34: `%33` after its users; the open dominance bug).
+          const Value id = resolve(in.ops[2]), row = resolve(in.ops[3]);
+          if (!stored_outputs.insert({values_[id].bits, values_[row].bits}).second) continue;
+          std::vector<std::pair<uint64_t, uint32_t>> cols;
+          for (const uint32_t j : list) {
+            const Inst& o = insts_[j];
+            if (o.op != Op::Call || o.ops.size() != 6 || !callee(o).name.starts_with("dx.op.storeOutput.")) continue;
+            if (resolve(o.ops[2]) != id || resolve(o.ops[3]) != row) continue;
+            cols.push_back({values_[resolve(o.ops[4])].bits, j});
+          }
+          std::stable_sort(cols.begin(), cols.end());
+          std::vector<uint32_t> lanes;
+          for (const auto& [col, j] : cols) {
+            const Value v = resolve(insts_[j].ops[5]);
+            if (values_[v].kind != ValueKind::Inst) continue;
+            const uint32_t d = lane_of(insts_[j].ops[5]);
+            if (d == kNone) {
+              lanes.clear();
+              break;
+            }
+            if (std::find(lanes.begin(), lanes.end(), d) == lanes.end()) lanes.push_back(d);
+          }
+          try_group(lanes, false);
+          continue;
+        }
       }
       if (ev) {
         std::vector<uint32_t> lanes;
