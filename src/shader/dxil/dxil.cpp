@@ -528,6 +528,7 @@ Value Module::flat_thread_id_in_group() { return dx_call(96, "flattenedThreadIdI
 namespace {
 // DXIL's resource properties (the annotateHandle constant): kind in bits 0-7, UAV bit 12.
 constexpr uint32_t kPropsUav = 1u << 12;
+constexpr uint32_t kPropsRov = 1u << 13;  // a rasterizer ordered UAV
 constexpr uint32_t kPropsSamplerCmp = 1u << 15;  // a comparison sampler
 }  // namespace
 
@@ -573,8 +574,9 @@ uint32_t Module::declare_resource(const Resource& r) {
     std::vector<Md> rec{md_u32(id), md_value(undef(pointer(st))), md_string(""), md_u32(r.space), md_u32(r.reg), md_u32(1),
                         md_u32(static_cast<uint32_t>(r.kind))};
     if (uav) {
+      // Globally coherent, has a counter, rasterizer ordered.
       const Md f = md_value(boolean(false));
-      rec.insert(rec.end(), {f, f, f, ext});
+      rec.insert(rec.end(), {f, f, md_value(boolean(r.rov)), ext});
     } else {
       rec.insert(rec.end(), {md_u32(0), ext});
     }
@@ -593,7 +595,7 @@ Value Module::resource_handle(uint32_t resource) {
 Value Module::annotate(Value handle, uint32_t resource) {
   const Resource& r = resources_[resource];
   const uint32_t uav = r.c == ResourceClass::Uav ? kPropsUav : 0u;
-  uint32_t p0 = static_cast<uint32_t>(r.kind) | uav, p1 = 0;
+  uint32_t p0 = static_cast<uint32_t>(r.kind) | uav | (r.rov ? kPropsRov : 0u), p1 = 0;
   if (r.c == ResourceClass::CBuffer) {
     p0 = static_cast<uint32_t>(ResourceKind::CBuffer);
     p1 = (r.bytes + 15) / 16 * 16;

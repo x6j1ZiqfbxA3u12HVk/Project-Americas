@@ -1272,6 +1272,27 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
 * Smaller: `s_cmp_eq/lg_u64`, 64-bit vector compares, any `quad_perm`, d16 image loads,
   `image_sample_d_cl`, 16-bit attributes through `v_interp_mov`, `v_lshlrev_b64` of any pair,
   `s_bitset1` on a root's high dword.
+* **Cube SampleGrad**: the back end's face-space gradients of each 3D gradient G (lab, A =
+  |ma(P)| / 2): dS = (A sc(G) - sc(P) ma(G) / 2) / (2 A^2), dT the same of tc. G is read back from
+  its `v_cubesc` / `v_cubetc` in the addresses (`cube_dir`), the same direction in both.
+* **A cube sample shared by two paths** (the face a phi of two `v_cubeid`s): the jumping path
+  lifts its own copy of the stretch (`kDupHint`; `tail_copy` now also ends on an `s_branch`).
+* **Static samplers chosen by a branch** (`split_sampler`): S# words that are phis of constants
+  at one join (`if (c) s0 = 0x92; else s0 = 0`: wrap or clamp) split the access by the words'
+  values, each side its own static sampler, joined after (DXC's sample in each side).
+* **A copy of an unwritten VGPR** (`v_mov vD, vS`, vS written on no path: the register
+  allocator's copy of a phi's undef) leaves vD unwritten: undef where paths meet.
+* **A value on some paths, an address on others** (root / table / heap / code addresses): undef
+  on those, as for descriptors' words.
+* **ROV (POPS)**: SPI_SHADER_PGM_RSRC2_PS bit 25 (LOAD_COLLISION_WAVEID): the SGPR after the
+  primitive mask holds the collision wave id; the back end waits for the overlapping waves
+  (`s_setreg HW_REG_POPS_PACKER`, an `s_sleep` loop on `src_pops_exiting_wave_id`) and ends with
+  `s_mov m0, 0` + `s_sendmsg MSG_ORDERED_PS_DONE`. Lifted: the wait and the end removed
+  (`pops_unwait`), the id 0, every UAV rasterizer ordered (metadata isROV, properties bit 13).
+* **f16**: a register holding a constant read as a half; `v_med3_f16` (`xbox.Med3_F16`, opcode
+  300; PC: max(min(a, b), min(max(a, b), c))); abs / clamp / omod on f16 instructions; d16 on
+  every sample (the f16 overload); `v_fma_mix*` op_sel bit 2 is src2's half.
+* **Divergent loops (SCC form) inside an outer if**: the region stays open around the loop.
 * Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
   with each dword's origin) and prints the first layout's refusal where the reverse post-order
   layout is tried next.

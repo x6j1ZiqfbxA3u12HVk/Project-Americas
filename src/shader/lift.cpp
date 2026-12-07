@@ -56,7 +56,8 @@ struct S {
 constexpr uint32_t kVcc = 106, kNull = 125, kExecLo = 126, kExecHi = 127, kLiteral = 255;
 
 // HWREG ids (s_setreg / s_getreg).
-constexpr uint32_t kHwRegFlatScratchLo = 20, kHwRegFlatScratchHi = 21;
+constexpr uint32_t kHwRegFlatScratchLo = 20, kHwRegFlatScratchHi = 21, kHwRegPopsPacker = 25;
+constexpr uint32_t kPopsExitingWaveId = 239;  // the source operand src_pops_exiting_wave_id
 
 // The Xbox front end's intrinsics the lifter writes in the console form: name and opcode (its
 // first argument), as the GDK's dxc emits them.
@@ -69,6 +70,7 @@ constexpr XboxOp kMed3I32{"xbox.Med3_I32", 13};
 // __XB_Cube_ID / MA / SC / TC (v_cubeid / ma / sc / tc; dxc-xbox-intrinsics.md).
 constexpr XboxOp kCube[] = {{"xbox.Cube_ID", 17}, {"xbox.Cube_SC", 19}, {"xbox.Cube_TC", 20}, {"xbox.Cube_MA", 18}};
 constexpr XboxOp kMed3U32{"xbox.Med3_U32", 16};
+constexpr XboxOp kMed3F16{"xbox.Med3_F16", 300};  // (the GDK's dxc, -enable-16bit-types)
 // __XB_MadU24 / __XB_MulU24 (v_mad_u32_u24 / v_mul_u32_u24 of the low 24 bits of their operands;
 // dxc-xbox-intrinsics.md): (a, b, c) and (a, b), in the source's order.
 constexpr XboxOp kMadU24{"xbox.MadU24", 22};
@@ -516,6 +518,27 @@ struct Lifter {
     }
     return false;
   }
+  // The direction G of a `v_cubesc` / `v_cubetc` (kind 1 / 2) in x other than of the sampled
+  // direction P: a cube SampleGrad's face-space gradient is made of G's (cube_grads).
+  bool cube_dir(Value x, int kind, const Cube& sampled, Cube& out, int& budget) const {
+    if (--budget < 0) return false;
+    x = peel(x);
+    if (const auto it = cube_of.find(x); it != cube_of.end()) {
+      const Cube& c = it->second;
+      if (c.kind != kind || (same(c.x, sampled.x) && same(c.y, sampled.y) && same(c.z, sampled.z))) return false;
+      out = c;
+      return true;
+    }
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Bin && in.op != dxil::Op::Cast) return false;
+    for (const Value o : in.ops) {
+      int b = budget;
+      if (cube_dir(o, kind, sampled, out, b)) return true;
+    }
+    return false;
+  }
   // Whether integer arithmetic made x of stand-ins (as far as `budget` goes).
   bool has_stand_in(Value x, int& budget) const {
     if (--budget < 0) return false;
@@ -594,7 +617,7 @@ struct Lifter {
       if (out == kNone) return fail("v" + std::to_string(f - 256) + " read before written");
       return true;
     }
-    if (f == kNull) {
+    if (f == kNull || (f == kPopsExitingWaveId && pops)) {
       out = m.u32(0);
       return true;
     }
@@ -835,6 +858,7 @@ struct Lifter {
     size_t made_at = SIZE_MAX;
   };
   std::map<size_t, Target> targets;  // by code offset (dwords)
+  std::set<size_t> branch_targets;   // every branch's target (the walk's `targets` drop theirs once met)
   // A descriptor the paths into a uniform join hold different ones of (Choice): each path's
   // resource, by the path's number.
   struct DescChoice {
@@ -1118,6 +1142,7 @@ struct Lifter {
     const bool divergent = skip != in.size();
     State out = in[0].st;
     Value path_number = kNone;  // (made for the first choice)
+    const uint32_t merge_id = ++merges;
     // Heap descriptors this join made (the paths' descriptors -> what each register takes).
     std::map<std::vector<uint32_t>, std::vector<uint32_t>> heap_joined;
     const auto phi = [&](dxil::Type t, auto get) {
@@ -1220,6 +1245,16 @@ struct Lifter {
         const auto get = [&](const State& st) { return st.s[r].v; };
         const Value again = remade(get);
         out.s[r] = {SKind::Value, again != kNone ? again : phi(m.i32(), get)};
+        // Constants on every path (an S#'s words the path chose): kept for split_sampler.
+        if (again == kNone) {
+          ConstPhi cp{merge_id, {}};
+          for (const Edge& e : in) {
+            uint32_t k = 0;
+            if (!constant(e.st.s[r].v, k)) break;
+            cp.values.push_back(k);
+          }
+          if (cp.values.size() == in.size()) const_phis[out.s[r].v] = cp;
+        }
       } else if (masks) {
         // Paths from inside a region against its skip edge: what each is there, by the condition.
         Value merged = kNone;
@@ -1331,11 +1366,12 @@ struct Lifter {
                  std::all_of(in.begin(), in.end(), [&](const Edge& e) {
                    const SKind k = e.st.s[r].kind;
                    return k == SKind::Value || k == SKind::Desc || k == SKind::Choice || k == SKind::Unknown || k == SKind::Mask ||
-                          k == SKind::FirstLane;
+                          k == SKind::FirstLane || k == SKind::RootLo || k == SKind::RootHi || k == SKind::TableLo ||
+                          k == SKind::TableHi || k == SKind::Heap || k == SKind::CodeLo || k == SKind::CodeHi;
                  })) {
         // A value on some paths, no data on the others (a descriptor's word, one chosen by the
-        // path, a lane mask or the first lane's number, nothing known; a flag tested after the
-        // join keeps those paths from reading it): the
+        // path, a lane mask or the first lane's number, an address, nothing known; a flag tested
+        // after the join keeps those paths from reading it): the
         // source's variable undefined there (the back end reused the register). Undef on those.
         const auto get = [&](const State& st) { return st.s[r].kind == SKind::Value ? st.s[r].v : kNone; };
         out.s[r] = {SKind::Value, phi(m.i32(), get)};
@@ -2147,6 +2183,7 @@ struct Lifter {
     if (!raw && !other && d.shared != kNone && dominates(d.shared_at, m.current())) return d.shared;
     uint32_t p0 = static_cast<uint32_t>(kind), p1 = 0;
     if (d.cls == 3) p0 |= 0x1000;  // UAV
+    if (d.cls == 3 && pops) p0 |= 0x2000;  // rasterizer ordered (see pops)
     // A structured buffer's stride, a constant buffer's size: not in the code (the writer sets the
     // least its accesses need).
     if (kind == dxil::ResourceKind::StructuredBuffer || kind == dxil::ResourceKind::CBuffer) {
@@ -2174,6 +2211,12 @@ struct Lifter {
 
   // Every resource PSV0 lists, declared in its order (DXIL's ids), and their handles made at the
   // entry, the last first (as DXC lays them out).
+  // A pixel program with rasterizer ordered views: the hardware's POPS (SPI_SHADER_PGM_RSRC2_PS
+  // LOAD_COLLISION_WAVEID, bit 25: the SGPR after the primitive mask holds the collision wave id).
+  // The back end waits for the overlapping waves before (`s_setreg HW_REG_POPS_PACKER`, a
+  // `s_sleep` loop on src_pops_exiting_wave_id); DXIL has no wait, the UAVs are declared
+  // rasterizer ordered. The id is lifted as "no overlap" (0), which folds the wait away.
+  bool pops = false;
   bool declare_resources() {
     for (const LiftResource& r : info.resources) {
       dxil::Module::Resource d;
@@ -2216,6 +2259,7 @@ struct Lifter {
       } else {
         return fail("PSV0 resource type " + std::to_string(r.type));
       }
+      if (d.c == dxil::ResourceClass::Uav) d.rov = pops;
       decl.push_back(m.declare_resource(d));
     }
     handle.assign(decl.size(), kNone);
@@ -2285,7 +2329,9 @@ struct Lifter {
       m.set_triple("dxil-ms-xb2");
       if (p.wave32) m.named_metadata("xbox.compiler.options", {m.md_node({m.md_string("__XBOX_ENABLE_WAVE32"), m.md_string("1")})});
     }
+    pops = p.stage == HwStage::Ps && ((p.ps_rsrc2 >> 25) & 1) != 0;
     if (!declare_resources()) return false;
+    if (pops) s[((p.ps_rsrc2 >> 1) & 31) + 1] = {SKind::Value, mark(m.u32(0), true)};
     // Every lane runs at the start: EXEC's bit is true.
     set_mask(kExecLo, m.boolean(true));
     // Root parameters: where each arrives (console_program.h, RootArrival).
@@ -3711,6 +3757,8 @@ struct Lifter {
     // Toward zero (3) around a pixel program's 16-bit interpolation (v_interp_p2_f16), as the back
     // end sets it for that instruction alone.
     if (name == "s_setreg_imm32_b32" && k == (1u | 2u << 6 | 1u << 11) && (x.literal() == 0 || (x.literal() == 3 && p.stage == HwStage::Ps))) return true;
+    // POPS: the packer the wave's ordering uses (see pops).
+    if (pops && name == "s_setreg_b32" && (k & 63) == kHwRegPopsPacker) return true;
     // The flat scratch base the console compiler sets in its own prologue.
     if (name == "s_setreg_imm32_b32" && ((k & 63) == kHwRegFlatScratchLo || (k & 63) == kHwRegFlatScratchHi)) return true;
     return fail(std::string(name) + (name.starts_with("s_setreg") ? " hwreg " + std::to_string(k & 63) : ""));
@@ -4280,6 +4328,17 @@ struct Lifter {
       const uint32_t bits = e == 0 ? sign : sign | ((e + 112) << 23) | (man << 13);
       return m.const_float(m.f32(), bits);
     }
+    // A register holding a constant (`v_mov v, k` before): its half's value.
+    if (uint32_t c = 0; constant(a, c)) {
+      const uint32_t h = hi ? c >> 16 : c & 0xffff;
+      const uint32_t sign = (h >> 15) << 31, e = (h >> 10) & 31, man = h & 0x3ff;
+      uint32_t bits = 0;
+      if (e == 31) bits = sign | 0x7F800000u | (man << 13);
+      else if (e == 0 && man == 0) bits = sign;
+      else if (e == 0) bits = sign | std::bit_cast<uint32_t>(std::ldexp(static_cast<float>(man), -24));
+      else bits = sign | ((e + 112) << 23) | (man << 13);
+      return m.const_float(m.f32(), bits);
+    }
     if (m.is_constant(a)) {
       fail("an f16 source of an integer constant");
       return kNone;
@@ -4343,7 +4402,7 @@ struct Lifter {
     if (name != "v_fma_mix_f32" && !mixlo && !mixhi) return fail(std::string(name) + " (VOP3P)");
     const uint32_t sel = x.field(Field::OP_SEL), sel_hi = x.field(Field::OP_SEL_HI) | (x.field(Field::OP_SEL_HI_2) << 2);
     const uint32_t neg = x.field(Field::NEG), abs = x.field(Field::NEG_HI);
-    if ((mixlo || mixhi) && (sel & 4)) return fail(std::string(name) + " with op_sel on the result");
+    // (OP_SEL bit 2 is src2's half, as for the others: mixlo / mixhi name the result's half.)
     const Field f[] = {Field::SRC0, Field::SRC1, Field::SRC2};
     Value s3[3];
     last_uniform = true;
@@ -4605,13 +4664,11 @@ struct Lifter {
   // with zeros. rcp: 1 / x (fdiv); fma, fmac (into the destination's low half): FMad.
   bool f16_binary(const rd::Instruction& x, std::string_view name) {
     const bool sdwa = x.form == rd::Form::Sdwa, vop3 = x.encoding == rd::Encoding::Vop3;
-    if (x.field(Field::CLAMP) || (vop3 && (x.field(Field::ABS) || x.field(Field::OMOD) || (x.field(Field::OP_SEL) & 8)))) {
-      return fail(std::string(name) + " with modifiers");
-    }
+    // (abs on the sources, clamp and omod on the result: fabs, saturate, a multiply.)
+    if (vop3 && (x.field(Field::OP_SEL) & 8)) return fail(std::string(name) + " with modifiers");
     // SDWA's destination: the whole register (the high half zero), WORD_0 or WORD_1 with the
     // other half kept (UNUSED_PRESERVE) or zero (UNUSED_PAD).
     const uint32_t dsel = sdwa ? x.field(Field::DST_SEL) : 4, dunused = sdwa ? x.field(Field::DST_UNUSED) : 2;
-    if (sdwa && (x.field(Field::SRC0_ABS) || x.field(Field::SRC1_ABS) || x.field(Field::OMOD))) return fail(std::string(name) + " in SDWA form with abs");
     if (dsel < 4 || dunused == 1 || (dsel == 5 && dunused != 2)) return fail(std::string(name) + " in SDWA form into a byte or sign-extended");
     const bool into_hi = dsel == 5, keep = dsel != 6 && dunused == 2;
     last_uniform = true;
@@ -4621,12 +4678,12 @@ struct Lifter {
     for (const auto& [un, op] : kUnary) {
       if (name == un) unary = op;
     }
-    const int n = name == "v_rcp_f16" || unary ? 1 : name == "v_fma_f16" ? 3 : 2;
+    const int n = name == "v_rcp_f16" || unary ? 1 : name == "v_fma_f16" || name == "v_med3_f16" ? 3 : 2;
     if (n == 3 && !vop3) return fail(std::string(name) + " outside VOP3");
     Value h[3];
     for (int k = 0; k < n; ++k) {
       uint32_t field;
-      bool hi = false, neg = false;
+      bool hi = false, neg = false, abs = false;
       if (sdwa) {
         const uint32_t r = x.field(k == 0 ? Field::VSRC0 : Field::VSRC1);
         field = x.field(k == 0 ? Field::S0 : Field::S1) ? r : 256 + r;
@@ -4634,15 +4691,18 @@ struct Lifter {
         if (sel < 4) return fail(std::string(name) + " of a byte (SDWA)");
         hi = sel == 5;
         neg = x.field(k == 0 ? Field::SRC0_NEG : Field::SRC1_NEG) != 0;
+        abs = x.field(k == 0 ? Field::SRC0_ABS : Field::SRC1_ABS) != 0;
       } else if (vop3) {
         field = x.field(k == 0 ? Field::SRC0 : k == 1 ? Field::SRC1 : Field::SRC2);
         hi = (x.field(Field::OP_SEL) >> k) & 1;
         neg = (x.field(Field::NEG) >> k) & 1;
+        abs = (x.field(Field::ABS) >> k) & 1;
       } else {
         field = k == 0 ? x.field(Field::SRC0) : 256 + x.field(Field::VSRC1);
       }
       h[k] = f16_operand(field, x, hi);
       if (h[k] == kNone) return false;
+      if (abs) h[k] = m.dx_call(6, "unary", m.f16(), m.f16(), {m.f16()}, dxil::Attr::ReadNone, {h[k]});  // FAbs
       if (neg) h[k] = m.bin(dxil::Bin::Sub, m.const_float(m.f16(), 0x8000u), h[k]);
     }
     const auto binary = [&](uint32_t op, Value p, Value q) {
@@ -4660,6 +4720,8 @@ struct Lifter {
     const Value r = unary                    ? m.dx_call(unary, "unary", m.f16(), m.f16(), {m.f16()}, dxil::Attr::ReadNone, {h[0]})
                     : name == "v_rcp_f16"    ? m.bin(dxil::Bin::SDiv, m.const_float(m.f16(), 0x3C00u), h[0])
                     : name == "v_fma_f16"    ? fmad(h[0], h[1], h[2])
+                    : name == "v_med3_f16"   ? (form == LiftForm::Console ? xbox_call(kMed3F16, m.f16(), {h[0], h[1], h[2]})
+                                                                          : binary(35, binary(36, h[0], h[1]), binary(36, binary(35, h[0], h[1]), h[2])))
                     : fmac                   ? fmad(h[0], h[1], acc)
                     : name == "v_add_f16"    ? m.bin(dxil::Bin::Add, h[0], h[1], dxil::kFastMath)
                     : name == "v_sub_f16"    ? m.bin(dxil::Bin::Sub, h[0], h[1], dxil::kFastMath)
@@ -4668,8 +4730,13 @@ struct Lifter {
                     : name == "v_max_f16"    ? binary(35, h[0], h[1])
                                              : binary(36, h[0], h[1]);
     const uint32_t dst = x.field(Field::VDST);
-    if (into_hi) return half_into_hi(dst, r, name);
-    half_into_lo(dst, r, keep);
+    Value res = r;
+    if (const uint32_t o = (vop3 || sdwa) ? x.field(Field::OMOD) : 0) {
+      res = m.bin(dxil::Bin::Mul, res, m.const_float(m.f16(), o == 1 ? 0x4000u : o == 2 ? 0x4400u : 0x3800u), dxil::kFastMath);  // 2, 4, 0.5
+    }
+    if ((vop3 || sdwa) && x.field(Field::CLAMP)) res = m.dx_call(7, "unary", m.f16(), m.f16(), {m.f16()}, dxil::Attr::ReadNone, {res});  // Saturate
+    if (into_hi) return half_into_hi(dst, res, name);
+    half_into_lo(dst, res, keep);
     return true;
   }
 
@@ -4691,7 +4758,7 @@ struct Lifter {
     }
     if (name == "v_add_f16" || name == "v_sub_f16" || name == "v_subrev_f16" || name == "v_mul_f16" || name == "v_max_f16" || name == "v_min_f16" ||
         name == "v_rcp_f16" || name == "v_fma_f16" || name == "v_fmac_f16" || name == "v_exp_f16" || name == "v_fract_f16" || name == "v_log_f16" ||
-        name == "v_sqrt_f16" || name == "v_rsq_f16") {
+        name == "v_sqrt_f16" || name == "v_rsq_f16" || name == "v_med3_f16") {
       if (x.form != rd::Form::Plain && x.form != rd::Form::Sdwa) return fail(std::string(name) + " in DPP form");
       return f16_binary(x, name);
     }
@@ -4853,6 +4920,15 @@ struct Lifter {
         error = was;
         v[x.field(Field::VDST)] = kNone;
         vcopy[x.field(Field::VDST)] = s[f];
+        return true;
+      }
+      // A copy of a register no path wrote (the register allocator's copy of a phi's undef
+      // incoming, e.g. `float x; if (c) x = ...;` on the other side): the copy is unwritten too
+      // (undef where paths meet; refused where something reads it). A descriptor copy stays one.
+      if (x.form == rd::Form::Plain && x.encoding == rd::Encoding::Vop1 && f >= 256 && v[f - 256] == kNone) {
+        v[x.field(Field::VDST)] = kNone;
+        if (const auto c = vcopy.find(f - 256); c != vcopy.end()) vcopy[x.field(Field::VDST)] = c->second;
+        else vcopy.erase(x.field(Field::VDST));
         return true;
       }
       if (!vop_sources(x, a, 1)) return false;
@@ -6373,7 +6449,10 @@ struct Lifter {
     else if (name == "image_get_lod") k = K::GetLod;
     else return fail(nm + " (MIMG)");
     // d16: a Texture<half4>'s sample (DXIL's f16 overload), two components to a register.
-    if (d16 && k != K::Sample && k != K::SampleLz && k != K::SampleL && k != K::Load && k != K::LoadMip) return fail(nm + " with 16-bit data (not lifted yet)");
+    if (d16 && k != K::Sample && k != K::SampleLz && k != K::SampleL && k != K::SampleB && k != K::SampleC && k != K::SampleCLz && k != K::SampleD &&
+        k != K::Load && k != K::LoadMip) {
+      return fail(nm + " with 16-bit data (not lifted yet)");
+    }
     const uint32_t dim = x.field(Field::DIM), dmask = x.field(Field::DMASK), vd = x.field(Field::VDATA);
     // dim: 1D, 2D, 3D, cube, 1D array, 2D array, 2D MSAA, 2D MSAA array.
     static const uint32_t kCoords[] = {1, 2, 3, 3, 2, 3, 3, 4};
@@ -6397,7 +6476,7 @@ struct Lifter {
     const uint32_t extras = (offs ? 1 : 0) + (k == K::SampleB ? 1 : 0) + (k == K::SampleCLz || k == K::SampleC ? 1 : 0);
     const uint32_t grad_dims = dim == 0 || dim == 4 ? 1 : dim == 2 ? 3 : 2;
     const uint32_t grads = k == K::SampleD ? 2 * grad_dims : 0;
-    if (k == K::SampleD && dim == 3) return fail(nm + " of a cube (not lifted yet)");
+    uint32_t gdims = grad_dims;  // the call's (a cube's: its 3D gradients)
     // Address j's register (from VADDR, or the NSA list) and half (-1: the whole register).
     const auto slot = [&](uint32_t j, uint32_t& dword, int& half) {
       half = -1;
@@ -6486,10 +6565,40 @@ struct Lifter {
       // |v_cubema|, + 1.5) of DXC's direction.
       if (dim == 3) {
         const auto face = cube_of.find(peel(co[2]));
-        if (face == cube_of.end() || face->second.kind != 0) return fail(nm + " of a cube whose face is not v_cubeid's");
+        if (face == cube_of.end() || face->second.kind != 0) {
+          // A join between the faces and the sample (the back end shared the sample between two
+          // paths, each with its own direction: a phi of faces): the jumping path lifts its own
+          // copy of the stretch (kDupHint, tail_copy), so each path samples its own direction.
+          if (hints) {
+            auto t = branch_targets.upper_bound(last_here);
+            if (t != branch_targets.begin() && *--t + 64 > last_here && !hints->count({*t, kDupHint})) {
+              (*hints)[{*t, kDupHint}] = 'd';
+              retry = true;
+            }
+          }
+          return fail(nm + " of a cube whose face is not v_cubeid's");
+        }
         const Cube& c = face->second;
         int budget = 16;
         if (!cube_in(co[0], 1, c, budget) || !cube_in(co[1], 2, c, budget)) return fail(nm + " of a cube whose s, t are not v_cubesc's, v_cubetc's");
+        // SampleGrad: the back end's face-space gradients of each 3D gradient G (A = |ma(P)| / 2:
+        // dS = (A sc(G) - sc(P) ma(G) / 2) / (2 A^2), dT the same of tc; the lab, cube-grad):
+        // G back from its v_cubesc (dS) and v_cubetc (dT), the same direction in both.
+        if (k == K::SampleD) {
+          if (a16) return fail(nm + " of a cube with 16-bit gradients");
+          std::vector<Value> g3;
+          for (uint32_t d = 0; d < 2; ++d) {
+            Cube gs{}, gt{};
+            int b1 = 24, b2 = 24;
+            if (!cube_dir(grad[2 * d], 1, c, gs, b1) || !cube_dir(grad[2 * d + 1], 2, c, gt, b2) || !same(gs.x, gt.x) || !same(gs.y, gt.y) ||
+                !same(gs.z, gt.z)) {
+              return fail(nm + " of a cube whose gradients are not v_cubesc's, v_cubetc's of one direction");
+            }
+            g3.insert(g3.end(), {gs.x, gs.y, gs.z});
+          }
+          grad = g3;
+          gdims = 3;
+        }
         co = {c.x, c.y, c.z};
       }
     }
@@ -6583,8 +6692,11 @@ struct Lifter {
         for (uint32_t j = 0; j < 4; ++j) v[vd + j] = mark(i32(m.extract(result, j)), all_uniform);
         return true;
       }
+      // d16: the f16 overload (ResRet.f16), as for every sample below.
+      const dxil::Type over16 = d16 ? m.f16() : f32t;
+      const dxil::Type ret16 = d16 ? m.named_struct("dx.types.ResRet.f16", {over16, over16, over16, over16, ti}) : rr;
       if (k == K::SampleCLz) {
-        result = m.dx_call(65, "sampleCmpLevelZero", f32t, rr,
+        result = m.dx_call(65, "sampleCmpLevelZero", over16, ret16,
                            {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t}, dxil::Attr::ReadOnly,
                            {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), fl(compare)});
       }
@@ -6593,19 +6705,19 @@ struct Lifter {
                            dxil::Attr::ReadOnly, {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), uf});
       }
       if (k == K::SampleB) {
-        result = m.dx_call(61, "sampleBias", f32t, rr, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t},
+        result = m.dx_call(61, "sampleBias", over16, ret16, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t},
                            dxil::Attr::ReadOnly,
                            {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), fl(bias), uf});
       }
       if (k == K::SampleC) {
-        result = m.dx_call(64, "sampleCmp", f32t, rr, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t},
+        result = m.dx_call(64, "sampleCmp", over16, ret16, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t},
                            dxil::Attr::ReadOnly,
                            {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), fl(compare), uf});
       }
       if (k == K::SampleD) {
         // ddx's components, then ddy's; undef past the texture's dimensions.
-        const auto g = [&](uint32_t axis, uint32_t c) { return c < grad_dims ? grad[axis * grad_dims + c] : uf; };
-        result = m.dx_call(63, "sampleGrad", f32t, rr,
+        const auto g = [&](uint32_t axis, uint32_t c) { return c < gdims ? grad[axis * gdims + c] : uf; };
+        result = m.dx_call(63, "sampleGrad", over16, ret16,
                            {m.handle_type(), m.handle_type(), f32t, f32t, f32t, f32t, ti, ti, ti, f32t, f32t, f32t, f32t, f32t, f32t, f32t},
                            dxil::Attr::ReadOnly,
                            {h, sh, coord(0, true), coord(1, true), coord(2, true), coord(3, true), off(0), off(1), off(2), g(0, 0), g(0, 1), g(0, 2),
@@ -6727,7 +6839,9 @@ struct Lifter {
           while (!open.empty() && dominates(lit->second.header, open.back().from)) {
             if (!join_open_region()) return false;
           }
-          around = on_exec;
+          // (Regions left open began before the loop: around it, as the loop's lanes are the
+          // region's, in either form.)
+          around = true;
         }
         if (!open.empty() && !around) return fail("a divergent loop's latch inside a region");
         const uint32_t lanes = on_scc ? scc_any : kExecLo;
@@ -6967,6 +7081,11 @@ struct Lifter {
         end = q;
         break;
       }
+      // (Or on a jump: the stretch's own way on, taken from where the copy ends.)
+      if (n == "s_branch" && q != at) {
+        end = q;
+        break;
+      }
       if ((y.info->flags & rd::kBranch) || n == "s_endpgm" || (q != at && targets.count(q))) {
         return fail("a branch into a region (dword " + std::to_string(at) + ") whose stretch is not straight");
       }
@@ -7072,6 +7191,7 @@ struct Lifter {
     }
     if (handled) ok = true;
     else if (const int c = choice_of(x); c >= 0) ok = split_access(x, name, static_cast<uint32_t>(c));
+    else if (sampler_chosen(x)) ok = split_sampler(x, name);
     else ok = dispatch(x, name);
     if (!ok) {
       error = "dword " + std::to_string(here) + ": " + error;
@@ -7080,6 +7200,82 @@ struct Lifter {
     return after_step(x, name, here, before, s_before);
   }
   // The descriptor registers an access reads: a choice among them (Choice), or -1.
+  // A sampler whose S# words the path chose (`if (c) s0 = 0x92; else s0 = 0`: two static samplers,
+  // one sample the back end made of the two): its words that are phis of constants at one join.
+  struct ConstPhi { uint32_t merge; std::vector<uint32_t> values; };
+  std::unordered_map<Value, ConstPhi> const_phis;
+  uint32_t merges = 0;
+  bool sampler_chosen(const rd::Instruction& x) const {
+    if (x.encoding != rd::Encoding::Mimg) return false;
+    const std::string_view n = x.info->name;
+    if (!n.starts_with("image_sample") && !n.starts_with("image_gather")) return false;
+    const uint32_t first = x.field(Field::SSAMP) * 4;
+    uint32_t merge = 0;
+    size_t paths = 0;
+    bool any = false;
+    for (uint32_t k = 0; k < 4; ++k) {
+      if (first + k >= s.size() || s[first + k].kind != SKind::Value) return false;
+      uint32_t c = 0;
+      if (constant(s[first + k].v, c)) continue;
+      const auto it = const_phis.find(s[first + k].v);
+      if (it == const_phis.end() || (any && (it->second.merge != merge || it->second.values.size() != paths))) return false;
+      merge = it->second.merge, paths = it->second.values.size(), any = true;
+    }
+    return any;
+  }
+  // The access once per S# the paths give (DXC's: a sample in each side, each its own static
+  // sampler), chosen by the words' values, joined after.
+  bool split_sampler(const rd::Instruction& x, std::string_view name) {
+    const uint32_t first = x.field(Field::SSAMP) * 4;
+    const State st = capture();
+    std::vector<std::vector<uint32_t>> combos;
+    size_t paths = 0;
+    for (uint32_t k = 0; k < 4; ++k) {
+      if (const auto it = const_phis.find(s[first + k].v); it != const_phis.end()) paths = it->second.values.size();
+    }
+    for (size_t e = 0; e < paths; ++e) {
+      std::vector<uint32_t> w(4);
+      for (uint32_t k = 0; k < 4; ++k) {
+        const auto it = const_phis.find(s[first + k].v);
+        if (it != const_phis.end()) w[k] = it->second.values[e];
+        else constant(s[first + k].v, w[k]);
+      }
+      if (std::find(combos.begin(), combos.end(), w) == combos.end()) combos.push_back(w);
+    }
+    const dxil::Block here = m.current();
+    std::vector<Edge> edges;
+    dxil::Block at = here;
+    for (size_t c = 0; c < combos.size(); ++c) {
+      m.at(at);
+      const dxil::Block side = new_block(at);
+      if (c + 1 < combos.size()) {
+        Value cond = kNone;
+        for (uint32_t k = 0; k < 4; ++k) {
+          if (!const_phis.count(st.s[first + k].v)) continue;
+          const Value eq = m.cmp(dxil::Pred::IEq, st.s[first + k].v, m.u32(combos[c][k]));
+          cond = cond == kNone ? eq : m.and_(cond, eq);
+        }
+        const dxil::Block rest = new_block(at);
+        m.cond_br(mark(cond, true), side, rest);
+        at = rest;
+      } else {
+        m.br(side);
+      }
+      m.at(side);
+      restore(st);
+      for (uint32_t k = 0; k < 4; ++k) s[first + k] = {SKind::Value, mark(m.u32(combos[c][k]), true)};
+      if (!dispatch(x, name)) return false;
+      edges.push_back({m.current(), capture()});
+    }
+    const dxil::Block join = new_block(here);
+    for (Edge& e : edges) {
+      m.at(e.from);
+      m.br(join);
+      for (uint32_t k = 0; k < 4; ++k) e.st.s[first + k] = st.s[first + k];
+    }
+    m.at(join);
+    return merge(edges);
+  }
   int choice_of(const rd::Instruction& x) const {
     std::vector<uint32_t> regs;
     if (x.encoding == rd::Encoding::Mimg) {
@@ -7546,6 +7742,7 @@ struct Lifter {
         }
         if (to <= static_cast<int64_t>(i) && to >= 0) loop_headers.insert(static_cast<size_t>(to));
         if (to >= 0) into[static_cast<size_t>(to)].push_back(i);
+        if (to >= 0) branch_targets.insert(static_cast<size_t>(to));
       }
       i += x.dwords;
     }
@@ -8658,6 +8855,51 @@ bool relayout_tail_body(std::vector<uint32_t>& code, std::vector<int64_t>& origi
   }
   return false;
 }
+// A POPS program's wait for the overlapping waves (Lifter::pops): `s_cbranch_vccnz L` past
+// `S: s_sleep ... s_cbranch_scc0 S` right before L, the loop on src_pops_exiting_wave_id. DXIL has
+// no wait (its UAVs are rasterizer ordered): the jump becomes `s_branch L` and the loop s_nops (the
+// length kept, so no offset moves).
+void pops_unwait(std::vector<uint32_t>& code) {
+  std::vector<size_t> starts;
+  for (size_t i = 0; i < code.size();) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+    starts.push_back(i);
+    i += x.dwords;
+  }
+  for (size_t k = 0; k + 1 < starts.size(); ++k) {
+    rd::Instruction br, sl;
+    size_t q = starts[k], q2 = starts[k + 1];
+    if (rd::decode(code, q, br) != rd::DecodeStatus::Ok || !br.info || std::string_view(br.info->name) != "s_cbranch_vccnz") continue;
+    if (rd::decode(code, q2, sl) != rd::DecodeStatus::Ok || !sl.info || std::string_view(sl.info->name) != "s_sleep") continue;
+    const int64_t L = static_cast<int64_t>(starts[k]) + 1 + static_cast<int16_t>(code[starts[k]] & 0xFFFF);
+    // The instruction before L: s_cbranch_scc0 back to the s_sleep.
+    const auto at = std::lower_bound(starts.begin(), starts.end(), static_cast<size_t>(std::max<int64_t>(L, 0)));
+    if (L <= static_cast<int64_t>(starts[k + 1]) || at == starts.end() || static_cast<int64_t>(*at) != L) continue;
+    const size_t last = *std::prev(at);
+    int64_t t;
+    bool u;
+    if (!sopp_branch(code[last], static_cast<int64_t>(last), t, u) || ((code[last] >> 16) & 0x7F) != 4 || t != static_cast<int64_t>(starts[k + 1])) continue;
+    code[starts[k]] = 0xBF820000u | (code[starts[k]] & 0xFFFFu);  // s_branch L
+    for (size_t w = starts[k + 1]; w < static_cast<size_t>(L); ++w) code[w] = kSnop;
+  }
+  // The section's end: `s_mov_b32 m0, 0` (waits between) and `s_sendmsg MSG_ORDERED_PS_DONE`.
+  for (size_t k = 0; k < starts.size(); ++k) {
+    rd::Instruction x;
+    size_t q = starts[k];
+    if (rd::decode(code, q, x) != rd::DecodeStatus::Ok || !x.info || std::string_view(x.info->name) != "s_sendmsg" || (x.field(Field::SIMM16) & 0xF) != 7) continue;
+    code[starts[k]] = kSnop;
+    for (size_t j = k; j-- > 0;) {
+      rd::Instruction y;
+      size_t q2 = starts[j];
+      if (rd::decode(code, q2, y) != rd::DecodeStatus::Ok || !y.info) break;
+      const std::string_view n = y.info->name;
+      if (n.starts_with("s_waitcnt") || n == "s_nop") continue;
+      if (n == "s_mov_b32" && y.field(Field::SDST) == 124 && y.dwords == 1) code[starts[j]] = kSnop;
+      break;
+    }
+  }
+}
 // The fallback where the special moves above leave a loop entered under a partial EXEC (blocks of
 // several regions interleaved by LLVM's block placement: 78ea1c71's `if (tid == 0)` body after
 // the code that follows it, holding that code's loop tail): every block laid out again after
@@ -8903,6 +9145,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   std::vector<uint32_t> relaid(original.begin(), original.end());
   // A pixel program's exports in their 32-bit form (lift_ps.cpp).
   if (program.stage == HwStage::Ps && !PsLift::patch_exports(program, relaid, error)) return false;
+  if (program.stage == HwStage::Ps && ((program.ps_rsrc2 >> 25) & 1) != 0) pops_unwait(relaid);
   // Each dword's place in the original code (the program's descriptor loads are listed by it).
   std::vector<int64_t> origin(relaid.size());
   for (size_t q = 0; q < origin.size(); ++q) origin[q] = static_cast<int64_t>(q);

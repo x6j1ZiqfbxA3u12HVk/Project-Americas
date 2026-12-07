@@ -272,6 +272,7 @@ class Module {
     uint8_t comp_type = 9, comps = 4;  // a typed resource's elements (DXIL's component type, count)
     uint32_t bytes = 0;                // a cbuffer's size; a structured buffer's stride
     bool cmp = false;                  // a sampler: SamplerComparisonState
+    bool rov = false;                  // a UAV: rasterizer ordered (RasterizerOrderedTexture2D...)
   };
   uint32_t declare_resource(const Resource& r);
   Value resource_handle(uint32_t resource);  // createHandleFromBinding, where the caller is
