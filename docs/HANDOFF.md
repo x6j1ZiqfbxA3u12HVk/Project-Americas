@@ -202,7 +202,7 @@ identical. One batched recompile of the game's shaders only with the user's OK.
 
 | Stage | Programs | Lift | Round trip identical | Lift time (8 threads) |
 |---|---|---|---|---|
-| Compute | 2,682 | 2,150 (532 refused) | **245** | 290 s |
+| Compute | 2,682 | 2,150 (532 refused) | **253** (245 + 8 by packed halves, later on 12-07) | 290 s |
 | Vertex | 2,191 | 2,054 (136 refused, 1 pc invalid) | **780** of 2,055 (1 compile failed) | 10 s |
 | Pixel | 12,056 | 10,940 (1,114 refused, 2 pc invalid) | **1,274** of 10,942 (3 compile failed) | 235 s |
 
@@ -227,7 +227,11 @@ change the lifter, `check.py --guard <class list>` (gained / lost against the fu
 several classes, then one full run of the stage (cache: only changed programs compile), commit.
 A long job writes to `C:\Project Americas\logs\work.log`, which the progress console follows.
 
-**Compute classes (first differing instruction, game's | ours; 1,905 differ):**
+**Packed halves (12-07, last batch):** DXC packs `float16_t` vector arithmetic into Xbox calls on
+`{half, half}` pairs (`xbox.V_PK_ADD_F16` and friends); the console form now does the same
+(`packed_halves`, `insertvalue` in our IR): 8 more compute programs identical, none lost.
+
+**Compute classes (first differing instruction other than registers, game's | ours; 1,897 differ):**
 1. `v_lshrrev_b32 | v_and_b32` (233), `s_waitcnt | v_and_b32` (52), `s_buffer_load_dword |
    v_and_b32` (39): the order of values a source variable holds. Lab8 (f42e6029): DXC keeps
    `y = x >> 7; x = x & 127` where the source declared them (the top), the lift moved `y` to its

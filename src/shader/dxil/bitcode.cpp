@@ -42,7 +42,7 @@ constexpr unsigned kKindControlFlowHints = 14;
 enum : unsigned { kVstEntry = 1 };
 enum : unsigned {
   kFnDeclareBlocks = 1, kFnBinop = 2, kFnCast = 3, kFnRet = 10, kFnBr = 11, kFnSwitch = 12, kFnUnreachable = 15,
-  kFnPhi = 16, kFnAlloca = 19, kFnLoad = 20, kFnExtractVal = 26, kFnCmp2 = 28, kFnVSelect = 29, kFnCall = 34,
+  kFnPhi = 16, kFnAlloca = 19, kFnLoad = 20, kFnExtractVal = 26, kFnInsertVal = 27, kFnCmp2 = 28, kFnVSelect = 29, kFnCall = 34,
   kFnAtomicRmw = 38, kFnGep = 43, kFnStore = 44, kFnCmpXchg = 46,
 };
 enum : unsigned { kAttrGroupEntry = 3, kAttrEntry = 2 };
@@ -435,6 +435,12 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
             push_typed(in.ops[0]);
             for (size_t k = 1; k < in.ops.size(); ++k) ops.push_back(in.ops[k]);
             code = kFnExtractVal;
+            break;
+          case Op::Insert:
+            push_typed(in.ops[0]);
+            push_typed(in.ops[1]);
+            for (size_t k = 2; k < in.ops.size(); ++k) ops.push_back(in.ops[k]);
+            code = kFnInsertVal;
             break;
           case Op::Phi:
             ops.push_back(in.type);

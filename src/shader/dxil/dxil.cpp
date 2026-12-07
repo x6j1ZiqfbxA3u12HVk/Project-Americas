@@ -366,6 +366,15 @@ Value Module::alloca_(Type t, uint32_t align) {
   return r;
 }
 
+Value Module::insert(Value aggregate, Value element, uint32_t index) {
+  const Type t = type_of(aggregate);
+  const TypeInfo& ti = types_[t];
+  need(ti.kind == TypeKind::Struct && index < ti.sub.size() && type_of(element) == ti.sub[index], "an insertvalue of another type");
+  return emit(Op::Insert, t, {aggregate, element, index}, 0, 0, t);
+}
+
+Type Module::literal_struct(const std::vector<Type>& members) { return intern({TypeKind::Struct, 0, members, {}}); }
+
 Value Module::extract(Value aggregate, uint32_t index) {
   const TypeInfo t = types_[type_of(aggregate)];
   need((t.kind == TypeKind::Struct || t.kind == TypeKind::Array) && (t.kind == TypeKind::Array ? index < t.n : index < t.sub.size()),
@@ -798,7 +807,7 @@ bool Module::finish(std::string& error) {
           // Blocks are not values: a br has only its block; a conditional branch or switch, its
           // condition first; a phi, value and block pairs.
           if (blocks_in_ops && (in.op == Op::Br || (in.op == Op::Phi ? (k & 1) != 0 : k > 0))) continue;
-          if (in.op == Op::Extract && k > 0) break;
+          if ((in.op == Op::Extract && k > 0) || (in.op == Op::Insert && k > 1)) break;
           const Value v = resolve(in.ops[k]);
           if (v >= values_.size()) continue;
           if (values_[v].kind == ValueKind::Function) {
@@ -968,6 +977,7 @@ void Module::simplify_cfg() {
         case Op::Cmp:
         case Op::Select:
         case Op::Gep:
+        case Op::Insert:
         case Op::Extract: break;
         case Op::Bin: {
           const Bin op = static_cast<Bin>(in.code);
@@ -1467,6 +1477,7 @@ void Module::cse() {
       case Op::Cmp:
       case Op::Select:
       case Op::Gep:
+      case Op::Insert:
       case Op::Extract: return true;
       case Op::Call: {
         const FunctionInfo& f = functions_[values_[in.ops[0]].bits];
@@ -1498,7 +1509,7 @@ void Module::cse() {
       key_u32(key, values_[in.result].type);
       if (wave_op(in)) key_u32(key, b);  // within this block only
       std::vector<uint32_t> ops(in.ops.begin(), in.ops.end());
-      const size_t values = in.op == Op::Extract ? 1 : ops.size();  // an extract's indices are numbers
+      const size_t values = in.op == Op::Extract ? 1 : in.op == Op::Insert ? 2 : ops.size();  // indices are numbers
       for (size_t k = 0; k < values; ++k) ops[k] = resolve(ops[k]);
       const bool commutative =
           (in.op == Op::Bin && (static_cast<Bin>(in.code) == Bin::Add || static_cast<Bin>(in.code) == Bin::Mul ||
@@ -1584,6 +1595,10 @@ void Module::bool_flags() {
             for (size_t k = 0; k < in.ops.size(); k += 2) users[resolve(in.ops[k])].push_back(ii);
             break;
           case Op::Extract: users[resolve(in.ops[0])].push_back(ii); break;
+          case Op::Insert:
+            users[resolve(in.ops[0])].push_back(ii);
+            users[resolve(in.ops[1])].push_back(ii);
+            break;
           case Op::Call:
             for (size_t k = 1; k < in.ops.size(); ++k) users[resolve(in.ops[k])].push_back(ii);
             break;
@@ -1713,6 +1728,10 @@ void Module::retype_floats() {
               for (size_t k = 0; k < in.ops.size(); k += 2) users[resolve(in.ops[k])].push_back(ii);
               break;
             case Op::Extract: users[resolve(in.ops[0])].push_back(ii); break;
+            case Op::Insert:
+              users[resolve(in.ops[0])].push_back(ii);
+              users[resolve(in.ops[1])].push_back(ii);
+              break;
             case Op::Call:
               for (size_t k = 1; k < in.ops.size(); ++k) users[resolve(in.ops[k])].push_back(ii);
               break;
@@ -1880,7 +1899,7 @@ void Module::retype_floats() {
       for (uint32_t ii : blocks_[b].insts) {
         const Inst& in = insts_[ii];
         if (!live(in) || in.result == kNone) continue;
-        const bool pure = in.op == Op::Cast || in.op == Op::Bin || in.op == Op::Cmp || in.op == Op::Select || in.op == Op::Extract;
+        const bool pure = in.op == Op::Cast || in.op == Op::Bin || in.op == Op::Cmp || in.op == Op::Select || in.op == Op::Extract || in.op == Op::Insert;
         if (pure && users.find(in.result) == users.end()) {
           fwd(in.result, undef(values_[in.result].type));
           changed = true;
@@ -1922,6 +1941,7 @@ void Module::sink_to_uses() {
       case Op::Cast:
       case Op::Cmp:
       case Op::Select:
+      case Op::Insert:
       case Op::Extract: return in.result != kNone;
       case Op::Call: {
         const std::string& n = callee(in).name;
@@ -1986,12 +2006,12 @@ void Module::sink_to_uses() {
     for (const uint32_t ii : blocks_[b].insts) {
       const Inst& in = insts_[ii];
       if (!live(in)) continue;
-      const size_t n = in.op == Op::Extract ? 1 : in.ops.size();
+      const size_t n = in.op == Op::Extract ? 1 : in.op == Op::Insert ? 2 : in.ops.size();
       for (size_t k = in.op == Op::Call ? 1 : 0; k < n; ++k) ++uses[resolve(in.ops[k])];
     }
   }
   const auto reads = [&](const Inst& user, Value v) {
-    const size_t n = user.op == Op::Extract ? 1 : user.ops.size();
+    const size_t n = user.op == Op::Extract ? 1 : user.op == Op::Insert ? 2 : user.ops.size();
     for (size_t k = user.op == Op::Call ? 1 : 0; k < n; ++k) {
       if (resolve(user.ops[k]) == v) return true;
     }
@@ -2345,7 +2365,7 @@ void Module::sink_to_uses() {
         std::unordered_set<uint32_t> from;
         for (const uint32_t m : units[u]) {
           const Inst& in = insts_[m];
-          const size_t n = in.op == Op::Extract ? 1 : in.ops.size();
+          const size_t n = in.op == Op::Extract ? 1 : in.op == Op::Insert ? 2 : in.ops.size();
           for (size_t k = in.op == Op::Call ? 1 : 0; k < n; ++k) {
             const auto it = made_by.find(resolve(in.ops[k]));
             if (it != made_by.end() && it->second != u) from.insert(it->second);
@@ -2767,6 +2787,10 @@ void Module::optimize() {
       case Op::CondBr:
       case Op::Switch: use(in.ops[0]); break;
       case Op::Extract: use(in.ops[0]); break;
+      case Op::Insert:
+        use(in.ops[0]);
+        use(in.ops[1]);
+        break;
       case Op::Call:
         for (size_t k = 1; k < in.ops.size(); ++k) use(in.ops[k]);
         break;

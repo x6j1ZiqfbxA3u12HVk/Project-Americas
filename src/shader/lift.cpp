@@ -69,6 +69,13 @@ constexpr XboxOp kMed3U32{"xbox.Med3_U32", 16};
 // dxc-xbox-intrinsics.md): (a, b, c) and (a, b), in the source's order.
 constexpr XboxOp kMadU24{"xbox.MadU24", 22};
 constexpr XboxOp kMulU24{"xbox.MulU24", 28};
+// Packed halves: DXC's front end packs float16_t vector arithmetic into these calls on { half,
+// half } pairs (lab8 h5.hlsl; docs/notes/decompile.md, "Findings 2026-12-07").
+constexpr XboxOp kPkAddF16{"xbox.V_PK_ADD_F16", 219};
+constexpr XboxOp kPkMulF16{"xbox.V_PK_MUL_F16", 220};
+constexpr XboxOp kPkMinF16{"xbox.V_PK_MIN_F16", 223};
+constexpr XboxOp kPkMaxF16{"xbox.V_PK_MAX_F16", 224};
+constexpr XboxOp kPackedFSub16{"xbox.PackedFSub16", 333};
 // RWTexture1D/2D/3D<uint2>.XB_AtomicOp64b(coord, value, op | kind << 24) (dxc-xbox-extensions.md,
 // "RWTexture Atomics"): (handle, x, y, z, i64 value, opcode word) -> ResRet.i64.
 constexpr XboxOp kImageAtomicOp64b{"xbox.ImageAtomicOp64b", 186};
@@ -3257,6 +3264,60 @@ struct Lifter {
     const Value bits = hi ? shift(dxil::Bin::LShr, a, m.u32(16)) : a;
     return m.cast(dxil::Cast::FpTrunc, m.dx_call(131, "legacyF16ToF32", kNone, m.f32(), {m.i32()}, dxil::Attr::ReadNone, {bits}), m.f16());
   }
+  // The console form of packed half arithmetic: DXC's calls on { half, half } pairs (kPkAddF16,
+  // ...). A register a packed call wrote passes its pair on; another source is built with
+  // insertvalue (low, high) from the halves op_sel picks, a constant as a constant pair. A source
+  // negated in both halves: a - b is PackedFSub16(a, b) (3823becb: `half4 a - b`); another negated
+  // source is PackedFSub16({-0, -0}, x) first (DXC's `-r + x`). fma is DXC's mad: a packed
+  // multiply, then the add.
+  std::unordered_map<Value, Value> pairs;  // a register's value -> the pair a packed call made
+  bool packed_halves(const rd::Instruction& x, std::string_view name, int n, const Value* src, uint32_t sel, uint32_t sel_hi, uint32_t negs) {
+    const dxil::Type pair_t = m.literal_struct({m.f16(), m.f16()});
+    const Field f[] = {Field::SRC0, Field::SRC1, Field::SRC2};
+    Value pr[3];
+    for (int k = 0; k < n; ++k) {
+      const uint32_t field = x.field(f[k]);
+      const bool lo_hi = ((sel >> k) & 1) != 0, hi_hi = ((sel_hi >> k) & 1) != 0;
+      const auto half_at = [&](bool hi) {
+        return field == kLiteral ? m.const_float(m.f16(), hi ? x.literal() >> 16 : x.literal() & 0xFFFFu)
+               : field == 128 || (field >= 240 && field <= 247) ? f16_operand(field, x, false)
+                                                                  : half_of(src[k], hi);
+      };
+      const auto it = src[k] == kNone ? pairs.end() : pairs.find(src[k]);
+      if (it != pairs.end() && !lo_hi && hi_hi) {
+        pr[k] = it->second;
+      } else {
+        const Value lo = half_at(lo_hi), hi = half_at(hi_hi);
+        if (m.is_constant(lo) && m.is_constant(hi)) {
+          pr[k] = m.aggregate(pair_t, {lo, hi});
+        } else {
+          pr[k] = m.insert(m.insert(m.undef(pair_t), lo, 0), hi, 1);
+        }
+      }
+    }
+    const Value minus_zero = m.aggregate(pair_t, {m.const_float(m.f16(), 0x8000u), m.const_float(m.f16(), 0x8000u)});
+    const auto negate = [&](int k) { pr[k] = xbox_call(kPackedFSub16, pair_t, {minus_zero, pr[k]}); };
+    Value r = kNone;
+    if (name == "v_pk_add_f16" && negs == 2) {
+      r = xbox_call(kPackedFSub16, pair_t, {pr[0], pr[1]});
+    } else if (name == "v_pk_fma_f16") {
+      if (negs & 1) negate(0);
+      if (negs & 2) negate(1);
+      const Value prod = xbox_call(kPkMulF16, pair_t, {pr[0], pr[1]});
+      r = (negs & 4) ? xbox_call(kPackedFSub16, pair_t, {prod, pr[2]}) : xbox_call(kPkAddF16, pair_t, {prod, pr[2]});
+    } else {
+      for (int k = 0; k < n; ++k) {
+        if ((negs >> k) & 1) negate(k);
+      }
+      const XboxOp& op = name == "v_pk_add_f16" ? kPkAddF16 : name == "v_pk_mul_f16" ? kPkMulF16 : name == "v_pk_min_f16" ? kPkMinF16 : kPkMaxF16;
+      r = xbox_call(op, pair_t, {pr[0], pr[1]});
+    }
+    const Value out = half_pair(m.extract(r, 0), m.extract(r, 1), last_uniform);
+    pairs[out] = r;
+    v[x.field(Field::VDST)] = out;
+    return true;
+  }
+
   // A half into register `dst`'s high half, its low half kept (SDWA WORD_1, op_sel, mixhi).
   bool half_into_hi(uint32_t dst, Value r, std::string_view name) {
     const Value old = v[dst];
@@ -3342,6 +3403,7 @@ struct Lifter {
         if (m.is_constant(src[k])) return fail(std::string(name) + " of an integer constant");
         last_uniform = last_uniform && uniform(src[k]);
       }
+      if (form == LiftForm::Console && neg == neg_hi) return packed_halves(x, name, n, src, sel, sel_hi, neg);
       Value out[2];
       for (int half = 0; half < 2; ++half) {
         Value h[3];

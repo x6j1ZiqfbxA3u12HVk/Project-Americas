@@ -876,8 +876,13 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   add. Pairs are built with `insertvalue` (x, y | z, w) and read with `extractvalue`; a packed
   result feeds the next packed call as the pair. 3823becb (`half4 a - b`, two `v_pk_add_f16`
   with neg) comes out in the game's order only that way (`fsub` per half, our form, gives the
-  pairs swapped). 33 compute programs have packed f16 ops (none in vertex or pixel). Needs
-  `insertvalue` in our IR (`Op::Extract`'s special cases: ops after the first are numbers).
+  pairs swapped). 33 compute programs have packed f16 ops (none in vertex or pixel). **In the
+  lifter (console form, `Lifter::packed_halves`; `dxil::Op::Insert` for `insertvalue`):** a
+  register a packed call wrote passes its pair on, other sources are built (low, high as op_sel
+  picks), `a - b` (neg on src1 in both halves) is PackedFSub16(a, b), another negated source
+  PackedFSub16({-0, -0}, x) first, `v_pk_fma_f16` a packed multiply then add (DXC's `mad`);
+  halves negated differently stay scalar. 8 of the 33 became identical, none lost (3823becb,
+  023ff4a4, 15ddb70a, 24dc3ed5, 5ac52a9c, 9f037fd4, d0626bc8, d9ee52e3).
 * **`s_setreg_imm32_b32 hwreg(HW_REG_SHADER_FLAT_SCRATCH_LO/HI)`** at a pixel program's start
   (the GDK's dump names them so; 0 and 0x400) heads the largest pixel classes (about 3,000
   programs) but is a symptom: it appears in large programs (median 1,500 to 6,500 DXIL

@@ -51,7 +51,7 @@ struct ValueInfo {
 };
 
 enum class Op : uint8_t {
-  Bin, Cast, Cmp, Select, Call, Load, Store, Gep, Alloca, Extract, Phi, AtomicRmw, CmpXchg,
+  Bin, Cast, Cmp, Select, Call, Load, Store, Gep, Alloca, Extract, Phi, AtomicRmw, CmpXchg, Insert,
   Br, CondBr, Switch, Ret, Unreachable,
   Read, Write,  // variables, until finish()
 };
@@ -75,7 +75,7 @@ struct Inst {
   Type type = 0;      // the result's type (Load: loaded; Alloca: allocated; Gep: the source element)
   Value result = kNone;
   // Operands. Phi: value, block pairs. Br: block. CondBr: condition, then, else. Switch:
-  // condition, default, then case value, block pairs. Call: callee, arguments. Extract:
+  // condition, default, then case value, block pairs. Call: callee, arguments. Insert: aggregate, element, then indices (numbers). Extract:
   // aggregate, then indices (numbers). Gep: base, indices.
   std::vector<uint32_t> ops;
 };
@@ -127,6 +127,7 @@ class Module {
   Type vector(Type element, uint32_t n);
   Type function(Type result, const std::vector<Type>& params);
   Type named_struct(std::string_view name, const std::vector<Type>& members);
+  Type literal_struct(const std::vector<Type>& members);  // { a, b } without a name
   const TypeInfo& type(Type t) const { return types_[t]; }
   const std::vector<TypeInfo>& types() const { return types_; }
 
@@ -202,6 +203,7 @@ class Module {
   Value gep(Type source, Value base, const std::vector<Value>& indices);  // inbounds
   Value alloca_(Type t, uint32_t align);  // made in the entry block, before its terminator
   Value extract(Value aggregate, uint32_t index);
+  Value insert(Value aggregate, Value element, uint32_t index);  // insertvalue
   Value atomic_rmw(Rmw op, Value ptr, Value v);  // sequentially consistent
   Value cmpxchg(Value ptr, Value expected, Value desired);  // the old value
   void br(Block to);
