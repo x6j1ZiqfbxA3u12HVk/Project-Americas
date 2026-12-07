@@ -1194,3 +1194,12 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   order); a `gid.x * 128 + gtid.x` the source writes after a barrier is made there (sv3). So a
   `group id << k + thread id` the lift meets past the program's first block stays that sum
   (`Lifter::add`): 1 more identical, 14 closer, 2 further, on the `v_lshl_add_u32` classes.
+* **A reduced vector compare's operands are whole vectors** (aab6ef71: `all(uint2(size) > id)`
+  is `fptoui x, fptoui y, icmp x, icmp y, and`; the lift had each fptoui by its compare). The
+  leaves of an and / or tree, like compares, seed a group per operand (`sink_to_uses`; evidence
+  still needed). Evaluation sample: 1 gained, 17 closer, 5 further; vertex and pixel unchanged.
+* **Order search on the nearest programs** (orders.py, 12-07 evening): single moves make
+  b422d94b (a texture store's y `(v >> 8) & 4095` before x `v >> 20`) and f88189ee (a structured
+  store's address `i + 2` before its value) identical; both against rules that hold elsewhere
+  (texture coordinates y before x in general: 4 gained, 35 lost; 14fbdec2's value-first store).
+  The source's choice again.

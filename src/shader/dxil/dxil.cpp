@@ -2601,6 +2601,43 @@ void Module::sink_to_uses() {
           if (std::find(lanes.begin(), lanes.end(), d) == lanes.end()) lanes.push_back(d);
         }
         try_group(lanes, false);
+      } else if (logic_node(in)) {
+        // A vector compare reduced (`all(uint2(v) > id)`): DXC makes each operand vector whole
+        // before the compares (aab6ef71: both fptoui, then both icmp). The tree's leaves, like
+        // compares in operand order, seed a group per operand.
+        std::vector<uint32_t> leaves;
+        bool ok = true;
+        // Inner trees first, then the leaves (`and z, (and x, y)` is x, y, z after reassociation).
+        const auto collect = [&](auto& self, const Inst& node) -> void {
+          uint32_t d[2];
+          for (size_t k = 0; k < 2; ++k) {
+            const Value v = resolve(node.ops[k]);
+            d[k] = values_[v].kind == ValueKind::Inst ? static_cast<uint32_t>(values_[v].bits) : kNone;
+            if (d[k] == kNone || !here.count(d[k]) || uses[v] != 1) ok = false;
+          }
+          if (!ok) return;
+          for (size_t k = 0; k < 2 && ok; ++k) {
+            if (logic_node(insts_[d[k]]) && insts_[d[k]].code == node.code) self(self, insts_[d[k]]);
+          }
+          for (size_t k = 0; k < 2 && ok; ++k) {
+            if (logic_node(insts_[d[k]]) && insts_[d[k]].code == node.code) continue;
+            if (insts_[d[k]].op == Op::Cmp) leaves.push_back(d[k]);
+            else ok = false;
+          }
+        };
+        collect(collect, in);
+        for (size_t l = 1; ok && l < leaves.size(); ++l) {
+          const Inst& x = insts_[leaves[0]];
+          const Inst& y = insts_[leaves[l]];
+          ok = x.code == y.code && x.ops.size() == y.ops.size() && type_of(resolve(x.ops[0])) == type_of(resolve(y.ops[0]));
+        }
+        if (ok && leaves.size() >= 2) {
+          for (size_t k = 0; k < insts_[leaves[0]].ops.size(); ++k) {
+            std::vector<uint32_t> lanes;
+            for (const uint32_t l : leaves) lanes.push_back(lane_of(insts_[l].ops[k]));
+            try_group(lanes, true);
+          }
+        }
       } else if (lane_math(in) && in.op != Op::Cast && in.ops.size() == first_operand(in) + 2) {
         const size_t f = first_operand(in);
         const uint32_t a = lane_of(in.ops[f]), c = lane_of(in.ops[f + 1]);
