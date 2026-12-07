@@ -1314,6 +1314,26 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
   the mesh program's) writes `cache\shaders\lift-ms-unread.tsv`. The console form keeps every
   output and the record's maxima. The runtime, which knows the pipeline's pixel program, should
   use that one's reads instead (not done yet). 71 of 71.
+* **A loop's block above the loop, rejoining through a duplicated if** (`relayout_cross`, 43 pixel
+  programs, "s_cbranch_execz in a loop's back-edge tail"): X = [T, U] is entered only by a branch
+  back from the body, nothing falls into it, and it ends `U: s_branch M1` past that branch; its
+  suffix (s_nop aside) is the same code as the instructions before M1 (LLVM's cross-jumping; all
+  of X may be). X is cut to `s_branch Q` (Q: that copy's start) and moved in front of Q.
+* **Rotated loops** (`relayout_rotate`, 12 compute): the way in ends `C; s_cbranch_X A; s_branch
+  B` and the latch tail above the loop ends with the same C and a branch of the same condition
+  (places compared past s_nop): the way in becomes `s_branch` to the tail's C, which is then the
+  header (the tail's start only the latches').
+* **Cube arrays** (TextureCubeArray: the hardware's 2D array, slice = face + 8 x index): the
+  face and the index taken apart (fadd of v_cubeid and index x 8, FMad, or the face alone).
+  `image_sample_o`; `image_get_lod` of an array (the coordinates without the slice).
+* **Divisions**: bits of a quotient by a constant (`v_bfe_u32` / `s_bfe_u32` of the mulhi:
+  (x / d) >> (offset - s) & mask); `-c - w` as the negation of y = w + c (the back end folded
+  the constant). Open: a urem's refined step shared across an if / else (5 vertex programs).
+* **64-bit and half wave reductions**: two v_cndmasks of one mask (low, high), DPP v_mov
+  butterflies, `v_add_co_u32` + `v_add_co_ci_u32` (uint64_t sum) or `v_add_f64` / min / max
+  (double), readlanes of both halves: waveActiveOp of i64 / double; `v_add_f16` / min / max:
+  of half. `s_setreg` of MODE in the section skipped; copies of the partial results allowed.
+  `v_cvt_f32_f64`, `v_cvt_i32_f64`, `v_cvt_u32_f64`.
 * Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
   with each dword's origin) and prints the first layout's refusal where the reverse post-order
   layout is tried next.

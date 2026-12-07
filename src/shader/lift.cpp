@@ -2800,6 +2800,15 @@ struct Lifter {
     Value a, b, w, one;
     uint32_t c = 1;
     if (bin_of(n, dxil::Bin::Sub, a, b) && constant(a, c) && c == 0 && same(b, y)) return true;
+    // (-c - w where y is w + c: the back end folded the constant; 162fa184's -2 - s66.)
+    if (bin_of(n, dxil::Bin::Sub, a, b) && constant(a, c)) {
+      Value w2, k2;
+      uint32_t c2 = 0;
+      if (bin_of(y, dxil::Bin::Add, w2, k2)) {
+        if (!constant(k2, c2)) std::swap(w2, k2);
+        if (constant(k2, c2) && c + c2 == 0 && same(w2, b)) return true;
+      }
+    }
     if (!bin_of(n, dxil::Bin::Xor, a, b)) return false;
     if (!constant(b, c)) std::swap(a, b);
     if (!constant(b, c) || c != 0xFFFFFFFFu || !bin_of(y, dxil::Bin::Add, w, one)) return false;
@@ -3060,6 +3069,37 @@ struct Lifter {
       }
       v[x.field(Field::VDST)] = mark(tb->x, false);
       return true;
+    }
+    if (name == "v_bfe_u32" || name == "s_bfe_u32") {
+      // Bits of a quotient by a constant (q & 1, q >> 1 of x / 3: the back end's bfe of the
+      // mulhi): (x / d) >> (offset - s) & mask, s the mulhi's shift that gives a divisor.
+      Value b3[3];
+      uint32_t off = 0, w = 0;
+      if (salu) {
+        if (!source(x.field(Field::SSRC0), x, b3[0]) || !source(x.field(Field::SSRC1), x, b3[1])) return false;
+        uint32_t pk = 0;
+        if (!constant(b3[1], pk)) return refuse();
+        off = pk & 31, w = (pk >> 16) & 127;
+      } else {
+        if (!vop_sources(x, b3, 3)) return false;
+        if (!constant(b3[1], off) || !constant(b3[2], w)) return refuse();
+        off &= 31, w &= 31;
+      }
+      const DivTag* tb = tag_of(b3[0]);
+      if (!tb || tb->step != Div::Magic || w == 0 || tag_of(b3[1]) || (!salu && tag_of(b3[2]))) return refuse();
+      for (int sh = static_cast<int>(off); sh >= 0; --sh) {
+        const uint32_t d = magic_divisor(tb->k, 32 + static_cast<uint32_t>(sh));
+        if (!d) continue;
+        Value q = m.bin(dxil::Bin::UDiv, tb->x, m.u32(d));
+        if (off > static_cast<uint32_t>(sh)) q = m.bin(dxil::Bin::LShr, q, m.u32(off - static_cast<uint32_t>(sh)));
+        if (off + w < 32) q = m.and_(q, m.u32(w >= 32 ? 0xFFFFFFFFu : (1u << w) - 1));
+        if (salu) scc = kNone;
+        const Value r = mark(q, uniform(tb->x));
+        if (salu) return set_scalar(x.field(Field::SDST), r);
+        v[x.field(Field::VDST)] = r;
+        return true;
+      }
+      return refuse();
     }
     Value a[2] = {kNone, kNone};
     if (salu) {
@@ -4839,6 +4879,20 @@ struct Lifter {
       return f16_binary(x, name);
     }
     if (name == "v_movrels_b32" || name == "v_movreld_b32") return movrel(x, name);
+    if (name == "v_cvt_f32_f64" || name == "v_cvt_i32_f64" || name == "v_cvt_u32_f64") {
+      // A double (two registers, low first; a 64-bit wave sum's) to float or an integer.
+      if (x.form != rd::Form::Plain || (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OMOD) || x.field(Field::CLAMP)))) {
+        return fail(std::string(name) + " with modifiers");
+      }
+      const uint32_t f = x.field(Field::SRC0);
+      Value lo, hi;
+      if (!source(f, x, lo) || !source(f + 1, x, hi)) return false;
+      const dxil::Type tl = m.i64();
+      const Value w = m.or_(m.cast(dxil::Cast::ZExt, i32(lo), tl), m.bin(dxil::Bin::Shl, m.cast(dxil::Cast::ZExt, i32(hi), tl), m.u64(32)));
+      const Value d = m.bitcast(w, m.f64());
+      if (name == "v_cvt_f32_f64") return write_v(x, m.cast(dxil::Cast::FpTrunc, d, m.f32()), true);
+      return write_v(x, m.cast(name == "v_cvt_i32_f64" ? dxil::Cast::FpToSi : dxil::Cast::FpToUi, d, m.i32()), false);
+    }
     if (name == "v_swap_b32") {
       // Two VGPRs exchanged (the back end's register shuffle).
       if (x.form != rd::Form::Plain) return fail(std::string(name) + " in SDWA or DPP form");
@@ -6566,7 +6620,7 @@ struct Lifter {
     if (name == "image_load") k = K::Load;
     else if (name == "image_load_mip") k = K::LoadMip;
     else if (name == "image_store") k = K::Store;
-    else if (name == "image_sample") k = K::Sample;  // implicit LOD (compute: SM 6.6's quad derivatives)
+    else if (name == "image_sample" || name == "image_sample_o") k = K::Sample;  // implicit LOD (compute: SM 6.6's quad derivatives)
     else if (name == "image_sample_lz" || name == "image_sample_lz_o") k = K::SampleLz;
     else if (name == "image_sample_l" || name == "image_sample_l_o") k = K::SampleL;
     else if (name == "image_gather4_lz" || name == "image_gather4_lz_o") k = K::GatherLz;
@@ -6602,6 +6656,7 @@ struct Lifter {
     // (_c), a dword each; the gradients (_d); the coordinates and the level. With a16 the gradients
     // and the coordinates are 16 bits, two to a register, each group from a register of its own.
     const bool offs = name.ends_with("_o");
+    bool cube_array = false;  // a TextureCubeArray's sample (dim 5, its face and index apart)
     // _cl: SampleGrad's clamp (the least level), the address after the coordinates.
     const bool cl = name.find("_cl") != std::string_view::npos;
     const uint32_t extras = (offs ? 1 : 0) + (k == K::SampleB ? 1 : 0) + (k == K::SampleCLz || k == K::SampleC ? 1 : 0);
@@ -6652,7 +6707,7 @@ struct Lifter {
     const uint32_t first = extras + grads;
     // (Loads and stores address texels: unnormalized, as they always are.)
     if (sampled && x.field(Field::UNORM)) return fail(nm + " with unnormalized coordinates");
-    const uint32_t nc = kCoords[dim];
+    uint32_t nc = kCoords[dim];
     std::vector<Value> co(nc);
     for (uint32_t j = 0; j < nc; ++j) {
       if (!addr(first + j, co[j])) return false;
@@ -6692,9 +6747,46 @@ struct Lifter {
       // A float array slice: the back end rounds it (v_rndne_f32); DXC's is the slice itself.
       std::vector<Value> g;
       if ((dim == 4 || dim == 5) && dx_args(co[nc - 1], 26, g) && g.size() == 1) co[nc - 1] = g[0];
+      // A cube array (TextureCubeArray: the hardware's 2D array, slice = face + 8 x the array
+      // index): the face and the index taken apart (an add of v_cubeid and the index x 8, an
+      // FMad of the index, 8 and the face, or the face alone: index 0).
+      Value cube_slice = kNone;
+      if (dim == 5) {
+        const Value z = peel(co[2]);
+        const auto is_face = [&](Value f) {
+          const auto it = cube_of.find(peel(f));
+          return it != cube_of.end() && it->second.kind == 0;
+        };
+        const auto eighth = [&](Value s8) {
+          Value a, b;
+          uint32_t c = 0;
+          if (bin_of(peel(s8), dxil::Bin::Mul, a, b)) {
+            if (fconst(b, c) && c == 0x41000000u) return a;
+            if (fconst(a, c) && c == 0x41000000u) return b;
+          }
+          return m.bin(dxil::Bin::Mul, f32(s8), m.f32c(0.125f), dxil::kFastMath);
+        };
+        Value a, b;
+        std::vector<Value> fm;
+        uint32_t c = 0;
+        if (is_face(z)) {
+          cube_slice = m.f32c(0.0f);
+          co[2] = z;
+        } else if (bin_of(z, dxil::Bin::Add, a, b) && (is_face(a) || is_face(b))) {
+          cube_slice = eighth(is_face(b) ? a : b);
+          co[2] = is_face(b) ? b : a;
+        } else if (dx_args(z, 46, fm) && fm.size() == 3 && is_face(fm[2]) && ((fconst(fm[1], c) && c == 0x41000000u) || (fconst(fm[0], c) && c == 0x41000000u))) {
+          cube_slice = fconst(fm[1], c) && c == 0x41000000u ? fm[0] : fm[1];
+          co[2] = fm[2];
+        }
+        if (cube_slice != kNone) {
+          uint32_t zc = 0;
+          if (fconst(cube_slice, zc) && zc == 0) cube_slice = m.f32c(0.0f);
+        }
+      }
       // A cube: the back end's face (v_cubeid) and the face's s, t (v_cubesc, v_cubetc over
       // |v_cubema|, + 1.5) of DXC's direction.
-      if (dim == 3) {
+      if (dim == 3 || cube_slice != kNone) {
         const auto face = cube_of.find(peel(co[2]));
         if (face == cube_of.end() || face->second.kind != 0) {
           // A join between the faces and the sample (the back end shared the sample between two
@@ -6731,11 +6823,16 @@ struct Lifter {
           gdims = 3;
         }
         co = {c.x, c.y, c.z};
+        if (cube_slice != kNone) {
+          co.push_back(fl(cube_slice));
+          nc = 4;
+        }
       }
+      if (cube_slice != kNone) cube_array = true;
     }
     uint32_t index = 0;
     if (!descriptor(x.field(Field::SRSRC) * 4, 8, index)) return false;
-    const dxil::ResourceKind want = kKinds[dim];
+    const dxil::ResourceKind want = cube_array ? dxil::ResourceKind::TextureCubeArray : kKinds[dim];
     infer(index, want, k == K::Store);
     const bool uav = cls_of(index) == 3;
     const dxil::Type ti = m.i32(), f32t = m.f32();
@@ -6774,7 +6871,7 @@ struct Lifter {
       const Value sh = use(si, dxil::ResourceKind::Sampler);
       if (sh == kNone) return false;
       // Offsets: 0 for the texture's dimensions, undef past them.
-      const uint32_t dims = dim == 3 ? 0 : dim == 0 || dim == 4 ? 1 : dim == 2 ? 3 : 2;
+      const uint32_t dims = dim == 3 || cube_array ? 0 : dim == 0 || dim == 4 ? 1 : dim == 2 ? 3 : 2;
       const auto off = [&](uint32_t j) { return j < dims ? m.u32(static_cast<uint32_t>(texel_off[j])) : ui; };
       if (k == K::GatherLz) {
         if (dmask != 1 && dmask != 2 && dmask != 4 && dmask != 8) return fail(nm + " of dmask " + std::to_string(dmask));
@@ -6797,7 +6894,7 @@ struct Lifter {
           // The PC form (D3D has no gather at a level): the four texels of the footprint at the
           // mip the level selects (nearest, as a gather's), each read by sampleLevel at its centre
           // through the same sampler (its addressing, its border), in the gather's order.
-          if (dim == 3) return fail(nm + " of a cube (the PC form is not lifted yet)");
+          if (dim == 3 || cube_array) return fail(nm + " of a cube (the PC form is not lifted yet)");
           const Value mipf = dx_f32(26, {dx_f32(35, {f32(lod), m.f32c(0.0f)})});  // Round_ne(max(level, 0))
           const Value mip = m.cast(dxil::Cast::FpToUi, mipf, ti);
           const Value d = m.dx_call(72, "getDimensions", kNone, m.named_struct("dx.types.Dimensions", {ti, ti, ti, ti}), {m.handle_type(), ti},
@@ -6857,12 +6954,13 @@ struct Lifter {
       if (k == K::GetLod) {
         // x: the level clamped to the texture's (CalculateLevelOfDetail), y: unclamped.
         if (dmask & ~3u) return fail(nm + " of dmask " + std::to_string(dmask));
-        if (dim == 4 || dim == 5) return fail(nm + " of an array (not lifted yet)");
+        // An array's: the coordinates without the slice (CalculateLevelOfDetail takes none).
+        const uint32_t lod_dims = dim == 4 ? 1 : dim == 5 ? 2 : kCoords[dim];
         uint32_t n = 0;
         for (uint32_t j = 0; j < 2; ++j) {
           if (!(dmask >> j & 1)) continue;
           const Value lv = m.dx_call(81, "calculateLOD", f32t, f32t, {m.handle_type(), m.handle_type(), f32t, f32t, f32t, m.i1()}, dxil::Attr::ReadOnly,
-                                     {h, sh, coord(0, true), coord(1, true), coord(2, true), m.boolean(j == 0)});
+                                     {h, sh, coord(0, true), lod_dims > 1 ? coord(1, true) : uf, lod_dims > 2 ? coord(2, true) : uf, m.boolean(j == 0)});
           v[vd + n++] = mark(i32(lv), all_uniform);
         }
         return true;
@@ -7570,6 +7668,18 @@ struct Lifter {
         {"v_max_f32", false, 3, 0, true, 0xff800000u}, {"v_min_u32", false, 2, 1, false, 0xFFFFFFFFu},
         {"v_max_u32", false, 3, 1, false, 0},         {"v_min_i32", false, 2, 0, false, 0x7FFFFFFFu},
         {"v_max_i32", false, 3, 0, false, 0x80000000u},
+        // 64-bit (two registers, low first; the identity's high half below): uint64_t's sum
+        // (v_add_co_u32 + v_add_co_ci_u32), double's sum, minimum, maximum.
+        {"v_add_co_u32", false, 0, 1, false, 0},       {"v_add_f64", false, 0, 0, true, 0},
+        {"v_min_f64", false, 2, 0, true, 0},          {"v_max_f64", false, 3, 0, true, 0},
+        // half's (the value in a register's low half).
+        {"v_add_f16", false, 0, 0, true, 0},          {"v_min_f16", false, 2, 0, true, 0x7c00u},
+        {"v_max_f16", false, 3, 0, true, 0xfc00u},
+    };
+    const auto wide_op = [](const Op* o) { return o && (std::string_view(o->name) == "v_add_co_u32" || std::string_view(o->name).ends_with("_f64")); };
+    const auto wide_ident_hi = [](const Op* o) -> uint32_t {
+      const std::string_view n = o->name;
+      return n == "v_min_f64" ? 0x7ff00000u : n == "v_max_f64" ? 0xfff00000u : 0u;
     };
     rd::Instruction first;
     rd::decode(code, at, first);
@@ -7577,6 +7687,8 @@ struct Lifter {
     std::map<uint32_t, uint32_t> consts;  // VGPRs given a constant in the section
     std::vector<uint32_t> vdst, sdst;
     uint32_t mask_reg = saved, ident = 0, value = kNone, result = kNone, and_other = kNone;
+    uint32_t ident_hi = 0, value_hi = kNone, result_hi = kNone, acc = kNone, acc_hi = kNone;
+    std::vector<std::pair<uint32_t, uint32_t>> copies;  // `s_mov_b32 sD, sR` of a result, in the section
     bool have_ident = false;
     const Op* op = nullptr;
     size_t k = at + first.dwords;
@@ -7588,9 +7700,16 @@ struct Lifter {
       const std::string_view name = x.info->name;
       k += x.dwords;
       if (name == "v_nop" || name == "s_nop" || name.starts_with("s_waitcnt")) continue;
+      // (The float mode for the section's double arithmetic: DXIL's is the program's.)
+      if (name == "s_setreg_imm32_b32" && (x.field(Field::SIMM16) & 63) == 1) continue;
       if ((name == "s_mov_b32" || name == "s_mov_b64") && x.field(Field::SDST) == kExecLo) {
         if (x.field(Field::SSRC0) != saved) return fail("a whole-wave section ending on another EXEC");
         break;
+      }
+      // (Copies of the lanes' partial results; the last of each register's is the result's.)
+      if (name == "s_mov_b32" && x.field(Field::SDST) < kVcc && x.field(Field::SSRC0) < kVcc) {
+        copies.push_back({x.field(Field::SDST), x.field(Field::SSRC0)});
+        continue;
       }
       if (name == "s_and_b32" || name == "s_and_b64") {
         const uint32_t a = x.field(Field::SSRC0), b = x.field(Field::SSRC1);
@@ -7609,20 +7728,25 @@ struct Lifter {
         continue;
       }
       if (name == "v_cndmask_b32") {
-        if (x.encoding != rd::Encoding::Vop3 || value != kNone || x.field(Field::SRC2) != mask_reg || x.field(Field::SRC1) < 256) {
+        // (A second one of the same mask: a 64-bit value's high half.)
+        const bool hi = value != kNone && value_hi == kNone && op == nullptr;
+        if (x.encoding != rd::Encoding::Vop3 || (value != kNone && !hi) || x.field(Field::SRC2) != mask_reg || x.field(Field::SRC1) < 256) {
           return fail("a whole-wave section's v_cndmask_b32 not of the lanes running");
         }
         const uint32_t s0 = x.field(Field::SRC0);
+        uint32_t id = 0;
         if (s0 >= 256) {
           const auto it = consts.find(s0 - 256);
           if (it == consts.end()) return fail("a wave reduction's identity not a constant");
-          ident = it->second;
+          id = it->second;
         } else {
           Value c;
-          if (!source(s0, x, c) || !constant(c, ident)) return fail("a wave reduction's identity not a constant");
+          if (!source(s0, x, c) || !constant(c, id)) return fail("a wave reduction's identity not a constant");
         }
         have_ident = true;
-        value = x.field(Field::SRC1) - 256;
+        (hi ? ident_hi : ident) = id;
+        (hi ? value_hi : value) = x.field(Field::SRC1) - 256;
+        (hi ? acc_hi : acc) = x.field(Field::VDST);
         vdst.push_back(x.field(Field::VDST));
         continue;
       }
@@ -7630,21 +7754,30 @@ struct Lifter {
         uint32_t lane = 0;
         Value c;
         if (!source(x.field(Field::SRC1), x, c) || !constant(c, lane)) return fail("a wave reduction's v_readlane_b32 of a variable lane");
-        result = lane == 0 ? x.field(Field::VDST) : kNone;
+        if (value_hi != kNone && x.field(Field::SRC0) == 256 + acc_hi) {
+          if (lane == 0) result_hi = x.field(Field::VDST);
+        } else {
+          result = lane == 0 ? x.field(Field::VDST) : kNone;
+        }
         sdst.push_back(x.field(Field::VDST));
         continue;
       }
-      if (name == "v_permlanex16_b32") {
-        vdst.push_back(x.field(Field::VDST));
+      if (name == "v_permlanex16_b32" || (name == "v_mov_b32" && x.form != rd::Form::Plain && value_hi != kNone)) {
+        vdst.push_back(x.field(Field::VDST));  // (a 64-bit reduction's butterflies move each half: DPP v_mov)
         continue;
       }
-      const auto it = std::find_if(std::begin(ops), std::end(ops), [&](const Op& o) { return name == o.name; });
+      const std::string_view base = name == "v_add_co_ci_u32" ? std::string_view("v_add_co_u32") : name;
+      const auto it = std::find_if(std::begin(ops), std::end(ops), [&](const Op& o) { return base == o.name; });
       if (it == std::end(ops) || (op && op != it)) return fail(std::string(name) + " in a whole-wave section");
       op = it;
       vdst.push_back(x.field(Field::VDST));
+      if (std::string_view(it->name).ends_with("_f64")) vdst.push_back(x.field(Field::VDST) + 1);
     }
     if (!op || value == kNone || result == kNone || !have_ident) return fail("a whole-wave section not a wave reduction");
-    if (ident != op->identity) return fail(std::string(op->name) + " reduction with identity " + std::to_string(ident));
+    if (wide_op(op) != (value_hi != kNone) || (value_hi != kNone && result_hi == kNone)) return fail("a 64-bit wave reduction's halves");
+    if (ident != op->identity || (value_hi != kNone && ident_hi != wide_ident_hi(op))) {
+      return fail(std::string(op->name) + " reduction with identity " + std::to_string(ident));
+    }
     // Per thread: the reduction over the threads running (a region split first, as for vector
     // work under a narrowed EXEC); a mask narrower than them is not one of HLSL's.
     if (!exec_true()) open.push_back(split());
@@ -7657,7 +7790,37 @@ struct Lifter {
     Value xv = v[value];
     if (xv == kNone) return fail("v" + std::to_string(value) + " read before written");
     Value r;
-    if (op->bit) {
+    if (value_hi != kNone) {
+      // The pair as one 64-bit value, reduced, and its halves back.
+      if (v[value_hi] == kNone) return fail("v" + std::to_string(value_hi) + " read before written");
+      if (result >= kVcc || result_hi >= kVcc) return fail("a wave reduction into s" + std::to_string(result));
+      const dxil::Type tl = m.i64();
+      const Value lo = m.cast(dxil::Cast::ZExt, i32(xv), tl), hi = m.cast(dxil::Cast::ZExt, i32(v[value_hi]), tl);
+      Value w = m.or_(lo, m.bin(dxil::Bin::Shl, hi, m.u64(32)));
+      if (op->fl) {
+        w = m.bitcast(w, m.f64());
+        w = m.dx_call(119, "waveActiveOp", m.f64(), m.f64(), {m.f64(), m.i8(), m.i8()}, dxil::Attr::None, {w, m.u8(op->op), m.u8(op->sop)});
+        w = m.bitcast(w, tl);
+      } else {
+        w = m.dx_call(119, "waveActiveOp", tl, tl, {tl, m.i8(), m.i8()}, dxil::Attr::None, {w, m.u8(op->op), m.u8(op->sop)});
+      }
+      for (const uint32_t d : vdst) v[d] = kNone;
+      for (const uint32_t d : sdst) {
+        if (d < s.size()) s[d] = {SKind::Unknown};
+      }
+      s[result] = {SKind::Value, mark(m.cast(dxil::Cast::Trunc, w, m.i32()), true)};
+      s[result_hi] = {SKind::Value, mark(m.cast(dxil::Cast::Trunc, m.bin(dxil::Bin::LShr, w, m.u64(32)), m.i32()), true)};
+      for (const auto& [d, f] : copies) s[d] = s[f];
+      set_mask(saved, m.boolean(true));
+      scc = kNone;
+      i = k;
+      return true;
+    }
+    if (std::string_view(op->name).ends_with("_f16")) {
+      const Value h = half_of(xv, false);
+      const Value hr = m.dx_call(119, "waveActiveOp", m.f16(), m.f16(), {m.f16(), m.i8(), m.i8()}, dxil::Attr::None, {h, m.u8(op->op), m.u8(op->sop)});
+      r = half_reg(hr, false);
+    } else if (op->bit) {
       r = m.dx_call(120, "waveActiveBit", m.i32(), m.i32(), {m.i32(), m.i8()}, dxil::Attr::None, {xv, m.u8(op->op)});
     } else {
       const dxil::Type t = op->fl ? m.f32() : m.i32();
@@ -7672,6 +7835,7 @@ struct Lifter {
     if (result >= kVcc) return fail("a wave reduction into s" + std::to_string(result));
     s[result] = {SKind::Value, mark(r, true)};
     if (std::string_view(op->name) == "v_add_nc_u32") wave_sums[s[result].v] = xv;
+    for (const auto& [d, f] : copies) s[d] = s[f];
     set_mask(saved, m.boolean(true));
     scc = kNone;
     i = k;
@@ -7815,7 +7979,7 @@ struct Lifter {
         }
       }
       if ((x.info->flags & rd::kBranch) || name == "s_endpgm" || name == "s_waitcnt_vscnt") {
-        return fail(std::string(name) + " in a loop's back-edge tail");
+        return fail("dword " + std::to_string(here) + ": " + std::string(name) + " in a loop's back-edge tail");
       }
       if (name == "v_nop" || name == "s_inst_prefetch" || name == "s_nop" || name.starts_with("s_waitcnt") || name == "s_clause" ||
           name == "s_code_end") {
@@ -9003,6 +9167,230 @@ bool relayout_tail_body(std::vector<uint32_t>& code, std::vector<int64_t>& origi
   }
   return false;
 }
+// A block of a loop's body the back end placed above the loop (LLVM's block placement), X = [T, U]:
+// nothing falls into it, every way in is a branch back to T from after it, and it leaves by
+// `U: s_branch M1` forward past those branches, its other exits (if any) in a suffix [S, U) that
+// is the same code as the instructions just before M1, [Q, M1) (LLVM's cross-jumping: an `if`
+// both paths end with, its skip going to the same join). The walk goes forward only (the way in
+// looked like a loop's back edge to a tail, "s_cbranch_execz in a loop's back-edge tail"): X is cut
+// at S to `s_branch Q` and goes in front of Q (an s_branch over it where the code before Q falls
+// through), where the two paths meet again, as DXC's program had it. Every branch's offset and each
+// s_getpc_b64 + s_add_u32 literal follow.
+bool relayout_cross(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  std::vector<size_t> starts;
+  std::vector<uint32_t> len;
+  for (size_t i = 0; i < code.size();) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+    starts.push_back(i);
+    len.push_back(x.dwords);
+    i += x.dwords;
+  }
+  constexpr uint32_t kEndpgm = 0xBF810000u;
+  std::vector<std::pair<size_t, int64_t>> branches;
+  for (size_t k = 0; k < starts.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t, u)) branches.push_back({starts[k], t});
+  }
+  const auto index = [&](int64_t q) -> int64_t {
+    const auto it = std::lower_bound(starts.begin(), starts.end(), static_cast<size_t>(std::max<int64_t>(q, 0)));
+    return it != starts.end() && static_cast<int64_t>(*it) == q ? it - starts.begin() : -1;
+  };
+  const auto is_getpc = [&](size_t q) { return (code[q] & 0xFF80FFFFu) == 0xBE801F00u; };
+  for (const auto& [P0, T] : branches) {
+    if (T >= static_cast<int64_t>(P0)) continue;  // a way back
+    const int64_t kt = index(T);
+    if (kt <= 0) continue;
+    // Nothing falls into T (s_nop between).
+    {
+      int64_t kb = kt - 1;
+      while (kb > 0 && (code[starts[static_cast<size_t>(kb)]] >> 16) == 0xBF80u) --kb;
+      const size_t b = starts[static_cast<size_t>(kb)];
+      int64_t t;
+      bool u = false;
+      if (!(code[b] == kEndpgm || (len[static_cast<size_t>(kb)] == 1 && sopp_branch(code[b], static_cast<int64_t>(b), t, u) && u))) continue;
+    }
+    // U: the first unconditional branch at or after T (no end, no code-table address before it).
+    size_t ku = 0;
+    bool ok = true;
+    for (size_t k = static_cast<size_t>(kt); k < starts.size() && ok; ++k) {
+      if (code[starts[k]] == kEndpgm || is_getpc(starts[k])) ok = false;
+      int64_t t;
+      bool u;
+      if (ok && len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t, u) && u) {
+        ku = k;
+        break;
+      }
+    }
+    if (!ok || !ku) continue;
+    const size_t U = starts[ku];
+    int64_t M1;
+    bool u1;
+    sopp_branch(code[U], static_cast<int64_t>(U), M1, u1);
+    const int64_t km1 = index(M1);
+    if (km1 < 0 || M1 <= static_cast<int64_t>(U)) continue;
+    // Every way in: a branch from after U to T, before M1; the last of them P.
+    size_t P = 0;
+    for (const auto& [q, t] : branches) {
+      const bool from_in = static_cast<int64_t>(q) >= T && q <= U, to_in = t >= T && t <= static_cast<int64_t>(U);
+      if (!from_in && to_in && (t != T || q <= U || static_cast<int64_t>(q) >= M1)) ok = false;
+      if (!from_in && to_in) P = std::max(P, q);
+    }
+    if (!ok || !P) continue;
+    // The suffix [S, U) the same as [Q, M1), holding every other way out of X.
+    size_t ks = ku, kq = static_cast<size_t>(km1);
+    const auto nop = [&](size_t k) { return (code[starts[k]] >> 16) == 0xBF80u; };  // s_nop (hazard fillers differ)
+    for (;;) {
+      while (ks > static_cast<size_t>(kt) && nop(ks - 1)) --ks;
+      while (kq > 0 && nop(kq - 1)) --kq;
+      if (!(ks > static_cast<size_t>(kt) && kq > 0 && len[ks - 1] == len[kq - 1])) break;
+      const size_t a = starts[ks - 1], b = starts[kq - 1];
+      int64_t ta = 0, tb = 0;
+      bool ua, ub;
+      const bool ba = len[ks - 1] == 1 && sopp_branch(code[a], static_cast<int64_t>(a), ta, ua);
+      const bool bb = len[kq - 1] == 1 && sopp_branch(code[b], static_cast<int64_t>(b), tb, ub);
+      if (ba != bb) break;
+      if (ba ? ((code[a] >> 16) != (code[b] >> 16) || ta != tb) : !std::equal(code.begin() + a, code.begin() + a + len[ks - 1], code.begin() + b)) break;
+      if (is_getpc(a)) break;
+      --ks;
+      --kq;
+    }
+    const size_t S = starts[ks], Q = starts[kq];
+    if (static_cast<int64_t>(Q) <= static_cast<int64_t>(P)) continue;
+    for (const auto& [q, t] : branches) {
+      if (static_cast<int64_t>(q) >= T && q < S && (t < T || t >= static_cast<int64_t>(S))) ok = false;  // [T, S) leaves only at its end
+    }
+    if (!ok) continue;
+    // Cut: [T, S) then `s_branch Q` (in place of S; [S+1, U] dropped). New order:
+    // [0, T) | (U, Q) | s_branch over (if it falls) | [T, S) s_branch | [Q, end).
+    size_t before = static_cast<size_t>(kq - 1);
+    int64_t tt;
+    bool uu = false;
+    const bool falls = !(code[starts[before]] == kEndpgm || (len[before] == 1 && sopp_branch(code[starts[before]], static_cast<int64_t>(starts[before]), tt, uu) && uu));
+    const int64_t ins = falls ? 1 : 0, blen = static_cast<int64_t>(S) - T + 1, clen = static_cast<int64_t>(Q) - static_cast<int64_t>(U) - 1;
+    const auto map = [&](int64_t q) -> int64_t {
+      if (q < T) return q;
+      if (q <= static_cast<int64_t>(S)) return T + clen + ins + (q - T);  // (S: the cut's branch; all of X may be the suffix)
+      if (q <= static_cast<int64_t>(U)) return -1;  // dropped
+      if (q < static_cast<int64_t>(Q)) return q - (static_cast<int64_t>(U) + 1 - T);
+      return q - (static_cast<int64_t>(U) + 1 - T) + ins + blen;
+    };
+    std::vector<uint32_t> out(code.begin(), code.begin() + T);
+    out.insert(out.end(), code.begin() + static_cast<int64_t>(U) + 1, code.begin() + static_cast<int64_t>(Q));
+    if (falls) out.push_back(0xBF820000u | static_cast<uint32_t>(blen));
+    out.insert(out.end(), code.begin() + T, code.begin() + static_cast<int64_t>(S));
+    out.push_back(0xBF820000u);  // s_branch Q: the next dword
+    out.insert(out.end(), code.begin() + static_cast<int64_t>(Q), code.end());
+    std::vector<int64_t> o(out.size(), -1);
+    for (size_t q = 0; q < code.size(); ++q) {
+      const int64_t nq = map(static_cast<int64_t>(q));
+      if (nq >= 0) o[static_cast<size_t>(nq)] = origin[q];
+    }
+    o[static_cast<size_t>(T + clen + ins + blen - 1)] = origin[U];
+    if (falls) o[static_cast<size_t>(T + clen)] = origin[U];
+    for (size_t k = 0; k < starts.size(); ++k) {
+      const size_t q = starts[k];
+      const int64_t nq = map(static_cast<int64_t>(q));
+      if (nq < 0) continue;
+      int64_t t;
+      bool u;
+      if (len[k] == 1 && sopp_branch(code[q], static_cast<int64_t>(q), t, u)) {
+        // (Into the dropped suffix: none, [T, S) leaves only at its end.)
+        const int64_t nt = t == T && (q > U) ? map(T) : map(t);
+        if (nt < 0) return false;
+        const int64_t d = nt - (nq + 1);
+        if (d < INT16_MIN || d > INT16_MAX) return false;
+        out[static_cast<size_t>(nq)] = (code[q] & 0xFFFF0000u) | (static_cast<uint32_t>(d) & 0xFFFFu);
+      }
+      if (is_getpc(q) && k + 1 < starts.size() && len[k + 1] == 2) {
+        const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
+        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+        if (target % 4 != 0 || map(target / 4) < 0) return false;
+        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+      }
+    }
+    code = std::move(out);
+    origin = std::move(o);
+    return true;
+  }
+  return false;
+}
+// A rotated loop whose first test the back end also put on the way in (LLVM's loop rotation and
+// tail duplication): the way in ends `C; s_cbranch_X A; s_branch B` and the back-edge tail above
+// the loop's code ends with the same `C; s_cbranch_Y B'` falling into F, where {A, B} and {F, B'}
+// are the same two places (X and Y of one condition). The test is the loop's header: the way in
+// becomes `s_branch` to the tail's C (the rest s_nop, the length kept), so the tail's start is
+// only the latches' (Lifter::lift_tail) and the test is lifted once.
+bool relayout_rotate(std::vector<uint32_t>& code, std::vector<int64_t>&) {
+  std::vector<size_t> starts;
+  std::vector<uint32_t> len;
+  for (size_t i = 0; i < code.size();) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+    starts.push_back(i);
+    len.push_back(x.dwords);
+    i += x.dwords;
+  }
+  const auto opcode = [&](size_t k) -> int {
+    if (len[k] != 1 || (code[starts[k]] >> 23) != 0x17F) return -1;
+    return static_cast<int>((code[starts[k]] >> 16) & 0x7F);
+  };
+  // s_cbranch_scc0 4, scc1 5, vccz 6, vccnz 7: the opposite of each.
+  const auto flip = [](int op) { return op == 4 ? 5 : op == 5 ? 4 : op == 6 ? 7 : op == 7 ? 6 : -1; };
+  const auto target = [&](size_t k) { return static_cast<int64_t>(starts[k]) + 1 + static_cast<int16_t>(code[starts[k]] & 0xFFFF); };
+  const auto is_nop = [&](size_t k) { return (code[starts[k]] >> 16) == 0xBF80u; };
+  for (size_t kl = 0; kl < starts.size(); ++kl) {
+    const int ol = opcode(kl);
+    if (ol != 2 && !(ol >= 4 && ol <= 10)) continue;
+    const int64_t T = target(kl);
+    if (T >= static_cast<int64_t>(starts[kl])) continue;  // a latch: back to T
+    const auto it = std::lower_bound(starts.begin(), starts.end(), static_cast<size_t>(std::max<int64_t>(T, 0)));
+    if (it == starts.end() || static_cast<int64_t>(*it) != T || it == starts.begin()) continue;
+    const size_t kt = static_cast<size_t>(it - starts.begin());
+    // The way in, before T (s_nop between): C1; s_cbranch_X A; s_branch B.
+    size_t k = kt - 1;
+    while (k > 0 && is_nop(k)) --k;
+    if (opcode(k) != 2 || k < 2) continue;
+    const size_t kb = k, kx = k - 1;
+    const int ox = opcode(kx);
+    if (flip(ox) < 0) continue;
+    size_t kc1 = kx - 1;
+    while (kc1 > 0 && is_nop(kc1)) --kc1;
+    // (Places compared past s_nop.)
+    const auto real = [&](int64_t q) {
+      auto w = std::lower_bound(starts.begin(), starts.end(), static_cast<size_t>(std::max<int64_t>(q, 0)));
+      while (w != starts.end() && static_cast<int64_t>(*w) == q && is_nop(static_cast<size_t>(w - starts.begin()))) q = static_cast<int64_t>(*++w);
+      return q;
+    };
+    const int64_t A = real(target(kx)), B = real(target(kb));
+    // The tail's test: the first conditional branch of those kinds after T, before the latch.
+    size_t ky = 0;
+    for (size_t q = kt; q < kl; ++q) {
+      const int o = opcode(q);
+      if (o == 2 || o == 8 || o == 9 || o == 10 || o == 1 /* s_endpgm */) break;
+      if (flip(o) >= 0) {
+        ky = q;
+        break;
+      }
+    }
+    if (!ky || ky + 1 >= starts.size()) continue;
+    size_t kc2 = ky - 1;
+    while (kc2 > kt && is_nop(kc2)) --kc2;
+    if (kc2 < kt || len[kc1] != len[kc2] || !std::equal(code.begin() + starts[kc1], code.begin() + starts[kc1] + len[kc1], code.begin() + starts[kc2])) continue;
+    const int oy = opcode(ky);
+    const int64_t Bp = real(target(ky)), F = real(static_cast<int64_t>(starts[ky + 1]));
+    const bool same_way = (oy == ox && A == Bp && B == F) || (oy == flip(ox) && A == F && B == Bp);
+    if (!same_way) continue;
+    // The way in: `s_branch C2` at C1, the rest up to T s_nop.
+    const int64_t d = static_cast<int64_t>(starts[kc2]) - static_cast<int64_t>(starts[kc1] + 1);
+    if (d < INT16_MIN || d > INT16_MAX) continue;
+    code[starts[kc1]] = 0xBF820000u | (static_cast<uint32_t>(d) & 0xFFFFu);
+    for (size_t w = starts[kc1] + 1; w < static_cast<size_t>(T); ++w) code[w] = 0xBF800000u;
+    return true;
+  }
+  return false;
+}
 // A POPS program's wait for the overlapping waves (Lifter::pops): `s_cbranch_vccnz L` past
 // `S: s_sleep ... s_cbranch_scc0 S` right before L, the loop on src_pops_exiting_wave_id. DXIL has
 // no wait (its UAVs are rasterizer ordered): the jump becomes `s_branch L` and the loop s_nops (the
@@ -9300,7 +9688,8 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   // (Each step makes a branch an s_nop, moves a block or unshares one: bounded by the code.)
   const size_t steps = relaid.size();
   for (size_t n = 0; n < steps && (relayout_once(relaid, origin) || relayout_tail(relaid, origin) || relayout_unshare(relaid, origin) ||
-                                    relayout_tail_body(relaid, origin)); ++n) {
+                                    relayout_tail_body(relaid, origin) || relayout_cross(relaid, origin) ||
+                                    relayout_rotate(relaid, origin)); ++n) {
   }
   std::span<const uint32_t> code(relaid);
   // AMERICAS_LIFT_RELAID=<file>: the code as the lift sees it (after the relayouts), one line each
