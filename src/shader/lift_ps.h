@@ -43,6 +43,9 @@ class PsLift {
   bool interp_vop3(const rdna2::Instruction& x, std::string_view name, Vgprs& v, dxil::Value& out, bool& half, std::string& error);
   // exp mrt0-7 / mrtz / null.
   bool exp(const rdna2::Instruction& x, Vgprs& v, std::string& error);
+  // A bit field (v_bfe_u32 of a constant offset, width) of a system value's register, as DXIL
+  // gives it: the ancillary's bits 8-11, the sample index (dx.op.sampleIndex). kNone if not one.
+  dxil::Value system_field(dxil::Value reg, uint32_t offset, uint32_t width);
   // After the module's finish(): no stand-in is left (else something read the hardware's inputs
   // in a way not lifted yet).
   bool stand_ins_gone(const dxil::Module& m, std::string& error) const;
@@ -71,6 +74,7 @@ class PsLift {
   std::map<dxil::Value, Bary> bary_;
   std::map<dxil::Value, Partial> partial_;
   std::vector<dxil::Value> stand_ins_;
+  std::map<dxil::Value, uint32_t> system_;  // a system value's stand-in: its SPI_PS_INPUT_ADDR bit
   uint32_t next_tag_ = 0x5053'0000u;
   std::vector<uint32_t> output_ids_;  // per output element: its id (declaration order)
 };

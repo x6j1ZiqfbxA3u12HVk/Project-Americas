@@ -534,11 +534,14 @@ uint32_t Module::declare_resource(const Resource& r) {
       flags_ |= kFlagRawBuffers;
     } else {
       need(r.comps >= 1 && r.comps <= 4, "a typed resource of more than four components");
-      const Type elem = r.comp_type == 9 ? f32_ : r.comp_type == 8 ? f16_ : i32_;
+      const Type elem = r.comp_type == 9 ? f32_ : r.comp_type == 8 ? f16_ : r.comp_type == 6 || r.comp_type == 7 ? i64_ : i32_;
       st = named_struct(std::string(uav ? "class.am.RWTyped." : "class.am.Typed.") + std::to_string(static_cast<int>(r.kind)) + "." +
                             std::to_string(r.comp_type) + "." + std::to_string(r.comps),
                         {r.comps == 1 ? elem : vector(elem, r.comps)});
-      ext = md_node({md_u32(0), md_u32(r.comp_type)});  // tag 0: the element type
+      // Tag 0: the element type; a UAV of 64-bit integers also tag 3 (DXC's kDxilAtomic64UseTag: its
+      // 64-bit atomics, PSV0's UsedByAtomic64).
+      if (uav && (r.comp_type == 6 || r.comp_type == 7)) ext = md_node({md_u32(0), md_u32(r.comp_type), md_u32(3), md_value(boolean(true))});
+      else ext = md_node({md_u32(0), md_u32(r.comp_type)});
     }
     std::vector<Md>& list = uav ? uavs_ : srvs_;
     const uint32_t id = static_cast<uint32_t>(list.size());
