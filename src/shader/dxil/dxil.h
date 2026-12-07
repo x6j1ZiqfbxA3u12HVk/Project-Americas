@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -156,6 +157,12 @@ class Module {
   // A global variable of `t` in address space `space` (3: groupshared): undefined at the start,
   // or with `init` (a constant) and constant (a static const array).
   Value global(std::string_view name, Type t, uint32_t space, uint32_t align, Value init = kNone);
+  // A global written even when no instruction uses it (a `static const` array the code folded:
+  // DXC keeps it, and the console back end writes its data after the code).
+  void keep_global(Value g);
+  // A block kept even when it only jumps on: an empty else side of a divergent if (SI_ELSE with only
+  // the join's copies in it), which DXC's IR had (2c380acc).
+  void keep_block(Block b) { kept_blocks_.insert(b); }
 
   // Metadata.
   Md md_string(std::string_view s);
@@ -316,6 +323,7 @@ class Module {
     Value value = 0;
     Value init = kNone;  // a constant: the global is constant and internal
     bool used = true;    // after finish(): an instruction left uses it
+    bool keep = false;   // written even when nothing uses it (keep_global)
   };
   struct MdInfo {
     enum Kind : uint8_t { String, Value, Node, Distinct } kind = String;  // Distinct: may name itself
@@ -413,6 +421,7 @@ class Module {
   std::vector<Value> forward_;  // per value: what it became (kNone: itself)
   std::vector<Block> order_;
   std::vector<uint64_t> layout_;  // set_layout
+  std::unordered_set<Block> kept_blocks_;  // keep_block
   Block cur_ = 0;
   bool finished_ = false;
   std::string moves_;

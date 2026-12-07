@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -168,6 +170,7 @@ struct Lifter {
     dxil::Block block = 0;  // its load's block
     uint32_t dwords = 0;    // 4 or 8
     bool guessed = false;   // the kind guessed (GetDimensions read it before its first use)
+    bool waterfall = false;  // its offset a waterfall's index: NonUniformResourceIndex
   };
   std::vector<HeapDesc> heap;
   bool is_heap(uint32_t index) const { return index >= p.used.size(); }
@@ -215,6 +218,9 @@ struct Lifter {
   std::map<uint32_t, S> spills;
   // Values the same in every lane (scalar registers, constants, and what is made only of them).
   std::unordered_set<Value> uniform_values;
+  std::unordered_set<Value> kept_bools;
+  // The lane indices waterfall loops read (the back end judged them per lane, whatever ours says).
+  std::unordered_set<Value> waterfall_values;  // a merge's bool kept as `select(phi i1, -1, 0)`
   bool last_uniform = false;  // the operands vop_sources read last were all uniform
   // x << c by its result (to read a register offset back as the index it was made from).
   std::map<Value, std::pair<Value, uint32_t>> shifted;
@@ -632,7 +638,9 @@ struct Lifter {
 
   void set_mask(uint32_t r, Value bit) {
     s[r] = {SKind::Mask, bit};
-    if (wave64 && r + 1 < s.size()) s[r + 1] = {SKind::MaskHi};
+    // (The high half keeps which bit, plus one: mbcnt_hi reads it after the low half was
+    // written again, f1197d90.)
+    if (wave64 && r + 1 < s.size()) s[r + 1] = {SKind::MaskHi, kNone, bit + 1};
   }
 
   // ---- lane masks: a lane's bit (i1), folded as the lifter goes ----
@@ -652,6 +660,23 @@ struct Lifter {
     return (it != not_of.end() && it->second == b) || (jt != not_of.end() && jt->second == a);
   }
   std::unordered_map<Value, dxil::Block> not_at;  // the block each `xor x, true` is in
+  // A bool as the back end keeps it in a VGPR across blocks (`v_cndmask_b32 v, 0, -1, c`): the
+  // bit, where x is that select or a constant 0 / -1.
+  bool bool_int(Value x, Value& c) {
+    uint32_t k = 0;
+    if (constant(x, k)) {
+      if (k != 0 && k != 0xFFFFFFFFu) return false;
+      c = m.boolean(k != 0);
+      return true;
+    }
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    uint32_t t = 0, f = 1;
+    if (in.op != dxil::Op::Select || in.ops.size() != 3 || !constant(in.ops[1], t) || !constant(in.ops[2], f) || t != 0xFFFFFFFFu || f != 0) return false;
+    c = in.ops[0];
+    return true;
+  }
   Value b_not(Value a) {
     bool k;
     if (known(a, k)) return m.boolean(!k);
@@ -982,6 +1007,7 @@ struct Lifter {
   // with another else, 01680dd4). Without it (the back end removed a short else's skip), the
   // region stays open, joined where EXEC widens.
   bool begin_else(Value c, const State& skipped, dxil::Block e, size_t flip) {
+    m.keep_block(e);
     Region r;
     r.from = m.current();
     r.skip = capture();
@@ -1130,6 +1156,26 @@ struct Lifter {
         const Value lo = phi(m.f16(), [&](const State& st) { return halves.at(st.v[r]); });
         const Value hi = phi(m.f16(), [&](const State& st) { return halves_hi.at(st.v[r]); });
         out.v[r] = half_pair(lo, hi, all_uniform);
+        continue;
+      }
+      // Bools on every path (0 / -1, or a compare's bit made so): DXC's phi of i1, the back end's
+      // v_cndmask 0, -1 at each path's end (a0f4005f).
+      bool bools = again == kNone;
+      bool some_select = false, some_kept = false;
+      for (const Edge& e : in) {
+        Value bit;
+        uint32_t k;
+        bools = bools && e.st.v[r] != kNone && bool_int(e.st.v[r], bit);
+        some_select = some_select || (e.st.v[r] != kNone && !constant(e.st.v[r], k));
+        some_kept = some_kept || (e.st.v[r] != kNone && kept_bools.count(e.st.v[r]));
+      }
+      // (Only at an if's join: where the paths are uniform branches, or more than two, the bool was
+      // an int in the source; dc64c0aa went further. A bool kept so at an inner join stays one at
+      // the outer joins it reaches: 152d7261.)
+      if (bools && some_select && divergent && (in.size() == 2 || some_kept)) {
+        const Value b = phi(m.i1(), [&](const State& st) { Value bit = kNone; bool_int(st.v[r], bit); return bit; });
+        out.v[r] = mark(m.select(b, m.u32(0xFFFFFFFFu), m.u32(0)), uniform(b));
+        kept_bools.insert(out.v[r]);
         continue;
       }
       out.v[r] = again != kNone ? again : phi(m.i32(), get);
@@ -1928,7 +1974,7 @@ struct Lifter {
       p1 = 9 | (4u << 8);
     }
     // A per-lane index (NonUniformResourceIndex: the back end's waterfall loop).
-    const Value h = m.heap_handle(d.index, d.cls == 1, !uniform(d.index), p0, p1);
+    const Value h = m.heap_handle(d.index, d.cls == 1, d.waterfall || !uniform(d.index), p0, p1);
     if (!raw && !other) {
       d.shared = h;
       d.shared_at = m.current();
@@ -2063,11 +2109,15 @@ struct Lifter {
     if ((rsrc2 >> 10) & 1) s[next++] = {SKind::Unknown};
     const uint32_t tid = (rsrc2 >> 11) & 3;
     for (uint32_t axis = 0; axis <= tid && axis < 3; ++axis) v[axis] = tid_v[axis] = m.thread_id_in_group(axis);
+    // A group of one thread whose code still reads v0: SV_GroupIndex (the console compiler folds
+    // SV_GroupThreadID to 0 there, not the flattened index; 300f1cf7's `if (index == 0)`).
+    if (tid_v[0] != kNone && p.cs_threads[0] == 1 && p.cs_threads[1] == 1 && p.cs_threads[2] == 1) v[0] = tid_v[0] = m.flat_thread_id_in_group();
     // SV_DispatchThreadID: the console compiler writes it as group id * group size + thread id
     // (add() reads that back; 02421fab). Made here, as DXC has it, in axis order; unused ones go.
     for (uint32_t axis = 0; axis < 3; ++axis) {
       if (gid_v[axis] != kNone && tid_v[axis] != kNone) dispatch_v[axis] = m.thread_id(axis);
     }
+    dispatch_block = m.current();
     return true;
   }
 
@@ -2135,6 +2185,7 @@ struct Lifter {
 
   // x + y, or SV_DispatchThreadID's axis where that is what it adds up to.
   std::array<Value, 3> gid_v{kNone, kNone, kNone}, tid_v{kNone, kNone, kNone}, dispatch_v{kNone, kNone, kNone};
+  dxil::Block dispatch_block = 0;  // where the program starts (SV_DispatchThreadID is made there)
   bool bin_of(Value x, dxil::Bin op, Value& a, Value& b) const {
     const dxil::ValueInfo& vi = m.value(x);
     if (vi.kind != dxil::ValueKind::Inst) return false;
@@ -2145,7 +2196,10 @@ struct Lifter {
     return true;
   }
   Value add(Value x, Value y) {
-    for (int turn = 0; turn < 2; ++turn, std::swap(x, y)) {
+    // The back end makes SV_DispatchThreadID at the program's start whatever reads it; a sum made
+    // past the first block is the source's own `gid * n + gtid` where it is used (bc522914: after
+    // a barrier; lab10 sv3.hlsl).
+    for (int turn = 0; turn < 2 && m.current() == dispatch_block; ++turn, std::swap(x, y)) {
       for (uint32_t axis = 0; axis < 3; ++axis) {
         if (dispatch_v[axis] == kNone || y != tid_v[axis]) continue;
         const uint32_t n = p.cs_threads[axis];
@@ -2376,7 +2430,7 @@ struct Lifter {
   // 0x4f7ffffe); z += mulhi(z, -y * z); q = mulhi(x, z); r = x - q * y; then twice: where
   // r >= y, q + 1 and r - y. Each step's value is a stand-in tagged with what it is (dead once
   // the last select gives the udiv or urem); a step used by anything else stops the lift.
-  enum class Div : uint8_t { Rcp, Scaled, Z0, NegYZ, Hi, Z, Q0, QY, R0, Q0p1, R0mY, C1, Q1, R1, Q1p1, R1mY, C2, Magic, LaneLo, PrefixLo, AtomicOld, AtomicBase, SMagic, SMagicAdd, SShift, SSign };
+  enum class Div : uint8_t { Rcp, Scaled, Z0, NegYZ, Hi, Z, Q0, QY, R0, Q0p1, R0mY, C1, Q1, R1, Q1p1, R1mY, C2, Magic, LaneLo, PrefixLo, AtomicOld, AtomicBase, SMagic, SMagicAdd, SShift, SSign, UMagicSub, UMagicHalf, UMagicAdd, UMagicShl };
   struct DivTag {
     Div step;
     Value x, y;  // x is kNone in the steps of 1 / y
@@ -2392,7 +2446,8 @@ struct Lifter {
                                         "refined q",  "refined r",  "refined q+1",       "refined r-y", "refined r>=y",
                                         "mulhi(x, magic)", "mbcnt_lo(-1, 0)", "mbcnt_lo(mask, 0)",
                                         "the first lane's atomic result", "the wave's atomic base",
-                                        "mulhs(x, magic)", "mulhs(x, magic) + x", "a signed quotient's shift", "a signed quotient's sign"};
+                                        "mulhs(x, magic)", "mulhs(x, magic) + x", "a signed quotient's shift", "a signed quotient's sign",
+                                        "x - mulhi(x, magic)", "(x - mulhi(x, magic)) >> 1", "a udiv's (x - t) / 2 + t", "mulhi(x, magic) << k"};
     return names[static_cast<int>(d)];
   }
   const DivTag* tag_of(Value x) const {
@@ -2461,9 +2516,20 @@ struct Lifter {
   // only with `rcp_too` (it is a value of its own too: HLSL's 1.0 / float(u)).
   const DivTag* reads_tag(const rd::Instruction& x, bool rcp_too = false) const {
     const auto keep = [&](const DivTag* t) { return t && (rcp_too || t->step != Div::Rcp) ? t : nullptr; };
+    // SDWA: each source a VGPR, or an SGPR where its S bit says (40d43392's v_cmp_ge_u32_sdwa).
+    const bool sdwa = x.form == rd::Form::Sdwa;
+    if (sdwa) {
+      for (int k = 0; k < 2; ++k) {
+        const Field fv = k == 0 ? Field::VSRC0 : Field::VSRC1, fs = k == 0 ? Field::S0 : Field::S1;
+        if (!x.has_field(fv)) continue;
+        const uint32_t r = x.field(fv);
+        if (const DivTag* t = keep(reg_tag(x.has_field(fs) && x.field(fs) ? r : 256 + r, false))) return t;
+      }
+    }
     for (int k = 0; k < x.info->operand_count; ++k) {
       const rd::OperandInfo& o = x.info->operands[k];
       if (!(o.flags & rd::kIn)) continue;
+      if (sdwa && (o.field == Field::VSRC0 || o.field == Field::VSRC1 || o.field == Field::SRC0 || o.field == Field::SRC1)) continue;
       if (o.type == rd::OperandType::OPR_SSRC_SPECIAL_SCC) {
         if (scc != kNone && keep(tag_of(scc))) return tag_of(scc);
         continue;
@@ -2489,6 +2555,9 @@ struct Lifter {
       uint32_t n = std::max<uint32_t>(1, o.bits / 32);
       // A buffer access's address registers: the index, the offset, both, or none.
       if (x.encoding == rd::Encoding::Mubuf && o.field == Field::VADDR) n = (x.field(Field::IDXEN) != 0) + (x.field(Field::OFFEN) != 0);
+      // A lane mask (v_cndmask_b32's, a carry in) is one register in wave32 (the table's operand
+      // is wave64's pair: 1a76a95f's `v_cndmask_b32 v2, v3, v2, s1` with a division's z in s2).
+      if (!wave64 && o.field == Field::SRC2 && o.bits == 64 && (std::string_view(x.info->name).ends_with("_b32") || std::string_view(x.info->name).ends_with("_u32"))) n = 1;
       // An image access's addresses: as many as its dimension and kind take (the table's operand
       // is the widest), checked where they are read (mimg, image_atomic: image_address).
       if (x.encoding == rd::Encoding::Mimg && o.field == Field::VADDR) continue;
@@ -2597,7 +2666,7 @@ struct Lifter {
       v[vd] = lane_index();
       return true;
     }
-    if (t->step == Div::PrefixLo && f0 >= 1 && f0 < s.size() && s[f0].kind == SKind::MaskHi && is_mask(f0 - 1) && s[f0 - 1].v == t->x) {
+    if (t->step == Div::PrefixLo && f0 >= 1 && f0 < s.size() && s[f0].kind == SKind::MaskHi && ((is_mask(f0 - 1) && s[f0 - 1].v == t->x) || s[f0].a == t->x + 1)) {
       v[vd] = prefix_bits(t->x);
       return true;
     }
@@ -2631,7 +2700,9 @@ struct Lifter {
     if (!salu && !valu_op) return refuse();
     // SDWA: a whole dword written; the stand-ins read whole (checked below, t).
     const bool sdwa = x.form == rd::Form::Sdwa;
-    if (valu_op && x.form != rd::Form::Plain && !(sdwa && x.field(Field::DST_SEL) == 6 && x.field(Field::CLAMP) == 0)) return refuse();
+    // (A compare in SDWA form writes a mask: no DST_SEL; 40d43392's r >= y of a 16-bit y.)
+    const bool sdwa_cmp = sdwa && x.encoding == rd::Encoding::Vopc;
+    if (valu_op && x.form != rd::Form::Plain && !(sdwa && (sdwa_cmp || (x.field(Field::DST_SEL) == 6 && x.field(Field::CLAMP) == 0)))) return refuse();
     if (x.encoding == rd::Encoding::Vop3 && (x.field(Field::ABS) || x.field(Field::NEG) || x.field(Field::OMOD) || x.field(Field::CLAMP))) {
       if (!scale && !rcp) return refuse();
       handled = false;  // float arithmetic with 1 / y: the usual path
@@ -2655,6 +2726,29 @@ struct Lifter {
       }
       const bool ok = (prefix_running.contains(a3[0]) && same(a3[1], y)) || (prefix_running.contains(a3[1]) && same(a3[0], y));
       if (!ok) return fail(std::string("v_mad_u32_u24 of the atomic base, not its prefix times v") + (prefix_running.contains(a3[0]) || prefix_running.contains(a3[1]) ? "" : " (no prefix)"));
+      v[x.field(Field::VDST)] = mark(tb->x, false);
+      return true;
+    }
+    if (name == "v_lshl_add_u32") {
+      // The same with v a power of two: (prefix << c) + base (InterlockedAdd(x, 4, old): 66681919).
+      Value a3[3];
+      if (!vop_sources(x, a3, 3)) return false;
+      const DivTag* tb = tag_of(a3[2]);
+      uint32_t c = 0, y = 0;
+      if (!tb || tb->step != Div::AtomicBase || tag_of(a3[0]) || tag_of(a3[1]) || !constant(a3[1], c) || c > 31) return refuse();
+      Value yv = tb->y, pa, pb;
+      uint32_t one = 0;
+      if (bin_of(yv, dxil::Bin::Mul, pa, pb)) {
+        if (constant(pa, one) && one == 1) yv = pb;
+        else if (constant(pb, one) && one == 1) yv = pa;
+      }
+      // (v: the running lanes' count shifted, `s_lshl_b32 (s_bcnt1 exec), c`: each lane's 1 << c.)
+      uint32_t p1 = 0, p2 = 0;
+      if (bin_of(yv, dxil::Bin::Shl, pa, pb) && constant(pa, p1) && constant(pb, p2) && p2 < 32) y = p1 << p2;
+      else if (!constant(yv, y)) y = 0;
+      if (!prefix_running.contains(a3[0]) || y != (1u << c)) {
+        return fail("v_lshl_add_u32 of the atomic base, not its prefix times v" + std::string(prefix_running.contains(a3[0]) ? "" : " (no prefix)"));
+      }
       v[x.field(Field::VDST)] = mark(tb->x, false);
       return true;
     }
@@ -2756,6 +2850,71 @@ struct Lifter {
       }
       return refuse();
     }
+    // An unsigned division by a constant whose magic takes 33 bits (LLVM's BuildUDIV, IsAdd):
+    // t = mulhi(x, K); q = (((x - t) >> 1) + t) >> (s - 1); 2046564d's x / 25. And a quotient
+    // shifted left (q << k: the back end's mulhi << (k - s) & -(1 << k); 24a0672e's (x / 3) * 4).
+    {
+      const auto put_u = [&](Div d, const DivTag& from, uint32_t shv) {
+        const Value r = div_value(d, from.x, from.y);
+        DivTag& nt = div_tags[r];
+        nt.k = from.k;
+        nt.sh = shv;
+        if (salu) scc = kNone;
+        return write(r);
+      };
+      if ((name == "v_sub_nc_u32" || name == "v_subrev_nc_u32") && !salu) {
+        const int k = name == "v_sub_nc_u32" ? 1 : 0;  // the operand that is t
+        if (is(k, Div::Magic) && !t[1 - k] && same(a[1 - k], t[k]->x)) return put_u(Div::UMagicSub, *t[k], 0);
+      }
+      if (name == "v_lshrrev_b32" && is(1, Div::UMagicSub) && !t[0] && constant(a[0], c) && c == 1) return put_u(Div::UMagicHalf, *t[1], 0);
+      if (name == "v_add_nc_u32") {
+        for (int k = 0; k < 2; ++k) {
+          if (is(k, Div::UMagicHalf) && is(1 - k, Div::Magic) && same(t[0]->x, t[1]->x) && t[0]->k == t[1]->k) return put_u(Div::UMagicAdd, *t[k], 0);
+        }
+      }
+      uint32_t shv = 0;
+      if ((name == "v_lshrrev_b32" || name == "s_lshr_b32") && is(name == "s_lshr_b32" ? 0 : 1, Div::UMagicAdd)) {
+        const int val = name == "s_lshr_b32" ? 0 : 1;
+        if (t[1 - val] || !constant(a[1 - val], shv) || shv > 30) return refuse();
+        // q = floor(x * (2^32 + K) / 2^(33 + shv)): the divisor whose quotient that is for every x.
+        const uint32_t K = t[val]->k, pw = 33 + shv;
+        const auto quot = [&](uint64_t xv) {
+          const uint64_t th = (xv * K) >> 32;
+          return (((xv - th) >> 1) + th) >> shv;
+        };
+        uint32_t d = 0;
+        const double est = std::ldexp(1.0, static_cast<int>(pw)) / (4294967296.0 + K);
+        for (int64_t cand = static_cast<int64_t>(est) - 1; cand <= static_cast<int64_t>(est) + 2 && !d; ++cand) {
+          if (cand < 2 || cand > 0xFFFFFFFFll) continue;
+          const uint64_t dc = static_cast<uint64_t>(cand);
+          bool ok = true;
+          for (const uint64_t xv : {0ull, 1ull, dc - 1, dc, dc + 1, 2 * dc - 1, 2 * dc, 0x7FFFFFFFull, 0x80000000ull, 0xFFFFFFFEull, 0xFFFFFFFFull,
+                                    0xFFFFFFFFull / dc * dc, 0xFFFFFFFFull / dc * dc - 1, 123456789ull, 3000000000ull}) {
+            if (xv <= 0xFFFFFFFFull && quot(xv) != xv / dc) ok = false;
+          }
+          if (ok) d = static_cast<uint32_t>(dc);
+        }
+        if (!d) return fail("a udiv's mulhi by " + std::to_string(K) + " (add form) >> " + std::to_string(shv) + " (no divisor)");
+        if (salu) scc = kNone;
+        return write(mark(m.bin(dxil::Bin::UDiv, t[val]->x, m.u32(d)), uniform(t[val]->x)));
+      }
+      if (name == "v_lshlrev_b32" && is(1, Div::Magic) && !t[0] && constant(a[0], shv) && shv < 31) return put_u(Div::UMagicShl, *t[1], shv);
+      if (name == "v_and_b32" || name == "s_and_b32") {
+        for (int k = 0; k < 2; ++k) {
+          uint32_t mk = 0;
+          if (!is(k, Div::UMagicShl) || t[1 - k] || !constant(a[1 - k], mk)) continue;
+          // mask -(1 << K): q << K, the quotient's shift K - (the left shift).
+          const uint32_t K2 = static_cast<uint32_t>(std::countr_zero(mk));
+          if (K2 >= 32 || mk != (0xFFFFFFFFu << K2) || K2 <= t[k]->sh) return refuse();
+          const uint32_t sv = K2 - t[k]->sh;
+          const uint32_t d = magic_divisor(t[k]->k, 32 + sv);
+          if (!d) return fail("a udiv's mulhi by " + std::to_string(t[k]->k) + " >> " + std::to_string(sv) + " << " + std::to_string(K2) + " (no divisor)");
+          if (salu) scc = kNone;
+          const Value q = m.bin(dxil::Bin::UDiv, t[k]->x, m.u32(d));
+          return write(mark(m.bin(dxil::Bin::Shl, q, m.u32(K2)), uniform(t[k]->x)));
+        }
+      }
+    }
     if (name == "v_lshrrev_b32" || name == "s_lshr_b32") {
       const int val = name == "s_lshr_b32" ? 0 : 1;
       uint32_t sh = 0;
@@ -2787,7 +2946,13 @@ struct Lifter {
       if (const auto ws = wave_sums.find(t[k]->y), wp = wave_prefix_sums.find(pre); !ok && ws != wave_sums.end() && wp != wave_prefix_sums.end()) {
         ok = same(ws->second, wp->second);
       }
-      if (!ok && bin_of(pre, dxil::Bin::Mul, pa, pb)) ok = (is_pre(pa) && same(pb, t[k]->y)) || (is_pre(pb) && same(pa, t[k]->y));
+      // (v: the running lanes' count times v, the count each lane's 1: `1 * v`; c62c3d34.)
+      Value yv = t[k]->y, ya, yb;
+      if (bin_of(yv, dxil::Bin::Mul, ya, yb)) {
+        if (constant(ya, one) && one == 1) yv = yb;
+        else if (constant(yb, one) && one == 1) yv = ya;
+      }
+      if (!ok && bin_of(pre, dxil::Bin::Mul, pa, pb)) ok = (is_pre(pa) && same(pb, yv)) || (is_pre(pb) && same(pa, yv));
       return ok ? write(t[k]->x) : refuse();
     }
     if (name == "v_mov_b32" || name == "v_readfirstlane_b32") return write(a[0]);
@@ -2848,7 +3013,7 @@ struct Lifter {
         scc = bit;
         return true;
       }
-      const uint32_t dst = x.encoding == rd::Encoding::Vop3 ? compare_dst(x) : kVcc;
+      const uint32_t dst = x.encoding == rd::Encoding::Vop3 || sdwa ? compare_dst(x) : kVcc;
       if (dst >= kExecLo - 1) return refuse();
       set_mask(dst, bit);
       return true;
@@ -3372,6 +3537,13 @@ struct Lifter {
   // the index times the slot (32 bytes a resource, 16 a sampler): a register offset the code
   // shifted, or a constant (SamplerDescriptorHeap[K]). Its class and kind are in the program's
   // descriptor loads, at this load's place.
+  // Whether a scalar offset holds a waterfall's lane index (or that shifted / added to).
+  bool waterfall_from(uint32_t soff, const rd::Instruction& x) {
+    Value off;
+    if (waterfall_values.empty() || !source(soff, x, off)) return false;
+    return waterfall_values.count(off) != 0;
+  }
+
   bool heap_load(const rd::Instruction& x, std::string_view name, const S& lo, const S& hi, uint32_t dst, uint32_t count,
                  int32_t imm, uint32_t soff) {
     uint32_t c = 1;
@@ -3410,6 +3582,7 @@ struct Lifter {
     }
     HeapDesc h;
     h.index = index;
+    h.waterfall = soff != kNull && waterfall_from(soff, x);
     h.cls = d ? kCls[d->cls] : sampler ? 1 : 0;
     h.kind = d ? d->kind : sampler ? static_cast<uint32_t>(dxil::ResourceKind::Sampler) : 0;  // 0: from its first use (infer)
     h.at = pos;
@@ -4243,6 +4416,16 @@ struct Lifter {
       if (name == o.name) {
         if (!vop_sources(x, a, 2)) return false;
         if (o.op == dxil::Bin::Add) return write_v(x, add(a[0], a[1]), false);
+        // x - (x / d) * d: DXC's `x % d` (the back end expands the urem: 87de3b1a's x % 9).
+        if (o.op == dxil::Bin::Sub) {
+          const Value l = o.swap ? a[1] : a[0], r = o.swap ? a[0] : a[1];
+          Value q, k, xx, dd;
+          uint32_t kc = 0, dc = 0;
+          if (bin_of(r, dxil::Bin::Mul, q, k) && (constant(k, kc) || (std::swap(q, k), constant(k, kc))) && bin_of(q, dxil::Bin::UDiv, xx, dd) &&
+              constant(dd, dc) && dc == kc && same(xx, l)) {
+            return write_v(x, mark(m.bin(dxil::Bin::URem, xx, dd), uniform(xx)), false);
+          }
+        }
         uint32_t c = 0;
         if (o.op == dxil::Bin::And && constant(a[0], c) && c == 0xFFFFu && f16_bits(a[1])) return write_v(x, a[1], false);
         if (!write_v(x, o.swap ? m.bin(o.op, a[1], a[0]) : m.bin(o.op, a[0], a[1]), false)) return false;
@@ -4515,7 +4698,10 @@ struct Lifter {
         name == "v_or3_b32" || name == "v_add3_u32" || name == "v_xad_u32" || name == "v_mad_u32_u24") {
       if (!vop_sources(x, a, 3)) return false;
       Value r;
-      if (name == "v_lshl_add_u32") r = add(shift(dxil::Bin::Shl, a[0], a[1]), a[2]);
+      uint32_t sh = 0;
+      // x << c + x: DXC's multiply by 2^c + 1 (the back end's form of x * 3, x * 5, ...; f9892838).
+      if (name == "v_lshl_add_u32" && a[0] == a[2] && constant(a[1], sh) && sh >= 1 && sh < 31) r = m.mul(a[0], m.u32((1u << sh) + 1));
+      else if (name == "v_lshl_add_u32") r = add(shift(dxil::Bin::Shl, a[0], a[1]), a[2]);
       else if (name == "v_add_lshl_u32") r = shift(dxil::Bin::Shl, m.add(a[0], a[1]), a[2]);
       else if (name == "v_lshl_or_b32") r = m.or_(shift(dxil::Bin::Shl, a[0], a[1]), a[2]);
       else if (name == "v_and_or_b32") r = m.or_(m.and_(a[0], a[1]), a[2]);
@@ -4949,6 +5135,15 @@ struct Lifter {
       std::swap(l, r);
       pr = swapped(pr);
     }
+    // A kept bool against -1 or 0 (bool_int): the bit itself.
+    {
+      Value c;
+      uint32_t k = 0;
+      if (!fl && (pr == dxil::Pred::IEq || pr == dxil::Pred::INe) && constant(r, k) && (k == 0 || k == 0xFFFFFFFFu) && !m.is_constant(l) && bool_int(l, c)) {
+        const bool same = (pr == dxil::Pred::IEq) == (k != 0);
+        return compare_out(x, name, cmpx, mark(same ? c : b_not(c), last_uniform));
+      }
+    }
     return compare_out(x, name, cmpx, mark(m.cmp(pr, l, r), last_uniform));
   }
   // A compare's bit: EXEC narrowed to it (v_cmpx), else into VCC or the scalar destination.
@@ -5037,6 +5232,45 @@ struct Lifter {
     }
     return true;
   }
+  // The back end writes the program's constant data after the code: two s_endpgm, the data's
+  // dword count, the data, an s_endpgm (game programs: 985 of 2,682 compute; the lab). An array
+  // nothing reads stays (DXC keeps a `static const` array the code folded), so every table is
+  // made up front, in address order: one array per table start the code reads, the data before
+  // the first start one more.
+  uint32_t data_begin = 0, data_end = 0;  // the data's bytes in the code (none: equal)
+  std::map<uint32_t, std::pair<Value, dxil::Type>>::iterator make_table(uint32_t start, uint32_t end) {
+    const uint32_t words = (end - start) / 4;
+    const dxil::Type t = m.array(m.i32(), words);
+    std::vector<Value> elems;
+    for (uint32_t q = 0; q < words; ++q) elems.push_back(m.u32(code[start / 4 + q]));
+    const Value g = m.global("am.table." + std::to_string(tables.size()), t, 0, 4, m.aggregate(t, elems));
+    return tables.emplace(start, std::make_pair(g, t)).first;
+  }
+  void find_data() {
+    size_t e = code.size();
+    while (e && code[e - 1] == 0xBF9F0000u) --e;
+    if (e < 4 || code[e - 1] != 0xBF810000u) return;
+    for (size_t i = e - 3;; --i) {
+      if (code[i] == 0xBF810000u && code[i - 1] == 0xBF810000u && code[i + 1] == e - 1 - (i + 2)) {
+        data_begin = static_cast<uint32_t>((i + 2) * 4);
+        data_end = static_cast<uint32_t>((e - 1) * 4);
+        break;
+      }
+      if (i < 2 || e - i > 0x10000) return;
+    }
+  }
+  void data_tables() {
+    if (data_end <= data_begin) return;
+    std::set<uint32_t> cuts{data_begin, data_end};
+    for (const uint32_t t : table_starts) {
+      if (t > data_begin && t < data_end && t % 4 == 0) cuts.insert(t);
+    }
+    // (The PC form drops what nothing reads: the validator refuses an unused internal global.)
+    for (auto c = cuts.begin(); std::next(c) != cuts.end(); ++c) {
+      const Value g = make_table(*c, *std::next(c))->second.first;
+      if (form == LiftForm::Console) m.keep_global(g);
+    }
+  }
   bool table_read(std::string_view name, uint32_t at, Value off, uint32_t n, Value* out) {
     // The table holding the address: the last start at or before it; it ends at the next start or
     // at the code's end padding (s_code_end).
@@ -5046,7 +5280,9 @@ struct Lifter {
     const uint32_t start = *ts;
     const auto next = std::next(ts);
     uint32_t end = next != table_starts.end() ? *next : static_cast<uint32_t>(code.size() * 4);
-    if (next == table_starts.end()) {
+    if (next == table_starts.end() && start >= data_begin && start < data_end) {
+      end = data_end;
+    } else if (next == table_starts.end()) {
       for (uint32_t q = start / 4; q < code.size(); ++q) {
         if (code[q] == 0xBF9F0000u) {
           end = q * 4;
@@ -5056,14 +5292,7 @@ struct Lifter {
     }
     if (start % 4 || end <= start || end > code.size() * 4) return fail(std::string(name) + " of a table outside the code");
     auto tb = tables.find(start);
-    if (tb == tables.end()) {
-      const uint32_t words = (end - start) / 4;
-      const dxil::Type t = m.array(m.i32(), words);
-      std::vector<Value> elems;
-      for (uint32_t q = 0; q < words; ++q) elems.push_back(m.u32(code[start / 4 + q]));
-      const Value g = m.global("am.table." + std::to_string(tables.size()), t, 0, 4, m.aggregate(t, elems));
-      tb = tables.emplace(start, std::make_pair(g, t)).first;
-    }
+    if (tb == tables.end()) tb = make_table(start, end);
     Value idx;
     uint32_t c = 0;
     const auto sh = shifted.find(off);
@@ -6749,7 +6978,9 @@ struct Lifter {
     if (!start()) return false;
     std::vector<size_t> starts;                  // where each instruction starts
     std::map<size_t, std::vector<size_t>> into;  // a branch target -> the branches to it
-    for (size_t i = 0; i < code.size();) {
+    find_data();
+    const size_t code_end = data_end > data_begin ? data_begin / 4 - 1 : code.size();  // (the data is no code)
+    for (size_t i = 0; i < code_end;) {
       rd::Instruction x;
       if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
       const std::string_view nm = x.info->name;
@@ -6776,6 +7007,7 @@ struct Lifter {
       }
       i += x.dwords;
     }
+    data_tables();
     // NonUniformResourceIndex waterfalls first (their latch is no loop the tail pass may move).
     for (const size_t h : std::vector<size_t>(loop_headers.begin(), loop_headers.end())) {
       const auto at = std::lower_bound(starts.begin(), starts.end(), h);
@@ -6948,7 +7180,9 @@ struct Lifter {
       }
       return false;
     };
-    while (i < code.size()) {
+    // (Up to the constant data after the code, data_tables: its count and dwords are no code.)
+    const size_t walk_end = data_end > data_begin ? data_begin / 4 - 1 : code.size();
+    while (i < walk_end) {
       if (targets.count(i)) lgkm_reads_in_flight = true;
       if (!arrive(i)) return fail("dword " + std::to_string(i) + ": " + error);
       rd::Instruction x;
@@ -7066,6 +7300,7 @@ struct Lifter {
         const uint32_t sx = x.field(Field::VDST);
         if (sx >= kVcc) return fail("dword " + std::to_string(here) + ": a waterfall's index into s" + std::to_string(sx));
         s[sx] = {SKind::Value, v[vi - 256]};
+        waterfall_values.insert(v[vi - 256]);
         rd::Instruction cmpx;
         rd::decode(code, i, cmpx);
         i += cmpx.dwords;
@@ -7105,6 +7340,15 @@ struct Lifter {
         continue;
       }
       if (!step(x, name, here)) return false;
+    }
+    // The code's last block a loop's tail laid out after the last s_endpgm (its back edge the
+    // last instruction, 1a76a95f): every path ended.
+    if (targets.empty() && !reachable && endings > 0) {
+      if (ret_block != kNone && !m.terminated(ret_block)) {
+        m.at(ret_block);
+        m.ret();
+      }
+      return table_vars_ok();
     }
     return fail(targets.empty() ? "no s_endpgm" : "a branch past the program's end");
   }
@@ -7676,6 +7920,238 @@ bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin)
   }
   return false;
 }
+// The fallback where the special moves above leave a loop entered under a partial EXEC (blocks of
+// several regions interleaved by LLVM's block placement: 78ea1c71's `if (tid == 0)` body after
+// the code that follows it, holding that code's loop tail): every block laid out again after
+// the blocks that reach it (a topological order of the CFG without its back edges, the edges to
+// a block that dominates; the original order where nothing says otherwise), a loop's tail laid
+// out above its header (loop-top placement, which the walk takes) kept there. An `s_branch` is
+// added where a fall-through no longer follows, dropped where its target now does; every
+// branch's offset and each s_getpc_b64 + s_add_u32 literal (the constant data after the code
+// moves with the code's new length) are computed again.
+bool relayout_rpo(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  constexpr size_t kFirst = 6;  // (the program's hash first)
+  constexpr uint32_t kEndpgm = 0xBF810000u;
+  // The code's end: before the constant data (two s_endpgm, its count, the data, an s_endpgm) or
+  // the s_code_end padding.
+  size_t e = code.size();
+  while (e && code[e - 1] == 0xBF9F0000u) --e;
+  size_t code_end = e;
+  if (e >= 4 && code[e - 1] == kEndpgm) {
+    for (size_t i = e - 3; i >= 2 && e - i <= 0x10000; --i) {
+      if (code[i] == kEndpgm && code[i - 1] == kEndpgm && code[i + 1] == e - 1 - (i + 2)) {
+        code_end = i + 1;
+        break;
+      }
+    }
+  }
+  if (code_end <= kFirst) return false;
+  std::vector<size_t> starts;
+  std::vector<uint32_t> len;
+  for (size_t i = kFirst; i < code_end;) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return false;
+    const std::string_view nm = x.info->name;
+    if (nm == "s_setpc_b64" || nm == "s_swappc_b64" || nm.starts_with("s_cbranch_cdbg") || nm == "s_cbranch_join" || nm == "s_cbranch_g_fork" || nm == "s_cbranch_i_fork") return false;
+    starts.push_back(i);
+    len.push_back(x.dwords);
+    i += x.dwords;
+  }
+  const auto index_of = [&](int64_t q) -> int64_t {
+    const auto it = std::lower_bound(starts.begin(), starts.end(), static_cast<size_t>(std::max<int64_t>(q, 0)));
+    return it != starts.end() && static_cast<int64_t>(*it) == q ? it - starts.begin() : -1;
+  };
+  // Blocks: from each leader (the start, a branch's target, what follows a branch or an end).
+  const size_t n = starts.size();
+  std::vector<char> leader(n + 1, 0);
+  leader[0] = 1;
+  leader[n] = 1;
+  for (size_t k = 0; k < n; ++k) {
+    int64_t t = 0;
+    bool u = false;
+    const bool br = len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t, u);
+    if (br) {
+      const int64_t ti = index_of(t);
+      if (ti < 0) return false;
+      leader[static_cast<size_t>(ti)] = 1;
+    }
+    if (br || code[starts[k]] == kEndpgm) leader[k + 1] = 1;
+  }
+  std::vector<size_t> first;  // each block's first instruction (index)
+  std::vector<size_t> block_of(n + 1, 0);
+  for (size_t k = 0; k < n; ++k) {
+    if (leader[k]) first.push_back(k);
+    block_of[k] = first.size() - 1;
+  }
+  const size_t nb = first.size();
+  first.push_back(n);
+  // Each block's ending: its last instruction a branch (taken: target; conditional: falls
+  // through too), an end, or neither (falls through).
+  std::vector<int64_t> taken(nb, -1), fall(nb, -1);
+  std::vector<char> uncond(nb, 0);
+  for (size_t b = 0; b < nb; ++b) {
+    const size_t last = first[b + 1] - 1;
+    int64_t t = 0;
+    bool u = false;
+    if (len[last] == 1 && sopp_branch(code[starts[last]], static_cast<int64_t>(starts[last]), t, u)) {
+      taken[b] = static_cast<int64_t>(block_of[static_cast<size_t>(index_of(t))]);
+      uncond[b] = u;
+      if (!u && b + 1 < nb) fall[b] = static_cast<int64_t>(b + 1);
+      if (!u && b + 1 >= nb) return false;
+    } else if (code[starts[last]] != kEndpgm) {
+      if (b + 1 >= nb) return false;
+      fall[b] = static_cast<int64_t>(b + 1);
+    }
+  }
+  // Reverse post-order from the entry (the taken successor first), for the dominators.
+  std::vector<char> seen(nb, 0);
+  std::vector<size_t> post;
+  std::vector<std::pair<size_t, int>> stack{{0, 0}};
+  seen[0] = 1;
+  while (!stack.empty()) {
+    auto& [b, step] = stack.back();
+    const int64_t next = step == 0 ? taken[b] : step == 1 ? fall[b] : -2;
+    if (next == -2) {
+      post.push_back(b);
+      stack.pop_back();
+      continue;
+    }
+    ++step;
+    if (next >= 0 && !seen[static_cast<size_t>(next)]) {
+      seen[static_cast<size_t>(next)] = 1;
+      stack.push_back({static_cast<size_t>(next), 0});
+    }
+  }
+  std::vector<size_t> rpo_num(nb, SIZE_MAX);
+  for (size_t k = 0; k < post.size(); ++k) rpo_num[post[post.size() - 1 - k]] = k;
+  std::vector<std::vector<size_t>> preds(nb);
+  for (size_t b = 0; b < nb; ++b) {
+    if (!seen[b]) continue;
+    for (const int64_t t : {taken[b], fall[b]}) {
+      if (t >= 0) preds[static_cast<size_t>(t)].push_back(b);
+    }
+  }
+  // Dominators (Cooper, Harvey and Kennedy).
+  std::vector<size_t> idom(nb, SIZE_MAX);
+  idom[0] = 0;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (size_t k = 1; k < post.size(); ++k) {
+      const size_t b = post[post.size() - 1 - k];
+      size_t nd = SIZE_MAX;
+      for (const size_t pb : preds[b]) {
+        if (idom[pb] == SIZE_MAX) continue;
+        if (nd == SIZE_MAX) {
+          nd = pb;
+          continue;
+        }
+        size_t x = pb, y = nd;
+        while (x != y) {
+          while (rpo_num[x] > rpo_num[y]) x = idom[x];
+          while (rpo_num[y] > rpo_num[x]) y = idom[y];
+        }
+        nd = x;
+      }
+      if (nd != idom[b]) {
+        idom[b] = nd;
+        changed = true;
+      }
+    }
+  }
+  const auto dominates = [&](size_t a, size_t b) {
+    if (!seen[b] || !seen[a]) return false;
+    for (size_t x = b;; x = idom[x]) {
+      if (x == a) return true;
+      if (x == 0 || idom[x] == SIZE_MAX) return false;
+    }
+  };
+  // A loop's tail laid out right above its header (LLVM's loop-top placement: the walk takes it,
+  // lift_tail) stays glued there; every other block goes after what reaches it (back edges, to a
+  // block that dominates, aside), in the original order where nothing says otherwise.
+  std::vector<size_t> glue(nb, SIZE_MAX);
+  std::vector<char> glued(nb, 0);
+  for (size_t b = 0; b + 1 < nb; ++b) {
+    const bool only_next = (fall[b] == static_cast<int64_t>(b + 1) && taken[b] < 0) || (uncond[b] && taken[b] == static_cast<int64_t>(b + 1));
+    if (only_next && seen[b] && dominates(b + 1, b)) {
+      glue[b + 1] = b;
+      glued[b] = 1;
+    }
+  }
+  std::vector<size_t> indeg(nb, 0);
+  const auto dag = [&](size_t u, int64_t v) { return v >= 0 && !glued[static_cast<size_t>(v)] && !dominates(static_cast<size_t>(v), u); };
+  for (size_t b = 0; b < nb; ++b) {
+    for (const int64_t t : {taken[b], fall[b]}) {
+      if (dag(b, t)) ++indeg[static_cast<size_t>(t)];
+    }
+  }
+  std::set<size_t> ready;
+  for (size_t b = 0; b < nb; ++b) {
+    if (!glued[b] && indeg[b] == 0) ready.insert(b);
+  }
+  std::vector<size_t> order;
+  while (!ready.empty()) {
+    const size_t b = *ready.begin();
+    ready.erase(ready.begin());
+    if (glue[b] != SIZE_MAX) order.push_back(glue[b]);
+    order.push_back(b);
+    for (const int64_t t : {taken[b], fall[b]}) {
+      if (dag(b, t) && --indeg[static_cast<size_t>(t)] == 0) ready.insert(static_cast<size_t>(t));
+    }
+  }
+  if (order.size() != nb) return false;  // (a cycle not a loop: irreducible)
+  bool same_order = true;
+  for (size_t k = 0; k < nb; ++k) same_order = same_order && order[k] == k;
+  if (same_order) return false;
+  // Lay the blocks out; branches to fix: (new place, the block it goes to).
+  std::vector<uint32_t> out(code.begin(), code.begin() + kFirst);
+  std::vector<int64_t> o(origin.begin(), origin.begin() + kFirst);
+  std::vector<size_t> at(nb, 0);
+  std::vector<std::pair<size_t, size_t>> fix;
+  std::vector<std::pair<size_t, size_t>> pcs;  // (old s_getpc_b64 instruction index, its new place)
+  for (size_t k = 0; k < order.size(); ++k) {
+    const size_t b = order[k];
+    const int64_t next_b = k + 1 < order.size() ? static_cast<int64_t>(order[k + 1]) : -1;
+    at[b] = out.size();
+    for (size_t i = first[b]; i < first[b + 1]; ++i) {
+      const bool last = i + 1 == first[b + 1];
+      if (last && taken[b] >= 0) {
+        if (uncond[b] && taken[b] == next_b) break;  // (its target follows now)
+        fix.push_back({out.size(), static_cast<size_t>(taken[b])});
+      }
+      if ((code[starts[i]] & 0xFF80FFFFu) == 0xBE801F00u) pcs.push_back({i, out.size()});
+      for (uint32_t d = 0; d < len[i]; ++d) {
+        out.push_back(code[starts[i] + d]);
+        o.push_back(origin[starts[i] + d]);
+      }
+    }
+    if (fall[b] >= 0 && fall[b] != next_b) {
+      fix.push_back({out.size(), static_cast<size_t>(fall[b])});
+      out.push_back(0xBF820000u);  // s_branch
+      o.push_back(origin[starts[first[b + 1] - 1]]);
+    }
+  }
+  for (const auto& [q, b] : fix) {
+    const int64_t d = static_cast<int64_t>(at[b]) - static_cast<int64_t>(q + 1);
+    if (d < INT16_MIN || d > INT16_MAX) return false;
+    out[q] = (out[q] & 0xFFFF0000u) | (static_cast<uint32_t>(d) & 0xFFFFu);
+  }
+  // The data after the code, moved by the code's new length.
+  const int64_t shift = static_cast<int64_t>(out.size()) - static_cast<int64_t>(code_end);
+  for (const auto& [i, nq] : pcs) {
+    if (i + 1 >= n || len[i + 1] != 2) continue;
+    const int64_t pc = static_cast<int64_t>(starts[i]) + 1;
+    const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[i + 1] + 1]);
+    if (target < static_cast<int64_t>(code_end) * 4) return false;  // (code addressed as data: not moved)
+    out[nq + 2] = static_cast<uint32_t>(target + shift * 4 - static_cast<int64_t>(nq + 1) * 4);
+  }
+  for (size_t q = code_end; q < code.size(); ++q) {
+    out.push_back(code[q]);
+    o.push_back(origin[q]);
+  }
+  code = std::move(out);
+  origin = std::move(o);
+  return true;
+}
 }  // namespace
 
 namespace {
@@ -7696,10 +8172,19 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   const size_t steps = relaid.size();
   for (size_t n = 0; n < steps && (relayout_once(relaid, origin) || relayout_tail(relaid, origin) || relayout_unshare(relaid, origin)); ++n) {
   }
-  const std::span<const uint32_t> code(relaid);
+  std::span<const uint32_t> code(relaid);
   // Lifted again while a loop header's guess was wrong (each attempt learns at least one more).
   LoopHints own;
   LoopHints& hints = learned ? learned->hints : own;
+  bool rpo = false;  // the whole code laid out again (relayout_rpo), once
+  if (learned && learned->rpo) {
+    rpo = true;
+    if (!relayout_rpo(relaid, origin)) {
+      error = "the reverse post-order layout an earlier lift used failed";
+      return false;
+    }
+    code = std::span<const uint32_t>(relaid);
+  }
   for (;;) {
     ++attempts;
     error.clear();
@@ -7731,6 +8216,19 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
       }
       if (samplers) *samplers = l.samplers;
       return true;
+    }
+    if (!l.retry && !rpo && error.find("a loop entered under a partial EXEC") != std::string::npos) {
+      std::vector<int64_t> o2(origin);
+      std::vector<uint32_t> again(relaid);
+      if (relayout_rpo(again, o2)) {
+        rpo = true;
+        hints.clear();  // (learned at the old layout's places)
+        if (learned) learned->rpo = true;
+        relaid = std::move(again);
+        origin = std::move(o2);
+        code = std::span<const uint32_t>(relaid);
+        continue;
+      }
     }
     if (!l.retry) {
       // Where the walk was, if the refusal does not say.

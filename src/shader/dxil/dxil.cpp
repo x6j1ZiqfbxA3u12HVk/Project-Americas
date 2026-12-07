@@ -199,6 +199,8 @@ Value Module::declare(std::string_view name, Type fn, Attr attr) {
   return v;
 }
 
+void Module::keep_global(Value g) { globals_[values_[g].bits].keep = true; }
+
 Value Module::global(std::string_view name, Type t, uint32_t space, uint32_t align, Value init) {
   need(init == kNone || (is_constant(init) && type_of(init) == t), "a global's initializer not a constant of its type");
   const Value v = add_value(ValueKind::Global, pointer(t, space), globals_.size());
@@ -932,7 +934,7 @@ bool Module::finish(std::string& error) {
   }
   // Declarations and globals something left uses (an instruction dropped may have been their last).
   for (auto& f : functions_) f.used = f.body;
-  for (auto& g : globals_) g.used = false;
+  for (auto& g : globals_) g.used = g.keep;
   for (Block b : order_) {
     for (const auto* list : {&blocks_[b].phis, &blocks_[b].insts}) {
       for (uint32_t ii : *list) {
@@ -1334,9 +1336,21 @@ void Module::remove_empty_blocks() {
     }
     return kNone;
   };
+  // Only the branch is written (a register's reads and writes, values made again elsewhere, are not).
+  const auto lone_branch = [&](Block x) {
+    const auto& list = blocks_[x].insts;
+    for (size_t k = 0; k + 1 < list.size(); ++k) {
+      const Inst& in = insts_[list[k]];
+      if (in.op == Op::Read || in.op == Op::Write || (in.result != kNone && resolve(in.result) != in.result)) continue;
+      return false;
+    }
+    return !list.empty();
+  };
   bool changed = false;
   for (Block b : order_) {
-    if (b == order_[0] || blocks_[b].insts.size() != 1 || blocks_[b].preds.empty() || live_phi(b)) continue;
+    // (An else side the lift opened stays where it held the join's copies, 2c380acc.)
+    const bool lone = blocks_[b].insts.size() == 1 || (lone_branch(b) && !kept_blocks_.count(b));
+    if (b == order_[0] || !lone || blocks_[b].preds.empty() || live_phi(b)) continue;
     Inst& t = insts_[blocks_[b].insts.back()];
     if (t.op != Op::Br) continue;
     const Block to = t.ops[0];
@@ -1880,6 +1894,89 @@ void Module::retype_floats() {
     }
   };
   count_users();
+  // Phis that merge loaded floats: an i32 phi only bitcast to f32 (or merged again into such a
+  // phi), whose incoming values are constants or a component a call returns, is DXC's `phi float`
+  // (002cbeed: a constant buffer member picked by a switch; with the i32 phi the back end compares
+  // in scalar registers). A returned component gets a bitcast at its edge's end, which the loads'
+  // retyping below folds away. (Phis of computed floats, bitcast in: as many programs further as
+  // closer, 2026-12-07; left as i32.)
+  {
+    std::unordered_set<Value> cand;
+    for (Block b : order_) {
+      for (uint32_t ii : blocks_[b].phis) {
+        const Inst& in = insts_[ii];
+        if (live(in) && in.type == i32_ && users.count(in.result)) cand.insert(in.result);
+      }
+    }
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (auto it = cand.begin(); it != cand.end();) {
+        bool ok = true;
+        for (const uint32_t u : users[*it]) {
+          const Inst& ui = insts_[u];
+          if (ui.op == Op::Phi && cand.count(ui.result)) continue;
+          if (is_bitcast(ui) && values_[ui.result].type == f32_) continue;
+          ok = false;
+          break;
+        }
+        const Inst& ph = insts_[values_[*it].bits];
+        for (size_t k = 0; ok && k < ph.ops.size(); k += 2) {
+          const Value x = resolve(ph.ops[k]);
+          const ValueKind kind = values_[x].kind;
+          if (kind == ValueKind::Int || kind == ValueKind::Undef || cand.count(x)) continue;
+          const Inst* d = def(x);
+          if (d && d->op == Op::Extract && d->ops[1] < 4) {
+            const Inst* agg = def(d->ops[0]);
+            if (agg && agg->op == Op::Call) continue;
+          }
+          ok = false;
+        }
+        if (!ok) {
+          it = cand.erase(it);
+          changed = true;
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (const Value p : cand) {
+      const uint32_t pi = static_cast<uint32_t>(values_[p].bits);
+      insts_[pi].type = f32_;
+      values_[p].type = f32_;
+      for (size_t k = 0; k < insts_[pi].ops.size(); k += 2) {
+        Inst& ph = insts_[pi];
+        const Value x = resolve(ph.ops[k]);
+        const ValueKind kind = values_[x].kind;
+        if (cand.count(x)) continue;
+        if (kind == ValueKind::Int) {
+          ph.ops[k] = const_float(f32_, values_[x].bits);
+          continue;
+        }
+        if (kind == ValueKind::Undef) {
+          ph.ops[k] = undef(f32_);
+          continue;
+        }
+        // A returned component: bitcast at the end of the edge's block.
+        Inst c;
+        c.op = Op::Cast;
+        c.code = static_cast<uint8_t>(Cast::Bitcast);
+        c.type = f32_;
+        c.ops = {x};
+        const uint32_t index = static_cast<uint32_t>(insts_.size());
+        c.result = add_value(ValueKind::Inst, f32_, index);
+        const Value r = c.result;
+        add_inst(std::move(c));
+        auto& list = blocks_[insts_[pi].ops[k + 1]].insts;
+        list.insert(list.end() - 1, index);
+        insts_[pi].ops[k] = r;
+      }
+      for (const uint32_t u : users[p]) {
+        const Inst& ui = insts_[u];
+        if (is_bitcast(ui)) fwd(ui.result, p);
+      }
+    }
+    if (!cand.empty()) count_users();
+  }
   const auto ends_with_i32 = [](const std::string& n) { return n.size() > 4 && n.compare(n.size() - 4, 4, ".i32") == 0; };
   const auto f32_name = [](const std::string& n) { return n.substr(0, n.size() - 4) + ".f32"; };
   // An extract of a load's component only bitcast to f32.
@@ -3037,6 +3134,10 @@ void Module::optimize() {
                 else if (ball) to = a;
                 else if (aall) to = b2;
                 else if (a == b2) to = a;
+                else if (const Inst* da = def(a); cb && da && da->op == Op::Bin && static_cast<Bin>(da->code) == Bin::And &&
+                                                  constant_int(da->ops[1], ka) && (ka & kb) == ka) {
+                  to = a;  // (x & 0xffff) & 0xffffff: instcombine's (c7ce1dcb: a 24-bit multiply's mask on a 16-bit field)
+                }
                 else if (t == i64_ && cb && kb == 0xFFFFFFFFull) {
                   Value lo = kNone, lo_ext = kNone, hi_ext = kNone;
                   if (pair_parts(a, lo, lo_ext, hi_ext)) to = lo_ext;  // am_u64(lo, hi) & 0xFFFFFFFF

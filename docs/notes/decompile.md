@@ -1111,3 +1111,86 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   not matter). A per-variable LDS model would split where two adjacent mergeable reads of one
   base were not merged (evidence of two arrays); about 10 to 20 compute programs show that form
   (184 have some LDS merge hunk, most following other differences). Open.
+* **The constant data after the code** (2026-12-07, evening): 985 of the 2,682 compute programs
+  end `s_endpgm; s_endpgm; <n>; <n data dwords>; s_endpgm` before the `s_code_end` padding: the
+  DXIL's `static const` arrays, written by the back end whether the code reads them or not (918
+  lifted ones had none in our round trip: the code had folded every read, e.g. 6057bf39's blur
+  weights and offsets, and the writer dropped the unused global). The lifter now finds that block
+  (`data_tables`), makes one `internal constant [N x i32]` per table start the code reads plus one
+  for the data before the first, up front in address order, and keeps them in the console form
+  (`Module::keep_global`; the PC form drops the unused ones: the validator refuses an unused
+  internal global). A table the code reads now ends before the final `s_endpgm` (it took that
+  dword in: n one too many, 0b1569b8). 6057bf39 and b1f40787 identical.
+* **A bool kept in a VGPR across blocks** (a0f4005f): `v_cndmask_b32 v, 0, -1, c` at a path's end
+  and `v_cmp_eq_u32 -1, v` after the join are DXC's `phi i1`. Where every path brings 0, -1 or
+  such a select, the join is an i1 phi (the register reads `select(phi, -1, 0)`), and an eq / ne
+  of that select against -1 / 0 is the bit itself. (An i32 phi of selects: the back end makes
+  `v_bfe_i32` of the bit.) Only at an if's join (a skipped path and one other): at uniform joins
+  or joins of more paths the source had an int (`int m = c ? -1 : 0`), and the rule everywhere
+  took 10 large programs further (dc64c0aa 12,262 -> 17,397 hunk distance; joins only: 12,337).
+* **`v_lshl_add_u32 x, c, x`** is DXC's `mul x, 2^c + 1` (f9892838's `x * 3`): written as shl
+  and add, the back end merged the add with the next one into `v_add3_u32`. And `x - (x / d) * d`
+  is DXC's `urem x, d` (87de3b1a's `x % 9`: the back end's expansion multiplies the quotient by 9
+  with `v_lshl_add_u32 q, 3, q`; as a multiply and a subtract it went further).
+* **A group of one thread reading v0** (300f1cf7, `[numthreads(1,1,1)]`, `if (index == 0)`):
+  SV_GroupIndex. The console compiler folds SV_GroupThreadID.x to 0 in such a group (the whole
+  if went), not the flattened index.
+* **Refusals that were the lifter's reading** (same evening; 28 division-step and 33 partial-EXEC
+  refusals, 40 lift now):
+  - A lane mask in wave32 is one SGPR: `v_cndmask_b32 v2, v3, v2, s1` read s[1:2] (the operand
+    table's width is wave64's) and found a division's z in s2 (`reads_tag`). SDWA sources are
+    VSRC0 / VSRC1 with their S bits (the table's SRC fields read the wrong registers).
+  - The walk and the pass before it stop at the constant data (its count and dwords decoded as
+    code gave branch targets in it); the walk may end on a loop's back edge laid out after the
+    last `s_endpgm` (every path ended).
+  - The atomic optimizer's tail with v a power of two: `v_lshl_add_u32 prefix, c, base` (the
+    running lanes' count shifted, `InterlockedAdd(x, 4, old)`); with v a value: the count times v
+    is `1 * v` (each lane's count is 1).
+  - `x / d` where the magic takes 33 bits (LLVM's BuildUDIV, IsAdd): t = mulhi(x, K);
+    `(((x - t) >> 1) + t) >> (s - 1)` (2046564d's x / 25: the divisor found by checking the
+    sequence's quotient on edge values). `(x / d) << k`: `mulhi << (k - s) & -(1 << k)`.
+  - A 64-bit mask's high half remembers the bit: `v_mbcnt_hi` after the low half was written
+    again (f1197d90).
+  - **Block re-layout** (`relayout_rpo`, a fallback only where the walk refuses "a loop entered
+    under a partial EXEC"): LLVM's block placement interleaves regions (78ea1c71: the
+    `if (tid == 0)` body after the code it returns to, with that code's loop tail inside it).
+    Every block goes after the blocks that reach it (a topological order of the CFG without its
+    back edges, the original order where nothing says otherwise; a reverse post-order broke the
+    loop-top tails the walk takes, so a tail laid out right above its header stays glued there).
+    Branches are added or dropped where fall-throughs change; offsets and getpc literals
+    recomputed. The choice carries from the PC lift to the console one (`LiftLearned::rpo`).
+* **A bool kept at an inner join stays one at the outer joins** (152d7261, lost by the if-join
+  narrowing and back): an `if` inside an `if` sets the flag; the inner join's `phi i1` flows into
+  the outer join with constants from the other paths (four edges). The outer join takes it as
+  `phi i1` too when one of its values is such a kept bool (`kept_bools`); the narrowing to two
+  edges still holds for joins of constants and compares (dc64c0aa).
+* **Waterfall indices are per lane** (setreg class, 00caf16c: the game's 19 waterfall loops, ours
+  none): the index a waterfall reads (`v_readfirstlane sX, vI`) came from a buffer the lift
+  judged uniform (its own analysis reads every SGPR value as uniform), so the heap handle had
+  `nonUniformIndex` false and the back end read the first lane once. A descriptor loaded at a
+  waterfall's index is NonUniformResourceIndex (`HeapDesc::waterfall`), whatever the lift's
+  uniformity says: the back end's divergence analysis had judged it per lane.
+* **Float merges of loaded members** (002cbeed: `float v = cb.m[i]` picked by a three-way switch
+  on i): the lift merged the loaded words as `phi i32` and bitcast after; the back end then read
+  the merged value back into an SGPR (`v_readfirstlane`) and compared in scalar registers, and
+  its jump threading folded the second switch into the first. A `phi i32` only bitcast to f32,
+  of constants and components a call returns, becomes `phi float` (`Module::retype_floats`); the
+  switch region is then the game's to the instruction. Evaluation sample: 45 closer (-1,092
+  instructions), 15 further (+336). The same for phis of computed floats (bitcast in): 128 closer,
+  68 further, net worse; not kept.
+* **Empty blocks** (`Module::remove_empty_blocks`): a block that only jumps on was removed only
+  when it held nothing but its branch; blocks whose other entries were the lift's register reads
+  and writes (forwarded, never written) stayed, so loop exits and uniform if / else sides with
+  only the join's copies kept a block DXC's SimplifyCFG had removed (002cbeed: the back end then
+  laid the copies out after the then side; the game's code has them right after the branch, the
+  critical edge split there). Now every block whose only written instruction is its branch goes,
+  but for an else side the lift opened after SI_ELSE's flip (`Module::keep_block`): DXC's IR had
+  that block (2c380acc: `s_andn2 exec, saved, exec; v_mov v2, 1` twice, a flag set in empty
+  elses; without the blocks the back end sets the flag before the if). Evaluation sample: 8
+  gained, none lost, 120 closer, 32 further. And `(x & a) & b` where a's bits are all in b is
+  `x & a` (instcombine; c7ce1dcb's 24-bit multiply mask on a 16-bit field).
+* **SV_DispatchThreadID or the source's own sum** (bc522914, lab10 `sv*.hlsl`): the back end
+  makes `dx.op.threadId` at the program's start whatever reads it (sv, sv2: either parameter
+  order); a `gid.x * 128 + gtid.x` the source writes after a barrier is made there (sv3). So a
+  `group id << k + thread id` the lift meets past the program's first block stays that sum
+  (`Lifter::add`): 1 more identical, 14 closer, 2 further, on the `v_lshl_add_u32` classes.
