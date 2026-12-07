@@ -75,6 +75,25 @@ const std::map<std::string, std::string> learned_moves = [] {
   }
   return out;
 }();
+// A mesh program's output registers no pixel program it can pair with reads (scripts/ms-unread.py,
+// C:\Project Americas\cache\shaders\lift-ms-unread.tsv: name, tab, registers by commas): the PC
+// form leaves them out where its outputs pass D3D12's 32 KiB (lift.cpp).
+const std::map<std::string, std::vector<uint32_t>> ms_unread = [] {
+  std::map<std::string, std::vector<uint32_t>> out;
+  std::ifstream f(AM_LIFT_MS_UNREAD_FILE);
+  for (std::string line; std::getline(f, line);) {
+    const size_t tab = line.find('	');
+    if (line.empty() || line[0] == '#' || tab == std::string::npos) continue;
+    std::vector<uint32_t>& regs = out[line.substr(0, tab)];
+    for (size_t q = tab + 1; q < line.size();) {
+      size_t e = line.find(',', q);
+      if (e == std::string::npos) e = line.size();
+      if (e > q) regs.push_back(static_cast<uint32_t>(std::stoul(line.substr(q, e - q))));
+      q = e + 1;
+    }
+  }
+  return out;
+}();
 uint64_t since(std::chrono::steady_clock::time_point t0) {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -132,6 +151,8 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       if (p.stage == shader::HwStage::Ms) {
         info.vs.attrs.clear();
         info.vs.inputs.clear();
+        info.vs.unread.clear();
+        if (const auto u = ms_unread.find(r.name); u != ms_unread.end()) info.vs.unread = u->second;
       }
       const auto bytes = b.code(p);
       const std::span<const uint32_t> code(reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / 4);

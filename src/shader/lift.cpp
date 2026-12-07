@@ -53,7 +53,7 @@ struct S {
   uint32_t a = 0, b = 0;
 };
 
-constexpr uint32_t kVcc = 106, kNull = 125, kExecLo = 126, kExecHi = 127, kLiteral = 255;
+constexpr uint32_t kVcc = 106, kM0 = 124, kNull = 125, kExecLo = 126, kExecHi = 127, kLiteral = 255;
 
 // HWREG ids (s_setreg / s_getreg).
 constexpr uint32_t kHwRegFlatScratchLo = 20, kHwRegFlatScratchHi = 21, kHwRegPopsPacker = 25;
@@ -1602,11 +1602,16 @@ struct Lifter {
   // `v_cmpx_eq exec, sX, vI` at the head, the descriptor's load and access, `s_andn2_wrexec sR, sR`
   // and `s_cbranch_execnz` back to the head. Per thread the body runs once, with its own index.
   std::set<size_t> waterfall_heads, waterfall_latches;
+  // v_movrels / v_movreld (a local array in VGPRs, indexed by M0): every array's first register.
+  std::set<uint32_t> movrel_bases;
   // The other waterfall: over a descriptor each lane holds in VGPRs (State::vcopy; per lane after a
   // divergent join): `readfirstlane sK+j, vI+j` for its dwords, `v_cmp_eq_u64` of the pairs, the
   // ands, `s_and_saveexec sR, sR`, the access, `s_xor exec, exec, sR`, `s_cbranch_execnz` back.
   // Per thread the body runs once, with its own descriptor (by the head: dwords, sK, vI, the
   // body's start).
+  // The same loop over one index (dwords 1: `readfirstlane sK, vI`, `v_cmp_eq_u32`; the lane's
+  // own index) or over a scalar (dwords 0: `s_cmp_eq_u32 sX, sX`, `s_cselect sR, exec, 0`; once),
+  // as the back end makes it around an M0-indexed v_movrels / v_movreld.
   struct DescWaterfall {
     uint32_t dwords = 0, sk = 0, vi = 0;
     size_t body = 0;
@@ -2066,7 +2071,7 @@ struct Lifter {
   bool set_scalar(uint32_t r, Value val) {
     if (r == kNull) return true;
     if (r == kExecLo || r == kExecHi) return fail("a scalar value written to EXEC");
-    if (r > kVcc + 1) return fail("scalar destination " + std::to_string(r));
+    if (r > kVcc + 1 && r != kM0) return fail("scalar destination " + std::to_string(r));
     s[r] = {SKind::Value, mark(val, true)};
     return true;
   }
@@ -2217,6 +2222,7 @@ struct Lifter {
   // `s_sleep` loop on src_pops_exiting_wave_id); DXIL has no wait, the UAVs are declared
   // rasterizer ordered. The id is lifted as "no overlap" (0), which folds the wait away.
   bool pops = false;
+  LiftVsIo ms_io;  // a mesh program's interface (info.vs; the PC form's outputs left out: drop)
   bool declare_resources() {
     for (const LiftResource& r : info.resources) {
       dxil::Module::Resource d;
@@ -2296,28 +2302,49 @@ struct Lifter {
       // writes vertex n and primitive n alone, so maxima past the lanes are never reached: where
       // the record's do not fit they come down to the lanes (and the counts with them,
       // mesh_counts).
+      ms_io = info.vs;
+      ms_io.drop.assign(ms_io.outputs.size(), false);
       uint32_t comps = 0;
-      for (const LiftSig& o : info.vs.outputs) {
-        uint32_t lo = 0, hi = 3;
-        if (!o.mask) continue;
-        while (!((o.mask >> lo) & 1u)) ++lo;
-        while (!((o.mask >> hi) & 1u)) --hi;
-        comps += hi - lo + 1;
-      }
+      const auto count = [&] {
+        comps = 0;
+        for (size_t k = 0; k < ms_io.outputs.size(); ++k) {
+          const LiftSig& o = ms_io.outputs[k];
+          uint32_t lo = 0, hi = 3;
+          if (!o.mask || ms_io.drop[k]) continue;
+          while (!((o.mask >> lo) & 1u)) ++lo;
+          while (!((o.mask >> hi) & 1u)) --hi;
+          comps += hi - lo + 1;
+        }
+      };
+      count();
       const auto bytes = [&](uint32_t verts) { return 4u * comps * ((verts + 31) / 32 * 32); };
       mesh_max_v = std::max<uint32_t>(p.ms_max_vertices, 1);
       mesh_max_p = std::max<uint32_t>(p.ms_max_primitives, 1);
-      if (bytes(mesh_max_v) > 32768u) {
+      if (bytes(mesh_max_v) > 32768u && form == LiftForm::Pc) {  // (the console form keeps the record's)
         mesh_capped = mesh_max_v > p.ms_threads || mesh_max_p > p.ms_threads;
         mesh_max_v = std::min(mesh_max_v, p.ms_threads);
         mesh_max_p = std::min(mesh_max_p, p.ms_threads);
       }
-      if (bytes(mesh_max_v) > 32768u) {
+      // Still over: the PC form leaves out the outputs no pixel program it can pair with reads
+      // (the console's limit is larger; its form keeps them).
+      // Only as many as it takes, the highest registers first.
+      if (bytes(mesh_max_v) > 32768u && form == LiftForm::Pc) {
+        std::vector<uint32_t> regs(ms_io.unread);
+        std::sort(regs.rbegin(), regs.rend());
+        for (const uint32_t r : regs) {
+          if (bytes(mesh_max_v) <= 32768u) break;
+          for (size_t k = 0; k < ms_io.outputs.size(); ++k) {
+            if (ms_io.outputs[k].system_value == 0 && ms_io.outputs[k].reg == r) ms_io.drop[k] = true;
+          }
+          count();
+        }
+      }
+      if (bytes(mesh_max_v) > 32768u && form == LiftForm::Pc) {
         return fail("a mesh program's outputs past D3D12's 32 KiB (" + std::to_string(comps) + " components, " + std::to_string(mesh_max_v) +
                     " vertices, " + std::to_string(p.ms_threads) + " lanes)");
       }
       m.set_mesh(p.ms_threads, 1, 1, mesh_max_v, mesh_max_p, 2);
-      if (!vs_declare(m, info.vs, vs, error)) return false;
+      if (!vs_declare(m, ms_io, vs, error)) return false;
     } else {
       m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
     }
@@ -3367,7 +3394,7 @@ struct Lifter {
         if (en != 0) return fail("an output request's vertex export of components");
         return true;  // the empty position of the request's culled primitive
       }
-      if (!vs_export(m, info.vs, vs, tgt, en, x.field(Field::COMPR) != 0, src, halves, halves_hi, error, mesh_flat)) return false;
+      if (!vs_export(m, ms_io, vs, tgt, en, x.field(Field::COMPR) != 0, src, halves, halves_hi, error, mesh_flat)) return false;
       wrote();
       return true;
     }
@@ -4740,6 +4767,55 @@ struct Lifter {
     return true;
   }
 
+  // A local array the back end keeps in VGPRs (DXC's `float a[N]` indexed by a value): v_movrels
+  // vD, vS reads v[S + M0], v_movreld vD, x writes v[D + M0]. The array runs from its base to the
+  // next array's base (the arrays the program indexes, in register order); the last one as far
+  // as the others' stride, else over the registers written from its base. Per thread: a select
+  // over the elements (the read), each element a select of the value or what it held (the write).
+  uint32_t movrel_extent(uint32_t base, bool write) const {
+    const auto it = movrel_bases.upper_bound(base);
+    if (it != movrel_bases.end()) return *it - base;
+    uint32_t stride = 0, prev = kNone;
+    for (const uint32_t b : movrel_bases) {
+      if (prev != kNone) stride = std::max(stride, b - prev);
+      prev = b;
+    }
+    if (stride) return std::min(stride, 256 - base);
+    uint32_t n = 0;
+    while (base + n < 256 && v[base + n] != kNone) ++n;
+    if (write && !n) n = 1;
+    return n;
+  }
+  bool movrel(const rd::Instruction& x, std::string_view name) {
+    if (x.form != rd::Form::Plain || x.encoding != rd::Encoding::Vop1) return fail(std::string(name) + " not in VOP1 form");
+    const S& r = s[kM0];
+    if (r.kind != SKind::Value || r.v == kNone) return fail(std::string(name) + " with an unknown M0");
+    const Value idx = r.v;
+    if (name == "v_movrels_b32") {
+      const uint32_t src = x.field(Field::SRC0);
+      if (src < 256) return fail("v_movrels_b32 of a non-VGPR");
+      const uint32_t base = src - 256, n = movrel_extent(base, false);
+      Value out = kNone;
+      for (uint32_t k = 0; k < n; ++k) {
+        const Value e = v[base + k];
+        if (e == kNone) continue;
+        out = out == kNone ? e : m.select(m.cmp(dxil::Pred::IEq, idx, m.u32(k)), e, out);
+      }
+      if (out == kNone) return fail("v_movrels_b32 of an array no path wrote");
+      v[x.field(Field::VDST)] = mark(out, false);
+      return true;
+    }
+    Value a[3];
+    if (!vop_sources(x, a, 1)) return false;
+    const uint32_t base = x.field(Field::VDST), n = movrel_extent(base, true);
+    for (uint32_t k = 0; k < n; ++k) {
+      Value& e = v[base + k];
+      e = mark(e == kNone ? a[0] : m.select(m.cmp(dxil::Pred::IEq, idx, m.u32(k)), a[0], e), false);
+      vcopy.erase(base + k);
+    }
+    return true;
+  }
+
   bool valu(const rd::Instruction& x, std::string_view name) {
     if (name == "v_sub_f32" || name == "v_subrev_f32") {
       bool done = false;
@@ -4762,6 +4838,7 @@ struct Lifter {
       if (x.form != rd::Form::Plain && x.form != rd::Form::Sdwa) return fail(std::string(name) + " in DPP form");
       return f16_binary(x, name);
     }
+    if (name == "v_movrels_b32" || name == "v_movreld_b32") return movrel(x, name);
     if (name == "v_swap_b32") {
       // Two VGPRs exchanged (the back end's register shuffle).
       if (x.form != rd::Form::Plain) return fail(std::string(name) + " in SDWA or DPP form");
@@ -5801,7 +5878,7 @@ struct Lifter {
     if (bytes % 4) return fail("an LDS access at a byte offset not a whole dword");
     if (lds == kNone) {
       if (p.lds_bytes == 0) return fail("an LDS access in a program with no LDS");
-      lds_type = m.array(m.i32(), p.lds_bytes / 4);
+      lds_type = m.array(m.i32(), (p.lds_bytes + 3) / 4);  // (a 16-bit array's last half in the last dword)
       lds = m.global("am.lds", lds_type, 3, 4);
     }
     Value idx;
@@ -5865,6 +5942,16 @@ struct Lifter {
     if (!vreg(addr_r, addr)) return false;
     const dxil::Type ti = m.i32();
     if (name == "ds_swizzle_b32") return swizzle(addr, o0 | o1 << 8, vd);
+    // A backward permute: each lane reads DATA0 of the lane its address names (bytes, 4 a lane):
+    // WaveReadLaneAt.
+    if (name == "ds_bpermute_b32") {
+      Value d;
+      if (!vreg(d0, d)) return false;
+      const uint32_t off = o0 | o1 << 8;
+      const Value lane = m.and_(m.bin(dxil::Bin::LShr, off ? m.add(addr, m.u32(off)) : addr, m.u32(2)), m.u32(wave64 ? 63 : 31));
+      v[vd] = mark(m.dx_call(117, "waveReadLaneAt", m.i32(), m.i32(), {m.i32(), m.i32()}, dxil::Attr::None, {i32(d), lane}), false);
+      return true;
+    }
     // Plain reads and writes of 1-4 dwords at the 16-bit offset.
     static const std::pair<const char*, uint32_t> kWide[] = {{"ds_write_b32", 1}, {"ds_write_b64", 2}, {"ds_write_b96", 3}, {"ds_write_b128", 4},
                                                              {"ds_read_b32", 1},  {"ds_read_b64", 2},  {"ds_read_b96", 3},  {"ds_read_b128", 4}};
@@ -5885,6 +5972,50 @@ struct Lifter {
       }
       if (write) wrote();
       return true;
+    }
+    // 8- and 16-bit accesses (a groupshared min16 / uint16_t / byte array) into the dword array:
+    // a read takes its bits out of the dword; a write clears its bits and sets them, each one
+    // atomic, so lanes writing the dword's other bits at once keep theirs. The d16 forms read or
+    // write a register's low half (d16_hi: its high half), the other half kept.
+    {
+      static const struct {
+        const char* n;
+        uint32_t bits;
+        bool write, sign, hi, keep;
+      } kNarrow[] = {{"ds_write_b8", 8, true, false, false, false},         {"ds_write_b16", 16, true, false, false, false},
+                     {"ds_write_b8_d16_hi", 8, true, false, true, false},   {"ds_write_b16_d16_hi", 16, true, false, true, false},
+                     {"ds_read_u8", 8, false, false, false, false},         {"ds_read_i8", 8, false, true, false, false},
+                     {"ds_read_u16", 16, false, false, false, false},       {"ds_read_i16", 16, false, true, false, false},
+                     {"ds_read_u8_d16", 8, false, false, false, true},      {"ds_read_i8_d16", 8, false, true, false, true},
+                     {"ds_read_u16_d16", 16, false, false, false, true},    {"ds_read_u8_d16_hi", 8, false, false, true, true},
+                     {"ds_read_i8_d16_hi", 8, false, true, true, true},     {"ds_read_u16_d16_hi", 16, false, false, true, true}};
+      for (const auto& f : kNarrow) {
+        if (name != f.n) continue;
+        const uint32_t off = o0 | o1 << 8;
+        const Value full = off ? m.add(addr, m.u32(off)) : addr;
+        Value ptr;
+        if (!lds_ptr(full, 0, ptr)) return false;
+        const Value sh = m.bin(dxil::Bin::Shl, m.and_(full, m.u32(3)), m.u32(3));
+        const uint32_t ones = f.bits == 8 ? 0xFFu : 0xFFFFu;
+        if (f.write) {
+          Value d;
+          if (!vreg(d0, d)) return false;
+          d = m.and_(f.hi ? m.bin(dxil::Bin::LShr, i32(d), m.u32(16)) : i32(d), m.u32(ones));
+          m.atomic_rmw(dxil::Rmw::And, ptr, m.xor_(m.bin(dxil::Bin::Shl, m.u32(ones), sh), m.u32(0xFFFFFFFFu)));
+          m.atomic_rmw(dxil::Rmw::Or, ptr, m.bin(dxil::Bin::Shl, d, sh));
+          wrote();
+          return true;
+        }
+        Value r = m.and_(m.bin(dxil::Bin::LShr, m.load(ti, ptr, 4), sh), m.u32(ones));
+        if (f.sign) r = m.bin(dxil::Bin::AShr, m.bin(dxil::Bin::Shl, r, m.u32(32 - f.bits)), m.u32(32 - f.bits));
+        if (f.keep) {
+          if (f.sign || f.bits == 8) r = m.and_(r, m.u32(0xFFFF));
+          const Value old = v[vd] != kNone ? i32(v[vd]) : m.u32(0);
+          r = f.hi ? m.or_(m.and_(old, m.u32(0xFFFF)), m.bin(dxil::Bin::Shl, r, m.u32(16))) : m.or_(m.and_(old, m.u32(0xFFFF0000u)), r);
+        }
+        v[vd] = mark(r, false);
+        return true;
+      }
     }
     // Two dwords (or pairs) at offset0 and offset1, in dwords (st64: 64 dwords).
     if (name.starts_with("ds_write2") || name.starts_with("ds_read2")) {
@@ -7723,6 +7854,8 @@ struct Lifter {
       if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
       const std::string_view nm = x.info->name;
       if (nm == "s_endpgm") ++endings;
+      if (nm == "v_movrels_b32") movrel_bases.insert(x.field(Field::SRC0) - 256);
+      if (nm == "v_movreld_b32") movrel_bases.insert(x.field(Field::VDST));
       starts.push_back(i);
       if (nm == "s_getpc_b64") {
         rd::Instruction y;
@@ -7803,7 +7936,17 @@ struct Lifter {
         ++w.dwords;
         j += a.dwords;
       }
-      if (w.dwords != 4 && w.dwords != 8) continue;
+      if (w.dwords == 0) {
+        // The scalar form: `s_cmp_eq_u32 sX, sX`, `s_cselect sR, exec, 0`.
+        if (!a.info || std::string_view(a.info->name) != "s_cmp_eq_u32" || a.field(Field::SSRC0) != a.field(Field::SSRC1)) continue;
+        j += a.dwords;
+        if (rd::decode(code, j, a) != rd::DecodeStatus::Ok || !a.info || std::string_view(a.info->name) != (wave64 ? "s_cselect_b64" : "s_cselect_b32") ||
+            a.field(Field::SSRC0) != kExecLo || a.field(Field::SSRC1) != 128)
+          continue;
+        j += a.dwords;
+      } else if (w.dwords != 1 && w.dwords != 4 && w.dwords != 8) {
+        continue;
+      }
       // The compares and their and, up to the saveexec.
       uint32_t saved = kNone;
       while (rd::decode(code, j, a) == rd::DecodeStatus::Ok && a.info) {
@@ -7813,7 +7956,7 @@ struct Lifter {
           saved = a.field(Field::SDST);
           break;
         }
-        if (n != "v_cmp_eq_u64" && n != (wave64 ? "s_and_b64" : "s_and_b32") && n != "s_nop") break;
+        if (n != (w.dwords == 1 ? "v_cmp_eq_u32" : "v_cmp_eq_u64") && n != (wave64 ? "s_and_b64" : "s_and_b32") && n != "s_nop") break;
       }
       if (saved == kNone) continue;
       w.body = j;
@@ -8111,7 +8254,12 @@ struct Lifter {
         // Each lane's own descriptor (the copy its VGPRs hold); EXEC stays (per thread the body
         // runs once).
         const DescWaterfall& w = dw->second;
-        for (uint32_t k = 0; k < w.dwords; ++k) {
+        if (w.dwords == 1) {
+          if (v[w.vi] == kNone) return fail("dword " + std::to_string(here) + ": a waterfall over v" + std::to_string(w.vi) + ", unwritten");
+          s[w.sk] = {SKind::Value, v[w.vi]};
+          waterfall_values.insert(v[w.vi]);
+        }
+        for (uint32_t k = 0; w.dwords != 1 && k < w.dwords; ++k) {
           const auto c = vcopy.find(w.vi + k);
           if (v[w.vi + k] != kNone || c == vcopy.end()) {
             return fail("dword " + std::to_string(here) + ": a waterfall over v" + std::to_string(w.vi + k) + ", not a descriptor the lifter holds");

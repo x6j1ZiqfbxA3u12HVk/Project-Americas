@@ -46,6 +46,11 @@ struct LiftVsIo {
     bool packed = false;
   };
   std::vector<Out> table;
+  // A mesh program's output registers no pixel program it can pair with reads (scripts/
+  // ms-unread.py; the runtime: its pixel program's). The PC form leaves them out where the
+  // outputs do not fit D3D12's 32 KiB; `drop`: the elements left out (vs_declare, vs_export).
+  std::vector<uint32_t> unread;
+  std::vector<bool> drop;
   bool packed() const;  // any parameter packed: the program needs the front end's option
 };
 // The console option __XBOX_ENABLE_SIGNATURE_PACKING (the GDK's dxc writes it as this key).
@@ -53,7 +58,8 @@ constexpr uint32_t kOptionSignaturePacking = 0x2a6;
 // From the program's container and its record (NativeBlob::record).
 bool read_vs_io(std::span<const uint8_t> container, std::span<const uint8_t> record, LiftVsIo& out, std::string& error);
 
-// What the lift made of the interface: each signature element's id.
+// What the lift made of the interface: each signature element's id (kDropped: left out).
+constexpr uint32_t kDropped = 0xFFFFFFFFu;
 struct VsLift {
   std::vector<uint32_t> in_id, out_id;
   // Parameter N: its registers (two where packed), each register's first dword in it.

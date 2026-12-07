@@ -1293,6 +1293,27 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
   300; PC: max(min(a, b), min(max(a, b), c))); abs / clamp / omod on f16 instructions; d16 on
   every sample (the f16 overload); `v_fma_mix*` op_sel bit 2 is src2's half.
 * **Divergent loops (SCC form) inside an outer if**: the region stays open around the loop.
+* **M0-indexed arrays** (`v_movrels_b32 vD, vS`: v[S + M0]; `v_movreld_b32 vD, x`: v[D + M0] = x):
+  DXC's local array kept in VGPRs. The array runs from its base to the next array's base (every
+  movrel base in the program); the last one as far as the others' stride, else over the registers
+  written from its base. A read is a select chain over the elements, a write each element a
+  select. M0 is a scalar value (`set_scalar` takes s124). The back end's loops around them are
+  waterfalls: `readfirstlane sK, vI` + `v_cmp_eq_u32` + `s_and_saveexec` (dwords 1: the lane's
+  own index) or `s_cmp_eq_u32 sX, sX` + `s_cselect sR, exec, 0` (dwords 0: once); per thread the
+  body runs once (DescWaterfall). 31 of 32.
+* **8- and 16-bit group shared** (`ds_write_b8/b16[_d16_hi]`, `ds_read_u8/i8/u16/i16[_d16[_hi]]`):
+  into the dword array; a write clears its bits and sets them (two atomics, so lanes writing the
+  dword's other half keep theirs); the LDS array rounded up to whole dwords (lds_byte_size 522).
+  `ds_bpermute_b32`: WaveReadLaneAt((addr + offset) / 4). 17 of 17.
+* **Mesh outputs past 32 KiB** (71): DXC's limit is rows x cols x 4 x align32(max vertices) over
+  the vertex and primitive outputs (DxilValidation.cpp, ValidateEntrySignatures; a 16-bit element
+  costs 4 bytes too); the console's is larger (the game's programs pack halves: fp16_pack2). The
+  PC form leaves out, highest register first and only as many as it takes, outputs no pixel
+  program it can pair with reads: `scripts\ms-unread.py` (a pixel program can pair where its
+  GENERIC input link ids, the dump's usage_idx and usage_idx2, with their fp16_mode, are among
+  the mesh program's) writes `cache\shaders\lift-ms-unread.tsv`. The console form keeps every
+  output and the record's maxima. The runtime, which knows the pipeline's pixel program, should
+  use that one's reads instead (not done yet). 71 of 71.
 * Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
   with each dword's origin) and prints the first layout's refusal where the reverse post-order
   layout is tried next.

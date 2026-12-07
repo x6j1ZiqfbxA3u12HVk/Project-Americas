@@ -147,6 +147,11 @@ bool vs_declare(dxil::Module& m, const LiftVsIo& io, VsLift& out, std::string& e
   }
   std::vector<uint32_t> regs;  // the registers parameters hold: every output's but SV_Position's
   for (const LiftSig& s : io.outputs) {
+    if (io.drop.size() > out.out_id.size() && io.drop[out.out_id.size()]) {
+      out.out_id.push_back(kDropped);
+      if (s.system_value != 1 && std::find(regs.begin(), regs.end(), s.reg) == regs.end()) regs.push_back(s.reg);
+      continue;
+    }
     bool constant = false;
     for (const LiftSig& o : io.outputs) {
       uint8_t comp = 0;
@@ -263,6 +268,7 @@ bool vs_export(dxil::Module& m, const LiftVsIo& io, const VsLift& vs, uint32_t t
                std::string& error, dxil::Value vertex) {
   // A mesh program's lane writes vertex `vertex` (kNone: a vertex program's one output).
   const auto store = [&](uint32_t id, uint8_t col, dxil::Value val) {
+    if (id == kDropped) return;
     if (vertex == dxil::kNone) m.store_output(id, col, val);
     else m.store_vertex_output(id, col, val, vertex);
   };
