@@ -716,7 +716,7 @@ struct Lifter {
     return mark(m.xor_(a, b), uniform(a) && uniform(b));
   }
   // What `x` is where `c` is `value` (true, false, or kNone if it depends on more).
-  int assume(Value x, Value c, bool value, int depth = 0) {
+  int assume(Value x, Value c, bool value, int depth = 0) const {
     bool k;
     if (known(x, k)) return k;
     if (x == c) return value;
@@ -776,6 +776,7 @@ struct Lifter {
     State skip;
     uint32_t id;
     std::array<bool, 128> dirty{};  // scalar registers written since the split
+    bool jump = false;  // an else: `from` (the then side's end) jumps to the join, unconditional
   };
   std::map<size_t, Target> targets;  // by code offset (dwords)
   // A descriptor the paths into a uniform join hold different ones of (Choice): each path's
@@ -881,8 +882,104 @@ struct Lifter {
   void close_branch(Region& r, dxil::Block join) {
     const dxil::Block here = m.current();
     m.at(r.from);
-    m.cond_br(r.cond, r.then, join);
+    if (r.jump) m.br(join);
+    else m.cond_br(r.cond, r.then, join);
     m.at(here);
+  }
+
+  // ---- if / else ----
+  // LLVM's SI_ELSE where the then side saved nothing: `s_andn2 exec, saved, exec` right where the
+  // then side ends, EXEC becoming the threads the if left out (lab3 ie1: DXC's `if (c) A else B`;
+  // two ifs on c and !c keep a `v_cmpx` and an EXEC restore each, ie2). The IR's branch is
+  // `br c, then, else`, the then side jumping to the join past the else.
+  size_t else_flip_done = SIZE_MAX;  // the flip arrive() already took (the walk passes it over)
+  bool else_flip_at(size_t at, uint32_t& saved) const {
+    rd::Instruction y;
+    if (at >= code.size() || rd::decode(code, at, y) != rd::DecodeStatus::Ok || !y.info) return false;
+    if (std::string_view(y.info->name) != (wave64 ? "s_andn2_b64" : "s_andn2_b32")) return false;
+    if (y.field(Field::SDST) != kExecLo || y.field(Field::SSRC1) != kExecLo) return false;
+    saved = y.field(Field::SSRC0);
+    return saved < kVcc;
+  }
+  // The flip makes exactly the else: on the then side (now) EXEC and the saved mask are true; on
+  // the skipped threads' path the saved mask is true where c is false.
+  bool else_ok(Value c, const State& skipped, uint32_t saved) const {
+    bool k;
+    if (!exec_true() || s[saved].kind != SKind::Mask || !known(s[saved].v, k) || !k) return false;
+    return skipped.s[saved].kind == SKind::Mask && assume(skipped.s[saved].v, c, false) == 1;
+  }
+  // The else block `e` (the branch at `from` already goes there on !c): the skipped threads' path
+  // goes on in it, a region whose skip edge is the then side's end (now). SI_ELSE's
+  // `s_cbranch_execz` after the flip (at `flip`) names the join: the then side's end goes there,
+  // as a skip edge does (the region is closed, as an s_cbranch_execz's is: a uniform jump may
+  // still arrive past the else, and the back end's tail merging may share the else's end
+  // with another else, 01680dd4). Without it (the back end removed a short else's skip), the
+  // region stays open, joined where EXEC widens.
+  bool begin_else(Value c, const State& skipped, dxil::Block e, size_t flip) {
+    Region r;
+    r.from = m.current();
+    r.skip = capture();
+    r.jump = true;
+    r.then = e;
+    r.id = ++region_ids;
+    r.cond = b_not(c);
+    // Scalar work may stand between the flip and the branch (654 compute programs: uniform
+    // loads, shifts); every thread's wave runs it, so the then side's end runs it too, before
+    // its edge to the join (the walk lifts it again in the else).
+    size_t join = SIZE_MAX;
+    bool closed = false;
+    std::vector<std::pair<size_t, rd::Instruction>> between;
+    if (rd::Instruction y; rd::decode(code, flip, y) == rd::DecodeStatus::Ok && y.info) {
+      for (size_t q = flip + y.dwords;;) {
+        rd::Instruction z;
+        if (rd::decode(code, q, z) != rd::DecodeStatus::Ok || !z.info || (q != flip + y.dwords && targets.count(q))) break;
+        const std::string_view n = z.info->name;
+        if (n == "s_cbranch_execz") {
+          const int64_t to = static_cast<int64_t>(q + z.dwords) + static_cast<int16_t>(z.field(Field::SIMM16));
+          if (to > static_cast<int64_t>(q)) join = static_cast<size_t>(to);
+          else if (is_end(static_cast<size_t>(to))) closed = true;  // back to an s_endpgm paths share
+          break;
+        }
+        const bool scalar = z.encoding == rd::Encoding::Sop1 || z.encoding == rd::Encoding::Sop2 || z.encoding == rd::Encoding::Sopk ||
+                            z.encoding == rd::Encoding::Sopc || z.encoding == rd::Encoding::Smem ||
+                            (z.encoding == rd::Encoding::Sopp && (n == "s_nop" || n.starts_with("s_waitcnt") || n == "s_clause"));
+        const auto is_exec = [&](Field f) {
+          const uint32_t r = z.field(f);
+          return z.has_field(f) && (r == kExecLo || r == kExecLo + 1);
+        };
+        if (!scalar || (z.info->flags & rd::kBranch) || is_exec(Field::SDST) || is_exec(Field::SSRC0) || is_exec(Field::SSRC1)) break;
+        between.push_back({q, z});
+        q += z.dwords;
+      }
+    }
+    if (join != SIZE_MAX || closed) {
+      for (const auto& [q, z] : between) {
+        const std::string_view n = z.info->name;
+        if (n == "s_nop" || n.starts_with("s_waitcnt") || n == "s_clause") continue;
+        if (!step(z, n, q)) return false;
+      }
+      r.from = m.current();
+      r.skip = capture();
+    }
+    if (join != SIZE_MAX) {
+      targets[join].in.push_back({r.from, r.skip, r.cond, r.id});
+      m.br(block_at(join));
+      closed = true;
+    } else if (closed) {
+      m.br(end_block());
+    }
+    m.at(e);
+    restore(skipped);
+    for (size_t k = 0; k < s.size(); ++k) {
+      if (s[k].kind != SKind::Mask) continue;
+      const int a = assume(s[k].v, c, false);
+      if (a >= 0) s[k].v = m.boolean(a == 1);
+    }
+    set_mask(kExecLo, m.boolean(true));
+    scc = kNone;
+    if (!closed) open.push_back(std::move(r));
+    reachable = true;
+    return true;
   }
 
   // The paths into the current block (`at` it already) become one state: equal values stay,
@@ -1122,6 +1219,16 @@ struct Lifter {
         return fail("a branch into a region (dword " + std::to_string(at) + ")");
       }
       if (!open.empty() && e.cond != kNone && e.region < open.back().id) return fail("a branch into a region (dword " + std::to_string(at) + ")");
+    }
+    // A skipped if's threads arriving at the else flip (the then side's s_cbranch_execz goes
+    // there): the block is the else, the then side goes on to the join past it.
+    if (uint32_t saved; reachable && t.in.size() == 1 && t.in[0].cond != kNone && !loop_headers.count(at) &&
+                        m.current() != t.in[0].from && dominates(t.in[0].from, m.current()) && else_flip_at(at, saved) &&
+                        else_ok(t.in[0].cond, t.in[0].st, saved)) {
+      idom[t.block] = t.in[0].from;
+      if (!begin_else(t.in[0].cond, t.in[0].st, t.block, at)) return false;
+      else_flip_done = at;
+      return true;
     }
     if (reachable) {
       t.in.push_back({m.current(), capture()});
@@ -2192,6 +2299,12 @@ struct Lifter {
     return constant(one, c) && c == 1 && same(w, a);
   }
   // A step of the division a register holds; nullptr if none.
+  // An image address a division's step holds (reads_tag leaves image addresses to the access).
+  bool image_address(Value a, const std::string& nm) {
+    const DivTag* t = tag_of(a);
+    if (!t || t->step == Div::Rcp) return true;
+    return fail(std::string("a division's ") + div_name(t->step) + " used by " + nm);
+  }
   const DivTag* reg_tag(uint32_t f, bool vgpr) const {
     if (vgpr || f >= 256) {
       const uint32_t r = vgpr ? f : f - 256;
@@ -2232,6 +2345,9 @@ struct Lifter {
       uint32_t n = std::max<uint32_t>(1, o.bits / 32);
       // A buffer access's address registers: the index, the offset, both, or none.
       if (x.encoding == rd::Encoding::Mubuf && o.field == Field::VADDR) n = (x.field(Field::IDXEN) != 0) + (x.field(Field::OFFEN) != 0);
+      // An image access's addresses: as many as its dimension and kind take (the table's operand
+      // is the widest), checked where they are read (mimg, image_atomic: image_address).
+      if (x.encoding == rd::Encoding::Mimg && o.field == Field::VADDR) continue;
       // An image access's addresses not in sequence (NSA): the first, then one field each.
       const bool nsa = x.encoding == rd::Encoding::Mimg && o.field == Field::VADDR && x.has_field(Field::NSA) && x.field(Field::NSA) != 0;
       static const Field kNsa[] = {Field::VADDRA, Field::VADDRB, Field::VADDRC, Field::VADDRD, Field::VADDRE, Field::VADDRF,
@@ -2856,6 +2972,20 @@ struct Lifter {
         else return fail(std::string(name) + " on lane masks");
         return true;
       };
+      if (dst == kExecLo && else_flip_done == last_here) {  // arrive() made the else
+        else_flip_done = SIZE_MAX;
+        return true;
+      }
+      // The flip where the then side ends, its region still open (no s_cbranch_execz over it).
+      if (uint32_t saved; dst == kExecLo && !open.empty() && !open.back().jump && else_flip_at(last_here, saved) &&
+                          else_ok(open.back().cond, open.back().skip, saved)) {
+        Region r = std::move(open.back());
+        open.pop_back();
+        const dxil::Block e = new_block(r.from);
+        close_branch(r, e);
+        if (!begin_else(r.cond, r.skip, e, last_here)) return false;
+        return true;
+      }
       if (dst == kExecLo) return write_exec(compute);
       Value r;
       if (!compute(r)) return false;
@@ -5318,6 +5448,7 @@ struct Lifter {
       const uint32_t r = nsa && j > 0 ? x.field(kNsa[j - 1]) : x.field(Field::VADDR) + j;
       c[j] = v[r];
       if (c[j] == kNone) return fail("v" + std::to_string(r) + " read before written");
+      if (!image_address(c[j], std::string(name))) return false;
     }
     uint32_t index = 0;
     if (!descriptor(x.field(Field::SRSRC) * 4, 8, index)) return false;
@@ -5488,6 +5619,7 @@ struct Lifter {
       }
       out = v[r];
       if (out == kNone) return fail("v" + std::to_string(r) + " read before written");
+      if (!image_address(out, nm)) return false;
       if (half_i >= 0 && sampled) {
         out = m.cast(dxil::Cast::FpExt, half_of(out, half != 0), m.f32());
         return true;

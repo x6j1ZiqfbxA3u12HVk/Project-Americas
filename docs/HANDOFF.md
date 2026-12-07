@@ -202,7 +202,7 @@ identical. One batched recompile of the game's shaders only with the user's OK.
 
 | Stage | Programs | Lift | Round trip identical | Lift time (8 threads) |
 |---|---|---|---|---|
-| Compute | 2,682 | 2,150 (532 refused) | **255** (245 + 8 + 2 by packed halves, later on 12-07) | 370 s |
+| Compute | 2,682 | 2,187 (495 refused) | **260** (245 + 10 by packed halves + 5 by if / else, later on 12-07) | ~370 s |
 | Vertex | 2,191 | 2,054 (136 refused, 1 pc invalid) | **780** of 2,055 (1 compile failed) | 10 s |
 | Pixel | 12,056 | 10,940 (1,114 refused, 2 pc invalid) | **1,274** of 10,942 (3 compile failed) | 235 s |
 
@@ -212,8 +212,8 @@ The full results are in `cache\shaders\lift`, `lift-vs`, `lift-ps` (`lift.tsv`, 
 **12-07:** the two workers (compute and pixel, vertex) were stopped and their work merged into
 main; work goes on in one session (the user: no more parallel workers). Merged: pixel's batch 3
 (decompile-ps.md), the vertex batch 3 rules that kept every identical program (outputs stored at
-the return; unlike constants not a vector; decompile-vs.md). Not merged: the vertex if/else
-patch (`C:\Project Americas\patches\rasbora-ifelse-untested.patch`, untested). New in the lifter:
+the return; unlike constants not a vector; decompile-vs.md). The vertex worker's untested if/else
+patch was finished and merged later (see "If / else" below). New in the lifter:
 24-bit multiplies (`xbox.MadU24` / `MulU24` where the factors are not known to fit; no new
 identical program, the first differences lie earlier) and the loop hints the PC form's lift
 learned carried to the console form's (`LiftLearned`: same output, checked on all 16,929 programs
@@ -238,7 +238,16 @@ a side holds a loop, whose skip edge the back end split). Vertex and pixel: ever
 kept, their DXIL unchanged. Open in the packed family: group shared `half` arrays (f1216add's
 three), the scalar order in 697c20c4's four.
 
-**Compute classes (first differing instruction other than registers, game's | ours; 1,897 differ):**
+**If / else (12-07, decompile.md "Findings 2026-12-07"):** the back end's else flip (`s_andn2
+exec, saved, exec`, LLVM's SI_ELSE) is lifted as DXC's `br c, then, else` (`Lifter::begin_else`),
+no longer as a second `if (!c)`. With `s_cbranch_execz` after the flip (scalar work may stand
+between: run on both paths) the region is closed, the then side's end an edge to the join;
+without it (a short else) it stays open until EXEC widens. Image addresses are checked for
+division steps where they are read (as many as the dimension takes). Compute: 37 more programs
+lift, 5 more identical, none lost; the "fewer `s_andn2`" class (1,084 programs) is gone.
+Vertex 780 / 780 and pixel 1,274 / 1,274 kept (their DXIL unchanged).
+
+**Compute classes (first differing instruction other than registers, game's | ours; 1,927 differ):**
 1. `v_lshrrev_b32 | v_and_b32` (233), `s_waitcnt | v_and_b32` (52), `s_buffer_load_dword |
    v_and_b32` (39): the order of values a source variable holds. Lab8 (f42e6029): DXC keeps
    `y = x >> 7; x = x & 127` where the source declared them (the top), the lift moved `y` to its
@@ -252,8 +261,10 @@ three), the scalar order in 697c20c4's four.
    077f2d04 (the smallest): the game keeps a loop counter scalar, we a vector register. Cause:
    the lift makes an else side (`s_andn2 exec, saved, exec`) a second `if` on the negated
    condition, so a register's stale value (the counter) flows into the first `if`'s phi and lives
-   on. The same cause is behind the largest "fewer" class: 1,084 programs have fewer `s_andn2`
-   (30,666 in all). Next: real if / else in the lift (see the untested vertex patch above).
+   on. Fixed by the if / else above (077f2d04 now differs at dword 115 of 208, its last loop),
+   yet the class is still 129: its members have other causes; next: split it again. 077f2d04's
+   next difference: a 25-iteration loop the console unrolled by 5 is lifted with five bodies and
+   unrolled again; the lift must re-roll it (decompile.md; a proxy scan finds ~75 programs).
 4. `s_cmp_eq_u32 | s_load_dwordx4` (49), `s_load_dwordx8 | s_waitcnt` (34), `s_load_dwordx4 |
    v_rcp_f32` (32): descriptor loads' place; not looked at yet.
 Near-identical programs (an opcode gap of 4 or less: 213) spread over many small classes; 24

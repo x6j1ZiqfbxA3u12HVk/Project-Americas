@@ -951,3 +951,27 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   16,000 instruction programs (377a9028, 00599c3a, 83e3bc9b): `p >> 16`, `p & 0xffff` of a loaded
   value inside a branch, merged by phis whose order differs (DXC's mem2reg puts each phi at the
   block's front: a block's phis in reverse declaration order, lab8 `phiA`..`phiD`).
+* **If / else is SI_ELSE, not two ifs** (077f2d04; lab3 `ie1`, `ie2`): the back end lowers
+  `br c, then, else` to `s_andn2 exec, saved, exec` where the then side ends (then usually
+  `s_cbranch_execz` to the join, `s_or` / `s_mov exec, saved` there). We lifted the flip as a
+  second `if (!c)` around the else, whose values joined with the then side's in phis; the back
+  end kept a stale register (the loop counter) live through them, and the "fewer `s_andn2`"
+  class followed (1,084 compute programs). In the lifter (`begin_else`, from a vertex worker's
+  untested patch): a skipped if's threads arriving at the flip, or the flip while the then
+  region is still open, make the else: the branch goes `c ? then : else`, the else starts from
+  the skipped state (masks under `!c`), the then side's end jumps to the join. With
+  `s_cbranch_execz` after the flip the region is closed (the then side's end is the join's
+  skip edge): a uniform jump may arrive past the else, and the back end's tail merging shares
+  one else body between two ifs (01680dd4); an open region refused 277 of 353 sampled
+  programs. Scalar work between the flip and its branch (uniform loads, shifts: 654 programs)
+  runs on both paths; a branch back to a shared `s_endpgm` closes at the end. Image addresses
+  are checked for division steps where read (the operand table's width over-read v2 in
+  3ffa2f4c's else). Full compute run: 2,187 lift (+37), 260 identical (+5), none lost.
+  077f2d04's first difference moved from dword 12 to 115.
+* **Unrolled loops come back unrolled again** (077f2d04's last loop: 25 iterations, the game
+  unrolled by 5, step 5): we lift the five bodies, and the back end unrolls that loop (trip
+  count 5) once more, by 2, ten bodies. The DXIL had one body (DXC does not unroll without
+  `[unroll]`); the lift must re-roll it (LLVM's loop-reroll: N copies of one body whose
+  induction uses are `i + k`, the step N) for the back end to unroll it as the game's did.
+  Open. A proxy scan (a scalar counter stepping by a constant k > 1, compared with a multiple
+  of k) finds 75 of 2,682 compute programs, most `5x2` (10 iterations by 5, often two loops).
