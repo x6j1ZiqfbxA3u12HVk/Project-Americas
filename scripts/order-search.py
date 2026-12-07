@@ -8,7 +8,10 @@
 # move gets closer. Resumable: the state is in cache\shaders\order-search\state.tsv.
 #
 #   python -I scripts\order-search.py [--stage cs] [--span 8] [--steps 40] [--max-distance N]
-#                                     [--names <file>] [--limit N]
+#                                     [--names <file>] [--limit N] [--retry stuck]
+#
+# --retry stuck: the programs a narrower search left stuck, again from their moves (a wider
+# --span finds moves across longer stretches).
 #
 # Programs come from the last full run (cache\shaders\lift: roundtrip.tsv's different ones, by
 # hunks.tsv's distance, nearest first), or --names.
@@ -84,7 +87,7 @@ def learned():
 
 def main():
     a = sys.argv[1:]
-    opt = {"--span": "8", "--steps": "40", "--max-distance": "1000000000", "--names": "", "--limit": "1000000"}
+    opt = {"--span": "8", "--steps": "40", "--max-distance": "1000000000", "--names": "", "--limit": "1000000", "--retry": ""}
     for k in range(0, len(a) - 1, 2):
         opt[a[k]] = a[k + 1]
     span, steps, maxd, limit = int(opt["--span"]), int(opt["--steps"]), int(opt["--max-distance"]), int(opt["--limit"])
@@ -104,7 +107,11 @@ def main():
     for name in names:
         if done >= limit:
             break
-        if name in have or (name in st and st[name][1] in ("identical", "stuck", "failed")):
+        if name in have or (name in st and st[name][1] in ("identical", "failed")):
+            continue
+        if name in st and st[name][1] == "stuck" and opt["--retry"] != "stuck":
+            continue
+        if opt["--retry"] == "stuck" and (name not in st or st[name][1] != "stuck"):
             continue
         done += 1
         moves = [m for m in st[name][2].split(",") if m] if name in st else []
