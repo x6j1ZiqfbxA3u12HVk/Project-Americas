@@ -1348,6 +1348,14 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
   runtime's pipeline: ES lift as the VS, the GS lift as the GS; not wired yet).
 * **A 2D array of cube faces**: a dim 5 sample whose slice is v_cubeid's but whose s, t are the
   program's own (not v_cubesc / tc over |ma| + 1.5) stays a 2D array sample.
+* **Smaller compute forms (12-08)**: `v_readlane_b32` at a lane a uniform SGPR chooses is
+  WaveReadLaneAt; a static const table's address made in scalars and moved to VGPRs (v_mov of the
+  code address) takes the table stand-in; 16- and 8-bit table elements (`global_load_ushort` and
+  kin) read their dword and shift; an `if` on a constant false mask the back end kept (EXEC empty,
+  no s_cbranch_execz) is a region no thread runs; a `v_cndmask_b32` keeping a register no path
+  wrote (an unset element of a local array) reads 0; a wave prefix sum of `cond ? x : 0` (`s_and
+  sA, sM, sS` before the section's v_cndmask); a shared tail several paths jump back into
+  (relayout_unshare: other branches between J and P into [B, J] go to the copy).
 * Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
   with each dword's origin) and prints the first layout's refusal where the reverse post-order
   layout is tried next.
