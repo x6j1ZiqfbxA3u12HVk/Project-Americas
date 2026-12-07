@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -631,6 +632,48 @@ Value Module::heap_handle(Value index, bool sampler_heap, bool non_uniform, uint
   return dx_call(216, "annotateHandle", kNone, handle_, {handle_, res_props_}, Attr::ReadNone, {h, props});
 }
 
+// A heap structured buffer's stride, a heap constant buffer's size (kSizeFromUses): the least its
+// accesses need (DXC writes the declared type's; the console compiler does not read it: lab, the
+// same code with 4 and 256). A structured buffer: the furthest byte an access reaches in the
+// element, rounded up to 4; a constant buffer: 16 bytes a row up to the last row read.
+bool Module::size_heap_handles(std::string& error) {
+  std::unordered_map<Value, uint32_t> size;  // annotateHandle's result -> bytes
+  for (const Inst& in : insts_) {
+    if (in.op != Op::Call || in.ops.size() < 4 || functions_[values_[in.ops[0]].bits].name != "dx.op.annotateHandle") continue;
+    const Value props = resolve(in.ops[3]);
+    if (values_[props].kind != ValueKind::Aggregate) continue;
+    uint64_t p1 = 0;
+    if (constant_int(aggregate_elements(props)[1], p1) && p1 == kSizeFromUses) size[in.result] = 0;
+  }
+  if (size.empty()) return true;
+  for (const Inst& in : insts_) {
+    if (in.op != Op::Call || in.ops.size() < 3 || (in.result != kNone && resolve(in.result) != in.result)) continue;
+    const auto it = size.find(resolve(in.ops[2]));
+    if (it == size.end()) continue;
+    const std::string& n = functions_[values_[in.ops[0]].bits].name;
+    const uint32_t width = n.ends_with("16") ? 2 : n.ends_with("64") ? 8 : 4;
+    uint64_t at = 0, mask = 0;
+    if (n.starts_with("dx.op.rawBufferLoad.") && in.ops.size() >= 6 && constant_int(in.ops[4], at) && constant_int(in.ops[5], mask)) {
+      it->second = std::max<uint32_t>(it->second, static_cast<uint32_t>(at) + width * static_cast<uint32_t>(std::bit_width(mask)));
+    } else if (n.starts_with("dx.op.rawBufferStore.") && in.ops.size() >= 10 && constant_int(in.ops[4], at) && constant_int(in.ops[9], mask)) {
+      it->second = std::max<uint32_t>(it->second, static_cast<uint32_t>(at) + width * static_cast<uint32_t>(std::bit_width(mask)));
+    } else if (n.starts_with("dx.op.cbufferLoadLegacy.") && in.ops.size() >= 4 && constant_int(in.ops[3], at)) {
+      it->second = std::max<uint32_t>(it->second, (static_cast<uint32_t>(at) + 1) * 16);
+    } else if (n != "dx.op.getDimensions") {
+      error = "a heap structured or constant buffer read by " + n + " at an offset not constant (its size is not in the code)";
+      return false;
+    }
+  }
+  for (Inst& in : insts_) {
+    if (in.op != Op::Call || in.result == kNone) continue;
+    const auto it = size.find(in.result);
+    if (it == size.end()) continue;
+    const Value props = resolve(in.ops[3]);
+    in.ops[3] = aggregate(res_props_, {aggregate_elements(props)[0], u32(std::max<uint32_t>(4, (it->second + 3) & ~3u))});
+  }
+  return true;
+}
+
 Value Module::raw_load(Type t, Value handle, Value offset, uint32_t mask, uint32_t align, Value in_element) {
   const std::string n = std::string("dx.types.ResRet.") + overload_name(types_[t]);
   const Type rr = named_struct(n, {t, t, t, t, i32_});
@@ -778,6 +821,7 @@ bool Module::finish(std::string& error) {
   build_ssa();
   // AM_DXIL_NO_OPT=1: the module as made (to compare what the optimizer does).
   if (!GetEnvironmentVariableA("AM_DXIL_NO_OPT", nullptr, 0)) optimize();
+  if (!size_heap_handles(error)) return false;
   if (dxc_layout_) {
     bool_flags();
     retype_floats();
@@ -793,10 +837,12 @@ bool Module::finish(std::string& error) {
   // Lab (scripts\orders.py): AM_MOVE=<block>:<from>:<to>[;...] moves the block's (in written order)
   // instruction `from` to `to`, if nothing it crosses depends on it or it on that, and no memory
   // write or synchronization is crossed by a memory access. Finds the order DXC made a program in.
-  char moves[512];
-  const DWORD moves_n = GetEnvironmentVariableA("AM_MOVE", moves, sizeof moves);
+  char moves[512] = {};
+  const DWORD moves_n = moves_.empty() ? GetEnvironmentVariableA("AM_MOVE", moves, sizeof moves) : 0;
+  if (!moves_.empty() && moves_.size() < sizeof moves) std::memcpy(moves, moves_.data(), moves_.size());
+  const bool any_moves = !moves_.empty() || (moves_n && moves_n < sizeof moves);
   char* rest = nullptr;
-  for (char* mv = moves_n && moves_n < sizeof moves ? strtok_s(moves, ";", &rest) : nullptr; mv; mv = strtok_s(nullptr, ";", &rest)) {
+  for (char* mv = any_moves ? strtok_s(moves, ";", &rest) : nullptr; mv; mv = strtok_s(nullptr, ";", &rest)) {
     unsigned bi = 0, from = 0, to = 0;
     char x = 0;
     if (sscanf_s(mv, "%u:%u:%c", &bi, &from, &x, 1u) == 3 && x == 'x' && bi < order_.size()) {

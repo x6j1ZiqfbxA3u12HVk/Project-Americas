@@ -5,8 +5,10 @@
 # with a baseline: the last full run's roundtrip.tsv. It prints the identical programs gained
 # and lost, and for the others whether the first difference moved later or earlier.
 #
-#   python -I scripts\check.py [--stage cs | vs | ps] [--base <roundtrip.tsv>] [--guard] [<names.txt> ...] <out dir>
+#   python -I scripts\check.py [--stage cs | vs | ps] [--base <roundtrip.tsv>] [--guard] [--bin <dir>] [<names.txt> ...] <out dir>
 #
+# --bin: the am-shaders build to lift with (default build\release\bin; another build tree lets a
+# change be checked while a long job uses the release one).
 # --guard adds every program the baseline has identical (none may be lost). The baseline is the
 # stage's full run (cs: <cache>\shaders\lift, vs: lift-vs, ps: lift-ps). The full run, with the
 # comparison against the last one, stays the proof at the end of a batch; this only says early
@@ -33,7 +35,7 @@ def dword(row):
 
 
 def main():
-    args, stage, base, guard = sys.argv[1:], "cs", None, False
+    args, stage, base, guard, bin_dir = sys.argv[1:], "cs", None, False, BIN
     while args and args[0].startswith("--"):
         opt = args.pop(0)
         if opt == "--stage":
@@ -42,6 +44,8 @@ def main():
             base = Path(args.pop(0))
         elif opt == "--guard":
             guard = True
+        elif opt == "--bin":
+            bin_dir = Path(args.pop(0))
         else:
             sys.exit(f"unknown option {opt}")
     if not args:
@@ -61,7 +65,7 @@ def main():
     (out / "names.txt").write_text("".join(n + "\n" for n in names))
     # Their stderr (a line a program) goes on to the progress console (scripts\progress.ps1).
     sys.stdout.flush()
-    lift = subprocess.run([str(BIN / "am-shaders.exe"), "lift", f"@{out / 'names.txt'}", "--raw", str(out)], cwd=BIN,
+    lift = subprocess.run([str(bin_dir / "am-shaders.exe"), "lift", f"@{out / 'names.txt'}", "--raw", str(out)], cwd=bin_dir,
                           stdout=subprocess.PIPE, text=True)
     print(lift.stdout.splitlines()[0] if lift.stdout else "the lift wrote nothing", flush=True)
     rt = subprocess.run([sys.executable, "-I", str(HERE / "roundtrip.py"), "--stage", stage, str(out)], stdout=subprocess.PIPE, text=True)

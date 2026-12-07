@@ -42,6 +42,21 @@ const bool separate = [] {
   char buf[8] = {};
   return GetEnvironmentVariableA("AMERICAS_LIFT_SEPARATE", buf, sizeof buf) > 0 && buf[0] == '1';
 }();
+// Lab (scripts/orders.py): AM_MOVES_FILE=<file>, a move list a line (AM_MOVE's form): each
+// program's console form is also written once per line, finished with those moves, as
+// <name>__<line, ':' as '_', ';' as '+'>.dxil (one lift for every variant).
+const std::vector<std::string> lab_moves = [] {
+  std::vector<std::string> out;
+  char path[1024] = {};
+  const DWORD n = GetEnvironmentVariableA("AM_MOVES_FILE", path, sizeof path);
+  if (!n || n >= sizeof path) return out;
+  std::ifstream f(path);
+  for (std::string line; std::getline(f, line);) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    if (!line.empty()) out.push_back(line);
+  }
+  return out;
+}();
 uint64_t since(std::chrono::steady_clock::time_point t0) {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -100,6 +115,7 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       // The PC form, validated; then the console form (Xbox intrinsics, for the round trip) with
       // the shader flags the validator settled on.
       shader::dxil::Module pc, con;
+      std::optional<shader::dxil::Module> unfinished;  // the console form before finish (lab_moves)
       shader::LiftRootSignature rs;
       std::vector<shader::LiftSampler> samplers;
       // The console form starts from what the PC form's lift learned (the same DXIL as learning it
@@ -113,7 +129,11 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
         // The game's program, to read the code around the stop (the lab).
         write_file(out_dir / widen(r.name + ".game.bin"), bytes);
       } else if (!timed(kFinishPc, [&] { return pc.finish(error); }) ||
-                 !timed(kLiftConsole, [&] { return shader::lift(p, code, info, shader::LiftForm::Console, con, error, nullptr, carry); }) ||
+                 !timed(kLiftConsole, [&] {
+                   if (!shader::lift(p, code, info, shader::LiftForm::Console, con, error, nullptr, carry)) return false;
+                   if (!lab_moves.empty()) unfinished = con;
+                   return true;
+                 }) ||
                  !timed(kFinishConsole, [&] { return con.finish(error); })) {
         r.status = "unfinished";
         r.message = error;
@@ -162,6 +182,23 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
           else write_file(out_dir / widen(r.name + ".pc.bad.bc"), shader::dxil::write_bitcode(pc));
           write_file(out_dir / widen(r.name + ".rs"), shader::serialize_root_signature(rs));
           write_file(out_dir / widen(r.name + ".game.bin"), bytes);
+          for (size_t k = 0; unfinished && k < lab_moves.size(); ++k) {
+            shader::dxil::Module v = *unfinished;
+            v.set_moves(lab_moves[k]);
+            std::string why;
+            if (!v.finish(why)) continue;
+            if (flags) v.set_flags(flags);
+            host::CompileResult vf = host::assemble_dxil(shader::dxil::write_bitcode(v), false);
+            if (vf.ok && !options.empty()) {
+              auto with = shader::with_console_options(vf.dxil, options, why);
+              if (!with) continue;
+              vf.dxil = std::move(*with);
+            }
+            if (!vf.ok) continue;
+            std::string tag = lab_moves[k];
+            for (char& ch : tag) ch = ch == ':' ? '_' : ch == ';' ? '+' : ch;
+            write_file(out_dir / widen(r.name + "__" + tag + ".dxil"), vf.dxil);
+          }
           // A pixel program's round trip (scripts/roundtrip.py --stage ps): its partner vertex
           // program and its render targets' formats.
           if (p.stage == shader::HwStage::Ps) {

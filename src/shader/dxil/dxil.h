@@ -238,6 +238,9 @@ class Module {
   Value heap_raw_buffer(Value index, bool uav, bool non_uniform);
   // Any heap handle, annotated with DXIL's resource properties (two dwords).
   Value heap_handle(Value index, bool sampler_heap, bool non_uniform, uint32_t props0, uint32_t props1);
+  // props1 of a heap structured buffer (its stride) or constant buffer (its size), which the code
+  // does not hold: finish() sets the least the accesses through the handle need.
+  static constexpr uint32_t kSizeFromUses = UINT32_MAX;
   // A raw buffer load of `mask` (1, 3, 7, 15) elements of `t` at byte `offset`: the ResRet struct.
   // A structured buffer: `offset` is the element and `in_element` the byte in it.
   Value raw_load(Type t, Value handle, Value offset, uint32_t mask, uint32_t align, Value in_element = kNone);
@@ -290,6 +293,8 @@ class Module {
 
   // Makes variables SSA and checks every block ends. False with `error` if not.
   bool finish(std::string& error);
+  // Lab (scripts\orders.py): moves finish() applies, as AM_MOVE=<block>:<from>:<to>[;...] does.
+  void set_moves(std::string moves) { moves_ = std::move(moves); }
   bool finished() const { return finished_; }
   // After finish(): what each value became (variables' reads, trivial phis).
   Value resolve(Value v) const;
@@ -364,6 +369,7 @@ class Module {
   void retype_floats();  // dxc_layout_: float loads and stores as floats, constants of their type
   void hoist_common();   // dxc_layout_: what both sides of an if compute alike, made before it
   void sink_to_uses();   // dxc_layout_: values just before their first use
+  bool size_heap_handles(std::string& error);  // kSizeFromUses
   std::string producer_ = "Project Americas DXIL writer";
   std::string triple_ = "dxil-ms-dx";
   std::vector<uint32_t> view_id_state_;
@@ -409,6 +415,7 @@ class Module {
   std::vector<uint64_t> layout_;  // set_layout
   Block cur_ = 0;
   bool finished_ = false;
+  std::string moves_;
 
   Type void_, i1_, i8_, i32_, i64_, f16_, f32_, f64_, handle_, res_bind_, res_props_;
   Value main_ = 0;

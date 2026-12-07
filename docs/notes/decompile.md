@@ -15,6 +15,15 @@ strings show it is LLVM's AMDGPU back end (target `amdgcn-amd-xbox-gfx10`, `amdg
 most of its patterns are public LLVM code. `xbsc_xs.dll` drives it (`XBSC_PipelineCompile`);
 `sc_dll_xs.dll` is AMD's older compiler (`SC_BACKEND_NEWBE_FORCE/DISABLE/TRY`). On PC the AMD
 driver is the back end. **Only the back end is undone: console code -> DXIL.**
+Its version string is **LLVM 9.0.0** (2026-12-07): the scheduler (GCNSchedStrategy), the greedy
+register allocator, SIInsertWaitcnts and the CFG structurizer of the public LLVM 9 sources say
+why an order or a register comes out, before a lab guess. It keeps LLVM's options (`regalloc`,
+`machine-scheduler`, `print-after-all`, `debug-only`) and writes or reads an options text between
+`!XBOX-NEWBE-COMMAND-LINE-BEGIN` and `-END` (beside `!XBOX-COMPILATION-STATS-BEGIN`): how it is
+passed in is not found yet (not in our round trip's output). Reverse engineering the GDK's
+binaries is allowed (user, 2026-12-07); REA's whole-binary analysis of the 26 MB DLL did not end
+in 30 minutes, so ask targeted questions of the code around an address its strings give
+(Python's pefile and capstone, installed 12-07).
 
 Every game program says `compiler: NB` (newbe) in the GDK's dump. The DXIL itself was stripped
 (the container's DXIL part holds the bitcode "NOBC" and then the console data, `XDAT`); the
@@ -98,6 +107,10 @@ there sooner; none of it changes a result.
   `y * s` between the extracts (488cb2bc); `y << 4` before x's chain (93fad75a); and in the
   five siblings `a + b` after `x & 0xffffff` in `(a + b) + ((x & 0xffffff) << s)` (one move,
   4:4:5, in all five). No single move fixes 96ea3748 (span 30, operand swaps too).
+  The search now lifts once: am-shaders reads every move list from `AM_MOVES_FILE` (one a line)
+  and writes `<name>__<moves>.dxil` from one unfinished module (`Module::set_moves`); 8 s for
+  96ea3748 instead of ~20 s. `orders.py --bin` and `check.py --bin` take another build tree, so
+  a search can run while the release tree rebuilds.
 
 ## Calibration: the toolchain reproduces Rockstar's code
 
@@ -387,8 +400,12 @@ space). The list leaves many loads out (no rule found: listed and unlisted ones 
 instructions), so an unlisted one takes its kind from its first use, as the listed ones show it
 (all compute dumps): `s_buffer_load` a ByteAddressBuffer SRV; `buffer_load_dword*` without idxen
 raw, with idxen structured; `_format_` with idxen typed; stores and atomics UAV; images by their dim;
-the sampler heap a sampler. Structured and constant buffers from the heap wait (their stride or size
-is not in the code). An HLSL guess for 9e6396bd (`ByteAddressBuffer h =
+the sampler heap a sampler. A structured buffer's stride and a constant buffer's size from the heap
+are not in the code, and the console compiler does not read them (lab, 12-07: 11 programs give the
+same code with 4 and 256); DXC writes the declared type's. The writer sets the least the accesses
+through the handle need (`Module::size_heap_handles`: the furthest byte an access reaches, rounded
+to 4; 16 bytes a row up to the last row read), so the PC form is valid; an access at an offset not
+constant stays refused. 103 of the 202 programs refused for it lift (the rest stop later). An HLSL guess for 9e6396bd (`ByteAddressBuffer h =
 ResourceDescriptorHeap[T71[R.w].heap]; h.Load(84)`) is identical, and so is the lift.
 
 **SDWA** (2026-12-06, from a research agent's survey and patch): a source's `src_sel` BYTE_n /
@@ -641,6 +658,8 @@ hwreg 1 (the float mode) 94; a structured or constant buffer from the heap 88; `
 * Regions a jump from before their split goes around are joined where it lands.
 * A udiv by a constant (LLVM's BuildUDIV): `mulhi(x, K) >> s` is `udiv x, d` with K = ceil(2^(32+s)
   / d) (the division's stand-ins; urem follows as `x - q * d`).
+  When x is a constant too (a loop counter's first pass, folded into the phi), K is the larger of
+  the two (2026-12-07).
 * `v_bfi_b32 0x7fffffff, a, b` is `llvm.copysign.f32(a, b)`, which the GDK's dxc writes for
   `sign(x)` (with `select(x == 0, 0, ...)`; lab); the PC form its bits. `v_perm_b32` of bytes that
   stay in place: `(b & mb) | (a & ma)`.
@@ -1001,6 +1020,12 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   are checked for division steps where read (the operand table's width over-read v2 in
   3ffa2f4c's else). Full compute run: 2,187 lift (+37), 260 identical (+5), none lost.
   077f2d04's first difference moved from dword 12 to 115.
+  A second form (07380fc0, 0e25c0c0, 03234ada): `s_and_saveexec D, c; s_xor D, exec, D` at the
+  if, then at the then side's end `s_or_saveexec D2, D; [copies]; s_xor exec, exec, D2`, the else,
+  `s_or exec, exec, D2` at the join. D is the skipped threads (known false under the then side),
+  D2 all of them; copies between are the then side's (phi inputs). Both ways in are lifted
+  (`or_else_at`, `begin_or_else`): a skipped if's threads arriving there (the then side ends in
+  an execz to the `s_or_saveexec`), and the open region.
 * **Unrolled loops come back unrolled again** (077f2d04's last loop: 25 iterations, the game
   unrolled by 5, step 5): we lift the five bodies, and the back end unrolls that loop (trip
   count 5) once more, by 2, ten bodies. The DXIL had one body (DXC does not unroll without

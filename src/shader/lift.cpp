@@ -893,6 +893,7 @@ struct Lifter {
   // two ifs on c and !c keep a `v_cmpx` and an EXEC restore each, ie2). The IR's branch is
   // `br c, then, else`, the then side jumping to the join past the else.
   size_t else_flip_done = SIZE_MAX;  // the flip arrive() already took (the walk passes it over)
+  size_t or_else_done = SIZE_MAX;  // an s_or_saveexec arrive() made the else at
   bool else_flip_at(size_t at, uint32_t& saved) const {
     rd::Instruction y;
     if (at >= code.size() || rd::decode(code, at, y) != rd::DecodeStatus::Ok || !y.info) return false;
@@ -900,6 +901,56 @@ struct Lifter {
     if (y.field(Field::SDST) != kExecLo || y.field(Field::SSRC1) != kExecLo) return false;
     saved = y.field(Field::SSRC0);
     return saved < kVcc;
+  }
+  // SI_ELSE's other form at `at`: `s_or_saveexec D2, D` (D2: the then lanes, EXEC: both), vector
+  // copies (a phi's, for both sides' lanes), `s_xor exec, exec, D2` (at `xor_at`; EXEC: the else
+  // lanes). SI_IF wrote `s_and_saveexec D, c`, `s_xor D, exec, D` (D: the else lanes).
+  bool or_else_at(size_t at, uint32_t& d2, uint32_t& d, size_t& xor_at, std::vector<std::pair<size_t, rd::Instruction>>& between) const {
+    rd::Instruction y;
+    const std::string width = wave64 ? "_b64" : "_b32";
+    if (at >= code.size() || rd::decode(code, at, y) != rd::DecodeStatus::Ok || !y.info || y.info->name != "s_or_saveexec" + width) return false;
+    d2 = y.field(Field::SDST);
+    d = y.field(Field::SSRC0);
+    if (d2 >= kVcc || d >= kVcc) return false;
+    between.clear();
+    for (size_t q = at + y.dwords; rd::decode(code, q, y) == rd::DecodeStatus::Ok && y.info && !targets.count(q); q += y.dwords) {
+      const std::string_view n = y.info->name;
+      if (n == "s_xor" + width) {
+        xor_at = q;
+        return y.field(Field::SDST) == kExecLo &&
+               ((y.field(Field::SSRC0) == kExecLo && y.field(Field::SSRC1) == d2) || (y.field(Field::SSRC1) == kExecLo && y.field(Field::SSRC0) == d2));
+      }
+      const bool copy = (y.encoding == rd::Encoding::Vop1 || y.encoding == rd::Encoding::Vop2 || y.encoding == rd::Encoding::Vop3) &&
+                        !(y.info->flags & rd::kSdst) && !n.starts_with("v_cmpx") && !n.starts_with("v_readlane") &&
+                        !n.starts_with("v_readfirstlane") && !n.starts_with("v_writelane");
+      if (!copy && n != "s_nop" && !n.starts_with("s_waitcnt")) return false;
+      between.push_back({q, y});
+    }
+    return false;
+  }
+  // The else of that form: the then side (now) runs the copies with D2 its EXEC; the else (the
+  // skipped threads, c false: D true) has D2 false.
+  bool begin_or_else(Value c, const State& skipped, dxil::Block e, uint32_t d2, size_t xor_at,
+                     const std::vector<std::pair<size_t, rd::Instruction>>& between) {
+    set_mask(d2, m.boolean(true));
+    for (const auto& [q, z] : between) {
+      const std::string_view n = z.info->name;
+      if (n == "s_nop" || n.starts_with("s_waitcnt")) continue;
+      if (!step(z, n, q)) return false;
+    }
+    if (!begin_else(c, skipped, e, xor_at)) return false;
+    set_mask(d2, m.boolean(false));
+    if (!open.empty()) {  // (not a write in the else: the then lanes' D2 stays true)
+      open.back().dirty[d2] = false;
+      if (wave64) open.back().dirty[d2 + 1] = false;
+    }
+    else_flip_done = xor_at;
+    return true;
+  }
+  bool or_else_ok(Value c, const State& skipped, uint32_t d) const {
+    bool k = true;
+    return exec_true() && s[d].kind == SKind::Mask && known(s[d].v, k) && !k && skipped.s[d].kind == SKind::Mask &&
+           assume(skipped.s[d].v, c, false) == 1;
   }
   // The flip makes exactly the else: on the then side (now) EXEC and the saved mask are true; on
   // the skipped threads' path the saved mask is true where c is false.
@@ -1229,6 +1280,19 @@ struct Lifter {
       if (!begin_else(t.in[0].cond, t.in[0].st, t.block, at)) return false;
       else_flip_done = at;
       return true;
+    }
+    // The same at SI_ELSE's other form (or_else_at; 03234ada).
+    if (uint32_t d2, d; reachable && t.in.size() == 1 && t.in[0].cond != kNone && !loop_headers.count(at) && m.current() != t.in[0].from &&
+                        dominates(t.in[0].from, m.current())) {
+      size_t xor_at = 0;
+      std::vector<std::pair<size_t, rd::Instruction>> between;
+      if (or_else_at(at, d2, d, xor_at, between) && or_else_ok(t.in[0].cond, t.in[0].st, d)) {
+        idom[t.block] = t.in[0].from;
+        const Edge in = t.in[0];
+        if (!begin_or_else(in.cond, in.st, t.block, d2, xor_at, between)) return false;
+        or_else_done = at;
+        return true;
+      }
     }
     if (reachable) {
       t.in.push_back({m.current(), capture()});
@@ -1796,11 +1860,13 @@ struct Lifter {
     if (!raw && !other && d.shared != kNone && dominates(d.shared_at, m.current())) return d.shared;
     uint32_t p0 = static_cast<uint32_t>(kind), p1 = 0;
     if (d.cls == 3) p0 |= 0x1000;  // UAV
+    // A structured buffer's stride, a constant buffer's size: not in the code (the writer sets the
+    // least its accesses need).
     if (kind == dxil::ResourceKind::StructuredBuffer || kind == dxil::ResourceKind::CBuffer) {
-      fail("a structured or constant buffer from the heap (its size is not in the code; not lifted yet)");
-      return kNone;
+      p1 = dxil::Module::kSizeFromUses;
+    } else if (!raw && kind != dxil::ResourceKind::Sampler) {
+      p1 = 9 | (4u << 8);
     }
-    if (!raw && kind != dxil::ResourceKind::Sampler) p1 = 9 | (4u << 8);
     // A per-lane index (NonUniformResourceIndex: the back end's waterfall loop).
     const Value h = m.heap_handle(d.index, d.cls == 1, !uniform(d.index), p0, p1);
     if (!raw && !other) {
@@ -2563,7 +2629,8 @@ struct Lifter {
       const bool sg = name.ends_with("_i32");
       for (int k = 0; k < 2; ++k) {
         uint32_t kk = 0;
-        if (constant(a[k], kk) && !constant(a[1 - k], c)) {
+        // (x constant too, a loop's counter on the first pass: K is the larger.)
+        if (constant(a[k], kk) && (!constant(a[1 - k], c) || c < kk)) {
           const Value r = div_value(sg ? Div::SMagic : Div::Magic, a[1 - k], a[1 - k]);
           div_tags[r].k = kk;
           return write(r);
@@ -2762,6 +2829,25 @@ struct Lifter {
       return true;
     }
     const std::string_view width = wave64 ? "_b64" : "_b32";
+    // SI_ELSE's other form (or_else_at) where the walk arrived at it (arrive()): done.
+    if (name == "s_or_saveexec" + std::string(width) && or_else_done == pos) {
+      or_else_done = SIZE_MAX;
+      return true;
+    }
+    // ... and where the then side has no s_cbranch_execz (a short one): its region still open
+    // (07380fc0, 0e25c0c0).
+    if (uint32_t d2, d; name == "s_or_saveexec" + std::string(width) && !open.empty() && !open.back().jump) {
+      size_t xor_at = 0;
+      std::vector<std::pair<size_t, rd::Instruction>> between;
+      if (or_else_at(pos, d2, d, xor_at, between) && or_else_ok(open.back().cond, open.back().skip, d)) {
+        Region r = std::move(open.back());
+        open.pop_back();
+        const dxil::Block e = new_block(r.from);
+        close_branch(r, e);
+        scc = kNone;
+        return begin_or_else(r.cond, r.skip, e, d2, xor_at, between);
+      }
+    }
     // EXEC saved and changed in one (LLVM's SI_IF: s_and_saveexec; SI_ELSE: s_or_saveexec):
     // D = EXEC, EXEC = S <op> EXEC.
     if (name.ends_with("_saveexec" + std::string(width)) || name.ends_with("_wrexec" + std::string(width))) {
