@@ -2544,6 +2544,16 @@ void Module::sink_to_uses() {
           if (lanes[a] == lanes[c]) return;
         }
       }
+      // Lanes that read each other are not one operation's (a group is laid out in lane order:
+      // e06b8767's [x * k, y * k, k] put k after its users).
+      for (const uint32_t a : lanes) {
+        for (const Value op : insts_[a].ops) {
+          const Value v = resolve(op);
+          for (const uint32_t c : lanes) {
+            if (c != a && insts_[c].result == v) return;
+          }
+        }
+      }
       if (need_evidence && !evidence(lanes)) return;
       const uint32_t g = static_cast<uint32_t>(groups.size());
       for (const uint32_t l : lanes) group_of[l] = g;

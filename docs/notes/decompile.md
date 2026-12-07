@@ -1207,3 +1207,17 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   the game's three texture stores all after the mip arithmetic; ours interleaved, the arithmetic
   for the last store moved past the first two). For every value: 5 gained, 23 lost (2e7cac7b: a
   store's own address `i | 1` belongs right before it); for vector groups only: 1 lost, no gain.
+* **Ties at an if / else (12-07 evening)**: `s_and vcc, exec, m; s_cbranch_vccnz X` with the way
+  on an if's side (ending in `s_branch` past X) where LLVM's branch probabilities weigh nothing
+  (`(x & 2^n) == 0`, an `and` of two compares: BranchProbabilityInfo's zero heuristic skips a
+  single-bit mask) was `br m, X, on`, and a tie puts the true side X first (vccz). The game's
+  code keeps the way on first: the IR was `br (xor m, true), on, X`, one compare for both
+  branches (0f619b23, 230374f2, 15da2851, e8ba9d59 and 2 more). The compare inverted instead
+  (`icmp ne`) is a second compare: the back end made `(x >> n) & 1 == 1` of it. `Lifter::weighted`.
+* **Derivatives in compute**: the swizzle stand-ins (`ddx_coarse` / `ddy_coarse`, quad reads
+  subtracted) now in compute too. `xbox.LaneSwizzle` does not make the back end enter whole quad
+  mode; SM 6.6 compute derivatives do (`s_mov s, exec; s_wqm exec, exec` at the start). Every
+  compute program in the game with a quad read has WQM; 12 lacked it in the round trip (100f2711).
+* **Lanes that read each other are no group** (`sink_to_uses`' try_group): a group is laid out in
+  lane order, so `[x * k, y * k, k]` put k after its users (e06b8767: invalid DXIL once the
+  reduced-compare seed made that group). Likely the "open dominance bug" of pixel groups too.

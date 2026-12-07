@@ -4187,7 +4187,9 @@ struct Lifter {
     return write_v(x, r, true);
   }
 
-  // A pixel program's derivatives (ddx / ddy: DXIL DerivCoarseX / Y, DerivFineX / Y, ops 83-86):
+  // A pixel or compute program's derivatives (ddx / ddy: DXIL DerivCoarseX / Y, DerivFineX / Y,
+  // ops 83-86; compute's are SM 6.6's, its quads of threads: the back end enters whole quad mode
+  // for them, which a LaneSwizzle does not ask for: 100f2711 and 11 more):
   // the back end reads lanes of the quad (ds_swizzle or DPP quad_perm) and subtracts them. A quad
   // read in a pixel program is first a stand-in (the value and the pattern, quad_reads); a
   // v_sub_f32 of two of one value in a derivative's patterns is the derivative (derivative()); a
@@ -4201,7 +4203,7 @@ struct Lifter {
   };
   std::map<Value, QuadRead> quad_reads;
   bool quad_stand_in(Value val, const uint32_t q[4], Value& r) {
-    if (p.stage != HwStage::Ps || !hints || hints->count({pos, kQuadHint})) return false;
+    if ((p.stage != HwStage::Ps && p.stage != HwStage::Cs) || !hints || hints->count({pos, kQuadHint})) return false;
     r = m.xor_(m.undef(m.i32()), m.u32(0x9ad00000u | static_cast<uint32_t>(quad_reads.size())));
     quad_reads[r] = {val, q[0] | q[1] << 2 | q[2] << 4 | q[3] << 6, pos};
     return true;
@@ -6464,6 +6466,14 @@ struct Lifter {
         cond = vcc_of.kept;
         to_true = vcc_of.negated != nz;
         turned = !nz;
+        // and + vccnz on an if / else where placement had no likelier side (a tie puts the true
+        // side first): the way on was the true side, the IR's `br (xor m, true), on, X` (one
+        // compare for both, ISel's s_and for the not; 0f619b23, 230374f2). A compare inverted
+        // instead is a second compare (`x & 2^n != 0` made a bit test).
+        if (nz && !vcc_of.negated && !weighted(cond) && else_join(next, target)) {
+          cond = mark(m.xor_(cond, m.boolean(true)), uniform(cond));
+          to_true = false;
+        }
       } else {
         // Not known the same in every lane: whether any running lane's is set (WaveActiveAnyTrue,
         // 113; where the back end knew it uniform, the lane's own bit is the same).
@@ -6495,6 +6505,32 @@ struct Lifter {
     }
     m.at(on);
     return true;
+  }
+  // A condition LLVM's branch probabilities weigh (BranchProbabilityInfo's zero and float
+  // heuristics): a compare with 0 (eq / ne / slt / sgt), x < 1, with -1 (eq / ne / sgt), but not of
+  // `x & 2^n`; an fcmp oeq / ueq / one / une / ord / uno. Others are a tie (the true side first).
+  bool weighted(Value b) const {
+    const dxil::ValueInfo& vi = m.value(b);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op != dxil::Op::Cmp || in.ops.size() < 2) return false;
+    const auto pr = static_cast<dxil::Pred>(in.code);
+    switch (pr) {
+      case dxil::Pred::FOeq: case dxil::Pred::FUeq: case dxil::Pred::FOne: case dxil::Pred::FUne:
+      case dxil::Pred::FOrd: case dxil::Pred::FUno:
+        return true;
+      default:
+        break;
+    }
+    uint32_t k;
+    if (!constant(in.ops[1], k)) return false;
+    Value a, mask;
+    uint32_t mk;
+    if (bin_of(in.ops[0], dxil::Bin::And, a, mask) && constant(mask, mk) && mk != 0 && (mk & (mk - 1)) == 0) return false;
+    if (k == 0) return pr == dxil::Pred::IEq || pr == dxil::Pred::INe || pr == dxil::Pred::ISlt || pr == dxil::Pred::ISgt;
+    if (k == 1) return pr == dxil::Pred::ISlt;
+    if (k == 0xffffffffu) return pr == dxil::Pred::IEq || pr == dxil::Pred::INe || pr == dxil::Pred::ISgt;
+    return false;
   }
   // `icmp eq x, 0`.
   bool eq_zero(Value b) const {
@@ -8196,7 +8232,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
     l.origin = &origin;
     if (l.run() && !l.retry) {
       l.unswap_ifs();
-      if (program.stage == HwStage::Ps && !m.finish(error)) return false;
+      if ((program.stage == HwStage::Ps || !l.quad_reads.empty()) && !m.finish(error)) return false;
       // A quad read used other than by a derivative: made there on the next attempt.
       bool again = false;
       for (const auto& [x, q] : l.quad_reads) {

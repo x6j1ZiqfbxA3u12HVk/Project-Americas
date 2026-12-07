@@ -202,7 +202,7 @@ identical. One batched recompile of the game's shaders only with the user's OK.
 
 | Stage | Programs | Lift | Round trip identical | Lift time (8 threads) |
 |---|---|---|---|---|
-| Compute | 2,682 | 2,462 (220 refused; 12-07: constant data after the code, block re-layout, wave32 / SDWA reads, atomic tails, udiv add form) | **281** (268 at the day's start; +5 bools across if joins, x*(2^c+1) and urem, SV_GroupIndex, tables; +8 empty blocks, float merges, bools at outer joins, 12-07 evening) | ~370 s |
+| Compute | 2,682 | 2,462 (220 refused; 12-07: constant data after the code, block re-layout, wave32 / SDWA reads, atomic tails, udiv add form) | **283** (268 at the day's start; +2 if / else ties and compute derivatives, 12-07 night; +5 bools across if joins, x*(2^c+1) and urem, SV_GroupIndex, tables; +8 empty blocks, float merges, bools at outer joins, 12-07 evening) | ~370 s |
 | Vertex | 2,191 | 2,054 (136 refused, 1 pc invalid) | **780** of 2,055 (1 compile failed) | 10 s |
 | Pixel | 12,056 | 10,940 (1,114 refused, 2 pc invalid) | **1,274** of 10,942 (3 compile failed) | 235 s |
 
