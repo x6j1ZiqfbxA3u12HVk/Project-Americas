@@ -1228,3 +1228,13 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   the table chain comes first (operand 0 of the fadd that also reads the first texture). Not
   confirmed: AM_MOVE cannot test it (its moves apply before `optimize` and `sink_to_uses`, which
   place the block again); a test needs a switch in `sink_to_uses` itself.
+
+**Order search (12-07 night, the user: "whatever it takes")**: where no rule finds the order DXC
+wrote a program's instructions in, it is searched against the game's code:
+`scripts\order-search.py` runs `orders.py` (every single move within a span, each variant through
+the console's compiler) after the moves found so far, keeps the closest variant, and repeats until
+identical or no move gets closer. Identical programs' moves go to `C:\Project Americas\cache\shaders\lift-moves.tsv` (game data, not in the
+repository), which
+`am-shaders lift` applies to the console form (`AMERICAS_LIFT_MOVES=0`: rules only). The order
+does not change what a program computes. State: `cache\shaders\order-search\state.tsv`. First:
+6ba1e5d9 identical with one move (1:19:20), in 5 s.

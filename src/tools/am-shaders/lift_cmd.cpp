@@ -57,6 +57,24 @@ const std::vector<std::string> lab_moves = [] {
   }
   return out;
 }();
+// The order of its DXIL instructions DXC wrote a program in, where no lifter rule finds it: the
+// moves (AM_MOVE's form) the order search learned against the game's code (scripts/order-search.py,
+// C:\Project Americas\cache\shaders\lift-moves.tsv, game data kept out of the repository: name,
+// tab, moves). Applied to the console form only; the order does not change what the program
+// computes. AMERICAS_LIFT_MOVES=0 lifts without them (the rules alone).
+const std::map<std::string, std::string> learned_moves = [] {
+  std::map<std::string, std::string> out;
+  char buf[8] = {};
+  if (GetEnvironmentVariableA("AMERICAS_LIFT_MOVES", buf, sizeof buf) > 0 && buf[0] == '0') return out;
+  std::ifstream f(AM_LIFT_MOVES_FILE);
+  for (std::string line; std::getline(f, line);) {
+    while (!line.empty() && (line.back() == '' || line.back() == ' ')) line.pop_back();
+    const size_t tab = line.find('	');
+    if (line.empty() || line[0] == '#' || tab == std::string::npos) continue;
+    out[line.substr(0, tab)] = line.substr(tab + 1);
+  }
+  return out;
+}();
 uint64_t since(std::chrono::steady_clock::time_point t0) {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -131,6 +149,7 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       } else if (!timed(kFinishPc, [&] { return pc.finish(error); }) ||
                  !timed(kLiftConsole, [&] {
                    if (!shader::lift(p, code, info, shader::LiftForm::Console, con, error, nullptr, carry)) return false;
+                   if (const auto lm = learned_moves.find(r.name); lm != learned_moves.end()) con.set_moves(lm->second);
                    if (!lab_moves.empty()) unfinished = con;
                    return true;
                  }) ||
