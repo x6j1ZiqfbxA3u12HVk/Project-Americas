@@ -6658,6 +6658,9 @@ struct Lifter {
     }
     size_t i = 0;
     size_t loads_waited_at = SIZE_MAX;  // the dword after the last `s_waitcnt vmcnt(0)`
+    // What the lgkm counter waits on since its last wait to 0: LDS writes (nothing returns), or
+    // anything whose data comes back (scalar loads, LDS reads); unknown where paths meet.
+    bool lds_writes_in_flight = false, lgkm_reads_in_flight = false;
     // Whether `at` starts an s_barrier, past waits and nops.
     const auto barrier_at = [&](size_t at) {
       for (rd::Instruction y; at < code.size() && rd::decode(code, at, y) == rd::DecodeStatus::Ok && y.info; at += y.dwords) {
@@ -6668,6 +6671,7 @@ struct Lifter {
       return false;
     };
     while (i < code.size()) {
+      if (targets.count(i)) lgkm_reads_in_flight = true;
       if (!arrive(i)) return fail("dword " + std::to_string(i) + ": " + error);
       rd::Instruction x;
       if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return fail("undecodable at dword " + std::to_string(i));
@@ -6747,6 +6751,26 @@ struct Lifter {
         // vmcnt: SIMM16 bits 3:0 and 15:14.
         const uint32_t k = x.field(Field::SIMM16);
         if (((k & 15) | ((k >> 14) & 3) << 4) == 0) loads_waited_at = i;
+        // lgkmcnt(0) (bits 13:8) with only LDS writes in flight (nothing comes back to wait for)
+        // and no s_barrier after it: GroupMemoryBarrier's fence. In a group of one wave the back
+        // end drops WithGroupSync's s_barrier and keeps the wait (lab10 gb2..gb4 on 1ea99928: the
+        // wait after an InterlockedMax nothing reads); with more waves it is the fence alone.
+        if (((k >> 8) & 63) == 0) {
+          if (lds_writes_in_flight && !lgkm_reads_in_flight && !barrier_at(i) && p.stage == HwStage::Cs) {
+            const uint32_t threads = p.cs_threads[0] * p.cs_threads[1] * p.cs_threads[2];
+            const bool sync = threads <= (p.wave32 ? 32u : 64u) && exec_true() && open.empty();
+            m.dx_call(80, "barrier", kNone, m.void_type(), {m.i32()}, dxil::Attr::NoDuplicate, {m.u32(sync ? 9 : 8)});
+            wrote();
+          }
+          lds_writes_in_flight = lgkm_reads_in_flight = false;
+        }
+      }
+      if (x.encoding == rd::Encoding::Smem || name == "s_sendmsg" || name == "s_sendmsghalt") lgkm_reads_in_flight = true;
+      if (x.encoding == rd::Encoding::Ds) {
+        const bool back = name.starts_with("ds_read") || name.find("_rtn") != std::string_view::npos || name.starts_with("ds_swizzle") ||
+                          name.starts_with("ds_permute") || name.starts_with("ds_bpermute") || name.starts_with("ds_append") ||
+                          name.starts_with("ds_consume") || name.starts_with("ds_gws");
+        (back ? lgkm_reads_in_flight : lds_writes_in_flight) = true;
       }
       // The program's first two instructions (v_nop in VOP3 form: the GDK's v_nop_xbox_data) hold
       // the DXIL's hash; the rest of these only time the hardware.

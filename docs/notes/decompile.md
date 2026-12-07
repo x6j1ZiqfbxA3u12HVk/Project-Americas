@@ -65,6 +65,21 @@ there sooner; none of it changes a result.
 * **Per-class checks** while working: `am-shaders lift @<list>` lifts only a list's programs (one
   process, all cores); `scripts\check.py <list> <dir>` lifts and round-trips them against the last
   full run, `--guard` with every identical program of it. Several fixes, then one full run.
+* **Every difference, and a distance** (`scripts\hunks.py`, 2026-12-07): the first difference
+  shows one layer per full run. hunks.py aligns the whole program (git's histogram diff on the
+  opcodes: 40 s for all compute programs, difflib took minutes per large one) and lists every
+  differing stretch; its table ranks classes by the programs a fix of the class alone would make
+  identical, and `--show <program>` prints each hunk in context. A program's **distance** (the
+  instructions in its hunks) scores a change on the programs it does not make identical:
+  `--base <an earlier hunks.tsv>` counts closer / further. Most programs are far (1,793 of
+  1,927 differing compute programs have six or more hunk classes; operand hunks there are
+  mostly the alignment pairing different instructions of one opcode), so a rule is judged by
+  gained / lost **and** closer / further: an **evaluation sample** (every program within distance
+  20, 191, plus 300 random under 3,000 instructions) with the guard takes 4 to 12 minutes against
+  a full run's 20 to 60. Two first results: a commutative operator's operands in the order made
+  (5e99852d's `(y - 1) + (y + 1)`) lost identical programs and went further on 223, closer on 82
+  (rejected: DXC's order is not the order made); the LDS fence (below) gained 1, closer 14,
+  further 0 (kept).
 
 ## Calibration: the toolchain reproduces Rockstar's code
 
@@ -975,3 +990,20 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   induction uses are `i + k`, the step N) for the back end to unroll it as the game's did.
   Open. A proxy scan (a scalar counter stepping by a constant k > 1, compared with a multiple
   of k) finds 75 of 2,682 compute programs, most `5x2` (10 iterations by 5, often two loops).
+* **A barrier in a group of one wave is only its wait** (lab10 `gb1`..`gb7` on 1ea99928, 8x8
+  threads, wave64): the back end drops `GroupMemoryBarrierWithGroupSync`'s `s_barrier` when the
+  group is one wave and keeps the fence's `s_waitcnt lgkmcnt(0)`; with no s_barrier to lift we
+  lost the barrier (the game's wait after an `InterlockedMax` nothing reads). The `vmcnt(0)` +
+  `s_waitcnt_vscnt` form is All / DeviceMemoryBarrier's. An `s_nop 0` near it is code alignment.
+  In the lifter (the walk): an `s_waitcnt lgkmcnt(0)` with only LDS writes in flight since the
+  last (nothing comes back: no scalar load, LDS read or returning atomic), no s_barrier after
+  it, is a barrier: mode 9 in a one-wave group under a full EXEC, else 8 (the fence alone).
+  Unknown where paths meet. Evaluation sample: 1 gained (5f2c314f), 14 closer, none further.
+* **Separate groupshared arrays** (lab10 `ds1`..`ds5` on 29309965): the game reads `g[t]` and
+  `g[t + 16]` with two `ds_read_b32` (offsets 64 and 0); one `[32 x i32]` (ours) merges them into
+  `ds_read2_b32`; two `[16 x i32]` arrays give the game's reads (writes merge across arrays all
+  the same: `ds_write2_b32`). The back end lays the arrays out in reverse order of first use
+  (the array written first at the higher offset: ds5 identical; declaration order and names do
+  not matter). A per-variable LDS model would split where two adjacent mergeable reads of one
+  base were not merged (evidence of two arrays); about 10 to 20 compute programs show that form
+  (184 have some LDS merge hunk, most following other differences). Open.
