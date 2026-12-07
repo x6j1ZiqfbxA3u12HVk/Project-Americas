@@ -6670,6 +6670,72 @@ struct Lifter {
       }
       return false;
     };
+    // The registers an instruction names (scalar: 0..105, vector: 256 + n), each dword of a range.
+    const auto registers_of = [](const rd::Instruction& y, uint8_t want, std::vector<uint32_t>& out) {
+      for (int k = 0; k < y.info->operand_count; ++k) {
+        const rd::OperandInfo& o = y.info->operands[k];
+        if (!(o.flags & want) || (o.flags & rd::kImplicit) || !y.has_field(o.field)) continue;
+        // (SBASE counts register pairs, SRSRC and SSAMP quads.)
+        uint32_t r = y.field(o.field) * (y.encoding == rd::Encoding::Smem && o.field == Field::SBASE ? 2
+                                         : o.field == Field::SRSRC || o.field == Field::SSAMP ? 4 : 1);
+        switch (o.type) {
+          case rd::OperandType::OPR_VGPR:
+          case rd::OperandType::OPR_VGPR_OR_LDS: r += 256; break;
+          case rd::OperandType::OPR_VCC: r = 106; break;
+          default:
+            if (r >= 106 && r < 256) continue;  // constants, exec, m0, null, literal
+            break;
+        }
+        for (uint32_t d = 0; d < std::max<uint32_t>(1, (o.bits + 31) / 32); ++d) out.push_back(r + d);
+      }
+    };
+    // What a wait on the lgkm counter can be for: the registers scalar loads and LDS reads write.
+    // The back end waits right before the first instruction that needs one; a wait to 0 the
+    // next instruction does not need is a fence (150139f9: GroupMemoryBarrierWithGroupSync in a
+    // group of one wave, at a join the walk reaches before the LDS writes laid out after it).
+    std::unordered_set<uint32_t> lgkm_returns;
+    bool lds_writes = false;
+    {
+      std::vector<uint32_t> regs;
+      for (const uint32_t at : rd::scan_program(code).starts) {
+        rd::Instruction y;
+        if (rd::decode(code, at, y) != rd::DecodeStatus::Ok || !y.info) continue;
+        const std::string_view n = y.info->name;
+        if (y.encoding == rd::Encoding::Ds) {
+          const bool back = n.starts_with("ds_read") || n.find("_rtn") != std::string_view::npos || n.starts_with("ds_swizzle") ||
+                            n.starts_with("ds_permute") || n.starts_with("ds_bpermute") || n.starts_with("ds_append") ||
+                            n.starts_with("ds_consume") || n.starts_with("ds_gws");
+          lds_writes = lds_writes || !back;
+        } else if (y.encoding != rd::Encoding::Smem) {
+          continue;
+        }
+        regs.clear();
+        registers_of(y, rd::kOut, regs);
+        lgkm_returns.insert(regs.begin(), regs.end());
+      }
+    }
+    const auto wait_unneeded = [&](size_t at) {
+      std::vector<uint32_t> regs;
+      for (rd::Instruction y; at < code.size() && rd::decode(code, at, y) == rd::DecodeStatus::Ok && y.info; at += y.dwords) {
+        const std::string_view n = y.info->name;
+        if (n.starts_with("s_waitcnt") || n == "s_nop" || n == "s_clause" || n == "s_inst_prefetch") continue;
+        if ((y.info->flags & rd::kBranch) || n == "s_endpgm" || n.starts_with("s_sendmsg") || n == "s_barrier" ||
+            y.encoding == rd::Encoding::Smem || y.encoding == rd::Encoding::Ds) {
+          return false;
+        }
+        // (Before EXEC changes, control flow, the back end waits on what the other path needs.)
+        for (int k = 0; k < y.info->operand_count; ++k) {
+          const rd::OperandInfo& o = y.info->operands[k];
+          if ((o.flags & rd::kOut) && (o.type == rd::OperandType::OPR_SDST_EXEC || o.type == rd::OperandType::OPR_EXEC ||
+                                       (y.has_field(o.field) && y.field(o.field) == 126))) {
+            return false;
+          }
+        }
+        registers_of(y, rd::kIn | rd::kOut, regs);
+        return !regs.empty() && std::none_of(regs.begin(), regs.end(), [&](uint32_t r) { return lgkm_returns.count(r) != 0; });
+      }
+      return false;
+    };
     while (i < code.size()) {
       if (targets.count(i)) lgkm_reads_in_flight = true;
       if (!arrive(i)) return fail("dword " + std::to_string(i) + ": " + error);
@@ -6756,7 +6822,10 @@ struct Lifter {
         // end drops WithGroupSync's s_barrier and keeps the wait (lab10 gb2..gb4 on 1ea99928: the
         // wait after an InterlockedMax nothing reads); with more waves it is the fence alone.
         if (((k >> 8) & 63) == 0) {
-          if (lds_writes_in_flight && !lgkm_reads_in_flight && !barrier_at(i) && p.stage == HwStage::Cs) {
+          const bool vm_too = (k & 15) != 15 || ((k >> 14) & 3) != 3;
+          const bool fence = (lds_writes_in_flight && !lgkm_reads_in_flight) ||
+                             (lds_writes && !vm_too && wait_unneeded(i));
+          if (fence && !barrier_at(i) && p.stage == HwStage::Cs) {
             const uint32_t threads = p.cs_threads[0] * p.cs_threads[1] * p.cs_threads[2];
             const bool sync = threads <= (p.wave32 ? 32u : 64u) && exec_true() && open.empty();
             m.dx_call(80, "barrier", kNone, m.void_type(), {m.i32()}, dxil::Attr::NoDuplicate, {m.u32(sync ? 9 : 8)});

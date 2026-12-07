@@ -790,6 +790,82 @@ bool Module::finish(std::string& error) {
     const auto key = [&](Block b) { return b < layout_.size() ? layout_[b] : UINT64_MAX; };
     std::stable_sort(order_.begin() + 1, order_.end(), [&](Block a, Block b) { return key(a) < key(b); });
   }
+  // Lab (scripts\orders.py): AM_MOVE=<block>:<from>:<to>[;...] moves the block's (in written order)
+  // instruction `from` to `to`, if nothing it crosses depends on it or it on that, and no memory
+  // write or synchronization is crossed by a memory access. Finds the order DXC made a program in.
+  char moves[512];
+  const DWORD moves_n = GetEnvironmentVariableA("AM_MOVE", moves, sizeof moves);
+  char* rest = nullptr;
+  for (char* mv = moves_n && moves_n < sizeof moves ? strtok_s(moves, ";", &rest) : nullptr; mv; mv = strtok_s(nullptr, ";", &rest)) {
+    unsigned bi = 0, from = 0, to = 0;
+    char x = 0;
+    if (sscanf_s(mv, "%u:%u:%c", &bi, &from, &x, 1u) == 3 && x == 'x' && bi < order_.size()) {
+      // <block>:<i>:x swaps a commutative instruction's two operands.
+      size_t n = 0;
+      for (const uint32_t ii : blocks_[order_[bi]].insts) {
+        Inst& in = insts_[ii];
+        if (in.op == Op::Read || in.op == Op::Write || (in.result != kNone && resolve(in.result) != in.result)) continue;
+        if (n++ != from) continue;
+        const auto c = static_cast<Bin>(in.code);
+        if (in.op == Op::Bin && (c == Bin::Add || c == Bin::Mul || c == Bin::And || c == Bin::Or || c == Bin::Xor)) {
+          std::swap(in.ops[0], in.ops[1]);
+        } else {
+          std::fprintf(stderr, "AM_MOVE %s: refused\n", mv);
+        }
+        break;
+      }
+      continue;
+    }
+    if (sscanf_s(mv, "%u:%u:%u", &bi, &from, &to) == 3 && bi < order_.size()) {
+      std::vector<uint32_t>& list = blocks_[order_[bi]].insts;
+      const auto touches_memory = [&](const Inst& in, bool& writes) {
+        writes = false;
+        switch (in.op) {
+          case Op::Load: return true;
+          case Op::Store:
+          case Op::AtomicRmw:
+          case Op::CmpXchg: writes = true; return true;
+          case Op::Call: {
+            const Attr a = functions_[values_[in.ops[0]].bits].attr;
+            writes = a != Attr::ReadNone && a != Attr::ReadOnly;
+            return a != Attr::ReadNone;
+          }
+          default: return false;
+        }
+      };
+      const auto uses = [&](const Inst& user, uint32_t def) {
+        if (insts_[def].result == kNone) return false;
+        for (size_t k = user.op == Op::Call ? 1 : 0; k < user.ops.size(); ++k) {
+          if (user.op == Op::Extract && k > 0) break;
+          if (user.op == Op::Br || ((user.op == Op::CondBr || user.op == Op::Switch) && k > 0)) break;
+          if (resolve(user.ops[k]) == resolve(insts_[def].result)) return true;
+        }
+        return false;
+      };
+      // Positions count the instructions written (not reads of registers, nor forwarded values).
+      std::vector<size_t> at;
+      for (size_t k = 0; k < list.size(); ++k) {
+        const Inst& in = insts_[list[k]];
+        if (in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result)) at.push_back(k);
+      }
+      bool ok = from != to && from + 1 < at.size() && to + 1 < at.size();
+      for (size_t k = std::min(from, to); ok && k <= std::max(from, to); ++k) {
+        if (k == from) continue;
+        const uint32_t a = list[at[from]], c = list[at[k]];
+        ok = !(to < from ? uses(insts_[a], c) : uses(insts_[c], a));
+        bool wa = false, wc = false;
+        if (ok && touches_memory(insts_[a], wa) && touches_memory(insts_[c], wc)) ok = !wa && !wc;
+      }
+      if (ok) {
+        const uint32_t a = list[at[from]];
+        list.erase(list.begin() + static_cast<std::ptrdiff_t>(at[from]));
+        // Before the instruction at `to` moving up, after it moving down (the erase shifted it).
+        list.insert(list.begin() + static_cast<std::ptrdiff_t>(at[to]), a);
+      } else {
+        std::fprintf(stderr, "AM_MOVE %s: refused\n", mv);
+      }
+    }
+  }
   // [branch] on each conditional branch whose targets both come later (an if, not a loop's
   // latch): its aux 1, and one distinct node {itself, "dx.controlflow.hints", 1} for them all.
   if (branch_hints_) {
@@ -2689,6 +2765,22 @@ void Module::sink_to_uses() {
     // Dead instructions are not written; they go first, in any order.
     dead.insert(dead.end(), placed.begin(), placed.end());
     list = std::move(dead);
+    // A group shared address is made where it is used (DXC makes the element's pointer at the
+    // access, after the value an atomic adds: db814317), its index where the lift had it.
+    // Evaluation sample: 7 gained, none lost or further (found by scripts\orders.py).
+    {
+      for (size_t i = 0; i < list.size(); ++i) {
+        const Inst& g = insts_[list[i]];
+        if (g.op != Op::Gep || !live(g)) continue;
+        size_t j = i + 1;
+        while (j < list.size() && !(live(insts_[list[j]]) && reads(insts_[list[j]], g.result))) ++j;
+        if (j >= list.size() || j == i + 1) continue;
+        const uint32_t moved = list[i];
+        list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+        list.insert(list.begin() + static_cast<std::ptrdiff_t>(j - 1), moved);
+        --i;
+      }
+    }
   }
 }
 

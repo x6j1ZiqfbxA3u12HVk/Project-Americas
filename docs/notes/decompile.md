@@ -79,7 +79,25 @@ there sooner; none of it changes a result.
   a full run's 20 to 60. Two first results: a commutative operator's operands in the order made
   (5e99852d's `(y - 1) + (y + 1)`) lost identical programs and went further on 223, closer on 82
   (rejected: DXC's order is not the order made); the LDS fence (below) gained 1, closer 14,
-  further 0 (kept).
+  further 0 (kept). Two layout rules of 12-07 (`patches\layout-experiments-1207.patch`):
+  instcombine's sinking into a successor block lost 1, closer 5, further 15; a variable used in
+  another block kept where it was declared (f42e6029) gained 3, lost 7, closer 114, further 39:
+  whether DXC has a value at its declaration or its first use is the source's choice (0e96362d
+  computes `y` right before its compare, 59f370a3 both halves first), not seen in the DXIL.
+* **Which order DXC made it in** (`scripts\orders.py`, 2026-12-07): for a program that differs by
+  registers only (the value-order family) the search lifts it with every single move of one
+  DXIL instruction within its block (am-shaders' lab switch `AM_MOVE=<block>:<from>:<to>`,
+  positions counted in written instructions; refused across a dependency or a memory effect;
+  `<block>:<i>:x` swaps a commutative instruction's operands), round-trips every distinct
+  variant (20 s for a small program) and lists the identical ones. On the 18 register-only
+  programs and the 5 siblings of 150139f9: one move makes 12 identical. The moves found:
+  an LDS element's pointer made at its access (db814317 and six more: the GEP rule, kept,
+  7 gained, none lost or further); `y = v >> 16` before x's `(v << k) & (0xffff << k)`
+  (0233b296, 105122ec, f1f2d67f; but 0e96362d has the same code and the late order: the
+  source's choice); a store value's multiply after the index (68463c1d); a texture value's
+  `y * s` between the extracts (488cb2bc); `y << 4` before x's chain (93fad75a); and in the
+  five siblings `a + b` after `x & 0xffffff` in `(a + b) + ((x & 0xffffff) << s)` (one move,
+  4:4:5, in all five). No single move fixes 96ea3748 (span 30, operand swaps too).
 
 ## Calibration: the toolchain reproduces Rockstar's code
 
@@ -999,6 +1017,18 @@ hundred bytes: `ClearHistogramCS`, `CS_CopyDepth`, `CS_ResetIndirectArgs`, ...).
   last (nothing comes back: no scalar load, LDS read or returning atomic), no s_barrier after
   it, is a barrier: mode 9 in a one-wave group under a full EXEC, else 8 (the fence alone).
   Unknown where paths meet. Evaluation sample: 1 gained (5f2c314f), 14 closer, none further.
+  Where paths meet the in-flight state is not known (the walk follows the code's order: in
+  150139f9 and its four siblings the `if (tid == 0)` body, which writes the LDS, is laid out
+  after the join it returns to). There the wait's neighbour decides: the back end waits right
+  before the first instruction that needs a pending result, so an `lgkmcnt(0)` (no vmcnt) whose
+  next instruction (past nops and waits) names no register any scalar load or LDS read of the
+  program writes, in a program that writes the LDS, is the fence too. Not decided by it: a next
+  instruction that is a branch, an EXEC write (the back end waits before control flow, for the
+  other path: 320e886e), a scalar or LDS access, `s_sendmsg`, or names no register
+  (`s_mov_b32 null, 0`). Descriptor fields count quads (SRSRC, SSAMP) and pairs (SMEM's SBASE).
+  Without the barrier DXC forwards the body's LDS store to the join's load (a phi and an else in
+  our code). Evaluation sample: 5 closer, none further; the siblings then differ by one register
+  swap only (value order).
 * **Separate groupshared arrays** (lab10 `ds1`..`ds5` on 29309965): the game reads `g[t]` and
   `g[t + 16]` with two `ds_read_b32` (offsets 64 and 0); one `[32 x i32]` (ours) merges them into
   `ds_read2_b32`; two `[16 x i32]` arrays give the game's reads (writes merge across arrays all
