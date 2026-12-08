@@ -158,7 +158,7 @@ class Tables:
                 found.extend(part)
             for (stage, _), m in zip(names, found):
                 if m:
-                    markers[m] = stage
+                    markers.setdefault(stage, []).append(m)  # one a program (programs in several containers share one)
         return {"stages": stages, "markers": markers, "mtime": os.path.getmtime(path), "installed": installed}
 
     def all(self):
@@ -323,9 +323,10 @@ def picture(root, tables, processes, logjob, width, plain):
                     compiled.add(m)
     except OSError:
         pass
-    marker_stage = {}
+    # Each kind's programs as its newest install table lists them (their markers, one a program).
+    stage_programs = {}
     for t in sorted(found.values(), key=lambda t: t["mtime"]):
-        marker_stage.update(t["markers"])
+        stage_programs.update(t["markers"])
 
     out = []
     now = datetime.datetime.now()
@@ -362,9 +363,9 @@ def picture(root, tables, processes, logjob, width, plain):
                 reasons[(stage, r)] = n
             sources.append(f"{stage} {os.path.basename(os.path.dirname(best[0]))} "
                            f"{datetime.datetime.fromtimestamp(best[1]['mtime']):%m-%d %H:%M}")
-        stage_markers = {m for m, s in marker_stage.items() if s == stage}
-        installed = len(stage_markers & installed_files)
-        done = len(stage_markers & compiled)
+        programs = stage_programs.get(stage, [])
+        installed = sum(1 for m in programs if m in installed_files)
+        done = sum(1 for m in programs if m in compiled)
         overall = (share(lifted, total) + share(installed, total) + share(done, total)) / 3
 
         def cell(n):
