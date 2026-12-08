@@ -587,7 +587,10 @@ void Bindings::probe_r32(const Texture& t) {
 }
 
 void Bindings::record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging) {
-  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
+  // Our own sampler heap, not sampler_heap(): the upkeep holds the bindings' lock here, and
+  // sampler_heap() takes it the first time a device asks (lifted draws never ask before this,
+  // so the second lock threw resource_deadlock_would_occur in the first lifted run).
+  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), samplers.Get()};
   list->SetDescriptorHeaps(2, heaps);
   D3D12_RESOURCE_BARRIER sb{};
   sb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

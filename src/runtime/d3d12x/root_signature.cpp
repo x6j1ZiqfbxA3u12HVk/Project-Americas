@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <utility>
 
 #include "runtime/d3d12x/d3d12x.h"
@@ -203,6 +204,7 @@ struct RootSignature : Object {
   // Made on the host for lifted programs (host_root_signature), on device `host_generation`.
   std::mutex host_lock;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> host;
+  std::vector<uint8_t> host_blob;  // as D3D12 serialized it (empty: refused)
   uint32_t host_generation = UINT32_MAX;
 };
 
@@ -371,6 +373,73 @@ void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const u
   }
 }
 
+namespace {
+
+// A description as D3D12 1.0 takes it, serialized by D3D12 itself (the host's d3d12.dll): its
+// blob, or its error text in `error`.
+std::vector<uint8_t> host_serialize(const RootSignatureDesc& d, std::string& error) {
+  std::vector<D3D12_ROOT_PARAMETER> params(d.parameters.size());
+  std::vector<std::vector<D3D12_DESCRIPTOR_RANGE>> ranges(d.parameters.size());
+  for (size_t i = 0; i < d.parameters.size(); ++i) {
+    const RootParameter& p = d.parameters[i];
+    D3D12_ROOT_PARAMETER& q = params[i];
+    q.ParameterType = static_cast<D3D12_ROOT_PARAMETER_TYPE>(p.type);
+    q.ShaderVisibility = static_cast<D3D12_SHADER_VISIBILITY>(p.visibility);
+    if (p.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+      for (const RootRange& r : p.ranges) {
+        ranges[i].push_back({static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(r.type), r.count, r.base_register, r.space, r.table_offset});
+      }
+      q.DescriptorTable = {static_cast<UINT>(ranges[i].size()), ranges[i].empty() ? nullptr : ranges[i].data()};
+    } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+      q.Constants = {p.shader_register, p.space, p.constants};
+    } else {
+      q.Descriptor = {p.shader_register, p.space};
+    }
+  }
+  std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+  for (const D3D12_STATIC_SAMPLER_DESC1& x : d.samplers) {
+    samplers.push_back({x.Filter, x.AddressU, x.AddressV, x.AddressW, x.MipLODBias, x.MaxAnisotropy, x.ComparisonFunc, x.BorderColor, x.MinLOD,
+                        x.MaxLOD, x.ShaderRegister, x.RegisterSpace, x.ShaderVisibility});
+  }
+  const D3D12_ROOT_SIGNATURE_DESC rd{static_cast<UINT>(params.size()), params.empty() ? nullptr : params.data(),
+                                     static_cast<UINT>(samplers.size()), samplers.empty() ? nullptr : samplers.data(),
+                                     static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(d.flags)};
+  Microsoft::WRL::ComPtr<ID3DBlob> blob, text;
+  const HRESULT hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &text);
+  if (FAILED(hr) || !blob) {
+    error = text ? std::string(static_cast<const char*>(text->GetBufferPointer()), text->GetBufferSize()) : "refused";
+    char code[16];
+    std::snprintf(code, sizeof code, " (0x%08lx)", static_cast<unsigned long>(hr));
+    error += code;
+    return {};
+  }
+  const auto* b = static_cast<const uint8_t*>(blob->GetBufferPointer());
+  return std::vector<uint8_t>(b, b + blob->GetBufferSize());
+}
+
+// Its parameters, for the log: [type visibility register space count ranges(type count register space offset)].
+std::string describe(const RootSignatureDesc& d) {
+  std::string out;
+  for (size_t i = 0; i < d.parameters.size(); ++i) {
+    const RootParameter& p = d.parameters[i];
+    out += " [" + std::to_string(i) + ": type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility);
+    if (p.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+      for (const RootRange& r : p.ranges) {
+        out += " (" + std::to_string(r.type) + " n " + (r.count == UINT32_MAX ? std::string("all") : std::to_string(r.count)) + " r" +
+               std::to_string(r.base_register) + " s" + std::to_string(r.space) + " at " +
+               (r.table_offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? std::string("next") : std::to_string(r.table_offset)) + ")";
+      }
+    } else {
+      out += " r" + std::to_string(p.shader_register) + " s" + std::to_string(p.space);
+      if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) out += " n " + std::to_string(p.constants);
+    }
+    out += "]";
+  }
+  return out;
+}
+
+}  // namespace
+
 ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t>* blob_out) {
   Object* o = object_of_kind(const_cast<void*>(object), root_signature_kind());
   present::HostGpu* gpu = present::host_gpu();
@@ -387,19 +456,25 @@ ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t
     for (RootRange& r : p.ranges) r.flags = 0;
   }
   for (D3D12_STATIC_SAMPLER_DESC1& s : d.samplers) s.Flags = D3D12_SAMPLER_FLAG_NONE;
-  const std::vector<uint8_t> blob = serialize_root_signature(d);
-  if (blob_out) *blob_out = blob;
   std::lock_guard g(rs->host_lock);
   const uint32_t generation = present::gpu_generation();
-  if (rs->host_generation == generation) return rs->host.Get();
+  if (rs->host_generation == generation) {
+    if (blob_out) *blob_out = rs->host_blob;
+    return rs->host.Get();
+  }
   rs->host.Reset();
   rs->host_generation = generation;
-  const HRESULT made = gpu->device->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&rs->host));
+  // Serialized by D3D12 itself, which says what it refuses.
+  std::string error;
+  rs->host_blob = host_serialize(d, error);
+  if (blob_out) *blob_out = rs->host_blob;
+  const HRESULT made = rs->host_blob.empty() ? E_INVALIDARG
+                                             : gpu->device->CreateRootSignature(0, rs->host_blob.data(), rs->host_blob.size(), IID_PPV_ARGS(&rs->host));
   if (FAILED(made)) {
     static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
-      logf("d3d12x: the host takes no root signature like the title's %p (%zu parameters, %zu samplers, flags 0x%x): 0x%08lx", object,
-           d.parameters.size(), d.samplers.size(), d.flags, static_cast<unsigned long>(made));
+    if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
+      logf("d3d12x: the host takes no root signature like the title's %p (flags 0x%x, %zu samplers; %s): 0x%08lx;%s", object, d.flags, d.samplers.size(),
+           error.empty() ? "D3D12's serializer took it" : error.c_str(), static_cast<unsigned long>(made), describe(d).c_str());
     }
   }
   return rs->host.Get();
