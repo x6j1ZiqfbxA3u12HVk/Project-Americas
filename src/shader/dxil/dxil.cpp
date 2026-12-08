@@ -2432,6 +2432,7 @@ void Module::sink_to_uses() {
         // A stage's output is not memory: a read may come after it (DXC loads a cbuffer row at
         // its first use, after outputs stored before it: 16f436d3).
         if (callee(in).name.starts_with("dx.op.storeOutput.")) return false;
+        if (stage_ == Stage::Mesh && callee(in).name.starts_with("dx.op.storeVertexOutput.")) return false;
         const Attr a = callee(in).attr;
         return a != Attr::ReadNone && a != Attr::ReadOnly;
       }
@@ -2492,6 +2493,24 @@ void Module::sink_to_uses() {
       rest.insert(rest.end(), outs.begin(), outs.end());
       rest.push_back(list.back());
       list = std::move(rest);
+    }
+    // A mesh program's vertex outputs: each block's go to its end, in their order. With signature
+    // packing (fp16_pack2) the console compiler joins the two halves of a packed dword at the
+    // first of their stores, so the second half's value must be made before it: stored as the
+    // lift reads them (each where its export was), 4,328 of 8,765 mesh programs stopped the
+    // console compiler ("Instruction does not dominate all uses", F16toF32 into <2 x half>).
+    if (stage_ == Stage::Mesh) {
+      std::vector<uint32_t> rest, outs;
+      for (size_t i = 0; i + 1 < list.size(); ++i) {
+        const Inst& in = insts_[list[i]];
+        const bool out = in.op == Op::Call && callee(in).name.starts_with("dx.op.storeVertexOutput.");
+        (out ? outs : rest).push_back(list[i]);
+      }
+      if (!outs.empty()) {
+        rest.insert(rest.end(), outs.begin(), outs.end());
+        rest.push_back(list.back());
+        list = std::move(rest);
+      }
     }
     // Units: each live instruction but the terminator leads one, except an extract of a value
     // made in this block, which joins its maker's.

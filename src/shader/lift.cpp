@@ -3926,14 +3926,15 @@ struct Lifter {
       if (dst == kExecLo) return write_exec(compute);
       Value r;
       if (!compute(r)) return false;
-      set_mask(dst, r);
       // ISel's branch on a bool kept as a lane mask: `s_and vcc, exec, m` (on m) or
-      // `s_andn2 vcc, exec, m` (on !m); the branch's form says which (branch()).
-      Value kept;
-      if (dst == kVcc && ((op == "and" && (s0 == kExecLo || s1 == kExecLo)) || (op == "andn2" && s0 == kExecLo)) &&
-          mask(s0 == kExecLo ? s1 : s0, kept)) {
-        vcc_of = {r, kept, m.current(), op == "andn2"};
-      }
+      // `s_andn2 vcc, exec, m` (on !m); the branch's form says which (branch()). m is read before
+      // the result is written: in `s_andn2 vcc, exec, vcc` m is VCC itself (106d9aaf: read after,
+      // m was !m and the branch went the other way, sampling heap[stale register]).
+      Value kept = kNone;
+      const bool keeps = dst == kVcc && ((op == "and" && (s0 == kExecLo || s1 == kExecLo)) || (op == "andn2" && s0 == kExecLo)) &&
+                         mask(s0 == kExecLo ? s1 : s0, kept);
+      set_mask(dst, r);
+      if (keeps) vcc_of = {r, kept, m.current(), op == "andn2"};
       scc = kNone;  // whether any lane is set: a wave operation (not modelled)
       if (op == "andn2" && s1 == kExecLo && s0 == dst && dst < kVcc) scc_any = dst;
       return true;

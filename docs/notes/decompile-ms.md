@@ -31,10 +31,13 @@ host.rs`) translates mesh programs to HLSL and never round-trips; nothing to com
 All 4,328 mesh failures are one error of the console back end: "Instruction does not dominate all
 uses" at `F16toF32.trunc` values inserted into `<2 x half>` (the signature packing of fp16_pack2
 outputs). The lift stores each half where its export was; the console compiler joins a packed
-dword's two halves at the first store. **Uncommitted, untested** in src\shader\dxil\dxil.cpp
-(`sink_to_uses`): a mesh block's storeVertexOutput calls moved to the block's end (as the vertex
-rule "outputs at the return"), and not treated as memory writes. Next: lift ms into a check
-folder, round trip, then the full mesh run; then hunks/classes for mesh.
+dword's two halves at the first store. Rule (dxil.cpp `sink_to_uses`, 12-08): a mesh block's
+storeVertexOutput calls go to the block's end in their order (as the vertex rule "outputs at the
+return") and are not memory writes. Checked on a sample (every 20th failure, 216, and every 40th
+different program, 110; `check.py --stage ms --tool <lift-child bin>\xbox-roundtrip.exe`: the
+release build's tool has no mesh mode and answers every program with its usage text): all 326
+compile, first difference later in 211, earlier in none. Next: the full mesh run, then
+hunks/classes for mesh.
 
 ## The two loss pipelines (runs 18 and 19)
 
