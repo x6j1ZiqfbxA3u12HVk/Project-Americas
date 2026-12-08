@@ -107,8 +107,14 @@ std::atomic<ReachNamer> g_reach_namer{nullptr};
 void set_reach_namer(ReachNamer namer) { g_reach_namer = namer; }
 std::atomic<FaultNamer> g_fault_namer{nullptr};
 void set_fault_namer(FaultNamer namer) { g_fault_namer = namer; }
-std::atomic<LossReporter> g_loss_reporter{nullptr};
-void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
+// Each reporter set, in the order set (the indirect trace, the describer's snapshots, ...).
+std::atomic<LossReporter> g_loss_reporters[8] = {};
+void set_loss_reporter(LossReporter reporter) {
+  for (std::atomic<LossReporter>& r : g_loss_reporters) {
+    LossReporter none = nullptr;
+    if (r.load() == reporter || r.compare_exchange_strong(none, reporter)) return;
+  }
+}
 std::atomic<UnfinishedNamer> g_unfinished_namer{nullptr};
 void set_unfinished_namer(UnfinishedNamer namer) { g_unfinished_namer = namer; }
 
@@ -146,7 +152,9 @@ void report_loss_once(ID3D12Device* device) {
   }
   report_dred(device);
   report_loss_state(device);
-  if (const LossReporter more = g_loss_reporter.load()) more();
+  for (const std::atomic<LossReporter>& r : g_loss_reporters) {
+    if (const LossReporter more = r.load()) more();
+  }
 }
 }  // namespace
 

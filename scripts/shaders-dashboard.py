@@ -527,7 +527,8 @@ def picture(root, tables, background, logjob, width, plain):
     out.append("")
 
     # The game's pipelines.
-    running = any(describe_process(cmd)[0] == "americas" for _, _, cmd in procs)
+    # A game run, not the prebuild (the same program with --compile).
+    running = any(name == "americas" and "--compile" not in args for name, args in (describe_process(cmd) for _, _, cmd in procs))
     g = game_state(os.path.join(root, "logs"), running)
     out.append(f"{BOLD} IN THE GAME{RESET}  {GREY}{g['name'] if g else 'no game run yet'}{RESET}")
     if g:

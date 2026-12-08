@@ -2633,13 +2633,8 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
       std::lock_guard g(lock);
       k = seen[t]++;
     }
-    if (k >= 2) return;
     const LiftedRoot* lifted = pso ? pipeline_root(pso) : nullptr;
     const RootSignatureDesc& rs = lifted ? lifted->desc : title_rs;
-    logf("native: describing %s %d of %s: (%llu x %llu, from %llu, instance %llu)%s", compute ? "dispatch" : "draw", k, d.substr(0, 300).c_str(),
-         static_cast<unsigned long long>(c.a[0] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[1] & 0xFFFFFFFF),
-         static_cast<unsigned long long>(c.a[2] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[3] & 0xFFFFFFFF),
-         lifted ? "" : " (the title's root signature: no lifted one)");
     std::string constants;  // (the root constants: a program's offsets into its tables' buffers)
     const std::vector<uint32_t>* held = compute ? h.compute_constants : h.constants;
     for (size_t p = 0; p < HostList::kParams; ++p) {
@@ -2647,9 +2642,22 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
       constants += " p" + std::to_string(p) + ":";
       for (const uint32_t v : held[p]) constants += " 0x" + hex(v);
     }
-    if (!constants.empty()) logf("native: %s %d of %s: root constants%s", compute ? "dispatch" : "draw", k, t.c_str(), constants.c_str());
-    native_describe_tables(rs, compute ? h.compute_args : h.args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()),
-                           t + "-" + std::to_string(k));
+    const uint64_t* args = compute ? h.compute_args : h.args;
+    const size_t count = std::min<size_t>(HostList::kParams, title_rs.parameters.size());
+    std::vector<DescribedView> views;
+    if (k < 2) {
+      logf("native: describing %s %d of %s: (%llu x %llu, from %llu, instance %llu)%s", compute ? "dispatch" : "draw", k, d.substr(0, 300).c_str(),
+           static_cast<unsigned long long>(c.a[0] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[1] & 0xFFFFFFFF),
+           static_cast<unsigned long long>(c.a[2] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[3] & 0xFFFFFFFF),
+           lifted ? "" : " (the title's root signature: no lifted one)");
+      if (!constants.empty()) logf("native: %s %d of %s: root constants%s", compute ? "dispatch" : "draw", k, t.c_str(), constants.c_str());
+      native_describe_tables(rs, args, count, t + "-" + std::to_string(k), &views);
+    } else {
+      native_describe_tables(rs, args, count, std::string(), &views, false);  // the views only, nothing written
+    }
+    // Every instance: what the GPU reads where it runs, copied before it (written at a device
+    // loss: the draw a hang stopped in is a later instance than the two described).
+    native_snapshot_views(h.list.Get(), t, k, views, constants);
     return;
   }
 }

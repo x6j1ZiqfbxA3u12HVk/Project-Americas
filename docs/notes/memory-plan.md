@@ -152,6 +152,14 @@ committed pool's, lazy without a tile, unmapped).
   `host_depth_covering` walks the depth textures only and is not called once its log is full, and
   the title's buffer views have a lock of their own (`Native::buffers_lock`), so making a view
   no longer waits for a scan.
+- **The PC reset at 17:23 (2026-12-08), during `prebuild -What lifted-used`:** no crash dump and
+  nothing in the System log (Kernel-Power 41 only). Today's nine GPU timeouts (LiveKernelEvent
+  141, `WATCHDOG-*.dmp` 12:25-16:14) are runs 16-25's device losses, to the second. When the
+  prebuild was started again, the worker's `check.py --stage ps` ran `am-shaders lift @names.txt`
+  (build `lift-child`) at 28.5 GB private in one process; with the prebuild beside it the machine
+  reached 40.2 of 45 GB committed (24 GB RAM, 1.3 GB free). Most likely the same at 17:23. The
+  worker is to size the lift's parallel work by the free memory Windows reports and fix what holds
+  it. The dashboard also took the prebuild (`americas --compile`) for a game run: it no longer does.
 
 ## The steps, in order
 

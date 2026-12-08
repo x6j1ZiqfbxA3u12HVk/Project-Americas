@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <execution>
 #include <filesystem>
 #include <fstream>
@@ -1056,25 +1057,46 @@ void dump_title(const std::filesystem::path& file, uint64_t at, uint64_t size) {
 
 }  // namespace
 
-void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args, const std::string& tag) {
+void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args, const std::string& tag,
+                            std::vector<DescribedView>* views, bool heaps) {
   Native& n = native();
   std::lock_guard g(n.lock);
   TitleProcess* p = process();
+  // No tag: only `views` (a GPU snapshot's), nothing written.
+  const bool files = !tag.empty();
   const std::filesystem::path dir = (p ? p->logs_dir() : std::filesystem::path(".")) / "describe" / tag;
   std::error_code e;
-  std::filesystem::create_directories(dir, e);
+  if (files) std::filesystem::create_directories(dir, e);
+  const auto dump = [&](const std::string& name, uint64_t at, uint64_t size) {
+    if (files) dump_title(dir / name, at, size);
+  };
   std::string index;
+  // Where the host reads [address, address + bytes) from: a window over title memory, the pool's,
+  // the mirror of the title's GPU addresses or a lazy-pool copy (lifted programs read only views).
+  const auto host_of = [](uint64_t address, uint64_t bytes, bool root) -> std::string {
+    ID3D12Resource* r = nullptr;
+    uint64_t offset = 0;
+    const bool found = root ? host_root_buffer_at(address, &r, &offset) : host_buffer_at(address, bytes, &r, &offset);
+    if (!found || !r) return "; host: none (a null view)";
+    std::string owner = host_memory_fault_owner(r->GetGPUVirtualAddress() + offset);
+    while (!owner.empty() && (owner.back() == ' ' || owner.back() == ';')) owner.pop_back();
+    return "; host: " + (owner.empty() ? "0x" + hex(r->GetGPUVirtualAddress() + offset) : owner);
+  };
   const size_t params = std::min(rs.parameters.size(), count_args);
   for (size_t k = 0; k < params; ++k) {
     const RootParameter& rp = rs.parameters[k];
     char line[512];
     if (rp.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-      std::snprintf(line, sizeof line, "p%zu type %u register %u space %u: 0x%llx\n", k, rp.type, rp.shader_register, rp.space,
+      std::snprintf(line, sizeof line, "p%zu type %u register %u space %u: 0x%llx", k, rp.type, rp.shader_register, rp.space,
                     static_cast<unsigned long long>(args[k]));
       index += line;
+      const bool view = args[k] && rp.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+      const std::string host = view ? host_of(args[k], 1, true) : std::string();
+      index += host + "\n";
+      if (view && views) views->push_back({"p" + std::to_string(k) + "-root", args[k], 65536, true, host});
       // A root view's first 64 KiB as the title's CPU sees them (it has no size; a constant
       // buffer's most).
-      if (args[k] && rp.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) dump_title(dir / ("p" + std::to_string(k) + "-root.bin"), args[k], 65536);
+      if (view) dump("p" + std::to_string(k) + "-root.bin", args[k], 65536);
       continue;
     }
     auto it = n.heaps.upper_bound(args[k]);
@@ -1111,13 +1133,16 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
           bytes = uint64_t{w[2]} * std::max(stride, 1u);
           what = "title V# 0x" + hex(address) + " +" + std::to_string(bytes) + " stride " + std::to_string(stride) + " (" + what + ")";
         }
-        std::snprintf(line, sizeof line, "  %s%u space %u: slot %u, made as %d: %s\n", range_name(r.type), r.base_register + j, r.space, slot,
+        std::snprintf(line, sizeof line, "  %s%u space %u: slot %u, made as %d: %s", range_name(r.type), r.base_register + j, r.space, slot,
                       static_cast<int>(made) - 1, what.c_str());
         index += line;
+        const std::string host = address && bytes ? host_of(address, bytes, false) : std::string();
+        index += host + "\n";
         if (address && bytes) {
           char name[96];
-          std::snprintf(name, sizeof name, "p%zu-%s%u-space%u.bin", k, range_name(r.type), r.base_register + j, r.space);
-          dump_title(dir / name, address, bytes);
+          std::snprintf(name, sizeof name, "p%zu-%s%u-space%u", k, range_name(r.type), r.base_register + j, r.space);
+          dump(std::string(name) + ".bin", address, bytes);
+          if (views) views->push_back({name, address, bytes, false, host});
         }
       }
       if (r.count == UINT32_MAX) break;
@@ -1125,7 +1150,9 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
     }
   }
   // The heaps: the title's bytes and how each host slot was made (its range type + 1; 0 not made).
+  if (!files) return;
   for (const auto& [address, heap] : n.heaps) {
+    if (!heaps) break;
     const std::string name = hex(address);
     dump_title(dir / ("heap-" + name + ".bin"), address, uint64_t{heap->count} * heap->size);
     if (heap->slots) {
@@ -1135,7 +1162,162 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
     }
   }
   write_file(dir / "tables.txt", index.data(), index.size());
-  logf("native: described %s's tables and heaps in %s", tag.c_str(), narrow(dir.wstring()).c_str());
+  logf("native: described %s's tables%s in %s", tag.c_str(), heaps ? " and heaps" : "", narrow(dir.wstring()).c_str());
+}
+
+namespace {
+
+// A GPU snapshot (native_snapshot_views): the bytes each view held where the draw ran, copied into
+// a readback buffer that stays mapped, so they can be read after a loss too.
+struct Snapshot {
+  uint64_t seq = 0;
+  std::string text, constants;
+  int instance = 0;
+  std::vector<DescribedView> views;
+  std::vector<uint64_t> at, copied;  // each view's offset in the buffer and the bytes copied (0: none)
+  Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+  uint8_t* p = nullptr;
+  uint64_t bytes = 0;
+  // Whether the GPU reached the copies: the buffer starts as 0xEE bytes, and a copy's first 16
+  // bytes all 0xEE is taken for not reached.
+  bool reached() const {
+    for (size_t i = 0; i < views.size(); ++i) {
+      if (!copied[i]) continue;
+      const uint8_t* q = p + at[i];
+      for (uint64_t b = 0; b < std::min<uint64_t>(copied[i], 16); ++b) {
+        if (q[b] != 0xEE) return true;
+      }
+    }
+    return false;
+  }
+};
+
+struct Snapshots {
+  std::mutex lock;
+  std::deque<std::shared_ptr<Snapshot>> ring;
+  uint64_t next = 0;
+};
+Snapshots& snapshots() {
+  static Snapshots* const s = new Snapshots;
+  return *s;
+}
+// Newest kept: the title records at most a few frames ahead of the GPU (a hung draw's snapshot
+// is then still among them); older ones go once the lists that may use them are done.
+constexpr size_t kSnapshotsKept = 64;
+// Each view's first 64 KiB only (a diagnosis copy, kept small while RAM is short at the world):
+// enough for the small tables a draw indexes; larger views are cut, and the cut is written down.
+constexpr uint64_t kSnapshotViewBytes = uint64_t{64} << 10;
+
+void write_snapshot(const Snapshot& s, const char* why) {
+  TitleProcess* p = process();
+  const std::filesystem::path dir =
+      (p ? p->logs_dir() : std::filesystem::path(".")) / "describe" / (s.text + "-gpu-" + std::to_string(s.seq) + "-" + why);
+  std::error_code e;
+  std::filesystem::create_directories(dir, e);
+  std::string index = "snapshot " + std::to_string(s.seq) + " of " + s.text + ", instance " + std::to_string(s.instance) + ", " +
+                      (s.reached() ? "the GPU reached its copies" : "the GPU did not reach its copies") + "\n";
+  if (!s.constants.empty()) index += "root constants:" + s.constants + "\n";
+  for (size_t i = 0; i < s.views.size(); ++i) {
+    const DescribedView& v = s.views[i];
+    index += v.name + ": title 0x" + hex(v.address) + " +" + std::to_string(v.bytes) + (v.root ? " (root view)" : "") + v.host + "; copied " +
+             std::to_string(s.copied[i]) + (s.copied[i] && s.copied[i] < v.bytes ? " (cut)" : "") + "\n";
+    if (s.copied[i]) write_file(dir / ("gpu-" + v.name + ".bin"), s.p + s.at[i], static_cast<size_t>(s.copied[i]));
+    dump_title(dir / ("cpu-now-" + v.name + ".bin"), v.address, std::min(v.bytes, kSnapshotViewBytes));
+  }
+  write_file(dir / "views.txt", index.data(), index.size());
+  logf("native: GPU snapshot %llu of %s (instance %d) written to %s", static_cast<unsigned long long>(s.seq), s.text.c_str(), s.instance,
+       narrow(dir.wstring()).c_str());
+}
+
+// At a loss: the newest snapshot the GPU reached (a hung draw's copies run before it) and the two
+// before it, and the newest of all if the GPU did not reach it.
+void snapshots_at_loss() {
+  Snapshots& ss = snapshots();
+  std::unique_lock g(ss.lock, std::try_to_lock);
+  if (!g.owns_lock() || ss.ring.empty()) return;
+  size_t newest_reached = SIZE_MAX, unreached_after = 0;
+  for (size_t i = ss.ring.size(); i-- > 0;) {
+    if (ss.ring[i]->reached()) {
+      newest_reached = i;
+      break;
+    }
+    ++unreached_after;
+  }
+  logf("native: GPU snapshots at the loss: %zu kept, the newest the GPU reached is %s, %zu after it not reached", ss.ring.size(),
+       newest_reached == SIZE_MAX ? "none" : std::to_string(ss.ring[newest_reached]->seq).c_str(), unreached_after);
+  if (newest_reached != SIZE_MAX) {
+    for (size_t k = 0; k < 3 && k <= newest_reached; ++k) write_snapshot(*ss.ring[newest_reached - k], k ? "before-loss" : "at-loss");
+  }
+  if (unreached_after) write_snapshot(*ss.ring.back(), "not-reached");
+}
+
+}  // namespace
+
+void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& text, int instance, const std::vector<DescribedView>& views,
+                           const std::string& constants) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (!list || !gpu || views.empty()) return;
+  auto s = std::make_shared<Snapshot>();
+  s->text = text;
+  s->instance = instance;
+  s->constants = constants;
+  s->views = views;
+  // Where each view is read from, and how much of it is copied.
+  std::vector<std::pair<ID3D12Resource*, uint64_t>> from(views.size(), {nullptr, 0});
+  for (size_t i = 0; i < views.size(); ++i) {
+    const DescribedView& v = views[i];
+    ID3D12Resource* r = nullptr;
+    uint64_t offset = 0;
+    const bool found = v.root ? host_root_buffer_at(v.address, &r, &offset) : host_buffer_at(v.address, v.bytes, &r, &offset);
+    uint64_t n = 0;
+    if (found && r) {
+      const uint64_t width = r->GetDesc().Width;
+      n = offset < width ? std::min({v.bytes, width - offset, kSnapshotViewBytes}) : 0;
+    }
+    from[i] = {r, offset};
+    s->at.push_back(s->bytes);
+    s->copied.push_back(n);
+    s->bytes += (n + 255) & ~uint64_t{255};
+  }
+  if (!s->bytes) return;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC b{};
+  b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  b.Width = s->bytes;
+  b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+  b.SampleDesc.Count = 1;
+  b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                  IID_PPV_ARGS(&s->readback))) ||
+      FAILED(s->readback->Map(0, nullptr, reinterpret_cast<void**>(&s->p)))) {
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) logf("native: no readback buffer of %s for a GPU snapshot", format_bytes(s->bytes).c_str());
+    return;
+  }
+  s->readback->SetName(L"describe snapshot");
+  std::memset(s->p, 0xEE, static_cast<size_t>(s->bytes));
+  // What earlier work wrote is seen (the copies read as the draw will).
+  D3D12_RESOURCE_BARRIER uav{};
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  list->ResourceBarrier(1, &uav);
+  for (size_t i = 0; i < views.size(); ++i) {
+    if (s->copied[i]) list->CopyBufferRegion(s->readback.Get(), s->at[i], from[i].first, from[i].second, s->copied[i]);
+  }
+  list->ResourceBarrier(1, &uav);
+  Snapshots& ss = snapshots();
+  std::shared_ptr<Snapshot> old;
+  {
+    std::lock_guard g(ss.lock);
+    s->seq = ss.next++;
+    if (s->seq == 0) present::set_loss_reporter(&snapshots_at_loss);
+    ss.ring.push_back(s);
+    if (ss.ring.size() > kSnapshotsKept) {
+      old = std::move(ss.ring.front());
+      ss.ring.pop_front();
+    }
+  }
+  if (old) bindings_release_after_lists(std::move(old));  // a list may still copy into it
 }
 
 void native_make_written() {

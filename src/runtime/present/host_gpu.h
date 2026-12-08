@@ -146,7 +146,8 @@ using UnfinishedNamer = std::string (*)(uint64_t completed, uint64_t last);
 void set_unfinished_namer(UnfinishedNamer namer);
 // The time of day as hh:mm:ss.mmm (log lines that must line up with Windows' own records).
 std::string wall_clock();
-// More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces).
+// More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces): each
+// reporter set is called, in the order set (up to 8).
 using LossReporter = void (*)();
 void set_loss_reporter(LossReporter reporter);
 // The indirect trace's calls DRED's markers named near where the GPU stopped ("trace N").

@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "runtime/d3d12x/root_signature.h"
 
@@ -79,9 +80,23 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
 void native_make_written();
 
 // Diagnosis (AMERICAS_DESCRIBE_DRAWS, list.cpp): what a draw's or dispatch's tables hold, slot by
-// slot, into <logs>\describe\<tag>\tables.txt, with the title bytes of each buffer they view and
-// of every title heap (and how each host slot was made), for reading offline.
-void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count, const std::string& tag);
+// slot, into <logs>\describe\<tag>\tables.txt, with the title bytes of each buffer they view, the
+// host memory each is read from, and (`heaps`) every title heap's bytes and how each host slot was
+// made, for reading offline. `views` gets the buffers viewed (root views: their first 64 KiB), for
+// a GPU-side copy of what the draw reads (list.cpp).
+struct DescribedView {
+  std::string name;  // the file name its bytes go under, as "p0-t50-space0"
+  uint64_t address = 0, bytes = 0;
+  bool root = false;  // a root view (its size is not known)
+  std::string host;   // the host memory it is read from ("; host: ...")
+};
+void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count, const std::string& tag,
+                            std::vector<DescribedView>* views = nullptr, bool heaps = true);
+// A GPU snapshot of `views` where the draw recorded next runs: the copies are recorded into
+// `list` before it, into a readback buffer kept mapped; at a device loss the newest snapshots the
+// GPU reached (a hung draw's among them) are written to <logs>\describe\<text>-gpu-<n>-at-loss.
+void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& text, int instance, const std::vector<DescribedView>& views,
+                           const std::string& constants);
 
 // Lifted mode's stages: every stage, or those AMERICAS_LIFTED_STAGES lists ("cs,ps": a frame-lab
 // switch that keeps the other stages translated, to compare pictures; never for game runs).
