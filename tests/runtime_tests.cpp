@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime/constant_ring.h"
 #include "runtime/gdk/runtime.h"
 #include "runtime/gdk/task_queue.h"
 #include "runtime/files/console_paths.h"
@@ -374,4 +375,30 @@ TEST_CASE(game_save_round_trip) {
   CHECK(enumerate(object, provider, &containers, count) == S_OK && containers == 0);
   close_provider(object, provider);
   std::filesystem::remove_all(root, ec);
+}
+
+// The constant ring's entries (constant_ring.h): a fake entry of the title's shape, whose alloc
+// gives back the alignment it was asked for, answers 256 for 16 once patched and keeps 512.
+TEST_CASE(constant_ring_alignment_raised) {
+  auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+  CHECK(code != nullptr);
+  if (!code) return;
+  // push rsi ; sub rsp, 20h ; call +0x20 ; mov rcx, rax ; mov rsi, rax ; call +0x40 ; mov rax, rsi ;
+  // add rsp, 20h ; pop rsi ; ret
+  const uint8_t entry[30] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x16, 0, 0, 0, 0x48, 0x89, 0xC1, 0x48, 0x89,
+                             0xC6, 0xE8, 0x2B, 0, 0, 0, 0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3};
+  std::memcpy(code, entry, sizeof entry);
+  const uint8_t alloc[] = {0x44, 0x89, 0xC0, 0xC3};  // mov eax, r8d ; ret
+  std::memcpy(code + 0x20, alloc, sizeof alloc);
+  code[0x40] = 0xC3;  // the count: ret
+  FlushInstructionCache(GetCurrentProcess(), code, 4096);
+  using Entry = uint64_t (*)(void* context, uint32_t bytes, uint32_t align);
+  const Entry call = reinterpret_cast<Entry>(code);
+  CHECK(call(nullptr, 96, 16) == 16);
+  uint8_t* const entries[1] = {code};
+  CHECK(am::rt::raise_ring_alignment(entries, 1));
+  CHECK(call(nullptr, 96, 16) == 256);
+  CHECK(call(nullptr, 96, 512) == 512);
+  CHECK(!am::rt::raise_ring_alignment(entries, 1));  // patched already: no longer the title's shape
+  VirtualFree(code, 0, MEM_RELEASE);
 }

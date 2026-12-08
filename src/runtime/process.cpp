@@ -19,6 +19,7 @@
 #include "core/json.h"
 #include "core/text.h"
 #include "runtime/console.h"
+#include "runtime/constant_ring.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/gdk/runtime.h"
@@ -622,6 +623,7 @@ bool TitleProcess::prepare(MappedImage& m, bool is_executable, std::string& erro
     install_page_release_clamp(m.base);
     install_watchdog_patience(m.base, m.size);
     install_title_settings(m.base, m.size);  // ray tracing off, half render size (title_settings.h)
+    install_constant_alignment(m.base, m.size);  // constant buffers on 256 bytes (constant_ring.h)
   }
   return true;
 }

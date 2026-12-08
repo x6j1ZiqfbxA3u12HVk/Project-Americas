@@ -81,6 +81,19 @@ What the SDK says (gdkx-docs, D3D12.X descriptor pages) and what the furthest re
   shader dashboard's Compiled column).
 - The title's settings (title_settings.cpp): ray tracing off and the render at half size, at
   the entry of `frame_settings_mgr_apply`.
+- **The constant ring on 256 bytes** (constant_ring.cpp, on by default in lifted mode,
+  `AMERICAS_TITLE_CBV_ALIGN=0` off). The title's per-draw constant buffers come out of one ring on
+  16 bytes; a D3D12 CBV off 256 bytes removes the device (DXGI_ERROR_INVALID_CALL, with or without
+  the debug layer), so they were made null: ~83% of table CBVs in run 5, whose every picture was
+  black (mean 0.0). The ring's two allocation entries (+0x4d9f3e0, +0x4e32420; the six places
+  that make per-draw CBVs all call them) now go to a copy of ours that raises the asked alignment
+  to 256 (found by ref\reterrydavis--revictory, crates\victory-loader\src\constant_ring.rs). Run 6
+  (2026-12-08 09:29): the loading screen draws correctly; by frame 1320, 11,629 CBVs made and 3
+  misaligned (run 5: 70 made, 492 misaligned by frame 181); no device loss in 10 min (run 5 hung).
+  Still null once the world loads (frame 1481): 4,407 CBVs off 256 bytes from another allocator
+  (persistent addresses such as 0x33d9da80 +208), 1,062 structured views off their stride (non-
+  power-of-two strides: 48, 304, 1580), and slots whose words are no descriptor (constant data in
+  CBV and SRV ranges, likely unread tails of table ranges).
 
 Installed (2026-12-08, `cache\shaders\lift-install\<stage>`): CS 2,610 of 2,682 (64 ray-tracing
 programs, 8 refused), VS 2,191 of 2,191, PS 12,054 of 12,056, MS 8,765, ES 195, GS 195.
