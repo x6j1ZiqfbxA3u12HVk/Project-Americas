@@ -44,6 +44,7 @@
 #include "runtime/d3d12x/root_signature.h"
 #include "shader/console_program.h"
 #include "shader/container.h"
+#include "shader/lift.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/d3d12x/pipeline_cache.h"
 #include "runtime/log.h"
@@ -1534,11 +1535,14 @@ int dxil_kind(const std::vector<uint8_t>& dxil) {
 }
 
 // A stage's outputs (OSG1) or inputs (ISG1), from its DXIL's signature: semantic names, indices,
-// system values and registers, in order; empty when it cannot be read. Translated programs
-// declare every one as a float4.
+// system values, registers, component types (D3D's: 1 uint, 2 int, 3 float, 4 to 6 their 16-bit
+// forms), minimum precisions and the components each takes, in order, a register row each; empty
+// when it cannot be read. Translated programs declare every one as a float4; lifted programs
+// declare them as the game's source did (narrower, packed two to a register, integers, halves).
 struct SignatureElement {
   std::string name;
-  uint32_t index = 0, system_value = 0, reg = 0;
+  uint32_t index = 0, system_value = 0, reg = 0, type = 3, min_precision = 0;
+  uint8_t mask = 0xF;
 };
 std::vector<SignatureElement> signature(const std::vector<uint8_t>& dxil, const char* tag) {
   std::vector<SignatureElement> out;
@@ -1562,7 +1566,10 @@ std::vector<SignatureElement> signature(const std::vector<uint8_t>& dxil, const 
     e.name.assign(reinterpret_cast<const char*>(d.data() + name_at), strnlen(reinterpret_cast<const char*>(d.data() + name_at), d.size() - name_at));
     e.index = u32(at + 8);
     e.system_value = u32(at + 12);
+    e.type = u32(at + 16);
     e.reg = u32(at + 20);
+    e.mask = d[at + 24];
+    e.min_precision = u32(at + 28);
     out.push_back(std::move(e));
   }
   return out;
@@ -1577,20 +1584,283 @@ bool mesh_outputs_packed(const std::vector<uint8_t>& ms) {
   return 1 + outputs > shader::kMeshFloat4Rows;
 }
 
-// Whether the pixel stage's inputs sit in the registers the vertex stage writes them to. The
-// translator packs each stage's own signature in order, so a pixel program that reads fewer
-// of the vertex program's outputs (a gap) has the later ones in other registers, and the host
-// refuses to link the two.
+// Whether the pixel stage's inputs sit in the registers (and components) the vertex stage writes
+// them to. The translator packs each stage's own signature in order, so a pixel program that
+// reads fewer of the vertex program's outputs (a gap) has the later ones in other registers, and
+// the host refuses to link the two. Semantic names compare as D3D12 compares them, in any case.
+bool same_name(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; }
 bool same_element(const SignatureElement& o, const SignatureElement& in) {
-  return o.system_value == in.system_value && (in.system_value == 1 || (o.name == in.name && o.index == in.index));
+  return o.system_value == in.system_value && (in.system_value == 1 || (same_name(o.name, in.name) && o.index == in.index));
 }
 bool stages_link(const std::vector<SignatureElement>& outputs, const std::vector<SignatureElement>& inputs) {
   for (const SignatureElement& in : inputs) {
     if (in.system_value > 1) continue;  // made by the rasterizer (front face, sample index, ...)
     const auto it = std::find_if(outputs.begin(), outputs.end(), [&](const SignatureElement& o) { return same_element(o, in); });
-    if (it == outputs.end() || it->reg != in.reg) return false;
+    if (it == outputs.end() || it->reg != in.reg || (in.mask & ~it->mask) != 0) return false;
   }
   return true;
+}
+
+// A stage's signature elements as HLSL declares them, for the geometry shader between two stages
+// to take and give exactly what they do: from the container's PSV0 (each element's rows, columns
+// and interpolation, as the stage's own compile declared it) with its component type and minimum
+// precision from the signature part (its rows). DXC packs a geometry shader's elements declared
+// so in the registers and components the stage has them (min16float without 16-bit types is
+// what the lifted programs' halves are: component type 6, minimum precision 1). Empty when PSV0
+// holds no signature (then the caller declares float4s, the translated programs' form).
+struct HlslField {
+  std::string scalar, modifier, semantic;  // "min16float", "nointerpolation ", "TEXCOORD3"
+  uint32_t rows = 1, cols = 4, kind = 0;   // kind: PSV0's semantic kind (0 a parameter, 3 the position)
+  bool native16 = false;                   // a 16-bit type of its own (needs -enable-16bit-types)
+  std::string type() const { return scalar + (cols > 1 ? std::to_string(cols) : ""); }
+};
+std::vector<HlslField> hlsl_fields(const std::vector<uint8_t>& dxil, bool outputs) {
+  std::vector<HlslField> out;
+  std::string error;
+  const auto c = shader::parse_container(dxil, error);
+  const shader::Part* psv0 = c ? c->find("PSV0") : nullptr;
+  shader::LiftInfo info;
+  if (!psv0 || !shader::read_psv0_signatures(psv0->data, info, error)) return out;
+  const std::vector<SignatureElement> rows = signature(dxil, outputs ? "OSG1" : "ISG1");
+  for (const shader::dxil::SigElement& e : outputs ? info.outputs : info.inputs) {
+    if (e.row < 0) continue;  // no register: the stage neither writes nor reads it
+    const auto row = std::find_if(rows.begin(), rows.end(), [&](const SignatureElement& r) {
+      return r.index == e.index && (same_name(r.name, e.name) || (e.kind == 3 && r.system_value == 1));
+    });
+    if (row == rows.end()) return {};
+    HlslField f;
+    static const char* const kMinimum[] = {nullptr, "min16float", "min10float", nullptr, "min16int", "min16uint"};
+    static const char* const kType[] = {nullptr, "uint", "int", "float", "uint16_t", "int16_t", "float16_t", "uint64_t", "int64_t", "double"};
+    if (row->min_precision && row->min_precision < 6 && kMinimum[row->min_precision]) {
+      f.scalar = kMinimum[row->min_precision];
+    } else if (row->type >= 1 && row->type <= 9) {
+      f.scalar = kType[row->type];
+      f.native16 = row->type >= 4 && row->type <= 6;
+    } else {
+      return {};
+    }
+    static const char* const kInterpolation[] = {"", "nointerpolation ", "", "centroid ", "noperspective ", "noperspective centroid ", "sample ", "noperspective sample "};
+    f.modifier = e.interp < 8 ? kInterpolation[e.interp] : "";
+    f.rows = std::max<uint32_t>(e.rows, 1);
+    f.cols = std::clamp<uint32_t>(e.cols, 1, 4);
+    f.kind = e.kind;
+    f.semantic = e.kind && e.index == 0 ? e.name : e.name + std::to_string(e.index);
+    out.push_back(std::move(f));
+  }
+  return out;
+}
+
+// Whether `inputs` read only what `outputs` write, register for register (D3D12's linkage rule
+// between stages); `what` says the first that does not.
+bool signatures_link(const std::vector<SignatureElement>& outputs, const std::vector<SignatureElement>& inputs, std::string& what) {
+  for (const SignatureElement& in : inputs) {
+    if (in.system_value > 1 && in.system_value != 2 && in.system_value != 3) continue;  // made by the rasterizer
+    const auto it = std::find_if(outputs.begin(), outputs.end(), [&](const SignatureElement& o) { return same_element(o, in); });
+    if (it == outputs.end() || it->reg != in.reg || (in.mask & ~it->mask) != 0) {
+      char text[160];
+      std::snprintf(text, sizeof text, "%s%u reads r%u mask %x, written %s r%u mask %x", in.name.c_str(), in.index, in.reg, in.mask,
+                    it == outputs.end() ? "nowhere:" : "at", it == outputs.end() ? 0u : it->reg, it == outputs.end() ? 0u : it->mask);
+      what = text;
+      return false;
+    }
+  }
+  return true;
+}
+
+// An expression of `from` (a field declared as `s`) as a field declared as `d`: widened to four
+// components, its scalars changed (the bits between 32-bit scalars, as the hardware passes a
+// parameter on; the value otherwise), then narrowed.
+std::string converted(const std::string& from, const HlslField& s, const HlslField& d) {
+  if (s.scalar == d.scalar && s.cols == d.cols) return from;
+  static const char* const kPad[] = {"", ", 0, 0, 0", ", 0, 0", ", 0", ""};
+  std::string wide = s.cols >= 4 ? from : s.scalar + "4(" + from + kPad[s.cols] + ")";
+  const auto bits32 = [](const std::string& t) { return t == "float" || t == "int" || t == "uint"; };
+  if (s.scalar != d.scalar) wide = bits32(s.scalar) && bits32(d.scalar) ? "as" + d.scalar + "(" + wide + ")" : "(" + d.scalar + "4)(" + wide + ")";
+  static const char* const kSwizzle[] = {"", ".x", ".xy", ".xyz", ""};
+  return d.cols >= 4 ? wide : "(" + wide + ")" + kSwizzle[d.cols];
+}
+
+// The geometry shader as DXIL of our own (shader::dxil) rather than compiled from HLSL: its input
+// signature is the vertex program's outputs element for element (PSV0's names, rows, columns,
+// places, component types, interpolation), so it takes exactly what the vertex program writes,
+// where it writes it; its outputs are the same elements (a rect list), or the pixel program's
+// inputs where the pixel program reads them (stages that do not link: relink), each made of the
+// vertex output it pairs with by position. No HLSL declaration packs a signature so for every
+// lifted program: their halves are minimum precision (min16float, which D3D12 must see on both
+// sides) packed as native halves (a 32-bit float never shares a register with one), and DXC's
+// minimum-precision packing puts a float next to a half3. Empty with `error` when it cannot be
+// made (no PSV0 signature: the translated programs' old containers).
+std::vector<uint8_t> geometry_dxil(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps, bool rect_list, bool relink,
+                                   std::string& error) {
+  namespace dx = shader::dxil;
+  const auto elements = [](const std::vector<uint8_t>& dxil, bool outputs, std::vector<dx::SigElement>& out) {
+    std::string why;
+    const auto c = shader::parse_container(dxil, why);
+    const shader::Part* part = c ? c->find("PSV0") : nullptr;
+    shader::LiftInfo info;
+    if (!part || !shader::read_psv0_signatures(part->data, info, why)) return false;
+    for (const dx::SigElement& e : outputs ? info.outputs : info.inputs) {
+      if (e.row >= 0) out.push_back(e);  // (no register: not written or read)
+    }
+    return !out.empty();
+  };
+  std::vector<dx::SigElement> vout, pin;
+  if (!elements(vs, true, vout)) {
+    error = "the vertex program's PSV0 lists no outputs";
+    return {};
+  }
+  if (relink && !elements(ps, false, pin)) {
+    error = "the pixel program's PSV0 lists no inputs";
+    return {};
+  }
+  dx::Module m;
+  // DXIL's component types: 9 f32, 8 f16, 5 u32, 4 i32, 3 u16, 2 i16.
+  const auto type_for = [&](uint8_t comp) {
+    return comp == 9 ? m.f32() : comp == 8 ? m.f16() : comp == 5 || comp == 4 ? m.i32() : comp == 3 || comp == 2 ? m.i16() : dx::kNone;
+  };
+  size_t position = SIZE_MAX;
+  for (size_t k = 0; k < vout.size(); ++k) {
+    if (type_for(vout[k].comp) == dx::kNone) {
+      error = "a vertex output of component type " + std::to_string(vout[k].comp);
+      return {};
+    }
+    if (vout[k].kind == 3 && vout[k].comp == 9 && vout[k].cols == 4 && position == SIZE_MAX) position = k;
+  }
+  if (position == SIZE_MAX) {
+    error = "no position among the vertex outputs";
+    return {};
+  }
+  // The outputs, and the vertex output each is made of (-1: zeros).
+  std::vector<dx::SigElement> outs;
+  std::vector<int> from;
+  if (!relink) {
+    outs = vout;
+    for (size_t k = 0; k < vout.size(); ++k) from.push_back(static_cast<int>(k));
+  } else {
+    std::vector<int> parameters;  // the vertex outputs that are not the position, in order
+    for (size_t k = 0; k < vout.size(); ++k) {
+      if (vout[k].kind != 3) parameters.push_back(static_cast<int>(k));
+    }
+    size_t next = 0;
+    int32_t free_row = 0;
+    bool has_position = false;
+    for (const dx::SigElement& e : pin) {
+      free_row = std::max<int32_t>(free_row, e.row + e.rows);
+      if (e.kind != 0 && e.kind != 3) continue;  // made by the rasterizer (front face, sample index, ...)
+      if (type_for(e.comp) == dx::kNone) {
+        error = "a pixel input of component type " + std::to_string(e.comp);
+        return {};
+      }
+      outs.push_back(e);
+      if (e.kind == 3) {
+        from.push_back(static_cast<int>(position));
+        has_position = true;
+      } else {
+        from.push_back(next < parameters.size() ? parameters[next++] : -1);
+      }
+    }
+    if (!has_position) {  // the rasterizer needs it: after the pixel program's rows
+      dx::SigElement p = vout[position];
+      p.row = free_row;
+      p.col = 0;
+      outs.push_back(p);
+      from.push_back(static_cast<int>(position));
+    }
+  }
+  m.set_geometry(3, rect_list ? 4 : 3, 5);  // triangles in, a triangle strip out
+  for (const dx::SigElement& e : vout) m.add_input(e);
+  for (const dx::SigElement& e : outs) m.add_output(e);
+  const dx::Type i32 = m.i32(), i8 = m.i8();
+  // Each vertex's every input component: [vertex][element][row][column].
+  using Element = std::vector<std::vector<dx::Value>>;
+  std::vector<std::vector<Element>> in(3, std::vector<Element>(vout.size()));
+  for (uint32_t n = 0; n < 3; ++n) {
+    for (size_t k = 0; k < vout.size(); ++k) {
+      const dx::SigElement& e = vout[k];
+      const dx::Type t = type_for(e.comp);
+      in[n][k].assign(e.rows, std::vector<dx::Value>(e.cols, dx::kNone));
+      for (uint32_t r = 0; r < e.rows; ++r) {
+        for (uint8_t c = 0; c < e.cols; ++c) {
+          in[n][k][r][c] = m.dx_call(4, "loadInput", t, t, {i32, i32, i8, i32}, dx::Attr::ReadNone,
+                                     {m.u32(static_cast<uint32_t>(k)), m.u32(r), m.u8(c), m.u32(n)});
+        }
+      }
+    }
+  }
+  std::vector<std::vector<Element>> emitted;  // the vertices out, in order
+  if (rect_list) {
+    // The corner facing the longest edge on screen is the right angle k; the fourth corner is
+    // a + b - k (squared lengths compared: the same order as the lengths).
+    dx::Value px[3], py[3];
+    for (int n = 0; n < 3; ++n) {
+      const std::vector<dx::Value>& p = in[n][position][0];
+      px[n] = m.bin(dx::Bin::SDiv, p[0], p[3]);  // (fdiv on floats)
+      py[n] = m.bin(dx::Bin::SDiv, p[1], p[3]);
+    }
+    const auto length2 = [&](int i, int j) {
+      const dx::Value x = m.sub(px[i], px[j]), y = m.sub(py[i], py[j]);
+      return m.add(m.mul(x, x), m.mul(y, y));
+    };
+    const dx::Value e0 = length2(1, 2), e1 = length2(2, 0), e2 = length2(0, 1);
+    const dx::Value first = m.and_(m.cmp(dx::Pred::FOge, e0, e1), m.cmp(dx::Pred::FOge, e0, e2));
+    const dx::Value second = m.cmp(dx::Pred::FOge, e1, e2);
+    std::vector<Element> k(vout.size()), a(vout.size()), b(vout.size()), d(vout.size());
+    for (size_t j = 0; j < vout.size(); ++j) {
+      k[j] = a[j] = b[j] = d[j] = in[0][j];
+      for (size_t r = 0; r < in[0][j].size(); ++r) {
+        for (size_t c = 0; c < in[0][j][r].size(); ++c) {
+          const auto pick = [&](int if_first, int if_second, int otherwise) {
+            return m.select(first, in[if_first][j][r][c], m.select(second, in[if_second][j][r][c], in[otherwise][j][r][c]));
+          };
+          k[j][r][c] = pick(0, 1, 2);
+          a[j][r][c] = pick(1, 2, 0);
+          b[j][r][c] = pick(2, 0, 1);
+          d[j][r][c] = m.sub(m.add(a[j][r][c], b[j][r][c]), k[j][r][c]);
+        }
+      }
+    }
+    emitted = {k, a, b, d};
+  } else {
+    emitted = {in[0], in[1], in[2]};
+  }
+  // A component as another type (relink): the bits between 32-bit types, the value to and from
+  // 16 bits.
+  const auto convert = [&](dx::Value x, dx::Type to) {
+    if (m.type_of(x) == to) return x;
+    if (m.type_of(x) == m.f16()) x = m.cast(dx::Cast::FpExt, x, m.f32());
+    else if (m.type_of(x) == m.i16()) x = m.cast(dx::Cast::ZExt, x, i32);
+    const dx::Type wide = to == m.f16() ? m.f32() : to == m.i16() ? i32 : to;
+    if (m.type_of(x) != wide) x = m.bitcast(x, wide);
+    if (to == m.f16()) x = m.cast(dx::Cast::FpTrunc, x, to);
+    else if (to == m.i16()) x = m.cast(dx::Cast::Trunc, x, to);
+    return x;
+  };
+  for (const std::vector<Element>& vertex : emitted) {
+    for (size_t j = 0; j < outs.size(); ++j) {
+      const dx::SigElement& o = outs[j];
+      const dx::Type t = type_for(o.comp);
+      for (uint32_t r = 0; r < o.rows; ++r) {
+        for (uint8_t c = 0; c < o.cols; ++c) {
+          dx::Value x = m.zero(t);
+          if (from[j] >= 0) {
+            const Element& s = vertex[static_cast<size_t>(from[j])];
+            if (r < s.size() && c < s[r].size()) x = convert(s[r][c], t);
+          }
+          m.dx_call(5, "storeOutput", t, m.void_type(), {i32, i32, i8, t}, dx::Attr::None,
+                    {m.u32(static_cast<uint32_t>(j)), m.u32(r), m.u8(c), x});
+        }
+      }
+    }
+    m.emit_stream(0);
+  }
+  m.ret();
+  if (!m.finish(error)) return {};
+  const host::CompileResult r = host::assemble_dxil(dx::write_bitcode(m), true);
+  if (!r.ok) {
+    error = "the validator refused it: " + r.messages.substr(0, 400);
+    return {};
+  }
+  return r.dxil;
 }
 
 // The geometry shader between a vertex and a pixel program, when one is needed: for a rect list,
@@ -1599,6 +1869,12 @@ bool stages_link(const std::vector<SignatureElement>& outputs, const std::vector
 // do not link (stages_link), the vertex outputs again in the pixel program's order, so each
 // lands in the register it is read from. Empty when none is needed, or when it cannot be made
 // (then `failed`).
+//
+// Its elements are declared as the stages declare theirs (hlsl_fields: types, widths, arrays,
+// interpolation, precision), so they land in the same registers and components: a lifted vertex
+// program writes, say, a float3 TEXCOORD0 and a uint2 TEXCOORD2, and a geometry shader taking
+// float4s is refused by D3D12 (its components are not a subset of what the vertex program
+// writes). Before it is used it is checked as D3D12 will check it (signatures_link).
 //
 // The pixel program's inputs are paired with the vertex outputs by position, as the hardware
 // pairs them (pixel input k reads vertex parameter k), not by name: the stages' names need not
@@ -1613,41 +1889,99 @@ std::vector<uint8_t> geometry_shader(const std::vector<uint8_t>& vs, const std::
   if (!rect_list && !relink) return {};
   failed = true;
   if (outputs.empty() || (relink && inputs.empty())) return {};
-  const auto semantic = [](const SignatureElement& e) {
-    return e.system_value == 1 ? std::string("SV_Position") : e.name + std::to_string(e.index);
+  // What D3D12 checks when it makes the pipeline: the geometry shader takes what the vertex
+  // program writes, where it writes it, and gives what the pixel program reads.
+  const auto links = [&](const std::vector<uint8_t>& gs, const char* how) {
+    std::string what;
+    const bool takes = signatures_link(outputs, signature(gs, "ISG1"), what);
+    if (takes && (ps.empty() || signatures_link(signature(gs, "OSG1"), inputs, what))) return true;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: a geometry shader (%s, %s) does not link %s: %s", rect_list ? "rect list" : "linkage", how,
+           takes ? "to the pixel program" : "to the vertex program", what.c_str());
+    }
+    return false;
   };
+  // From the stages' own signatures, as DXIL of our own (geometry_dxil).
+  {
+    std::string error;
+    const std::vector<uint8_t> gs = geometry_dxil(vs, ps, rect_list, relink, error);
+    if (!gs.empty()) {
+      if (!links(gs, "DXIL")) return {};
+      failed = false;
+      return gs;
+    }
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: a geometry shader as DXIL of ours: not made (%s); HLSL next", error.c_str());
+  }
+  // Else from HLSL: the vertex outputs as the vertex program declares them (hlsl_fields), else as
+  // float4s (the translated programs' form).
+  std::vector<HlslField> vf = hlsl_fields(vs, true);
+  if (vf.empty()) {
+    for (const SignatureElement& e : outputs) {
+      HlslField f;
+      f.scalar = "float";
+      f.kind = e.system_value == 1 ? 3u : 0u;
+      f.semantic = e.system_value == 1 ? std::string("SV_Position") : e.name + std::to_string(e.index);
+      vf.push_back(std::move(f));
+    }
+  }
+  bool native16 = false;
+  const auto rows_of = [](const HlslField& f) { return f.rows > 1 ? "[" + std::to_string(f.rows) + "]" : std::string(); };
   std::string decl = "struct V {\n", corner, position;
-  for (size_t k = 0; k < outputs.size(); ++k) {
+  for (size_t k = 0; k < vf.size(); ++k) {
+    const HlslField& f = vf[k];
     const std::string field = "f" + std::to_string(k);
-    decl += "  float4 " + field + " : " + semantic(outputs[k]) + ";\n";
-    corner += "  d." + field + " = a." + field + " + b." + field + " - k." + field + ";\n";
-    if (outputs[k].system_value == 1) position = field;
+    native16 = native16 || f.native16;
+    decl += "  " + f.modifier + f.type() + " " + field + rows_of(f) + " : " + f.semantic + ";\n";
+    for (uint32_t r = 0; r < f.rows; ++r) {
+      const std::string at = field + (f.rows > 1 ? "[" + std::to_string(r) + "]" : "");
+      corner += "  d." + at + " = a." + at + " + b." + at + " - k." + at + ";\n";
+    }
+    if (f.kind == 3 && position.empty()) position = field;
   }
   if (position.empty()) return {};
   decl += "};\n";
   // What the stream carries: the vertex outputs as they are, or the pixel program's inputs.
   std::string out_type = "V", convert;
   if (relink) {
+    std::vector<HlslField> pf = hlsl_fields(ps, false);
+    if (pf.empty()) {
+      for (const SignatureElement& e : inputs) {
+        HlslField f;
+        f.scalar = "float";
+        f.kind = e.system_value == 1 ? 3u : e.system_value > 1 ? 99u : 0u;
+        f.semantic = e.system_value == 1 ? std::string("SV_Position") : e.name + std::to_string(e.index);
+        pf.push_back(std::move(f));
+      }
+    }
     out_type = "P";
     decl += "struct P {\n";
     convert = "P to_p(V v) {\n  P p;\n";
     bool has_position = false;
     std::vector<size_t> parameters;  // the vertex outputs that are not the position, in order
-    for (size_t j = 0; j < outputs.size(); ++j) {
-      if (outputs[j].system_value != 1) parameters.push_back(j);
+    for (size_t j = 0; j < vf.size(); ++j) {
+      if (vf[j].kind != 3) parameters.push_back(j);
     }
     size_t next = 0;
-    for (size_t k = 0; k < inputs.size(); ++k) {
-      const SignatureElement& in = inputs[k];
-      if (in.system_value > 1) continue;
+    for (size_t k = 0; k < pf.size(); ++k) {
+      const HlslField& in = pf[k];
+      if (in.kind != 0 && in.kind != 3) continue;  // made by the rasterizer (front face, sample index, ...)
+      if (in.rows > 1) {
+        logf("gpu: a geometry shader (linkage) for a pixel program with an input array (%s): not made", in.semantic.c_str());
+        return {};
+      }
       const std::string field = "g" + std::to_string(k);
-      decl += "  float4 " + field + " : " + semantic(in) + ";\n";
-      std::string from = "float4(0, 0, 0, 0)";
-      if (in.system_value == 1) {
+      native16 = native16 || in.native16;
+      decl += "  " + in.modifier + in.type() + " " + field + " : " + in.semantic + ";\n";
+      std::string from = "(" + in.type() + ")0";
+      if (in.kind == 3) {
         from = "v." + position;
         has_position = true;
       } else if (next < parameters.size()) {
-        from = "v.f" + std::to_string(parameters[next++]);
+        const HlslField& s = vf[parameters[next]];
+        const std::string at = "v.f" + std::to_string(parameters[next++]) + (s.rows > 1 ? "[0]" : "");
+        from = converted(at, s, in);
       }
       convert += "  p." + field + " = " + from + ";\n";
     }
@@ -1675,11 +2009,13 @@ std::vector<uint8_t> geometry_shader(const std::vector<uint8_t>& vs, const std::
   }
   const std::string hlsl = decl + convert + "[maxvertexcount(" + (rect_list ? "4" : "3") +
                            ")] void main(triangle V v[3], inout TriangleStream<" + out_type + "> s) {\n" + body + "}\n";
-  const host::CompileResult r = host::compile_hlsl(hlsl, "main", "gs_6_0");
+  const host::CompileResult r = native16 ? host::compile_hlsl(hlsl, "main", "gs_6_2", {L"-enable-16bit-types"})
+                                         : host::compile_hlsl(hlsl, "main", "gs_6_0");
   if (!r.ok) {
     logf("gpu: a geometry shader (%s) did not compile: %s", rect_list ? "rect list" : "linkage", r.messages.substr(0, 300).c_str());
     return {};
   }
+  if (!links(r.dxil, "HLSL")) return {};
   failed = false;
   static std::atomic<int> told{0};
   if (relink && told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: a vertex and a pixel program linked through a geometry shader");
@@ -1725,6 +2061,10 @@ struct MeshStream {
 #pragma warning(pop)
 
 }  // namespace
+
+std::vector<uint8_t> stage_geometry_shader(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps, bool rect_list, bool& failed) {
+  return geometry_shader(vs, ps, rect_list, failed);
+}
 
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
                                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result, const void* root_signature,

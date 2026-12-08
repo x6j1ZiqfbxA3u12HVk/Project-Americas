@@ -147,6 +147,10 @@ ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_D
 // lifted_pipeline_root), as make_host_graphics_pipeline.
 ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
                                                    const std::vector<std::string>& markers, const char* what);
+// The geometry shader the host puts between a vertex and a pixel program (DXIL containers): a
+// rect list's fourth corner, or the vertex outputs in the registers the pixel program reads them
+// from when the two do not link. Empty when none is needed, or when it cannot be made (`failed`).
+std::vector<uint8_t> stage_geometry_shader(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps, bool rect_list, bool& failed);
 struct LiftedRoot;
 struct RootSignatureDesc;
 // A lifted program's own root signature, <cache>\shaders\lifted\<marker>.rs (am-shaders lift

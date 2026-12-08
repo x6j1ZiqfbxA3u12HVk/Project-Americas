@@ -162,7 +162,10 @@ void report_dred(ID3D12Device* device) {
       logf("gpu: DRED: list %p (%s) stopped after %u of %u operations", static_cast<const void*>(n->pCommandList),
            n->pCommandListDebugNameW ? narrow(n->pCommandListDebugNameW).c_str() : "no name", done, n->BreadcrumbCount);
       const UINT from = done > 6 ? done - 6 : 0, to = std::min<UINT>(n->BreadcrumbCount, done + 4);
-      const std::string list_name = n->pCommandListDebugNameW ? narrow(n->pCommandListDebugNameW) : std::string();
+      // Our name (HostList::dred_name, "am list N"): the debug layer reports a list it patched for
+      // ExecuteIndirect as "am list N (debug layer indirect)", with the same operations.
+      std::string list_name = n->pCommandListDebugNameW ? narrow(n->pCommandListDebugNameW) : std::string();
+      if (const size_t cut = list_name.find(" ("); cut != std::string::npos) list_name.resize(cut);
       // Every context text DRED kept near the stop (markers name the work after them).
       for (UINT c = 0; c < n->BreadcrumbContextsCount; ++c) {
         const UINT at = n->pBreadcrumbContexts[c].BreadcrumbIndex;

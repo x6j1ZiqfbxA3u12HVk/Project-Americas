@@ -933,6 +933,93 @@ TEST_CASE(d3d12x_translated_program_uses_title_memory_in_place) {
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+// A rect list's geometry shader (made as DXIL of ours from the stages' PSV0) between stages that
+// declare their parameters as the game's source did, as lifted programs do (halves, integers, two
+// float2s in one register, noperspective position): D3D12 makes the pipeline, its stages link.
+// One taking float4s throughout (the translated programs' form) is refused for such stages (the
+// debug layer's id 662).
+TEST_CASE(d3d12x_rect_list_geometry_shader_links_typed_stages) {
+  using namespace am;
+  using Microsoft::WRL::ComPtr;
+  std::string why;
+  if (!rt::present::host_gpu() || !host::dxc_available(&why)) return;
+  const std::string io = R"(
+struct V {
+  noperspective float4 pos : SV_Position;
+  min16float4 c0 : COLOR0;
+  nointerpolation uint c3 : COLOR3;
+  nointerpolation uint t20 : TEXCOORD20;
+  nointerpolation uint2 t16 : TEXCOORD16;
+  float2 t1 : TEXCOORD1;
+  float2 t2 : TEXCOORD2;
+  min16float3 t3 : TEXCOORD3;
+  float3 t10 : TEXCOORD10;
+};
+)";
+  const host::CompileResult vs = host::compile_hlsl(io + R"(
+V main(uint id : SV_VertexID) {
+  V v;
+  v.pos = float4(id & 1, id >> 1, 0, 1);
+  v.c0 = min16float4(1, 0, 0, 1);
+  v.c3 = id; v.t20 = id + 1; v.t16 = uint2(id, 2);
+  v.t1 = float2(0.5, 0.25); v.t2 = float2(id, 1);
+  v.t3 = min16float3(0, 1, 0); v.t10 = float3(1, 2, 3);
+  return v;
+}
+)", "main", "vs_6_0");
+  const host::CompileResult ps = host::compile_hlsl(io + R"(
+float4 main(V v) : SV_Target {
+  return float4(v.c0.x + v.t1.x + v.t2.y + v.t3.y + v.t10.z, v.c3 + v.t20 + v.t16.y, 0, 1);
+}
+)", "main", "ps_6_0");
+  CHECK(vs.ok && ps.ok);
+  if (!vs.ok || !ps.ok) {
+    std::printf("    DXC: %s %s\n", vs.messages.substr(0, 600).c_str(), ps.messages.substr(0, 600).c_str());
+    return;
+  }
+  bool failed = true;
+  const std::vector<uint8_t> gs = rt::d3d12x::stage_geometry_shader(vs.dxil, ps.dxil, true, failed);
+  CHECK(!failed && !gs.empty());
+  if (gs.empty()) return;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  D3D12_ROOT_SIGNATURE_DESC rd{};
+  ComPtr<ID3DBlob> blob, errors;
+  CHECK(SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)));
+  ComPtr<ID3D12RootSignature> root;
+  CHECK(SUCCEEDED(gpu->device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))));
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+  d.pRootSignature = root.Get();
+  d.VS = {vs.dxil.data(), vs.dxil.size()};
+  d.PS = {ps.dxil.data(), ps.dxil.size()};
+  d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  d.SampleMask = UINT_MAX;
+  d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  d.RasterizerState.DepthClipEnable = TRUE;
+  d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  d.NumRenderTargets = 1;
+  d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  d.SampleDesc.Count = 1;
+  d.GS = {gs.data(), gs.size()};
+  ComPtr<ID3D12PipelineState> pso;
+  CHECK(SUCCEEDED(gpu->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso))));
+  // The float4 form, for contrast: D3D12 refuses it (when it checks linkage without its debug layer).
+  const host::CompileResult wide = host::compile_hlsl(R"(
+struct W {
+  float4 f0 : SV_Position; float4 f1 : COLOR0; float4 f2 : COLOR3; float4 f3 : TEXCOORD20; float4 f4 : TEXCOORD16;
+  float4 f5 : TEXCOORD1; float4 f6 : TEXCOORD2; float4 f7 : TEXCOORD3; float4 f8 : TEXCOORD10;
+};
+[maxvertexcount(3)] void main(triangle W v[3], inout TriangleStream<W> s) { s.Append(v[0]); s.Append(v[1]); s.Append(v[2]); }
+)", "main", "gs_6_0");
+  CHECK(wide.ok);
+  if (!wide.ok) return;
+  d.GS = {wide.dxil.data(), wide.dxil.size()};
+  ComPtr<ID3D12PipelineState> refused;
+  if (SUCCEEDED(gpu->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&refused)))) {
+    std::printf("    (this D3D12 made the float4 form too: it checks linkage only with its debug layer)\n");
+  }
+}
+
 // What the driver's pipeline compiles cost the process: with AM_PIPELINE_MEMORY set to a folder
 // of compiled programs (the shader service's dxil folder), the largest compute programs there
 // (AM_PIPELINE_MEMORY_COUNT, default 12) are made into pipelines one at a time, and the process
