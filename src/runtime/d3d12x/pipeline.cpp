@@ -869,6 +869,9 @@ void make_stream_host(PipelineState* p) {
   std::vector<std::vector<uint8_t>> dxil;
   bool all = !p->shaders.empty(), missing = false;
   GraphicsRecipe recipe;
+  // Lifted mode: its lifted programs (installed before the run: one missing is not made, never
+  // the translated one).
+  const bool lifted = lifted_graphics();
   for (const Shader& sh : p->shaders) {
     if (sh.stage != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS && sh.stage != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
       all = false;
@@ -877,14 +880,15 @@ void make_stream_host(PipelineState* p) {
     const std::string marker = program_marker(sh.bytecode, sh.stage);
     (sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ? recipe.vs : recipe.ps) = marker;
     std::vector<uint8_t> code;
-    if (!load_precompiled(marker, code)) {
-      note_wanted(marker);  // every missing one, so the service compiles them together
+    if (lifted ? !load_lifted(marker, code) : !load_precompiled(marker, code)) {
+      if (!lifted) note_wanted(marker);  // every missing one, so the service compiles them together
       missing = true;
       continue;
     }
     dxil.push_back(std::move(code));
     (sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ? host.VS : host.PS) = {dxil.back().data(), dxil.back().size()};
   }
+  if (all && missing && lifted) all = false;  // not made (load_lifted logged it)
   if (all && missing) {
     s.retry_at = GetTickCount64() + kMissingRetryMs;
     return;
@@ -905,6 +909,10 @@ void make_stream_host(PipelineState* p) {
   }
   for (size_t k = 0; k < s.elements.size(); ++k) s.elements[k].SemanticName = s.names[k].c_str();
   host.InputLayout = {s.elements.empty() ? nullptr : s.elements.data(), static_cast<UINT>(s.elements.size())};
+  if (lifted) {
+    p->host.Attach(make_lifted_graphics_pipeline(host, p->root_signature, "a stream pipeline"));
+    return;
+  }
   recipe.rect_list = s.rect_list;
   recipe.states = s.desc;
   recipe.elements = s.elements;
@@ -924,7 +932,7 @@ std::string pipeline_wait_reason(const void* object) {
     std::string names;
     for (const std::string& m : markers) {
       std::vector<uint8_t> code;
-      if (!m.empty() && !load_precompiled(m, code)) names += (names.empty() ? "" : ", ") + m;
+      if (!m.empty() && (lifted_graphics() ? !load_lifted(m, code) : !load_precompiled(m, code))) names += (names.empty() ? "" : ", ") + m;
     }
     return names;
   };
@@ -964,13 +972,8 @@ ID3D12PipelineState* host_pipeline(const void* object, const void** root_signatu
   auto* p = static_cast<PipelineState*>(o);
   if (root_signature) *root_signature = p->root_signature;
   if (p->compute) return nullptr;  // compute pipelines: host_compute_pipeline
-  // Lifted mode: graphics pipelines are made of lifted programs only (to come); never of
-  // translated ones (AMERICAS_LIFTED_STAGES=cs, a frame-lab switch, keeps graphics translated).
-  if (lifted_stage("vs") || lifted_stage("ps") || lifted_stage("ms")) {
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: lifted mode: graphics pipelines of lifted programs are not made yet: draws skipped");
-    return nullptr;
-  }
+  // Lifted mode (lifted_graphics): the stream and console paths take the lifted programs and the
+  // title's root signature; never the translated ones.
   if (p->stream) {
     std::lock_guard g(p->stream->lock);
     make_stream_host(p);
@@ -1720,11 +1723,12 @@ struct MeshStream {
 }  // namespace
 
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
-                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result) {
+                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result, const void* root_signature) {
   if (result) *result = E_FAIL;
   present::GpuUse use;  // the root signature and the pipeline on one device (make_host_graphics_pipeline)
   if (!use.ok()) return nullptr;
-  ID3D12RootSignature* root = translated_mesh_root_signature();
+  std::vector<uint8_t> blob;  // a lifted pipeline's root signature: part of its name
+  ID3D12RootSignature* root = root_signature ? host_root_signature(root_signature, &blob) : translated_mesh_root_signature();
   if (!root || ms.empty()) return nullptr;
   MeshStream s{};
   s.root.value = root;
@@ -1749,16 +1753,19 @@ ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, con
   as_made.NumRenderTargets = targets;
   std::copy(std::begin(formats), std::end(formats), as_made.RTVFormats);
   const std::string named = canonical_states(as_made);
-  return cached_stream_pipeline("mesh", desc,
-                                {{reinterpret_cast<const uint8_t*>(named.data()), named.size()}, {ms.data(), ms.size()}, {ps.data(), ps.size()}},
-                                ms.size() + ps.size(), result);
+  std::vector<std::span<const uint8_t>> identity = {
+      {reinterpret_cast<const uint8_t*>(named.data()), named.size()}, {ms.data(), ms.size()}, {ps.data(), ps.size()}};
+  if (!blob.empty()) identity.push_back(blob);
+  return cached_stream_pipeline(root_signature ? "lifted mesh" : "mesh", desc, identity, ms.size() + ps.size(), result);
 }
 
 namespace {
 
 ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline& c, std::vector<uint8_t> ms, std::vector<uint8_t> ps,
                                            const std::vector<uint32_t>& key, DXGI_FORMAT depth, GraphicsRecipe recipe) {
-  if (!translated_mesh_root_signature()) {
+  // Lifted mode: the title's root signature (the owner's), made on the host.
+  const void* root_object = lifted_graphics() ? owner->root_signature : nullptr;
+  if (!root_object && !translated_mesh_root_signature()) {
     c.failed = true;
     return nullptr;
   }
@@ -1797,8 +1804,8 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   s.SampleDesc = {1, 0};
   recipe.mesh = true;
   recipe.states = s;
-  note_graphics_recipe(recipe);  // for the next prebuild
-  if (compiler_crashes_on(recipe)) {
+  if (!root_object) note_graphics_recipe(recipe);  // for the next prebuild (of translated pipelines)
+  if (!root_object && compiler_crashes_on(recipe)) {
     c.made[key] = nullptr;
     return nullptr;
   }
@@ -1807,7 +1814,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   // run 1202-0148). Only a miss is queued for the driver.
   {
     set_library_only(true);
-    ID3D12PipelineState* held = make_host_mesh_pipeline(job->ms, job->ps, job->states, nullptr);
+    ID3D12PipelineState* held = make_host_mesh_pipeline(job->ms, job->ps, job->states, nullptr, root_object);
     set_library_only(false);
     if (held) {
       name_host_pipeline(held, describe_pipeline(owner));
@@ -1820,11 +1827,11 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   ConsolePipeline* cp = &c;
   core::Progress::get().add_total(core::Progress::kMesh, 1);  // the game console's progress line
   const std::string what = describe_pipeline(owner).substr(0, 80);
-  graphics_pipeline_maker().add([owner, cp, job, what] {
+  graphics_pipeline_maker().add([owner, cp, job, what, root_object] {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     HRESULT hr = E_FAIL;
     const uint64_t item = core::Progress::get().begin(core::Progress::kMesh, what, job->ms.size() + job->ps.size());
-    pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr));  // from the library, or compiled
+    pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr, root_object));  // from the library, or compiled
     core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -1862,12 +1869,20 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   key.push_back(depth);  // last: the depth view's format (the pipeline must match the bound views)
   if (auto it = c.made.find(key); it != c.made.end()) return it->second.Get();
   if (c.making.count(key)) return nullptr;
-  std::vector<uint8_t> vs, ps, ms;
+  std::vector<uint8_t> vs, ps, ms, gs_lifted;
   GraphicsRecipe recipe;
   recipe.rect_list = rect_list;
+  // Lifted mode: the lifted programs (installed before the run: one missing is not made, never
+  // the translated one), with the title's root signature; an ES and GS pair as a vertex and a
+  // geometry program.
+  const bool lifted = lifted_graphics();
   for (const std::string& m : c.markers) {
     std::vector<uint8_t> code;
-    if (!load_precompiled(m, code)) {
+    if (lifted && !load_lifted(m, code)) {
+      c.failed = true;
+      return nullptr;
+    }
+    if (!lifted && !load_precompiled(m, code)) {
       for (const std::string& each : c.markers) note_wanted(each);  // a draw waits for them
       c.retry_at = GetTickCount64() + kMissingRetryMs;
       return nullptr;
@@ -1882,6 +1897,8 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     } else if (kind == 13 && ms.empty()) {
       ms = std::move(code);
       recipe.ms = m;
+    } else if (lifted && kind == 2 && gs_lifted.empty()) {
+      gs_lifted = std::move(code);
     } else {
       c.failed = true;  // a stage we do not make yet (amplification, geometry, ...)
       return nullptr;
@@ -1895,7 +1912,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     // After packed mesh outputs, the pixel program laid out as the mesh program writes them
     // (shader::link_to_mesh; D3D12 links nothing else), which the shader service makes as
     // <pixel marker>~<mesh marker>.
-    if (!ps.empty() && mesh_outputs_packed(ms)) {
+    if (!lifted && !ps.empty() && mesh_outputs_packed(ms)) {
       const std::string linked = recipe.ps + "~" + recipe.ms;
       std::vector<uint8_t> code;
       if (!load_precompiled(linked, code)) {
@@ -1952,7 +1969,13 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   d.NumRenderTargets = static_cast<UINT>(key.size() - 2);
   for (size_t k = 0; k + 2 < key.size(); ++k) d.RTVFormats[k] = static_cast<DXGI_FORMAT>(key[k]);
   bool gs_failed = false;
-  const std::vector<uint8_t> gs = geometry_shader(vs, ps, rect_list, gs_failed);
+  std::vector<uint8_t> gs;
+  if (!gs_lifted.empty()) {
+    gs_failed = rect_list;  // the title's geometry program and a rect list's: not both
+    gs = std::move(gs_lifted);
+  } else {
+    gs = geometry_shader(vs, ps, rect_list, gs_failed);
+  }
   if (gs_failed) {
     c.made[key] = nullptr;
     return nullptr;
@@ -1971,13 +1994,13 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   }
   d.DepthStencilState = depth_stencil_of(c, depth);
   lab_depth_override(owner, d.DepthStencilState);
-  if (debug_ps.empty() && debug_vs.empty()) {  // for the next prebuild
+  if (debug_ps.empty() && debug_vs.empty() && !lifted) {  // for the next prebuild (of translated pipelines)
     recipe.states = d;
     recipe.elements = c.elements;
     recipe.names = c.names;
     note_graphics_recipe(recipe);
   }
-  if (compiler_crashes_on(recipe)) {
+  if (!lifted && compiler_crashes_on(recipe)) {
     c.made[key] = nullptr;
     return nullptr;
   }
@@ -1988,8 +2011,13 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::string> names;
     std::vector<uint32_t> key;
+    const void* root_object = nullptr;  // lifted mode: the title's root signature (the owner's)
+    ID3D12PipelineState* make(const char* what) const {
+      return root_object ? make_lifted_graphics_pipeline(d, root_object, what) : make_host_graphics_pipeline(d, what);
+    }
   };
   auto job = std::make_shared<Job>();
+  job->root_object = lifted ? owner->root_signature : nullptr;
   job->vs = std::move(vs);
   job->ps = std::move(ps);
   job->gs = gs;
@@ -2004,7 +2032,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   job->d.InputLayout = {job->elements.empty() ? nullptr : job->elements.data(), static_cast<UINT>(job->elements.size())};
   {  // from the library at once when it holds it (as for mesh pipelines above)
     set_library_only(true);
-    ID3D12PipelineState* held = make_host_graphics_pipeline(job->d, "a DeserializeGraphicsPipelineStateX pipeline");
+    ID3D12PipelineState* held = job->make("a DeserializeGraphicsPipelineStateX pipeline");
     set_library_only(false);
     if (held) {
       c.made[key].Attach(held);
@@ -2019,7 +2047,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   graphics_pipeline_maker().add([owner, cp, job, what] {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     const uint64_t item = core::Progress::get().begin(core::Progress::kGraphics, what, job->d.VS.BytecodeLength + job->d.PS.BytecodeLength);
-    pso.Attach(make_host_graphics_pipeline(job->d, "a DeserializeGraphicsPipelineStateX pipeline"));
+    pso.Attach(job->make("a DeserializeGraphicsPipelineStateX pipeline"));
     name_host_pipeline(pso.Get(), what);
     core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
     {

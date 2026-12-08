@@ -393,7 +393,7 @@ thread_local bool t_library_only = false;
 void set_library_only(bool on) { t_library_only = on; }
 bool library_only() { return t_library_only; }
 
-ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT* result) {
+ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT* result, std::span<const uint8_t> root) {
   present::GpuUse use;
   if (result) *result = use.ok() ? E_FAIL : DXGI_ERROR_DEVICE_REMOVED;
   if (!use.ok()) return outcome(nullptr, PipelineOutcome::kFailed, DXGI_ERROR_DEVICE_REMOVED);
@@ -409,10 +409,16 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
               "/" + std::to_string(e.InputSlot) + "/" + std::to_string(e.AlignedByteOffset) + "/" + std::to_string(e.InputSlotClass) + "/" +
               std::to_string(e.InstanceDataStepRate) + ";";
   }
-  const std::wstring name =
-      name_of("graphics states", {{reinterpret_cast<const uint8_t*>(states.data()), states.size()}, code_of(desc.VS), code_of(desc.PS),
-                                  code_of(desc.GS), code_of(desc.DS), code_of(desc.HS),
-                                  {reinterpret_cast<const uint8_t*>(layout.data()), layout.size()}});
+  // (The root signature's blob only where given: the translated pipelines keep their names.)
+  std::vector<std::span<const uint8_t>> parts = {{reinterpret_cast<const uint8_t*>(states.data()), states.size()},
+                                                 code_of(desc.VS),
+                                                 code_of(desc.PS),
+                                                 code_of(desc.GS),
+                                                 code_of(desc.DS),
+                                                 code_of(desc.HS),
+                                                 {reinterpret_cast<const uint8_t*>(layout.data()), layout.size()}};
+  if (!root.empty()) parts.push_back(root);
+  const std::wstring name = name_of("graphics states", parts);
   Cache& c = cache();
   if (!name.empty()) {
     std::lock_guard g(c.lock);

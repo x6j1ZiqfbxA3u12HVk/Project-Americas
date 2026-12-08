@@ -552,6 +552,11 @@ bool lifted_stage(const char* stage) {
   return false;
 }
 
+bool lifted_graphics() {
+  static const bool on = lifted_stage("vs") || lifted_stage("ps") || lifted_stage("ms") || lifted_stage("gs");
+  return on;
+}
+
 uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* out[2]) {
   Native& n = native();
   std::lock_guard g(n.lock);

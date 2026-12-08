@@ -25,6 +25,7 @@
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/pipeline_cache.h"
+#include "runtime/d3d12x/root_signature.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/process.h"
@@ -678,6 +679,26 @@ ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_D
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
     logf("gpu: host pipeline for %s: %s (0x%08lx)", what, SUCCEEDED(hr) ? "made" : "refused", static_cast<unsigned long>(hr));
+  }
+  return SUCCEEDED(hr) ? pso : nullptr;
+}
+
+ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature, const char* what) {
+  present::GpuUse use;  // the root signature and the pipeline on one device (as above)
+  if (!use.ok()) return nullptr;
+  std::vector<uint8_t> blob;
+  ID3D12RootSignature* root = host_root_signature(root_signature, &blob);
+  if (!root) return nullptr;
+  desc.pRootSignature = root;
+  legal_blend(desc.BlendState, desc.NumRenderTargets, desc.RTVFormats);
+  HRESULT hr = E_FAIL;
+  ID3D12PipelineState* pso = cached_graphics_pipeline(desc, &hr, blob);  // from the library, or compiled
+  if (pso) hr = S_OK;
+  if (!pso && library_only()) return nullptr;  // not in the library: made elsewhere, not refused
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < (SUCCEEDED(hr) ? 16 : 64)) {
+    logf("gpu: lifted pipeline for %s: %s (0x%08lx)%s%s", what, SUCCEEDED(hr) ? "made" : "refused", static_cast<unsigned long>(hr),
+         SUCCEEDED(hr) ? "" : ": ", SUCCEEDED(hr) ? "" : pipeline_result_text(last_pipeline_result()).c_str());
   }
   return SUCCEEDED(hr) ? pso : nullptr;
 }

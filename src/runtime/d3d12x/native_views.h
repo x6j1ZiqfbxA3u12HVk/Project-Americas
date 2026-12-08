@@ -60,6 +60,9 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
 // switch that keeps the other stages translated, to compare pictures; never for game runs).
 // `stage`: "cs", "vs", "ps", "ms", "gs".
 bool lifted_stage(const char* stage);
+// Graphics pipelines are made of lifted programs (any graphics stage lifted: a pipeline's stages
+// share one root signature, so they are all lifted or none).
+bool lifted_graphics();
 
 // The host heaps behind the title's bound heaps (their addresses: CBV/SRV/UAV, sampler; 0 none):
 // how many go to SetDescriptorHeaps, in `out`.

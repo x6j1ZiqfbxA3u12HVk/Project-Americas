@@ -136,6 +136,9 @@ void note_wanted(const std::string& marker);
 // rt<N>\dispatched.txt, for `americas --prebuild wanted`.
 void note_dispatched(const std::string& marker);
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what);
+// Lifted mode: a pipeline of lifted programs with the title's root signature `root_signature`
+// (an object of ours) made on the host (host_root_signature), as make_host_graphics_pipeline.
+ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature, const char* what);
 // A blend state and target list D3D12 takes: dual-source factors (SRC1_*) only on target 0, and
 // with them a single target. The console takes either. Factors of a target that does not blend are
 // reset (they do nothing); SRC1 factors on another target become its own source's; dual source on
@@ -167,11 +170,13 @@ void note_request(const std::string& key);
 void note_used(const std::string& key);
 void append_graphics_recipe(const std::filesystem::path& file, const GraphicsRecipe& r);  // no check for one there
 std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& file);
-// A mesh pipeline (the translated mesh root signature filled in) from its programs and the
-// description's states (blend, sample mask, rasterizer, depth, target and depth formats, samples):
-// from the pipeline library, or compiled and stored. nullptr if the driver refuses it (`result`).
+// A mesh pipeline (the translated mesh root signature filled in; lifted programs: the title's
+// `root_signature` made on the host) from its programs and the description's states (blend,
+// sample mask, rasterizer, depth, target and depth formats, samples): from the pipeline library,
+// or compiled and stored. nullptr if the driver refuses it (`result`).
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
-                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result = nullptr);
+                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result = nullptr,
+                                             const void* root_signature = nullptr);
 // Builds every graphics and mesh pipeline runs noted (read_graphics_recipes) into the pipeline
 // library under `cache`, as the runtime makes them, before a run (americas --prebuild graphics).
 // Returns how many failed.

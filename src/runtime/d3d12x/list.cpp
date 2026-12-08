@@ -163,6 +163,7 @@ struct HostList {
   // compute root signature whose host twin is set.
   ID3D12DescriptorHeap* native_heaps[2] = {};
   const void* native_compute_root = nullptr;
+  const void* native_graphics_root = nullptr;  // the same for draws
   // Compute state, kept apart from graphics as D3D12 does.
   const void* compute_root_signature = nullptr;
   uint64_t compute_args[kParams] = {};
@@ -595,8 +596,9 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.states.clear();
   h.bound = false;
   h.mesh_bound = false;
+  h.native_graphics_root = nullptr;
   h.heaps_set = false;
-  h.compute_bound = false;
+  h.compute_bound = false, h.native_compute_root = nullptr;
   h.has_viewport = h.has_scissor = h.has_topology = false;
   {
     char name[32];
@@ -820,65 +822,78 @@ D3D12_GPU_VIRTUAL_ADDRESS set_heaps(HostList& h, ID3D12GraphicsCommandList* list
   return bindings_table();
 }
 
-// Lifted mode (native_views.h): a dispatch of a lifted program, bound as a PC title binds: the
-// host heaps behind the title's, the title's root signature made on the host, its arguments (a
-// table's handle at the same slot of the host heap, a root view's title address as the host's,
-// constants as given). Returns false when the dispatch cannot be bound (counted, skipped).
-bool bind_lifted_compute(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs) {
-  ID3D12RootSignature* root = host_root_signature(h.compute_root_signature);
+// Lifted mode (native_views.h): a dispatch or draw of lifted programs, bound as a PC title binds:
+// the host heaps behind the title's, the title's root signature `root_object` made on the host,
+// its arguments (a table's handle at the same slot of the host heap, a root view's title address
+// as the host's, constants as given). Returns false when it cannot be bound (counted, skipped).
+bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs, const void* root_object, bool compute) {
+  ID3D12RootSignature* root = host_root_signature(root_object);
   if (!root) {
-    note_skip("lifted dispatch: the host takes no root signature like the title's");
+    note_skip(compute ? "lifted dispatch: the host takes no root signature like the title's" : "lifted draw: the host takes no root signature like the title's");
     return false;
   }
-  native_make_tables(rs, h.compute_args, HostList::kParams);
+  const uint64_t* args = compute ? h.compute_args : h.args;
+  const std::vector<uint32_t>* constants = compute ? h.compute_constants : h.constants;
+  native_make_tables(rs, args, HostList::kParams);
   ID3D12DescriptorHeap* heaps[2] = {};
   const uint32_t count = native_heaps_for(h.heap_address, heaps);
   if (count && (heaps[0] != h.native_heaps[0] || (count > 1 ? heaps[1] : nullptr) != h.native_heaps[1])) {
     list->SetDescriptorHeaps(count, heaps);
     h.native_heaps[0] = heaps[0];
     h.native_heaps[1] = count > 1 ? heaps[1] : nullptr;
-    h.heaps_set = false;  // the translated programs' heaps are set again at their next draw
+    h.heaps_set = false;  // the translated programs' heaps are set again at their next use
   }
-  if (h.native_compute_root != h.compute_root_signature || h.compute_bound) {
+  if (compute && (h.native_compute_root != root_object || h.compute_bound)) {
     list->SetComputeRootSignature(root);
-    h.native_compute_root = h.compute_root_signature;
+    h.native_compute_root = root_object;
     h.compute_bound = false;  // the translated root signature is set again at its next dispatch
+  }
+  if (!compute && (h.native_graphics_root != root_object || h.bound)) {
+    list->SetGraphicsRootSignature(root);
+    h.native_graphics_root = root_object;
+    h.bound = h.mesh_bound = false;  // the translated root signature is set again at its next draw
   }
   for (size_t k = 0; k < rs.parameters.size() && k < HostList::kParams; ++k) {
     const RootParameter& p = rs.parameters[k];
     const UINT slot = static_cast<UINT>(k);
     switch (p.type) {
       case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
-        const D3D12_GPU_DESCRIPTOR_HANDLE g = native_gpu_handle(h.compute_args[k]);
+        const D3D12_GPU_DESCRIPTOR_HANDLE g = native_gpu_handle(args[k]);
         if (!g.ptr) {
-          note_skip("lifted dispatch: a table outside the host heaps");
+          note_skip(compute ? "lifted dispatch: a table outside the host heaps" : "lifted draw: a table outside the host heaps");
           return false;
         }
-        list->SetComputeRootDescriptorTable(slot, g);
+        if (compute) list->SetComputeRootDescriptorTable(slot, g);
+        else list->SetGraphicsRootDescriptorTable(slot, g);
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
-        std::vector<uint32_t> values = h.compute_constants[k];
+        std::vector<uint32_t> values = constants[k];
         values.resize(p.constants, 0u);
-        if (!values.empty()) list->SetComputeRoot32BitConstants(slot, p.constants, values.data(), 0);
+        if (values.empty()) break;
+        if (compute) list->SetComputeRoot32BitConstants(slot, p.constants, values.data(), 0);
+        else list->SetGraphicsRoot32BitConstants(slot, p.constants, values.data(), 0);
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_CBV:
       case D3D12_ROOT_PARAMETER_TYPE_SRV:
       case D3D12_ROOT_PARAMETER_TYPE_UAV: {
-        const uint64_t at = h.compute_args[k];
+        const uint64_t at = args[k];
         const D3D12_GPU_VIRTUAL_ADDRESS va = at ? host_gpu_address(at, 4) : 0;
         if (!va) {
-          note_skip("lifted dispatch: a root view the host cannot reach");
+          note_skip(compute ? "lifted dispatch: a root view the host cannot reach" : "lifted draw: a root view the host cannot reach");
           return false;
         }
         if (p.type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-          if (va % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) note_skip("lifted dispatch: a root constant buffer off 256 bytes (bound as it is)");
-          list->SetComputeRootConstantBufferView(slot, va);
+          if (va % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) note_skip(compute ? "lifted dispatch: a root constant buffer off 256 bytes (bound as it is)" : "lifted draw: a root constant buffer off 256 bytes (bound as it is)");
+          if (compute) list->SetComputeRootConstantBufferView(slot, va);
+          else list->SetGraphicsRootConstantBufferView(slot, va);
         } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-          list->SetComputeRootShaderResourceView(slot, va);
+          if (compute) list->SetComputeRootShaderResourceView(slot, va);
+          else list->SetGraphicsRootShaderResourceView(slot, va);
         } else {
-          list->SetComputeRootUnorderedAccessView(slot, va);
+          if (compute) list->SetComputeRootUnorderedAccessView(slot, va);
+          else list->SetGraphicsRootUnorderedAccessView(slot, va);
         }
         break;
       }
@@ -1123,7 +1138,7 @@ void split_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const HostSpli
   }
   if (slot_index < kSplitSlots && rb.queries) list->EndQuery(rb.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot_index);
   list->SetComputeRootSignature(root);
-  h.compute_bound = false;  // the next program run whole binds its own again
+  h.compute_bound = false, h.native_compute_root = nullptr;  // the next program run whole binds its own again
   list->SetComputeRootUnorderedAccessView(1, table);
   list->SetComputeRootUnorderedAccessView(2, scratch->GetGPUVirtualAddress());
   list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
@@ -1440,7 +1455,7 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
   list->SetPipelineState(pass->raise.Get());
   list->Dispatch(static_cast<UINT>((hd.Width + 7) / 8), (hd.Height + 7) / 8, 1);
   list->ResourceBarrier(1, &uav);
-  h.compute_bound = false;  // the next program binds its own root signature again
+  h.compute_bound = false, h.native_compute_root = nullptr;  // the next program binds its own root signature again
   // Every 64th pass: what the last one found (read back from an earlier copy), and a new copy.
   if (pass->back && (pass->passes++ % 64) == 0) {
     float* got = nullptr;
@@ -1576,7 +1591,7 @@ void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const 
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   list->ResourceBarrier(1, &uav);
-  h.compute_bound = false;  // the next program binds its own root signature again
+  h.compute_bound = false, h.native_compute_root = nullptr;  // the next program binds its own root signature again
 }
 
 
@@ -1638,13 +1653,28 @@ bool builder_runs() {
   return frame >= g_builder_rests_until;
 }
 
-// A lifted program's dispatch (bind_lifted_compute): its groups as the translated dispatch counts
-// them (DispatchX counted in threads: the groups that hold them).
+// A lifted program's dispatch (bind_lifted): its groups as the translated dispatch counts them
+// (DispatchX counted in threads: the groups that hold them). An indirect one: its arguments copied
+// by execute_indirect, run with a signature of the one argument (the title's signatures hold one:
+// no root arguments change in them).
 void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, ID3D12PipelineState* pso, const RootSignatureDesc& rs,
-                     const Indirect* indirect) {
+                     const void* root_object, const Indirect* indirect) {
   if (indirect) {
-    ++g_dispatches_skipped;
-    note_skip("lifted dispatch: indirect (the title's command signature on the host: to come)");
+    if (op_left_out(h.pipeline, "indirect dispatch")) return;
+    if (!bind_lifted(h, list, rs, root_object, true)) {
+      ++g_dispatches_skipped;
+      return;
+    }
+    list->SetPipelineState(pso);
+    const int64_t timed = timing_begin(list, [&] { return "lifted CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (indirect)"; });
+    list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    if (barrier_after_each_dispatch()) {
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+      list->ResourceBarrier(1, &b);
+    }
+    timing_end(list, timed);
+    ++g_dispatches_run;
     return;
   }
   uint64_t gx = static_cast<uint32_t>(c.a[0]), gy = static_cast<uint32_t>(c.a[1]), gz = static_cast<uint32_t>(c.a[2]);
@@ -1666,7 +1696,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
   }
   if (gx == 0 || gy == 0 || gz == 0) return;
   if (op_left_out(h.pipeline, "dispatch")) return;
-  if (!bind_lifted_compute(h, list, rs)) {
+  if (!bind_lifted(h, list, rs, root_object, true)) {
     ++g_dispatches_skipped;
     return;
   }
@@ -1773,7 +1803,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     return;
   }
   if (compute_pipeline_lifted(h.pipeline)) {
-    lifted_dispatch(h, list, c, pso, *rs, indirect);
+    lifted_dispatch(h, list, c, pso, *rs, h.compute_root_signature ? h.compute_root_signature : rs_object, indirect);
     return;
   }
   native_make_tables(*rs, h.compute_args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
@@ -2399,41 +2429,15 @@ bool skip_draws_of(const void* pipeline) {
   return false;
 }
 
-void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
-  if (skip_draws_of(h.pipeline)) {
-    ++g_draws_skipped;
-    note_skip("draw: skipped by AMERICAS_SKIP_DRAWS");
-    return;
-  }
-  const void* rs_object = nullptr;
-  ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
-  const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object);
-  if (!pso || !rs) {
-    ++g_draws_skipped;
-    note_skip(!pso ? "draw: no host pipeline (not made yet, failed, or the compiler crashed on it)" : "draw: no root signature");
-    {
-      // Each pipeline whose draws are skipped, named once.
-      static std::mutex told_lock;
-      static std::set<std::string> told;
-      const std::string what = describe_pipeline(h.pipeline);
-      std::lock_guard g(told_lock);
-      if (told.size() < 128 && told.insert(what).second) {
-        logf("gpu: draws skipped, %s: %s (%s)", !pso ? "no host pipeline" : "no root signature", what.c_str(),
-             !pso ? pipeline_wait_reason(h.pipeline).c_str() : "");
-      }
-    }
-    return;
-  }
-  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
-  // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
-  // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
-  if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
+// A draw of translated programs: the translated root signature and binding table, the vertex and
+// pixel stages' user data from the title's root arguments. False: skipped (counted).
+bool bind_translated_draw(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs, const Indirect* indirect) {
   if (!h.bound || h.mesh_bound) {
     const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
     if (!table) {
       ++g_draws_skipped;
       note_skip("draw: no binding table");
-      return;
+      return false;
     }
     list->SetGraphicsRootSignature(translated_graphics_root_signature());
     list->SetGraphicsRootUnorderedAccessView(2, table);
@@ -2441,8 +2445,8 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     h.mesh_bound = false;
   }
   uint32_t vs[kUserDataConstants] = {}, ps[kUserDataConstants] = {};
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_VERTEX, h.args, h.constants, vs, kUserDataConstants, kUserDataFirst, h.heap_address);
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
+  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_VERTEX, h.args, h.constants, vs, kUserDataConstants, kUserDataFirst, h.heap_address);
+  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
   {
     // AMERICAS_WATCH_PIXEL=<text in the pipeline's description, e.g. the light PS's marker prefix>
     // (diagnosis, the dark world): the pixel program's user SGPRs, and at each pair of them that
@@ -2494,8 +2498,8 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
       const std::string what = describe_pipeline(h.pipeline);
       if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 24) {
         std::string params, regs;
-        for (size_t k = 0; k < rs->parameters.size(); ++k) {
-          const RootParameter& p = rs->parameters[k];
+        for (size_t k = 0; k < rs.parameters.size(); ++k) {
+          const RootParameter& p = rs.parameters[k];
           params += " [" + std::to_string(k) + ": type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility);
           if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && k < HostList::kParams) {
             params += " n " + std::to_string(p.constants) + " =";
@@ -2513,9 +2517,47 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
       }
     }
   }
-  list->SetPipelineState(pso);
   list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, vs, 0);
   list->SetGraphicsRoot32BitConstants(1, kUserDataConstants, ps, 0);
+  return true;
+}
+
+void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
+  if (skip_draws_of(h.pipeline)) {
+    ++g_draws_skipped;
+    note_skip("draw: skipped by AMERICAS_SKIP_DRAWS");
+    return;
+  }
+  const void* rs_object = nullptr;
+  ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
+  const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object);
+  if (!pso || !rs) {
+    ++g_draws_skipped;
+    note_skip(!pso ? "draw: no host pipeline (not made yet, failed, or the compiler crashed on it)" : "draw: no root signature");
+    {
+      // Each pipeline whose draws are skipped, named once.
+      static std::mutex told_lock;
+      static std::set<std::string> told;
+      const std::string what = describe_pipeline(h.pipeline);
+      std::lock_guard g(told_lock);
+      if (told.size() < 128 && told.insert(what).second) {
+        logf("gpu: draws skipped, %s: %s (%s)", !pso ? "no host pipeline" : "no root signature", what.c_str(),
+             !pso ? pipeline_wait_reason(h.pipeline).c_str() : "");
+      }
+    }
+    return;
+  }
+  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
+  // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
+  // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
+  if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
+  // Lifted mode: the title's root signature and arguments (bind_lifted); else the translated ones.
+  const void* root_object = h.root_signature ? h.root_signature : rs_object;
+  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, false) : !bind_translated_draw(h, list, *rs, indirect)) {
+    if (lifted_graphics()) ++g_draws_skipped;
+    return;
+  }
+  list->SetPipelineState(pso);
   if (present::dred_enabled()) {  // names the draw in DRED's breadcrumbs
     const std::string d = describe_pipeline(h.pipeline);
     const std::wstring w(d.begin(), d.end());
@@ -2549,13 +2591,69 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
 // DispatchMesh (list slot 129): a mesh pipeline's draw. The mesh root signature, the mesh stage's
 // user data (32 SGPRs: root parameters 0 and 1), the pixel stage's (2), the binding table (3).
 // The console numbers mesh groups in x only: the groups go as DispatchMesh(x * y * z, 1, 1).
+// A mesh draw of translated programs: the translated mesh root signature `root` and binding table,
+// the mesh and pixel stages' user data. False: skipped (counted).
+bool bind_translated_mesh(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs, ID3D12RootSignature* root,
+                          const Indirect* indirect) {
+  if (!h.bound || !h.mesh_bound) {
+    const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
+    if (!table) {
+      ++g_draws_skipped;
+      note_skip("draw: no binding table");
+      return false;
+    }
+    list->SetGraphicsRootSignature(root);
+    list->SetGraphicsRootUnorderedAccessView(3, table);
+    h.bound = true;
+    h.mesh_bound = true;
+  }
+  uint32_t ms[kMeshUserDataConstants] = {}, ps[kUserDataConstants] = {};
+  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_MESH, h.args, h.constants, ms, kMeshUserDataConstants, kMeshUserDataFirst, h.heap_address);
+  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
+  {
+    // AMERICAS_WATCH_MESH=<text in the pipeline's description, e.g. a program's short marker>
+    // (diagnosis): the mesh program's user SGPRs s16-s31 at its first draws, and the root
+    // signature's parameters (type, visibility, dwords) they come from.
+    static const std::string watch = [] {
+      char text[64] = {};
+      return GetEnvironmentVariableA("AMERICAS_WATCH_MESH", text, sizeof text) ? std::string(text) : std::string();
+    }();
+    static std::atomic<int> watched{0};
+    if (!watch.empty() && watched.load(std::memory_order_relaxed) < 12) {
+      const std::string what = describe_pipeline(h.pipeline);
+      if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 12) {
+        std::string params, regs;
+        for (size_t k = 0; k < rs.parameters.size(); ++k) {
+          const RootParameter& p = rs.parameters[k];
+          params += " [type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility) +
+                    (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+                         ? " n " + std::to_string(p.constants) + " set " + std::to_string(k < HostList::kParams ? h.constants[k].size() : 0)
+                         : std::string()) +
+                    "]";
+        }
+        for (uint32_t k = 16; k < kMeshUserDataConstants; ++k) {
+          char t[16];
+          std::snprintf(t, sizeof t, " %08x", ms[k]);
+          regs += t;
+        }
+        logf("gpu: watched mesh draw (%s)%s: s16-s31%s; root parameters%s", what.substr(0, 90).c_str(), indirect ? " (indirect)" : "",
+             regs.c_str(), params.c_str());
+      }
+    }
+  }
+  list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, ms, 0);
+  list->SetGraphicsRoot32BitConstants(1, kMeshUserDataConstants - kUserDataConstants, ms + kUserDataConstants, 0);
+  list->SetGraphicsRoot32BitConstants(2, kUserDataConstants, ps, 0);
+  return true;
+}
+
 void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   const void* rs_object = nullptr;
   ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, false);
   const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object);
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> list6;
-  ID3D12RootSignature* root = translated_mesh_root_signature();
-  if (!pso || !rs || !root || !pipeline_is_mesh(h.pipeline) || FAILED(list->QueryInterface(IID_PPV_ARGS(&list6)))) {
+  ID3D12RootSignature* root = lifted_graphics() ? nullptr : translated_mesh_root_signature();  // lifted: the title's (bind_lifted)
+  if (!pso || !rs || (!root && !lifted_graphics()) || !pipeline_is_mesh(h.pipeline) || FAILED(list->QueryInterface(IID_PPV_ARGS(&list6)))) {
     ++g_draws_skipped;
     note_skip(!pso ? "mesh draw: no host pipeline (not made yet, failed, or the compiler crashed on it)"
                    : "mesh draw: no root signature or not a mesh pipeline");
@@ -2596,56 +2694,13 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
       at = end + 1;
     }
   }
-  if (!h.bound || !h.mesh_bound) {
-    const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
-    if (!table) {
-      ++g_draws_skipped;
-      note_skip("draw: no binding table");
-      return;
-    }
-    list->SetGraphicsRootSignature(root);
-    list->SetGraphicsRootUnorderedAccessView(3, table);
-    h.bound = true;
-    h.mesh_bound = true;
-  }
-  uint32_t ms[kMeshUserDataConstants] = {}, ps[kUserDataConstants] = {};
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_MESH, h.args, h.constants, ms, kMeshUserDataConstants, kMeshUserDataFirst, h.heap_address);
-  user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
-  {
-    // AMERICAS_WATCH_MESH=<text in the pipeline's description, e.g. a program's short marker>
-    // (diagnosis): the mesh program's user SGPRs s16-s31 at its first draws, and the root
-    // signature's parameters (type, visibility, dwords) they come from.
-    static const std::string watch = [] {
-      char text[64] = {};
-      return GetEnvironmentVariableA("AMERICAS_WATCH_MESH", text, sizeof text) ? std::string(text) : std::string();
-    }();
-    static std::atomic<int> watched{0};
-    if (!watch.empty() && watched.load(std::memory_order_relaxed) < 12) {
-      const std::string what = describe_pipeline(h.pipeline);
-      if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 12) {
-        std::string params, regs;
-        for (size_t k = 0; k < rs->parameters.size(); ++k) {
-          const RootParameter& p = rs->parameters[k];
-          params += " [type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility) +
-                    (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
-                         ? " n " + std::to_string(p.constants) + " set " + std::to_string(k < HostList::kParams ? h.constants[k].size() : 0)
-                         : std::string()) +
-                    "]";
-        }
-        for (uint32_t k = 16; k < kMeshUserDataConstants; ++k) {
-          char t[16];
-          std::snprintf(t, sizeof t, " %08x", ms[k]);
-          regs += t;
-        }
-        logf("gpu: watched mesh draw (%s)%s: s16-s31%s; root parameters%s", what.substr(0, 90).c_str(), indirect ? " (indirect)" : "",
-             regs.c_str(), params.c_str());
-      }
-    }
+  // Lifted mode: the title's root signature and arguments (bind_lifted); else the translated ones.
+  const void* root_object = h.root_signature ? h.root_signature : rs_object;
+  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, false) : !bind_translated_mesh(h, list, *rs, root, indirect)) {
+    if (lifted_graphics()) ++g_draws_skipped;
+    return;
   }
   list->SetPipelineState(pso);
-  list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, ms, 0);
-  list->SetGraphicsRoot32BitConstants(1, kMeshUserDataConstants - kUserDataConstants, ms + kUserDataConstants, 0);
-  list->SetGraphicsRoot32BitConstants(2, kUserDataConstants, ps, 0);
   if (indirect) {
     const int64_t timed = timing_begin(list, [&] { return "mesh (indirect) " + describe_pipeline(h.pipeline).substr(0, 100); });
     list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
@@ -2956,7 +3011,7 @@ namespace {
 bool gpu_copy_memory(HostList& h, ID3D12GraphicsCommandList* list, uint64_t to, uint64_t from, uint64_t bytes, bool fill, uint32_t value) {
   if (!gpu_can_copy(to, from, bytes, fill)) return false;
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
-  h.compute_bound = false;  // the copy binds the split root signature; the next dispatch binds its own
+  h.compute_bound = false, h.native_compute_root = nullptr;  // the copy binds the split root signature; the next dispatch binds its own
   return record_memory_copy(list, table, to, from, bytes, fill, value);
 }
 
@@ -3399,7 +3454,7 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
   if (present::dred_enabled()) note_name(h.dred_name, 3, "plane pass: depth from its twin");
   list->DrawInstanced(3, 1, 0, 0);
   host_use(h, twin, D3D12_RESOURCE_STATE_COMMON);
-  h.bound = h.mesh_bound = false;  // the next draw binds its root signature and table again
+  h.bound = h.mesh_bound = false, h.native_graphics_root = nullptr;  // the next draw binds its root signature and table again
   for (const uint32_t n : {h.last_viewports, h.last_scissors, h.last_topology}) {
     if (n && n - 1 < l->rec.commands.size()) forward(l, l->rec.commands[n - 1]);
   }
@@ -3488,7 +3543,7 @@ bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCo
       }
     }
   }
-  h.compute_bound = false;  // the copy binds the split root signature; the next dispatch binds its own
+  h.compute_bound = false, h.native_compute_root = nullptr;  // the copy binds the split root signature; the next dispatch binds its own
   return record_texel_copy(list, table, t);
 }
 
@@ -3862,7 +3917,7 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   a.indirect_used += need;
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
   if (!table) return skip("no binding table");
-  h.compute_bound = false;  // the copy binds the split root signature; the next dispatch binds its own
+  h.compute_bound = false, h.native_compute_root = nullptr;  // the copy binds the split root signature; the next dispatch binds its own
   const uint32_t kind = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW            ? 1u
                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? 2u
                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH      ? 3u
