@@ -18,6 +18,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <span>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -179,6 +180,67 @@ bool levels_on_demand();
 
 void forget_bindings();  // a reattach (Bindings::forget)
 
+// The images the table binds, in the order they were made (the table is built in that order),
+// with an index by T#: the scans of the title's heaps look up every T# a changed slot holds, and
+// walking every image for each (four walks a new T#) held the bindings' and the native heaps' locks
+// for minutes while the title loads (run 25: 128 s of its 142 s of scans; the title's threads
+// making views waited on those locks). The index is made again at the first lookup after a removal
+// (a removal walks the list anyway). Equal T#s: the first, as a walk finds.
+class ImageList {
+ public:
+  using Item = shader::ImageBinding;
+  Item* find(const uint32_t words[8]) {
+    if (!indexed_) {
+      index_.clear();
+      index_.reserve(items_.size());
+      for (size_t k = 0; k < items_.size(); ++k) index_.emplace(key_of(items_[k].words), static_cast<uint32_t>(k));
+      indexed_ = true;
+    }
+    const auto it = index_.find(key_of(words));
+    return it == index_.end() ? nullptr : &items_[it->second];
+  }
+  void push_back(const Item& item) {
+    items_.push_back(item);
+    if (indexed_) index_.emplace(key_of(item.words), static_cast<uint32_t>(items_.size() - 1));
+  }
+  template <class Pred>
+  size_t erase_if(Pred pred) {
+    const size_t n = std::erase_if(items_, pred);
+    if (n) indexed_ = false;
+    return n;
+  }
+  void erase(const Item* item) {
+    items_.erase(items_.begin() + (item - items_.data()));
+    indexed_ = false;
+  }
+  void clear() {
+    items_.clear();
+    index_.clear();
+    indexed_ = true;
+  }
+  size_t size() const { return items_.size(); }
+  Item& back() { return items_.back(); }
+  std::span<const Item> items() const { return items_; }
+
+ private:
+  using Key = std::array<uint32_t, 8>;
+  struct KeyHash {
+    size_t operator()(const Key& k) const noexcept {
+      uint64_t h = 0x9E3779B97F4A7C15ull;
+      for (const uint32_t w : k) h = (h ^ w) * 0x100000001B3ull + (h >> 29);
+      return static_cast<size_t>(h);
+    }
+  };
+  static Key key_of(const uint32_t w[8]) {
+    Key k;
+    std::copy(w, w + 8, k.begin());
+    return k;
+  }
+  std::vector<Item> items_;
+  std::unordered_map<Key, uint32_t, KeyHash> index_;
+  bool indexed_ = true;
+};
+
 struct Bindings {
   std::mutex lock;
   bool started = false, usable = false;
@@ -186,7 +248,7 @@ struct Bindings {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12DescriptorHeap> samplers;
   UINT sampler_step = 0, next_sampler = 0;
-  std::vector<shader::ImageBinding> images;
+  ImageList images;
   std::vector<shader::SamplerBinding> sampler_bindings;
   std::vector<Texture> textures;
   // Copies of render targets in another format (see target_has_copies).

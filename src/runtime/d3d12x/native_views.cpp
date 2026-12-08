@@ -136,6 +136,10 @@ constexpr const char* kCountNames[kCounts] = {
 
 struct Native {
   std::mutex lock;
+  // The buffer views the title made (native_note_buffer), under their own lock: the title's
+  // threads make views while a scan holds `lock` (run 25: they waited on it up to half their time
+  // while the title loaded). Read by copy (buffer_at).
+  mutable std::mutex buffers_lock;
   std::vector<BufferView> buffers = std::vector<BufferView>(1);  // index 0: none
   std::unordered_map<BufferKey, uint32_t, BufferKeyHash> buffer_index;
   std::vector<D3D12_SAMPLER_DESC> samplers = std::vector<D3D12_SAMPLER_DESC>(1);
@@ -219,6 +223,14 @@ Native& native() {
   return *n;
 }
 
+// A copy of buffer view `index` (false: none).
+bool buffer_at(const Native& n, uint32_t index, BufferView* out) {
+  std::lock_guard g(n.buffers_lock);
+  if (!index || index >= n.buffers.size()) return false;
+  *out = n.buffers[index];
+  return true;
+}
+
 void count(Count c, const char* what = nullptr) {
   Native& n = native();
   n.counts[c].fetch_add(1, std::memory_order_relaxed);
@@ -293,6 +305,21 @@ bool fill_null(ID3D12Device* d, HostHeap& h) {
   return true;
 }
 
+// The host heaps' GPU ranges, apart from the heaps' lock: a lost device is often reported by a
+// thread holding that lock, and the fault's address is set against these then.
+struct HeapRange {
+  uint64_t title = 0, start = 0, end = 0;
+  uint32_t count = 0, step = 0;
+};
+std::mutex g_ranges_lock;
+std::vector<HeapRange> g_ranges;
+
+void note_heap_range(uint64_t title, uint64_t start, uint64_t end, uint32_t count, uint32_t step) {
+  std::lock_guard g(g_ranges_lock);
+  std::erase_if(g_ranges, [&](const HeapRange& r) { return r.title == title; });
+  if (end > start) g_ranges.push_back({title, start, end, count, step});
+}
+
 // The host heap behind `h`, made (again after a reattach) on first use.
 bool ready(HostHeap& h) {
   const uint32_t generation = present::gpu_generation();
@@ -331,6 +358,7 @@ bool ready(HostHeap& h) {
   h.found.reset(new uint32_t[h.host_count]);
   const bool null = fill_null(d, h);
   const uint64_t gpu_at = h.heap->GetGPUDescriptorHandleForHeapStart().ptr;
+  note_heap_range(h.address, gpu_at, gpu_at + uint64_t{h.host_count} * h.step, h.host_count, h.step);
   logf("native: host heap of %u %s descriptors behind the title's %u at 0x%s, at GPU 0x%s-0x%s (%u bytes a descriptor)%s", h.host_count,
        h.type ? "sampler" : "view", h.count, hex(h.address).c_str(), hex(gpu_at).c_str(), hex(gpu_at + uint64_t{h.host_count} * h.step).c_str(),
        h.step, null ? ", every slot null" : "; its slots NOT made null");
@@ -631,8 +659,9 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     // null
   } else if (w[4] == kNativeTag) {
     const uint32_t index = w[5], generation = w[6];
-    if (index && index < n.buffers.size() && n.buffers[index].generation == generation) {
-      made = make_buffer(h, i, type, n.buffers[index]);
+    BufferView b;
+    if (buffer_at(n, index, &b) && b.generation == generation) {
+      made = make_buffer(h, i, type, b);
     } else {
       count(kBufferUnknown);
     }
@@ -735,7 +764,8 @@ void take_released(Native& n) {
 // each of the 16 textures it picks by index). A table that reads it otherwise makes it so.
 uint32_t scan_type(const Native& n, const HostHeap& h, uint32_t i, const uint32_t* w) {
   if (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-  if (w[4] == kNativeTag && w[5] && w[5] < n.buffers.size()) return n.buffers[w[5]].kind;
+  BufferView b;
+  if (w[4] == kNativeTag && buffer_at(n, w[5], &b)) return b.kind;
   const Slot& s = h.slots[i];
   return s.made ? s.made - 1 : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 }
@@ -814,7 +844,7 @@ void native_note_buffer(uint32_t words[8], uint32_t kind, uint64_t address, uint
   const BufferKey key{address, bytes, kind, raw ? 0u : format, raw ? 0u : stride, raw ? 1u : 0u};
   uint32_t index = 0;
   {
-    std::lock_guard g(n.lock);
+    std::lock_guard g(n.buffers_lock);
     const auto [it, added] = n.buffer_index.emplace(key, static_cast<uint32_t>(n.buffers.size()));
     if (added) {
       BufferView b;
@@ -889,6 +919,7 @@ static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>
   for (auto& sh : n.shadows) {
     if (sh) std::erase_if(sh->slots, [&](const auto& e) { return e.first == gone; });
   }
+  note_heap_range(it->first, 0, 0, 0, 0);
   if (it->second->heap) bindings_release_after_lists(std::shared_ptr<void>(std::make_shared<ComPtr<ID3D12DescriptorHeap>>(std::move(it->second->heap))));
   n.heaps.erase(it);
 }
@@ -917,22 +948,21 @@ uint64_t native_release_epoch() { return g_release_done.load(std::memory_order_a
 
 std::string native_fault_owner(uint64_t va) {
   if (!native_heaps_on()) return {};
-  Native& n = native();
-  // Tried, not waited on: a loss may be reported by a thread holding it.
-  std::unique_lock g(n.lock, std::try_to_lock);
-  if (!g.owns_lock()) return "(the native heaps' lock was held)";
+  std::vector<HeapRange> ranges;
+  {
+    std::lock_guard g(g_ranges_lock);
+    ranges = g_ranges;
+  }
   std::string out;
-  for (const auto& [address, h] : n.heaps) {
-    if (!h->heap || !h->step) continue;
-    const uint64_t start = h->heap->GetGPUDescriptorHandleForHeapStart().ptr, end = start + uint64_t{h->host_count} * h->step;
-    if (va >= start && va < end) {
-      out += "in the host heap behind title 0x" + hex(address) + " at slot " + std::to_string((va - start) / h->step) + "; ";
-    } else if (va >= end && va - end < (uint64_t{1} << 32)) {
-      const uint64_t slot = (va - start) / h->step;
-      out += "past the host heap behind title 0x" + hex(address) + " (" + std::to_string(h->host_count) + " slots) by " +
-             format_bytes(va - end) + ": slot " + std::to_string(slot) + "; ";
-    } else if (va < start && start - va < (uint64_t{1} << 30)) {
-      out += format_bytes(start - va) + " before the host heap behind title 0x" + hex(address) + "; ";
+  for (const HeapRange& r : ranges) {
+    if (!r.step) continue;
+    if (va >= r.start && va < r.end) {
+      out += "in the host heap behind title 0x" + hex(r.title) + " at slot " + std::to_string((va - r.start) / r.step) + "; ";
+    } else if (va >= r.end && va - r.end < (uint64_t{1} << 32)) {
+      out += "past the host heap behind title 0x" + hex(r.title) + " (" + std::to_string(r.count) + " slots) by " + format_bytes(va - r.end) +
+             ": slot " + std::to_string((va - r.start) / r.step) + "; ";
+    } else if (va < r.start && r.start - va < (uint64_t{1} << 30)) {
+      out += format_bytes(r.start - va) + " before the host heap behind title 0x" + hex(r.title) + "; ";
     }
   }
   return out;
@@ -1070,8 +1100,8 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
         std::string what = hex_bytes(w, h.size);
         uint64_t address = 0, bytes = 0;
         uint32_t stride = 0;
-        if (h.type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && w[4] == kNativeTag && w[5] && w[5] < n.buffers.size()) {
-          const BufferView& b = n.buffers[w[5]];
+        BufferView b;
+        if (h.type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && w[4] == kNativeTag && buffer_at(n, w[5], &b)) {
           address = b.address, bytes = b.bytes, stride = b.stride;
           what = "buffer view 0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " stride " + std::to_string(b.stride) + " format " +
                  std::to_string(b.format) + (b.raw ? " raw" : "") + " kind " + std::to_string(b.kind);
@@ -1259,7 +1289,10 @@ std::string native_counts() {
   uint64_t shadow_bytes = 0, shadow_copies = 0, shadow_copied = 0, shadows_freed = 0;
   {
     std::lock_guard g(n.lock);
-    buffers = n.buffers.size() - 1;
+    {
+      std::lock_guard bl(n.buffers_lock);
+      buffers = n.buffers.size() - 1;
+    }
     samplers = n.samplers.size() - 1;
     heaps = n.heaps.size();
     shadows = n.shadows.size() - n.free_shadows.size();

@@ -127,6 +127,22 @@ committed pool's, lazy without a tile, unmapped).
 - **Tile mappings onto a heap opened from an address** (OpenExistingHeapFromAddress) remove the
   device (DXGI_ERROR_INVALID_CALL, RX 9060 XT, tier 4; scratch test): the committed pool can only
   be reached through its window, by consecutive pages.
+- **The 106080d5 fault's cause (worker, lift-rest 4cbbe33):** the lifter read the kept bool of
+  `s_andn2_b64 vcc, exec, vcc` after writing VCC, so the branch went the other way: the record
+  block (stride-100 buffer) ran with no record loaded and sampled heap[a stale register] (the
+  0x18500000 phi). The same instruction is in 1,867 lifted containers (PS 1,200, MS 353, CS 130,
+  VS 10); those are lifted and installed again.
+- **The slow boot (run 25, `AMERICAS_SAMPLE=10`): the heap scans before submissions took 189 s
+  of the first ~9 minutes (one scan 16.4 s), 167 s of it looking up or making texture views**
+  (`image_of` → `bindings_image_views`), under the native heaps' lock and the bindings' lock. Each
+  new T# walked every image four times (`bindings_image_views` twice, `add_from_descriptor`,
+  `add_texture`) and every host texture (`host_depth_covering`, a lock and an object lookup each,
+  only to log 64 lines). The title's threads making views waited on those locks
+  (`native_note_buffer`: up to 51% of a thread's time, `bind_texture_view`), its loading thread
+  on them, and the CPU, GPU and disk sat idle. Now the images have an index by T# (`ImageList`),
+  `host_depth_covering` walks the depth textures only and is not called once its log is full, and
+  the title's buffer views have a lock of their own (`Native::buffers_lock`), so making a view
+  no longer waits for a scan.
 
 ## The steps, in order
 

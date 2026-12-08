@@ -93,7 +93,7 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
     if (freed >= bytes) break;
     Texture& old = b->textures[c.index];
     const uint32_t view_index = old.view;
-    std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    b->images.erase_if([view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
     if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
       std::erase_if(b->dropped_at, [now](const auto& d) { return now - d.second >= kProtectMs; });
     }
@@ -249,8 +249,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }
   }
   const bool writable = host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  for (auto it = b->images.begin(); it != b->images.end(); ++it) {
-    if (!std::equal(it->words, it->words + 8, words)) continue;
+  if (const shader::ImageBinding* it = b->images.find(words)) {
     if (!writable || (it->flags & shader::kImageHasUav)) {
       // Named again (a view made of it, or a miss): in use.
       for (Texture& t : b->textures) {
@@ -263,7 +262,6 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }
     b->images.erase(it);  // its views stay allocated (rare)
     b->table_dirty = true;
-    break;
   }
   // Every T# made, by its memory (bindings_report_views_in lists those made before a depth
   // texture came to their memory); one inside a depth texture's memory is said when made.
@@ -665,7 +663,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       continue;
     }
     const uint32_t view_index = it->view;
-    std::erase_if(b->images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    b->images.erase_if([view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
     b->note_gone(it->address, Bindings::kDropOverlap);
     b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1, it->address, 1, it->size});
     ++g_drop_epoch;
@@ -808,12 +806,12 @@ void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* consol
 }
 
 bool Bindings::add_from_descriptor(const uint32_t words[8]) {
-  for (const auto& i : images) {
-    if (std::equal(i.words, i.words + 8, words)) return true;
-  }
-  {
+  if (images.find(words)) return true;
+  static std::atomic<bool> depth_told{false};
+  if (!depth_told.load(std::memory_order_relaxed)) {
     // A T# into a depth texture's planes (the title writes or reads them through descriptors
-    // it builds itself): said once per T#, with what it describes.
+    // it builds itself): said once per T#, with what it describes; the first 64 (then not
+    // looked for).
     const uint64_t at = (uint64_t{words[0]} | (uint64_t{words[1] & 0xFF} << 32)) << 8;
     uint64_t base = 0;
     if (const void* depth = host_depth_covering(at, &base)) {
@@ -822,6 +820,7 @@ bool Bindings::add_from_descriptor(const uint32_t words[8]) {
       std::array<uint32_t, 8> key{};
       std::copy(words, words + 8, key.begin());
       std::lock_guard g(seen_lock);
+      if (seen.size() >= 64) depth_told.store(true, std::memory_order_relaxed);
       if (seen.size() < 64 && seen.insert(key).second) {
         logf("gpu: a title T# into depth texture #%04llx (at 0x%llx): +0x%llx, type %u, image format %u, %ux%u, mode %u: %08x %08x %08x %08x %08x "
              "%08x %08x %08x",
@@ -938,12 +937,11 @@ bool bindings_image_views(const uint32_t words[8], uint32_t views[3], uint32_t* 
   Bindings* b = ready();
   if (!b) return false;
   for (int pass = 0; pass < 2; ++pass) {
-    for (const auto& i : b->images) {
-      if (!std::equal(i.words, i.words + 8, words)) continue;
-      views[0] = i.srv;
-      views[1] = i.alt;
-      views[2] = (i.flags & shader::kImageHasUav) ? i.uav : 0;
-      if (flags) *flags = i.flags;
+    if (const shader::ImageBinding* i = b->images.find(words)) {
+      views[0] = i->srv;
+      views[1] = i->alt;
+      views[2] = (i->flags & shader::kImageHasUav) ? i->uav : 0;
+      if (flags) *flags = i->flags;
       return true;
     }
     if (pass == 0 && !b->add_from_descriptor(words)) return false;

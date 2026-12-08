@@ -527,7 +527,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
         continue;
       }
       const uint32_t view_index = it->view;
-      std::erase_if(images, [view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+      images.erase_if([view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
       note_gone(it->address, kDropLevels);
       evicted.push_back({frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, table_version + 1, it->address, 1, it->host_bytes});
       ++g_drop_epoch;
@@ -712,7 +712,7 @@ void Bindings::flush(ID3D12GraphicsCommandList* list) {
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   if (table_dirty) {
-    std::vector<uint32_t> words = shader::build_bindings(images, sampler_bindings, 256);
+    std::vector<uint32_t> words = shader::build_bindings(images.items(), sampler_bindings, 256);
     if (words.empty()) return;
     if (!slot_bits.empty()) {
       words[7] = static_cast<uint32_t>(words.size() * 4);  // the slot bits' place (header word 7)
@@ -958,7 +958,7 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   Bindings& b = bindings();
   ID3D12Resource* t = host.Get();
   std::vector<uint32_t> slots;
-  std::erase_if(b.images, [&](const shader::ImageBinding& i) {
+  b.images.erase_if([&](const shader::ImageBinding& i) {
     auto it = b.host_views.find(i.srv);
     if (it == b.host_views.end() || it->second != t) return false;
     slots.push_back(i.srv);
@@ -972,7 +972,7 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   std::erase_if(b.target_copies, [&](Bindings::TargetCopy& c) {
     if (c.target.Get() != t) return false;
     const uint32_t view = c.view;
-    std::erase_if(b.images, [view](const shader::ImageBinding& i) { return i.srv == view; });
+    b.images.erase_if([view](const shader::ImageBinding& i) { return i.srv == view; });
     copies.emplace_back(std::move(c.copy), view);
     return true;
   });

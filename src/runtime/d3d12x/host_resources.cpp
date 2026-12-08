@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -197,6 +198,8 @@ class ViewHeap {
 struct Host {
   std::mutex lock;
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> textures;  // by console resource
+  // Those of them that are depth textures (host_depth_covering walks these, not every texture).
+  std::unordered_set<const void*> depths;
   // Colour twins of depth textures (host_depth_twin), by console resource.
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> twins;
   std::map<std::pair<ID3D12Resource*, uint32_t>, D3D12_CPU_DESCRIPTOR_HANDLE> rtvs, dsvs;
@@ -222,6 +225,7 @@ void forget_host_targets() {
   Host& h = host();
   std::lock_guard g(h.lock);
   h.textures.clear();
+  h.depths.clear();
   h.twins.clear();
   h.rtvs.clear();
   h.dsvs.clear();
@@ -247,6 +251,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   uint64_t address = 0;
   if (!resource_memory(console_resource, &d, &address)) return nullptr;
   if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !(d.Flags & kGpuWritten)) return nullptr;
+  const bool depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
   if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
     // A depth texture shaders may also write: the views its memory had before it came.
     D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(d);
@@ -295,6 +300,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
          FAILED(hr) ? (" failed: 0x" + std::to_string(static_cast<unsigned long>(hr))).c_str() : "");
   }
   h.textures[console_resource] = t;  // a failure is remembered too: not tried every frame
+  if (depth) h.depths.insert(console_resource);
   {
     // (diagnosis) Another console resource with a host texture of its own at the same memory:
     // the title aliases them (placed resources), and here they are two textures.
@@ -502,10 +508,11 @@ ID3D12Resource* host_depth_twin(const void* console_resource, bool create) {
 const void* host_depth_covering(uint64_t address, uint64_t* base) {
   Host& h = host();
   std::lock_guard g(h.lock);
-  for (const auto& [console, texture] : h.textures) {
+  for (const void* console : h.depths) {
+    const auto t = h.textures.find(console);
     uint64_t at = 0;
     D3D12_RESOURCE_DESC d{};
-    if (!texture || !resource_memory(console, &d, &at) || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) continue;
+    if (t == h.textures.end() || !t->second || !resource_memory(console, &d, &at) || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) continue;
     // At most 8 bytes a texel over every plane (32-bit depth with stencil), padding aside.
     const uint64_t bound = d.Width * d.Height * std::max<uint64_t>(d.DepthOrArraySize, 1) * 8 + (1ull << 20);
     if (address >= at && address < at + bound) {
@@ -581,6 +588,7 @@ void forget_host_texture(const void* console_resource) {
   }
   gone = std::move(it->second);
   h.textures.erase(it);
+  h.depths.erase(console_resource);
   if (auto tw = h.twins.find(console_resource); tw != h.twins.end()) {
     twin = std::move(tw->second);
     h.twins.erase(tw);

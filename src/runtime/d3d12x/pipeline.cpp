@@ -241,8 +241,12 @@ void save_once(const std::string& name, const uint8_t* bytes, size_t size) {
   static std::set<std::string> saved;
   const std::filesystem::path dir = runtime_shader_dir();
   if (dir.empty() || name.empty()) return;
-  std::lock_guard g(lock);
-  if (!saved.insert(name).second) return;
+  {
+    // Only the names under the lock: the title makes its pipelines on many threads at once, and
+    // they waited here while one looked at the disk (run 25: eight threads, 70% of their first 10 s).
+    std::lock_guard g(lock);
+    if (!saved.insert(name).second) return;
+  }
   const std::filesystem::path file = dir / name;
   std::error_code ec;
   if (std::filesystem::exists(file, ec)) return;
