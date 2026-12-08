@@ -160,6 +160,58 @@ committed pool's, lazy without a tile, unmapped).
   reached 40.2 of 45 GB committed (24 GB RAM, 1.3 GB free). Most likely the same at 17:23. The
   worker is to size the lift's parallel work by the free memory Windows reports and fix what holds
   it. The dashboard also took the prebuild (`americas --compile`) for a game run: it no longer does.
+- **The losses at about 112k storage requests (runs 25-32, 2026-12-08 night): stale views.** Every
+  run lost the device at the world's first big load, a page fault at a wild heap index in a
+  different compute program each time. Three causes, found in order:
+  1. *DRED named the wrong program for indirect dispatches.* Each ExecuteIndirect's name was noted
+     before its dispatch, which is skipped when the program has no host pipeline (12 programs runs
+     dispatch are not lifted); every later ExecuteIndirect of the list took the name before its own
+     (runs 29-30 named dispatches of 0 groups). Now named as recorded (`record_indirect`). A
+     pipeline's program: `cache\shaders\dxil\rt6\cpipe-index.tsv` maps its blocks hash to it.
+  2. *Structured views off their stride* (819 UAVs null, their writes lost; 1,507 read-only views
+     on copies refreshed only before submissions, 7.4 GiB copied): windows start at 2 MiB, the
+     console's V# anywhere, and D3D12 starts a structured view at a whole element of its buffer.
+     Now a buffer is placed on the window's heap at the 64 KiB boundary below the view where its
+     first element starts (`host_aligned_buffer_at`): the view reads and writes the title's bytes in
+     place. Run 30: 484 such buffers, 1 view left (stride 64 at an address 16 past 64), copies
+     alive 135 instead of 1,507 and 35 MiB copied instead of 7.4 GiB.
+  3. *A constant buffer off 256 bytes, filled by a GPU copy.* The deterministic fault (runs 30-32:
+     the same address, list position and program `1c5d80d52445fe03`) read a texture's heap index
+     from cb15 (row 33) at `0xdea510b40`; the title stages its constants in a ring and copies them
+     on the GPU into its buffers before the dispatch. The shadow (D3D12 needs CBVs on 256 bytes)
+     was refreshed before the submission, before that copy ran: it held what the memory held before,
+     a pointer (`1087191324` as an index); the GPU snapshot showed `10773` there when it ran. Now
+     each lifted draw and dispatch refreshes its shadows in its own list first, once per list and
+     again after each GPU copy or fill of title memory the list records (`native_make_tables` with a
+     list, `native_title_written`). Run 33 passed 123k. Its loss: a shadow's own buffer let go
+     while a list recorded but not yet submitted still copied into it. Waiting for the lists held
+     queues keep (`bindings_release_after_lists`, run 34: 141k) missed lists still recording or
+     closed and not yet submitted; now each list's allocator holds the shadows it used
+     (`Allocator::keep`, `Shadow::users`) until the GPU is past it, and a shadow's place or buffer
+     goes only when none holds it.
+  Still open: GPU writes by dispatches (UAVs) into memory a later draw reads through a shadow are
+  not tracked (only copies and fills); the 12 programs not lifted are skipped (their consumers read
+  what is there).
+- **Run 35 (2026-12-08, 19:32): no lost device; out of host memory at 137k.** Process commit rose
+  from 17 to 31 GiB in the 20 frames before (working set flat at 16 GiB), 1-2 GiB of new private
+  allocations every look, mostly 15.8 MiB blocks (amdxc64.dll's, as on 11-27) and some 128 MiB
+  write-combined ones; one thread ran in amdxc64.dll for the whole 260 s of the world load; a
+  `bad_alloc` in `apply_title_writes` ended it. Run 34 had reached 27 GiB at 141k. Next run with
+  `AMERICAS_WATCH_COMMITS=1` (now sampling every 64th block after the first 6, and write-combined
+  commits of 32 MiB and up) to name the caller.
+- **Texture churn while the world loads (run 35).** 165,403 textures made in all (19.8 GiB, 22.8 GiB
+  of uploads) for 16,000 alive. Two causes found:
+  1. *A texture that cannot fit dropped thousands that could.* A 16.0 GiB texture asked for in a
+     15.1 GiB budget dropped 19,099 of 20,679 textures; 10,500 were asked for again within 8 s and
+     made again; it was not made all the same (a 7.8 GiB one later dropped 1,480). Now a texture that
+     does not fit even with every idle texture gone drops none and is said once with its T#, and the
+     budget is checked against what its copy takes (from its first held level with levels on
+     demand), not the whole texture. `drop_least_used` takes the dropped images out of the table in
+     one pass (one pass a texture walked every image for each).
+  2. *"Memory reused": 121,257 drops, 83,718 made again within 60 s.* add_texture drops a dirty
+     texture another one overlaps; neighbours that overlap only by our layout's size (256x256 BC1
+     textures 40 KiB apart, 80 KiB each by our layout) take turns dropping each other. Open: check
+     the layout's size against the console's for these, then drop only on a real reuse.
 
 ## The steps, in order
 

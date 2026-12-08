@@ -69,6 +69,13 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size);
 // own allocation, or the committed page pool where its pages lie in a row there (as
 // host_gpu_address); false when neither (native views, native_views.h).
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset);
+// As host_buffer_at, a buffer in which `address` lies a whole number of `element`-byte elements
+// from its start (`offset` a multiple of `element`): one placed on the heap of the window that
+// shows the memory, at a 64 KiB boundary below `address` (D3D12 starts a structured view at a whole
+// element of its buffer; the console's V# at any byte). False when none can be (the address not
+// on a multiple of the largest power of 2 in `element`, or memory with no heap to place on).
+bool host_aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset);
+uint64_t host_aligned_buffers();  // how many such buffers were placed (the frame summary)
 // A root view's buffer (no size: D3D12 checks no bounds): as host_buffer_at, the host memory
 // reaching as far past `address` as it can (a window kRootReach on, the whole run of lazy-pool
 // pages mapped from it in a row, with tiles).

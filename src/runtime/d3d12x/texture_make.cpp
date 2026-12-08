@@ -1,5 +1,7 @@
 #include "runtime/d3d12x/bindings_internal.h"
 
+#include <unordered_set>
+
 namespace am::rt::d3d12x {
 
 namespace binding {
@@ -50,6 +52,19 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
 // again on a miss or a view made, so it looks old; the drops that come back (Bindings::refaults_by)
 // show what that costs. Their memory is freed once the GPU is past them (reclaim); a shader that
 // still uses one asks for it again. The count dropped.
+// A texture made or named this recently is taken to be in use (the frames a miss takes to come
+// back as a texture and be read; #1 keeps its hosted textures idle 4 frames before they go).
+constexpr uint64_t kIdleFrames = 4;
+bool droppable(const Bindings* b, const Texture& t, uint64_t now) { return t.last_use + kIdleFrames <= b->frames && t.protect_until <= now; }
+// The video memory drop_least_used could free now (every texture it may drop).
+uint64_t droppable_bytes(const Bindings* b) {
+  const uint64_t now = GetTickCount64();
+  uint64_t bytes = 0;
+  for (const Texture& t : b->textures) {
+    if (droppable(b, t, now)) bytes += t.host_bytes ? t.host_bytes : t.size;
+  }
+  return bytes;
+}
 size_t drop_least_used(Bindings* b, uint64_t bytes) {
   // AMERICAS_TEXTURE_DROPS=0 (diagnosis): none dropped (a texture that does not fit is still not
   // made). Every lost device of runs 1202-1624 to 2006 was a GPU page fault shortly after a batch
@@ -59,9 +74,6 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
     return GetEnvironmentVariableA("AMERICAS_TEXTURE_DROPS", text, sizeof text) && text[0] == '0';
   }();
   if (off) return 0;
-  // A texture made or named this recently is taken to be in use (the frames a miss takes to come
-  // back as a texture and be read; #1 keeps its hosted textures idle 4 frames before they go).
-  constexpr uint64_t kIdleFrames = 4;
   const uint64_t now = GetTickCount64();
   struct Candidate {
     size_t index;
@@ -73,7 +85,7 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
   size_t unmapped = 0;
   for (size_t k = 0; k < b->textures.size(); ++k) {
     const Texture& t = b->textures[k];
-    if (t.last_use + kIdleFrames > b->frames || t.protect_until > now) continue;
+    if (!droppable(b, t, now)) continue;
     const bool mapped = gpu_maps(t.address, t.size);
     unmapped += !mapped;
     order.push_back({k, mapped, t.last_use});
@@ -87,13 +99,16 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
          format_bytes(bytes).c_str(), order.size(), b->textures.size(), static_cast<unsigned long long>(kIdleFrames), unmapped);
   }
   std::vector<bool> gone(b->textures.size(), false);
+  // The images of the textures dropped go in one pass at the end: a pass per texture walked every
+  // image for each (run 35: 19,099 textures dropped at once, of 20,679).
+  std::unordered_set<uint32_t> views_gone;
   uint64_t freed = 0;
   size_t drop = 0;
   for (const Candidate& c : order) {
     if (freed >= bytes) break;
     Texture& old = b->textures[c.index];
     const uint32_t view_index = old.view;
-    b->images.erase_if([view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
+    views_gone.insert(view_index);
     if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
       std::erase_if(b->dropped_at, [now](const auto& d) { return now - d.second >= kProtectMs; });
     }
@@ -106,6 +121,7 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
     ++drop;
   }
   if (drop) {
+    b->images.erase_if([&views_gone](const shader::ImageBinding& i) { return views_gone.count(i.srv) != 0; });
     ++g_drop_epoch;
     size_t k = 0;
     std::erase_if(b->textures, [&](const Texture&) { return gone[k++]; });
@@ -140,6 +156,27 @@ uint64_t next_texture_start(const std::vector<Texture>& textures, uint64_t addre
     if (t.address > address && t.address < next) next = t.address;
   }
   return next;
+}
+
+// The video memory a texture's copy takes as add_texture makes it: from its first held level on
+// with levels on demand (a 2D texture of several levels), else all of it.
+uint64_t copy_bytes(const Bindings* b, const D3D12_RESOURCE_DESC& resource, uint64_t address, const TextureLayout& layout, uint32_t mips) {
+  if (!levels_on_demand() || resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || mips <= 1 || layout.subresources.size() < mips) {
+    return layout.size;
+  }
+  const uint32_t first = std::min(first_held_level(address, layout, next_texture_start(b->textures, address)), mips - 1);
+  if (!first) return layout.size;
+  uint64_t bytes = 0;
+  bool tail = false;
+  for (uint32_t m = first; m < mips; ++m) {
+    const SubresourceLayout& s = layout.subresources[m];
+    if (s.in_tail) {
+      tail = true;
+    } else {
+      bytes += s.size;
+    }
+  }
+  return std::min(layout.size, bytes + (tail ? layout.block_bytes : 0));
 }
 
 // On by default since 2026-12-03 (runs 0749-0809: 2.4-4.1 GiB of levels not made, nothing
@@ -552,9 +589,13 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     present::HostGpu* gpu = present::host_gpu();
     Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
     DXGI_QUERY_VIDEO_MEMORY_INFO local{};
-    if (gpu && gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) &&
-        SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
-        local.CurrentUsage + layout.size > local.Budget) {
+    const bool over_budget = gpu && gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) &&
+                             SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
+                             local.CurrentUsage + layout.size > local.Budget;
+    // What its copy takes: from its first held level on with levels on demand (what is made
+    // below), not the whole texture.
+    const uint64_t need = over_budget ? copy_bytes(b, resource, address, layout, mips) : layout.size;
+    if (over_budget && local.CurrentUsage + need > local.Budget) {
       uint64_t leaving = 0;
       // What is on its way out, by why (1-2: reached only through the table; else named by lists)
       // and by what it waits for: the table version, the frames/held lists, or its fence.
@@ -565,8 +606,13 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         (e.why == 1 || e.why == 2 ? by_table : by_lists) += e.bytes;
         (e.fence ? wait_fence : b->version_done < e.version ? wait_version : wait_named) += e.bytes;
       }
-      const uint64_t over = local.CurrentUsage + layout.size - local.Budget;
-      const size_t drop = leaving < over ? drop_least_used(b, over - leaving) : 0;
+      const uint64_t over = local.CurrentUsage + need - local.Budget;
+      // One that cannot fit even with every idle texture dropped drops none (run 35: for a 16.0
+      // GiB texture in a budget of 15.1 GiB, 19,099 of 20,679 textures were dropped, 10,500 of them
+      // asked for again within 8 s and made again, and it was not made all the same).
+      const uint64_t idle = droppable_bytes(b);
+      const bool cannot_fit = leaving + idle < over;
+      const size_t drop = !cannot_fit && leaving < over ? drop_least_used(b, over - leaving) : 0;
       // One the budget dropped within kProtectMs and a shader asks for again is in use (read
       // through the table every frame, so its last_use looked old): made now anyway, the room
       // taken from others, and kept (protect_until). Refused, the probe programs read zeros
@@ -579,14 +625,26 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         const uint64_t n = ++b->remade_over_budget;
         if (n <= 4 || n % 500 == 0) {
           logf("bindings: video memory %s of %s: a %s texture dropped lately and asked for again is made anyway (%llu so far)",
-               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
+               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(need).c_str(),
                static_cast<unsigned long long>(n));
         }
       } else {
         const uint64_t n = ++b->budget_refusals;
+        if (cannot_fit) {
+          static std::atomic<int> told{0};
+          if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+            logf("bindings: video memory %s of %s: a %s texture cannot fit (%s idle, %s on its way out): not made, none dropped; "
+                 "%llux%u x%u, %u mips, format %u, type %u, mode %u, at 0x%llx; T# %08x %08x %08x %08x %08x %08x %08x %08x",
+                 format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(need).c_str(),
+                 format_bytes(idle).c_str(), format_bytes(leaving).c_str(), static_cast<unsigned long long>(width), height,
+                 resource.DepthOrArraySize, mips, static_cast<uint32_t>(resource.Format), words[3] >> 28, layout.swizzle_mode,
+                 static_cast<unsigned long long>(address), words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+          }
+          return;
+        }
         if (n <= 8 || n % 1000 == 0) {
           logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu least recently used dropped, %s on its way out",
-               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(layout.size).c_str(),
+               format_bytes(local.CurrentUsage).c_str(), format_bytes(local.Budget).c_str(), format_bytes(need).c_str(),
                static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
           logf("bindings: on its way out: %s through the table, %s named by lists; waiting for the table version %s, frames or held lists %s, "
                "the fence %s (table version %llu done of %llu, frame %llu, oldest held list epoch %llu)",

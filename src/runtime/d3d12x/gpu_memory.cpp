@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,6 +47,9 @@ struct Window {
   uint64_t allocation_end = 0;  // the end of the title allocation it is over (title windows)
   ComPtr<ID3D12Heap> heap;
   ComPtr<ID3D12Resource> buffer;
+  // Buffers placed on `heap` at 64 KiB boundaries in it (aligned_buffer_at), by offset and size:
+  // structured views whose first element the window's own buffer cannot start them at.
+  std::map<std::pair<uint64_t, uint64_t>, ComPtr<ID3D12Resource>> aligned;
 };
 
 void forget_memory();  // at a reattach (GpuMemory::forget)
@@ -877,6 +881,7 @@ struct GpuMemory {
     uploads.clear();
     rebuild_plan.clear();  // for the lost device's copies
     for (Window& w : windows) {
+      w.aligned.clear();
       w.buffer.Reset();
       w.heap.Reset();
     }
@@ -1304,6 +1309,63 @@ struct GpuMemory {
     return true;
   }
 
+  // A buffer over title memory [address, address + size) in which `address` lies a whole number of
+  // `element`-byte elements from its start (D3D12 starts a structured view at a whole element of
+  // its buffer; the console's V# starts at any byte, so a window's own buffer, at the window's 2 MiB
+  // boundary, starts few of the title's structured views): a buffer placed on the heap of the window
+  // that shows the memory, at the 64 KiB boundary (D3D12's placement alignment) T at or below
+  // `address` with address - T a multiple of `element`, over [T, address + size) and on to the end
+  // of that 2 MiB part. The view reads and writes the title's bytes in place: before, such a view
+  // read an aligned copy refreshed only between submissions (not what the GPU wrote in between),
+  // and a UAV was null (its writes lost). Title windows and the pool's (their buffers are placed at
+  // offset 0 of a heap); a lazy-pool chunk's reserved copy has no heap to place on. Under lock.
+  bool aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset) {
+    constexpr uint64_t kPlace = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (!element || !size) return false;
+    const uint64_t g = std::gcd(uint64_t{element}, kPlace), r = address % kPlace;
+    if (r % g) return false;  // no whole number of elements from a 64 KiB boundary reaches it
+    // k elements back, k * element = r (mod kPlace): k = (r / g) * (element / g)^-1 mod kPlace / g,
+    // element / g odd (its inverse modulo 2^64 by Newton's iteration, 3 bits right doubling 5 times).
+    const uint64_t odd = element / g, m = kPlace / g;
+    uint64_t inverse = odd;
+    for (int i = 0; i < 5; ++i) inverse *= 2 - odd * inverse;
+    const uint64_t back = (r / g) * inverse % m * element;
+    if (back > address) return false;
+    const uint64_t start = address - back;
+    ID3D12Resource* shown = nullptr;
+    uint64_t at = 0;
+    if (!buffer_at(start, back + size, false, &shown, &at) || at % kPlace) return false;
+    Window* w = nullptr;
+    for (Window& x : windows) {
+      if (x.buffer.Get() == shown && x.heap) {
+        w = &x;
+        break;
+      }
+    }
+    if (!w) return false;
+    const uint64_t end = std::min(w->size, (at + back + size + kViewPart - 1) / kViewPart * kViewPart);
+    ComPtr<ID3D12Resource>& placed = w->aligned[{at, end - at}];
+    if (!placed) {
+      D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, end - at, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                             D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      if (FAILED(device->CreatePlacedResource(w->heap.Get(), at, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&placed)))) {
+        w->aligned.erase({at, end - at});
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+          logf("gpu memory: no buffer placed at +%s of the window over 0x%s (%s)", format_bytes(at).c_str(), hex(w->base).c_str(),
+               format_bytes(end - at).c_str());
+        }
+        return false;
+      }
+      placed->SetName(widen("aligned buffer at +" + format_bytes(at) + " of the window over 0x" + hex(w->base)).c_str());
+      ++aligned_buffers;
+    }
+    *resource = placed.Get();
+    *offset = back;
+    return true;
+  }
+  uint64_t aligned_buffers = 0;  // placed so far (the frame summary)
+
   // Why buffer_at gives no buffer for [address, address + size) (the log's reason for a view made
   // null): the memory's kind there, the pool's views over it, the lazy pool's entry. Under lock.
   std::string unreachable_why(uint64_t address, uint64_t size) {
@@ -1563,6 +1625,21 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
   return m && m->buffer_at(address, size, false, resource, offset);
+}
+
+bool host_aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset) {
+  *resource = nullptr;
+  *offset = 0;
+  if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
+  open_pool_if_ready();
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  return m && m->aligned_buffer_at(address, size, element, resource, offset);
+}
+
+uint64_t host_aligned_buffers() {
+  std::lock_guard g(memory().lock);
+  return memory().aligned_buffers;
 }
 
 bool host_root_buffer_at(uint64_t address, ID3D12Resource** resource, uint64_t* offset) {

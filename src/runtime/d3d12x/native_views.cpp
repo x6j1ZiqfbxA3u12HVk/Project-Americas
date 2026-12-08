@@ -18,6 +18,7 @@
 #include <numeric>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/text.h"
@@ -123,7 +124,7 @@ enum Count {
   kMadeTextureSrv, kMadeTextureUav, kMadeBufferSrv, kMadeBufferUav, kMadeCbv, kMadeSampler, kMadeNull, kUnchanged,
   kTextureMissing, kTextureOnCbv, kBufferUnknown, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
-  kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kCounts
+  kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -133,7 +134,8 @@ constexpr const char* kCountNames[kCounts] = {
     "unreadable slot", "host heap not made", "slot past the host heap", "buffer descriptors the title wrote (counted again as made)",
     "buffer of no bytes",
     "buffer views made on an aligned copy (offset off their element or 256 bytes)",
-    "CBV slots read as the V# of their first 16 bytes (other words after it)"};
+    "CBV slots read as the V# of their first 16 bytes (other words after it)",
+    "structured views made on a buffer placed over their memory where their first element starts (in place, not a copy)"};
 
 struct Native {
   std::mutex lock;
@@ -181,8 +183,23 @@ struct Native {
     bool used = true;      // bound since the last copy check
     uint64_t last_use = 0; // GetTickCount64
     uint32_t generation = 0;
+    uint64_t serial = 0;  // never reused (an index is): for the lists' refreshed sets (fresh)
+    // Held by the allocators of the lists that used it (native_make_tables' `keep`), so its place
+    // outlives them (ShadowGone::users).
+    std::shared_ptr<void> users = std::make_shared<char>(char{0});
     std::vector<std::pair<HostHeap*, uint32_t>> slots;  // host slots made on it
   };
+  uint64_t next_shadow_serial = 1;
+  // Per host list being recorded, the shadows refreshed in it (native_make_tables with a list)
+  // since it began or since it last wrote title memory on the GPU (native_title_written): a draw or
+  // dispatch reads a shadow as the title's bytes are when the GPU reaches it, as the console reads
+  // them. Copied only before each submission, a shadow missed what the GPU wrote meanwhile: the
+  // title copies its constants on the GPU (a staging ring into its buffers), and a program read a
+  // constant buffer off 256 bytes from a copy made before that copy ran, a heap index out of what
+  // the memory held before, and the GPU faulted (runs 29-32, 2026-12-08).
+  std::mutex fresh_lock;  // taken inside `lock` where both are
+  std::unordered_map<const ID3D12GraphicsCommandList*, std::unordered_set<uint64_t>> fresh;
+  uint64_t shadow_list_copies = 0;
   std::vector<std::unique_ptr<Shadow>> shadows;  // by index (Slot::shadow - 1); null: free index
   std::vector<uint32_t> free_shadows;
   std::unordered_map<BufferKey, uint32_t, BufferKeyHash> shadow_index;
@@ -195,11 +212,19 @@ struct Native {
   };
   ShadowClass shadow_classes[kShadowClasses];
   // Places and buffers given back, free once the GPU is past `fence`.
+  // A place is free again once the GPU is past `fence` (the work submitted when it was given back)
+  // and no list that used it holds it (`users`: its lists' allocators keep Shadow::users until the
+  // GPU is past them). A list recorded but not yet submitted may still copy into it
+  // (native_make_tables): with the fence alone, such a list's copy reached a shadow's own buffer
+  // after it was let go and the GPU faulted (run 33); waiting for the lists held queues keep
+  // (bindings_release_after_lists) missed lists still recording or closed and not yet submitted
+  // (run 34, 2026-12-08).
   struct ShadowGone {
-    uint64_t fence;
+    uint64_t fence;  // 0: at once (a lost device's)
     int32_t cls;
     uint32_t place;
     ComPtr<ID3D12Resource> own;
+    std::weak_ptr<void> users;
   };
   std::vector<ShadowGone> shadows_gone;
   uint32_t shadow_generation = 0;
@@ -430,7 +455,7 @@ void shadow_free(Native& n, uint32_t index, uint64_t fence) {
     s.shadow = 0;
     std::memset(heap->words(slot), 0, heap->size);  // (not made: zeros, so a scan or bind makes it again)
   }
-  if (sh->cls >= 0 || sh->own) n.shadows_gone.push_back({fence, sh->cls, sh->place, std::move(sh->own)});
+  if (sh->cls >= 0 || sh->own) n.shadows_gone.push_back({fence, sh->cls, sh->place, std::move(sh->own), sh->users});
   n.shadow_index.erase(sh->key);
   sh.reset();
   n.free_shadows.push_back(index);
@@ -460,6 +485,7 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
     // What the title's view holds (a CBV's last 256-byte row only as far as the host's buffer goes).
     sh->bytes = std::min<uint64_t>(view_bytes, src->GetDesc().Width - src_offset);
     sh->generation = generation;
+    sh->serial = n.next_shadow_serial++;
     const uint64_t align = cbv ? D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT : std::max<uint64_t>(element, 16);
     if (!shadow_place(n, *sh, view_bytes, align)) return false;
     if (n.free_shadows.empty()) {
@@ -554,6 +580,14 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   if (!element) {
     count(kBufferPlain);
     return false;
+  }
+  ID3D12Resource* placed = nullptr;
+  uint64_t placed_at = 0;
+  if (offset % align && b.stride && !b.raw && host_aligned_buffer_at(b.address, b.bytes, element, &placed, &placed_at)) {
+    // A structured view whose stride does not divide its offset in the window: on a buffer placed
+    // over the same memory where its first element starts (host_aligned_buffer_at), in place.
+    resource = placed, offset = placed_at;
+    count(kPlaced);
   }
   if (offset % align) {
     // Read-only views on a shadow (make_shadowed); a UAV's writes would not reach the title's
@@ -984,11 +1018,17 @@ uint64_t native_view_slot_released(uint32_t index) {
   return g_release_taken;  // the pass that takes it is a later one
 }
 
-void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args) {
+void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args, ID3D12GraphicsCommandList* list,
+                        std::vector<std::shared_ptr<void>>* keep) {
   if (!native_heaps_on()) return;
   Native& n = native();
   std::lock_guard g(n.lock);
   take_released(n);
+  // The shadows the tables' slots are made on, to refresh in `list` before its draw or dispatch.
+  std::vector<uint32_t> stale;
+  const auto note_shadow = [&](const HostHeap& h, uint32_t slot) {
+    if (const uint32_t s = list ? h.slots[slot].shadow : 0) stale.push_back(s - 1);
+  };
   const size_t params = std::min(rs.parameters.size(), count_args);
   for (size_t k = 0; k < params; ++k) {
     const RootParameter& p = rs.parameters[k];
@@ -1025,10 +1065,63 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
           break;
         }
         make_slot(n, h, static_cast<uint32_t>(slot), r.type);
+        note_shadow(h, static_cast<uint32_t>(slot));
       }
       at = start + r.count;
     }
   }
+  if (stale.empty()) return;
+  // Those not refreshed in this list since its last write of title memory: copied now, in the
+  // list's order (the title's bytes as the GPU has them when it reaches this draw or dispatch).
+  const uint32_t generation = present::gpu_generation();
+  std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
+  {
+    std::lock_guard f(n.fresh_lock);
+    std::unordered_set<uint64_t>& fresh = n.fresh[list];
+    const uint64_t now = GetTickCount64();
+    for (const uint32_t k : stale) {
+      Native::Shadow* sh = k < n.shadows.size() ? n.shadows[k].get() : nullptr;
+      if (!sh || !sh->dst || !sh->src || sh->generation != generation) continue;
+      sh->used = true;  // bound (native_record_shadows gives back those not bound for a while)
+      sh->last_use = now;
+      if (!fresh.insert(sh->serial).second) continue;
+      if (keep) keep->push_back(sh->users);  // its place outlives this list
+      auto it = std::find_if(by_dst.begin(), by_dst.end(), [&](const auto& e) { return e.first == sh->dst; });
+      if (it == by_dst.end()) it = by_dst.insert(by_dst.end(), {sh->dst, {}});
+      it->second.push_back(k);
+    }
+  }
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  for (const auto& [dst, list_of] : by_dst) {
+    b.Transition = {dst, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1, &b);
+    for (const uint32_t k : list_of) {
+      Native::Shadow& sh = *n.shadows[k];
+      list->CopyBufferRegion(dst, sh.dst_offset, sh.src, sh.src_offset, sh.bytes);
+      sh.copied = true;
+      ++n.shadow_list_copies;
+      n.shadow_copied_bytes += sh.bytes;
+    }
+    b.Transition = {dst, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+    list->ResourceBarrier(1, &b);
+  }
+}
+
+void native_list_begun(const ID3D12GraphicsCommandList* list) {
+  if (!native_heaps_on()) return;
+  Native& n = native();
+  std::lock_guard f(n.fresh_lock);
+  n.fresh.erase(list);
+}
+
+void native_title_written(const ID3D12GraphicsCommandList* list, uint64_t /*address*/, uint64_t /*bytes*/) {
+  if (!native_heaps_on()) return;
+  Native& n = native();
+  std::lock_guard f(n.fresh_lock);
+  // Every shadow refreshed again at its next use in this list (not only those over the bytes
+  // written: a shadow's bytes may lie in a window, the pool or the mirror alike).
+  if (const auto it = n.fresh.find(list); it != n.fresh.end()) it->second.clear();
 }
 
 namespace {
@@ -1254,7 +1347,7 @@ void snapshots_at_loss() {
 }  // namespace
 
 void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& text, int instance, const std::vector<DescribedView>& views,
-                           const std::string& constants) {
+                           const std::string& constants, std::vector<std::shared_ptr<void>>* keep) {
   present::HostGpu* gpu = present::host_gpu();
   if (!list || !gpu || views.empty()) return;
   auto s = std::make_shared<Snapshot>();
@@ -1305,6 +1398,7 @@ void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& t
     if (s->copied[i]) list->CopyBufferRegion(s->readback.Get(), s->at[i], from[i].first, from[i].second, s->copied[i]);
   }
   list->ResourceBarrier(1, &uav);
+  if (keep) keep->push_back(s);  // the list's allocator holds it until the GPU is past the list
   Snapshots& ss = snapshots();
   std::shared_ptr<Snapshot> old;
   {
@@ -1317,7 +1411,9 @@ void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& t
       ss.ring.pop_front();
     }
   }
-  if (old) bindings_release_after_lists(std::move(old));  // a list may still copy into it
+  // A list may still copy into it: held by that list's allocator (`keep`), or else until the
+  // lists held queues keep are done.
+  if (old && !keep) bindings_release_after_lists(std::move(old));
 }
 
 void native_make_written() {
@@ -1401,6 +1497,7 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
   // Places given back whose work the GPU is past: free again (on a lost device's, at once).
   std::erase_if(n.shadows_gone, [&](Native::ShadowGone& g) {
     if (g.fence && !gpu->done(g.fence)) return false;
+    if (g.fence && !g.users.expired()) return false;  // a list not yet past holds it
     if (g.cls >= 0 && !g.own) n.shadow_classes[g.cls].free.push_back(g.place);
     else if (g.own) n.shadow_bytes -= std::min<uint64_t>(n.shadow_bytes, g.own->GetDesc().Width);
     return true;
@@ -1468,7 +1565,7 @@ std::string native_counts() {
     text += std::string(kCountNames[c]) + " " + std::to_string(v);
   }
   size_t buffers = 0, samplers = 0, heaps = 0, shadows = 0;
-  uint64_t shadow_bytes = 0, shadow_copies = 0, shadow_copied = 0, shadows_freed = 0;
+  uint64_t shadow_bytes = 0, shadow_copies = 0, shadow_copied = 0, shadows_freed = 0, list_copies = 0;
   {
     std::lock_guard g(n.lock);
     {
@@ -1480,6 +1577,7 @@ std::string native_counts() {
     shadows = n.shadows.size() - n.free_shadows.size();
     shadow_bytes = n.shadow_bytes;
     shadow_copies = n.shadow_copies;
+    list_copies = n.shadow_list_copies;
     shadow_copied = n.shadow_copied_bytes;
     shadows_freed = n.shadows_freed;
   }
@@ -1500,7 +1598,8 @@ std::string native_counts() {
   return "slots made: " + (text.empty() ? std::string("none") : text) + "; views known: " + std::to_string(buffers) + " buffers, " +
          std::to_string(samplers) + " samplers; title heaps " + std::to_string(heaps) + "; aligned copies of views: " + std::to_string(shadows) +
          " alive in " + format_bytes(shadow_bytes) + ", " + std::to_string(shadows_freed) + " given back, copied " + std::to_string(shadow_copies) +
-         " times (" + format_bytes(shadow_copied) + ")" + scans;
+         " times before submissions and " + std::to_string(list_copies) + " in lists before their draws and dispatches" +
+         " (" + format_bytes(shadow_copied) + "); buffers placed for structured views " + std::to_string(host_aligned_buffers()) + scans;
 }
 
 }  // namespace am::rt::d3d12x

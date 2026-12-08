@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <vector>
 
 #include "runtime/d3d12x/root_signature.h"
@@ -69,8 +70,19 @@ std::string native_fault_owner(uint64_t va);
 
 // A draw or dispatch is recorded with `rs` and these root arguments (`args[k]`: a table's GPU
 // handle, the title heap address of its first descriptor): each table's slots are made where the
-// title's slots changed since.
-void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count);
+// title's slots changed since. With `list` (lifted draws and dispatches), the shadows those slots
+// are made on that `list` has not refreshed since it began or last wrote title memory on the GPU
+// are copied from the title's bytes in it now, before the draw or dispatch (the bytes as the GPU
+// has them when it gets there; native_record_shadows copies only before each submission).
+// `keep` (the list's allocator's) takes a hold on each shadow the list uses, so its place is not
+// given to another shadow, nor its buffer let go, before the GPU is past the list.
+void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count, ID3D12GraphicsCommandList* list = nullptr,
+                        std::vector<std::shared_ptr<void>>* keep = nullptr);
+// A host list begins recording: none of the shadows is refreshed in it yet.
+void native_list_begun(const ID3D12GraphicsCommandList* list);
+// `list` wrote title memory [address, address + bytes) on the GPU (a copy or fill of the title's):
+// the shadows it reads after this are refreshed again first.
+void native_title_written(const ID3D12GraphicsCommandList* list, uint64_t address, uint64_t bytes);
 
 // Before each submission (lifted mode): every slot of the host heaps whose title slot holds
 // something else than it was made from is made again. The title's root signatures index the
@@ -96,7 +108,7 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
 // `list` before it, into a readback buffer kept mapped; at a device loss the newest snapshots the
 // GPU reached (a hung draw's among them) are written to <logs>\describe\<text>-gpu-<n>-at-loss.
 void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& text, int instance, const std::vector<DescribedView>& views,
-                           const std::string& constants);
+                           const std::string& constants, std::vector<std::shared_ptr<void>>* keep = nullptr);
 
 // Lifted mode's stages: every stage, or those AMERICAS_LIFTED_STAGES lists ("cs,ps": a frame-lab
 // switch that keeps the other stages translated, to compare pictures; never for game runs).
