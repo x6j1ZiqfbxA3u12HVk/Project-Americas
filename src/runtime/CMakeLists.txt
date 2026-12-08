@@ -28,6 +28,7 @@ add_library(am_runtime STATIC
   hle/audio_streams.cpp
   hle/d3d12x.cpp
   d3d12x/bindings.cpp
+  d3d12x/native_views.cpp
   d3d12x/feedback.cpp
   d3d12x/copy.cpp
   d3d12x/target_dump.cpp

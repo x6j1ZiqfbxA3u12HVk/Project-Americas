@@ -93,6 +93,11 @@ uint32_t image_format(uint32_t dxgi_format);
 // there is none (distinct T#s for every view format: the binding table keys images by T#).
 uint32_t view_format_code(uint32_t dxgi_format);
 
+// The views of the texture a T# names (native heaps, native_views.h): its image's srv, alt (a
+// cube's 2D array) and uav slots in the shader heap (0: none), made from title memory first if the
+// table has no image of it; false when none can be made.
+bool bindings_image_views(const uint32_t words[8], uint32_t views[3], uint32_t* flags);
+
 // (Diagnosis) The T#s made so far whose memory starts in [at, at + size): logged.
 void bindings_report_views_in(uint64_t at, uint64_t size, const char* what);
 

@@ -143,6 +143,22 @@ bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil) {
   return !dxil.empty();
 }
 
+bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
+  TitleProcess* p = process();
+  if (marker.empty() || !p || p->cache_dir().empty()) return false;
+  std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (marker + ".dxil"), std::ios::binary);
+  if (!in) {
+    static std::mutex lock;
+    static std::set<std::string> told;
+    std::lock_guard g(lock);
+    if (told.insert(marker).second && told.size() <= 64) logf("gpu: no lifted program %s: its pipeline is not made", marker.c_str());
+    return false;
+  }
+  dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  feedback_note_program(marker);
+  return !dxil.empty();
+}
+
 bool load_precompiled_split(const std::string& marker, SplitProgram& out) {
   TitleProcess* p = process();
   if (marker.empty() || !p || p->cache_dir().empty()) return false;

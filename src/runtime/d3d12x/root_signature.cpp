@@ -1,12 +1,16 @@
 #include "runtime/d3d12x/root_signature.h"
 
+#include <wrl/client.h>
+
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <utility>
 
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/log.h"
+#include "runtime/present/host_gpu.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -196,6 +200,10 @@ bool parse_raw(const uint8_t* data, size_t size, RootSignatureDesc& out) {
 struct RootSignature : Object {
   RootSignatureDesc desc;
   std::vector<uint8_t> bytes;  // as created from
+  // Made on the host for lifted programs (host_root_signature), on device `host_generation`.
+  std::mutex host_lock;
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> host;
+  uint32_t host_generation = UINT32_MAX;
 };
 
 HRESULT WINAPI root_signature_set_name(Object*, const wchar_t*) { return S_OK; }
@@ -361,6 +369,40 @@ void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const u
     if ((desc.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) && at < count) sgprs[at++] = static_cast<uint32_t>(heaps[0]);
     if ((desc.flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) && at < count) sgprs[at++] = static_cast<uint32_t>(heaps[1]);
   }
+}
+
+ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t>* blob_out) {
+  Object* o = object_of_kind(const_cast<void*>(object), root_signature_kind());
+  present::HostGpu* gpu = present::host_gpu();
+  if (!o || !gpu) return nullptr;
+  auto* rs = static_cast<RootSignature*>(o);
+  // As D3D12 1.0 describes it: every descriptor and its data volatile (the host heaps' slots are
+  // made when draws are recorded, and made again when the title's slots change), and only
+  // D3D12's own flags (the console's are above them).
+  RootSignatureDesc d = rs->desc;
+  d.version = 1;
+  d.flags &= 0xFFFu;
+  for (RootParameter& p : d.parameters) {
+    p.flags = 0;
+    for (RootRange& r : p.ranges) r.flags = 0;
+  }
+  for (D3D12_STATIC_SAMPLER_DESC1& s : d.samplers) s.Flags = D3D12_SAMPLER_FLAG_NONE;
+  const std::vector<uint8_t> blob = serialize_root_signature(d);
+  if (blob_out) *blob_out = blob;
+  std::lock_guard g(rs->host_lock);
+  const uint32_t generation = present::gpu_generation();
+  if (rs->host_generation == generation) return rs->host.Get();
+  rs->host.Reset();
+  rs->host_generation = generation;
+  const HRESULT made = gpu->device->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&rs->host));
+  if (FAILED(made)) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      logf("d3d12x: the host takes no root signature like the title's %p (%zu parameters, %zu samplers, flags 0x%x): 0x%08lx", object,
+           d.parameters.size(), d.samplers.size(), d.flags, static_cast<unsigned long>(made));
+    }
+  }
+  return rs->host.Get();
 }
 
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* /*riid*/, void** out) {

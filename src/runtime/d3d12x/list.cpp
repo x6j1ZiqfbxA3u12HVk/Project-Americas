@@ -37,6 +37,7 @@
 #include "core/text.h"
 #include "host/dxc_compile.h"
 #include "shader/translate.h"
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/d3d12x.h"
@@ -158,6 +159,10 @@ struct HostList {
   // addresses, which programs that index the heaps directly read from their user SGPRs.
   uint64_t heap_address[2] = {0, 0};
   bool compute_bound = false;  // the translated compute root signature and table are set
+  // Lifted mode (native_views.h): the host heaps set last (SetDescriptorHeaps), and the title's
+  // compute root signature whose host twin is set.
+  ID3D12DescriptorHeap* native_heaps[2] = {};
+  const void* native_compute_root = nullptr;
   // Compute state, kept apart from graphics as D3D12 does.
   const void* compute_root_signature = nullptr;
   uint64_t compute_args[kParams] = {};
@@ -810,8 +815,78 @@ D3D12_GPU_VIRTUAL_ADDRESS set_heaps(HostList& h, ID3D12GraphicsCommandList* list
     if (!heaps[0] || !heaps[1]) return 0;
     list->SetDescriptorHeaps(2, heaps);
     h.heaps_set = true;
+    h.native_heaps[0] = h.native_heaps[1] = nullptr;
   }
   return bindings_table();
+}
+
+// Lifted mode (native_views.h): a dispatch of a lifted program, bound as a PC title binds: the
+// host heaps behind the title's, the title's root signature made on the host, its arguments (a
+// table's handle at the same slot of the host heap, a root view's title address as the host's,
+// constants as given). Returns false when the dispatch cannot be bound (counted, skipped).
+bool bind_lifted_compute(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs) {
+  ID3D12RootSignature* root = host_root_signature(h.compute_root_signature);
+  if (!root) {
+    note_skip("lifted dispatch: the host takes no root signature like the title's");
+    return false;
+  }
+  native_make_tables(rs, h.compute_args, HostList::kParams);
+  ID3D12DescriptorHeap* heaps[2] = {};
+  const uint32_t count = native_heaps_for(h.heap_address, heaps);
+  if (count && (heaps[0] != h.native_heaps[0] || (count > 1 ? heaps[1] : nullptr) != h.native_heaps[1])) {
+    list->SetDescriptorHeaps(count, heaps);
+    h.native_heaps[0] = heaps[0];
+    h.native_heaps[1] = count > 1 ? heaps[1] : nullptr;
+    h.heaps_set = false;  // the translated programs' heaps are set again at their next draw
+  }
+  if (h.native_compute_root != h.compute_root_signature || h.compute_bound) {
+    list->SetComputeRootSignature(root);
+    h.native_compute_root = h.compute_root_signature;
+    h.compute_bound = false;  // the translated root signature is set again at its next dispatch
+  }
+  for (size_t k = 0; k < rs.parameters.size() && k < HostList::kParams; ++k) {
+    const RootParameter& p = rs.parameters[k];
+    const UINT slot = static_cast<UINT>(k);
+    switch (p.type) {
+      case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+        const D3D12_GPU_DESCRIPTOR_HANDLE g = native_gpu_handle(h.compute_args[k]);
+        if (!g.ptr) {
+          note_skip("lifted dispatch: a table outside the host heaps");
+          return false;
+        }
+        list->SetComputeRootDescriptorTable(slot, g);
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
+        std::vector<uint32_t> values = h.compute_constants[k];
+        values.resize(p.constants, 0u);
+        if (!values.empty()) list->SetComputeRoot32BitConstants(slot, p.constants, values.data(), 0);
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_CBV:
+      case D3D12_ROOT_PARAMETER_TYPE_SRV:
+      case D3D12_ROOT_PARAMETER_TYPE_UAV: {
+        const uint64_t at = h.compute_args[k];
+        const D3D12_GPU_VIRTUAL_ADDRESS va = at ? host_gpu_address(at, 4) : 0;
+        if (!va) {
+          note_skip("lifted dispatch: a root view the host cannot reach");
+          return false;
+        }
+        if (p.type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+          if (va % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) note_skip("lifted dispatch: a root constant buffer off 256 bytes (bound as it is)");
+          list->SetComputeRootConstantBufferView(slot, va);
+        } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+          list->SetComputeRootShaderResourceView(slot, va);
+        } else {
+          list->SetComputeRootUnorderedAccessView(slot, va);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return true;
 }
 
 // With DRED: each recording's dispatches, ExecuteIndirects and mesh dispatches, in order (what
@@ -1563,6 +1638,54 @@ bool builder_runs() {
   return frame >= g_builder_rests_until;
 }
 
+// A lifted program's dispatch (bind_lifted_compute): its groups as the translated dispatch counts
+// them (DispatchX counted in threads: the groups that hold them).
+void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, ID3D12PipelineState* pso, const RootSignatureDesc& rs,
+                     const Indirect* indirect) {
+  if (indirect) {
+    ++g_dispatches_skipped;
+    note_skip("lifted dispatch: indirect (the title's command signature on the host: to come)");
+    return;
+  }
+  uint64_t gx = static_cast<uint32_t>(c.a[0]), gy = static_cast<uint32_t>(c.a[1]), gz = static_cast<uint32_t>(c.a[2]);
+  if (c.op == 80 && (c.a[3] & 0x20)) {
+    uint32_t size[3];
+    if (!compute_group_size(h.pipeline, size)) {
+      ++g_dispatches_skipped;
+      note_skip("lifted dispatch: counted in threads, group size not known");
+      return;
+    }
+    gx = (gx + size[0] - 1) / size[0];
+    gy = (gy + size[1] - 1) / size[1];
+    gz = (gz + size[2] - 1) / size[2];
+  }
+  if (gx > 65535 || gy > 65535 || gz > 65535) {
+    ++g_dispatches_skipped;
+    note_skip("lifted dispatch: over 65,535 groups a dimension");
+    return;
+  }
+  if (gx == 0 || gy == 0 || gz == 0) return;
+  if (op_left_out(h.pipeline, "dispatch")) return;
+  if (!bind_lifted_compute(h, list, rs)) {
+    ++g_dispatches_skipped;
+    return;
+  }
+  if (present::dred_enabled()) {
+    note_name(h.dred_name, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
+                                 "x" + std::to_string(gz));
+  }
+  list->SetPipelineState(pso);
+  const int64_t timed = timing_begin(list, [&] { return "lifted CS " + compute_marker_of(h.pipeline).substr(0, 16); });
+  list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
+  if (barrier_after_each_dispatch()) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    list->ResourceBarrier(1, &b);
+  }
+  timing_end(list, timed);
+  ++g_dispatches_run;
+}
+
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   // AMERICAS_NO_COMPUTE=1 skips dispatches (to tell compute's part in a picture apart).
   static const bool no_compute = GetEnvironmentVariableA("AMERICAS_NO_COMPUTE", nullptr, 0) != 0;
@@ -1649,6 +1772,11 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     }
     return;
   }
+  if (compute_pipeline_lifted(h.pipeline)) {
+    lifted_dispatch(h, list, c, pso, *rs, indirect);
+    return;
+  }
+  native_make_tables(*rs, h.compute_args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
   const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
   if (!table) {
     ++g_dispatches_skipped;
@@ -2296,6 +2424,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     }
     return;
   }
+  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
   // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
   // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
   if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
@@ -2443,6 +2572,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     }
     return;
   }
+  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
   // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
   // elsewhere, and to bisect a frame's draws in the lab.
   if (skip_draws_of(h.pipeline)) {
@@ -5563,6 +5693,7 @@ void log_memory(uint64_t frame) {
        static_cast<unsigned long long>(frame), format_bytes(pm.PrivateUsage).c_str(), format_bytes(pm.WorkingSetSize).c_str(),
        format_bytes(ts.physical_allocated).c_str(), format_bytes(ts.physical_committed).c_str(), gpu_text.c_str(),
        format_bytes(ram.ullAvailPhys).c_str(), format_bytes(ram.ullTotalPhys).c_str(), host_memory_counts().c_str());
+  if (native_heaps_on()) logf("frame %llu: native: %s", static_cast<unsigned long long>(frame), native_counts().c_str());
 }
 
 // Who commits the ~16 MiB blocks that make commit run away during loading: once commit grows,

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/d3d12x/d3d12x.h"
@@ -197,6 +198,8 @@ void WINAPI create_uav_x(Device*, const D3D12_RESOURCE_DESC* resource, const uin
     uint32_t words[8] = {};
     encode_buffer_descriptor(words, address + u.Buffer.FirstElement * element, count * element,
                              raw ? 0u : static_cast<uint32_t>(element));
+    native_note_buffer(words, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, address + u.Buffer.FirstElement * element, count * element,
+                       !raw && !u.Buffer.StructureByteStride ? static_cast<uint32_t>(u.Format) : 0u, raw ? 0u : u.Buffer.StructureByteStride, raw);
     std::memcpy(reinterpret_cast<void*>(dest), words, sizeof words);
     return;
   }

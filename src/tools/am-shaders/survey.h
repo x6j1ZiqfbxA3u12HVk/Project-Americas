@@ -29,6 +29,8 @@ int intent(const std::filesystem::path& used_file, const std::filesystem::path& 
 // to `out_dir` as <container>_<n>.dxil with its root signature (.rs) and the game's program
 // (.game.bin) for the round trip; lift.tsv and a summary of what is refused, by reason.
 int lift(const std::string& wanted, const std::filesystem::path& pack_dir, const std::filesystem::path& out_dir);
+// --install: validated PC forms also into <cache>/shaders/lifted, by marker (lift_cmd.cpp).
+void lift_install(bool on, const std::filesystem::path& pack_dir);
 
 }  // namespace am::tools
 

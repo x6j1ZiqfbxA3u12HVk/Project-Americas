@@ -40,6 +40,8 @@
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
+#include "runtime/d3d12x/native_views.h"
+#include "runtime/d3d12x/root_signature.h"
 #include "shader/console_program.h"
 #include "shader/container.h"
 #include "runtime/d3d12x/object.h"
@@ -130,6 +132,7 @@ struct PipelineState : Object {
   std::vector<UserSlot> compute_layout;  // where its root parameters go (user-data dwords)
   bool builder = false;                  // a stage of the ray-tracing structure builder (builder_pipeline)
   std::atomic<bool> compute_tried{false};  // a job has run (made or refused)
+  std::atomic<bool> lifted{false};         // its host pipeline is its lifted program (lifted mode)
   std::atomic<bool> compute_done{false};   // that job has finished: made, refused or not precompiled
   std::atomic<uint64_t> compute_wait_since{0};  // the first dispatch that waited for it (its tick)
   std::atomic<uint64_t> compute_missing_at{0};  // its program was not precompiled at this tick
@@ -512,8 +515,61 @@ bool make_host_split(PipelineState* p, present::HostGpu* gpu, bool large_lane) {
   return true;
 }
 
+// Lifted mode: the program's lifted DXIL with the title's root signature made on the host
+// (native_views.h); none: no pipeline (never the translated program).
+void make_lifted_compute(PipelineState* p, bool large_lane) {
+  const std::string& marker = p->compute_marker;
+  std::vector<uint8_t> code;
+  if (!load_lifted(marker, code)) {
+    ++g_compute_missing;
+    p->compute_missing_at = GetTickCount64();
+    p->compute_done = true;
+    release(p);
+    return;
+  }
+  if (uint32_t g[3]; dxil_group_size(code, g)) {
+    for (int i = 0; i < 3; ++i) p->compute_threads[i] = g[i];
+  }
+  if (code.size() > kLargeDxil && !large_lane) {
+    large_pipeline_maker().add([p] { make_lifted_compute(p, true); });
+    return;
+  }
+  std::vector<uint8_t> blob;
+  ID3D12RootSignature* root = host_root_signature(p->root_signature, &blob);
+  uint64_t key = 0xCBF29CE484222325ull;  // the root signature, as FNV-1a
+  for (const uint8_t b : blob) key = (key ^ b) * 0x100000001B3ull;
+  const std::shared_ptr<MadeCompute> m = made_compute("lifted " + marker + " " + std::to_string(key));
+  std::call_once(m->once, [&] {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC host{};
+    host.pRootSignature = root;
+    host.CS = {code.data(), code.size()};
+    ID3D12PipelineState* made = root ? cached_compute_pipeline(host, blob) : nullptr;
+    name_host_pipeline(made, "lifted CS " + marker);
+    const PipelineResult result = root ? last_pipeline_result() : PipelineResult{PipelineOutcome::kFailed, E_FAIL};
+    m->hr = made ? S_OK : FAILED(result.hr) ? result.hr : E_FAIL;
+    m->pso.Attach(made);
+    ++(SUCCEEDED(m->hr) ? g_compute_made : g_compute_refused);
+    static std::atomic<int> told{0};
+    if (FAILED(m->hr) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
+      logf("gpu: lifted compute pipeline for %s (%zu bytes of DXIL) refused (0x%08lx): %s", marker.c_str(), code.size(),
+           static_cast<unsigned long>(m->hr), root ? pipeline_result_text(result).c_str() : "no host root signature");
+    }
+  });
+  if (SUCCEEDED(m->hr)) {
+    p->host = m->pso;
+    p->lifted = true;
+    p->host_compute.store(p->host.Get(), std::memory_order_release);
+  }
+  p->compute_done = true;
+  release(p);
+}
+
 void make_host_compute(PipelineState* p, present::HostGpu* gpu, bool large_lane) {
   const std::string& marker = p->compute_marker;
+  if (lifted_stage("cs")) {
+    make_lifted_compute(p, large_lane);
+    return;
+  }
   if (make_host_split(p, gpu, large_lane)) return;
   std::vector<uint8_t> code;
   if (!load_precompiled(marker, code)) {
@@ -656,6 +712,11 @@ bool pipeline_is_mesh(const void* object) {
   if (!p->console) return false;
   std::lock_guard g(p->console->lock);
   return p->console->mesh;
+}
+
+bool compute_pipeline_lifted(const void* object) {
+  Object* o = object_of_kind(const_cast<void*>(object), pipeline_kind());
+  return o && static_cast<PipelineState*>(o)->lifted.load(std::memory_order_acquire);
 }
 
 std::string compute_marker_of(const void* object) {
@@ -903,6 +964,13 @@ ID3D12PipelineState* host_pipeline(const void* object, const void** root_signatu
   auto* p = static_cast<PipelineState*>(o);
   if (root_signature) *root_signature = p->root_signature;
   if (p->compute) return nullptr;  // compute pipelines: host_compute_pipeline
+  // Lifted mode: graphics pipelines are made of lifted programs only (to come); never of
+  // translated ones (AMERICAS_LIFTED_STAGES=cs, a frame-lab switch, keeps graphics translated).
+  if (lifted_stage("vs") || lifted_stage("ps") || lifted_stage("ms")) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: lifted mode: graphics pipelines of lifted programs are not made yet: draws skipped");
+    return nullptr;
+  }
   if (p->stream) {
     std::lock_guard g(p->stream->lock);
     make_stream_host(p);

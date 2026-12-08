@@ -16,7 +16,8 @@
 namespace am::rt::d3d12x {
 
 // A compute pipeline for `desc` (a reference of its own: the caller releases it), or nullptr.
-ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc);
+// `root`: the root signature's blob when it is not the translated one (lifted programs: part of the key).
+ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, std::span<const uint8_t> root = {});
 // The same for a graphics pipeline; `result` gets the driver's answer when it compiles.
 ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT* result = nullptr);
 // A pipeline-state stream's pipeline (a mesh pipeline), named by `kind` and `identity` (what

@@ -13,7 +13,7 @@
 //   am-shaders disasm <hash prefix> [--out <dir>] [--raw <dir>]
 //       A listing of one container's console programs; --raw also writes their code bytes.
 //   am-shaders uses <instruction name prefix>: the markers of the programs that use it
-//   am-shaders lift <hash prefix | cs | ps | vs | @<name list>> [--out <dir>] [--raw <dir>]
+//   am-shaders lift <hash prefix | cs | ps | vs | @<name list>> [--out <dir>] [--raw <dir>] [--install]
 //       The decompile: programs lifted back to DXIL (shader/lift.h), with their root signatures
 //       and the game's code, in <cache>\shaders\lift for the round trip (scripts\roundtrip.py).
 //       A name list holds one program a line (<container>_<n>, or a container's hash prefix).
@@ -263,12 +263,14 @@ int wmain(int argc, wchar_t** argv) {
   const Config config = load_config(warnings);
   fs::path out = config.cache_dir() / L"shaders" / L"pack";
   std::vector<std::wstring> positional;
+  bool install = false;  // lift: validated PC forms into <cache>/shaders/lifted too
   fs::path raw, log;  // --log: serve appends its output there too
   for (int i = 2; i < argc; ++i) {
     const std::wstring a = argv[i];
     if (a == L"--out" && i + 1 < argc) out = argv[++i];
     else if (a == L"--raw" && i + 1 < argc) raw = argv[++i];
     else if (a == L"--slots") tools::slot_form_for_all();
+    else if (a == L"--install") install = true;
     else if (a == L"--log" && i + 1 < argc) log = argv[++i];
     else if (!a.empty() && a[0] != L'-') positional.push_back(a);
     else return usage();
@@ -284,6 +286,7 @@ int wmain(int argc, wchar_t** argv) {
   if (command == L"uses" && positional.size() == 1) return tools::uses(narrow(positional[0]), out);
   if (command == L"intent" && positional.size() == 1) return tools::intent(positional[0], out);
   if (command == L"lift" && positional.size() == 1) {
+    tools::lift_install(install, out);
     return tools::lift(narrow(positional[0]), out, raw.empty() ? out.parent_path() / L"lift" : raw);
   }
   if (command == L"translate" && positional.size() == 1) {

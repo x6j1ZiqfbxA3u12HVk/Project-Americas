@@ -1,0 +1,103 @@
+# Lifted programs in the runtime, bound natively
+
+The user's decisions (2026-12-08):
+- The game runs on lifted programs only. A program with no lifted form is not run (its pipeline
+  is not made and the log says so); there is never a fallback to the translated form. Bit-identity
+  work continues on the side and gets priority only where a lifted program behaves wrongly.
+- **Native D3D12 bindings** ("B", chosen over the in-shader lookup "A" the same day: the binding
+  table's lookup, its misses a frame late and its capacity were what limited the translated
+  runtime). The lifted programs keep the game's own bindings: its root signatures, its registers,
+  views made by the host from the game's descriptors before the GPU runs.
+
+## The programs
+
+The lift's PC form already is the native program (lift.cpp, `lift_root_signature`): root
+parameter k is the title's root parameter k (from the console metadata's register table), with
+the registers and spaces of the program's PSV0. `am-shaders lift <stage> --install` writes each
+validated PC form to `<cache>\shaders\lifted\<marker>.dxil` (marker: the code's first 24 bytes in
+hex, as the runtime names programs). The runtime creates its pipelines with the title's own root
+signature (made on the host), which the program was compiled against.
+
+## The runtime (lifted mode)
+
+What the SDK says (gdkx-docs, D3D12.X descriptor pages) and what the furthest reference does
+(`ref\lobomfz--victory-xmem`, `crates\victory-gpu\src\descriptor.rs`, `descriptor\host.rs`,
+`crates\victory-loader\src\descriptor_sites.rs`) are noted per step as it is built.
+
+1. **Descriptors hold records.** On the console a descriptor is 32 bytes of title memory (samplers
+   16) that the title's own code copies (D3D12.X inlines `CopyDescriptorsSimple` as a memcpy).
+   In lifted mode no shader reads descriptor words, so each view the title creates writes a record
+   instead: a tag, the index of the view in a table of views (what was asked: kind, resource,
+   description; for textures the T# words the texture code keys on) and a generation. Copies move
+   records like any bytes and keep their meaning. (The reference does the same; translated mode
+   keeps writing T# / V# words.)
+2. **Host heaps behind the title's shader-visible heaps, slot for slot.** Slot i of the host heap
+   is made from the record at the title's slot i, so a table's GPU handle and a heap index mean the
+   same on both sides. The title's view heap holds a little over 1,000,000 descriptors (reference);
+   the host heap takes the title's count plus room for per-draw slots and a null slot; the
+   sampler heap the hardware's 2,048.
+3. **When slots are made.** A view or copy through the API into a shader-visible heap: at once.
+   Records the title copies itself: before each submission, the slots of the tables its draws and
+   dispatches set are compared with what was made from (a shadow copy) and remade where they
+   changed; slots read by heap index: the heap's pages the title wrote (a write watch).
+   (The reference patches the title's six table-filler stores to mark slots; we start generic.)
+4. **Views.** Textures: the host texture of the title's resource (render, depth and UAV targets:
+   host_resources; others: the texture code's host texture for the view's T#). Buffers: title
+   memory as a host resource and offset, where the range lies in one window or in a row of the
+   pool (`host_gpu_address`'s rule). D3D12's alignments (raw views 16 bytes, structured views
+   their stride, typed views their element, constant buffers 256) that a title view breaks: a
+   copy for the submission (counted first, then built). Samplers: from the description.
+5. **Root signatures and arguments.** The title's root signature (root_signature.h) made on the
+   host (console flag bits off). Tables: the host heap's handle at the same slot. Root views: the
+   host GPU address of the title address. Constants as given.
+6. **Pipelines.** Lifted DXIL only, with the host root signature; none: no pipeline, logged, its
+   draws and dispatches skipped and counted.
+
+## Built so far (2026-12-08)
+
+- `native_views.cpp` / `.h`: buffer views and CBVs registered when the title makes them (their
+  index after the V#, words 4-6), samplers by description (lifted mode), host heaps behind every
+  shader-visible title heap (made on first use, the title's count), slots made from the title's
+  descriptors when a draw or dispatch is recorded, counters (`frame N: native:` with each memory
+  line). Textures: the bindings' image of the T# (texture_make.cpp `bindings_image_views`, made
+  from title memory if missing), its view copied from the view's CPU-only twin (gpu_memory.cpp
+  `view_slot_twin`, written next to every texture view). Buffers: `host_buffer_at` (a window or the
+  pool), D3D12's alignment rules counted where a view breaks them (made null for now).
+- Root signatures: `host_root_signature` (root_signature.cpp): the title's, as D3D12 1.0 (all
+  descriptors and data volatile: slots are made at recording), D3D12's flag bits only.
+- Compute: `make_lifted_compute` (pipeline.cpp) loads `<cache>\shaders\lifted\<marker>.dxil`
+  with the host root signature (pipeline cache keyed by the root signature too); none: no
+  pipeline, logged. `lifted_dispatch` / `bind_lifted_compute` (list.cpp): host heaps, root
+  signature, tables at the same slot, root views by host address, constants. Indirect dispatches
+  of lifted programs: skipped and counted (the title's command signature on the host: to come).
+- Graphics in lifted mode: no pipeline at all until lifted graphics pipelines exist.
+
+Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
+`AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
+`AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to
+compare pictures; never for game runs, which are lifted only).
+
+Still open in the heaps: tables with unbounded ranges and programs that index the heaps directly
+(SM 6.6) need every slot the title wrote, not only those tables name (the title's heap pages
+written: a write watch); views D3D12's alignments refuse (a copy per submission); texture views
+of other dimensions than the bindings make (cubes, 3D and arrays from title memory).
+
+## Order of work
+
+1. Install the lifted programs (am-shaders `--install`).
+2. Records, host heaps, slot making, buffer and texture views: counted in a frame lab next to the
+   translated programs (how many views can be made, misaligned, unreachable).
+3. Compute pipelines on lifted programs with native bindings, in the frame lab.
+4. Pixel and vertex pipelines (the title's input layouts; the programs' signatures are the
+   game's own), then mesh (D3D12's 32 KiB of outputs), ES and GS.
+5. A game run on lifted programs only, ray tracing off, Series S at its performance setting.
+
+## Ray tracing off, Series S performance (ref\larp-main)
+
+larp-main (`crates\larp-game\src\settings.rs`) lists the title's settings block (0x6F8 bytes, the
+one `frame_settings_mgr_apply` copies in; `crates\larp-hle\src\settings.rs` writes fields at that
+function's entry). Fields of interest (offsets in the block): `bvh_quality` 0x4F8,
+`rt_directional_shadows` 0x588, `rt_local_shadows` 0x58C, `rt_lod_light_shadows` 0x590 (byte),
+`rt_dynamic_shadows` 0x591 (byte), `scaling_mode` 0x594 (the title's render scale: 0 = 1/1, 1 =
+1/2, ...). The 64 programs that do not lift are the ray queries: with ray tracing off the title
+should not run them. To check against the title's code before relying on it.

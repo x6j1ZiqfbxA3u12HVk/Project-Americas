@@ -17,6 +17,7 @@
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/memory_ledger.h"
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/log.h"
 #include "shader/feedback.h"
 #include "shader/translate.h"
@@ -51,6 +52,8 @@ struct GpuMemory {
   bool started = false, usable = false;
   ComPtr<ID3D12Device3> device;
   ComPtr<ID3D12DescriptorHeap> heap;
+  // The texture views' CPU-only twins (native heaps copy views from them), with native heaps on.
+  ComPtr<ID3D12DescriptorHeap> twins;
   ComPtr<ID3D12RootSignature> root, graphics_root, mesh_root, split_root;
   ComPtr<ID3D12Resource> table;   // default heap, R32 entries
   // The translated programs' feedback buffer (shader/feedback.h): a raw UAV at kFeedbackView.
@@ -530,6 +533,10 @@ struct GpuMemory {
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return fail("no shader-visible heap");
     step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (native_heaps_on()) {
+      D3D12_DESCRIPTOR_HEAP_DESC td{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+      if (FAILED(device->CreateDescriptorHeap(&td, IID_PPV_ARGS(&twins)))) return fail("no heap of view twins");
+    }
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kTableEntries * 4, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
@@ -673,6 +680,7 @@ struct GpuMemory {
   void forget() {
     if (!usable) return;
     heap.Reset();
+    twins.Reset();
     root.Reset();
     graphics_root.Reset();
     mesh_root.Reset();
@@ -1200,6 +1208,62 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size) {
   return m->windows[m->pool_window].buffer->GetGPUVirtualAddress() + (view.second + (page - first)) * kPage + address % kPage;
 }
 
+bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset) {
+  *resource = nullptr;
+  *offset = 0;
+  if (!size || (address >> kAddressBits)) return false;
+  open_pool_if_ready();
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  if (!m) return false;
+  if (m->open(address, size)) {
+    for (size_t n = 1; n < m->windows.size(); ++n) {
+      const Window& w = m->windows[n];
+      if (n != m->pool_window && address - w.base < w.size && address + size - w.base <= w.size) {
+        *resource = w.buffer.Get();
+        *offset = address - w.base;
+        return true;
+      }
+    }
+  }
+  if (!m->pool_window || m->pool_window == UINT32_MAX) return false;
+  std::lock_guard p(m->pending_lock);
+  const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
+  auto it = m->pool_views.upper_bound(page);
+  if (it == m->pool_views.begin()) return false;
+  --it;
+  const auto& [first, view] = *it;
+  if (page - first >= view.first || last - first >= view.first) return false;  // not all in one view
+  *resource = m->windows[m->pool_window].buffer.Get();
+  *offset = (view.second + (page - first)) * kPage + address % kPage;
+  return true;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  if (!m || !m->twins || !index || index >= kHeapSize) return {};
+  D3D12_CPU_DESCRIPTOR_HANDLE h = m->twins->GetCPUDescriptorHandleForHeapStart();
+  h.ptr += SIZE_T{index} * m->step;
+  return h;
+}
+
+void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view) {
+  if (!native_heaps_on()) return;
+  const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
+  if (!h.ptr) return;
+  std::lock_guard g(memory().lock);
+  if (GpuMemory* m = ready()) m->device->CreateShaderResourceView(resource, view, h);
+}
+
+void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view) {
+  if (!native_heaps_on()) return;
+  const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
+  if (!h.ptr) return;
+  std::lock_guard g(memory().lock);
+  if (GpuMemory* m = ready()) m->device->CreateUnorderedAccessView(resource, nullptr, view, h);
+}
+
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
@@ -1208,6 +1272,7 @@ uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
 
 void release_view_slot(uint32_t index) {
   if (!index) return;
+  native_view_slot_released(index);  // host slots copied from its view: made null at their next use
   std::lock_guard g(memory().lock);
   if (GpuMemory* m = ready()) m->release_view(index);
 }

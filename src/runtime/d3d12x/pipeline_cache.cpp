@@ -358,12 +358,13 @@ std::string canonical_states(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
 
 // Each in a GpuUse scope (the caller's root signature should be in the caller's): a reattach
 // waits for a pipeline under way; while one is under way, none is made.
-ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) {
+ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, std::span<const uint8_t> root) {
   present::GpuUse use;
   if (!use.ok()) return outcome(nullptr, PipelineOutcome::kFailed, DXGI_ERROR_DEVICE_REMOVED);
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return nullptr;
-  const std::wstring name = name_of("compute", {code_of(desc.CS), bytes_of(desc.NodeMask), bytes_of(desc.Flags)});
+  const std::wstring name = root.empty() ? name_of("compute", {code_of(desc.CS), bytes_of(desc.NodeMask), bytes_of(desc.Flags)})
+                                         : name_of("compute", {code_of(desc.CS), bytes_of(desc.NodeMask), bytes_of(desc.Flags), root});
   Cache& c = cache();
   if (!name.empty()) {
     std::lock_guard g(c.lock);

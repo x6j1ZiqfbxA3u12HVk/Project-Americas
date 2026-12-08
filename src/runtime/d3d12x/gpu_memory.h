@@ -65,6 +65,16 @@ ID3D12RootSignature* translated_split_root_signature();
 // allocation, or in the committed page pool where its pages lie in a row there; 0 when neither
 // (vertex and index buffers bind it in place).
 D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size);
+// Title memory [address, address + size) as one host buffer and the offset in it: a window of its
+// own allocation, or the committed page pool where its pages lie in a row there (as
+// host_gpu_address); false when neither (native views, native_views.h).
+bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset);
+// The texture views' CPU-only twins, kept with native heaps on (native_views.h): those heaps copy
+// views from them, as D3D12 copies descriptors only out of heaps shaders do not see. The twin of
+// slot `index` ({} without one), and making a slot's twin next to its own view.
+D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index);
+void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view);
+void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view);
 // A shader heap index for a texture view (and its CPU handle); 0 when the heap is full.
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
 // Gives a slot back (once no submitted work reads it): the next allocation takes it. The slot

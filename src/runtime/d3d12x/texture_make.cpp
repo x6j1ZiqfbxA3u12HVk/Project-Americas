@@ -356,6 +356,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       image_flags |= shader::kImageArray;
     }
     b->device->CreateShaderResourceView(host, &v, slot);
+    twin_srv(index, host, &v);
     shader::ImageBinding ib;
     std::copy(words, words + 8, ib.words);
     ib.srv = ib.alt = index;
@@ -370,6 +371,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
       a.Texture2DArray = {0, view_mips, 0, slices, 0, 0.0f};
       b->device->CreateShaderResourceView(host, &a, alt_slot);
+      twin_srv(alt, host, &a);
       ib.alt = alt;
     }
     ib.flags = image_flags;
@@ -398,6 +400,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
             u.Texture2DArray = {0, 0, 1, 0};  // its first slice, as the srv
           }
           b->device->CreateUnorderedAccessView(host, nullptr, &u, uav_slot);
+          twin_uav(uav, host, &u);
           ib.uav = uav;
           ib.flags |= shader::kImageHasUav;
         }
@@ -492,6 +495,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         return;
       }
       b->device->CreateShaderResourceView(copy.Get(), &v, slot);
+      twin_srv(index, copy.Get(), &v);
       shader::ImageBinding ib;
       std::copy(words, words + 8, ib.words);
       ib.srv = ib.alt = index;
@@ -731,6 +735,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     v.Texture2DArray.ResourceMinLODClamp = std::max(v.Texture2DArray.ResourceMinLODClamp, static_cast<float>(t.first_level));
   }
   b->device->CreateShaderResourceView(t.resource.Get(), &v, slot);
+  twin_srv(index, t.resource.Get(), &v);
   shader::ImageBinding ib;
   std::copy(words, words + 8, ib.words);
   ib.srv = ib.alt = index;
@@ -781,6 +786,7 @@ void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* consol
     image_flags |= shader::kImageArray;
   }
   b->device->CreateShaderResourceView(depth, &v, slot);
+  twin_srv(index, depth, &v);
   // The twin's read view goes; its writable view stays. The binding goes with the twin
   // (bindings_forget_host: the depth texture and its twin are released together).
   ID3D12Resource* twin = nullptr;
@@ -924,6 +930,25 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   Bindings* b = ready();
   if (!b) return;
   add_texture(b, resource, view, address, words, host, layout);
+}
+
+bool bindings_image_views(const uint32_t words[8], uint32_t views[3], uint32_t* flags) {
+  views[0] = views[1] = views[2] = 0;
+  std::lock_guard g(bindings().lock);
+  Bindings* b = ready();
+  if (!b) return false;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const auto& i : b->images) {
+      if (!std::equal(i.words, i.words + 8, words)) continue;
+      views[0] = i.srv;
+      views[1] = i.alt;
+      views[2] = (i.flags & shader::kImageHasUav) ? i.uav : 0;
+      if (flags) *flags = i.flags;
+      return true;
+    }
+    if (pass == 0 && !b->add_from_descriptor(words)) return false;
+  }
+  return false;
 }
 
 void bindings_report_views_in(uint64_t at, uint64_t size, const char* what) {

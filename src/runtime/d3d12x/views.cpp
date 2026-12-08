@@ -22,6 +22,7 @@
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/layout.h"
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/log.h"
 
@@ -70,7 +71,10 @@ void WINAPI create_cbv(Object* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc
   trace(self, 17, "CreateConstantBufferView", reinterpret_cast<uint64_t>(desc), dest, 0);
   if (!dest) return;
   uint32_t v[8] = {};
-  if (desc) encode_buffer_descriptor(v, desc->BufferLocation, desc->SizeInBytes, 0);
+  if (desc) {
+    encode_buffer_descriptor(v, desc->BufferLocation, desc->SizeInBytes, 0);
+    native_note_buffer(v, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, desc->BufferLocation, desc->SizeInBytes, 0, 0, false);
+  }
   std::memcpy(reinterpret_cast<void*>(dest), v, sizeof v);
 }
 
@@ -141,6 +145,9 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
       const uint64_t count = desc ? desc->Buffer.NumElements : d.Width / element;
       uint32_t v[8] = {};
       encode_buffer_descriptor(v, address + first * element, count * element, !desc || raw ? 0u : static_cast<uint32_t>(element));
+      const uint32_t stride = desc && !raw ? desc->Buffer.StructureByteStride : 0u;
+      native_note_buffer(v, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, address + first * element, count * element,
+                         desc && !raw && !stride ? static_cast<uint32_t>(desc->Format) : 0u, stride, !desc || raw);
       std::memcpy(reinterpret_cast<void*>(dest), v, sizeof v);
       return;
     }
@@ -179,7 +186,7 @@ void WINAPI create_dsv(Object* self, Object* resource, const D3D12_DEPTH_STENCIL
 
 void WINAPI create_sampler(Object* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
   trace(self, 22, "CreateSampler", reinterpret_cast<uint64_t>(desc), dest, 0);
-  write_record(dest, ViewKind::Sampler, desc ? static_cast<uint32_t>(desc->Filter) : 0, 0);
+  write_record(dest, ViewKind::Sampler, desc ? static_cast<uint32_t>(desc->Filter) : 0, desc ? native_note_sampler(*desc) : 0);
 }
 
 // Device slot 61: CreateSamplerX(console description, destination). The console's description
@@ -190,7 +197,7 @@ void WINAPI create_sampler_x(Object* self, const uint32_t* desc, uint64_t dest) 
   trace(self, 61, "CreateSamplerX", reinterpret_cast<uint64_t>(desc), dest, 0);
   uint32_t filter = 0;
   if (desc) filter = (desc[3] == 2 ? 0x1u : 0u) | (desc[1] == 1 ? 0x4u : 0u) | (desc[2] == 1 ? 0x10u : 0u);
-  write_record(dest, ViewKind::Sampler, filter, 0);
+  write_record(dest, ViewKind::Sampler, filter, desc ? native_note_sampler(sampler_desc_from_x(desc)) : 0);
 }
 
 // Slot 23: CopyDescriptors(dest ranges, source ranges, heap type). A null size array means
@@ -309,6 +316,8 @@ void write_shader_view(uint64_t dest, const D3D12_RESOURCE_DESC* resource, const
     uint32_t v[8] = {};
     encode_buffer_descriptor(v, address + view.Buffer.FirstElement * element, view.Buffer.NumElements * element,
                              raw ? 0u : static_cast<uint32_t>(element));
+    native_note_buffer(v, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, address + view.Buffer.FirstElement * element, view.Buffer.NumElements * element,
+                       !raw && !stride ? static_cast<uint32_t>(view.Format) : 0u, raw ? 0u : stride, raw);
     std::memcpy(reinterpret_cast<void*>(dest), v, sizeof v);
     return;
   }

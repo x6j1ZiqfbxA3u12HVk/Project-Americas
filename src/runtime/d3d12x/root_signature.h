@@ -84,6 +84,11 @@ void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const u
                      const std::vector<uint32_t>* constants, uint32_t* sgprs, uint32_t count, uint32_t first = kUserDataFirst,
                      const uint64_t* heaps = nullptr);
 
+// The title's root signature made on the host (lifted programs bind with it: native_views.h), made
+// once per device; nullptr when the host takes none. `blob`: what it was made from (pipeline
+// cache keys).
+ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t>* blob = nullptr);
+
 // Device slot 16, CreateRootSignature(node mask, blob, size, riid, out).
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* riid, void** out);
 

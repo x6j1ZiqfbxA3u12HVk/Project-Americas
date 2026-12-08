@@ -103,6 +103,12 @@ D3D12_DEPTH_STENCIL_DESC console_depth_stencil(uint32_t depth_control, uint32_t 
 // from a description (the translated root signature is filled in), or nullptr.
 std::string program_marker(std::span<const uint8_t> container, uint32_t subobject);
 bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil);
+// Lifted mode (native_views.h): a program's lifted DXIL, <cache>\shaders\lifted\<marker>.dxil
+// (am-shaders lift --install); false when it has none (said once per program: its pipeline is
+// not made, there is no translated stand-in).
+bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil);
+// Whether a console compute pipeline's host pipeline is its lifted program (bound natively).
+bool compute_pipeline_lifted(const void* console_pipeline);
 // A program the driver cannot build whole, precompiled in parts (shader/translate.h, split mode):
 // rt<N>\<marker>.split says "key <the .src key> parts <n> group <bytes> record <bytes>", next to
 // <marker>.part<i>.dxil. Used only while its key is the program's .src key (a program compiled

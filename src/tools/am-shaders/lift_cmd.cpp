@@ -36,6 +36,10 @@ struct Result {
 // Where the lift's time goes, summed over the threads (microseconds), for the summary.
 enum Phase { kRead, kLiftPc, kFinishPc, kLiftConsole, kFinishConsole, kValidate, kAssemble, kPartner, kPhases };
 const char* const kPhaseNames[kPhases] = {"read", "lift pc", "finish pc", "lift console", "finish console", "validate pc", "assemble console", "partner"};
+// `--install`: each validated PC form also goes to <cache>\shaders\lifted\<marker>.dxil (the
+// marker: the code's first 24 bytes in hex, as the runtime names programs), where the runtime
+// loads lifted programs from (docs/notes/lifted-runtime.md).
+fs::path install_dir;
 std::atomic<uint64_t> phase_us[kPhases];
 // AMERICAS_LIFT_SEPARATE=1: each form's lift learns on its own (the check of the carried hints).
 const bool separate = [] {
@@ -223,7 +227,18 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
           r.status = a.ok ? "lifted" : "pc invalid";
           if (!a.ok) r.message = a.messages.substr(0, 600);
           write_file(out_dir / widen(r.name + ".dxil"), cf.dxil);
-          if (a.ok) write_file(out_dir / widen(r.name + ".pc.dxil"), a.dxil);
+          if (a.ok) {
+            write_file(out_dir / widen(r.name + ".pc.dxil"), a.dxil);
+            if (!install_dir.empty() && bytes.size() >= 24) {
+              static const char* const kHex = "0123456789abcdef";
+              std::string marker;
+              for (size_t k = 0; k < 24; ++k) {
+                marker += kHex[bytes[k] >> 4];
+                marker += kHex[bytes[k] & 15];
+              }
+              write_file(install_dir / widen(marker + ".dxil"), a.dxil);
+            }
+          }
           // The refused PC form's bitcode, to read why (llvm-dis).
           else write_file(out_dir / widen(r.name + ".pc.bad.bc"), shader::dxil::write_bitcode(pc));
           write_file(out_dir / widen(r.name + ".rs"), shader::serialize_root_signature(rs));
@@ -284,6 +299,12 @@ std::string reason(const std::string& message) {
 }
 
 }  // namespace
+
+void lift_install(bool on, const fs::path& pack_dir) {
+  install_dir = on ? pack_dir.parent_path() / L"lifted" : fs::path();
+  std::error_code ec;
+  if (on) fs::create_directories(install_dir, ec);
+}
 
 int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& out_dir) {
   std::vector<fs::path> files;
