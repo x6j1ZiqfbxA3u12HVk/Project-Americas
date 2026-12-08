@@ -1,6 +1,7 @@
 #include "shader/lift_relayout.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -1226,5 +1227,303 @@ bool relayout_latch_above(std::vector<uint32_t>& code, std::vector<int64_t>& ori
     return true;
   }
   return false;
+}
+}  // namespace am::shader
+
+// ---- The last resort's layout (lift.cpp tries it only where every other layout fails) ----
+namespace am::shader {
+namespace {
+// The code's instructions: where each starts and its length.
+struct Starts {
+  std::vector<size_t> at;
+  std::vector<uint32_t> len;
+  explicit Starts(const std::vector<uint32_t>& code) {
+    for (size_t i = 0; i < code.size();) {
+      rd::Instruction x;
+      if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+      at.push_back(i);
+      len.push_back(x.dwords);
+      i += x.dwords;
+    }
+  }
+  int64_t index(int64_t q) const {
+    const auto it = std::lower_bound(at.begin(), at.end(), static_cast<size_t>(std::max<int64_t>(q, 0)));
+    return it != at.end() && static_cast<int64_t>(*it) == q ? it - at.begin() : -1;
+  }
+  bool branch(const std::vector<uint32_t>& code, size_t k, int64_t& target, bool& uncond) const {
+    return len[k] == 1 && sopp_branch(code[at[k]], static_cast<int64_t>(at[k]), target, uncond);
+  }
+};
+// A piece of the new layout: old code [from, to), or (from < 0) a new `s_branch` to old `target`.
+struct Piece {
+  int64_t from, to;
+  int64_t target = -1;
+  int64_t origin_of = 0;  // a new branch's origin: that old dword's
+  bool copy = false;      // a second copy of straight code (no branch in it): its places stay the first's
+  int64_t place = -1;     // an old place (a dropped branch to it) that is now this piece's start
+};
+// The code laid out again from `pieces` (every old dword at most once). A branch (or s_getpc_b64 +
+// s_add_u32 address) to an old place goes to that place's new one; `redirect` first sends some
+// old places elsewhere (a dropped instruction's: where it went). Fails where a target has no place.
+bool rebuild(std::vector<uint32_t>& code, std::vector<int64_t>& origin, const std::vector<Piece>& pieces,
+             const std::map<int64_t, int64_t>& redirect = {}) {
+  const Starts st(code);
+  std::vector<int64_t> pos(code.size() + 1, -1);
+  std::vector<char> kept(code.size(), 0);  // placed (not only a copy)
+  int64_t n = 0;
+  for (const Piece& p : pieces) {
+    if (p.place >= 0) pos[static_cast<size_t>(p.place)] = n;
+    if (p.from < 0) {
+      ++n;
+      continue;
+    }
+    if (p.copy) {
+      n += p.to - p.from;
+      continue;
+    }
+    for (int64_t q = p.from; q < p.to; ++q) kept[static_cast<size_t>(q)] = 1, pos[static_cast<size_t>(q)] = n++;
+  }
+  pos[code.size()] = n;
+  const auto map = [&](int64_t q) -> int64_t {
+    for (int guard = 0; guard < 8; ++guard) {
+      const auto it = redirect.find(q);
+      if (it == redirect.end()) break;
+      q = it->second;
+    }
+    return q >= 0 && static_cast<size_t>(q) <= code.size() ? pos[static_cast<size_t>(q)] : -1;
+  };
+  std::vector<uint32_t> out(static_cast<size_t>(n));
+  std::vector<int64_t> o(static_cast<size_t>(n), -1);
+  int64_t w = 0;
+  for (const Piece& p : pieces) {
+    if (p.from < 0) {
+      const int64_t d = map(p.target) - (w + 1);
+      if (map(p.target) < 0 || d < INT16_MIN || d > INT16_MAX) return false;
+      out[static_cast<size_t>(w)] = 0xBF820000u | (static_cast<uint32_t>(d) & 0xFFFFu);
+      o[static_cast<size_t>(w)] = origin[static_cast<size_t>(p.origin_of)];
+      ++w;
+      continue;
+    }
+    for (int64_t q = p.from; q < p.to; ++q, ++w) {
+      out[static_cast<size_t>(w)] = code[static_cast<size_t>(q)];
+      o[static_cast<size_t>(w)] = origin[static_cast<size_t>(q)];
+    }
+  }
+  for (size_t k = 0; k < st.at.size(); ++k) {
+    const size_t q = st.at[k];
+    const int64_t nq = pos[q];
+    if (nq < 0 || !kept[q]) continue;
+    int64_t t;
+    bool u;
+    if (st.branch(code, k, t, u)) {
+      const int64_t nt = map(t), d = nt - (nq + 1);
+      if (nt < 0 || d < INT16_MIN || d > INT16_MAX) return false;
+      out[static_cast<size_t>(nq)] = (code[q] & 0xFFFF0000u) | (static_cast<uint32_t>(d) & 0xFFFFu);
+    }
+    if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < st.at.size() && st.len[k + 1] == 2) {
+      // s_getpc_b64 then s_add_u32 sN, sN, literal: the address the pair made, where it is now.
+      const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
+      const int64_t target = pc * 4 + static_cast<int32_t>(code[st.at[k + 1] + 1]);
+      if (target % 4 != 0 || map(target / 4) < 0 || pos[st.at[k + 1]] < 0) return false;
+      out[static_cast<size_t>(pos[st.at[k + 1]]) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+    }
+  }
+  code = std::move(out);
+  origin = std::move(o);
+  return true;
+}
+// Whether nothing falls into instruction k (the one before it, s_nop aside, an s_branch or s_endpgm).
+bool no_fall(const std::vector<uint32_t>& code, const Starts& st, int64_t k) {
+  int64_t kb = k - 1;
+  while (kb > 0 && (code[st.at[static_cast<size_t>(kb)]] >> 16) == 0xBF80u) --kb;
+  if (kb < 0) return false;
+  int64_t t;
+  bool u = false;
+  return code[st.at[static_cast<size_t>(kb)]] == 0xBF810000u || (st.branch(code, static_cast<size_t>(kb), t, u) && u);
+}
+}  // namespace
+
+// A block of a loop's body the back end placed above the loop's header (e64e1a81: `if (c) X` at
+// the loop's end, X laid out above the header, leaving by `s_branch` back into the back-edge tail
+// above it): X = [T, U] is entered only by one `P: s_branch T` after it, nothing falls into it, U
+// its first unconditional branch (no s_endpgm before). X goes in place of P, as DXC's program
+// had it.
+bool relayout_body_above(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  const Starts st(code);
+  std::vector<std::pair<size_t, int64_t>> branches;
+  for (size_t k = 0; k < st.at.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (st.branch(code, k, t, u)) branches.push_back({st.at[k], t});
+  }
+  for (const auto& [P, T] : branches) {
+    int64_t t0;
+    bool u0;
+    sopp_branch(code[P], static_cast<int64_t>(P), t0, u0);
+    if (!u0 || T >= static_cast<int64_t>(P)) continue;
+    const int64_t kt = st.index(T);
+    if (kt <= 0 || !no_fall(code, st, kt)) continue;
+    size_t ku = 0;
+    bool ok = true;
+    for (size_t k = static_cast<size_t>(kt); k < st.at.size() && ok; ++k) {
+      if (code[st.at[k]] == 0xBF810000u || (code[st.at[k]] & 0xFF80FFFFu) == 0xBE801F00u) ok = false;
+      int64_t t;
+      bool u;
+      if (ok && st.branch(code, k, t, u) && u) {
+        ku = k;
+        break;
+      }
+    }
+    if (!ok || !ku) continue;
+    const size_t U = st.at[ku];
+    if (U >= P) continue;
+    for (const auto& [q, t] : branches) {
+      const bool from_in = static_cast<int64_t>(q) >= T && q <= U, to_in = t >= T && t <= static_cast<int64_t>(U);
+      if (!from_in && to_in && q != P) ok = false;
+    }
+    if (!ok) continue;
+    // [0, T) | (U, P) | X | (P, end); a branch to P goes to T.
+    if (!rebuild(code, origin,
+                 {{0, T}, {static_cast<int64_t>(U) + 1, static_cast<int64_t>(P)}, {T, static_cast<int64_t>(U) + 1},
+                  {static_cast<int64_t>(P) + 1, static_cast<int64_t>(code.size())}},
+                 {{static_cast<int64_t>(P), T}})) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+// A block the back end placed after the program's end (as relayout_tail's) that is entered by
+// several branches from the body, at any of its places, and holds its own branches (a loop):
+// Y = [T, U], U an unconditional branch, every branch out of Y to the body, after every way in
+// (3c0cd32b: a then side's uniform `if` whose loop goes on to the else's flip; 6f126182: two
+// exits, at a join's EXEC restore and right past it). Y goes in front of M, the first of its
+// exits (an `s_branch M` over it where the code before M falls through).
+bool relayout_tail_multi(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  const Starts st(code);
+  constexpr uint32_t kEndpgm = 0xBF810000u;
+  std::vector<std::pair<size_t, int64_t>> branches;
+  for (size_t k = 0; k < st.at.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (st.branch(code, k, t, u)) branches.push_back({st.at[k], t});
+  }
+  for (size_t kt = 1; kt < st.at.size(); ++kt) {
+    const int64_t T = static_cast<int64_t>(st.at[kt]);
+    if (code[st.at[kt - 1]] != kEndpgm && !no_fall(code, st, static_cast<int64_t>(kt))) continue;
+    // An s_endpgm before T; a branch from before it into T.
+    bool entered = false, end_before = false;
+    for (size_t k = 0; k < kt; ++k) end_before = end_before || code[st.at[k]] == kEndpgm;
+    for (const auto& [q, t] : branches) entered = entered || (t == T && static_cast<int64_t>(q) < T);
+    if (!entered || !end_before) continue;
+    // U: the first unconditional branch past every forward branch from [T, U] that stays after T
+    // (none to the program's end; no code-table address).
+    int64_t far = T;
+    bool ok = true;
+    size_t ku = 0;
+    for (size_t k = kt; k < st.at.size() && ok; ++k) {
+      const int64_t q = static_cast<int64_t>(st.at[k]);
+      if (code[st.at[k]] == kEndpgm || (code[st.at[k]] & 0xFF80FFFFu) == 0xBE801F00u) ok = false;
+      int64_t t;
+      bool u = false;
+      if (!ok || !st.branch(code, k, t, u)) continue;
+      if (t > far) far = t;
+      if (u && q >= far) {
+        ku = k;
+        break;
+      }
+    }
+    if (!ok || !ku) continue;
+    const int64_t U = static_cast<int64_t>(st.at[ku]);
+    // Every way out to one M before T; every way in from before M.
+    int64_t M = -1;
+    for (const auto& [q0, t] : branches) {
+      const int64_t q = static_cast<int64_t>(q0);
+      const bool from_in = q >= T && q <= U, to_in = t >= T && t <= U;
+      if (from_in && !to_in) {
+        if (t >= T) ok = false;
+        else if (M < 0 || t < M) M = t;
+      }
+    }
+    if (!ok || M < 0 || st.index(M) < 0) continue;
+    for (const auto& [q0, t] : branches) {
+      const int64_t q = static_cast<int64_t>(q0);
+      if ((q < T || q > U) && t >= T && t <= U && q >= M) ok = false;
+    }
+    // (The code after U is not fallen into from Y: U is unconditional.)
+    if (!ok) continue;
+    const int64_t km = st.index(M);
+    int64_t tt;
+    bool uu = false;
+    const size_t before = static_cast<size_t>(km - 1);
+    const bool falls = km > 0 && !(code[st.at[before]] == kEndpgm || (st.branch(code, before, tt, uu) && uu));
+    std::vector<Piece> pieces{{0, M}};
+    if (falls) pieces.push_back({-1, -1, M, M});
+    pieces.push_back({T, U + 1});
+    pieces.push_back({M, T});
+    pieces.push_back({U + 1, static_cast<int64_t>(code.size())});
+    return rebuild(code, origin, pieces);
+  }
+  return false;
+}
+// Straight code two paths end with, shared forward (LLVM's cross-jumping of two switch cases'
+// `if (c) A else B`: one case's else jumps into the other's copy of B, 7b8b4e23): `P: s_branch B`
+// forward, B entered by nothing else (the code before it falls in), [B, J) without branches, J
+// the first place after B that a branch goes to. P becomes a copy of [B, J) and `s_branch J`, as
+// DXC's program had it on each path.
+bool relayout_unshare_forward(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  const Starts st(code);
+  constexpr uint32_t kEndpgm = 0xBF810000u;
+  std::vector<std::pair<size_t, int64_t>> branches;
+  std::set<int64_t> targets;
+  for (size_t k = 0; k < st.at.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (st.branch(code, k, t, u)) branches.push_back({st.at[k], t}), targets.insert(t);
+  }
+  for (const auto& [P, B] : branches) {
+    int64_t t0;
+    bool u0;
+    sopp_branch(code[P], static_cast<int64_t>(P), t0, u0);
+    const int64_t kb = st.index(B);
+    if (!u0 || B <= static_cast<int64_t>(P) + 1 || kb <= 0 || no_fall(code, st, kb)) continue;
+    // The code falling into B writes EXEC last (s_nop and waits aside): B starts a region there
+    // (an else's or an if's body), which no branch from outside may enter.
+    bool ok = false;
+    for (int64_t k = kb - 1; k >= 0; --k) {
+      rd::Instruction y;
+      if (rd::decode(code, st.at[static_cast<size_t>(k)], y) != rd::DecodeStatus::Ok || !y.info) break;
+      const std::string_view n = y.info->name;
+      if (n == "s_nop" || n.starts_with("s_waitcnt")) continue;
+      ok = n.starts_with("v_cmpx") || (y.has_field(Field::SDST) && y.field(Field::SDST) == kExecLo && n.starts_with("s_"));
+      break;
+    }
+    int64_t J = -1;
+    for (size_t k = static_cast<size_t>(kb); k < st.at.size() && ok; ++k) {
+      const int64_t q = static_cast<int64_t>(st.at[k]);
+      if (q != B && targets.count(q)) {
+        J = q;
+        break;
+      }
+      int64_t t;
+      bool u;
+      if (code[st.at[k]] == kEndpgm || (code[st.at[k]] & 0xFF80FFFFu) == 0xBE801F00u || st.branch(code, k, t, u)) ok = false;
+    }
+    if (!ok || J < 0) continue;
+#pragma warning(suppress : 4996)
+    if (std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) std::fprintf(stderr, "unshare forward P %zu B %lld J %lld\n", P, static_cast<long long>(B), static_cast<long long>(J));
+    return rebuild(code, origin,
+                   {{0, static_cast<int64_t>(P)},
+                    {B, J, -1, 0, true, static_cast<int64_t>(P)},
+                    {-1, -1, J, static_cast<int64_t>(P)},
+                    {static_cast<int64_t>(P) + 1, static_cast<int64_t>(code.size())}});
+  }
+  return false;
+}
+bool relayout_extra(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  const int which = relayout_body_above(code, origin) ? 1 : relayout_tail_multi(code, origin) ? 2 : relayout_unshare_forward(code, origin) ? 3 : 0;
+#pragma warning(suppress : 4996)
+  if (which && std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) std::fprintf(stderr, "extra step %d, %zu dwords\n", which, code.size());
+  return which != 0;
 }
 }  // namespace am::shader

@@ -412,6 +412,22 @@ void Module::terminate(Op op, std::vector<uint32_t> ops, const std::vector<Block
 
 void Module::br(Block to) { terminate(Op::Br, {to}, {to}); }
 
+void Module::retarget(Block b, Block from, Block to) {
+  need(b < blocks_.size() && !blocks_[b].insts.empty() && to < blocks_.size(), "a retarget of a block not ended");
+  Inst& t = insts_[blocks_[b].insts.back()];
+  const size_t first = t.op == Op::CondBr ? 1 : 0;
+  need(t.op == Op::Br || t.op == Op::CondBr, "a retarget of a block not ended by a branch");
+  for (size_t k = first; k < t.ops.size(); ++k) {
+    if (t.ops[k] != from) continue;
+    t.ops[k] = to;
+    auto& p = blocks_[from].preds;
+    p.erase(std::find(p.begin(), p.end(), b));
+    blocks_[to].preds.push_back(b);
+    return;
+  }
+  need(false, "a retarget of an edge the block does not have");
+}
+
 void Module::cond_br(Value c, Block then_block, Block else_block) {
   need(type_of(c) == i1_, "a branch on a condition not i1");
   terminate(Op::CondBr, {c, then_block, else_block}, {then_block, else_block});

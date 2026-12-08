@@ -218,6 +218,8 @@ class Module {
   Value atomic_rmw(Rmw op, Value ptr, Value v);  // sequentially consistent
   Value cmpxchg(Value ptr, Value expected, Value desired);  // the old value
   void br(Block to);
+  // Block `b`'s terminator goes to `to` where it went to `from` (one edge).
+  void retarget(Block b, Block from, Block to);
   void cond_br(Value c, Block then_block, Block else_block);
   void switch_(Value v, Block default_block, const std::vector<std::pair<uint32_t, Block>>& cases);
   void ret();

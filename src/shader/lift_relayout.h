@@ -20,6 +20,10 @@ bool relayout_rotate(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 bool relayout_rpo(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 bool relayout_wwm_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 bool relayout_latch_above(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
+// The last resort's steps (tried only where every other layout fails).
+bool relayout_body_above(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
+// Any of them (the first that moves code).
+bool relayout_extra(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 void merged_patches(HwStage stage, std::vector<uint32_t>& code);
 void pops_unwait(std::vector<uint32_t>& code);
 void far_endpgm(std::vector<uint32_t>& code, bool drop_empty);

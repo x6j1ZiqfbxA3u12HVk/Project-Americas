@@ -1536,12 +1536,34 @@ struct Lifter {
       if (!around) break;
       if (!join_open_region()) return false;
     }
+    // A path that ended with `s_branch J` forward inside regions it opened (a switch case's if /
+    // else, its threads' EXEC widened once at J for all of them: 7b8b4e23), and code here entered
+    // from before their split: that code is outside them. Their skipped threads go to J, as an
+    // s_cbranch_execz to J would send them.
+    // (Only in the last resort's layout: the dup hint's copy takes the others.)
+    while (last_resort && !reachable && gone_to != SIZE_MAX && gone_to > at && !open.empty()) {
+      bool around = false;
+      for (const Edge& e : t.in) around = around || (e.cond == kNone && !dominates(open.back().then, e.from));
+      if (!around) break;
+      Region r = std::move(open.back());
+      open.pop_back();
+      const dxil::Block j = block_at(gone_to);
+      targets[gone_to].in.push_back({r.from, r.skip, r.cond, r.id});
+      close_branch(r, j);
+    }
     for (const Edge& e : t.in) {
       for (const Region& r : open) {
         if (e.cond != kNone && r.id > e.region) return fail("a region still open where an outer one ends (dword " + std::to_string(at) + ")");
       }
       // Into an open region: only from inside it (else, lifted again: the jump takes its own copy).
       if (!open.empty() && e.cond == kNone && !dominates(open.back().then, e.from)) {
+#pragma warning(suppress : 4996)
+        if (std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) {
+          for (const Region& r : open) {
+            std::fprintf(stderr, "into region at %zu: reachable %d gone_to %zu; region %u from b%u then b%u jump %d made_at %zd; edge from b%u (dom from %d, in then %d)\n", at, reachable,
+                         gone_to, r.id, r.from, r.then, r.jump, static_cast<ptrdiff_t>(r.made_at), e.from, dominates(e.from, r.from), dominates(r.then, e.from));
+          }
+        }
         if (hints && !hints->count({at, kDupHint})) {
           (*hints)[{at, kDupHint}] = 'd';
           retry = true;
@@ -1549,6 +1571,40 @@ struct Lifter {
         return fail("a branch into a region (dword " + std::to_string(at) + ")");
       }
       if (!open.empty() && e.cond != kNone && e.region < open.back().id) return fail("a branch into a region (dword " + std::to_string(at) + ")");
+    }
+    // Uniform jumps from inside the then side to its else flip as well (an `if` in the then side
+    // that skips the rest of it, 2bc9bdfc): they meet the then side's end first, in a block of
+    // their own; the flip then makes the else as when the skip edge arrives alone (the else's
+    // threads keep what they held at the split, not a phi with the then side's values).
+    if (uint32_t saved; reachable && t.in.size() > 1 && !loop_headers.count(at) && else_flip_at(at, saved)) {
+      size_t sk = SIZE_MAX;
+      bool ok = true;
+      for (size_t k = 0; k < t.in.size(); ++k) {
+        if (t.in[k].cond == kNone) continue;
+        ok = ok && sk == SIZE_MAX;
+        sk = k;
+      }
+      ok = ok && sk != SIZE_MAX && m.current() != t.in[sk].from && dominates(t.in[sk].from, m.current());
+      for (size_t k = 0; ok && k < t.in.size(); ++k) {
+        ok = k == sk || (t.in[k].from != t.in[sk].from && dominates(t.in[sk].from, t.in[k].from));
+      }
+      if (ok) {
+        const dxil::Block j = new_block(t.in[sk].from);
+        m.set_layout(j, at);
+        std::vector<Edge> in;
+        for (size_t k = 0; k < t.in.size(); ++k) {
+          if (k == sk) continue;
+          m.retarget(t.in[k].from, t.block, j);
+          in.push_back(std::move(t.in[k]));
+        }
+        in.push_back({m.current(), capture()});
+        m.br(j);
+        m.at(j);
+        if (!merge(in)) return false;
+        Edge keep = std::move(t.in[sk]);
+        t.in.clear();
+        t.in.push_back(std::move(keep));
+      }
     }
     // A skipped if's threads arriving at the else flip (the then side's s_cbranch_execz goes
     // there): the block is the else, the then side goes on to the join past it.
@@ -1579,6 +1635,7 @@ struct Lifter {
     }
     m.at(t.block);
     reachable = true;
+    gone_to = SIZE_MAX;
     if (loop_headers.count(at)) {
       bool region_ends = false;
       for (const Edge& e : t.in) region_ends = region_ends || e.cond != kNone;
@@ -7498,13 +7555,58 @@ struct Lifter {
   }
 
   // A branch forward (backwards: a loop, not lifted yet). `next`: the offset after it.
+  bool last_resort = false;  // the last resort's layout (lift(): every other one failed)
+  size_t gone_to = SIZE_MAX;  // where the last s_branch that ended the path went (until a target)
   void go_to(size_t target) {
     targets[target].in.push_back({m.current(), capture()});
     m.br(block_at(target));
     reachable = false;
+    gone_to = target;
   }
-  bool branch(const rd::Instruction& x, std::string_view name, size_t next) {
-    const int64_t to = static_cast<int64_t>(next) + static_cast<int16_t>(x.field(Field::SIMM16));
+  // A far branch at `at` (the back end's long-branch expansion, past an s_cbranch's 16-bit
+  // reach: `s_getpc_b64 sX`, `s_add_u32 sX, sX, lit`, `s_addc_u32 sX+1, sX+1, 0`, `s_setpc_b64
+  // sX`): where it goes and where the code after it starts.
+  bool far_jump(size_t at, size_t& target, size_t& end) const {
+    rd::Instruction a, b, c, d;
+    size_t q = at;
+    if (rd::decode(code, q, a) != rd::DecodeStatus::Ok || !a.info || std::string_view(a.info->name) != "s_getpc_b64") return false;
+    q += a.dwords;
+    const uint32_t r = a.field(Field::SDST);
+    // (Backward: `s_sub_u32`, `s_subb_u32`.)
+    if (rd::decode(code, q, b) != rd::DecodeStatus::Ok || !b.info || b.field(Field::SDST) != r || b.field(Field::SSRC0) != r || b.field(Field::SSRC1) != kLiteral) return false;
+    const bool back = std::string_view(b.info->name) == "s_sub_u32";
+    if (!back && std::string_view(b.info->name) != "s_add_u32") return false;
+    q += b.dwords;
+    if (rd::decode(code, q, c) != rd::DecodeStatus::Ok || !c.info || std::string_view(c.info->name) != (back ? "s_subb_u32" : "s_addc_u32") ||
+        c.field(Field::SDST) != r + 1 || c.field(Field::SSRC0) != r + 1 || c.field(Field::SSRC1) != 128) {
+      return false;
+    }
+    q += c.dwords;
+    if (rd::decode(code, q, d) != rd::DecodeStatus::Ok || !d.info || std::string_view(d.info->name) != "s_setpc_b64" || d.field(Field::SSRC0) != r) return false;
+    const int64_t t = static_cast<int64_t>(at + a.dwords) * 4 + (back ? -static_cast<int64_t>(b.literal()) : static_cast<int64_t>(static_cast<int32_t>(b.literal())));
+    if (t < 0 || t % 4 != 0 || static_cast<size_t>(t / 4) >= code.size()) return false;
+    target = static_cast<size_t>(t / 4);
+    end = q + d.dwords;
+    return true;
+  }
+  // A conditional branch at `at` right over a far branch: the opposite branch to the far one's target.
+  bool over_far(const rd::Instruction& x, size_t at, size_t& target, size_t& end, std::string& opposite) const {
+    static const std::pair<std::string_view, std::string_view> opp[] = {{"s_cbranch_execnz", "s_cbranch_execz"}, {"s_cbranch_execz", "s_cbranch_execnz"},
+                                                                         {"s_cbranch_scc0", "s_cbranch_scc1"},    {"s_cbranch_scc1", "s_cbranch_scc0"},
+                                                                         {"s_cbranch_vccz", "s_cbranch_vccnz"},   {"s_cbranch_vccnz", "s_cbranch_vccz"}};
+    const std::string_view name = x.info->name;
+    const size_t next = at + x.dwords;
+    for (const auto& [a, b] : opp) {
+      if (a != name) continue;
+      const int64_t l = static_cast<int64_t>(next) + static_cast<int16_t>(x.field(Field::SIMM16));
+      if (!far_jump(next, target, end) || static_cast<int64_t>(end) != l) return false;
+      opposite = b;
+      return true;
+    }
+    return false;
+  }
+  bool branch(const rd::Instruction& x, std::string_view name, size_t next, size_t far_target = SIZE_MAX) {
+    const int64_t to = far_target != SIZE_MAX ? static_cast<int64_t>(far_target) : static_cast<int64_t>(next) + static_cast<int16_t>(x.field(Field::SIMM16));
     const size_t target = static_cast<size_t>(to);
     if (const DivTag* t = reads_tag(x)) return fail(std::string("a division's ") + div_name(t->step) + " used by " + std::string(name));
     pos = next;  // a block made here starts after the branch
@@ -8503,6 +8605,9 @@ struct Lifter {
           continue;
         }
       }
+      // (An `s_branch` to the header right after it: the tail's end, where a layout moved the
+      // code that was between them.)
+      if (name == "s_branch" && static_cast<int64_t>(i) + static_cast<int16_t>(x.field(Field::SIMM16)) == static_cast<int64_t>(to) && i == to) continue;
       if ((x.info->flags & rd::kBranch) || name == "s_endpgm" || name == "s_waitcnt_vscnt") {
         return fail("dword " + std::to_string(here) + ": " + std::string(name) + " in a loop's back-edge tail");
       }
@@ -8546,12 +8651,41 @@ struct Lifter {
       if (nm == "v_movrels_b32") movrel_bases.insert(x.field(Field::SRC0) - 256);
       if (nm == "v_movreld_b32") movrel_bases.insert(x.field(Field::VDST));
       starts.push_back(i);
-      if (nm == "s_getpc_b64") {
+      if (size_t ft, fe; nm == "s_getpc_b64" && !far_jump(i, ft, fe)) {
         rd::Instruction y;
         size_t j = i + x.dwords;
         if (rd::decode(code, j, y) == rd::DecodeStatus::Ok && y.info && std::string_view(y.info->name) == "s_add_u32" &&
             y.field(Field::SSRC0) == x.field(Field::SDST) && y.field(Field::SSRC1) == kLiteral) {
           table_starts.insert(static_cast<uint32_t>((i + x.dwords) * 4 + y.literal()));
+        }
+      }
+      // (Far branches: their targets, see far_jump.)
+      if (size_t ft, fe; nm == "s_getpc_b64" && far_jump(i, ft, fe)) {
+        if (ft <= i) loop_headers.insert(ft);
+        into[ft].push_back(i);
+        branch_targets.insert(ft);
+        for (size_t q = i + x.dwords; q < fe;) {
+          rd::Instruction y;
+          rd::decode(code, q, y);
+          starts.push_back(q);
+          q += y.dwords;
+        }
+        i = fe;
+        continue;
+      }
+      if (size_t ft, fe; nm.starts_with("s_cbranch_")) {
+        std::string opposite;
+        if (over_far(x, i, ft, fe, opposite)) {
+          into[ft].push_back(i);
+          branch_targets.insert(ft);
+          for (size_t q = i + x.dwords; q < fe;) {
+            rd::Instruction y;
+            rd::decode(code, q, y);
+            starts.push_back(q);
+            q += y.dwords;
+          }
+          i = fe;
+          continue;
         }
       }
       if (nm == "s_branch" || nm.starts_with("s_cbranch_")) {
@@ -8618,7 +8752,14 @@ struct Lifter {
       }
       DescWaterfall w;
       for (;;) {
-        if (rd::decode(code, j, a) != rd::DecodeStatus::Ok || !a.info || std::string_view(a.info->name) != "v_readfirstlane_b32") break;
+        if (rd::decode(code, j, a) != rd::DecodeStatus::Ok || !a.info) break;
+        // (The compares and ands of the pairs read already may stand between: e64e1a81.)
+        if (const std::string_view n = a.info->name;
+            w.dwords >= 2 && (n == "v_cmp_eq_u64" || n == (wave64 ? "s_and_b64" : "s_and_b32") || n == "s_nop" || (n == "s_mov_b32" && a.field(Field::SDST) == kNull))) {
+          j += a.dwords;
+          continue;
+        }
+        if (std::string_view(a.info->name) != "v_readfirstlane_b32") break;
         const uint32_t sk = a.field(Field::VDST), src = a.field(Field::SRC0);
         if (src < 256 || (w.dwords && (sk != w.sk + w.dwords || src - 256 != w.vi + w.dwords))) break;
         if (!w.dwords) w.sk = sk, w.vi = src - 256;
@@ -8645,7 +8786,10 @@ struct Lifter {
           saved = a.field(Field::SDST);
           break;
         }
-        if (n != (w.dwords == 1 ? "v_cmp_eq_u32" : "v_cmp_eq_u64") && n != (wave64 ? "s_and_b64" : "s_and_b32") && n != "s_nop") break;
+        // (`s_mov_b32 null, 0`: a hazard filler, 50eb030f)
+        if (n != (w.dwords == 1 ? "v_cmp_eq_u32" : "v_cmp_eq_u64") && n != (wave64 ? "s_and_b64" : "s_and_b32") && n != "s_nop" &&
+            !(n == "s_mov_b32" && a.field(Field::SDST) == kNull))
+          break;
       }
       if (saved == kNone) continue;
       w.body = j;
@@ -8857,6 +9001,34 @@ struct Lifter {
         continue;
       }
       if (name == "s_swappc_b64" && fetch_call(x)) continue;
+      // Far branches forward (far_jump): an s_branch there; a conditional branch right over one,
+      // the opposite branch to its target (35af8e6d: an `if` 120,000 dwords long).
+      if (size_t ft, fe; name == "s_getpc_b64" && far_jump(here, ft, fe)) {
+        // (Back: a loop's latch, as an s_branch's.)
+        if (ft <= here) {
+          if (!branch(x, "s_branch", fe, ft)) return fail("dword " + std::to_string(here) + ": " + error);
+          i = fe;
+          continue;
+        }
+        if (!open.empty() && is_end(ft)) {
+          while (!open.empty()) {
+            if (!join_open_region()) return false;
+          }
+        }
+        pos = fe;
+        go_to(ft);
+        i = fe;
+        continue;
+      }
+      if (size_t ft, fe; (x.info->flags & rd::kBranch)) {
+        std::string opposite;
+        if (over_far(x, here, ft, fe, opposite)) {
+          if (ft <= here) return fail("dword " + std::to_string(here) + ": a far branch back");
+          if (!branch(x, opposite, fe, ft)) return fail("dword " + std::to_string(here) + ": " + error);
+          i = fe;
+          continue;
+        }
+      }
       if (x.info->flags & rd::kBranch) {
         if (!branch(x, name, i)) return fail("dword " + std::to_string(here) + ": " + error);
         continue;
@@ -9273,26 +9445,45 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   // (The ends where EXEC is empty go only in the second layout: far_endpgm.)
   const bool loose_first = learned && learned->loose;
   std::vector<uint32_t> loose_code(relaid);
+  // (The last resort's: the ends kept, as the strict layout has them.)
+  std::vector<uint32_t> extra_code(relaid);
+  far_endpgm(extra_code, false);
   far_endpgm(loose_code, program.stage != HwStage::Ps);
   far_endpgm(relaid, loose_first && program.stage != HwStage::Ps);
   // Each dword's place in the original code (the program's descriptor loads are listed by it).
   std::vector<int64_t> origin(relaid.size());
   for (size_t q = 0; q < origin.size(); ++q) origin[q] = static_cast<int64_t>(q);
   // (Each step makes a branch an s_nop, moves a block or unshares one: bounded by the code.)
-  const auto relayout = [](std::vector<uint32_t>& c, std::vector<int64_t>& o, bool loose) {
+  const auto relayout = [](std::vector<uint32_t>& c, std::vector<int64_t>& o, bool loose, bool extra = false) {
     const size_t steps = c.size();
     for (size_t n = 0; n < steps && (relayout_once(c, o) || relayout_tail(c, o) || relayout_unshare(c, o, loose) || relayout_tail_body(c, o) ||
                                       relayout_cross(c, o) || relayout_rotate(c, o) || relayout_wwm_tail(c, o) ||
-                                      (loose && relayout_latch_above(c, o)));
+                                      (loose && relayout_latch_above(c, o)) || (extra && relayout_extra(c, o)));
          ++n) {
     }
   };
   // The loose unsharing's layout (and the empty ends gone), kept for a second try where the
   // first layout's lift fails.
   std::vector<int64_t> loose_origin(origin);
-  relayout(relaid, origin, loose_first);
+  // The last resort's layout (the loose one with the extra steps), where every other one fails.
+  std::vector<int64_t> extra_origin(origin);
+  bool extra_tried = learned && learned->extra;
+  bool extra_in_use = extra_tried;
+  const auto make_extra = [&] {
+    relayout(extra_code, extra_origin, true);
+    bool moved = false;
+    for (size_t n = 0; n < extra_code.size() && relayout_extra(extra_code, extra_origin); ++n) moved = true;
+    if (moved) relayout(extra_code, extra_origin, true, true);
+  };
+  if (extra_tried) {
+    make_extra();
+    relaid = extra_code;
+    origin = extra_origin;
+  } else {
+    relayout(relaid, origin, loose_first);
+  }
   const std::vector<uint32_t> first_code(relaid);
-  bool loose_tried = loose_first;
+  bool loose_tried = loose_first || extra_tried;
   std::span<const uint32_t> code(relaid);
   // AMERICAS_LIFT_RELAID=<file>: the code as the lift sees it (after the relayouts), one line each
   // (and the first layout's refusal, where the reverse post-order layout is tried next, on stderr).
@@ -9321,15 +9512,36 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
     }
     code = std::span<const uint32_t>(relaid);
   }
+  std::vector<uint32_t> dumped(relaid);
+  int dumps = 0;
   for (;;) {
     ++attempts;
+#pragma warning(suppress : 4996)
+    if (std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) std::fprintf(stderr, "attempt (hints %zu): %s\n", hints.size(), error.c_str());
     error.clear();
+#pragma warning(suppress : 4996)
+    if (const char* dump = std::getenv("AMERICAS_LIFT_RELAID"); dump && relaid != dumped) {
+      // (Each later layout in <file>.1, .2, ...)
+      dumped = relaid;
+      const std::string name = std::string(dump) + "." + std::to_string(++dumps);
+#pragma warning(suppress : 4996)
+      if (FILE* f = std::fopen(name.c_str(), "w")) {
+        for (size_t i = 0; i < relaid.size();) {
+          rd::Instruction x;
+          if (rd::decode(relaid, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+          std::fprintf(f, "%zu (origin %lld): %s\n", i, static_cast<long long>(i < origin.size() ? origin[i] : -1), rd::describe(x).c_str());
+          i += x.dwords;
+        }
+        std::fclose(f);
+      }
+    }
     m = dxil::Module();
     m.set_dxc_layout();
     m.set_branch_hints();
     Lifter l(program, code, info, form, m, error);
     l.hints = &hints;
     l.origin = &origin;
+    l.last_resort = extra_in_use;
     if (l.run() && !l.retry) {
       l.unswap_ifs();
       if ((program.stage == HwStage::Ps || !l.quad_reads.empty()) && !m.finish(error)) return false;
@@ -9354,7 +9566,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
       return true;
     }
 #pragma warning(suppress : 4996)
-    if (!l.retry && !rpo && std::getenv("AMERICAS_LIFT_RELAID")) std::fprintf(stderr, "first layout: %s\n", error.c_str());
+    if (!l.retry && std::getenv("AMERICAS_LIFT_RELAID")) std::fprintf(stderr, "layout %d%s: %s\n", dumps, rpo ? " (rpo)" : "", error.c_str());
     // (Where the strict layout and its reverse post-order both fail, or the strict one fails
     // otherwise: the loose one, and its reverse post-order after it.)
     if (!l.retry && !loose_tried && (rpo || error.find("a loop entered under a partial EXEC") == std::string::npos)) {
@@ -9379,6 +9591,21 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
         if (learned) learned->rpo = true;
         relaid = std::move(again);
         origin = std::move(o2);
+        code = std::span<const uint32_t>(relaid);
+        continue;
+      }
+    }
+    if (!l.retry && !extra_tried) {
+      extra_tried = true;
+      make_extra();
+      {  // (also where no step moved code: the walk has last-resort rules too)
+        hints.clear();
+        rpo = false;
+        loose_tried = true;
+        if (learned) learned->extra = true, learned->rpo = false;
+        extra_in_use = true;
+        relaid = std::move(extra_code);
+        origin = std::move(extra_origin);
         code = std::span<const uint32_t>(relaid);
         continue;
       }

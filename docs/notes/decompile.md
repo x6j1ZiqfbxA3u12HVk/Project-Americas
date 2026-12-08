@@ -1386,3 +1386,24 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
 * Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
   with each dword's origin) and prints the first layout's refusal where the reverse post-order
   layout is tried next.
+* **The last resort's layout (12-08, lift-rest)**: tried only where every other layout fails (so
+  no program that lifted changes). It starts from the strict code (the ends kept), adds
+  `relayout_extra`, and turns on the walk's `last_resort` rules. Layout rules: a loop-body
+  block laid out above the header, entered by one `s_branch` from below
+  (`relayout_body_above`, e64e1a81); a block after the end that holds a loop, is entered from
+  several places and leaves to the body (`relayout_tail_multi`, placed before its first exit:
+  3c0cd32b, 8ab844de, 6f126182 and the rest of the "backward branch to no loop header" group);
+  straight code that a switch case's else shares forward with another case's else
+  (`relayout_unshare_forward`, copied where the code before B writes EXEC). Walk rule: a path
+  that ended with `s_branch J` inside regions it opened sends those regions' skipped threads to
+  J, as an s_cbranch_execz would (7b8b4e23).
+* **Else flip reached by uniform jumps from inside the then side too**: those jumps join the
+  then side's end first, in a block of their own (`Module::retarget`). The else then keeps the
+  split's values and not a phi (this kept the division tags of the five VS programs, 2bc9bdfc).
+* **Descriptor waterfalls**: `s_mov_b32 null, 0` among the compares, and compares interleaved
+  with the readfirstlanes (50eb030f, e64e1a81).
+* **Far branches** (`s_getpc`, `s_add_u32`/`s_sub_u32` lit, `s_addc`/`s_subb`, `s_setpc`) in
+  the walk: forward is an s_branch; backward is a loop latch; a conditional branch right over
+  one is the opposite branch to its target (35af8e6d, e5fbc632). 8ae931bd: still open.
+* Debug: `AMERICAS_LIFT_RELAID=<f>` now writes each layout it tries (`<f>.1`, `.2`, ...) and
+  the refusal of each; `AMERICAS_LIFT_EXTRA_TRACE=1` traces attempts and the extra steps.
