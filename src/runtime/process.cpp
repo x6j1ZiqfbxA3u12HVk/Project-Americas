@@ -26,6 +26,7 @@
 #include "runtime/launcher_api.h"
 #include "runtime/log.h"
 #include "runtime/memory/title_memory.h"
+#include "runtime/title_settings.h"
 
 namespace am::rt {
 
@@ -620,6 +621,7 @@ bool TitleProcess::prepare(MappedImage& m, bool is_executable, std::string& erro
   if (is_executable) {
     install_page_release_clamp(m.base);
     install_watchdog_patience(m.base, m.size);
+    install_title_settings(m.base, m.size);  // ray tracing off, half render size (title_settings.h)
   }
   return true;
 }
