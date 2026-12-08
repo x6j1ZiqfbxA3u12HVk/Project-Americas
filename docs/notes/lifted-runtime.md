@@ -70,7 +70,20 @@ What the SDK says (gdkx-docs, D3D12.X descriptor pages) and what the furthest re
   pipeline, logged. `lifted_dispatch` / `bind_lifted_compute` (list.cpp): host heaps, root
   signature, tables at the same slot, root views by host address, constants. Indirect dispatches
   of lifted programs: skipped and counted (the title's command signature on the host: to come).
-- Graphics in lifted mode: no pipeline at all until lifted graphics pipelines exist.
+- Graphics: stream and console pipelines in lifted mode load the lifted programs (an ES and GS
+  pair as a vertex and a geometry program; a rect list's geometry program as before) and are made
+  with the title's root signature (`make_lifted_graphics_pipeline`, `make_host_mesh_pipeline`'s
+  root signature); draws and mesh draws bind them with `bind_lifted` (list.cpp), indirect
+  dispatches too (the title's signatures hold one argument). One program missing: no pipeline.
+- Host heaps the driver refuses at the title's size: made once more at D3D12's documented size
+  (1,000,000 views, 2,048 samplers), slots past it counted ("slot past the host heap").
+- Every lifted program whose pipeline the driver made is noted in `lifted\compiled.tsv` (the
+  shader dashboard's Compiled column).
+- The title's settings (title_settings.cpp): ray tracing off and the render at half size, at
+  the entry of `frame_settings_mgr_apply`.
+
+Installed (2026-12-08, `cache\shaders\lift-install\<stage>`): CS 2,610 of 2,682 (64 ray-tracing
+programs, 8 refused), VS 2,191 of 2,191, PS 12,054 of 12,056, MS 8,765, ES 195, GS 195.
 
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);

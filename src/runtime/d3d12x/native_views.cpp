@@ -83,6 +83,9 @@ struct Slot {
 struct HostHeap {
   uint64_t address = 0;
   uint32_t count = 0, type = 0;  // the title heap's descriptors and D3D12_DESCRIPTOR_HEAP_TYPE
+  // The host heap's descriptors: the title's count, or D3D12's documented size where the driver
+  // refused that (1,000,000 views, 2,048 samplers); slots past it are counted, never made.
+  uint32_t host_count = 0;
   uint32_t size = 32;            // bytes per title descriptor
   ComPtr<ID3D12DescriptorHeap> heap;
   uint32_t generation = 0;  // the device it was made on (present::gpu_generation)
@@ -101,14 +104,14 @@ enum Count {
   kMadeTextureSrv, kMadeTextureUav, kMadeBufferSrv, kMadeBufferUav, kMadeCbv, kMadeSampler, kMadeNull, kUnchanged,
   kTextureMissing, kTextureOnCbv, kBufferUnknown, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
-  kUnreadable, kHeapFailed, kCounts
+  kUnreadable, kHeapFailed, kPastHostHeap, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
     "texture without a host view", "texture in a CBV range", "buffer view unknown", "buffer not reachable", "raw view misaligned",
     "structured view misaligned", "typed view misaligned", "CBV misaligned", "CBV under 256 bytes", "buffer view of no kind",
     "record without a view", "sampler unknown", "not a sampler", "table outside the heaps", "table not set", "unbounded range",
-    "unreadable slot", "host heap not made"};
+    "unreadable slot", "host heap not made", "slot past the host heap"};
 
 struct Native {
   std::mutex lock;
@@ -161,7 +164,16 @@ bool ready(HostHeap& h) {
   hd.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(h.type);
   hd.NumDescriptors = h.count;
   hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-  const HRESULT made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
+  HRESULT made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
+  // The driver's refusal is what it reports of its largest heap (the SDK here has no query for
+  // it): once more at D3D12's documented size (the reference falls back the same way).
+  const uint32_t documented = h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 1000000u;
+  if (FAILED(made) && h.count > documented) {
+    logf("native: the driver refused a host heap of %u %s descriptors (0x%08lx): made with %u, slots past it counted", h.count,
+         h.type ? "sampler" : "view", static_cast<unsigned long>(made), documented);
+    hd.NumDescriptors = documented;
+    made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
+  }
   if (FAILED(made)) {
     h.failed = true;
     count(kHeapFailed);
@@ -170,9 +182,11 @@ bool ready(HostHeap& h) {
     return false;
   }
   h.failed = false;
+  h.host_count = hd.NumDescriptors;
   h.step = d->GetDescriptorHandleIncrementSize(hd.Type);
-  h.slots.reset(new Slot[h.count]());
-  logf("native: host heap of %u %s descriptors behind the title's at 0x%s", h.count, h.type ? "sampler" : "view", hex(h.address).c_str());
+  h.slots.reset(new Slot[h.host_count]());
+  logf("native: host heap of %u %s descriptors behind the title's %u at 0x%s", h.host_count, h.type ? "sampler" : "view", h.count,
+       hex(h.address).c_str());
   return true;
 }
 
@@ -530,6 +544,10 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
       for (uint32_t j = 0; j < r.count; ++j) {
         const uint64_t slot = uint64_t{first} + start + j;
         if (slot >= h.count) break;
+        if (slot >= h.host_count) {
+          count(kPastHostHeap);
+          break;
+        }
         make_slot(n, h, static_cast<uint32_t>(slot), r.type);
       }
       at = start + r.count;
@@ -576,6 +594,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE native_gpu_handle(uint64_t title_handle) {
   if (!title_handle || it == n.heaps.begin()) return {};
   HostHeap& h = *std::prev(it)->second;
   if (title_handle - h.address >= uint64_t{h.count} * h.size || !ready(h)) return {};
+  if ((title_handle - h.address) / h.size >= h.host_count) return {};  // past the host heap (counted where its slots are made)
   D3D12_GPU_DESCRIPTOR_HANDLE at = h.heap->GetGPUDescriptorHandleForHeapStart();
   at.ptr += ((title_handle - h.address) / h.size) * h.step;
   return at;
