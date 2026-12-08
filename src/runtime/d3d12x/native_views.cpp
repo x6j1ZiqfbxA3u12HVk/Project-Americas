@@ -104,14 +104,14 @@ enum Count {
   kMadeTextureSrv, kMadeTextureUav, kMadeBufferSrv, kMadeBufferUav, kMadeCbv, kMadeSampler, kMadeNull, kUnchanged,
   kTextureMissing, kTextureOnCbv, kBufferUnknown, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
-  kUnreadable, kHeapFailed, kPastHostHeap, kCounts
+  kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
     "texture without a host view", "texture in a CBV range", "buffer view unknown", "buffer not reachable", "raw view misaligned",
     "structured view misaligned", "typed view misaligned", "CBV misaligned", "CBV under 256 bytes", "buffer view of no kind",
     "record without a view", "sampler unknown", "not a sampler", "table outside the heaps", "table not set", "unbounded range",
-    "unreadable slot", "host heap not made", "slot past the host heap"};
+    "unreadable slot", "host heap not made", "slot past the host heap", "buffer descriptors the title wrote (counted again as made)"};
 
 struct Native {
   std::mutex lock;
@@ -346,6 +346,20 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     }
   } else if (w[0] == kRecordMagic) {
     if ((w[1] & 0xFFFF) != kRecordNull) count(kRecordView, ("kind " + std::to_string(w[1] & 0xFFFF)).c_str());
+  } else if ((w[3] >> 30) == 0 && !(w[4] | w[5] | w[6] | w[7])) {
+    // A buffer descriptor (V#) the title wrote itself, not through CreateShaderResourceView (its
+    // engine writes console descriptors; an image's T# has type 8 or above in word 3's top
+    // bits): the view its fields describe. RDNA 2: base address 48 bits, stride 14 bits, the
+    // number of records (elements by the stride, bytes without one): a structured view by the
+    // stride, a raw view without one (the reference's book.rs reads them the same way).
+    BufferView b;
+    b.address = w[0] | (uint64_t{w[1] & 0xFFFFu} << 32);
+    b.stride = (w[1] >> 16) & 0x3FFFu;
+    b.raw = b.stride == 0;
+    b.bytes = uint64_t{w[2]} * std::max(b.stride, 1u);
+    b.kind = type;
+    count(kTitleBuffer, ("V# " + hex_bytes(w, 16)).c_str());
+    made = make_buffer(h, i, type, b);
   } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
     count(kTextureOnCbv);
   } else {
