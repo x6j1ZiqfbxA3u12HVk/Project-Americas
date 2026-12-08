@@ -11,7 +11,10 @@
 #            ds_*), integer multiply constants (strides), integer add constants
 #   mask     EXEC writes by opcode, lane counts and reads (v_mbcnt, s_bcnt1, s_ff1, v_readlane /
 #            v_writelane lanes), DPP and swizzle patterns, v_cmpx
-#   memory   how many loads, stores, atomics, samples and exports of each opcode
+#   memory   how many stores, atomics, samples and exports of each opcode (loads: the back end
+#            merges, splits and makes them scalar or vector)
+#   uniform  v_readfirstlane: a value the game keeps in SGPRs and the round trip in VGPRs (the
+#            same value when every lane holds it: last, as it changes no result by itself)
 # Same multisets in every category: "same" (order or registers only, as far as these features see:
 # not a proof). Else the categories that differ, each with the items only the game has | only ours.
 #
@@ -30,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import classes  # noqa: E402
 
 DIRS = {"cs": "lift", "vs": "lift-vs", "ps": "lift-ps", "ms": "lift-ms"}
-ORDER = ["heap", "loop", "offset", "mask", "memory"]
+ORDER = ["heap", "loop", "offset", "mask", "memory", "uniform"]
 NUM = re.compile(r"(?<![\w.])(-?0x[0-9a-fA-F]+|-?\d+)(?![\w.\]:])")
 OFFSET = re.compile(r"offset:(-?(?:0x[0-9a-fA-F]+|\d+))")
 SREG = re.compile(r"^s\d+$|^s\[\d+:\d+\]$|^null$")
@@ -62,12 +65,13 @@ def features(lines):
             if SREG.match(last) and last != "null":
                 f["heap"][f"{o} at a register"] += 1
         if o in ("s_lshl_b32", "v_lshlrev_b32", "v_lshl_add_u32", "v_lshl_or_b32", "s_lshl_b64"):
+            # Scalar or vector: the same shift (a value the round trip keeps in VGPRs is "uniform").
             amounts = [num(x) for x in ops[1:] if num(x) is not None]
             for a in amounts:
                 if a in (4, 5):
-                    f["heap"][f"{o} by {a}"] += 1
+                    f["heap"][f"shift by {a}"] += 1
         if o == "v_readfirstlane_b32":
-            f["heap"][o] += 1
+            f["uniform"][o] += 1
         # loop
         if o.startswith("s_cbranch") or o == "s_branch":
             target = num(ops[0]) if ops else None
@@ -117,9 +121,11 @@ def features(lines):
         if o == "ds_swizzle_b32":
             m = OFFSET.search(t)
             f["mask"][f"ds_swizzle {m.group(1) if m else ''}"] += 1
-        # memory
-        if o.startswith(MEM) or o.startswith("image_"):
-            f["memory"][o] += 1
+        # memory: stores, atomics, samples, image reads and exports by kind (loads are merged,
+        # split and made scalar or vector by the back end: not counted)
+        kind = o[2:] if o.startswith("s_") else o
+        if o.startswith(MEM) and "load" not in o:
+            f["memory"][kind] += 1
     return f
 
 

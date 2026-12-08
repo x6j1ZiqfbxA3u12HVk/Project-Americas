@@ -1,0 +1,77 @@
+# The decompile of mesh programs (and the 2026-12-08 bit-identity task for PS and MS)
+
+Status: work in progress, stopped 2026-12-08 for a PC shutdown (more RAM). Task: bit-identity
+findings for the lifted PS and MS programs (coordinator task_131aa2618bde), lift-rest worktree.
+
+## The mesh round trip (xbox-roundtrip mesh)
+
+GDKX pages read: *Mesh Shader pipeline* (features\graphics\newfeatures\ms\ms-scarlett.md: mesh
+exports, the compiler's fix-up for misaligned writes, amplification as compute), the
+`SerializeGraphicsPipelineStateX` reference and `D3D12XBOX_SERIALIZE_GRAPHICS_PIPELINE_STATE`
+(no MS member: PS, VS, GS, ES, HS, LS, FS). The GDK's dump says every game mesh program is hw
+stage PRS (a primitive shader), pipeline NGG.
+
+`xbox-roundtrip mesh <ms> <ps | -> <prefix> [<rs>] [--rtv ...]` makes the pipeline as D3D12 does
+(a pipeline state stream: root signature, MS, PS, D3D12's default fixed-function state;
+`ID3D12Device2::CreatePipelineState` on the GDK's PC-side device) and serializes it. The mesh
+program comes back in the GS slot; it is written as `<prefix>.ms.bin` too. `roundtrip.py --stage
+ms` sends every lifted mesh program through it without a pixel partner (as the vertex stage).
+The reference (lobomfz--victory-xmem `crates\victory-shader`, `crates\victory-gpu\src\pipeline\
+host.rs`) translates mesh programs to HLSL and never round-trips; nothing to compare there.
+
+## Results so far (2026-12-08)
+
+| Stage | Programs | Lift | Identical | Different | Compile failed |
+|---|---|---|---|---|---|
+| Pixel, 12-07 | 12,056 | 10,942 | 1,274 | 9,665 | 3 |
+| Pixel, 12-08 (lifter aa0082e) | 12,056 | **12,056** | **1,280** (none lost) | 10,775 | 1 |
+| Mesh, 12-07 | 8,765 | 6,478 (+71 pc invalid) | (no round trip) | | |
+| Mesh, 12-08 (aa0082e) | 8,765 | **8,765** | 0 | 4,437 | 4,328 |
+
+All 4,328 mesh failures are one error of the console back end: "Instruction does not dominate all
+uses" at `F16toF32.trunc` values inserted into `<2 x half>` (the signature packing of fp16_pack2
+outputs). The lift stores each half where its export was; the console compiler joins a packed
+dword's two halves at the first store. **Uncommitted, untested** in src\shader\dxil\dxil.cpp
+(`sink_to_uses`): a mesh block's storeVertexOutput calls moved to the block's end (as the vertex
+rule "outputs at the return"), and not treated as memory writes. Next: lift ms into a check
+folder, round trip, then the full mesh run; then hunks/classes for mesh.
+
+## The two loss pipelines (runs 18 and 19)
+
+Run 18: PS 106d9aaf... (marker 106080d5cbaffe03...), MS 6977166d... (40d280d59fffff03...).
+Run 19: PS f8a6cb97... (2f9d80d5c56bfe03...), MS 975665c5... (cf1d80d5f155fe03..., the
+`_Packed` variant; the log's "programs 2f9d80d5c56bfe03 cf1d80d5f155fe03").
+
+- Run 18 PS: the prologue's heap arithmetic matches the console code (index = dword at
+  `cb[0].y + 0, 4, ..., 32` of the raw buffer, descriptor at index x 32: `s_lshl 5` +
+  `s_load_dwordx8`; samplers 75 and 82 = 0x4b0 / 16, 0x520 / 16; the stride-48 and stride-68
+  reads). Round trip different from dword 7. Differences found: 10 more backward branches in ours
+  (20 against 9; our DXIL has 11 loops), the game's hash constants (x 999983, + 1013904223,
+  compare 2^24) where ours multiplies by 3125472906 and compares 2^24 - 1, 37 v_readfirstlane
+  (values the game keeps in SGPRs). **A heap index can be undef or a large constant**:
+  `%4552 = phi [%4502, ...]` where %4502 comes through phis holding undef and 407896064
+  (0x18500000, a descriptor word the code writes into the same SGPRs), used as
+  `if (x != 0) { if ((flags & 0x400000) == 0) sample heap[x] else unpack x as RGB }`. The lift's
+  phis follow registers, not variables: if no such path reaches the sample, it is what the console
+  does; if our CFG lets one reach it, the descriptor read is ~13 GB past the heap (a page fault at
+  an address no allocation owns). Not decided yet.
+- Run 19 PS: heap index = dword at `cb1[1].w` (s23), descriptor at x 32; guard bit
+  `(x + 1) & 31` of the dword at +3600 (0xe10); then `min(uint(v * 63), 7) * 16` into the table:
+  matches. Also 6 heap indices an undef reaches.
+- Run 18 MS: the round trip compiles; the start matches (scheduling and registers only).
+- Run 19 MS: does not compile in the console compiler (the packed-half class above), so the
+  round trip cannot judge it yet. Its packed outputs are written as
+  `legacyF16ToF32(word | word >> 16)` -> `fptrunc` -> `storeVertexOutput.f16` (same values).
+
+## Tools added (scripts\)
+
+- `memgate.py`: the memory gate (while americas.exe runs, a job starts only when free physical
+  memory covers its measured peak); `roundtrip.py` and `check.py` use it.
+- `semantics.py --stage ps|ms`: per differing program, the result-bearing features compared
+  without order and registers (heap, loop, offset, mask, memory, uniform). Pixel: 3,082 of 10,775
+  "same", first category heap 2,727, loop 3,796, offset 299, mask 414, uniform 456. Noisy: the
+  back end's forms differ (re-loaded descriptors, loops made divergent: the game's `s_cmp 8` loop
+  became an EXEC loop in 109 programs; a `!= 0x1ffd` folded into a select in 0031262b).
+- `undef-reach.py --stage ps|ms [--only list]`: where an undef (or a constant >= 2^20) of the PC
+  form reaches a heap index, a buffer address, a branch or an output. Not yet run on all programs:
+  next step (dxc per program; add the memory gate to it first).
