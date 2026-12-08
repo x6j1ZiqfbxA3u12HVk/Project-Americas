@@ -26,6 +26,7 @@
 #include "core/progress.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/d3d12x/pipeline_cache.h"
 #include "runtime/d3d12x/root_signature.h"
 #include "runtime/log.h"
@@ -79,7 +80,8 @@ std::string program_marker(std::span<const uint8_t> container, uint32_t subobjec
 
 void note_wanted(const std::string& marker) {
   TitleProcess* p = process();
-  if (marker.empty() || !p || p->cache_dir().empty()) return;
+  // Lifted mode never asks for a translated program (no stand-in for one not lifted yet).
+  if (marker.empty() || !p || p->cache_dir().empty() || lifted_mode()) return;
   static std::mutex lock;
   static std::set<std::string> noted;
   std::lock_guard g(lock);

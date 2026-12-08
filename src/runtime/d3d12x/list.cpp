@@ -598,6 +598,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.mesh_bound = false;
   h.native_graphics_root = nullptr;
   h.heaps_set = false;
+  h.native_heaps[0] = h.native_heaps[1] = nullptr;  // a reset list has no heaps (D3D12 debug layer: 708, 1419)
   h.compute_bound = false, h.native_compute_root = nullptr;
   h.has_viewport = h.has_scissor = h.has_topology = false;
   {
