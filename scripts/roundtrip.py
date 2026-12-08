@@ -1,7 +1,7 @@
 # The decompile's proof (docs/notes/decompile.md): every program `am-shaders lift` wrote goes
 # through the console's own compiler (xbox-roundtrip) and is compared with the game's program.
 #
-#   python -I scripts\roundtrip.py [--tool <xbox-roundtrip.exe>] [--stage cs | vs | ps] [--fresh] [<lift dir>]
+#   python -I scripts\roundtrip.py [--tool <xbox-roundtrip.exe>] [--stage cs | vs | ps | ms] [--fresh] [<lift dir>]
 #   (defaults: C:\Project Americas\cache\shaders\lift, build\release's tool, compute)
 #
 # Each <name>.dxil (the console form, with <name>.rs, its root signature) compiles to
@@ -26,9 +26,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import memgate  # noqa: E402
 
 TOOL = Path(r"C:\Project Americas\build\release\bin\xbox-roundtrip.exe")
 CACHE = Path(r"C:\Project Americas\cache\shaders\roundtrip")
@@ -53,8 +56,9 @@ def keep(src, dst):
     os.replace(tmp, dst)
 
 
-def check(job):
-    dxil, tool, tool_id, stage, fresh = job
+def prepare(dxil, tool, tool_id, stage, fresh):
+    # What to run for one program and where its result goes: (name, cmd | None, out, kept, game,
+    # failure). cmd None: from the cache (or a failure, given).
     dxil = Path(dxil)
     name = dxil.stem
     rs, game, out = dxil.with_suffix(".rs"), dxil.with_suffix(".game.bin"), dxil.with_suffix(".rt.bin")
@@ -67,6 +71,12 @@ def check(job):
         partner = dxil.with_suffix(".partner.dxil")
         if stage == "vs":
             cmd = [tool, "graphics", str(dxil), "-", str(prefix), str(rs)]
+        elif stage == "ms":
+            # A mesh pipeline (xbox-roundtrip mesh): the mesh program, a pixel partner reading its
+            # outputs where there is one (docs/notes/decompile-ms.md).
+            cmd = [tool, "mesh", str(dxil), str(partner) if partner.exists() else "-", str(prefix), str(rs)]
+            if partner.exists():
+                inputs.append(partner.read_bytes())
         elif partner.exists():
             cmd = [tool, "graphics", str(partner), str(dxil), str(prefix), str(rs)]
             inputs.append(partner.read_bytes())
@@ -76,25 +86,18 @@ def check(job):
                 cmd += ["--rtv", rtv.read_text().strip()]
                 inputs.append(rtv.read_text().strip().encode())
         else:
-            return name, "compile failed", "no partner VS (<name>.partner.dxil)", False
+            return name, None, out, None, game, "no partner VS (<name>.partner.dxil)"
     h = hashlib.sha256(tool_id.encode())
     for part in inputs:
         h.update(len(part).to_bytes(8, "little"))
         h.update(part)
     kept = CACHE / f"{h.hexdigest()}.bin"
-    meta = Path(f"{out}.meta")
-    cached = not fresh and kept.exists()
-    if cached:
-        keep(kept, out)
-        if Path(f"{kept}.meta").exists():
-            keep(Path(f"{kept}.meta"), meta)
-    else:
-        r = subprocess.run(cmd, capture_output=True, text=True, creationflags=BELOW_NORMAL)
-        if r.returncode != 0 or not out.exists():
-            return name, "compile failed", (r.stderr or r.stdout).strip().replace("\t", " ").replace("\n", " ")[:300], False
-        if meta.exists():
-            keep(meta, Path(f"{kept}.meta"))
-        keep(out, kept)
+    if not fresh and kept.exists():
+        return name, None, out, kept, game, None
+    return name, cmd, out, kept, game, None
+
+
+def compare(name, out, game, cached):
     a, b = game.read_bytes(), out.read_bytes()
     if len(b) < len(a):
         return name, "different", f"ours {len(b)} bytes, the game's {len(a)}", cached
@@ -102,6 +105,25 @@ def check(job):
         return name, "identical", "", cached
     first = next(i for i in range(24, len(a)) if a[i] != b[i])
     return name, "different", f"from dword {first // 4} of {len(a) // 4}", cached
+
+
+def from_cache(name, out, kept, game):
+    keep(kept, out)
+    if Path(f"{kept}.meta").exists():
+        keep(Path(f"{kept}.meta"), Path(f"{out}.meta"))
+    return compare(name, out, game, True)
+
+
+def compiled(name, p, out, kept, game):
+    # A finished compile: kept in the cache and compared (failures are not kept).
+    err = p.stderr.read() if p.stderr else ""
+    if p.returncode != 0 or not out.exists():
+        return name, "compile failed", " ".join(err.split())[:300], False
+    meta = Path(f"{out}.meta")
+    if meta.exists():
+        keep(meta, Path(f"{kept}.meta"))
+    keep(out, kept)
+    return compare(name, out, game, False)
 
 
 def main():
@@ -122,18 +144,63 @@ def main():
     # What the last `am-shaders lift` lifted (files of earlier lifts may remain beside them).
     lines = (lift / "lift.tsv").read_text().splitlines()[1:]
     files = [lift / (l.split("\t")[0] + ".dxil") for l in lines if l.split("\t")[2] in ("lifted", "pc invalid")]
-    # The largest programs first and one at a time: the long compiles start at once and no worker
-    # is left alone with one at the end. The results are written by name.
+    # The largest programs first: the long compiles start at once and no worker is left alone
+    # with one at the end. The results are written by name. One compile a core, each started only
+    # when the memory gate allows (memgate.py: while the game runs, the free physical memory must
+    # cover the job's measured peak).
     files.sort(key=lambda f: -f.stat().st_size)
+    gate = memgate.Gate(f"roundtrip-{stage}")
     # A line a program as it finishes, on stderr (a progress console follows it; stdout keeps the
     # summary for scripts).
     results = []
-    with ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
-        for res in pool.map(check, [(f, tool, tool_id, stage, fresh) for f in files], chunksize=1):
-            results.append(res)
-            name, result, detail, cached = res
-            print(f"round trip {stage} {len(results)}/{len(files)}  {name}  {result}{' ' + detail if detail else ''}"
-                  f"  ({'cache' if cached else 'compiled'})", file=sys.stderr, flush=True)
+
+    def done(res):
+        results.append(res)
+        name, result, detail, cached = res
+        print(f"round trip {stage} {len(results)}/{len(files)}  {name}  {result}{' ' + detail if detail else ''}"
+              f"  ({'cache' if cached else 'compiled'})", file=sys.stderr, flush=True)
+
+    pending = []
+    for f in files:
+        name, cmd, out, kept, game, failure = prepare(f, tool, tool_id, stage, fresh)
+        if failure:
+            done((name, "compile failed", failure, False))
+        elif cmd is None:
+            done(from_cache(name, out, kept, game))
+        else:
+            pending.append((name, cmd, out, kept, game))
+    pending.reverse()  # popped from the end: largest first
+    running = []  # (name, popen, out, kept, game, stderr file)
+    workers = os.cpu_count()
+    last_save = time.monotonic()
+    while pending or running:
+        still = []
+        for job in running:
+            name, p, out, kept, game, errf = job
+            if p.poll() is None:
+                still.append(job)
+                continue
+            gate.measured(name, p)
+            errf.seek(0)
+            p.stderr = errf
+            done(compiled(name, p, out, kept, game))
+            errf.close()
+        running = still
+        started = False
+        while pending and len(running) < workers and gate.may_start(pending[-1][0], [(r[0], r[1]) for r in running]):
+            name, cmd, out, kept, game = pending.pop()
+            if out.exists():
+                out.unlink()
+            errf = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errf, text=True, creationflags=BELOW_NORMAL)
+            running.append((name, p, out, kept, game, errf))
+            started = True
+        if time.monotonic() - last_save > 30:
+            gate.save()
+            last_save = time.monotonic()
+        if not started:
+            time.sleep(0.05 if running else 1)
+    gate.save()
     results.sort(key=lambda r: r[0])
     with open(lift / "roundtrip.tsv", "w") as f:
         f.write("program\tresult\tdetail\n")

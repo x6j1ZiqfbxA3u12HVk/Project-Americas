@@ -37,6 +37,15 @@
 //   --blend    blending (src alpha, inv src alpha) on every render target.
 //   --so       stream output entries `stream:SEMANTIC:index:start:count:slot` separated by ';'
 //              (strides: each slot's components times 4; rasterized stream 0).
+//
+//   xbox-roundtrip mesh <ms container> <ps container | -> <out prefix> [<root signature blob | ->] [--rtv <format>,...]
+//
+// A mesh pipeline (GDKX "Mesh Shader pipeline" pages, features\graphics\newfeatures\ms; made as
+// D3D12 makes one: a pipeline state stream with MS and PS, ID3D12Device2::CreatePipelineState),
+// serialized the same way. The console runs a mesh program as a primitive shader (the GDK's dump:
+// hw stage PRS, pipeline NGG); the serialized state has no MS member, so every stage it made is
+// written as for graphics, and the stage that holds the mesh program (the first of GS, VS, ES
+// present) also as <out prefix>.ms.bin. Render targets as for graphics (from the PS).
 
 #include <windows.h>
 
@@ -466,6 +475,148 @@ int graphics(int argc, wchar_t** argv) {
   return 0;
 }
 
+// One subobject of a pipeline state stream: its type, then its description, aligned to a
+// pointer (as d3dx12.h's CD3DX12_PIPELINE_STATE_STREAM_SUBOBJECT lays them out).
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T>
+struct alignas(void*) Subobject {
+  D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+  T value{};
+};
+
+int mesh(int argc, wchar_t** argv) {
+  // argv: mesh <ms> <ps> <prefix> [<rs>] [--rtv formats]
+  const std::wstring ms_path = argv[2], ps_path = argv[3], prefix = argv[4];
+  int at = 5;
+  std::wstring rs_path;
+  if (at < argc && std::wstring(argv[at]).rfind(L"--", 0) != 0) rs_path = argv[at++];
+  std::string rtv;
+  for (; at < argc; ++at) {
+    const std::wstring a = argv[at];
+    if (a == L"--rtv" && at + 1 < argc) rtv = narrow(argv[++at]);
+    else {
+      std::fprintf(stderr, "xbox-roundtrip: unknown option %ls\n", a.c_str());
+      return 2;
+    }
+  }
+  const std::vector<char> ms = read_file(ms_path.c_str());
+  const std::vector<char> ps = ps_path == L"-" ? std::vector<char>{} : read_file(ps_path.c_str());
+  if (ms.empty() || (ps_path != L"-" && ps.empty())) {
+    std::fprintf(stderr, "xbox-roundtrip: cannot read a stage's container\n");
+    return 1;
+  }
+  const std::vector<char> rs = !rs_path.empty() && rs_path != L"-" ? read_file(rs_path.c_str())
+                               : !find_part(ms, "RTS0").empty()      ? ms
+                                                                      : ps;
+  ID3D12Device2* device = nullptr;
+  HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_GRAPHICS_PPV_ARGS(&device));
+  if (FAILED(hr)) return fail("D3D12CreateDevice", hr);
+  ID3D12RootSignature* root = nullptr;
+  hr = device->CreateRootSignature(0, rs.data(), rs.size(), IID_GRAPHICS_PPV_ARGS(&root));
+  if (FAILED(hr)) return fail("CreateRootSignature", hr);
+
+  struct Stream {
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> root;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sample_mask;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depth;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> rtv;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> dsv;
+    Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> sample;
+  } stream;
+  stream.root.value = root;
+  stream.ms.value = {ms.data(), ms.size()};
+  if (!ps.empty()) stream.ps.value = {ps.data(), ps.size()};
+
+  // Render targets and depth, as graphics() makes them from the PS.
+  bool writes_depth = false;
+  D3D12_RT_FORMAT_ARRAY& rt = stream.rtv.value;
+  if (!rtv.empty()) {
+    for (const std::string& f : split(rtv, ',')) {
+      if (rt.NumRenderTargets >= 8) break;
+      if (!parse_format(f, rt.RTFormats[rt.NumRenderTargets])) return 2;
+      ++rt.NumRenderTargets;
+    }
+  }
+  for (const SigElement& e : ps.empty() ? std::vector<SigElement>{} : signature(ps, "OSG1")) {
+    if (e.semantic == "SV_Target" && rtv.empty() && e.index < 8) {
+      rt.RTFormats[e.index] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      if (rt.NumRenderTargets < e.index + 1) rt.NumRenderTargets = e.index + 1;
+    }
+    if (e.semantic.rfind("SV_Depth", 0) == 0) writes_depth = true;
+  }
+  for (UINT k = 0; k < rt.NumRenderTargets; ++k) {
+    if (rt.RTFormats[k] == DXGI_FORMAT_UNKNOWN) rt.RTFormats[k] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  }
+  stream.dsv.value = writes_depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN;
+
+  // Fixed function state: D3D12's defaults, as graphics().
+  stream.sample_mask.value = UINT_MAX;
+  stream.sample.value = {1, 0};
+  stream.rasterizer.value = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE, D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
+                             D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS, TRUE, FALSE, FALSE, 0, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+  for (D3D12_RENDER_TARGET_BLEND_DESC& b : stream.blend.value.RenderTarget) {
+    b = {FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE, D3D12_BLEND_ZERO,
+         D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+  }
+  D3D12_DEPTH_STENCIL_DESC& ds = stream.depth.value;
+  ds.DepthEnable = writes_depth;
+  ds.DepthWriteMask = writes_depth ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+  ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+  const D3D12_DEPTH_STENCILOP_DESC keep{D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+  ds.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
+  ds.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+  ds.FrontFace = keep;
+  ds.BackFace = keep;
+
+  const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(stream), &stream};
+  ID3D12PipelineState* pso = nullptr;
+  g_step = "CreatePipelineState (mesh)";
+  hr = device->CreatePipelineState(&desc, IID_GRAPHICS_PPV_ARGS(&pso));
+  if (FAILED(hr)) return fail("CreatePipelineState", hr);
+  D3D12XBOX_SERIALIZE_GRAPHICS_PIPELINE_STATE out{};
+  g_step = "SerializeGraphicsPipelineStateX";
+  hr = device->SerializeGraphicsPipelineStateX(pso, D3D12XBOX_SERIALIZE_FLAGS_NONE, &out);
+  if (FAILED(hr)) return fail("SerializeGraphicsPipelineStateX", hr);
+  struct Stage {
+    const wchar_t* name;
+    const D3D12XBOX_SERIALIZE_SHADER* shader;
+  };
+  const Stage stages[] = {{L"vs", &out.VS}, {L"ps", &out.PS}, {L"fs", &out.FS}, {L"gs", &out.GS},
+                          {L"es", &out.ES}, {L"hs", &out.HS}, {L"ls", &out.LS}};
+  const D3D12XBOX_SERIALIZE_SHADER* mesh_stage = out.GS.pGpuInstructions   ? &out.GS
+                                                 : out.VS.pGpuInstructions ? &out.VS
+                                                 : out.ES.pGpuInstructions ? &out.ES
+                                                                           : nullptr;
+  for (const Stage& s : stages) {
+    const std::wstring path = prefix + L"." + s.name + L".bin";
+    if (!s.shader->pGpuInstructions) {
+      DeleteFileW(path.c_str());
+      DeleteFileW((path + L".meta").c_str());
+      continue;
+    }
+    if (!write_blob(path, s.shader->pGpuInstructions) || !write_blob(path + L".meta", s.shader->pMetaData)) {
+      std::fprintf(stderr, "xbox-roundtrip: cannot write %ls\n", path.c_str());
+      return 1;
+    }
+    std::printf("%ls: %zu bytes of GPU instructions, %zu of metadata%s\n", s.name, s.shader->pGpuInstructions->GetBufferSize(),
+                s.shader->pMetaData ? s.shader->pMetaData->GetBufferSize() : size_t{0}, s.shader == mesh_stage ? " (the mesh program)" : "");
+  }
+  if (!mesh_stage) {
+    std::fprintf(stderr, "xbox-roundtrip: the mesh pipeline has no stage for the mesh program\n");
+    return 1;
+  }
+  const std::wstring ms_out = prefix + L".ms.bin";
+  if (!write_blob(ms_out, mesh_stage->pGpuInstructions) || !write_blob(ms_out + L".meta", mesh_stage->pMetaData) ||
+      !write_blob(prefix + L".packet", out.pPacket) || !write_blob(prefix + L".psometa", out.pMetaData)) {
+    std::fprintf(stderr, "xbox-roundtrip: cannot write %ls\n", ms_out.c_str());
+    return 1;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -476,10 +627,12 @@ int wmain(int argc, wchar_t** argv) {
   AddVectoredExceptionHandler(1, on_debug_string);
   if (argc >= 4 && std::wstring(argv[1]) == L"compute") return compute(argv[2], argv[3], argc >= 5 ? argv[4] : nullptr);
   if (argc >= 5 && std::wstring(argv[1]) == L"graphics") return graphics(argc, argv);
+  if (argc >= 5 && std::wstring(argv[1]) == L"mesh") return mesh(argc, argv);
   std::fprintf(stderr,
                "usage: xbox-roundtrip compute <dxil container> <out.bin> [<root signature blob>]\n"
                "       xbox-roundtrip graphics <vs container | -> <ps container | -> <out prefix> [<root signature | ->]\n"
                "              [--input auto|none|SEM:idx:fmt[:slot[:offset[:step]]];...] [--rtv fmt,...] [--dsv fmt]\n"
-               "              [--topology point|line|triangle|patch] [--ngg] [--blend] [--so stream:SEM:idx:start:count:slot;...]\n");
+               "              [--topology point|line|triangle|patch] [--ngg] [--blend] [--so stream:SEM:idx:start:count:slot;...]\n"
+               "       xbox-roundtrip mesh <ms container> <ps container | -> <out prefix> [<root signature | ->] [--rtv fmt,...]\n");
   return 2;
 }

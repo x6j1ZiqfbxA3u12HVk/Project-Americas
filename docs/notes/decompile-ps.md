@@ -4,6 +4,47 @@ The compute decompile (docs/notes/decompile.md) extended to the hardware PS stag
 12,056 pixel programs (`am-shaders lift ps`). Stage code is in `src/shader/lift_ps.cpp`
 (`PsLift`); lift.cpp's core only calls into it (the hooks are listed at the end).
 
+## The run 18 / 20 / 21 device loss: an inverted branch (2026-12-08)
+
+The coordinator's case (main 57599c8, memory-plan.md "Native heaps and the hangs"): the GPU is
+lost on one draw, PS 106080d5cbaffe03 (container 106d9aaf..._0) with MS 40d280d59fffff03, a
+createHandleFromHeap index of ~100 million (~3 GiB past the host view heap).
+
+**Cause (in the lifter, all stages): `s_andn2_b64 vcc, exec, vcc` + `s_cbranch_vccnz/vccz` lifted
+the wrong way round.** ISel's branch on a bool kept as a lane mask m is `s_and vcc, exec, m`
+(on m) or `s_andn2 vcc, exec, m` (on !m); the lifter records m (`vcc_of.kept`) to rebuild DXC's
+`br m, ...`. It read m *after* writing the instruction's result to VCC, so where m is VCC itself
+the recorded m was exec & !m = !m, and the branch went the other way. (`s_and vcc, exec, vcc`
+gives m again: harmless.) Fixed: m is read before the write (lift.cpp, the lane-mask ops).
+
+In 106d9aaf (game code at 0x3F2C..0x3FB8):
+```
+v59 = 0
+if (s55 >= 0) { record = buffer(stride 100)[s55 + 2] (s[4:7], flags s31 ...); v59 = (s6 | s4) != 0 ? -1 : 0 }
+v_cmp_eq_u32 vcc, -1, v59; s_andn2_b64 vcc, exec, vcc; s_cbranch_vccnz skip     // run only if v59 == -1
+  ... if (s4 != 0) { if (!(s31 & 0x100000)) sample heap[s4] else unpack s4 } ...
+  ... if (s6 != 0) { if (!(s31 & 0x400000)) sample heap[s6] else unpack s6 } ...
+```
+The lift had `br (v59 != -1), process, skip`: with no record (s55 < 0) it ran the block with the
+record registers as they were from earlier code (the 0x18500000 descriptor word some paths write
+into the same SGPRs, `undef` where no path wrote one, other variables' values), and sampled
+heap[that]. Two such sites in this program (0x3FB8 and 0x5D08; the heap reads %5049, %4974,
+%5600 and %7072, %7144, %7194, %7691 of the PC form). With the fix every heap index fed by an
+undef or 0x18500000 is reached only on the edge where the record was loaded (the four other
+record sites use the `s_xor vcc, -1; s_or; s_and vcc, exec` form and were right). The DXIL
+changes only in those two compares (`icmp ne` -> `icmp eq`). That this is the run's fault is
+the likely reading (stale index -> descriptor read past the heap); a run proves it.
+
+**Reach:** 1,867 of 25,889 containers have the instruction (4,290 sites); lifted programs with it:
+PS 1,200, MS 353, CS 130, VS 10, none identical before (the round trip compiles the inverted
+compare). Every installed lifted program among them took the wrong side of those branches.
+(Counted in the GDK's dump, `cache\shaders\xdump`, regex `s_andn2_b(64|32) vcc, exec, vcc`.)
+
+undef-reach.py and the slice of each heap index are not path-sensitive: they list every undef
+or large constant among a heap index's phi inputs (in 106d9aaf: 9 of 64 heap reads, before and
+after the fix); whether such an input reaches the read is the branch guarding it, checked by
+hand here against the game's code.
+
 ## The stage data (console_program.h)
 
 After the 0x54-byte record (E = record + 0x54), as lobomfz--victory-xmem
