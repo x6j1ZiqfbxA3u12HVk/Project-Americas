@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <windows.h>
 #include <d3d12.h>
+#include <psapi.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -16,6 +17,7 @@
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/formats.h"
+#include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/log.h"
@@ -335,12 +337,28 @@ std::string host_target_cover() {
   // What the CPU has under them (memory-plan step 5: only private memory can be MEM_RESET; views
   // of the physical-page sections cannot): committed private, committed views, nothing committed.
   uint64_t kinds[3] = {};
+  // And how much of the committed part is in the PC's memory (in the process's working set), by
+  // kind: one 4 KiB page sampled per 64 KiB (the console's page; QueryWorkingSetEx). The GPU
+  // draws into the targets in video memory; their title memory is the console's copy, which only
+  // what touches it brings into RAM.
+  constexpr uint64_t kSample = 64 * 1024;
+  std::vector<PSAPI_WORKING_SET_EX_INFORMATION> samples;
+  std::vector<uint8_t> sample_kind;
   const auto census = [&](uint64_t a, uint64_t b) {
     MEMORY_BASIC_INFORMATION m{};
     for (uint64_t p = a; p < b && VirtualQuery(reinterpret_cast<const void*>(p), &m, sizeof m) == sizeof m;) {
       const uint64_t region_end = std::min(b, reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize);
       if (region_end <= p) break;
-      kinds[m.State != MEM_COMMIT ? 2 : m.Type == MEM_PRIVATE ? 0 : 1] += region_end - p;
+      const uint8_t kind = m.State != MEM_COMMIT ? 2 : m.Type == MEM_PRIVATE ? 0 : 1;
+      kinds[kind] += region_end - p;
+      if (kind < 2) {
+        for (uint64_t at = (p + kSample - 1) / kSample * kSample; at < region_end; at += kSample) {
+          PSAPI_WORKING_SET_EX_INFORMATION w{};
+          w.VirtualAddress = reinterpret_cast<void*>(at);
+          samples.push_back(w);
+          sample_kind.push_back(kind);
+        }
+      }
       p = region_end;
     }
   };
@@ -351,8 +369,26 @@ std::string host_target_cover() {
     covered += b - std::max(a, end);
     end = b;
   }
+  uint64_t resident[2] = {}, locked[2] = {}, opened[2] = {};  // opened: in RAM and under a window (gpu_memory.cpp)
+  const std::vector<std::pair<uint64_t, uint64_t>> windows = opened_title_ranges();
+  const auto under_window = [&windows](uint64_t at) {
+    auto it = std::upper_bound(windows.begin(), windows.end(), std::make_pair(at, UINT64_MAX));
+    return it != windows.begin() && at < std::prev(it)->second;
+  };
+  if (!samples.empty() &&
+      QueryWorkingSetEx(GetCurrentProcess(), samples.data(), static_cast<DWORD>(samples.size() * sizeof(samples[0])))) {
+    for (size_t k = 0; k < samples.size(); ++k) {
+      if (!samples[k].VirtualAttributes.Valid) continue;
+      resident[sample_kind[k]] += kSample;
+      if (samples[k].VirtualAttributes.Locked) locked[sample_kind[k]] += kSample;
+      if (under_window(reinterpret_cast<uint64_t>(samples[k].VirtualAddress))) opened[sample_kind[k]] += kSample;
+    }
+  }
   return "targets stand for " + format_bytes(summed) + " of title memory, which covers " + format_bytes(covered) + " (CPU side: private " +
-         format_bytes(kinds[0]) + ", views of sections " + format_bytes(kinds[1]) + ", not committed " + format_bytes(kinds[2]) + ")";
+         format_bytes(kinds[0]) + " (in RAM about " + format_bytes(resident[0]) + ", of it under windows " + format_bytes(opened[0]) + ", locked " +
+         format_bytes(locked[0]) + "), views of sections " + format_bytes(kinds[1]) + " (in RAM about " + format_bytes(resident[1]) +
+         ", locked " + format_bytes(locked[1]) + "), not committed " +
+         format_bytes(kinds[2]) + ")";
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {

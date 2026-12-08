@@ -238,13 +238,18 @@ struct Bindings {
   // Upload buffers the GPU is done with, by size (powers of two from 64 KiB), to be used again:
   // making one per texture upload (a committed resource each) cost more than the upload itself.
   // Kept while their memory is within DXGI's budget (recycle).
-  std::multimap<uint64_t, ComPtr<ID3D12Resource>> upload_pool;
+  // Each with the tick it went idle at: let go once idle for kPoolIdleMs (trim_pools).
+  struct Pooled {
+    ComPtr<ID3D12Resource> resource;
+    uint64_t idle_since = 0;
+  };
+  std::multimap<uint64_t, Pooled> upload_pool;
   uint64_t upload_pool_bytes = 0;
 
   ComPtr<ID3D12Resource> upload_buffer(uint64_t size);
 
   // The GPU uploads' staging buffers (video memory the upload program writes), pooled the same way.
-  std::multimap<uint64_t, ComPtr<ID3D12Resource>> staging_pool;
+  std::multimap<uint64_t, Pooled> staging_pool;
   uint64_t staging_pool_bytes = 0;
   ComPtr<ID3D12Resource> staging_buffer(uint64_t size);
 
@@ -268,7 +273,12 @@ struct Bindings {
   // At each reclaim: the pools are a cache of idle buffers, let go when memory is short (as the
   // reference's residency.rs trims idle upload storage under pressure, ref/jaxe-main): the upload
   // pool when Windows signals low memory or less RAM is free than the pool holds (it never keeps
-  // more idle than is left), the staging pool when video memory is over its budget.
+  // more idle than is left), the staging pool when video memory is over its budget. And a buffer
+  // no upkeep took again within kPoolIdleMs goes too: a burst's buffers serve the bursts close
+  // after it (what the pools are for), not the quiet after them. Run 10 kept 572 MiB of staging
+  // buffers in video memory and 338 MiB of upload buffers in RAM at the world's start so, with
+  // nothing uploading (user, 2026-12-08: both to go).
+  static constexpr uint64_t kPoolIdleMs = 1000;
   void trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& dead);
   void recycle(ComPtr<ID3D12Resource>& r);
   // The table's versions. Each upload of it is one, made by the upkeep ahead of a submission
@@ -302,8 +312,18 @@ struct Bindings {
     uint64_t address = 0;  // what it was (for a slot check's report): its title address
     uint32_t why = 0;      // 1 overlapped by a new texture, 2 the budget, 3 its console resource gone, 4 a target's copy
     uint64_t bytes = 0;    // its memory (the budget check counts what is on its way out)
+    // Native heaps (lifted mode): the pass number its view's host copies are made null after
+    // (native_view_slot_released, native_release_epoch); UINT64_MAX: not asked yet.
+    uint64_t native_epoch = UINT64_MAX;
   };
   std::vector<Evicted> evicted;
+  // Objects let go by their owners (bindings_release_after_lists), each with its drop epoch and
+  // the fence signalled once no held list begun before it remains.
+  struct Later {
+    uint64_t epoch = 0, fence = 0;
+    std::shared_ptr<void> keep;
+  };
+  std::vector<Later> let_go;
   // When the budget last dropped a texture at each title address (a texture made there again
   // within kProtectMs is kept), and how many came back that way.
   std::unordered_map<uint64_t, uint64_t> dropped_at;

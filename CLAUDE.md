@@ -13,5 +13,6 @@ The essentials, so they are never missed:
   (user, 2026-12-01).
 - No invented caps on memory, video memory, threads or time: use what the system reports.
 - Do not move, delete or mass-invalidate the shader cache (`C:\Project Americas\cache\shaders\dxil\rt6`).
-- At the end of a session: stop runs, restore diagnostic shader variants, replace HANDOFF section 4
-  (do not append dated sections) with a full, clean account for the next agent, commit (never push).
+- At the end of a session: stop runs, restore diagnostic shader variants, commit (never push).
+  HANDOFF section 4 is no longer rewritten each session (user, 2026-12-08: one agent does the work
+  now); keep section 2 current when a procedure changes.

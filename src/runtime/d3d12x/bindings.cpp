@@ -1,4 +1,5 @@
 #include "runtime/d3d12x/bindings_internal.h"
+#include "runtime/d3d12x/native_views.h"
 
 namespace am::rt::d3d12x {
 
@@ -128,6 +129,7 @@ void Bindings::forget() {
   version_uploads.clear();
   version_done = table_version;
   evicted.clear();
+  let_go.clear();  // the lost device's objects
   released.clear();
   gone_at.clear();
   upload_lists.clear();
@@ -336,6 +338,12 @@ void Bindings::release_later(std::vector<ComPtr<ID3D12Resource>>&& dead) {
   wake.notify_one();
 }
 
+namespace {
+std::mutex g_later_lock;
+std::vector<std::pair<uint64_t, std::shared_ptr<void>>> g_later_new;  // drop epoch, the object (reclaim takes them)
+std::atomic<uint64_t> g_later_count{0};
+}  // namespace
+
 void Bindings::reclaim() {
   present::HostGpu* gpu = present::host_gpu();
   std::vector<ComPtr<ID3D12Resource>> dead;
@@ -352,6 +360,25 @@ void Bindings::reclaim() {
   });
   const uint64_t oldest_held = oldest_held_list_epoch();
   uint64_t signalled = 0;
+  // Native heaps (lifted mode): the views of every drop not yet seen are given to the native
+  // heaps first, then one mark for all of them, so a drop of several entries (a target's views,
+  // a depth texture and its twin: the resource in one, views in others) has its resource kept
+  // until the copies of all its views are null. Asked one by one, a pass could take some views
+  // between them and the resource go before the rest of its views' copies.
+  if (native_heaps_on()) {
+    bool fresh = false;
+    for (Evicted& e : evicted) {
+      if (e.native_epoch != UINT64_MAX) continue;
+      if (e.view) native_view_slot_released(e.view);
+      fresh = true;
+    }
+    if (fresh) {
+      const uint64_t mark = native_release_mark();
+      for (Evicted& e : evicted) {
+        if (e.native_epoch == UINT64_MAX) e.native_epoch = mark;
+      }
+    }
+  }
   for (auto it = evicted.begin(); it != evicted.end();) {
     // The title's textures (overlapped, or over the budget) are reached only through the binding
     // table: once the GPU has run a table version without one, no work it runs later finds it
@@ -368,7 +395,14 @@ void Bindings::reclaim() {
     // the GPU timeout (5 s a call), not releases. Never a wait for held lists without bound
     // either (run 1202-2046: 3.7 GiB never freed, the driver hung).
     const bool unnamed = by_table_only || (frames >= it->frame + 3 && oldest_held > it->epoch);
-    if (!it->fence && version_done >= it->version && unnamed) {
+    // Native heaps (lifted mode): lifted programs reach a texture through host heap slots copied
+    // from its view, not the binding table, and those stayed until the release: lists recorded
+    // after the drop still copied its view, ran after the fence and read freed memory (run 16:
+    // the device hung, a page fault owned by no allocation, in an instanced draw). So its copies
+    // are made null as soon as it is dropped, and the fence is signalled only once the heaps have
+    // them null (a later release epoch): work submitted after it reads null views.
+    const bool copies_null = it->native_epoch == UINT64_MAX || native_release_epoch() > it->native_epoch;
+    if (!it->fence && version_done >= it->version && unnamed && copies_null) {
       if (!signalled) signalled = gpu->signal();  // one fence for all that go now
       it->fence = signalled;
     }
@@ -379,6 +413,26 @@ void Bindings::reclaim() {
       }
       if (it->resource) dead.push_back(std::move(it->resource));
       it = evicted.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // Objects let go by their owners: the same wait for held lists, then the GPU.
+  {
+    std::vector<std::pair<uint64_t, std::shared_ptr<void>>> fresh;
+    {
+      std::lock_guard g(g_later_lock);
+      fresh.swap(g_later_new);
+    }
+    for (auto& [epoch, keep] : fresh) let_go.push_back({epoch, 0, std::move(keep)});
+  }
+  for (auto it = let_go.begin(); it != let_go.end();) {
+    if (!it->fence && oldest_held > it->epoch) {
+      if (!signalled) signalled = gpu->signal();
+      it->fence = signalled;
+    }
+    if (it->fence && gpu->done(it->fence)) {
+      it = let_go.erase(it);
     } else {
       ++it;
     }
@@ -762,6 +816,15 @@ void forget_bindings() {
 
 using namespace binding;
 
+void bindings_release_after_lists(std::shared_ptr<void> keep) {
+  if (!keep) return;
+  const uint64_t epoch = g_drop_epoch.fetch_add(1);  // lists begun from now on do not hold it
+  g_later_count.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard g(g_later_lock);
+  g_later_new.emplace_back(epoch, std::move(keep));
+}
+
+
 // The frame lab's `free <GiB>`: the least recently used textures dropped until that much of their
 // video memory is freed (drop_least_used: never one the frame uses), for experiments that need
 // room in video memory (`vram`). Freed once the GPU is past them: replay once before `vram`.
@@ -795,6 +858,7 @@ ID3D12CommandList* upkeep_for_submission() {
   if (traced) QueryPerformanceCounter(&t0);
   uint64_t c0 = cpu_timing_start();
   flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
+  native_record_shadows(list);  // after the lazy pages' copies: what the mirror shows is current
   if (traced) QueryPerformanceCounter(&t2);
   cpu_timing_stop(0, c0);
   c0 = cpu_timing_start();
@@ -991,6 +1055,8 @@ std::string host_memory_counts() {
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times), buffers waiting for the release thread " +
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
+           ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +
+           std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +
            ", watched writes tried again " + std::to_string(mem::retried_watched_writes()) + "; ";
     text += held_levels_census(bindings().textures) + "; ";
     text += bindings().feedback_line() + "; ";

@@ -48,13 +48,40 @@ void native_heap_made(uint64_t address, uint32_t count, uint32_t type);
 void native_heap_gone(uint64_t address);
 
 // A view slot of the translated heap is given back (gpu_memory.cpp, before it is): host slots
-// made from its view are made null.
-void native_view_slot_released(uint32_t index);
+// made from its view are made null, by a later pass than the number returned.
+uint64_t native_view_slot_released(uint32_t index);
+// Before each submission's work (the upkeep list, after the page table's): the aligned copies of
+// buffer views D3D12 cannot place where the title's are (offset off their element, or a CBV off
+// 256 bytes), refreshed where the lists since bound them and the title's bytes changed.
+void native_record_shadows(ID3D12GraphicsCommandList* list);
+// The last pass that made released views' host slots null: past the number a release returned,
+// its copies are null in the heaps the GPU reads (bindings.cpp: a dropped texture is let go only
+// after that, and after work submitted until then).
+uint64_t native_release_epoch();
+// The number of the last pass that has taken released views (or 0): every view released before
+// this call is taken by a later pass (bindings.cpp asks once for all the views of the drops it
+// has not seen yet, after releasing them).
+uint64_t native_release_mark();
+// Where a page fault's GPU address lies against the host heaps (in one, past one's end, just
+// before one), for the loss report; empty when nowhere near them.
+std::string native_fault_owner(uint64_t va);
 
 // A draw or dispatch is recorded with `rs` and these root arguments (`args[k]`: a table's GPU
 // handle, the title heap address of its first descriptor): each table's slots are made where the
 // title's slots changed since.
 void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count);
+
+// Before each submission (lifted mode): every slot of the host heaps whose title slot holds
+// something else than it was made from is made again. The title's root signatures index the
+// heaps directly (SM 6.6), and its programs pick slots by indices they read from memory (e7afa6cb:
+// 16 textures), which no table names. The title's memory at submission is what the console's GPU
+// would read.
+void native_make_written();
+
+// Diagnosis (AMERICAS_DESCRIBE_DRAWS, list.cpp): what a draw's or dispatch's tables hold, slot by
+// slot, into <logs>\describe\<tag>\tables.txt, with the title bytes of each buffer they view and
+// of every title heap (and how each host slot was made), for reading offline.
+void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count, const std::string& tag);
 
 // Lifted mode's stages: every stage, or those AMERICAS_LIFTED_STAGES lists ("cs,ps": a frame-lab
 // switch that keeps the other stages translated, to compare pictures; never for game runs).

@@ -135,6 +135,17 @@ bool split_program_made(const std::string& marker);
 // dispatched (wanted-first.txt, dispatched.txt); "all" for those, then every other compute
 // program in rt<N>, smallest first. Returns how many failed.
 int prebuild_compute_pipelines(const std::string& markers, const std::wstring& cache);
+// Lifted mode: a title root signature a lifted compute pipeline was made with, kept for the
+// prebuild below (<cache>\d3d12\title-roots\<hash>.rs, listed in compute.txt), once each.
+void note_compute_title_root(const void* title_root);
+// Lifted mode's compute pipelines before a run (americas --compile lifted, prebuild.ps1 -What
+// lifted): each installed lifted compute program with each title root signature runs made lifted
+// compute pipelines with (note_compute_title_root), merged as the runtime merges them: the same
+// pipeline under the same library name, which the game then loads instead of compiling. A
+// program whose own root signature does not fit a title one is not built with it. The programs
+// runs dispatched (used.txt) first, then the rest, smallest first. `only`: one marker (the
+// supervisor's suspect), else all. Returns how many failed.
+int prebuild_lifted_compute(const std::wstring& cache, const std::string& only = std::string());
 // A program a draw or dispatch waited for: listed in rt<N>\wanted-first.txt, which the next
 // `am-shaders precompile` compiles before everything else.
 void note_wanted(const std::string& marker);

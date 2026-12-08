@@ -103,6 +103,10 @@ void set_draw_namers(DispatchNamer draws, DispatchNamer indexed_draws) {
   g_draw_namer = draws;
   g_indexed_draw_namer = indexed_draws;
 }
+std::atomic<ReachNamer> g_reach_namer{nullptr};
+void set_reach_namer(ReachNamer namer) { g_reach_namer = namer; }
+std::atomic<FaultNamer> g_fault_namer{nullptr};
+void set_fault_namer(FaultNamer namer) { g_fault_namer = namer; }
 std::atomic<LossReporter> g_loss_reporter{nullptr};
 void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
 std::atomic<UnfinishedNamer> g_unfinished_namer{nullptr};
@@ -206,6 +210,13 @@ void report_dred(ID3D12Device* device) {
         }
         logf("gpu: DRED:   %s%u %s%s%s", i == done ? "-> " : "   ", i, name ? name : ("op " + std::to_string(n->pCommandHistory[i])).c_str(),
              context.empty() ? "" : ": ", context.c_str());
+        // The stopped operation's root views: what of their memory the host shows.
+        if (const ReachNamer reach = g_reach_namer.load(); i == done && reach) {
+          for (size_t at = context.find("title 0x"); at != std::string::npos; at = context.find("title 0x", at + 8)) {
+            const unsigned long long title = std::strtoull(context.c_str() + at + 8, nullptr, 16);
+            logf("gpu: DRED:        title 0x%llx: %s", title, reach(title).c_str());
+          }
+        }
         // The indirect trace's calls these markers name ("trace N"): the loss reporter lists them.
         if (const size_t at = context.find("trace "); at != std::string::npos) {
           const unsigned long long traced = std::strtoull(context.c_str() + at + 6, nullptr, 10);
@@ -227,6 +238,10 @@ void report_dred(ID3D12Device* device) {
     };
     list("live", fault.pHeadExistingAllocationNode);
     list("freed", fault.pHeadRecentFreedAllocationNode);
+    if (const FaultNamer name = g_fault_namer.load()) {
+      const std::string where = name(fault.PageFaultVA);
+      logf("gpu: DRED:   the address against our own objects: %s", where.empty() ? "near none of them" : where.c_str());
+    }
   }
   // Every list that had not finished, and the last operations of the rest.
   int shown = 0;

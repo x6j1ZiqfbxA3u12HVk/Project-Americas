@@ -9,7 +9,14 @@
 #                                                                   on current-form.txt; the older forms
 #                                                                   the refresh keeps are left for the
 #                                                                   programs not used)
-# Heavy (driver compiles, GBs of memory): run it when nobody is testing.
+#   powershell -NoProfile -File scripts\prebuild.ps1 -What lifted  (lifted mode: every installed
+#                                                                   lifted compute program with each
+#                                                                   title root signature lifted runs
+#                                                                   used, cache\d3d12\title-roots;
+#                                                                   those runs dispatched first. The
+#                                                                   game then loads them, not compiles)
+# Heavy (driver compiles, GBs of memory): run it when nobody is testing, and never beside a game run
+# (both write the pipeline library, cache\d3d12\host-pipelines.bin: the last to save keeps its own).
 # It runs `americas --compile [all]` (runtime/compile.h) in a window of its own with the live
 # progress view: steps (shaders, compute, graphics and mesh pipelines), done of how many, what was
 # compiled or found in a cache, what is being compiled now, the time left. americas.exe supervises
@@ -22,6 +29,9 @@ param([string]$What = 'wanted', [switch]$TodaysForm)
 $arguments = @('--compile')
 if ($What -eq 'all') { $arguments += 'all' }
 if ($What -eq 'used') { $arguments += 'used' }
+if ($What -eq 'lifted') { $arguments += 'lifted' }
+$games = @(Get-CimInstance Win32_Process -Filter "Name='americas.exe'" | Where-Object { $_.CommandLine -notlike '*--compile*' })
+if ($games.Count) { throw 'a game run is going: a prebuild beside it would lose pipelines (both save the library); end it first' }
 if ($TodaysForm) {
   if ($What -ne 'used') { throw '-TodaysForm goes with -What used (no mass recompile)' }
   $env:AMERICAS_TODAYS_FORM = '1'  # inherited by the window (runtime/compile.cpp)

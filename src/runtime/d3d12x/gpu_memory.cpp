@@ -1,6 +1,7 @@
 #include "runtime/d3d12x/gpu_memory.h"
 
 #include <dxgi1_4.h>
+#include <psapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/text.h"
@@ -41,6 +43,7 @@ static_assert(shader::kNullMemoryView == kHeapSize - 1, "the null view is the he
 struct Window {
   uint64_t base = 0, size = 0;
   bool part = false;  // a part of a title allocation (AMERICAS_WINDOW_PARTS), not all of it
+  uint64_t allocation_end = 0;  // the end of the title allocation it is over (title windows)
   ComPtr<ID3D12Heap> heap;
   ComPtr<ID3D12Resource> buffer;
 };
@@ -90,8 +93,147 @@ struct GpuMemory {
       name_pool_page(entry, page, false);
       name_pool_page(entries[k], page, true);
       entry = entries[k];
+      if (!va_wanted.empty() && va_wanted.count(page)) va_changes.push_back(page);  // the mirror shows its new page
+      // A root view's run grows as the title maps pages right after it (in the same segment), with
+      // the pages already mapped after those.
+      if (entry && !va_root.empty() && page % kVaSegmentPages && va_root.count(page - 1) && va_root.insert(page).second) {
+        want_va(page);
+        const uint64_t end = mapped_run_end(page, (page / kVaSegmentPages + 1) * kVaSegmentPages);
+        for (uint64_t q = page + 1; q <= end && va_root.insert(q).second; ++q) want_va(q);
+      }
     }
     pending.emplace_back(first, std::move(entries));
+  }
+  uint32_t known_entry(uint64_t page) const {  // under pending_lock
+    const auto it = known.find(page >> 10);
+    return it == known.end() || !it->second ? 0u : it->second[page & 1023];
+  }
+  // The title's GPU addresses mirrored (lifted mode's buffers in lazy-pool memory): reserved
+  // buffers over the title's GPU address space, offset = the title's GPU address, whose pages views
+  // read are mapped onto the tiles of the lazy-pool copies that hold them (want_va, remap_va). The
+  // copies are laid out by pool page; a buffer the title placed at consecutive GPU addresses lies
+  // on pool pages in any order, so a view into a copy saw the wrong bytes past its first page: run
+  // 12's mesh draws (root SRV r3, list 4525) read so and hung the GPU, as run 11's did. The
+  // reference does the same by address: a title GPU address inside a buffer is the same offset in
+  // its host copy (lobomfz--victory-xmem, victory-gpu shadow.rs). No memory of its own: the tiles
+  // are the copies'; written once (record_lazy_copies), seen through both.
+  // In segments of kVaSegment bytes of the title's GPU address space, each a reserved buffer made
+  // when a view first lands in it: one buffer over all of it (1 TiB, the device's limit being 47
+  // bits a resource) was made, and the device was removed at once (run 13: DXGI_ERROR_INVALID_CALL,
+  // no work in flight). 4 GiB segments lost it the same way (run 15, DXGI_ERROR_INVALID_CALL with
+  // no work in flight, 4 made); 1 GiB ones did not (run 14, 9 made). Root views' runs are short
+  // (run 15: 14-59 pages in all), so a range across a segment's end is rare; it is not mirrored.
+  static constexpr uint64_t kVaSegment = uint64_t{1} << 30;
+  static constexpr uint64_t kVaSegmentPages = kVaSegment / kPage;
+  std::unordered_map<uint64_t, ComPtr<ID3D12Resource>> va_segments;  // by segment number (lock)
+  bool va_refused = false;  // the device makes no reserved buffer of a segment's size
+  std::unordered_set<uint64_t> va_wanted;          // GPU pages views read through the mirror (pending_lock)
+  std::unordered_set<uint64_t> va_root;            // of them, those of root views' runs (pending_lock)
+  std::vector<uint64_t> va_changes;                // of them, those whose entry or tile changed since (pending_lock)
+  // The last page p in [page, stop) with every page of [page, p] mapped (page itself is). Under
+  // pending_lock.
+  uint64_t mapped_run_end(uint64_t page, uint64_t stop) const {
+    uint64_t p = page;
+    while (p + 1 < stop) {
+      const auto it = known.find((p + 1) >> 10);
+      if (it == known.end() || !it->second) break;
+      const uint32_t* a = it->second.get();
+      uint64_t q = p + 1;
+      const uint64_t chunk_end = std::min(stop, ((q >> 10) + 1) << 10);
+      while (q < chunk_end && a[q & 1023]) ++q;
+      p = q - 1;
+      if (q < chunk_end) break;
+    }
+    return p;
+  }
+  std::unordered_map<uint64_t, int32_t> va_tile;   // the tile each mirror page shows now (lock)
+  // Segment `seg`'s buffer, made if need be; null when it cannot be. Under lock.
+  ID3D12Resource* va_segment(uint64_t seg) {
+    if (const auto it = va_segments.find(seg); it != va_segments.end()) return it->second.Get();
+    if (va_refused || lost || !device || ((seg + 1) * kVaSegment) > (uint64_t{1} << kAddressBits)) return nullptr;
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kVaSegment, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> b;
+    if (FAILED(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b)))) {
+      va_refused = true;
+      logf("gpu memory: no reserved buffer of %s for the title's GPU addresses: buffers in lazy-pool memory are viewed in their copies "
+           "by pool page", format_bytes(kVaSegment).c_str());
+      return nullptr;
+    }
+    b->SetName(widen("title GPU addresses 0x" + hex(seg * kVaSegment) + " (mirror of lazy-pool pages)").c_str());
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
+      logf("gpu memory: the title's GPU addresses 0x%s-0x%s mirrored in a reserved buffer, at GPU 0x%s (%zu segments)", hex(seg * kVaSegment).c_str(),
+           hex((seg + 1) * kVaSegment).c_str(), hex(b->GetGPUVirtualAddress()).c_str(), va_segments.size() + 1);
+    }
+    return va_segments.emplace(seg, std::move(b)).first->second.Get();
+  }
+  // A view reads GPU page `page` through the mirror: its lazy page gets a tile, and the mirror's
+  // page shows it from the next flush on. Under lock and pending_lock.
+  void want_va(uint64_t page) {
+    if (!va_wanted.insert(page).second) return;
+    va_changes.push_back(page);
+    const uint32_t e = known_entry(page);
+    if (e && lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) want_lazy(e);
+  }
+  uint64_t va_mapped = 0;  // mirror pages showing a tile (the memory line)
+  // The mirror's pages in `pages` onto the tiles their entries' lazy pages have now (none: null),
+  // on the host queue. Under lock.
+  void remap_va(std::vector<uint64_t>& pages, ID3D12CommandQueue* queue) {
+    if (pages.empty()) return;
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    struct Group {
+      std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
+      std::vector<UINT> offsets;
+    };
+    std::map<std::pair<uint64_t, int32_t>, Group> maps;  // by segment and tile heap
+    std::map<uint64_t, Group> nulls;                     // by segment
+    {
+      std::lock_guard p(pending_lock);
+      for (const uint64_t page : pages) {
+        const uint64_t seg = page / kVaSegmentPages;
+        if (!va_segment(seg)) continue;
+        int32_t t = -1;
+        const uint32_t e = known_entry(page);
+        if (const auto w = e ? lazy_by_window.find(e >> 16) : lazy_by_window.end(); w != lazy_by_window.end()) {
+          const auto c = lazy_chunks.find(w->second);
+          if (c != lazy_chunks.end() && c->second.vram && (e & 0xFFFF) < c->second.pages) t = c->second.tile[e & 0xFFFF];
+          if (t >= 0 && !tile_heaps[t / kTilesPerHeap].heap) t = -1;
+        }
+        const auto now = va_tile.find(page);
+        if ((now == va_tile.end() ? -1 : now->second) == t) continue;
+        const D3D12_TILED_RESOURCE_COORDINATE at{static_cast<UINT>(page % kVaSegmentPages), 0, 0, 0};
+        if (t < 0) {
+          nulls[seg].at.push_back(at);
+          if (now != va_tile.end()) {
+            va_tile.erase(now);
+            --va_mapped;
+          }
+        } else {
+          Group& g = maps[{seg, t / static_cast<int32_t>(kTilesPerHeap)}];
+          g.at.push_back(at);
+          g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
+          if (now == va_tile.end()) ++va_mapped;
+          va_tile[page] = t;
+        }
+      }
+    }
+    for (auto& [seg, g] : nulls) {
+      const UINT count = static_cast<UINT>(g.at.size());
+      std::vector<D3D12_TILE_REGION_SIZE> ones(count, D3D12_TILE_REGION_SIZE{1, FALSE, 0, 0, 0});
+      std::vector<D3D12_TILE_RANGE_FLAGS> flags(count, D3D12_TILE_RANGE_FLAG_NULL);
+      std::vector<UINT> counts(count, 1u);
+      queue->UpdateTileMappings(va_segments[seg].Get(), count, g.at.data(), ones.data(), nullptr, count, flags.data(), nullptr, counts.data(),
+                                D3D12_TILE_MAPPING_FLAG_NONE);
+    }
+    for (auto& [key, g] : maps) {
+      const UINT count = static_cast<UINT>(g.at.size());
+      std::vector<D3D12_TILE_REGION_SIZE> ones(count, D3D12_TILE_REGION_SIZE{1, FALSE, 0, 0, 0});
+      std::vector<UINT> counts(count, 1u);
+      queue->UpdateTileMappings(va_segments[key.first].Get(), count, g.at.data(), ones.data(), tile_heaps[key.second].heap.Get(), count, nullptr,
+                                g.offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+    }
   }
   // Which pages of the GPU's address space show each pool page (by its entry value: the pool's
   // window or a lazy-pool chunk's), under pending_lock: a storage request that writes pool pages
@@ -116,11 +258,37 @@ struct GpuMemory {
   // last stops (update_tiles). `tile_changes`: the pages whose count went to or from 0.
   std::unordered_map<uint32_t, uint32_t> lazy_refs;
   std::vector<uint32_t> tile_changes;
+  // Lifted mode: a lazy page gets a tile only once a host buffer views it (want_lazy), not because
+  // the page table names it: lifted programs read no page table, only the views, root views and
+  // vertex and index buffers the host makes. Tiles under every page the title maps for its GPU
+  // held 1.9 GiB of video memory in run 10, nearly all of it pages no lifted program read (the
+  // streamed textures' pages: their textures are made from title memory). AMERICAS_LAZY_TILES=all:
+  // tiles under every page the page table names, as for translated programs.
+  static bool tiles_on_demand() {
+    static const bool on = [] {
+      char v[8] = {};
+      if (GetEnvironmentVariableA("AMERICAS_LAZY_TILES", v, sizeof v)) return std::strcmp(v, "all") != 0;
+      return lifted_mode();
+    }();
+    return on;
+  }
+  std::unordered_set<uint32_t> lazy_wanted;  // the entries host buffers view (tiles_on_demand), under pending_lock
   void count_lazy_entry(uint32_t entry, int change) {
     if (!entry || !lazy_ids[(entry >> 16) & 0xFFFF].load(std::memory_order_relaxed)) return;
     uint32_t& refs = lazy_refs[entry];
     if (change < 0 && refs == 0) return;
-    if ((change > 0 && refs++ == 0) || (change < 0 && --refs == 0)) tile_changes.push_back(entry);
+    if ((change > 0 && refs++ == 0) || (change < 0 && --refs == 0)) {
+      if (change < 0 || !tiles_on_demand() || lazy_wanted.count(entry)) tile_changes.push_back(entry);
+      if (change < 0) lazy_wanted.erase(entry);  // no longer mapped: a view of it later asks again
+    }
+  }
+  // A host buffer views the lazy page of `entry`: its tile at the next flush (before the
+  // submission's work; its bytes with it, take_lazy), kept while the title maps it. Under lock
+  // and pending_lock.
+  void want_lazy(uint32_t entry) {
+    if (!tiles_on_demand() || !lazy_wanted.insert(entry).second) return;
+    const auto it = lazy_refs.find(entry);
+    if (it != lazy_refs.end() && it->second) tile_changes.push_back(entry);
   }
   // The pool's views on the CPU side (first page -> pages, first pool page), for host addresses.
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> pool_views;
@@ -353,7 +521,12 @@ struct GpuMemory {
     std::vector<uint32_t> map, unmap;
     {
       std::lock_guard p(pending_lock);
-      if (tile_changes.empty() && unmap_next.empty()) return;
+      // Mirror pages whose entry changed: their new lazy pages want tiles too, in this flush.
+      for (const uint64_t page : va_changes) {
+        const uint32_t e = known_entry(page);
+        if (e && lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) want_lazy(e);
+      }
+      if (tile_changes.empty() && unmap_next.empty() && va_changes.empty()) return;
       for (const uint32_t e : unmap_next) {
         const auto it = lazy_refs.find(e);
         if (it == lazy_refs.end() || it->second == 0) unmap.push_back(e);
@@ -362,7 +535,7 @@ struct GpuMemory {
       for (const uint32_t e : tile_changes) {
         const auto it = lazy_refs.find(e);
         if (it != lazy_refs.end() && it->second) {
-          map.push_back(e);
+          if (!tiles_on_demand() || lazy_wanted.count(e)) map.push_back(e);
         } else {
           unmap_next.push_back(e);
           if (it != lazy_refs.end()) lazy_refs.erase(it);
@@ -372,6 +545,7 @@ struct GpuMemory {
     }
     present::HostGpu* gpu = present::host_gpu();
     if (!gpu) return;
+    std::vector<uint32_t> retiled;  // entries whose tile changed: the mirror pages showing them follow
     // One call per buffer and heap (mapping) or per buffer (unmapping).
     struct Group {
       std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
@@ -386,6 +560,7 @@ struct GpuMemory {
       const uint32_t page = e & 0xFFFF;
       if (page >= c.pages || c.tile[page] < 0) continue;
       unmaps[c.vram.Get()].at.push_back({page, 0, 0, 0});
+      retiled.push_back(e);
       --tiles_used[tile_heaps[c.tile[page] / kTilesPerHeap].system];
       free_tiles.push_back(c.tile[page]);  // a later mapping of it comes after this unmapping on the queue
       c.tile[page] = -1;
@@ -411,10 +586,22 @@ struct GpuMemory {
       g.at.push_back({page, 0, 0, 0});
       g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
       mark_lazy(c, w->second, page, true);  // its bytes, before work that reads it
+      retiled.push_back(e);
     }
-    if (!left.empty()) {
+    std::vector<uint64_t> va_now;
+    {
       std::lock_guard p(pending_lock);
-      tile_changes.insert(tile_changes.end(), left.begin(), left.end());
+      if (!left.empty()) tile_changes.insert(tile_changes.end(), left.begin(), left.end());
+      if (!va_wanted.empty()) {
+        for (const uint32_t e : retiled) {
+          const auto names = pool_page_names.find(e);
+          if (names == pool_page_names.end()) continue;
+          for (const uint64_t page : names->second) {
+            if (va_wanted.count(page)) va_changes.push_back(page);
+          }
+        }
+      }
+      va_now.swap(va_changes);
     }
     for (auto& [resource, g] : unmaps) {
       const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
@@ -428,6 +615,7 @@ struct GpuMemory {
                                      static_cast<UINT>(g.offsets.size()), nullptr, g.offsets.data(), ones.data(),
                                      D3D12_TILE_MAPPING_FLAG_NONE);
     }
+    remap_va(va_now, gpu->queue.Get());
   }
   std::vector<LazyCopy> take_lazy() {
     std::vector<LazyCopy> plan;
@@ -694,6 +882,10 @@ struct GpuMemory {
     }
     for (auto& [chunk, c] : lazy_chunks) c.vram.Reset();
     for (TileHeap& t : tile_heaps) t.heap.Reset();
+    va_segments.clear();  // made again as their pages are mapped again at the next flush (rebuild)
+    va_tile.clear();
+    va_mapped = 0;
+    va_refused = false;
     device.Reset();
     lost = true;
   }
@@ -798,6 +990,7 @@ struct GpuMemory {
     }
     {
       std::lock_guard p(pending_lock);
+      va_changes.assign(va_wanted.begin(), va_wanted.end());  // the mirror's pages again (remap_va makes their segments)
       pending.clear();
       pending.emplace_back(0, std::vector<uint32_t>(kTableEntries, 0u));  // every page without a window first (flush)
       for (const auto& [chunk, entries] : known) pending.emplace_back(chunk << 10, std::vector<uint32_t>(entries.get(), entries.get() + 1024));
@@ -837,14 +1030,47 @@ struct GpuMemory {
   // page of what is opened into the PC's memory, also pages the title never touched (VMMap, run
   // 1203-0402: the 2.15 GB and 1.14 GB allocations 100% locked, 3.3 GB of the 15.9 GB RAM;
   // jaxe's inplace.rs measured the same). Pages outside the parts opened read as nothing.
+  // Lifted mode: on unless AMERICAS_WINDOW_PARTS=0. Lifted programs read title memory only
+  // through the views, root views, vertex and index buffers the host makes (host_buffer_at,
+  // host_gpu_address), which open the parts they cover; no program follows a raw pointer into a
+  // part nobody opened (the prototype's open question, translated programs only). Run 9 locked
+  // 4.4 GiB of whole title allocations into RAM so (user, 2026-12-08: fix first).
   static bool window_parts() {
     static const bool on = [] {
       char v[8] = {};
-      return GetEnvironmentVariableA("AMERICAS_WINDOW_PARTS", v, sizeof v) && v[0] == '1';
+      if (GetEnvironmentVariableA("AMERICAS_WINDOW_PARTS", v, sizeof v)) return v[0] == '1';
+      return lifted_mode();
     }();
     return on;
   }
   static constexpr uint64_t kWindowPart = 64ull << 20;
+  // Views with a size (descriptors, vertex and index buffers) open parts of kViewPart around what
+  // they view: run 11 opened 64 MiB parts for them, and those parts brought 2.2 GiB of the title's
+  // private memory into RAM (VMMap: the 1.1 and 2.1 GiB allocations 0.76 and 0.96 GiB in the
+  // working set, against 0.33 and 0.09 GiB in run 9), most of it pages no view read. Opening a
+  // part brings every page of it into RAM.
+  static constexpr uint64_t kViewPart = 2ull << 20;
+  // Root views have no size (D3D12 checks no bounds; nor did the console): a window over
+  // kRootReach from their address on (to the allocation's end at most), as the 64 MiB parts gave
+  // them before at least to their part's end.
+  static constexpr uint64_t kRootReach = 64ull << 20;
+  // Title windows (not the pool's, not lazy-pool copies) by base, for open's lookup, and the
+  // largest one's size (how far back a window holding an address can start).
+  std::multimap<uint64_t, uint32_t> title_windows;
+  uint64_t largest_title_window = 0;
+  // The title window holding [address, address + len), or with `reach` one holding `address` and
+  // reaching kRootReach past it or to its allocation's end; 0 when none does.
+  uint32_t title_window_over(uint64_t address, uint64_t len, bool reach) const {
+    for (auto it = title_windows.upper_bound(address); it != title_windows.begin();) {
+      --it;
+      if (it->first + largest_title_window <= address) break;
+      const Window& w = windows[it->second];
+      if (address - w.base >= w.size) continue;
+      const uint64_t end = w.base + w.size;
+      if (reach ? end - address >= kRootReach || end >= w.allocation_end : address + len <= end) return it->second;
+    }
+    return 0;
+  }
 
   // A heap over title memory [base, base + size): the whole allocation from its base, or with
   // Device13 any committed part of one.
@@ -855,17 +1081,19 @@ struct GpuMemory {
     return d13->OpenExistingHeapFromAddress1(reinterpret_cast<void*>(base), size, IID_PPV_ARGS(&out));
   }
 
-  bool open(uint64_t address, uint64_t len = 1) {
+  // The title window holding [address, address + len), opened now if none does (see
+  // title_window_over for `reach`): its number, 0 when the memory cannot be opened. With window
+  // parts, a new window covers the `part`-sized parts of its allocation the range touches.
+  uint32_t open(uint64_t address, uint64_t len = 1, uint64_t part = kWindowPart, bool reach = false) {
     if (!len) len = 1;
-    for (size_t n = 1; n < windows.size(); ++n) {
-      if (n != pool_window && address - windows[n].base < windows[n].size && address + len - windows[n].base <= windows[n].size) {
-        return true;
-      }
-    }
+    if (const uint32_t n = title_window_over(address, len, reach)) return n;
     uint64_t base = 0, size = 0;
-    if ((address >> kAddressBits) || !allocation(address, base, size)) return false;
+    if ((address >> kAddressBits) || !allocation(address, base, size)) return 0;
+    const uint64_t allocation_end = base + size;
+    if (reach) len = std::min(kRootReach, allocation_end - address);
+    if (address + len > allocation_end) return 0;
     bool whole = true;
-    if (window_parts() && size > kWindowPart) {
+    if (window_parts() && size > part) {
       static std::atomic<int> no_parts{-1};  // whether the device opens parts: -1 not asked
       if (no_parts.load() < 0) {
         ComPtr<ID3D12Device13> d13;
@@ -873,19 +1101,20 @@ struct GpuMemory {
         logf("gpu memory: windows by part (AMERICAS_WINDOW_PARTS): %s", no_parts ? "the device has no OpenExistingHeapFromAddress1: whole allocations" : "on");
       }
       if (!no_parts) {
-        const uint64_t lo = base + (address - base) / kWindowPart * kWindowPart;
-        const uint64_t hi = std::min(base + size, base + ((address + len - 1 - base) / kWindowPart + 1) * kWindowPart);
+        const uint64_t lo = base + (address - base) / part * part;
+        const uint64_t hi = std::min(base + size, base + ((address + len - 1 - base) / part + 1) * part);
         base = lo;
         size = hi - lo;
         whole = false;
       }
     }
-    if (base % kPage || (base + size) >> kAddressBits || size > (uint64_t{0xFFFF} + 1) * kPage) return false;
-    if (windows.size() + 1 >= next_view) return fail("no room for more windows");
+    if (base % kPage || (base + size) >> kAddressBits || size > (uint64_t{0xFFFF} + 1) * kPage) return 0;
+    if (windows.size() + 1 >= next_view) return fail("no room for more windows"), 0;
     Window w;
     w.base = base;
     w.size = size;
     w.part = !whole;
+    w.allocation_end = allocation_end;
     // D3D12 opens only an allocation whose pages are all read-write: one read-only page (the
     // texture write watch leaves watched pages so) and it refuses the whole allocation (the
     // title's 2.1 GiB allocation, full of textures, was refused so). Watched ranges in it are
@@ -903,29 +1132,29 @@ struct GpuMemory {
         logf("gpu memory: cannot open the allocation at 0x%s (%s, %s of it committed) for the GPU", hex(base).c_str(),
              format_bytes(size).c_str(), format_bytes(committed).c_str());
       }
-      return false;
+      return 0;
     }
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                            D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     if (FAILED(device->CreatePlacedResource(w.heap.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&w.buffer)))) {
-      return fail("no buffer over an opened allocation");
+      return fail("no buffer over an opened allocation"), 0;
     }
     w.buffer->SetName(widen("window over 0x" + hex(base) + " (" + format_bytes(size) + ")").c_str());
     ledger_track(MemoryKind::Window, w.heap.Get(), size, base, whole ? "a title allocation opened" : "a part of a title allocation opened");
     const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
     const uint32_t n = add_window(std::move(w));
+    title_windows.emplace(base, n);
+    largest_title_window = std::max(largest_title_window, size);
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
-      logf("gpu memory: window %u over %s at 0x%s (%s), at GPU 0x%s", n, whole ? "the allocation" : "a part of the allocation", hex(base).c_str(),
-           format_bytes(size).c_str(), hex(gpu_at).c_str());
+      logf("gpu memory: window %u over %s at 0x%s (%s%s), at GPU 0x%s", n, whole ? "the allocation" : "a part of the allocation", hex(base).c_str(),
+           format_bytes(size).c_str(), reach ? ", a root view's reach" : "", hex(gpu_at).c_str());
     }
     std::vector<uint32_t> entries(size / kPage);
     for (uint32_t k = 0; k < entries.size(); ++k) entries[k] = (n << 16) | k;
     std::lock_guard p(pending_lock);
     add_pending(base / kPage, std::move(entries));
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 32) logf("gpu memory: window %u over 0x%s, %s", n, hex(base).c_str(), format_bytes(size).c_str());
-    return true;
+    return n;
   }
 
   // A window's raw view at its index; returns the index.
@@ -968,6 +1197,143 @@ struct GpuMemory {
     pool_window = add_window(std::move(w));
     logf("gpu memory: window %u over the physical page pool, %s, at GPU 0x%s", pool_window, format_bytes(pages * kPage).c_str(),
          hex(gpu_at).c_str());
+  }
+
+  // [address, address + size) of the title's GPU memory as the page table maps it (the title's own
+  // GPU mappings: map_gpu_pages, the pool's views): consecutive pages of one window, whose number
+  // and offset come back; false otherwise. Lazy pages so viewed get tiles (want_lazy). Under lock
+  // and pending_lock.
+  bool window_by_table(uint64_t address, uint64_t size, bool reach, uint32_t* window, uint64_t* offset) {
+    const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
+    uint32_t first = 0;
+    for (uint64_t p = page; p <= last; ++p) {
+      const auto it = known.find(p >> 10);
+      const uint32_t e = it == known.end() || !it->second ? 0u : it->second[p & 1023];
+      if (!e) return false;
+      if (p == page) first = e;
+      else if (e != first + static_cast<uint32_t>(p - page) || (e >> 16) != (first >> 16)) return false;
+    }
+    const uint32_t n = first >> 16;
+    if (!n || n >= windows.size() || !windows[n].buffer) return false;
+    if (lazy_ids[n & 0xFFFF].load(std::memory_order_relaxed)) {
+      // A root view (`reach`): every page the title maps on from it in a row in the same copy (its
+      // buffer's size is not known). Run 11 gave its first page alone a tile: a mesh program read
+      // zeros past it and the GPU hung (list 3915's DispatchMesh, root SRV 0x7921aa650).
+      uint64_t end = last;
+      if (reach) {
+        for (uint64_t p = last + 1;; ++p) {
+          const auto it = known.find(p >> 10);
+          const uint32_t e = it == known.end() || !it->second ? 0u : it->second[p & 1023];
+          if (!e || e != first + static_cast<uint32_t>(p - page) || (e >> 16) != (first >> 16)) break;
+          end = p;
+        }
+      }
+      for (uint64_t p = page; p <= end; ++p) want_lazy(first + static_cast<uint32_t>(p - page));
+    }
+    *window = n;
+    *offset = uint64_t{first & 0xFFFF} * kPage + address % kPage;
+    return true;
+  }
+
+  // The host buffer that shows title GPU memory [address, address + size), and the offset in it:
+  // a window over title memory (opened now if need be), the pool's, or a lazy-pool chunk's copy.
+  // Under lock.
+  // `reach`: a root view (size unknown; see kRootReach).
+  bool buffer_at(uint64_t address, uint64_t size, bool reach, ID3D12Resource** resource, uint64_t* offset) {
+    if (const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach)) {
+      const Window& w = windows[n];
+      if (!w.buffer) return false;
+      *resource = w.buffer.Get();
+      *offset = address - w.base;
+      return true;
+    }
+    if (!pool_window || pool_window == UINT32_MAX) return false;
+    std::lock_guard p(pending_lock);
+    const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
+    auto it = pool_views.upper_bound(page);
+    if (it != pool_views.begin()) {
+      --it;
+      const uint64_t first = it->first, pool = it->second.second;
+      uint64_t count = it->second.first;
+      if (page - first < count && windows[pool_window].buffer) {
+        // On through the views after it that go on in the title's pages and the pool's pages
+        // alike: the title maps a large allocation of physical pages as several views (one per
+        // run its pages came in), and a view across two of them was made null (run 19: the
+        // title's 174 MiB UAV and indirect buffer, every view of it).
+        for (auto next = std::next(it); last - first >= count && next != pool_views.end() && next->first == first + count &&
+                                        next->second.second == pool + count;
+             ++next) {
+          count += next->second.first;
+        }
+        if (last - first < count) {
+          *resource = windows[pool_window].buffer.Get();
+          *offset = (pool + (page - first)) * kPage + address % kPage;
+          return true;
+        }
+      }
+    }
+    // Pages the title maps for its GPU only (the streamed meshes' and buffers' lazy-pool pages):
+    // 566,878 buffer views were null in run 10 for want of this. Through the mirror of the title's
+    // GPU addresses (va_segment): every page of the range at its own GPU address. A root view
+    // (`reach`) reads on past its address, as far as the title maps pages in a row.
+    const uint64_t seg = page / kVaSegmentPages;
+    if (const uint32_t e = known_entry(page);
+        e && lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) && last / kVaSegmentPages == seg) {
+      if (ID3D12Resource* mirror = va_segment(seg)) {
+        if (!reach) {
+          for (uint64_t q = page; q <= last; ++q) want_va(q);
+        } else if (!va_root.count(page)) {
+          // A root view reads on to its buffer's end, which nothing says (the reference's copies:
+          // to the copy's end): every page the title maps from it on in a row, to the segment's
+          // end; and the pages it maps after them later (add_pending). With 64 MiB of them, run 14's
+          // mesh programs read zeros from their geometry heaps and the GPU hung.
+          const uint64_t end = mapped_run_end(page, (seg + 1) * kVaSegmentPages);
+          for (uint64_t q = page; q <= end; ++q) {
+            va_root.insert(q);
+            want_va(q);
+          }
+        }
+        *resource = mirror;
+        *offset = address - seg * kVaSegment;
+        return true;
+      }
+    }
+    uint32_t n = 0;
+    if (!window_by_table(address, size, reach, &n, offset)) return false;
+    *resource = windows[n].buffer.Get();
+    return true;
+  }
+
+  // Why buffer_at gives no buffer for [address, address + size) (the log's reason for a view made
+  // null): the memory's kind there, the pool's views over it, the lazy pool's entry. Under lock.
+  std::string unreachable_why(uint64_t address, uint64_t size) {
+    std::string why;
+    MEMORY_BASIC_INFORMATION mb{};
+    if (VirtualQuery(reinterpret_cast<void*>(address), &mb, sizeof mb) == sizeof mb) {
+      why += mb.State == MEM_FREE ? "free" : mb.State == MEM_RESERVE ? "reserved" : "committed";
+      why += mb.Type == MEM_PRIVATE ? " private" : mb.Type == MEM_MAPPED ? " mapped" : mb.Type == MEM_IMAGE ? " image" : "";
+      why += " (region of " + format_bytes(mb.RegionSize) + " at 0x" + hex(reinterpret_cast<uint64_t>(mb.BaseAddress)) + ")";
+    }
+    std::lock_guard p(pending_lock);
+    const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
+    size_t views = 0, breaks = 0;
+    uint64_t covered = 0, expect_title = 0, expect_pool = 0;
+    auto it = pool_views.upper_bound(page);
+    if (it != pool_views.begin()) --it;
+    for (; it != pool_views.end() && it->first <= last; ++it) {
+      const uint64_t vf = it->first, vn = it->second.first, vp = it->second.second;
+      if (vf + vn <= page) continue;
+      if (views && (vf != expect_title || vp != expect_pool)) ++breaks;
+      ++views;
+      covered += std::min(vf + vn, last + 1) - std::max(vf, page);
+      expect_title = vf + vn;
+      expect_pool = vp + vn;
+    }
+    why += "; pool views over it " + std::to_string(views) + " (" + std::to_string(covered) + " of " + std::to_string(last - page + 1) +
+           " pages, " + std::to_string(breaks) + " breaks in the pool's order)";
+    if (const uint32_t e = known_entry(page)) why += "; page-table entry 0x" + hex(e);
+    if (pool_window == 0 || pool_window == UINT32_MAX) why += "; the pool is not open";
+    return why;
   }
 
   // A heap index for a texture view, from the top down; 0 when the heap is full.
@@ -1132,7 +1498,7 @@ void open_pool_if_ready() {
 bool open_gpu_window(uint64_t address) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
-  return m && m->open(address);
+  return m && m->open(address) != 0;
 }
 
 ID3D12DescriptorHeap* translated_shader_heap() {
@@ -1184,59 +1550,96 @@ ID3D12RootSignature* translated_mesh_root_signature() {
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size) {
-  if (!size || (address >> kAddressBits)) return 0;
-  open_pool_if_ready();
-  std::lock_guard g(memory().lock);
-  GpuMemory* m = ready();
-  if (!m) return 0;
-  if (m->open(address, size)) {
-    for (size_t n = 1; n < m->windows.size(); ++n) {
-      const Window& w = m->windows[n];
-      if (n != m->pool_window && address - w.base < w.size && address + size - w.base <= w.size) {
-        return w.buffer->GetGPUVirtualAddress() + (address - w.base);
-      }
-    }
-  }
-  if (!m->pool_window || m->pool_window == UINT32_MAX) return 0;
-  std::lock_guard p(m->pending_lock);
-  const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
-  auto it = m->pool_views.upper_bound(page);
-  if (it == m->pool_views.begin()) return 0;
-  --it;
-  const auto& [first, view] = *it;
-  if (page - first >= view.first || last - first >= view.first) return 0;  // not all in one view
-  return m->windows[m->pool_window].buffer->GetGPUVirtualAddress() + (view.second + (page - first)) * kPage + address % kPage;
+  ID3D12Resource* resource = nullptr;
+  uint64_t offset = 0;
+  return host_buffer_at(address, size, &resource, &offset) ? resource->GetGPUVirtualAddress() + offset : 0;
 }
 
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset) {
   *resource = nullptr;
   *offset = 0;
-  if (!size || (address >> kAddressBits)) return false;
+  if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   open_pool_if_ready();
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
-  if (!m) return false;
-  if (m->open(address, size)) {
-    for (size_t n = 1; n < m->windows.size(); ++n) {
-      const Window& w = m->windows[n];
-      if (n != m->pool_window && address - w.base < w.size && address + size - w.base <= w.size) {
-        *resource = w.buffer.Get();
-        *offset = address - w.base;
-        return true;
-      }
+  return m && m->buffer_at(address, size, false, resource, offset);
+}
+
+bool host_root_buffer_at(uint64_t address, ID3D12Resource** resource, uint64_t* offset) {
+  *resource = nullptr;
+  *offset = 0;
+  if (address >> kAddressBits) return false;
+  open_pool_if_ready();
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  return m && m->buffer_at(address, 1, true, resource, offset);
+}
+
+std::string host_memory_fault_owner(uint64_t va) {
+  GpuMemory& m = memory();  // not ready(): the device is lost when this is asked
+  std::unique_lock g(m.lock, std::try_to_lock);
+  if (!g.owns_lock()) return "(the GPU memory's lock was held)";
+  std::string out;
+  const auto against = [&](const std::string& what, uint64_t start, uint64_t size) {
+    if (va >= start && va - start < size) {
+      out += "in " + what + " at +" + format_bytes(va - start) + "; ";
+    } else if (va >= start + size && va - (start + size) < (uint64_t{64} << 20)) {
+      out += format_bytes(va - (start + size)) + " past " + what + "; ";
     }
+  };
+  for (uint32_t n = 1; n < m.windows.size(); ++n) {
+    const Window& w = m.windows[n];
+    if (!w.buffer) continue;
+    const uint64_t size = w.buffer->GetDesc().Width;
+    against("window " + std::to_string(n) + (n == m.pool_window ? " (the physical page pool)" : " over 0x" + hex(w.base)), w.buffer->GetGPUVirtualAddress(), size);
   }
-  if (!m->pool_window || m->pool_window == UINT32_MAX) return false;
-  std::lock_guard p(m->pending_lock);
-  const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
-  auto it = m->pool_views.upper_bound(page);
-  if (it == m->pool_views.begin()) return false;
-  --it;
-  const auto& [first, view] = *it;
-  if (page - first >= view.first || last - first >= view.first) return false;  // not all in one view
-  *resource = m->windows[m->pool_window].buffer.Get();
-  *offset = (view.second + (page - first)) * kPage + address % kPage;
-  return true;
+  for (const auto& [seg, r] : m.va_segments) {
+    if (r) against("the mirror's segment " + std::to_string(seg) + " (title 0x" + hex(seg * GpuMemory::kVaSegment) + ")", r->GetGPUVirtualAddress(), GpuMemory::kVaSegment);
+  }
+  if (m.heap) against("the translated heap", m.heap->GetGPUDescriptorHandleForHeapStart().ptr, uint64_t{kHeapSize} * m.step);
+  if (m.table) against("the page table", m.table->GetGPUVirtualAddress(), m.table->GetDesc().Width);
+  return out;
+}
+
+std::string host_unreachable_why(uint64_t address, uint64_t size) {
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  return m ? m->unreachable_why(address, size) : "no GPU memory";
+}
+
+std::string host_root_reach(uint64_t address) {
+  if (address >> kAddressBits) return "outside the title's addresses";
+  GpuMemory& m = memory();  // not ready(): the device is lost when this is asked
+  // Tried, not waited on: a loss may be reported by a thread holding them.
+  std::unique_lock g(m.lock, std::try_to_lock);
+  if (!g.owns_lock()) return "(the memory's lock was held)";
+  std::unique_lock p(m.pending_lock, std::try_to_lock);
+  if (!p.owns_lock()) return "(the page table's lock was held)";
+  const uint64_t page = address / kPage, seg = page / GpuMemory::kVaSegmentPages;
+  const uint32_t first = m.known_entry(page);
+  if (!first) return "its page is not mapped";
+  const bool lazy = m.lazy_ids[(first >> 16) & 0xFFFF].load(std::memory_order_relaxed);
+  const uint64_t end = m.mapped_run_end(page, (seg + 1) * GpuMemory::kVaSegmentPages);
+  uint64_t shown = 0, committed = 0, untiled = 0, asked = 0, root = 0;
+  for (uint64_t q = page; q <= end; ++q) {
+    asked += m.va_wanted.count(q);
+    root += m.va_root.count(q);
+    const uint32_t e = m.known_entry(q);
+    if (!m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) ++committed;
+    else if (const auto t = m.va_tile.find(q); t != m.va_tile.end() && t->second >= 0) ++shown;
+    else ++untiled;
+  }
+  return std::string(lazy ? "lazy-pool page" : "committed-pool page") + "; mapped on for " + std::to_string(end - page + 1) + " pages (" +
+         format_bytes((end - page + 1) * kPage) + ", to the segment's end " + std::to_string((seg + 1) * GpuMemory::kVaSegmentPages - page) +
+         "): asked of the mirror " + std::to_string(asked) + " (of root runs " + std::to_string(root) + "), shown " + std::to_string(shown) +
+         ", the committed pool's " + std::to_string(committed) + ", lazy without a tile " + std::to_string(untiled) +
+         (m.va_tile.empty() ? " (the mirror's tiles already forgotten)" : "");
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS host_root_address(uint64_t address) {
+  ID3D12Resource* resource = nullptr;
+  uint64_t offset = 0;
+  return host_root_buffer_at(address, &resource, &offset) ? resource->GetGPUVirtualAddress() + offset : 0;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
@@ -1705,6 +2108,12 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
     b.Transition = {open, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
     list->ResourceBarrier(1, &b);
   }
+  // The same tiles are read through the mirror of the title's GPU addresses (va_segment), another
+  // resource over them: an aliasing barrier (any resource to any) so what was copied is what it
+  // reads.
+  D3D12_RESOURCE_BARRIER alias{};
+  alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+  list->ResourceBarrier(1, &alias);
   upload->Unmap(0, nullptr);
   std::lock_guard g(memory().lock);
   if (GpuMemory* m = ready()) {
@@ -1761,23 +2170,91 @@ void record_lazy_for_uploads(ID3D12GraphicsCommandList* list) {
   record_lazy_copies(list, plan);
 }
 
+std::vector<std::pair<uint64_t, uint64_t>> opened_title_ranges() {
+  std::vector<std::pair<uint64_t, uint64_t>> r;
+  {
+    GpuMemory& m = memory();
+    std::lock_guard g(m.lock);
+    for (uint32_t n = 1; n < m.windows.size(); ++n) {
+      const Window& w = m.windows[n];
+      if (n == m.pool_window || m.lazy_by_window.count(n) || !w.buffer || !w.size) continue;
+      r.emplace_back(w.base, w.base + w.size);
+    }
+  }
+  std::sort(r.begin(), r.end());
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  for (const auto& [a, b] : r) {
+    if (!merged.empty() && a <= merged.back().second) merged.back().second = std::max(merged.back().second, b);
+    else merged.emplace_back(a, b);
+  }
+  return merged;
+}
+
+namespace {
+// How much of [a, b) is in the process's working set: one 4 KiB page sampled per 64 KiB.
+uint64_t resident_bytes(const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+  std::vector<PSAPI_WORKING_SET_EX_INFORMATION> samples;
+  for (const auto& [a, b] : ranges) {
+    for (uint64_t at = (a + kPage - 1) / kPage * kPage; at < b; at += kPage) {
+      PSAPI_WORKING_SET_EX_INFORMATION w{};
+      w.VirtualAddress = reinterpret_cast<void*>(at);
+      samples.push_back(w);
+    }
+  }
+  if (samples.empty() || !QueryWorkingSetEx(GetCurrentProcess(), samples.data(), static_cast<DWORD>(samples.size() * sizeof(samples[0])))) return 0;
+  uint64_t n = 0;
+  for (const auto& w : samples) n += w.VirtualAttributes.Valid;
+  return n * kPage;
+}
+}  // namespace
+
 // What GPU memory of ours is alive, for the memory line: the lazy-pool copies' tiles (in use,
-// in video and in system memory, of the heaps made), the windows over title memory, the page
-// table.
+// in video and in system memory, of the heaps made), the windows over title memory (and how much
+// of what they cover is in RAM: opening may pin pages the title never touched), the page table.
 std::string gpu_memory_counts() {
+  const std::vector<std::pair<uint64_t, uint64_t>> opened = opened_title_ranges();
+  uint64_t opened_bytes = 0;
+  for (const auto& [a, b] : opened) opened_bytes += b - a;
+  const uint64_t opened_resident = resident_bytes(opened);
+  uint64_t pool_mirror = 0, pool_size = 0;
+  {
+    GpuMemory& m = memory();
+    std::lock_guard g(m.lock);
+    if (m.pool_window && m.pool_window != UINT32_MAX && m.pool_window < m.windows.size()) {
+      pool_mirror = m.windows[m.pool_window].base;
+      pool_size = m.windows[m.pool_window].size;
+    }
+  }
+  const uint64_t pool_resident = pool_mirror ? resident_bytes({{pool_mirror, pool_mirror + pool_size}}) : 0;
   GpuMemory& m = memory();
   std::lock_guard g(m.lock);
   if (!m.usable) return std::string();
+  size_t va_asked = 0, va_root = 0;
+  uint64_t not_shown[3] = {};  // asked pages the mirror shows nothing of: the committed pool's, lazy without a tile, unmapped
+  {
+    std::lock_guard p(m.pending_lock);
+    va_asked = m.va_wanted.size();
+    va_root = m.va_root.size();
+    for (const uint64_t page : m.va_wanted) {
+      if (const auto t = m.va_tile.find(page); t != m.va_tile.end() && t->second >= 0) continue;
+      const uint32_t e = m.known_entry(page);
+      ++not_shown[!e ? 2 : m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) ? 1 : 0];
+    }
+  }
   uint64_t windows = 0, window_bytes = 0;
   for (uint32_t n = 0; n < m.windows.size(); ++n) {
     if (m.lazy_by_window.count(n) || !m.windows[n].buffer) continue;
     ++windows;
     window_bytes += m.windows[n].size;
   }
-  return "lazy-pool copies: " + std::to_string(m.lazy_chunks.size()) + " chunks, tiles in use " + format_bytes(m.tiles_used[0] * kPage) +
+  return "mirror of GPU addresses: " + std::to_string(m.va_mapped) + " pages shown (" + format_bytes(m.va_mapped * kPage) + "), " +
+         std::to_string(va_asked) + " asked (" + std::to_string(va_root) + " of root views' runs; not shown: the committed pool's " +
+         std::to_string(not_shown[0]) + ", lazy without a tile " + std::to_string(not_shown[1]) + ", unmapped " + std::to_string(not_shown[2]) +
+         "); lazy-pool copies: " + std::to_string(m.lazy_chunks.size()) + " chunks, tiles in use " + format_bytes(m.tiles_used[0] * kPage) +
          " in video memory (of " + format_bytes(m.lazy_bytes) + "), " + format_bytes(m.tiles_used[1] * kPage) + " in system memory (of " +
          format_bytes(m.lazy_system_bytes) + "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
-         "); page table " + format_bytes(kTableEntries * 4) + "; lazy pages copied for GPU-path uploads " +
+         "; title memory they open " + format_bytes(opened_bytes) + ", in RAM about " + format_bytes(opened_resident) + "; the pool's " +
+         format_bytes(pool_size) + ", in RAM about " + format_bytes(pool_resident) + "); page table " + format_bytes(kTableEntries * 4) + "; lazy pages copied for GPU-path uploads " +
          format_bytes(m.upload_plan_pages * kPage) + "; storage-written pages reported to the textures " +
          std::to_string(g_storage_pages_reported.load(std::memory_order_relaxed)) + " (mapped " +
          std::to_string(m.pool_page_names.size()) + " pool pages)";

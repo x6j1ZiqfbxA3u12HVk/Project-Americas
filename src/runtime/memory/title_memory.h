@@ -127,10 +127,18 @@ class TitleMemory {
     uint32_t cpu_protect = 0;  // what mapped physical pages get
     uint32_t gpu_access = 0;
     bool physical = false;     // a console physical-page reservation, kept as host placeholders
+    // The reservation it was cut from (the title splits its placeholders into pieces).
+    uint64_t origin = 0, origin_size = 0;
   };
   struct View {
     uint64_t size = 0;
-    uint64_t first = 0;  // pool index of its first page
+    uint64_t first = 0;  // pool slot of its first page (slot(index))
+  };
+  // One allocation's consecutive run of the committed pool, and the title address its first
+  // page's slot answers to (set at its first mapping).
+  struct Group {
+    uint64_t count = 0;
+    uint64_t anchor = UINT64_MAX;
   };
 
   // ---- under mutex_ ----
@@ -146,6 +154,14 @@ class TitleMemory {
   void unmap(uint64_t base, uint64_t size);
   bool release_physical(uint64_t base, uint64_t size);
   bool commit_allowed(uint64_t first, uint64_t pages);
+  // A page's slot in its section: the lazy pool's pages are their own slots; the committed
+  // pool's are permuted, so that an allocation the title maps out of its order (its 185 MiB
+  // descriptor heap and indirect buffer) still lies in one run of the pool, where the GPU
+  // reaches it through the pool window. Only pages never mapped or written move.
+  uint64_t slot(uint64_t index) const { return index < lazy_pages_ ? index : lazy_pages_ + slot_of_[index - lazy_pages_]; }
+  void swap_slots(uint64_t i, uint64_t j);  // two committed-pool pages' slots
+  void normalize_group(uint64_t start, uint64_t count);
+  void place_fresh(uint64_t address, const std::vector<uint64_t>& index);
 
   MemoryOptions options_;
   mutable std::mutex mutex_;
@@ -161,7 +177,11 @@ class TitleMemory {
   // The section holding pool page `index`, and its offset there.
   HANDLE section_of(uint64_t index, uint64_t* offset) const;
   uint64_t capacity_ = 0;  // pages
-  std::vector<uint64_t> allocated_, committed_;  // bitmaps over the pool
+  std::vector<uint64_t> allocated_, committed_;  // bitmaps over the pool (committed_ by slot)
+  std::vector<uint64_t> fresh_;                  // allocated, never mapped or written
+  std::vector<uint32_t> slot_of_, owner_of_;     // the committed pool's page <-> slot, from lazy_pages_
+  std::map<uint64_t, Group> groups_;             // by first page
+  uint64_t moved_ = 0;                           // pages given another slot
   uint64_t allocated_count_ = 0, committed_count_ = 0, peak_ = 0, hint_ = 0;
   uint64_t map_calls_ = 0, refused_ = 0;
   // Every address a view ever covered lies in [views_low_, views_high_): a cheap test first.

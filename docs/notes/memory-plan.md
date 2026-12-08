@@ -48,6 +48,86 @@ say which pages programs touch). Knowing it needs the programs' memory prelude t
 a page with no tile (as the binding misses are recorded and read back): a change of every program,
 so a full recompile: **the user's decision** (rule: no mass recompiles without asking).
 
+## Lifted mode (2026-12-08, runs 9-15)
+
+Lifted programs read memory only through views the host makes (`host_buffer_at`, root views
+`host_root_address`, vertex and index buffers), never through the page table, so in lifted mode:
+
+- **Window parts are the default** (`AMERICAS_WINDOW_PARTS=0` turns them off): a sized view opens
+  a 2 MiB part (`kViewPart`), a root view, which has no size, a part reaching 64 MiB or to its
+  allocation's end (`kRootReach`). Opening a part brings its pages into the working set (VMMap,
+  run 11), so parts stay small.
+- **Lazy-pool tiles on demand** (`AMERICAS_LAZY_TILES=all` gives every mapped page one): a page
+  gets a tile only when a host view reads it (`want_lazy`).
+- **The mirror of the title's GPU addresses**: reserved buffers over the title's GPU address space
+  in 1 GiB segments (offset = the title's GPU address), whose pages map onto the same tiles as the
+  lazy-pool copies (`want_va`, `remap_va`, an aliasing barrier after the copies). The copies are
+  laid out by pool page; a buffer at consecutive GPU addresses lies on pool pages in any order, so
+  views into the copies read the wrong bytes past their first page (runs 11, 12: mesh draws with a
+  root SRV hung the GPU). The same idea as lobomfz--victory-xmem's victory-gpu `shadow.rs`. One
+  buffer over all 1 TiB lost the device at once (run 13), 4 GiB segments did too (run 15,
+  DXGI_ERROR_INVALID_CALL); 1 GiB segments hold the geometry heaps once a root view reads the whole
+  run the title maps (run 14 read only 64 MiB of it). A root view's run is every page mapped from it
+  on in a row, to the segment's end, and grows as the title maps more (`va_root`).
+- **Idle pool buffers go after 1 s** (`kPoolIdleMs`), besides the pressure rules.
+
+| | run 9/10 (translated binding) | run 12 (110k) | run 14 (~113k) |
+|---|---|---|---|
+| shared GPU memory | 5.9-6.0 GiB | 1.9 GiB | 2.4 GiB |
+| title memory opened as windows | 4.4 GiB (whole allocations) | 542 MiB | 872 MiB (493 MiB in RAM) |
+| RAM under targets (private) | (run 11: 805 MiB) | 157 MiB | 275 MiB |
+| lazy tiles (video memory) | 2.2 GiB | 832 MiB | 1.0 GiB |
+| staging buffers (video memory) | 572 MiB | 12 MiB | 13.6 MiB |
+| upload buffers (RAM) | 338 MiB | 179 MiB | 136 MiB |
+| null buffer views | 567k | 23k | 37.6k |
+
+Left: free RAM is still low at the world (535-700 MiB, working set 8+ GiB); texture churn (137k
+textures made, 14.9 GiB in all, and the native heap scan's cost); the parts' ~500 MiB in RAM.
+The memory line measures residency (`QueryWorkingSetEx` per 64 KiB) of opened title memory, the
+pool and the memory under targets, and counts the mirror's pages asked but not shown (the
+committed pool's, lazy without a tile, unmapped).
+
+### Native heaps and the hangs (runs 16-21)
+
+- **Texture slots copy the translated heap's views** (CopyDescriptorsSimple), so an evicted
+  texture is released only after every copy is null: each copy is registered (`n.copies`), the
+  upkeep nulls them in numbered passes (`native_release_epoch`), and an eviction waits for a pass
+  begun after its mark (`native_release_mark`), then for the table version and the GPU fence.
+- **What a held list may still use goes through `bindings_release_after_lists`**: replaced host
+  heaps (and shadows' slots in them), pipelines (host, split, console parts). They go once no list
+  begun before the release is held and the GPU passed a fence.
+- **Shadow heaps** (`make_shadowed`) give a list a snapshot of slots it uses while the title
+  rewrites them (`native_record_shadows`).
+- **Bindless**: lifted programs index heaps from data (`createHandleFromHeap`). A page fault at
+  an address no allocation owns is checked against our objects (`set_fault_namer`: host heaps,
+  their ends, windows, mirror segments, the page table) in the DRED report.
+- **The title's 185 MiB of physical pages** hold its view heap (1,245,184 descriptors, 38 MiB) and,
+  from +11 MiB, a 174 MiB buffer (UAV, indirect arguments) overlapping the heap's last 27 MiB: the
+  GPU writes descriptors there. The title cuts the reservation into five placeholder pieces
+  (10, 1, 27, 47, 100 MiB) and maps the allocation rotated: pages 0-2351 from +38 MiB on, pages
+  2352-2959 at +0 (run 22's trace). So the buffer lay on two runs of the committed pool and every
+  view of it was null. The committed pool's pages now have slots: an allocation takes one free run
+  of the pool when there is one, and its pages take the slots in the order of the title addresses
+  they are first mapped at, counted from the start of the reservation the pieces were cut from
+  (`place_fresh`, `Region::origin`; only pages never mapped or written move).
+- **The pixel program 106080d5 (mesh 40d280d5, 27 groups) faults at about 115k storage requests**
+  in runs 18, 20 and 21, at an address 3 GiB past the host view heap: a heap index of ~100
+  million. Its 64 heap indices come from t36 (the 174 MiB buffer: a null view, zeros, through run 22),
+  stride-100/128 buffers, constants and phis with `undef` incoming.
+- **Next (2026-12-08, after run 22):** run 23 with the reservation-anchored slots (the 174 MiB
+  buffer should be reachable: no "buffer not reachable: <its address>" line; the trace
+  `pages mapped at ... moved N` shows the moves), `AMERICAS_DESCRIBE_DRAWS=106080d5cbaffe03`
+  (now with the root constants: t36's offset is constant 1 of p4) and, if it still faults,
+  `AMERICAS_D3D12_GBV=106080d5cbaffe03` (GPU-based validation names a bad heap index).
+  Run 22 (the debug layer on) lost the device at 111k on another draw (programs d62380d5 /
+  000080d5, 2 groups, no page fault reported); the layer also found an amplification program
+  reading a raw view of the pool window as a structured buffer of stride 68, and a window opened
+  over reserved (uncommitted) title memory (OpenExistingHeapFromAddress1, 1.6 MiB at
+  0x6F74600000). The two described draws of 106080d5 read t36 at 0x347fc70 and 0x33d4180.
+- **Tile mappings onto a heap opened from an address** (OpenExistingHeapFromAddress) remove the
+  device (DXGI_ERROR_INVALID_CALL, RX 9060 XT, tier 4; scratch test): the committed pool can only
+  be reached through its window, by consecutive pages.
+
 ## The steps, in order
 
 1. **Windows over parts of title allocations** (done as a prototype, 0acae6a,

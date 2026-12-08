@@ -122,11 +122,24 @@ void log_line(const std::string& line) {
 }
 
 void logf(const char* format, ...) {
+  // Lines of any length (the frame's memory line passed 2,048 bytes and lost its tail: what
+  // the targets' title memory is and the ledger's largest reasons).
   char buf[2048];
   va_list args;
   va_start(args, format);
-  std::vsnprintf(buf, sizeof buf, format, args);
+  va_list again;
+  va_copy(again, args);
+  const int n = std::vsnprintf(buf, sizeof buf, format, args);
   va_end(args);
+  if (n >= static_cast<int>(sizeof buf)) {
+    std::string long_line(static_cast<size_t>(n) + 1, '\0');
+    std::vsnprintf(long_line.data(), long_line.size(), format, again);
+    long_line.resize(static_cast<size_t>(n));
+    va_end(again);
+    log_line(long_line);
+    return;
+  }
+  va_end(again);
   log_line(buf);
 }
 

@@ -285,7 +285,7 @@ ComPtr<ID3D12Resource> Bindings::upload_buffer(uint64_t size) {
   uint64_t rounded = uint64_t{64} << 10;
   while (rounded < size) rounded <<= 1;
   if (auto it = upload_pool.find(rounded); it != upload_pool.end()) {
-    ComPtr<ID3D12Resource> r = std::move(it->second);
+    ComPtr<ID3D12Resource> r = std::move(it->second.resource);
     upload_pool.erase(it);
     upload_pool_bytes -= rounded;
     return r;
@@ -297,7 +297,7 @@ ComPtr<ID3D12Resource> Bindings::staging_buffer(uint64_t size) {
   uint64_t rounded = uint64_t{64} << 10;
   while (rounded < size) rounded <<= 1;
   if (auto it = staging_pool.find(rounded); it != staging_pool.end()) {
-    ComPtr<ID3D12Resource> r = std::move(it->second);
+    ComPtr<ID3D12Resource> r = std::move(it->second.resource);
     staging_pool.erase(it);
     staging_pool_bytes -= rounded;
     return r;
@@ -349,7 +349,7 @@ void Bindings::recycle(ComPtr<ID3D12Resource>& r) {
       return;
     }
     if (staging_pool.count(w) >= kKeptPerSize) return;
-    staging_pool.emplace(w, std::move(r));
+    staging_pool.emplace(w, Pooled{std::move(r), GetTickCount64()});
     staging_pool_bytes += w;
     return;
   }
@@ -360,11 +360,27 @@ void Bindings::recycle(ComPtr<ID3D12Resource>& r) {
     return;
   }
   if (upload_pool.count(w) >= kKeptPerSize) return;
-  upload_pool.emplace(w, std::move(r));
+  upload_pool.emplace(w, Pooled{std::move(r), GetTickCount64()});
   upload_pool_bytes += w;
 }
 
 void Bindings::trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& dead) {
+  if (!upload_pool_bytes && !staging_pool_bytes) return;
+  // Idle too long: let go (kPoolIdleMs).
+  const uint64_t now = GetTickCount64();
+  const auto idle = [&](std::multimap<uint64_t, Pooled>& pool, uint64_t& bytes) {
+    for (auto it = pool.begin(); it != pool.end();) {
+      if (now - it->second.idle_since < kPoolIdleMs) {
+        ++it;
+        continue;
+      }
+      bytes -= it->first;
+      dead.push_back(std::move(it->second.resource));
+      it = pool.erase(it);
+    }
+  };
+  idle(upload_pool, upload_pool_bytes);
+  idle(staging_pool, staging_pool_bytes);
   if (!upload_pool_bytes && !staging_pool_bytes) return;
   static const HANDLE low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
   BOOL is_low = FALSE;
@@ -381,12 +397,12 @@ void Bindings::trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& de
          format_bytes(vram_short ? staging_pool_bytes : 0).c_str());
   }
   if (ram_short) {
-    for (auto& [size, r] : upload_pool) dead.push_back(std::move(r));
+    for (auto& [size, r] : upload_pool) dead.push_back(std::move(r.resource));
     upload_pool.clear();
     upload_pool_bytes = 0;
   }
   if (vram_short) {
-    for (auto& [size, r] : staging_pool) dead.push_back(std::move(r));
+    for (auto& [size, r] : staging_pool) dead.push_back(std::move(r.resource));
     staging_pool.clear();
     staging_pool_bytes = 0;
   }

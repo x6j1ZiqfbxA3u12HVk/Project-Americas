@@ -36,6 +36,7 @@
 
 #include "core/compile_state.h"
 #include "core/progress.h"
+#include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/gpu_memory.h"
@@ -145,6 +146,21 @@ struct PipelineState : Object {
   std::unique_ptr<ConsolePipeline> console;
 
   ~PipelineState() {
+    // Its host pipelines stay until no list that may have set them can still run: the title lets
+    // a pipeline go once its own lists are done, and a queue of ours may still hold a list it
+    // executed (waits not met yet), which the GPU runs later (bindings_release_after_lists).
+    if (host || split || console) {
+      struct Kept {
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> host;
+        std::shared_ptr<const HostSplit> split;
+        std::unique_ptr<ConsolePipeline> console;
+      };
+      auto kept = std::make_shared<Kept>();
+      kept->host = std::move(host);
+      kept->split = std::move(split);
+      kept->console = std::move(console);
+      bindings_release_after_lists(std::move(kept));
+    }
     if (root_signature) release(root_signature);
     std::lock_guard g(g_all_pipelines_lock);
     g_all_pipelines.erase(this);
@@ -563,6 +579,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     p->lifted = true;
     p->host_compute.store(p->host.Get(), std::memory_order_release);
     note_lifted_made({marker}, "CS");
+    note_compute_title_root(p->root_signature);  // for prebuilds of the lifted compute programs not run yet
   }
   p->compute_done = true;
   release(p);
@@ -831,6 +848,10 @@ std::string describe_pipeline(const void* object) {
     text += std::string(" ") + stage + " " + container_hash(s.bytecode.data(), s.bytecode.size()).substr(0, 12);
   }
   if (!p->console_name.empty()) text += " blocks " + p->console_name;
+  if (p->console && !p->console->markers.empty()) {  // its programs by marker (as lifted\ names them)
+    text += " programs";
+    for (const std::string& m : p->console->markers) text += " " + m.substr(0, 16);
+  }
   return text;
 }
 
@@ -2169,6 +2190,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     if (held) {
       name_host_pipeline(held, describe_pipeline(owner));
       if (root_object) note_lifted_made(job->markers, "mesh");
+      core::Progress::get().built_before(core::Progress::kMesh, 1);  // the progress line's "from the library" (only misses are queued)
       c.made[key].Attach(held);
       return held;
     }
@@ -2392,6 +2414,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     ID3D12PipelineState* held = job->make("a DeserializeGraphicsPipelineStateX pipeline");
     set_library_only(false);
     if (held) {
+      core::Progress::get().built_before(core::Progress::kGraphics, 1);  // the progress line's "from the library" (only misses are queued)
       c.made[key].Attach(held);
       return held;
     }

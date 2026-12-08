@@ -173,6 +173,7 @@ struct HostList {
   int stats_index = -1;  // AMERICAS_PIPELINE_STATS: its query in the world frame's statistics
   std::string stats_targets;  // and the targets it bound meanwhile
   std::string dred_name;      // with DRED: this recording's debug name (mesh_name)
+  std::string dred_roots;     // with DRED: the root views the last lifted bind set (host address, bytes to its buffer's end)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
   uint32_t target_count = 0;
@@ -597,6 +598,8 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
       present::set_indirect_namer(&indirect_name);
       present::set_mesh_namer(&mesh_name);
       present::set_draw_namers(&draw_name, &indexed_draw_name);
+      present::set_reach_namer(&host_root_reach);
+      present::set_fault_namer([](uint64_t va) { return native_fault_owner(va) + host_memory_fault_owner(va); });
     });
   }
   h.ready = false;
@@ -883,6 +886,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
     h.bound = h.mesh_bound = false;  // the translated root signature is set again at its next draw
   }
   // The title's arguments at its slots (a merged root signature keeps the title's slots and types).
+  std::string roots;
   for (size_t k = 0; k < rs.parameters.size() && k < title_rs.parameters.size() && k < HostList::kParams; ++k) {
     const RootParameter& p = rs.parameters[k];
     const UINT slot = static_cast<UINT>(k);
@@ -909,10 +913,22 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
       case D3D12_ROOT_PARAMETER_TYPE_SRV:
       case D3D12_ROOT_PARAMETER_TYPE_UAV: {
         const uint64_t at = args[k];
-        const D3D12_GPU_VIRTUAL_ADDRESS va = at ? host_gpu_address(at, 4) : 0;
+        const D3D12_GPU_VIRTUAL_ADDRESS va = at ? host_root_address(at) : 0;
         if (!va) {
           note_skip(compute ? "lifted dispatch: a root view the host cannot reach" : "lifted draw: a root view the host cannot reach");
           return false;
+        }
+        if (present::dred_enabled()) {
+          // A root view has no size (D3D12 checks no bounds): how far its buffer reaches, to set
+          // against a page fault's address.
+          ID3D12Resource* buffer = nullptr;
+          uint64_t offset = 0;
+          const uint64_t left = host_root_buffer_at(at, &buffer, &offset) && buffer ? buffer->GetDesc().Width - offset : 0;
+          char text[160];
+          std::snprintf(text, sizeof text, " r%zu %s 0x%llx (title 0x%llx, %llu B left)", k,
+                        p.type == D3D12_ROOT_PARAMETER_TYPE_CBV ? "cbv" : p.type == D3D12_ROOT_PARAMETER_TYPE_SRV ? "srv" : "uav",
+                        static_cast<unsigned long long>(va), static_cast<unsigned long long>(at), static_cast<unsigned long long>(left));
+          roots += text;
         }
         if (p.type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
           if (va % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) note_skip(compute ? "lifted dispatch: a root constant buffer off 256 bytes (bound as it is)" : "lifted draw: a root constant buffer off 256 bytes (bound as it is)");
@@ -931,6 +947,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
         break;
     }
   }
+  h.dred_roots = std::move(roots);
   return true;
 }
 
@@ -1760,7 +1777,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
   }
   if (present::dred_enabled()) {
     note_name(h.dred_name, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
-                                 "x" + std::to_string(gz));
+                                 "x" + std::to_string(gz) + h.dred_roots);
   }
   list->SetPipelineState(pso);
   const int64_t timed = timing_begin(list, [&] { return "lifted CS " + compute_marker_of(h.pipeline).substr(0, 16); });
@@ -2582,8 +2599,60 @@ bool bind_translated_draw(HostList& h, ID3D12GraphicsCommandList* list, const Ro
   return true;
 }
 
+// AMERICAS_DESCRIBE_DRAWS=<text>,... (diagnosis): the first two draws of lifted pipelines whose
+// description holds one of the texts have their tables, the buffers those view and the title's
+// heaps written out (native_describe_tables), skipped by AMERICAS_SKIP_DRAWS or not.
+void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c) {
+  static const std::vector<std::string> texts = [] {
+    std::vector<std::string> out;
+    char text[1024] = {};
+    const DWORD n = GetEnvironmentVariableA("AMERICAS_DESCRIBE_DRAWS", text, sizeof text);
+    const std::string all = n && n < sizeof text ? std::string(text, n) : std::string();
+    for (size_t at = 0; at < all.size();) {
+      size_t end = all.find(',', at);
+      if (end == std::string::npos) end = all.size();
+      if (end > at) out.push_back(all.substr(at, end - at));
+      at = end + 1;
+    }
+    return out;
+  }();
+  if (texts.empty() || !lifted_graphics()) return;
+  const std::string d = describe_pipeline(h.pipeline);
+  for (const std::string& t : texts) {
+    if (d.find(t) == std::string::npos) continue;
+    static std::mutex lock;
+    static std::map<std::string, int> seen;
+    int k = 0;
+    {
+      std::lock_guard g(lock);
+      k = seen[t]++;
+    }
+    if (k >= 2) return;
+    const LiftedRoot* lifted = pso ? pipeline_root(pso) : nullptr;
+    const RootSignatureDesc& rs = lifted ? lifted->desc : title_rs;
+    logf("native: describing draw %d of %s: (%llu x %llu, from %llu, instance %llu)%s", k, d.substr(0, 300).c_str(),
+         static_cast<unsigned long long>(c.a[0] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[1] & 0xFFFFFFFF),
+         static_cast<unsigned long long>(c.a[2] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[3] & 0xFFFFFFFF),
+         lifted ? "" : " (the title's root signature: no lifted one)");
+    std::string constants;  // (the root constants: a program's offsets into its tables' buffers)
+    for (size_t p = 0; p < HostList::kParams; ++p) {
+      if (h.constants[p].empty()) continue;
+      constants += " p" + std::to_string(p) + ":";
+      for (const uint32_t v : h.constants[p]) constants += " 0x" + hex(v);
+    }
+    if (!constants.empty()) logf("native: draw %d of %s: root constants%s", k, t.c_str(), constants.c_str());
+    native_describe_tables(rs, h.args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), t + "-" + std::to_string(k));
+    return;
+  }
+}
+
 void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   if (skip_draws_of(h.pipeline)) {
+    if (lifted_graphics()) {  // AMERICAS_DESCRIBE_DRAWS: skipped draws are described too
+      const void* rs_object = nullptr;
+      ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
+      if (const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object)) describe_if_asked(h, pso, *rs, c);
+    }
     ++g_draws_skipped;
     note_skip("draw: skipped by AMERICAS_SKIP_DRAWS");
     return;
@@ -2608,6 +2677,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     return;
   }
   native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
+  describe_if_asked(h, pso, *rs, c);
   // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
   // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
   if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
@@ -2636,7 +2706,11 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   script_on_draw(h.pipeline, [&] { return describe_pipeline(h.pipeline); }, c.a[0] | (c.a[1] << 32));  // a scripted step may wait for it
   const int counted = count_begin(list, h.pipeline, "draw(" + std::to_string(c.a[0]) + " x " + std::to_string(c.a[1]) + ")");
   // DRED keeps no marker text on this driver: the draw is named by its place in the list.
-  if (present::dred_enabled()) note_name(h.dred_name, c.op == kDrawIndexedInstanced ? 4 : 3, describe_pipeline(h.pipeline).substr(0, 200));
+  if (present::dred_enabled()) {
+    note_name(h.dred_name, c.op == kDrawIndexedInstanced ? 4 : 3,
+              describe_pipeline(h.pipeline).substr(0, 320) + " (" + std::to_string(c.a[0] & 0xFFFFFFFF) + " x " + std::to_string(c.a[1] & 0xFFFFFFFF) + ")" +
+                  (lifted_graphics() ? h.dred_roots : std::string()));
+  }
   if (c.op == kDrawIndexedInstanced) {
     list->DrawIndexedInstanced(static_cast<UINT>(c.a[0]), static_cast<UINT>(c.a[1]), static_cast<UINT>(c.a[2]),
                                static_cast<INT>(c.a[3]), static_cast<UINT>(c.a[4]));
@@ -2731,6 +2805,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     return;
   }
   native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
+  describe_if_asked(h, pso, *rs, c);  // AMERICAS_DESCRIBE_DRAWS: mesh draws too, skipped or not
   // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
   // elsewhere, and to bisect a frame's draws in the lab.
   if (skip_draws_of(h.pipeline)) {
@@ -2780,7 +2855,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     return;
   }
   if (present::dred_enabled()) {
-    const std::string name = describe_pipeline(h.pipeline).substr(0, 120) + ", " + std::to_string(groups) + " groups";
+    const std::string name = describe_pipeline(h.pipeline).substr(0, 320) + ", " + std::to_string(groups) + " groups" + (lifted_graphics() ? h.dred_roots : std::string());
     note_name(h.dred_name, 2, name);
     // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
     const std::string marker = "DispatchMesh " + name;
@@ -5533,6 +5608,9 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   std::unique_lock in_order(order);
   if (traced) QueryPerformanceCounter(&t1);
   const uint64_t u0 = c0 ? cpu_ticks() : 0;
+  // Lifted mode: the host heaps' slots the title changed since (slots read by heap index too),
+  // before the upkeep, which uploads the textures new views name.
+  native_make_written();
   ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
   const uint64_t u1 = c0 ? cpu_ticks() : 0;
