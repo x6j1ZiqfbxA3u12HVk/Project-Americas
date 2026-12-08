@@ -210,8 +210,22 @@ committed pool's, lazy without a tile, unmapped).
      one pass (one pass a texture walked every image for each).
   2. *"Memory reused": 121,257 drops, 83,718 made again within 60 s.* add_texture drops a dirty
      texture another one overlaps; neighbours that overlap only by our layout's size (256x256 BC1
-     textures 40 KiB apart, 80 KiB each by our layout) take turns dropping each other. Open: check
-     the layout's size against the console's for these, then drop only on a real reuse.
+     textures 40 KiB apart, 80 KiB each by our layout) take turns dropping each other. Now a
+     dirty texture another overlaps is kept when it is still in use (drawn within 4 frames or
+     protected for 60 s after a drop) and when it has not changed; a drop records the address so
+     the texture made there again is protected. Runs 38-41: about a sixth of the drops. Open: check
+     the layout's size against the console's for these.
+  3. *Garbage T#s.* Heap slots never written by the title read as T#s with all-ones words, image
+     formats past 191 (run 37: 247, 248) or 3D sizes past D3D12's (4045 wide): none is made now.
+- **Who commits the memory (runs 38-41).** A sampled live-heap profiler (`AMERICAS_WATCH_COMMITS=1`:
+  every 1 MiB of `RtlAllocateHeap`, frees and reallocations hooked, the top stacks every 2 s) and
+  the thread sampler (`AMERICAS_SAMPLE=10`, now 64 frames deep and naming our first frame under a
+  driver's, `<<<`) both name one caller: AMD's driver (amdxc64.dll) compiling a large lifted
+  compute program in the game, `cached_compute_pipeline` -> `CreateComputePipelineState` in the
+  large lane (DXIL over 256 KiB), minutes on one thread and 4.4 GiB live from one stack (run 38).
+  The large ones dispatched: `3db480d5...` (510 KiB DXIL) and `24ea80d5...` (421 KiB). They were not
+  in the pipeline library because the re-lift came after the last prebuild: `prebuild.ps1 -What
+  lifted-used` builds them outside the game (HANDOFF section 2).
 
 ## The steps, in order
 

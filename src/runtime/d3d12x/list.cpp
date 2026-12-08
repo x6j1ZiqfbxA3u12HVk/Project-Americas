@@ -5961,13 +5961,136 @@ LPVOID WINAPI watched_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWO
   return r;
 }
 
+// The heap's live bytes by caller, sampled (AMERICAS_WATCH_COMMITS): run 36 caught no ~16 MiB
+// heap block nor VirtualAlloc commit while commit ran away, so its 15.8 MiB allocations are heap
+// segments grown by many small blocks. One allocation in every kSample bytes allocated (on each
+// thread) is sampled with its stack and stands for kSample bytes (or its own size, if larger),
+// live until it is freed (RtlFreeHeap, RtlReAllocateHeap); log_heap_profile prints the stacks
+// holding most. Blocks freed by a module whose imports were not patched stay counted.
+namespace heap_profile {
+constexpr int64_t kSample = int64_t{1} << 20;
+constexpr int kFrames = 48;  // deep enough to leave a driver compiler's recursion (run 38: 12 stayed inside amdxc64.dll)
+constexpr uint32_t kStacks = 8192;         // distinct stacks kept (more are counted as dropped)
+constexpr uint32_t kLive = uint32_t{1} << 21;  // sampled blocks alive at once (open addressing)
+constexpr uint64_t kEmpty = 0, kGone = 1, kWriting = 2;
+struct Stack {
+  std::atomic<uint32_t> hash{0};
+  std::atomic<bool> ready{false};
+  void* frames[kFrames] = {};
+  int frame_count = 0;
+  std::atomic<int64_t> live{0}, total{0};
+  int64_t printed = 0;  // live at the last print (the printing thread's)
+};
+struct Block {
+  std::atomic<uint64_t> address{kEmpty};
+  uint32_t stack = 0;
+  int64_t bytes = 0;
+};
+Stack* g_stacks = nullptr;  // kStacks, made when the watch starts
+Block* g_blocks = nullptr;  // kLive
+std::atomic<bool> g_on{false};
+std::atomic<uint64_t> g_dropped_stacks{0}, g_dropped_blocks{0};
+thread_local int64_t t_left = kSample;
+
+uint32_t slot_of(uint64_t address) { return static_cast<uint32_t>((address >> 4) * 0x9E3779B97F4A7C15ull >> 43) & (kLive - 1); }
+
+void sample(void* block, SIZE_T size) {
+  void* frames[kFrames] = {};
+  ULONG hash = 0;
+  const int got = RtlCaptureStackBackTrace(2, kFrames, frames, &hash);
+  if (!hash) hash = 1;
+  uint32_t index = UINT32_MAX;
+  for (uint32_t k = 0; k < 64; ++k) {
+    Stack& st = g_stacks[(hash + k) & (kStacks - 1)];
+    uint32_t seen = st.hash.load(std::memory_order_acquire);
+    if (seen == 0) {
+      if (st.hash.compare_exchange_strong(seen, hash, std::memory_order_acq_rel)) {
+        std::memcpy(st.frames, frames, sizeof frames);
+        st.frame_count = got;
+        st.ready.store(true, std::memory_order_release);
+        index = (hash + k) & (kStacks - 1);
+        break;
+      }
+    }
+    if (seen == hash) {
+      index = (hash + k) & (kStacks - 1);
+      break;
+    }
+  }
+  if (index == UINT32_MAX) {
+    g_dropped_stacks.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  const int64_t bytes = std::max<int64_t>(static_cast<int64_t>(size), kSample);
+  const uint64_t address = reinterpret_cast<uint64_t>(block);
+  const uint32_t home = slot_of(address);
+  for (uint32_t k = 0; k < 64; ++k) {
+    Block& b = g_blocks[(home + k) & (kLive - 1)];
+    uint64_t seen = b.address.load(std::memory_order_relaxed);
+    if ((seen == kEmpty || seen == kGone) && b.address.compare_exchange_strong(seen, kWriting, std::memory_order_acquire)) {
+      b.stack = index;
+      b.bytes = bytes;
+      b.address.store(address, std::memory_order_release);
+      g_stacks[index].live.fetch_add(bytes, std::memory_order_relaxed);
+      g_stacks[index].total.fetch_add(bytes, std::memory_order_relaxed);
+      return;
+    }
+  }
+  g_dropped_blocks.fetch_add(1, std::memory_order_relaxed);
+}
+
+void allocated(void* block, SIZE_T size) {
+  if (!block || !g_on.load(std::memory_order_relaxed)) return;
+  t_left -= static_cast<int64_t>(size);
+  if (t_left > 0) return;
+  t_left = kSample;
+  sample(block, size);
+}
+
+void freed(void* block) {
+  if (!block || !g_on.load(std::memory_order_relaxed)) return;
+  const uint64_t address = reinterpret_cast<uint64_t>(block);
+  const uint32_t home = slot_of(address);
+  for (uint32_t k = 0; k < 64; ++k) {
+    Block& b = g_blocks[(home + k) & (kLive - 1)];
+    uint64_t seen = b.address.load(std::memory_order_acquire);
+    if (seen == kEmpty) return;
+    if (seen == address && b.address.compare_exchange_strong(seen, kWriting, std::memory_order_acquire)) {
+      g_stacks[b.stack].live.fetch_sub(b.bytes, std::memory_order_relaxed);
+      b.address.store(kGone, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+}  // namespace heap_profile
+
 // The same for heap blocks (malloc and HeapAlloc of ~16 MiB are served by the heap straight from
 // the kernel, without VirtualAlloc).
 using HeapAllocFn = PVOID(NTAPI*)(PVOID, ULONG, SIZE_T);
 HeapAllocFn g_heap_alloc = nullptr;
+using HeapFreeFn = BOOLEAN(NTAPI*)(PVOID, ULONG, PVOID);
+HeapFreeFn g_heap_free = nullptr;
+using HeapReAllocFn = PVOID(NTAPI*)(PVOID, ULONG, PVOID, SIZE_T);
+HeapReAllocFn g_heap_realloc = nullptr;
+
+BOOLEAN NTAPI watched_heap_free(PVOID heap, ULONG flags, PVOID block) {
+  heap_profile::freed(block);
+  return g_heap_free(heap, flags, block);
+}
+
+PVOID NTAPI watched_heap_realloc(PVOID heap, ULONG flags, PVOID block, SIZE_T size) {
+  PVOID r = g_heap_realloc(heap, flags, block, size);
+  if (r) {
+    heap_profile::freed(block);
+    heap_profile::allocated(r, size);
+  }
+  return r;
+}
 
 PVOID NTAPI watched_heap_alloc(PVOID heap, ULONG flags, SIZE_T size) {
   PVOID r = g_heap_alloc(heap, flags, size);
+  heap_profile::allocated(r, size);
   if (size >= (15u << 20) && size <= (17u << 20)) {
     static std::atomic<int> told{0};
     if (const int n = told.fetch_add(1, std::memory_order_relaxed); n < 6 || n % 64 == 0) {
@@ -5984,17 +6107,35 @@ PVOID NTAPI watched_heap_alloc(PVOID heap, ULONG flags, SIZE_T size) {
 }
 
 void watch_large_commits() {
-  // AMERICAS_WATCH_COMMITS=1 (diagnosis): it costs a check on every heap allocation.
+  // AMERICAS_WATCH_COMMITS=1 (diagnosis): it costs a check on every heap allocation and free.
   if (!GetEnvironmentVariableA("AMERICAS_WATCH_COMMITS", nullptr, 0)) return;
   static std::once_flag heap_once;
   std::call_once(heap_once, [] {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     void* original = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlAllocateHeap")) : nullptr;
-    if (!original) return;
+    void* free_original = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlFreeHeap")) : nullptr;
+    void* realloc_original = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlReAllocateHeap")) : nullptr;
+    if (!original || !free_original || !realloc_original) return;
+    heap_profile::g_stacks = new heap_profile::Stack[heap_profile::kStacks];
+    heap_profile::g_blocks = new heap_profile::Block[heap_profile::kLive];
     g_heap_alloc = reinterpret_cast<HeapAllocFn>(original);
+    g_heap_free = reinterpret_cast<HeapFreeFn>(free_original);
+    g_heap_realloc = reinterpret_cast<HeapReAllocFn>(realloc_original);
+    // Frees and reallocations first: a block sampled is freed through a patched import.
+    const size_t frees = patch_loaded_imports(free_original, reinterpret_cast<void*>(&watched_heap_free));
+    const size_t reallocs = patch_loaded_imports(realloc_original, reinterpret_cast<void*>(&watched_heap_realloc));
+    heap_profile::g_on.store(true, std::memory_order_release);
     const size_t patched = patch_loaded_imports(original, reinterpret_cast<void*>(&watched_heap_alloc));
-    logf("memory: watching heap blocks of ~16 MiB in %zu import slots", patched);
+    logf("memory: watching heap blocks of ~16 MiB in %zu import slots; the heap's live bytes sampled every %s (frees in %zu slots, "
+         "reallocations in %zu)",
+         patched, format_bytes(heap_profile::kSample).c_str(), frees, reallocs);
   });
+  // Modules loaded since (the driver's compiler, ...): their imports too.
+  if (g_heap_alloc && g_heap_free && g_heap_realloc) {
+    patch_loaded_imports(reinterpret_cast<void*>(g_heap_free), reinterpret_cast<void*>(&watched_heap_free));
+    patch_loaded_imports(reinterpret_cast<void*>(g_heap_realloc), reinterpret_cast<void*>(&watched_heap_realloc));
+    patch_loaded_imports(reinterpret_cast<void*>(g_heap_alloc), reinterpret_cast<void*>(&watched_heap_alloc));
+  }
   static std::once_flag once;
   std::call_once(once, [] {
     HMODULE base = GetModuleHandleW(L"kernelbase.dll");
@@ -6047,6 +6188,54 @@ void log_commit_growth() {
          static_cast<unsigned long long>(fresh), format_bytes(fresh_bytes).c_str());
   }
   last = std::move(now);
+}
+
+// The sampled heap's stacks holding most (AMERICAS_WATCH_COMMITS), with what each gained since
+// the last print: their frames as module+offset (scripts\symbolize.py names ours from the map).
+void log_heap_profile() {
+  using namespace heap_profile;
+  if (!g_on.load(std::memory_order_acquire) || !g_stacks) return;
+  std::vector<uint32_t> order;
+  int64_t live = 0;
+  for (uint32_t k = 0; k < kStacks; ++k) {
+    if (!g_stacks[k].ready.load(std::memory_order_acquire)) continue;
+    const int64_t l = g_stacks[k].live.load(std::memory_order_relaxed);
+    live += l;
+    if (l > 0) order.push_back(k);
+  }
+  std::sort(order.begin(), order.end(), [](uint32_t a, uint32_t b) {
+    return g_stacks[a].live.load(std::memory_order_relaxed) > g_stacks[b].live.load(std::memory_order_relaxed);
+  });
+  logf("memory: heap live (sampled every %s): %s in %zu stacks (stacks not kept %llu, blocks not kept %llu); the most:",
+       format_bytes(kSample).c_str(), format_bytes(static_cast<uint64_t>(std::max<int64_t>(live, 0))).c_str(), order.size(),
+       static_cast<unsigned long long>(g_dropped_stacks.load()), static_cast<unsigned long long>(g_dropped_blocks.load()));
+  for (size_t k = 0; k < order.size() && k < 12; ++k) {
+    Stack& st = g_stacks[order[k]];
+    const int64_t l = st.live.load(std::memory_order_relaxed);
+    // The first 4 frames, then each frame where the module changes and every one of ours (the
+    // way from a driver's depths out to the call of ours that led there).
+    std::string text, module_before;
+    int shown = 0;
+    bool skipped = false;
+    for (int f = 0; f < st.frame_count && shown < 28; ++f) {
+      const std::string frame = process() ? process()->describe_address(reinterpret_cast<uint64_t>(st.frames[f])) : std::string("?");
+      const std::string module = frame.substr(0, frame.find('+'));
+      if (f < 4 || module != module_before || module == "americas_rt.dll") {
+        text += (skipped ? " .. " : " ") + frame;
+        skipped = false;
+        ++shown;
+      } else {
+        skipped = true;
+      }
+      module_before = module;
+    }
+    logf("memory:   %s live (%s%s since the last look, %s allocated in all) from%s", format_bytes(static_cast<uint64_t>(l)).c_str(),
+         l >= st.printed ? "+" : "-", format_bytes(static_cast<uint64_t>(l >= st.printed ? l - st.printed : st.printed - l)).c_str(),
+         format_bytes(static_cast<uint64_t>(st.total.load(std::memory_order_relaxed))).c_str(), text.c_str());
+  }
+  for (uint32_t k = 0; k < kStacks; ++k) {
+    if (g_stacks[k].ready.load(std::memory_order_acquire)) g_stacks[k].printed = g_stacks[k].live.load(std::memory_order_relaxed);
+  }
 }
 
 std::atomic<uint64_t> g_frames_presented{0};
@@ -6128,6 +6317,7 @@ void frame_present() {
             log_memory(frame_log().frame);
             log_commit_growth();
             watch_large_commits();
+            log_heap_profile();
           }
         }
       }).detach();

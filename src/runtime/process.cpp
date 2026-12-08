@@ -1046,18 +1046,22 @@ void TitleProcess::start_sampler(unsigned seconds) {
         }
       }
       for (auto& [id, t] : threads) {
-        uint64_t frames[16];
+        // Deep enough to leave a driver's compiler (run 38: AMD's held 4.4 GiB of the heap from
+        // frames 12 deep that never left it).
+        uint64_t frames[64];
         int count = 0;
         // Nothing that allocates while the thread is stopped: it may hold the heap's lock.
         if (SuspendThread(t) == static_cast<DWORD>(-1)) continue;
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (GetThreadContext(t, &ctx)) count = unwind_frames(ctx, frames, 16);
+        if (GetThreadContext(t, &ctx)) count = unwind_frames(ctx, frames, 64);
         ResumeThread(t);
         if (!count) continue;
-        // The leaf's module if it is the system's (a wait), then the first two frames outside it.
+        // The leaf's module if it is the system's (a wait), then the first four frames outside it;
+        // when none of those is ours, the first two of ours further down ("<<<"), or else the
+        // thread's base (the last frame outside the system's).
         std::string place;
-        int outside = 0;
+        int outside = 0, last = -1;
         for (int k = 0; k < count && outside < 4; ++k) {
           std::string where = describe_address(frames[k]);
           if (system_module(where)) {
@@ -1066,6 +1070,27 @@ void TitleProcess::start_sampler(unsigned seconds) {
           }
           place += (outside ? " < " : "") + where;
           ++outside;
+          last = k;
+        }
+        // (Not for the title's threads: their stacks are deep and theirs.)
+        if (outside == 4 && place.find("americas_rt.dll") == std::string::npos && place.find("game_scarlett") == std::string::npos) {
+          std::string deeper, base;
+          for (int k = last + 1; k < count; ++k) {
+            std::string where = describe_address(frames[k]);
+            if (system_module(where)) continue;
+            if (where.compare(0, 15, "americas_rt.dll") == 0) {
+              deeper += (deeper.empty() ? "" : " < ") + where;
+              if (deeper.find(" < ") != std::string::npos) break;
+            } else if (!deeper.empty()) {
+              break;
+            }
+            base = where;
+          }
+          if (!deeper.empty()) {
+            place += " <<< " + deeper;
+          } else if (!base.empty()) {
+            place += " <<< base " + base;
+          }
         }
         Seen& s = seen[id];
         ++s.samples;

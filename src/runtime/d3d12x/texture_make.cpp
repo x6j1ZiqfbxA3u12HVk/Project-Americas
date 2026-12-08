@@ -28,6 +28,16 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
     if (typed_member(d) == d && image_format(f) == image) format = d;  // a typed format, not its typeless family's
   }
   if (!format || !address || !width || !height) return false;
+  // Words that are no T# (a slot the title never wrote, or wrote with something else), which D3D12
+  // refuses to make (run 37's debug layer: formats 247 and 248, a 3D texture 4045 wide, all ones at
+  // 0xff0000000000 taken for a 16 GiB 65536x65536): past D3D12's sizes, or a format no DXGI format
+  // has (191, A4B4G4R4, is the last).
+  if (format > 191) return false;
+  if (volume ? width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+                   depth + 1 > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+             : width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+    return false;
+  }
   const bool swapped = (w[3] & 0xFFF) == (6u | (5u << 3) | (4u << 6) | (7u << 9));
   if (swapped && format == DXGI_FORMAT_R8G8B8A8_UNORM) format = DXGI_FORMAT_B8G8R8A8_UNORM;
   if (swapped && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
@@ -707,15 +717,22 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   // change are both the title's (views of one image at other places, aliased resources): dropping
   // those too, they replaced each other without end in the world (70,000 drops in minutes, each
   // made and uploaded again). The budget above bounds what is kept.
-  static std::atomic<int> told_overlap{0};
+  // Nor one in use (named in the last frames, or kept after coming back from a drop: the budget's
+  // rule, `droppable`): while the world loads, storage writes keep textures dirty and a new one is
+  // dirty until its upload, and neighbours that overlap still took turns (run 35: 121,257 drops,
+  // 83,718 made again within 60 s). Kept, both read what the memory holds, as the console's would.
+  static std::atomic<int> told_overlap{0}, told_in_use{0};
+  const uint64_t overlap_now = GetTickCount64();
   for (auto it = b->textures.begin(); it != b->textures.end();) {
     const bool overlaps = address < it->address + it->size && it->address < address + layout.size;
-    if (!overlaps || it->address == address || !it->dirty) {
-      if (overlaps && it->address != address && told_overlap.fetch_add(1, std::memory_order_relaxed) < 12) {
-        logf("bindings: texture %ux%u format %u at 0x%s (%s) overlaps one %llux%u format %u at 0x%s (%s), unchanged: both kept", width,
-             height, resource.Format, hex(address).c_str(), format_bytes(layout.size).c_str(),
-             static_cast<unsigned long long>(it->desc.Width), it->desc.Height, it->desc.Format, hex(it->address).c_str(),
-             format_bytes(it->size).c_str());
+    const bool in_use = overlaps && it->address != address && it->dirty && !droppable(b, *it, overlap_now);
+    if (!overlaps || it->address == address || !it->dirty || in_use) {
+      std::atomic<int>& told = in_use ? told_in_use : told_overlap;
+      if (overlaps && it->address != address && told.fetch_add(1, std::memory_order_relaxed) < 12) {
+        logf("bindings: texture %ux%u format %u, %u mips, at 0x%s (%s) overlaps one %llux%u format %u, %u mips, at 0x%s (%s), %s: both kept",
+             width, height, resource.Format, mips, hex(address).c_str(), format_bytes(layout.size).c_str(),
+             static_cast<unsigned long long>(it->desc.Width), it->desc.Height, it->desc.Format, it->desc.MipLevels, hex(it->address).c_str(),
+             format_bytes(it->size).c_str(), in_use ? "in use" : "unchanged");
       }
       ++it;
       continue;
@@ -723,6 +740,10 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     const uint32_t view_index = it->view;
     b->images.erase_if([view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
     b->note_gone(it->address, Bindings::kDropOverlap);
+    if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
+      std::erase_if(b->dropped_at, [overlap_now](const auto& d) { return overlap_now - d.second >= kProtectMs; });
+    }
+    b->dropped_at[it->address] = overlap_now;  // asked for again soon: kept (protect_until), as after a budget drop
     b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, b->table_version + 1, it->address, 1, it->size});
     ++g_drop_epoch;
     ++b->evictions;
