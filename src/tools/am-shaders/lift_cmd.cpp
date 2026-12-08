@@ -369,6 +369,9 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
   std::atomic<size_t> next{0};
   std::vector<std::thread> workers;
   const unsigned n = std::max(1u, std::thread::hardware_concurrency());
+  // Where a run starts in the log (scripts\shaders-dashboard.py counts the program lines after it).
+  std::fprintf(stderr, "lift start %s: %zu containers on %u threads, into %s%s\n", wanted.c_str(), files.size(), n,
+               narrow(out_dir.wstring()).c_str(), install_dir.empty() ? "" : ", installed");
   for (unsigned w = 0; w < n; ++w) {
     workers.emplace_back([&] {
       for (size_t i; (i = next++) < files.size();) {

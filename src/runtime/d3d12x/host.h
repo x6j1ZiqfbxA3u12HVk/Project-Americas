@@ -107,6 +107,10 @@ bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil);
 // (am-shaders lift --install); false when it has none (said once per program: its pipeline is
 // not made, there is no translated stand-in).
 bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil);
+// Lifted programs whose host pipeline the driver made (compiled, or from the pipeline library):
+// each once a run in <cache>\shaders\lifted\compiled.tsv (marker, kind), which
+// scripts\shaders-dashboard.py counts.
+void note_lifted_made(const std::vector<std::string>& markers, const char* kind);
 // Whether a console compute pipeline's host pipeline is its lifted program (bound natively).
 bool compute_pipeline_lifted(const void* console_pipeline);
 // A program the driver cannot build whole, precompiled in parts (shader/translate.h, split mode):

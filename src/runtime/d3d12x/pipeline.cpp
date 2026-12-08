@@ -559,6 +559,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     p->host = m->pso;
     p->lifted = true;
     p->host_compute.store(p->host.Get(), std::memory_order_release);
+    note_lifted_made({marker}, "CS");
   }
   p->compute_done = true;
   release(p);
@@ -911,6 +912,7 @@ void make_stream_host(PipelineState* p) {
   host.InputLayout = {s.elements.empty() ? nullptr : s.elements.data(), static_cast<UINT>(s.elements.size())};
   if (lifted) {
     p->host.Attach(make_lifted_graphics_pipeline(host, p->root_signature, "a stream pipeline"));
+    if (p->host) note_lifted_made({recipe.vs, recipe.ps}, "graphics");
     return;
   }
   recipe.rect_list = s.rect_list;
@@ -1773,8 +1775,10 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     D3D12_GRAPHICS_PIPELINE_STATE_DESC states{};
     std::vector<uint8_t> ms, ps;
     std::vector<uint32_t> key;
+    std::vector<std::string> markers;  // its programs (lifted mode: note_lifted_made)
   };
   auto job = std::make_shared<Job>();
+  job->markers = c.markers;
   job->ms = std::move(ms);
   job->ps = std::move(ps);
   job->key = key;
@@ -1818,6 +1822,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     set_library_only(false);
     if (held) {
       name_host_pipeline(held, describe_pipeline(owner));
+      if (root_object) note_lifted_made(job->markers, "mesh");
       c.made[key].Attach(held);
       return held;
     }
@@ -1832,6 +1837,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     HRESULT hr = E_FAIL;
     const uint64_t item = core::Progress::get().begin(core::Progress::kMesh, what, job->ms.size() + job->ps.size());
     pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr, root_object));  // from the library, or compiled
+    if (pso && root_object) note_lifted_made(job->markers, "mesh");
     core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -2012,12 +2018,17 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     std::vector<std::string> names;
     std::vector<uint32_t> key;
     const void* root_object = nullptr;  // lifted mode: the title's root signature (the owner's)
+    std::vector<std::string> markers;   // its programs (lifted mode: note_lifted_made)
     ID3D12PipelineState* make(const char* what) const {
-      return root_object ? make_lifted_graphics_pipeline(d, root_object, what) : make_host_graphics_pipeline(d, what);
+      if (!root_object) return make_host_graphics_pipeline(d, what);
+      ID3D12PipelineState* made = make_lifted_graphics_pipeline(d, root_object, what);
+      if (made) note_lifted_made(markers, "graphics");
+      return made;
     }
   };
   auto job = std::make_shared<Job>();
   job->root_object = lifted ? owner->root_signature : nullptr;
+  job->markers = c.markers;
   job->vs = std::move(vs);
   job->ps = std::move(ps);
   job->gs = gs;

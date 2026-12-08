@@ -160,6 +160,21 @@ bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
   return !dxil.empty();
 }
 
+void note_lifted_made(const std::vector<std::string>& markers, const char* kind) {
+  TitleProcess* p = process();
+  if (!p || p->cache_dir().empty()) return;
+  static std::mutex lock;
+  static std::set<std::string> noted;
+  std::lock_guard g(lock);
+  std::string lines;
+  for (const std::string& m : markers) {
+    if (!m.empty() && noted.insert(m).second) lines += m + "\t" + kind + "\n";
+  }
+  if (lines.empty()) return;
+  std::ofstream out(p->cache_dir() / "shaders" / "lifted" / "compiled.tsv", std::ios::binary | std::ios::app);
+  out << lines;
+}
+
 bool load_precompiled_split(const std::string& marker, SplitProgram& out) {
   TitleProcess* p = process();
   if (marker.empty() || !p || p->cache_dir().empty()) return false;
