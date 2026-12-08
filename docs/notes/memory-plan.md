@@ -131,7 +131,16 @@ committed pool's, lazy without a tile, unmapped).
   `s_andn2_b64 vcc, exec, vcc` after writing VCC, so the branch went the other way: the record
   block (stride-100 buffer) ran with no record loaded and sampled heap[a stale register] (the
   0x18500000 phi). The same instruction is in 1,867 lifted containers (PS 1,200, MS 353, CS 130,
-  VS 10); those are lifted and installed again.
+  VS 10); those are lifted and installed again (`lift-install\andn2`, the list in
+  `containers.txt` there: the GDK dump's `s_andn2_b(64|32) vcc(_lo), exec(_lo), vcc(_lo)`).
+- **Run 25** (GBV on 106080d5's lists: drawn, no report) lost the device at 111k on another
+  program: compute e6be80d5 (CS_BatchCullPreSkinnedMeshlets, container e63924b0, no andn2), run
+  by ExecuteIndirect, page fault at heap slot 11,671,808 (318 MiB past the host view heap). Its
+  heap indices are data: a list entry at t77's base + groupId*4 picks a 24-byte record whose word
+  0 & 0xFFFFFF is the index (and cb0[0].y/.z/.w). So the record data or the group count (the
+  indirect arguments, copied from 0x2ce5fdc0) is wrong when it runs. AMERICAS_DESCRIBE_DRAWS now
+  describes lifted dispatches too (their description names a compute program by its marker's
+  words: `03ff6bba2f856100`).
 - **The slow boot (run 25, `AMERICAS_SAMPLE=10`): the heap scans before submissions took 189 s
   of the first ~9 minutes (one scan 16.4 s), 167 s of it looking up or making texture views**
   (`image_of` → `bindings_image_views`), under the native heaps' lock and the bindings' lock. Each

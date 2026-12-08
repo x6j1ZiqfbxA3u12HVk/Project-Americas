@@ -1732,6 +1732,8 @@ bool builder_runs() {
 // (DispatchX counted in threads: the groups that hold them). An indirect one: its arguments copied
 // by execute_indirect, run with a signature of the one argument (the title's signatures hold one:
 // no root arguments change in them).
+void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c, bool compute = false);
+
 void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, ID3D12PipelineState* pso, const RootSignatureDesc& rs,
                      const void* root_object, const Indirect* indirect) {
   if (indirect) {
@@ -1740,6 +1742,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
       ++g_dispatches_skipped;
       return;
     }
+    describe_if_asked(h, pso, rs, c, true);  // AMERICAS_DESCRIBE_DRAWS
     list->SetPipelineState(pso);
     const int64_t timed = timing_begin(list, [&] { return "lifted CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (indirect)"; });
     list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
@@ -1775,6 +1778,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
     ++g_dispatches_skipped;
     return;
   }
+  describe_if_asked(h, pso, rs, c, true);  // AMERICAS_DESCRIBE_DRAWS
   if (present::dred_enabled()) {
     note_name(h.dred_name, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
                                  "x" + std::to_string(gz) + h.dred_roots);
@@ -2601,8 +2605,10 @@ bool bind_translated_draw(HostList& h, ID3D12GraphicsCommandList* list, const Ro
 
 // AMERICAS_DESCRIBE_DRAWS=<text>,... (diagnosis): the first two draws of lifted pipelines whose
 // description holds one of the texts have their tables, the buffers those view and the title's
-// heaps written out (native_describe_tables), skipped by AMERICAS_SKIP_DRAWS or not.
-void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c) {
+// heaps written out (native_describe_tables), skipped by AMERICAS_SKIP_DRAWS or not. Lifted
+// dispatches too (`compute`: the compute arguments; a compute pipeline's description names its
+// program by the words of its marker, as "03ff6bba2f856100").
+void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c, bool compute) {
   static const std::vector<std::string> texts = [] {
     std::vector<std::string> out;
     char text[1024] = {};
@@ -2630,18 +2636,20 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
     if (k >= 2) return;
     const LiftedRoot* lifted = pso ? pipeline_root(pso) : nullptr;
     const RootSignatureDesc& rs = lifted ? lifted->desc : title_rs;
-    logf("native: describing draw %d of %s: (%llu x %llu, from %llu, instance %llu)%s", k, d.substr(0, 300).c_str(),
+    logf("native: describing %s %d of %s: (%llu x %llu, from %llu, instance %llu)%s", compute ? "dispatch" : "draw", k, d.substr(0, 300).c_str(),
          static_cast<unsigned long long>(c.a[0] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[1] & 0xFFFFFFFF),
          static_cast<unsigned long long>(c.a[2] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[3] & 0xFFFFFFFF),
          lifted ? "" : " (the title's root signature: no lifted one)");
     std::string constants;  // (the root constants: a program's offsets into its tables' buffers)
+    const std::vector<uint32_t>* held = compute ? h.compute_constants : h.constants;
     for (size_t p = 0; p < HostList::kParams; ++p) {
-      if (h.constants[p].empty()) continue;
+      if (held[p].empty()) continue;
       constants += " p" + std::to_string(p) + ":";
-      for (const uint32_t v : h.constants[p]) constants += " 0x" + hex(v);
+      for (const uint32_t v : held[p]) constants += " 0x" + hex(v);
     }
-    if (!constants.empty()) logf("native: draw %d of %s: root constants%s", k, t.c_str(), constants.c_str());
-    native_describe_tables(rs, h.args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), t + "-" + std::to_string(k));
+    if (!constants.empty()) logf("native: %s %d of %s: root constants%s", compute ? "dispatch" : "draw", k, t.c_str(), constants.c_str());
+    native_describe_tables(rs, compute ? h.compute_args : h.args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()),
+                           t + "-" + std::to_string(k));
     return;
   }
 }
