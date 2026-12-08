@@ -231,6 +231,8 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
     const D3D12_GPU_VIRTUAL_ADDRESS at = resource->GetGPUVirtualAddress() + offset;
     if (at % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) {
+      // (Made as it is, D3D12 removes the device: DXGI_ERROR_INVALID_CALL, with or without its
+      // debug layer, on AMD's hardware too, whose V# would take it.)
       count(kCbvMisaligned, ("0x" + hex(b.address) + " +" + std::to_string(b.bytes)).c_str());
       return false;
     }
@@ -361,7 +363,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     count(kTitleBuffer, ("V# " + hex_bytes(w, 16)).c_str());
     made = make_buffer(h, i, type, b);
   } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
-    count(kTextureOnCbv);
+    count(kTextureOnCbv, ("slot " + std::to_string(i) + ": " + hex_bytes(w, 32)).c_str());
   } else {
     TKey key;
     std::copy(w, w + 8, key.begin());

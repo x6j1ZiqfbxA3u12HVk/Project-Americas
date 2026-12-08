@@ -27,6 +27,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -331,6 +332,11 @@ std::string mesh_name(const std::string& list, uint32_t nth);
 std::string draw_name(const std::string& list, uint32_t nth);
 std::string indexed_draw_name(const std::string& list, uint32_t nth);
 void note_name(const std::string& list, int kind, std::string name);
+// With DRED: the recording a host list holds now (its dred_name), so the dispatches of ours
+// recorded into it (copies, fills, stand-ins) are named too, and the names after them stay in
+// step with DRED's count of the list's dispatches.
+void note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name);
+void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
 // summary describes is recorded counts its GPU work (pipeline statistics: mesh threads and the
@@ -584,6 +590,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
     h.dred_name = "am list " + std::to_string(recordings.fetch_add(1, std::memory_order_relaxed));
     const std::wstring wn(h.dred_name.begin(), h.dred_name.end());
     h.list->SetName(wn.c_str());
+    note_list_recording(h.list.Get(), h.dred_name);
     static std::once_flag once;
     std::call_once(once, [] {
       present::set_dispatch_namer(&dispatch_name);
@@ -951,6 +958,30 @@ void note_name(const std::string& list, int kind, std::string name) {
   if (it->second.of[kind].size() < 16384) it->second.of[kind].push_back(std::move(name));
 }
 
+std::unordered_map<const ID3D12GraphicsCommandList*, std::string> g_list_recordings;  // under g_dispatch_names_lock
+
+void note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name) {
+  std::lock_guard g(g_dispatch_names_lock);
+  g_list_recordings[list] = name;
+}
+
+void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...) {
+  if (!present::dred_enabled()) return;
+  std::string recording;
+  {
+    std::lock_guard g(g_dispatch_names_lock);
+    const auto it = g_list_recordings.find(list);
+    if (it == g_list_recordings.end()) return;
+    recording = it->second;
+  }
+  char text[192];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(text, sizeof text, format, args);
+  va_end(args);
+  note_name(recording, 0, std::string("ours: ") + text);
+}
+
 std::string name_of(const std::string& list, int kind, uint32_t nth) {
   std::lock_guard g(g_dispatch_names_lock);
   auto it = g_recording_names.find(list);
@@ -959,7 +990,7 @@ std::string name_of(const std::string& list, int kind, uint32_t nth) {
 
 std::string dispatch_name(const std::string& list, uint32_t nth) {
   const std::string n = name_of(list, 0, nth);
-  return n.empty() ? n : "program " + n;
+  return n.empty() || n.rfind("ours: ", 0) == 0 ? n : "program " + n;
 }
 std::string indirect_name(const std::string& list, uint32_t nth) { return name_of(list, 1, nth); }
 std::string mesh_name(const std::string& list, uint32_t nth) { return name_of(list, 2, nth); }
@@ -1186,6 +1217,7 @@ void split_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const HostSpli
       list->SetPipelineState(part.Get());
       const uint32_t consts[4] = {static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), r, 0};
       list->SetComputeRoot32BitConstants(3, 4, consts, 0);
+      if (r > 0 || std::addressof(part) != sp.parts.data()) note_helper_dispatch(list, "split part %u, round %u", static_cast<unsigned>(std::addressof(part) - sp.parts.data()), r);
       list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
       list->ResourceBarrier(1, &uav);
     }
@@ -1473,9 +1505,11 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
   list->SetComputeRootSignature(pass->root.Get());
   list->SetComputeRoot32BitConstants(0, 6, constants, 0);
   list->SetPipelineState(pass->mean.Get());
+  note_helper_dispatch(list, "ambient stand-in: mean");
   list->Dispatch(1, 1, 1);
   list->ResourceBarrier(1, &uav);
   list->SetPipelineState(pass->raise.Get());
+  note_helper_dispatch(list, "ambient stand-in: raise %llux%u", static_cast<unsigned long long>(hd.Width), hd.Height);
   list->Dispatch(static_cast<UINT>((hd.Width + 7) / 8), (hd.Height + 7) / 8, 1);
   list->ResourceBarrier(1, &uav);
   h.compute_bound = false, h.native_compute_root = nullptr;  // the next program binds its own root signature again
@@ -1610,6 +1644,7 @@ void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const 
   list->SetComputeRootSignature(pass->root.Get());
   list->SetComputeRoot32BitConstants(0, 4, constants, 0);
   list->SetPipelineState(pass->pso.Get());
+  note_helper_dispatch(list, "grading stand-in %llux%ux%u", static_cast<unsigned long long>(hd.Width), hd.Height, hd.DepthOrArraySize);
   list->Dispatch((static_cast<UINT>(hd.Width) + 3) / 4, (hd.Height + 3) / 4, (hd.DepthOrArraySize + 3) / 4);
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -2119,6 +2154,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
       sliced[18] = shader::kSlices;
       sliced[19] = k;
       list->SetComputeRoot32BitConstants(0, kUserDataConstants, sliced, 0);
+      if (k > 0) note_helper_dispatch(list, "slice %u of the program before", k);
       list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
     }
   } else {
@@ -2214,6 +2250,7 @@ void clear_uav(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   const uint32_t constants[4] = {static_cast<uint32_t>(base), static_cast<uint32_t>(base >> 32), count, values[0]};
   list->SetPipelineState(pso);
   list->SetComputeRoot32BitConstants(0, 4, constants, 0);
+  note_helper_dispatch(list, "UAV clear of 0x%llx, %u dwords", static_cast<unsigned long long>(base), count);
   list->Dispatch(std::min<uint32_t>((count + 63) / 64, 4096), 1, 1);
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -2888,6 +2925,8 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
                              per, kind, widest, 0};
   list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy);
+  note_helper_dispatch(list, "argument copy from 0x%llx, %u dwords, count at 0x%llx, max %u", static_cast<unsigned long long>(source), dwords,
+                       static_cast<unsigned long long>(count_source), max);
   list->Dispatch(std::max<UINT>(1, (dwords / per + 63) / 64), 1, 1);
   list->ResourceBarrier(1, &uav);
   return true;
@@ -3020,6 +3059,12 @@ bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRE
                              groups, 0, 0, 0};
   list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy);
+  if (fill) {
+    note_helper_dispatch(list, "fill of 0x%llx, %llu bytes", static_cast<unsigned long long>(to), static_cast<unsigned long long>(bytes));
+  } else {
+    note_helper_dispatch(list, "memory copy to 0x%llx from 0x%llx, %llu bytes", static_cast<unsigned long long>(to),
+                         static_cast<unsigned long long>(from), static_cast<unsigned long long>(bytes));
+  }
   list->Dispatch(groups, 1, 1);
   list->ResourceBarrier(1, &uav);  // before the work after it
   notify_title_write(to, bytes, true);  // textures over it: checked again once it has run
@@ -3252,6 +3297,7 @@ bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRES
                              static_cast<uint32_t>(t.slice_pitch), t.width, t.rows, t.depth, t.element_bytes, t.x, t.y, view, kind};
   list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy_texels_pipeline());
+  note_helper_dispatch(list, "texel copy to 0x%llx, %ux%ux%u", static_cast<unsigned long long>(t.to), t.width, t.rows, t.depth);
   list->Dispatch((t.width + 7) / 8, (t.rows + 7) / 8, t.depth);
   list->ResourceBarrier(1, &uav);
   notify_title_write(t.notify_at, t.notify_bytes, true);  // the texture is uploaded again once this has run
