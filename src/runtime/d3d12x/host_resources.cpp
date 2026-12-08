@@ -200,6 +200,26 @@ struct Host {
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> textures;  // by console resource
   // Those of them that are depth textures (host_depth_covering walks these, not every texture).
   std::unordered_set<const void*> depths;
+  // Their title addresses, both ways (host_texture_at looks up an address: run 26 walked every
+  // texture for each view the title made while it loaded).
+  std::unordered_map<const void*, uint64_t> address_of;
+  std::multimap<uint64_t, const void*> at_address;
+  void index(const void* console, uint64_t address) {
+    unindex(console);
+    address_of[console] = address;
+    at_address.emplace(address, console);
+  }
+  void unindex(const void* console) {
+    const auto a = address_of.find(console);
+    if (a == address_of.end()) return;
+    for (auto [it, end] = at_address.equal_range(a->second); it != end; ++it) {
+      if (it->second == console) {
+        at_address.erase(it);
+        break;
+      }
+    }
+    address_of.erase(a);
+  }
   // Colour twins of depth textures (host_depth_twin), by console resource.
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> twins;
   std::map<std::pair<ID3D12Resource*, uint32_t>, D3D12_CPU_DESCRIPTOR_HANDLE> rtvs, dsvs;
@@ -226,6 +246,8 @@ void forget_host_targets() {
   std::lock_guard g(h.lock);
   h.textures.clear();
   h.depths.clear();
+  h.address_of.clear();
+  h.at_address.clear();
   h.twins.clear();
   h.rtvs.clear();
   h.dsvs.clear();
@@ -301,6 +323,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   }
   h.textures[console_resource] = t;  // a failure is remembered too: not tried every frame
   if (depth) h.depths.insert(console_resource);
+  h.index(console_resource, address);
   {
     // (diagnosis) Another console resource with a host texture of its own at the same memory:
     // the title aliases them (placed resources), and here they are two textures.
@@ -551,12 +574,13 @@ bool host_texture_castable(ID3D12Resource* texture, uint32_t format) {
 ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc) {
   Host& h = host();
   std::lock_guard g(h.lock);
-  for (const auto& [console, texture] : h.textures) {
+  for (auto [it, end] = h.at_address.equal_range(address); it != end; ++it) {
+    const auto t = h.textures.find(it->second);
     uint64_t at = 0;
     D3D12_RESOURCE_DESC d{};
-    if (texture && resource_memory(console, &d, &at) && at == address) {
+    if (t != h.textures.end() && t->second && resource_memory(it->second, &d, &at) && at == address) {
       if (desc) *desc = d;
-      return texture.Get();
+      return t->second.Get();
     }
   }
   return nullptr;
@@ -589,6 +613,7 @@ void forget_host_texture(const void* console_resource) {
   gone = std::move(it->second);
   h.textures.erase(it);
   h.depths.erase(console_resource);
+  h.unindex(console_resource);
   if (auto tw = h.twins.find(console_resource); tw != h.twins.end()) {
     twin = std::move(tw->second);
     h.twins.erase(tw);

@@ -180,12 +180,15 @@ bool levels_on_demand();
 
 void forget_bindings();  // a reattach (Bindings::forget)
 
-// The images the table binds, in the order they were made (the table is built in that order),
-// with an index by T#: the scans of the title's heaps look up every T# a changed slot holds, and
-// walking every image for each (four walks a new T#) held the bindings' and the native heaps' locks
-// for minutes while the title loads (run 25: 128 s of its 142 s of scans; the title's threads
-// making views waited on those locks). The index is made again at the first lookup after a removal
-// (a removal walks the list anyway). Equal T#s: the first, as a walk finds.
+// The images the table binds, with an index by T#: the scans of the title's heaps look up every
+// T# a changed slot holds, and walking every image for each (four walks a new T#) held the
+// bindings' and the native heaps' locks for minutes while the title loads (run 25: 128 s of its
+// 142 s of scans; the title's threads making views waited on those locks). A removal moves the
+// last image into its place and mends the index there (run 26: making the index again after every
+// removal, as the first form did, took most of add_texture's time while the title loaded). The
+// order is not the table's business: build_bindings places images by their words. Equal T#s (not
+// made: add_texture looks first): the index names one; removing it makes the index again at the
+// next lookup.
 class ImageList {
  public:
   using Item = shader::ImageBinding;
@@ -193,7 +196,10 @@ class ImageList {
     if (!indexed_) {
       index_.clear();
       index_.reserve(items_.size());
-      for (size_t k = 0; k < items_.size(); ++k) index_.emplace(key_of(items_[k].words), static_cast<uint32_t>(k));
+      duplicates_ = 0;
+      for (size_t k = 0; k < items_.size(); ++k) {
+        if (!index_.emplace(key_of(items_[k].words), static_cast<uint32_t>(k)).second) ++duplicates_;
+      }
       indexed_ = true;
     }
     const auto it = index_.find(key_of(words));
@@ -201,21 +207,27 @@ class ImageList {
   }
   void push_back(const Item& item) {
     items_.push_back(item);
-    if (indexed_) index_.emplace(key_of(item.words), static_cast<uint32_t>(items_.size() - 1));
+    if (indexed_ && !index_.emplace(key_of(item.words), static_cast<uint32_t>(items_.size() - 1)).second) ++duplicates_;
   }
+  // Each image is asked once.
   template <class Pred>
   size_t erase_if(Pred pred) {
-    const size_t n = std::erase_if(items_, pred);
-    if (n) indexed_ = false;
+    size_t n = 0;
+    for (size_t k = 0; k < items_.size();) {
+      if (pred(static_cast<const Item&>(items_[k]))) {
+        remove_at(k);
+        ++n;
+      } else {
+        ++k;
+      }
+    }
     return n;
   }
-  void erase(const Item* item) {
-    items_.erase(items_.begin() + (item - items_.data()));
-    indexed_ = false;
-  }
+  void erase(const Item* item) { remove_at(static_cast<size_t>(item - items_.data())); }
   void clear() {
     items_.clear();
     index_.clear();
+    duplicates_ = 0;
     indexed_ = true;
   }
   size_t size() const { return items_.size(); }
@@ -223,6 +235,24 @@ class ImageList {
   std::span<const Item> items() const { return items_; }
 
  private:
+  void remove_at(size_t k) {
+    if (indexed_) {
+      const auto it = index_.find(key_of(items_[k].words));
+      if (it != index_.end() && it->second == k) {
+        index_.erase(it);
+        if (duplicates_) indexed_ = false;  // another of these words may be left
+      }
+    }
+    const size_t last = items_.size() - 1;
+    if (k != last) {
+      items_[k] = items_[last];
+      if (indexed_) {
+        const auto moved = index_.find(key_of(items_[k].words));
+        if (moved != index_.end() && moved->second == last) moved->second = static_cast<uint32_t>(k);
+      }
+    }
+    items_.pop_back();
+  }
   using Key = std::array<uint32_t, 8>;
   struct KeyHash {
     size_t operator()(const Key& k) const noexcept {
@@ -238,6 +268,7 @@ class ImageList {
   }
   std::vector<Item> items_;
   std::unordered_map<Key, uint32_t, KeyHash> index_;
+  size_t duplicates_ = 0;
   bool indexed_ = true;
 };
 

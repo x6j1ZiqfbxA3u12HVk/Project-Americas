@@ -337,8 +337,23 @@ def game_state(logs, running):
     lines, _ = read_tail(path, 8 << 20)
     if not lines:
         return None
-    s = {"name": name, "frame": 0, "storage": 0, "compute": None, "graphics": None, "skips": {}, "crash": "", "made_lines": [0, 0]}
+    s = {"name": name, "frame": 0, "storage": 0, "compute": None, "graphics": None, "skips": {}, "crash": "", "made_lines": [0, 0],
+         "made": None, "now": ""}
     for l in lines:
+        # The pipeline maker's own count (every pipeline the game asked for, by kind: made of asked,
+        # from the library, compiled by the driver in this run, failed; then what it compiles now).
+        # The frame lines' "compute pipelines N made" and "lifted pipelines: graphics N made" count
+        # other things (run 26: 8 and 30 while the game had 682 compute and 142 graphics).
+        if l.startswith("pipelines being made: "):
+            made = {}
+            for kind, done, asked, lib, now_, failed in re.findall(
+                    r"(compute|graphics|mesh) pipelines (\d+) of (\d+) \((\d+) from the library, (\d+) compiled now, (\d+) failed\)", l):
+                made[kind] = tuple(int(x) for x in (done, asked, lib, now_, failed))
+            if made:
+                s["made"] = made
+                m = re.search(r"; now: (.*)$", l)
+                s["now"] = m.group(1).strip() if m else ""
+            continue
         m = re.match(r"frame (\d+): ", l)
         if m:
             s["frame"] = max(s["frame"], int(m.group(1)))
@@ -525,9 +540,25 @@ def picture(root, tables, background, logjob, width, plain):
             made_g, refused_g, missing = g["graphics"]
         else:
             made_g, refused_g, missing = g["made_lines"][0], g["made_lines"][1], None
-        out.append(f"   Pipelines compiled:        {GREEN}{number(made_g)}{RESET} graphics, {GREEN}{number(made_c)}{RESET} compute")
         red = lambda n: f"{RED if n else GREY}{number(n)}{RESET}"
-        out.append(f"   Refused by the driver:     {red(refused_g)} graphics, {red(refused_c)} compute")
+        if g["made"]:
+            parts, comp, fail = [], [], []
+            for kind in ("compute", "graphics", "mesh"):
+                if kind not in g["made"]:
+                    continue
+                done, asked, lib, now_, failed = g["made"][kind]
+                parts.append(f"{GREEN}{number(done)}{RESET} of {number(asked)} {kind}")
+                comp.append(f"{number(now_)} {kind}")
+                fail.append(f"{red(failed)} {kind}")
+            libs = sum(v[2] for v in g["made"].values())
+            out.append("   Pipelines made:            " + ", ".join(parts))
+            out.append("   Compiled by the driver:    " + ", ".join(comp) + f"   {GREY}(this run; {number(libs)} came from the library){RESET}")
+            if g["now"]:
+                out.append(f"   Compiling now:             {YELLOW}{g['now'][:110]}{RESET}")
+            out.append("   Refused by the driver:     " + ", ".join(fail))
+        else:
+            out.append(f"   Pipelines compiled:        {GREEN}{number(made_g)}{RESET} graphics, {GREEN}{number(made_c)}{RESET} compute")
+            out.append(f"   Refused by the driver:     {red(refused_g)} graphics, {red(refused_c)} compute")
         need = f"{red(missing)} shaders" if missing is not None else "—"
         out.append(f"   Missing a lifted shader:   {need}, {red(waiting_c)} compute pipelines waiting for one")
         sk = g["skips"]
