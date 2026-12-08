@@ -16,6 +16,9 @@ using rd::Field;
 constexpr uint32_t kExecLo = 126;
 }  // namespace
 constexpr uint32_t kSnop = 0xBF800000u;
+// The instruction after an s_getpc_b64: s_add_u32 (SOP2 op 0) adds its literal, s_sub_u32 (op 1,
+// a far branch backwards) takes it away.
+static int64_t pc_sign(uint32_t w) { return ((w >> 23) & 0x7Fu) == 1 ? -1 : 1; }
 static bool sopp_branch(uint32_t w, int64_t at, int64_t& target, bool& uncond) {
   if ((w >> 23) != 0x17F) return false;
   const uint32_t op = (w >> 16) & 0x7F;
@@ -127,7 +130,7 @@ bool relayout_once(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
         const size_t lit = starts[k + 1] + 1;
         const int64_t delta = (nq - static_cast<int64_t>(q)) * 4;
         const int64_t nlit = map(static_cast<int64_t>(starts[k + 1])) + 1;
-        out[static_cast<size_t>(nlit)] = static_cast<uint32_t>(static_cast<int64_t>(code[lit]) - delta);
+        out[static_cast<size_t>(nlit)] = static_cast<uint32_t>(static_cast<int64_t>(code[lit]) - pc_sign(code[starts[k + 1]]) * delta);
       }
     }
     {
@@ -232,10 +235,10 @@ bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
       if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < starts.size() && len[k + 1] == 2) {
         // s_getpc_b64 then s_add_u32 sN, sN, literal: the address the pair made, where it is now.
         const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
-        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+        const int64_t target = pc * 4 + pc_sign(code[starts[k + 1]]) * static_cast<int32_t>(code[starts[k + 1] + 1]);
         if (target % 4 != 0) return false;
         const int64_t nlit = map(static_cast<int64_t>(starts[k + 1])) + 1;
-        out[static_cast<size_t>(nlit)] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+        out[static_cast<size_t>(nlit)] = static_cast<uint32_t>(pc_sign(code[starts[k + 1]]) * (map(target / 4) * 4 - npc * 4));
       }
     }
     {
@@ -334,9 +337,9 @@ bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin,
         if (pass == 0 && (code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < starts.size() && len[k + 1] == 2) {
           // s_getpc_b64 then s_add_u32 sN, sN, literal: the address the pair made, where it is now.
           const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
-          const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+          const int64_t target = pc * 4 + pc_sign(code[starts[k + 1]]) * static_cast<int32_t>(code[starts[k + 1] + 1]);
           if (target % 4 != 0) return false;
-          out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+          out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(pc_sign(code[starts[k + 1]]) * (map(target / 4) * 4 - npc * 4));
         }
       }
     }
@@ -447,9 +450,9 @@ bool relayout_tail_body(std::vector<uint32_t>& code, std::vector<int64_t>& origi
       }
       if (is_getpc(q) && k + 1 < starts.size() && len[k + 1] == 2) {
         const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
-        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+        const int64_t target = pc * 4 + pc_sign(code[starts[k + 1]]) * static_cast<int32_t>(code[starts[k + 1] + 1]);
         if (target % 4 != 0) return false;
-        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(pc_sign(code[starts[k + 1]]) * (map(target / 4) * 4 - npc * 4));
       }
     }
     origin = std::move(o);
@@ -596,9 +599,9 @@ bool relayout_cross(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
       }
       if (is_getpc(q) && k + 1 < starts.size() && len[k + 1] == 2) {
         const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
-        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+        const int64_t target = pc * 4 + pc_sign(code[starts[k + 1]]) * static_cast<int32_t>(code[starts[k + 1] + 1]);
         if (target % 4 != 0 || map(target / 4) < 0) return false;
-        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(pc_sign(code[starts[k + 1]]) * (map(target / 4) * 4 - npc * 4));
       }
     }
     code = std::move(out);
@@ -973,7 +976,7 @@ bool relayout_rpo(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
   for (const auto& [i, nq] : pcs) {
     if (i + 1 >= n || len[i + 1] != 2) continue;
     const int64_t pc = static_cast<int64_t>(starts[i]) + 1;
-    const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[i + 1] + 1]);
+    const int64_t target = pc * 4 + pc_sign(code[starts[i + 1]]) * static_cast<int32_t>(code[starts[i + 1] + 1]);
     if (target < static_cast<int64_t>(code_end) * 4) return false;  // (code addressed as data: not moved)
     out[nq + 2] = static_cast<uint32_t>(target + shift * 4 - static_cast<int64_t>(nq + 1) * 4);
   }
@@ -1061,9 +1064,9 @@ bool relayout_wwm_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin
       }
       if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < starts.size() && len[k + 1] == 2) {
         const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
-        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+        const int64_t target = pc * 4 + pc_sign(code[starts[k + 1]]) * static_cast<int32_t>(code[starts[k + 1] + 1]);
         if (target % 4 != 0) return false;
-        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(pc_sign(code[starts[k + 1]]) * (map(target / 4) * 4 - npc * 4));
       }
     }
     for (size_t q = 0; q < code.size(); ++q) {
@@ -1214,9 +1217,9 @@ bool relayout_latch_above(std::vector<uint32_t>& code, std::vector<int64_t>& ori
       }
       if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && kk + 1 < starts.size() && len[kk + 1] == 2) {
         const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
-        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[kk + 1] + 1]);
+        const int64_t target = pc * 4 + pc_sign(code[starts[kk + 1]]) * static_cast<int32_t>(code[starts[kk + 1] + 1]);
         if (target % 4 != 0) return false;
-        out[static_cast<size_t>(map(static_cast<int64_t>(starts[kk + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+        out[static_cast<size_t>(map(static_cast<int64_t>(starts[kk + 1]))) + 1] = static_cast<uint32_t>(pc_sign(code[starts[kk + 1]]) * (map(target / 4) * 4 - npc * 4));
       }
     }
     for (size_t q = 0; q < code.size(); ++q) {
@@ -1323,9 +1326,9 @@ bool rebuild(std::vector<uint32_t>& code, std::vector<int64_t>& origin, const st
     if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < st.at.size() && st.len[k + 1] == 2) {
       // s_getpc_b64 then s_add_u32 sN, sN, literal: the address the pair made, where it is now.
       const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
-      const int64_t target = pc * 4 + static_cast<int32_t>(code[st.at[k + 1] + 1]);
+      const int64_t target = pc * 4 + pc_sign(code[st.at[k + 1]]) * static_cast<int32_t>(code[st.at[k + 1] + 1]);
       if (target % 4 != 0 || map(target / 4) < 0 || pos[st.at[k + 1]] < 0) return false;
-      out[static_cast<size_t>(pos[st.at[k + 1]]) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+      out[static_cast<size_t>(pos[st.at[k + 1]]) + 1] = static_cast<uint32_t>(pc_sign(code[st.at[k + 1]]) * (map(target / 4) * 4 - npc * 4));
     }
   }
   code = std::move(out);
@@ -1347,7 +1350,7 @@ bool no_fall(const std::vector<uint32_t>& code, const Starts& st, int64_t k) {
 // the loop's end, X laid out above the header, leaving by `s_branch` back into the back-edge tail
 // above it): X = [T, U] is entered only by one `P: s_branch T` after it, nothing falls into it, U
 // its first unconditional branch (no s_endpgm before). X goes in place of P, as DXC's program
-// had it.
+// had it. The same where X is after P (forward).
 bool relayout_body_above(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
   const Starts st(code);
   std::vector<std::pair<size_t, int64_t>> branches;
@@ -1360,7 +1363,8 @@ bool relayout_body_above(std::vector<uint32_t>& code, std::vector<int64_t>& orig
     int64_t t0;
     bool u0;
     sopp_branch(code[P], static_cast<int64_t>(P), t0, u0);
-    if (!u0 || T >= static_cast<int64_t>(P)) continue;
+    if (!u0 || T == static_cast<int64_t>(P) + 1) continue;
+    const bool fwd = T > static_cast<int64_t>(P);
     const int64_t kt = st.index(T);
     if (kt <= 0 || !no_fall(code, st, kt)) continue;
     size_t ku = 0;
@@ -1376,12 +1380,20 @@ bool relayout_body_above(std::vector<uint32_t>& code, std::vector<int64_t>& orig
     }
     if (!ok || !ku) continue;
     const size_t U = st.at[ku];
-    if (U >= P) continue;
+    if (!fwd && U >= P) continue;
     for (const auto& [q, t] : branches) {
       const bool from_in = static_cast<int64_t>(q) >= T && q <= U, to_in = t >= T && t <= static_cast<int64_t>(U);
       if (!from_in && to_in && q != P) ok = false;
     }
     if (!ok) continue;
+    // Forward (31e6c3ec: a loop's then side laid out past the latch, jumping back to the else's
+    // flip): [0, P) | X | (P, T) | (U, end).
+    if (fwd) {
+      return rebuild(code, origin,
+                     {{0, static_cast<int64_t>(P)}, {T, static_cast<int64_t>(U) + 1}, {static_cast<int64_t>(P) + 1, T},
+                      {static_cast<int64_t>(U) + 1, static_cast<int64_t>(code.size())}},
+                     {{static_cast<int64_t>(P), T}});
+    }
     // [0, T) | (U, P) | X | (P, end); a branch to P goes to T.
     if (!rebuild(code, origin,
                  {{0, T}, {static_cast<int64_t>(U) + 1, static_cast<int64_t>(P)}, {T, static_cast<int64_t>(U) + 1},
@@ -1393,8 +1405,8 @@ bool relayout_body_above(std::vector<uint32_t>& code, std::vector<int64_t>& orig
   }
   return false;
 }
-// A block the back end placed after the program's end (as relayout_tail's) that is entered by
-// several branches from the body, at any of its places, and holds its own branches (a loop):
+// A block the back end placed out of line (after the program's end, as relayout_tail's, or among
+// other such blocks) that is entered by several branches from the body, at any of its places, and holds its own branches (a loop):
 // Y = [T, U], U an unconditional branch, every branch out of Y to the body, after every way in
 // (3c0cd32b: a then side's uniform `if` whose loop goes on to the else's flip; 6f126182: two
 // exits, at a join's EXEC restore and right past it). Y goes in front of M, the first of its
@@ -1411,11 +1423,11 @@ bool relayout_tail_multi(std::vector<uint32_t>& code, std::vector<int64_t>& orig
   for (size_t kt = 1; kt < st.at.size(); ++kt) {
     const int64_t T = static_cast<int64_t>(st.at[kt]);
     if (code[st.at[kt - 1]] != kEndpgm && !no_fall(code, st, static_cast<int64_t>(kt))) continue;
-    // An s_endpgm before T; a branch from before it into T.
-    bool entered = false, end_before = false;
-    for (size_t k = 0; k < kt; ++k) end_before = end_before || code[st.at[k]] == kEndpgm;
+    // A branch from before T into it (no s_endpgm needed before T: 1a703579's block sits among
+    // other out-of-line code).
+    bool entered = false;
     for (const auto& [q, t] : branches) entered = entered || (t == T && static_cast<int64_t>(q) < T);
-    if (!entered || !end_before) continue;
+    if (!entered) continue;
     // U: the first unconditional branch past every forward branch from [T, U] that stays after T
     // (none to the program's end; no code-table address).
     int64_t far = T;
@@ -1520,8 +1532,89 @@ bool relayout_unshare_forward(std::vector<uint32_t>& code, std::vector<int64_t>&
   }
   return false;
 }
+// A shared tail reached backwards (255ca6d7: `v_cmpx a` falls into T, and further on `v_cmpx b;
+// s_branch T`; [T, U) is straight code under that EXEC, ending in an s_branch out or at the next
+// branch target). No loop: the back end merged two paths' tails. The backward branch P takes its
+// own copy of [T, U) and a branch to where it ends, so each path runs it under its own EXEC.
+static bool writes_exec_before(const std::vector<uint32_t>& code, const Starts& st, int64_t k) {
+  for (--k; k >= 0; --k) {
+    rd::Instruction y;
+    if (rd::decode(code, st.at[static_cast<size_t>(k)], y) != rd::DecodeStatus::Ok || !y.info) return false;
+    const std::string_view n = y.info->name;
+    if (n == "s_nop" || n.starts_with("s_waitcnt")) continue;
+    return n.starts_with("v_cmpx") || (y.has_field(Field::SDST) && y.field(Field::SDST) == kExecLo && n.starts_with("s_"));
+  }
+  return false;
+}
+bool relayout_unshare_backward(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  const Starts st(code);
+  constexpr uint32_t kEndpgm = 0xBF810000u;
+  std::set<int64_t> targets;
+  for (size_t k = 0; k < st.at.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (st.branch(code, k, t, u)) targets.insert(t);
+  }
+  for (size_t kp = 0; kp < st.at.size(); ++kp) {
+    const size_t P = st.at[kp];
+    int64_t T;
+    bool u0;
+    if (!st.branch(code, kp, T, u0) || !u0 || T >= static_cast<int64_t>(P)) continue;
+    const int64_t kt = st.index(T);
+    if (kt <= 0 || no_fall(code, st, kt) || !writes_exec_before(code, st, kt) || !writes_exec_before(code, st, static_cast<int64_t>(kp))) continue;
+    int64_t end = -1, dest = -1;
+    for (size_t k = static_cast<size_t>(kt); k < st.at.size(); ++k) {
+      const int64_t q = static_cast<int64_t>(st.at[k]);
+      if (q != T && targets.count(q)) {
+        end = dest = q;
+        break;
+      }
+      int64_t t;
+      bool u;
+      if (code[st.at[k]] == kEndpgm || (code[st.at[k]] & 0xFF80FFFFu) == 0xBE801F00u) break;
+      if (st.branch(code, k, t, u)) {
+        if (u) end = q, dest = t;
+        break;
+      }
+    }
+    if (end < 0 || end > static_cast<int64_t>(P) || dest == T) continue;
+#pragma warning(suppress : 4996)
+    if (std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) std::fprintf(stderr, "unshare backward P %zu T %lld end %lld to %lld\n", P, static_cast<long long>(T), static_cast<long long>(end), static_cast<long long>(dest));
+    return rebuild(code, origin,
+                   {{0, static_cast<int64_t>(P)},
+                    {T, end, -1, 0, true, static_cast<int64_t>(P)},
+                    {-1, -1, dest, static_cast<int64_t>(P)},
+                    {static_cast<int64_t>(P) + 1, static_cast<int64_t>(code.size())}});
+  }
+  return false;
+}
+// A latch turned round (02eeb74f: `s_cbranch_scc0 A; s_branch B`, both back, A < B: the loop's
+// lanes all gone goes to the outer loop's header A, the loop goes on at its header B): the branch
+// to the nearer header B is the latch, so the pair becomes `s_cbranch_scc1 B; s_branch A` (the
+// same two ways, the conditional one now the loop's back edge, as the back end's usual form).
+bool relayout_latch_turn(std::vector<uint32_t>& code, std::vector<int64_t>&) {
+  const Starts st(code);
+#pragma warning(suppress : 4996)
+  if (std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) std::fprintf(stderr, "latch_turn: %zu starts of %zu dwords\n", st.at.size(), code.size());
+  for (size_t k = 0; k + 1 < st.at.size(); ++k) {
+    const size_t P = st.at[k];
+    int64_t a, b;
+    bool ua, ub;
+    if (!st.branch(code, k, a, ua) || ua || !st.branch(code, k + 1, b, ub) || !ub) continue;
+    const uint32_t op = (code[P] >> 16) & 0x7F;
+    if (op != 4 && op != 5) continue;  // s_cbranch_scc0 / scc1
+    if (!(a < b && b < static_cast<int64_t>(P))) continue;
+    const size_t Q = st.at[k + 1];
+    const int64_t db = b - (static_cast<int64_t>(P) + 1), da = a - (static_cast<int64_t>(Q) + 1);
+    if (db < INT16_MIN || da < INT16_MIN) continue;
+    code[P] = 0xBF800000u | ((op == 4 ? 5u : 4u) << 16) | (static_cast<uint32_t>(db) & 0xFFFFu);
+    code[Q] = 0xBF820000u | (static_cast<uint32_t>(da) & 0xFFFFu);
+    return true;
+  }
+  return false;
+}
 bool relayout_extra(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
-  const int which = relayout_body_above(code, origin) ? 1 : relayout_tail_multi(code, origin) ? 2 : relayout_unshare_forward(code, origin) ? 3 : 0;
+  const int which = relayout_body_above(code, origin) ? 1 : relayout_tail_multi(code, origin) ? 2 : relayout_unshare_forward(code, origin) ? 3 : relayout_latch_turn(code, origin) ? 4 : relayout_unshare_backward(code, origin) ? 5 : 0;
 #pragma warning(suppress : 4996)
   if (which && std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) std::fprintf(stderr, "extra step %d, %zu dwords\n", which, code.size());
   return which != 0;

@@ -349,8 +349,10 @@ struct Lifter {
     }
     // A lane mask read as data (a ballot's words scanned, a bit of it tested by lane): the
     // running lanes' bits, WaveActiveBallot (.x the low half, .y the high).
-    if ((x.kind == SKind::Mask && x.v != kNone) || (x.kind == SKind::MaskHi && r > 0 && s[r - 1].kind == SKind::Mask && s[r - 1].v != kNone)) {
-      const Value bit = x.kind == SKind::Mask ? x.v : s[r - 1].v;
+    // (A high half whose low half was written since: the bit it keeps, set_mask; 0324b93f.)
+    if ((x.kind == SKind::Mask && x.v != kNone) || (x.kind == SKind::MaskHi && r > 0 && s[r - 1].kind == SKind::Mask && s[r - 1].v != kNone) ||
+        (x.kind == SKind::MaskHi && x.a != 0)) {
+      const Value bit = x.kind == SKind::Mask ? x.v : x.a != 0 ? x.a - 1 : s[r - 1].v;
       const dxil::Type i = m.i32();
       const Value b = m.dx_call(116, "waveActiveBallot", kNone, m.named_struct("dx.types.fouri32", {i, i, i, i}), {m.i1()}, dxil::Attr::None, {bit});
       out = mark(m.extract(b, x.kind == SKind::Mask ? 0 : 1), true);
@@ -1801,7 +1803,9 @@ struct Lifter {
   bool learned = false;  // this latch found a wrong guess
   void learn(size_t at, uint32_t slot, char h) {
     // A guess only grows: kept -> phis of its halves -> a phi -> one that differs -> not held.
-    const auto rank = [](char c) { return c == 'h' ? 1 : c == 'p' ? 2 : c == 'd' ? 3 : c == 'u' ? 4 : 0; };
+    const auto rank = [](char c) { return c == 'h' ? 1 : c == 'p' ? 2 : c == 'w' ? 3 : c == 'd' ? 4 : c == 'u' ? 5 : 0; };
+#pragma warning(suppress : 4996)
+    if (std::getenv("AMERICAS_LIFT_EXTRA_TRACE")) std::fprintf(stderr, "learn at %zu slot %u: %c (had %c)\n", at, slot, h, hint(at, slot) ? hint(at, slot) : '-');
     if (hints && rank(h) > rank(hint(at, slot))) {
       (*hints)[{at, slot}] = h;
       retry = true;
@@ -1910,7 +1914,31 @@ struct Lifter {
       const char h = hint(at, slot);
       if (same && !h) continue;
       if (h == 'u') out.s[r] = {SKind::Unknown};
-      else if (values) out.s[r] = {SKind::Value, make(slot, m.i32(), [&](const State& st) { return st.s[r].v; })};
+      else if (h == 'w') {
+        // Each way in's register as data (a mask: its ballot word, made at that way's end).
+        const uint32_t var = m.variable(m.i32());
+        const dxil::Block here = m.current();
+        for (const Edge& e : in) {
+          Value x = kNone;
+          const S& y = e.st.s[r];
+          if (y.kind == SKind::Value) x = y.v;
+          else if (y.kind == SKind::Mask || y.kind == SKind::MaskHi) {
+            const Value bit = y.kind == SKind::Mask ? y.v : y.a != 0 ? y.a - 1 : (r > 0 && e.st.s[r - 1].kind == SKind::Mask ? e.st.s[r - 1].v : kNone);
+            if (bit != kNone) {
+              const uint32_t t = m.open_end(e.from);
+              m.at(e.from);
+              const dxil::Type i = m.i32();
+              const Value b = m.dx_call(116, "waveActiveBallot", kNone, m.named_struct("dx.types.fouri32", {i, i, i, i}), {m.i1()}, dxil::Attr::None, {bit});
+              x = mark(m.extract(b, y.kind == SKind::Mask ? 0 : 1), true);
+              m.close_end(e.from, t);
+              m.at(here);
+            }
+          }
+          m.write_before_end(e.from, var, x == kNone ? m.undef(m.i32()) : x);
+        }
+        lp.vars.push_back({slot, var, m.i32(), true});
+        out.s[r] = {SKind::Value, mark(m.read(var), true)};
+      } else if (values) out.s[r] = {SKind::Value, make(slot, m.i32(), [&](const State& st) { return st.s[r].v; })};
       else if (masks) out.s[r] = {SKind::Mask, make(slot, m.i1(), [&](const State& st) { return st.s[r].v; })};
       else if (!same) out.s[r] = {SKind::Unknown};
     }
@@ -2031,7 +2059,12 @@ struct Lifter {
       uint32_t c0 = 1;
       bool kx = true;
       if (h.kind == SKind::Value && x.kind == SKind::Mask && constant(h.v, c0) && known(x.v, kx) && (c0 == 0 ? !kx : c0 == 0xFFFFFFFFu && kx)) continue;
-      learn(target, 256 + r, (h.kind == SKind::Value || h.kind == SKind::Mask) && x.kind == h.kind ? 'p' : 'u');
+      // A lane mask on the way in, data on the way back (a ballot's words scanned one by one,
+      // 0324b93f: the header's register is a word, the way in's mask read as data there): 'w'.
+      // (Where the register was already found to differ between lanes: not held, as before.)
+      const char had = hint(target, 256 + r);
+      const bool word = (h.kind == SKind::Mask || h.kind == SKind::MaskHi) && x.kind == SKind::Value && had != 'd' && had != 'w';
+      learn(target, 256 + r, word ? 'w' : (h.kind == SKind::Value || h.kind == SKind::Mask) && x.kind == h.kind ? 'p' : 'u');
     }
     if (!is_var.count(400) && hd.scc != kNone && scc != hd.scc) learn(target, 400, scc == kNone ? 'u' : 'p');
     for (const auto& [key, h] : hd.spills) {
@@ -7691,6 +7724,7 @@ struct Lifter {
         const State leaving = capture();
         restore(keep);
         assume_all(c, true);
+        if (on_scc) loop_lanes_kept(tail->first, tail->second, next, scc_any);
         if (on_exec && tail == tails.end()) return loop_back(target, c, next, &leaving);
         const dxil::Block here_block = m.current();
         targets[next].in.push_back({here_block, leaving});
@@ -8575,6 +8609,33 @@ struct Lifter {
     }
     return false;
   }
+  // The divergent loop's back edge `s_and exec, sA, sN` (5c6210ac): where the thread's bit of sN
+  // is set, its bit of sA is too, when every write of sN in the loop is `s_andn2 sN, sN, exec`
+  // (only running lanes leave; a lane in sN with sA clear would sit out with its bit never
+  // cleared, the wave looping for ever). sA is then true on the back edge, also where the lifter
+  // lost it (sA saved under an `if (sN)` that a break mid-loop opened, joined at the latch).
+  void loop_lanes_kept(size_t tail_from, size_t header, size_t latch_next, uint32_t lanes) {
+    uint32_t other = 0xFFFFFFFFu;
+    for (size_t i = tail_from; i < code.size();) {
+      rd::Instruction x;
+      if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return;
+      i += x.dwords;
+      if (std::string_view(x.info->name) == "s_nop") continue;
+      other = x.field(Field::SSRC0) == lanes ? x.field(Field::SSRC1) : x.field(Field::SSRC0);
+      break;
+    }
+    if (other >= 128 || s[other].kind != SKind::Mask) return;
+    if (bool k; known(s[other].v, k) && k) return;
+    const std::string_view andn2 = wave64 ? "s_andn2_b64" : "s_andn2_b32";
+    for (size_t i = header; i < latch_next;) {
+      rd::Instruction x;
+      if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) return;
+      i += x.dwords;
+      if (!x.has_field(Field::SDST) || x.field(Field::SDST) != lanes) continue;
+      if (std::string_view(x.info->name) != andn2 || x.field(Field::SSRC0) != lanes || x.field(Field::SSRC1) != kExecLo) return;
+    }
+    set_mask(other, m.boolean(true));
+  }
   // A back-edge tail whose first instruction (s_nop before it) writes EXEC back from a saved mask.
   bool tail_gives_exec_back(size_t from) const {
     for (size_t i = from; i < code.size();) {
@@ -8676,6 +8737,7 @@ struct Lifter {
       if (size_t ft, fe; nm.starts_with("s_cbranch_")) {
         std::string opposite;
         if (over_far(x, i, ft, fe, opposite)) {
+          if (ft <= i) loop_headers.insert(ft);
           into[ft].push_back(i);
           branch_targets.insert(ft);
           for (size_t q = i + x.dwords; q < fe;) {
@@ -9002,7 +9064,8 @@ struct Lifter {
       }
       if (name == "s_swappc_b64" && fetch_call(x)) continue;
       // Far branches forward (far_jump): an s_branch there; a conditional branch right over one,
-      // the opposite branch to its target (35af8e6d: an `if` 120,000 dwords long).
+      // the opposite branch to its target (35af8e6d: an `if` 120,000 dwords long; backward, a
+      // conditional latch: 8ae931bd).
       if (size_t ft, fe; name == "s_getpc_b64" && far_jump(here, ft, fe)) {
         // (Back: a loop's latch, as an s_branch's.)
         if (ft <= here) {
@@ -9023,7 +9086,6 @@ struct Lifter {
       if (size_t ft, fe; (x.info->flags & rd::kBranch)) {
         std::string opposite;
         if (over_far(x, here, ft, fe, opposite)) {
-          if (ft <= here) return fail("dword " + std::to_string(here) + ": a far branch back");
           if (!branch(x, opposite, fe, ft)) return fail("dword " + std::to_string(here) + ": " + error);
           i = fe;
           continue;
@@ -9470,6 +9532,9 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
   bool extra_tried = learned && learned->extra;
   bool extra_in_use = extra_tried;
   const auto make_extra = [&] {
+    // (Turned latches first, before the other steps move their headers' code: 02eeb74f.)
+    for (size_t n = 0; n < extra_code.size() && relayout_latch_turn(extra_code, extra_origin); ++n) {
+    }
     relayout(extra_code, extra_origin, true);
     bool moved = false;
     for (size_t n = 0; n < extra_code.size() && relayout_extra(extra_code, extra_origin); ++n) moved = true;

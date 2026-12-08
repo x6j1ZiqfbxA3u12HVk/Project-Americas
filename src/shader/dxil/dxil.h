@@ -220,6 +220,10 @@ class Module {
   void br(Block to);
   // Block `b`'s terminator goes to `to` where it went to `from` (one edge).
   void retarget(Block b, Block from, Block to);
+  // Instructions added to ended block `b` before its terminator: open_end takes the terminator off
+  // (the block takes instructions again, at(b)), close_end puts it back.
+  uint32_t open_end(Block b);
+  void close_end(Block b, uint32_t terminator);
   void cond_br(Value c, Block then_block, Block else_block);
   void switch_(Value v, Block default_block, const std::vector<std::pair<uint32_t, Block>>& cases);
   void ret();

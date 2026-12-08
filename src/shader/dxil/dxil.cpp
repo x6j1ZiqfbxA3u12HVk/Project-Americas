@@ -412,6 +412,15 @@ void Module::terminate(Op op, std::vector<uint32_t> ops, const std::vector<Block
 
 void Module::br(Block to) { terminate(Op::Br, {to}, {to}); }
 
+uint32_t Module::open_end(Block b) {
+  need(b < blocks_.size() && terminated(b), "an end opened of a block not ended");
+  const uint32_t t = blocks_[b].insts.back();
+  blocks_[b].insts.pop_back();
+  return t;
+}
+
+void Module::close_end(Block b, uint32_t terminator) { blocks_[b].insts.push_back(terminator); }
+
 void Module::retarget(Block b, Block from, Block to) {
   need(b < blocks_.size() && !blocks_[b].insts.empty() && to < blocks_.size(), "a retarget of a block not ended");
   Inst& t = insts_[blocks_[b].insts.back()];

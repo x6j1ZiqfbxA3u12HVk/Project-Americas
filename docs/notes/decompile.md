@@ -1404,6 +1404,36 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
   with the readfirstlanes (50eb030f, e64e1a81).
 * **Far branches** (`s_getpc`, `s_add_u32`/`s_sub_u32` lit, `s_addc`/`s_subb`, `s_setpc`) in
   the walk: forward is an s_branch; backward is a loop latch; a conditional branch right over
-  one is the opposite branch to its target (35af8e6d, e5fbc632). 8ae931bd: still open.
+  one is the opposite branch to its target (35af8e6d, e5fbc632); over a backward one, a
+  conditional latch, its target a loop header in the pre-pass too (8ae931bd).
 * Debug: `AMERICAS_LIFT_RELAID=<f>` now writes each layout it tries (`<f>.1`, `.2`, ...) and
   the refusal of each; `AMERICAS_LIFT_EXTRA_TRACE=1` traces attempts and the extra steps.
+* **More last-resort layout rules (12-08, lift-rest, second batch)**:
+  - `relayout_body_above` also takes X *after* P: a loop's then side laid out past the latch,
+    entered only by `P: s_branch T`, its end jumping back to the else's flip (31e6c3ec).
+  - `relayout_tail_multi`: the tail no longer has to sit after the end. Every entry must be
+    before its first exit M, and it is placed before M (with an `s_branch` over it where the
+    code before M falls through).
+  - `relayout_latch_turn` (run before the loose layout): `s_cbranch_scc0/1 A; s_branch B`, both
+    backward, A < B. The branch to the nearer header B is the latch, so the pair becomes
+    `s_cbranch_scc(opposite) B; s_branch A` (02eeb74f).
+  - `relayout_unshare_backward`: `v_cmpx a` falls into T, and further down `v_cmpx b; s_branch T`.
+    [T, U) is straight code that ends in an `s_branch` out (or at the next branch target). This
+    is no loop: the back end merged two paths' tails. The backward branch takes its own copy of
+    [T, U) and a branch to where it ends, so each path runs it under its own EXEC
+    (255ca6d7, 26537c13).
+  - Relayouts move `s_getpc` + `s_sub_u32` literals too: a backward far branch's target is
+    pc − literal. Before this the literal was moved as if added, and 8ae931bd's far latch
+    landed in the middle of an instruction.
+* **Ballot words at a loop header (hint 'w')**: a register that holds a lane mask on the way
+  in (Mask/MaskHi) and a data value at the latch (its word, read as data). Each way in then
+  emits `WaveActiveBallot` of its mask at the end of its block (`open_end`/`close_end`), and the
+  register becomes a Value phi. The hint is learned only where it is not already 'd' or 'w'.
+  Ranking: h1 p2 w3 d4 u5. Reading a MaskHi as data uses bit = a − 1 (set_mask stores bit + 1).
+* **The divergent loop's back edge keeps its lanes (5c6210ac)**: in the form
+  `s_andn2 sN, sN, exec; s_cbranch_scc1` with tail `s_and exec, sA, sN`, sA is taken as true
+  on the back edge where every write of sN in the loop is `s_andn2 sN, sN, exec`. Only running
+  lanes leave. A lane in sN with sA clear would sit out with its bit never cleared, and the
+  wave would loop for ever. This covers a break mid-loop (`if (c1) { if (c2) { ...; leave } }`
+  then `s_and exec, sSaved, sN`), whose `if (sN)` region the lifter joins at the latch and
+  where the saved sA became a phi.
