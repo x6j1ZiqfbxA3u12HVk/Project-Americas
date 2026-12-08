@@ -94,11 +94,15 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   g_failures_file = failures_file;
   d3d12x::set_after_compiler_crash(&after_compiler_crash);
   progress.set_activity("starting");
-  if (mode == "lifted") {
+  if (mode == "lifted" || mode == "lifted-used") {
     // Lifted mode's programs are compiled already (am-shaders lift --install): only the driver's
-    // part, the compute pipelines the game will ask for (prebuild_lifted_compute).
-    progress.set_phase("lifted compute pipelines: every lifted compute program with the title's root signatures runs used");
-    failed = d3d12x::prebuild_lifted_compute(cache_w);
+    // part, the compute pipelines the game will ask for (prebuild_lifted_compute). lifted-used:
+    // only the programs game runs dispatched (used.txt), after a re-lift (user, 2026-12-08: not
+    // every lifted program with every root signature).
+    const bool used_only = mode == "lifted-used";
+    progress.set_phase(used_only ? "lifted compute pipelines: the compute programs game runs used, with the title's root signatures runs used"
+                                 : "lifted compute pipelines: every lifted compute program with the title's root signatures runs used");
+    failed = d3d12x::prebuild_lifted_compute(cache_w, std::string(), used_only);
     const size_t failures = progress.write_failures(failures_file);
     progress.set_phase("finished");
     progress.set_activity(failures ? "finished: " + std::to_string(failures) + " items failed (logs\\compile-failures.txt); this window can be closed"

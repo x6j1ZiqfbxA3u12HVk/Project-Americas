@@ -499,7 +499,7 @@ void note_compute_title_root(const void* title_root) {
   logf("gpu: a title root signature for lifted compute kept for prebuilds (%s, %zu parameters)", hash.c_str(), d->parameters.size());
 }
 
-int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only) {
+int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only, bool used_only) {
   if (!present::host_gpu()) {
     logf("prebuild: no host GPU");
     return 1;
@@ -519,7 +519,8 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
     logf("prebuild: lifted: no title root signatures recorded yet (a lifted game run keeps them in %s)", roots.string().c_str());
     return 0;
   }
-  // The programs: one, or those runs dispatched first, then every other lifted compute program.
+  // The programs: one, or those runs dispatched first, then every other lifted compute program
+  // (not with used_only).
   std::vector<std::string> list;
   std::error_code ec;
   if (!only.empty()) {
@@ -535,6 +536,7 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
     }
     std::vector<std::pair<uintmax_t, std::string>> rest;
     for (const auto& e : std::filesystem::directory_iterator(lifted, ec)) {
+      if (used_only) break;
       if (e.path().extension() != ".dxil") continue;
       std::string m = e.path().stem().string();
       if (seen.count(m) || container_program_kind(e.path()) != 5) continue;

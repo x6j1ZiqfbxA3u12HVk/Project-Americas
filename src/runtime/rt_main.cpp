@@ -111,10 +111,10 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
     } else if (a == L"--force-relocation") {
       options.force_relocation = true;
     } else if (a == L"--compile") {
-      // --compile [all | used | lifted]: an optional word after it.
+      // --compile [all | used | lifted | lifted-used]: an optional word after it.
       compile = "wanted";
       if (i + 1 < info->argc && (std::wstring(info->argv[i + 1]) == L"all" || std::wstring(info->argv[i + 1]) == L"used" ||
-                                 std::wstring(info->argv[i + 1]) == L"lifted")) {
+                                 std::wstring(info->argv[i + 1]) == L"lifted" || std::wstring(info->argv[i + 1]) == L"lifted-used")) {
         compile = narrow(info->argv[++i]);
       }
     } else if (a == L"--no-shader-service") {

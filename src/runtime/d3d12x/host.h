@@ -145,7 +145,7 @@ void note_compute_title_root(const void* title_root);
 // program whose own root signature does not fit a title one is not built with it. The programs
 // runs dispatched (used.txt) first, then the rest, smallest first. `only`: one marker (the
 // supervisor's suspect), else all. Returns how many failed.
-int prebuild_lifted_compute(const std::wstring& cache, const std::string& only = std::string());
+int prebuild_lifted_compute(const std::wstring& cache, const std::string& only = std::string(), bool used_only = false);
 // A program a draw or dispatch waited for: listed in rt<N>\wanted-first.txt, which the next
 // `am-shaders precompile` compiles before everything else.
 void note_wanted(const std::string& marker);
