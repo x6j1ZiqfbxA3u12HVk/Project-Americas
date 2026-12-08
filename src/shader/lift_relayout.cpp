@@ -256,7 +256,7 @@ bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
 // of P, as DXC's program had it on each path; the branches between J and P into [B, J] (the
 // second path's region ends) go to the copy. The copy's dwords keep their origin (the descriptor
 // loads listed by it).
-bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin, bool loose) {
   std::vector<size_t> starts;
   std::vector<uint32_t> len;
   for (size_t i = 0; i < code.size();) {
@@ -299,8 +299,11 @@ bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin)
     for (const auto& [q, t] : branches) {
       const bool from_in = static_cast<int64_t>(q) >= B && q <= J, to_in = t >= B && t <= static_cast<int64_t>(J);
       if (from_in && !to_in && t <= static_cast<int64_t>(P)) ok = false;
-      // (Branches between J and P into [B, J] go to the copy: the second path's other ways in.)
-      if (q != P && q > static_cast<size_t>(P) && t >= B && t <= static_cast<int64_t>(J)) ok = false;
+      // Strict (the first layout): nothing past J goes back to B. Loose (tried where the strict
+      // layout's lift fails): branches between J and P into [B, J] go to the copy (the second
+      // path's other ways in); none past P.
+      if (!loose && q != P && q > J && t == B) ok = false;
+      if (loose && q != P && q > static_cast<size_t>(P) && t >= B && t <= static_cast<int64_t>(J)) ok = false;
     }
     if (!ok) continue;
     const size_t blen = J + 1 - static_cast<size_t>(B);
@@ -982,4 +985,246 @@ bool relayout_rpo(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
   return true;
 }
 
+}  // namespace am::shader
+
+namespace am::shader {
+// A whole-wave section (`s_or_saveexec sS, -1` ... `s_mov exec, sS`: a wave reduction) that ends
+// in `s_branch T` into another section's tail (LLVM's tail merge of `c ? WaveActiveMax(x) :
+// WaveActiveMin(x)`: the last v_readlane and the s_mov exec shared): the tail [T, E), up to and
+// with that s_mov exec, copied in place of the branch, then `s_branch E`, so each section is whole.
+bool relayout_wwm_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  std::vector<size_t> starts;
+  std::vector<uint32_t> len;
+  std::vector<std::string_view> names;
+  for (size_t i = 0; i < code.size();) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+    starts.push_back(i);
+    len.push_back(x.dwords);
+    names.push_back(x.info->name);
+    i += x.dwords;
+  }
+  const auto exec_restore = [&](size_t k) {
+    if (names[k] != "s_mov_b64" && names[k] != "s_mov_b32") return false;
+    rd::Instruction x;
+    return rd::decode(code, starts[k], x) == rd::DecodeStatus::Ok && x.field(Field::SDST) == kExecLo;
+  };
+  for (size_t k0 = 0; k0 < starts.size(); ++k0) {
+    if (names[k0] != "s_or_saveexec_b64" && names[k0] != "s_or_saveexec_b32") continue;
+    rd::Instruction sx;
+    if (rd::decode(code, starts[k0], sx) != rd::DecodeStatus::Ok || sx.field(Field::SSRC0) != 193) continue;
+    // The section's instructions up to its end or a branch.
+    size_t kp = k0 + 1;
+    for (; kp < starts.size() && kp < k0 + 64; ++kp) {
+      int64_t t;
+      bool u;
+      if (exec_restore(kp) || (len[kp] == 1 && sopp_branch(code[starts[kp]], static_cast<int64_t>(starts[kp]), t, u))) break;
+    }
+    if (kp >= starts.size() || exec_restore(kp)) continue;
+    const size_t P = starts[kp];
+    int64_t T;
+    bool u;
+    sopp_branch(code[P], static_cast<int64_t>(P), T, u);
+    if (!u || T <= static_cast<int64_t>(P) || !std::binary_search(starts.begin(), starts.end(), static_cast<size_t>(T))) continue;
+    // [T, E): no branch, end or s_getpc_b64, ending with the s_mov exec.
+    size_t kt = static_cast<size_t>(std::lower_bound(starts.begin(), starts.end(), static_cast<size_t>(T)) - starts.begin());
+    size_t E = 0;
+    bool ok = true;
+    for (size_t k = kt; k < starts.size() && k < kt + 8 && ok && !E; ++k) {
+      int64_t t2;
+      bool u2;
+      if (code[starts[k]] == 0xBF810000u || (code[starts[k]] & 0xFF80FFFFu) == 0xBE801F00u ||
+          (len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t2, u2))) ok = false;
+      else if (exec_restore(k)) E = starts[k] + len[k];
+    }
+    if (!ok || !E) continue;
+    const int64_t blen = static_cast<int64_t>(E) - T;  // the copy; the s_branch stays after it
+    const auto map = [&](int64_t q) -> int64_t { return q < static_cast<int64_t>(P) ? q : q + blen; };
+    std::vector<uint32_t> out(code.begin(), code.begin() + static_cast<int64_t>(P));
+    out.insert(out.end(), code.begin() + T, code.begin() + static_cast<int64_t>(E));
+    out.insert(out.end(), code.begin() + static_cast<int64_t>(P), code.end());
+    std::vector<int64_t> o(out.size(), -1);
+    for (int64_t q = T; q < static_cast<int64_t>(E); ++q) o[static_cast<size_t>(static_cast<int64_t>(P) + (q - T))] = origin[static_cast<size_t>(q)];
+    for (size_t k = 0; k < starts.size(); ++k) {
+      const size_t q = starts[k];
+      const int64_t nq = map(static_cast<int64_t>(q));
+      for (uint32_t w = 0; w < len[k]; ++w) o[static_cast<size_t>(nq) + w] = origin[q + w];
+      int64_t t;
+      bool uu;
+      if (len[k] == 1 && sopp_branch(code[q], static_cast<int64_t>(q), t, uu)) {
+        // (The section's own branch: past the copy, to E.)
+        const int64_t to = q == P ? map(static_cast<int64_t>(E)) : (t == static_cast<int64_t>(P) ? static_cast<int64_t>(P) : map(t));
+        const int64_t d = to - (nq + 1);
+        if (d < INT16_MIN || d > INT16_MAX) return false;
+        out[static_cast<size_t>(nq)] = (code[q] & 0xFFFF0000u) | (static_cast<uint32_t>(d) & 0xFFFFu);
+      }
+      if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && k + 1 < starts.size() && len[k + 1] == 2) {
+        const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
+        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[k + 1] + 1]);
+        if (target % 4 != 0) return false;
+        out[static_cast<size_t>(map(static_cast<int64_t>(starts[k + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+      }
+    }
+    for (size_t q = 0; q < code.size(); ++q) {
+      if (o[static_cast<size_t>(map(static_cast<int64_t>(q)))] < 0) o[static_cast<size_t>(map(static_cast<int64_t>(q)))] = origin[q];
+    }
+    origin = std::move(o);
+    code = std::move(out);
+    return true;
+  }
+  return false;
+}
+}  // namespace am::shader
+
+namespace am::shader {
+// A far branch (the back end's long-branch expansion, past an s_cbranch's 16-bit reach:
+// `s_getpc_b64 sX`, `s_add_u32 sX, sX, lit`, `s_addc_u32 sX+1, sX+1, 0`, `s_setpc_b64 sX`) to an
+// s_endpgm: the program's end, so `s_endpgm` in its place (s_nop after it, the length kept).
+// drop_empty (not pixel programs, where the end with no thread left is a discard's): the ends
+// where EXEC is empty go, no thread runs past them.
+void far_endpgm(std::vector<uint32_t>& code, bool drop_empty) {
+  const auto has_scalar_stores = [&] {
+    for (size_t q = 0; q < code.size();) {
+      rd::Instruction x;
+      if (rd::decode(code, q, x) != rd::DecodeStatus::Ok || !x.info) break;
+      const std::string_view n = x.info->name;
+      if (n.starts_with("s_store") || n.starts_with("s_buffer_store") || n.starts_with("s_atomic") || n.starts_with("s_buffer_atomic")) return true;
+      q += x.dwords;
+    }
+    return false;
+  };
+  // `s_cbranch_execz E; s_branch L; E: s_endpgm; L:` (end where no thread is left): with EXEC
+  // empty no thread runs the rest, so the three go (as below).
+  int stores = -1;
+  for (size_t i = 0; i + 3 <= code.size(); ++i) {
+    if (code[i] != 0xBF880001u || (code[i + 1] >> 16) != 0xBF82 || code[i + 2] != 0xBF810000u) continue;
+    const uint32_t k = code[i + 1] & 0xFFFFu;  // (s_nop padding after the s_endpgm)
+    if (k < 1 || k > 8 || i + 2 + k > code.size()) continue;
+    bool pad = true;
+    for (uint32_t q = 1; q < k; ++q) pad = pad && (code[i + 2 + q] & 0xFFFF0000u) == kSnop;
+    if (!pad) continue;
+    if (!drop_empty) break;
+    if (stores < 0) stores = has_scalar_stores() ? 1 : 0;
+    if (stores) break;
+    for (uint32_t q = 0; q < 2 + k; ++q) code[i + q] = kSnop;
+  }
+  for (size_t i = 0; i + 5 <= code.size(); ++i) {
+    const uint32_t w = code[i];
+    if ((w & 0xFF80FFFFu) != 0xBE801F00u) continue;  // s_getpc_b64
+    const uint32_t sx = (w >> 16) & 0x7F;
+    // s_add_u32 sX, sX, literal (SOP2 op 0: 0x80 | sdst << 16 | ssrc1 255 << 8 | ssrc0)
+    if (code[i + 1] != (0x80000000u | (sx << 16) | (0xFFu << 8) | sx)) continue;
+    // s_addc_u32 sX+1, sX+1, 0 (SOP2 op 4) and s_setpc_b64 sX (SOP1 op 0x20)
+    if (code[i + 3] != (0x82000000u | ((sx + 1) << 16) | (0x80u << 8) | (sx + 1))) continue;
+    if (code[i + 4] != (0xBE802000u | sx)) continue;
+    const int64_t target = (static_cast<int64_t>(i) + 1) * 4 + static_cast<int32_t>(code[i + 2]);
+    if (target % 4 || target < 0 || static_cast<size_t>(target / 4) >= code.size() || code[static_cast<size_t>(target / 4)] != 0xBF810000u) continue;
+    // `s_cbranch_execnz past; <far branch to the end>` (the long form of `s_cbranch_execz end`):
+    // with EXEC empty no thread runs the rest (the program has no scalar stores), so both go.
+    const bool execnz_over = i >= 1 && (code[i - 1] >> 16) == 0xBF89 && static_cast<int16_t>(code[i - 1] & 0xFFFF) == 5;
+    bool scalar_stores = false;
+    if (execnz_over && drop_empty) {
+      for (size_t q = 0; q < code.size() && !scalar_stores;) {
+        rd::Instruction x;
+        if (rd::decode(code, q, x) != rd::DecodeStatus::Ok || !x.info) break;
+        const std::string_view n = x.info->name;
+        scalar_stores = n.starts_with("s_store") || n.starts_with("s_buffer_store") || n.starts_with("s_atomic") || n.starts_with("s_buffer_atomic");
+        q += x.dwords;
+      }
+    }
+    if (execnz_over && drop_empty && !scalar_stores) code[i - 1] = kSnop, code[i] = kSnop;
+    else code[i] = 0xBF810000u;
+    for (size_t k = 1; k < 5; ++k) code[i + k] = kSnop;
+    i += 4;
+  }
+}
+}  // namespace am::shader
+
+namespace am::shader {
+// A loop's latch block above its header: the way in `s_branch H` jumps over L = [L0, H) (the
+// latch: EXEC restored, the counter stepped; no branch in it), which falls into H, and only
+// branches from below H (the back edges) go to L0, the last an `s_branch` at J. L is moved down:
+// a copy in place of J's branch, then `s_branch H`; every back edge goes to the copy; the old L
+// becomes s_nop. The latch is then below the loop's code, where the walk takes back edges.
+bool relayout_latch_above(std::vector<uint32_t>& code, std::vector<int64_t>& origin) {
+  std::vector<size_t> starts;
+  std::vector<uint32_t> len;
+  for (size_t i = 0; i < code.size();) {
+    rd::Instruction x;
+    if (rd::decode(code, i, x) != rd::DecodeStatus::Ok || !x.info) break;
+    starts.push_back(i);
+    len.push_back(x.dwords);
+    i += x.dwords;
+  }
+  std::vector<std::pair<size_t, int64_t>> branches;
+  for (size_t k = 0; k < starts.size(); ++k) {
+    int64_t t;
+    bool u;
+    if (len[k] == 1 && sopp_branch(code[starts[k]], static_cast<int64_t>(starts[k]), t, u)) branches.push_back({starts[k], t});
+  }
+  const auto is_nop = [&](size_t q) { return (code[q] >> 16) == 0xBF80u; };
+  for (size_t kb = 0; kb + 1 < starts.size(); ++kb) {
+    const size_t P0 = starts[kb];
+    int64_t H;
+    bool u;
+    if (len[kb] != 1 || !sopp_branch(code[P0], static_cast<int64_t>(P0), H, u) || !u || H <= static_cast<int64_t>(P0) + 1 || H - static_cast<int64_t>(P0) > 24) continue;
+    // L0: the first instruction after P0 that is not an s_nop; L = [L0, H), no branch, no end.
+    size_t k = kb + 1;
+    while (k < starts.size() && starts[k] < static_cast<size_t>(H) && is_nop(starts[k])) ++k;
+    if (k >= starts.size() || starts[k] >= static_cast<size_t>(H)) continue;
+    const size_t L0 = starts[k];
+    bool ok = true;
+    for (size_t q = k; q < starts.size() && starts[q] < static_cast<size_t>(H) && ok; ++q) {
+      int64_t t;
+      bool uu;
+      if (code[starts[q]] == 0xBF810000u || (code[starts[q]] & 0xFF80FFFFu) == 0xBE801F00u ||
+          (len[q] == 1 && sopp_branch(code[starts[q]], static_cast<int64_t>(starts[q]), t, uu))) ok = false;
+    }
+    if (!ok || !std::binary_search(starts.begin(), starts.end(), static_cast<size_t>(H))) continue;
+    // Branches into [P0 + 1, H): only to L0, only from below H; the last an s_branch at J.
+    size_t J = 0;
+    for (const auto& [q, t] : branches) {
+      if (t > static_cast<int64_t>(P0) && t < H) {
+        if (t != static_cast<int64_t>(L0) || q < static_cast<size_t>(H)) ok = false;
+        J = std::max(J, q);
+      }
+    }
+    if (!ok || !J || (code[J] >> 16) != 0xBF82u) continue;
+    // Nothing between H and J leaves the loop to before P0 or enters [P0, H) otherwise (checked).
+    const int64_t blen = static_cast<int64_t>(H) - static_cast<int64_t>(L0);  // the copy; J's s_branch stays after it
+    const auto map = [&](int64_t q) -> int64_t { return q < static_cast<int64_t>(J) ? q : q + blen; };
+    std::vector<uint32_t> out(code.begin(), code.begin() + static_cast<int64_t>(J));
+    out.insert(out.end(), code.begin() + static_cast<int64_t>(L0), code.begin() + H);
+    out.insert(out.end(), code.begin() + static_cast<int64_t>(J), code.end());
+    for (size_t q = L0; q < static_cast<size_t>(H); ++q) out[q] = kSnop;
+    std::vector<int64_t> o(out.size(), -1);
+    for (int64_t q = static_cast<int64_t>(L0); q < H; ++q) o[static_cast<size_t>(static_cast<int64_t>(J) + (q - static_cast<int64_t>(L0)))] = origin[static_cast<size_t>(q)];
+    for (size_t kk = 0; kk < starts.size(); ++kk) {
+      const size_t q = starts[kk];
+      const int64_t nq = map(static_cast<int64_t>(q));
+      for (uint32_t w = 0; w < len[kk]; ++w) o[static_cast<size_t>(nq) + w] = origin[q + w];
+      int64_t t;
+      bool uu;
+      if (len[kk] == 1 && sopp_branch(code[q], static_cast<int64_t>(q), t, uu)) {
+        const int64_t to = q == J ? H : (t == static_cast<int64_t>(L0) && q > static_cast<size_t>(H) ? static_cast<int64_t>(J) : map(t));
+        const int64_t d = to - (nq + 1);
+        if (d < INT16_MIN || d > INT16_MAX) return false;
+        out[static_cast<size_t>(nq)] = (code[q] & 0xFFFF0000u) | (static_cast<uint32_t>(d) & 0xFFFFu);
+      }
+      if ((code[q] & 0xFF80FFFFu) == 0xBE801F00u && kk + 1 < starts.size() && len[kk + 1] == 2) {
+        const int64_t pc = static_cast<int64_t>(q) + 1, npc = nq + 1;
+        const int64_t target = pc * 4 + static_cast<int32_t>(code[starts[kk + 1] + 1]);
+        if (target % 4 != 0) return false;
+        out[static_cast<size_t>(map(static_cast<int64_t>(starts[kk + 1]))) + 1] = static_cast<uint32_t>(map(target / 4) * 4 - npc * 4);
+      }
+    }
+    for (size_t q = 0; q < code.size(); ++q) {
+      if (o[static_cast<size_t>(map(static_cast<int64_t>(q)))] < 0) o[static_cast<size_t>(map(static_cast<int64_t>(q)))] = origin[q];
+    }
+    origin = std::move(o);
+    code = std::move(out);
+    return true;
+  }
+  return false;
+}
 }  // namespace am::shader

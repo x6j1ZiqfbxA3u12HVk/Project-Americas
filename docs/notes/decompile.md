@@ -1356,6 +1356,33 @@ Scratch all-stage lifts (no round trip): CS 2,470 / 2,682, VS 2,160 / 2,191, PS 
   wrote (an unset element of a local array) reads 0; a wave prefix sum of `cond ? x : 0` (`s_and
   sA, sM, sS` before the section's v_cndmask); a shared tail several paths jump back into
   (relayout_unshare: other branches between J and P into [B, J] go to the copy).
+* **Two unsharing layouts**: the strict one (nothing past J branches back to B) is the first
+  layout; the loose one (12-08's: branches between J and P into [B, J] go to the copy) only where
+  the strict layout's lift fails, or its reverse post-order does (`LiftLearned::loose` carries the
+  choice to the console form). Every program that lifted before keeps its old layout.
+* **More forms (12-08, second batch)**: class mask 0x207 (!isfinite); clamp on packed f16
+  (per-half saturate); 16-bit integer pairs (`v_pk_lshrrev_b16` and kin), 16-bit integer
+  arithmetic and compares (`v_add_nc_u16`, `v_cmp_*_u16` with SDWA / op_sel halves); ordered
+  64-bit compares (`v_cmp_lt_u64`: i64 of each pair); `s_lshl_b64` of any 64-bit uniform (the
+  high half the crossing bits); f16 rounding (`v_trunc_f16` ...) and `v_sin_f16` / `v_cos_f16`
+  (the f16 turns read back, else of turns * 2pi); the turns `t + trunc(-t)`; a bitfield insert
+  into a never-written register (its kept bits 0); a division's refining compare made a mask
+  (`s_cselect s, exec, 0` of its SCC); the atomic optimizer's count of a compare's lanes (per
+  thread its bit) and its `v_mul_u32_u24` value (masked to 24 bits / `__XB_MulU24(v, 1)`);
+  variable 16-bit image addresses (a16: the zero-extended half); a static table read just before
+  its start (`tbl[i - 1]`: a negative base); tables two paths chose (`c ? tblA[i] : tblB[j]`,
+  the load after the join: one array spanning them, the offset a phi; `v_readfirstlane` of a table
+  element's address keeps it an address); a lane mask read as data (WaveActiveBallot .x / .y); a
+  constant buffer at a byte offset not known to be whole rows (each dword's row and component);
+  cube s, t through v_mad_f32's FMad of + 1.5 (an fma of + 0.5 stays a 2D array), FAbs pure in
+  `same`; a wave reduction
+  ending in `s_branch` into another's shared tail (relayout_wwm_tail copies the tail back).
+* **Far branches** (the back end's long-branch expansion past 16 bits: `s_getpc_b64`, `s_add_u32`
+  of a literal, `s_addc_u32`, `s_setpc_b64`) to an `s_endpgm`: `s_endpgm` in place (far_endpgm).
+  In the second layout only, outside pixel programs (there it is a discard's end), with no scalar
+  stores: `s_cbranch_execnz` over such a branch, and `s_cbranch_execz E; s_branch L; E: s_endpgm`,
+  go (the end where no thread is left: no thread runs the rest). Far branches to a join are not
+  lifted yet (35af8e6d, e5fbc632, 8ae931bd).
 * Debug: `AMERICAS_LIFT_RELAID=<file>` writes the code as the lift sees it (after the relayouts,
   with each dword's origin) and prints the first layout's refusal where the reverse post-order
   layout is tried next.

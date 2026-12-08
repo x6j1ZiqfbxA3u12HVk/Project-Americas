@@ -100,6 +100,7 @@ enum class LiftForm : uint8_t { Console, Pc };
 struct LiftLearned {
   std::map<std::pair<size_t, uint32_t>, char> hints;
   bool rpo = false;  // the code laid out again in reverse post-order (lift.cpp, relayout_rpo)
+  bool loose = false;  // the loose unsharing's layout (lift_relayout.cpp, relayout_unshare)
 };
 // `samplers`: the static samplers the code uses, with their S# words (for the root signature).
 // `learned`: what earlier lifts of this program learned (in) and what this one did (out).

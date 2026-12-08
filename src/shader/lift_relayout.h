@@ -13,12 +13,15 @@ namespace am::shader {
 
 bool relayout_once(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 bool relayout_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
-bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
+bool relayout_unshare(std::vector<uint32_t>& code, std::vector<int64_t>& origin, bool loose = false);
 bool relayout_tail_body(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 bool relayout_cross(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 bool relayout_rotate(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 bool relayout_rpo(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
+bool relayout_wwm_tail(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
+bool relayout_latch_above(std::vector<uint32_t>& code, std::vector<int64_t>& origin);
 void merged_patches(HwStage stage, std::vector<uint32_t>& code);
 void pops_unwait(std::vector<uint32_t>& code);
+void far_endpgm(std::vector<uint32_t>& code, bool drop_empty);
 
 }  // namespace am::shader
