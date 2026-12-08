@@ -5,7 +5,7 @@
 # with a baseline: the last full run's roundtrip.tsv. It prints the identical programs gained
 # and lost, and for the others whether the first difference moved later or earlier.
 #
-#   python -I scripts\check.py [--stage cs | vs | ps] [--base <roundtrip.tsv>] [--guard] [--bin <dir>] [<names.txt> ...] <out dir>
+#   python -I scripts\check.py [--stage cs | vs | ps | ms] [--base <roundtrip.tsv>] [--guard] [--bin <dir>] [--tool <xbox-roundtrip.exe>] [<names.txt> ...] <out dir>
 #
 # --bin: the am-shaders build to lift with (default build\release\bin; another build tree lets a
 # change be checked while a long job uses the release one).
@@ -18,8 +18,10 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+import memgate  # noqa: E402
 BIN = Path(r"C:\Project Americas\build\release\bin")
-DIRS = {"cs": "lift", "vs": "lift-vs", "ps": "lift-ps"}
+DIRS = {"cs": "lift", "vs": "lift-vs", "ps": "lift-ps", "ms": "lift-ms"}
 
 
 def read(tsv):
@@ -35,7 +37,7 @@ def dword(row):
 
 
 def main():
-    args, stage, base, guard, bin_dir = sys.argv[1:], "cs", None, False, BIN
+    args, stage, base, guard, bin_dir, tool = sys.argv[1:], "cs", None, False, BIN, None
     while args and args[0].startswith("--"):
         opt = args.pop(0)
         if opt == "--stage":
@@ -46,10 +48,12 @@ def main():
             guard = True
         elif opt == "--bin":
             bin_dir = Path(args.pop(0))
+        elif opt == "--tool":
+            tool = args.pop(0)
         else:
             sys.exit(f"unknown option {opt}")
     if not args:
-        sys.exit("usage: check.py [--stage cs|vs|ps] [--base <roundtrip.tsv>] [--guard] [<names.txt> ...] <out dir>")
+        sys.exit("usage: check.py [--stage cs|vs|ps|ms] [--base <roundtrip.tsv>] [--guard] [<names.txt> ...] <out dir>")
     out = Path(args.pop()).resolve()
     base = base or Path(r"C:\Project Americas\cache\shaders") / DIRS[stage] / "roundtrip.tsv"
     before = read(base) if base.exists() else {}
@@ -65,10 +69,14 @@ def main():
     (out / "names.txt").write_text("".join(n + "\n" for n in names))
     # Their stderr (a line a program) goes on to the progress console (scripts\progress.ps1).
     sys.stdout.flush()
-    lift = subprocess.run([str(bin_dir / "am-shaders.exe"), "lift", f"@{out / 'names.txt'}", "--raw", str(out)], cwd=bin_dir,
-                          stdout=subprocess.PIPE, text=True)
+    # The lift runs when the memory gate allows (memgate.py: while the game runs, the free physical
+    # memory must cover its measured peak).
+    lift = memgate.run_gated(memgate.Gate(f"lift-{stage}"), "check",
+                             [str(bin_dir / "am-shaders.exe"), "lift", f"@{out / 'names.txt'}", "--raw", str(out)],
+                             cwd=bin_dir, stdout=subprocess.PIPE, text=True, creationflags=memgate.BELOW_NORMAL)
     print(lift.stdout.splitlines()[0] if lift.stdout else "the lift wrote nothing", flush=True)
-    rt = subprocess.run([sys.executable, "-I", str(HERE / "roundtrip.py"), "--stage", stage, str(out)], stdout=subprocess.PIPE, text=True)
+    rt = subprocess.run([sys.executable, "-I", str(HERE / "roundtrip.py"), "--stage", stage] + (["--tool", tool] if tool else []) + [str(out)],
+                        stdout=subprocess.PIPE, text=True)
     print(rt.stdout.splitlines()[0] if rt.stdout else "the round trip wrote nothing", flush=True)
     after = read(out / "roundtrip.tsv")
     lifted = read(out / "lift.tsv")
