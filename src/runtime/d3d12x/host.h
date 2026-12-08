@@ -111,6 +111,8 @@ bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil);
 // each once a run in <cache>\shaders\lifted\compiled.tsv (marker, kind), which
 // scripts\shaders-dashboard.py counts.
 void note_lifted_made(const std::vector<std::string>& markers, const char* kind);
+// "graphics N made, M refused; programs not lifted K", for the frame log in lifted mode.
+std::string lifted_pipeline_counts();
 // Whether a console compute pipeline's host pipeline is its lifted program (bound natively).
 bool compute_pipeline_lifted(const void* console_pipeline);
 // A program the driver cannot build whole, precompiled in parts (shader/translate.h, split mode):
@@ -140,9 +142,25 @@ void note_wanted(const std::string& marker);
 // rt<N>\dispatched.txt, for `americas --prebuild wanted`.
 void note_dispatched(const std::string& marker);
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what);
-// Lifted mode: a pipeline of lifted programs with the title's root signature `root_signature`
-// (an object of ours) made on the host (host_root_signature), as make_host_graphics_pipeline.
-ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature, const char* what);
+// Lifted mode: a pipeline of lifted programs (`markers`) with a host root signature made from
+// their own root signatures over the title's `root_signature` (an object of ours:
+// lifted_pipeline_root), as make_host_graphics_pipeline.
+ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
+                                                   const std::vector<std::string>& markers, const char* what);
+struct LiftedRoot;
+struct RootSignatureDesc;
+// A lifted program's own root signature, <cache>\shaders\lifted\<marker>.rs (am-shaders lift
+// --install, install-rs); false when it has none.
+bool load_lifted_root(const std::string& marker, RootSignatureDesc& out);
+// The host root signature of a pipeline of these lifted programs: theirs merged over the title's
+// (lifted_root_signature: `used`), or, when a program has no .rs or they do not merge, the
+// title's own (host_root_signature: `used` nullptr). `blob`: what it was made from.
+ID3D12RootSignature* lifted_pipeline_root(const void* title_root, const std::vector<std::string>& markers, std::vector<uint8_t>& blob,
+                                          const LiftedRoot** used);
+// Which merged root signature a lifted pipeline was made with (bind_lifted binds by it); nullptr:
+// the title's (or not a lifted pipeline).
+void note_pipeline_root(const ID3D12PipelineState* pso, const LiftedRoot* root);
+const LiftedRoot* pipeline_root(const ID3D12PipelineState* pso);
 // A blend state and target list D3D12 takes: dual-source factors (SRC1_*) only on target 0, and
 // with them a single target. The console takes either. Factors of a target that does not blend are
 // reset (they do nothing); SRC1 factors on another target become its own source's; dual source on
@@ -180,7 +198,7 @@ std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& f
 // or compiled and stored. nullptr if the driver refuses it (`result`).
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
                                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result = nullptr,
-                                             const void* root_signature = nullptr);
+                                             const void* root_signature = nullptr, const std::vector<std::string>& markers = {});
 // Builds every graphics and mesh pipeline runs noted (read_graphics_recipes) into the pipeline
 // library under `cache`, as the runtime makes them, before a run (americas --prebuild graphics).
 // Returns how many failed.

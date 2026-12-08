@@ -2,9 +2,13 @@
 
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -438,7 +442,194 @@ std::string describe(const RootSignatureDesc& d) {
   return out;
 }
 
+// A description as D3D12 1.1 takes it (descriptors volatile, their data volatile: 1.0's meaning,
+// as the host heaps' slots are made again when the title's change), serialized by D3D12 itself.
+std::vector<uint8_t> host_serialize_1_1(const RootSignatureDesc& d, std::string& error) {
+  std::vector<D3D12_ROOT_PARAMETER1> params(d.parameters.size());
+  std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> ranges(d.parameters.size());
+  for (size_t i = 0; i < d.parameters.size(); ++i) {
+    const RootParameter& p = d.parameters[i];
+    D3D12_ROOT_PARAMETER1& q = params[i];
+    q.ParameterType = static_cast<D3D12_ROOT_PARAMETER_TYPE>(p.type);
+    q.ShaderVisibility = static_cast<D3D12_SHADER_VISIBILITY>(p.visibility);
+    if (p.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+      for (const RootRange& r : p.ranges) {
+        const bool sampler = r.type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        const auto flags = sampler ? D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                   : D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        ranges[i].push_back({static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(r.type), r.count, r.base_register, r.space, flags, r.table_offset});
+      }
+      q.DescriptorTable = {static_cast<UINT>(ranges[i].size()), ranges[i].empty() ? nullptr : ranges[i].data()};
+    } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+      q.Constants = {p.shader_register, p.space, p.constants};
+    } else {
+      q.Descriptor = {p.shader_register, p.space, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    }
+  }
+  std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+  for (const D3D12_STATIC_SAMPLER_DESC1& x : d.samplers) {
+    samplers.push_back({x.Filter, x.AddressU, x.AddressV, x.AddressW, x.MipLODBias, x.MaxAnisotropy, x.ComparisonFunc, x.BorderColor, x.MinLOD,
+                        x.MaxLOD, x.ShaderRegister, x.RegisterSpace, x.ShaderVisibility});
+  }
+  D3D12_VERSIONED_ROOT_SIGNATURE_DESC v{};
+  v.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+  v.Desc_1_1 = {static_cast<UINT>(params.size()), params.empty() ? nullptr : params.data(), static_cast<UINT>(samplers.size()),
+                samplers.empty() ? nullptr : samplers.data(), static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(d.flags)};
+  Microsoft::WRL::ComPtr<ID3DBlob> blob, text;
+  const HRESULT hr = D3D12SerializeVersionedRootSignature(&v, &blob, &text);
+  if (FAILED(hr) || !blob) {
+    error = text ? std::string(static_cast<const char*>(text->GetBufferPointer()), text->GetBufferSize()) : "refused";
+    char code[16];
+    std::snprintf(code, sizeof code, " (0x%08lx)", static_cast<unsigned long>(hr));
+    error += code;
+    return {};
+  }
+  const auto* b = static_cast<const uint8_t*>(blob->GetBufferPointer());
+  return std::vector<uint8_t>(b, b + blob->GetBufferSize());
+}
+
+// The lift names registers it found no resource for in spaces from 1000 (lift_root_signature):
+// slots and static samplers the program does not read.
+constexpr uint32_t kUnusedSpace = 1000;
+// Places of the title's own that no program reads keep their slot in spaces of their own.
+constexpr uint32_t kTitleOnlySpace = 2000;
+
+void say_once(const std::string& what) {
+  static std::mutex lock;
+  static std::set<std::string> told;
+  std::lock_guard g(lock);
+  if (told.size() < 64 && told.insert(what).second) logf("d3d12x: lifted root signature: %s", what.c_str());
+}
+
+// The programs' root signatures merged over the title's (lifted_root_signature).
+bool merge_lifted(const RootSignatureDesc* title, const std::vector<RootSignatureDesc>& programs, RootSignatureDesc& out) {
+  out = {};
+  out.version = 2;
+  out.flags = title ? (title->flags & 0xFFFu) : 0u;
+  size_t n = title ? title->parameters.size() : 0;
+  for (const RootSignatureDesc& p : programs) {
+    out.flags |= p.flags & 0xFFFu;
+    n = std::max(n, p.parameters.size());
+  }
+  out.parameters.resize(n);
+  for (size_t k = 0; k < n; ++k) {
+    RootParameter& q = out.parameters[k];
+    const RootParameter* t = title && k < title->parameters.size() ? &title->parameters[k] : nullptr;
+    // The type: the title's (its arguments are set by it), else the first program's.
+    const RootParameter* first = nullptr;
+    for (const RootSignatureDesc& p : programs) {
+      if (k < p.parameters.size()) {
+        first = &p.parameters[k];
+        break;
+      }
+    }
+    q.type = t ? t->type : first->type;
+    q.visibility = D3D12_SHADER_VISIBILITY_ALL;
+    bool real = false;  // a root view's or constants' register some program reads
+    for (const RootSignatureDesc& p : programs) {
+      if (k >= p.parameters.size()) continue;
+      const RootParameter& a = p.parameters[k];
+      if (a.type != q.type) {
+        say_once("slot " + std::to_string(k) + ": a program's type " + std::to_string(a.type) + ", the title's " + std::to_string(q.type));
+        return false;
+      }
+      if (q.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+        for (const RootRange& r : a.ranges) {
+          if (r.space >= kUnusedSpace) continue;
+          bool have = false;
+          for (const RootRange& m : q.ranges) {
+            if (m.type != r.type || m.base_register != r.base_register || m.space != r.space) continue;
+            if (m.table_offset != r.table_offset || m.count != r.count) {
+              say_once("slot " + std::to_string(k) + ": register " + std::to_string(r.base_register) + " space " + std::to_string(r.space) +
+                       " at two places of its table");
+              return false;
+            }
+            have = true;
+          }
+          if (!have) q.ranges.push_back(r);
+        }
+      } else {
+        q.constants = std::max(q.constants, a.constants);
+        if (a.space >= kUnusedSpace) continue;
+        if (real && (q.shader_register != a.shader_register || q.space != a.space)) {
+          say_once("slot " + std::to_string(k) + ": two programs read it as two registers");
+          return false;
+        }
+        q.shader_register = a.shader_register;
+        q.space = a.space;
+        real = true;
+      }
+    }
+    if (q.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+      if (q.ranges.empty()) {
+        // No program reads this table: one range of its own, so the slot stays (the title sets it).
+        const bool samplers = t && !t->ranges.empty() && t->ranges[0].type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        q.ranges.push_back({samplers ? 3u : 0u, 1, 0, kTitleOnlySpace + static_cast<uint32_t>(k), 0, 0});
+      }
+    } else if (!real) {
+      // No program reads it: a register of its own, so the slot stays (the title sets it).
+      q.shader_register = 0;
+      q.space = kTitleOnlySpace + static_cast<uint32_t>(k);
+    }
+    if (q.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+      q.constants = std::max(q.constants, t ? t->constants : 0u);
+      if (!q.constants) q.constants = 1;
+    }
+  }
+  // Static samplers: those the programs read (their states from the code's S# words).
+  for (const RootSignatureDesc& p : programs) {
+    for (const D3D12_STATIC_SAMPLER_DESC1& s : p.samplers) {
+      if (s.RegisterSpace >= kUnusedSpace) continue;
+      bool have = false;
+      for (const D3D12_STATIC_SAMPLER_DESC1& m : out.samplers) {
+        if (m.ShaderRegister != s.ShaderRegister || m.RegisterSpace != s.RegisterSpace) continue;
+        if (std::memcmp(&m, &s, sizeof s) != 0) say_once("static sampler s" + std::to_string(s.ShaderRegister) + ": two states (the first kept)");
+        have = true;
+      }
+      if (!have) {
+        D3D12_STATIC_SAMPLER_DESC1 c = s;
+        c.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        c.Flags = D3D12_SAMPLER_FLAG_NONE;
+        out.samplers.push_back(c);
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+const LiftedRoot* lifted_root_signature(const void* title_object, const std::vector<RootSignatureDesc>& programs) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu || programs.empty()) return nullptr;
+  RootSignatureDesc d;
+  if (!merge_lifted(root_signature_desc(title_object), programs, d)) return nullptr;
+  std::string error;
+  std::vector<uint8_t> blob = host_serialize_1_1(d, error);
+  if (blob.empty()) {
+    say_once("D3D12's serializer refused one: " + error + ";" + describe(d));
+    return nullptr;
+  }
+  static std::mutex lock;
+  static std::map<std::vector<uint8_t>, std::unique_ptr<LiftedRoot>> made;  // never freed: pipelines keep pointers
+  std::lock_guard g(lock);
+  std::unique_ptr<LiftedRoot>& e = made[blob];
+  const uint32_t generation = present::gpu_generation();
+  if (e && e->generation == generation) return e->root ? e.get() : nullptr;
+  if (!e) e = std::make_unique<LiftedRoot>();
+  if (e->root) e->root->Release();
+  e->root = nullptr;
+  e->desc = std::move(d);
+  e->blob = blob;
+  e->generation = generation;
+  const HRESULT hr = gpu->device->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&e->root));
+  if (FAILED(hr)) {
+    e->root = nullptr;
+    say_once("the host refused one (" + std::to_string(static_cast<long>(hr)) + "):" + describe(e->desc));
+    return nullptr;
+  }
+  return e.get();
+}
 
 ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t>* blob_out) {
   Object* o = object_of_kind(const_cast<void*>(object), root_signature_kind());

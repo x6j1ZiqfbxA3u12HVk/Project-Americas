@@ -237,6 +237,9 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
                 marker += kHex[bytes[k] & 15];
               }
               write_file(install_dir / widen(marker + ".dxil"), a.dxil);
+              // Its root signature (the registers its code binds, at the title's slots): the
+              // runtime builds each lifted pipeline's host root signature from them.
+              write_file(install_dir / widen(marker + ".rs"), shader::serialize_root_signature(rs));
             }
           }
           // The refused PC form's bitcode, to read why (llvm-dis).
@@ -299,6 +302,56 @@ std::string reason(const std::string& message) {
 }
 
 }  // namespace
+
+int install_root_signatures(const std::vector<fs::path>& raw_dirs, const fs::path& pack_dir) {
+  const fs::path lifted = pack_dir.parent_path() / L"lifted";
+  const auto read_all = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  };
+  static const char* const kHex = "0123456789abcdef";
+  size_t written = 0, same = 0, other = 0, none = 0;
+  for (const fs::path& dir : raw_dirs) {
+    std::error_code ec;
+    for (const fs::directory_entry& e : fs::directory_iterator(dir, ec)) {
+      const std::wstring file = e.path().filename().wstring();
+      if (!file.ends_with(L".pc.dxil")) continue;
+      const fs::path base = dir / file.substr(0, file.size() - 8);
+      std::vector<uint8_t> code(24);
+      {
+        std::ifstream in(fs::path(base.wstring() + L".game.bin"), std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(code.data()), 24)) continue;
+      }
+      std::string marker;
+      for (const uint8_t b : code) {
+        marker += kHex[b >> 4];
+        marker += kHex[b & 15];
+      }
+      const fs::path installed = lifted / widen(marker + ".dxil");
+      if (!fs::exists(installed, ec)) {
+        ++none;
+        continue;
+      }
+      // Only beside the very program installed (another lift's form may bind otherwise).
+      if (read_all(installed) != read_all(e.path())) {
+        ++other;
+        continue;
+      }
+      const std::vector<uint8_t> rs = read_all(fs::path(base.wstring() + L".rs"));
+      const fs::path to = lifted / widen(marker + ".rs");
+      if (rs.empty()) continue;
+      if (fs::exists(to, ec) && read_all(to) == rs) {
+        ++same;
+        continue;
+      }
+      write_file(to, rs);
+      ++written;
+    }
+  }
+  std::printf("root signatures installed: %zu written, %zu already there; %zu programs another lift installed, %zu not installed\n", written,
+              same, other, none);
+  return 0;
+}
 
 void lift_install(bool on, const fs::path& pack_dir) {
   install_dir = on ? pack_dir.parent_path() / L"lifted" : fs::path();

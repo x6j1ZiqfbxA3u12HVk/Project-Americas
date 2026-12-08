@@ -17,6 +17,9 @@
 //       The decompile: programs lifted back to DXIL (shader/lift.h), with their root signatures
 //       and the game's code, in <cache>\shaders\lift for the round trip (scripts\roundtrip.py).
 //       A name list holds one program a line (<container>_<n>, or a container's hash prefix).
+//   am-shaders install-rs <lift dir> [<lift dir> ...]
+//       Each lift's root signatures into <cache>\shaders\lifted\<marker>.rs, beside the installed
+//       program when it is the one that lift made (lift --install writes them itself).
 //   am-shaders translate <hash prefix> [--out <dir>] [--raw <hlsl dir>]
 //       One container's programs through the shader translator; the HLSL goes to
 //       <cache>\shaders\hlsl and is compiled with DXC.
@@ -71,6 +74,7 @@ int usage() {
                "       am-shaders uses <instruction name prefix> [--out <dir>]\n"
                "       am-shaders intent <used.txt> [--out <dir>]\n"
                "       am-shaders lift <hash prefix | cs | ps | vs | @<name list>> [--out <dir>] [--raw <lift dir>]\n"
+               "       am-shaders install-rs <lift dir> [<lift dir> ...] [--out <dir>]\n"
                "       am-shaders translate <hash prefix> [--out <dir>] [--raw <hlsl dir>]\n"
                "       am-shaders tsurvey [<programs to compile>] [--out <dir>] [--raw <hlsl dir>]\n"
                "       am-shaders ours-survey [<one container in N>] [--out <dir>]\n"
@@ -288,6 +292,9 @@ int wmain(int argc, wchar_t** argv) {
   if (command == L"lift" && positional.size() == 1) {
     tools::lift_install(install, out);
     return tools::lift(narrow(positional[0]), out, raw.empty() ? out.parent_path() / L"lift" : raw);
+  }
+  if (command == L"install-rs" && !positional.empty()) {
+    return tools::install_root_signatures(std::vector<fs::path>(positional.begin(), positional.end()), out);
   }
   if (command == L"translate" && positional.size() == 1) {
     return tools::translate(narrow(positional[0]), out, raw.empty() ? out.parent_path() / L"hlsl" : raw);

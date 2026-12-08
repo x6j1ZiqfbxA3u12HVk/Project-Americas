@@ -89,6 +89,22 @@ void user_data_sgprs(const RootSignatureDesc& desc, uint32_t visibility, const u
 // cache keys).
 ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t>* blob = nullptr);
 
+// A lifted pipeline's host root signature (docs/notes/lifted-runtime.md): its programs' own root
+// signatures (<marker>.rs, the registers their code binds at the title's slots) merged slot by
+// slot over the title's, so the title's arguments bind slot for slot while each range, root view
+// and static sampler names the register the lifted code reads. The console matches root
+// parameters by slot only: the title's own registers, spaces and range types need not be the
+// code's. Made once per device and description; kept for the process.
+struct LiftedRoot {
+  ID3D12RootSignature* root = nullptr;  // nullptr: the host refused it
+  RootSignatureDesc desc;               // as made (bind_lifted makes tables and sets arguments by it)
+  std::vector<uint8_t> blob;            // as D3D12 serialized it (pipeline cache keys)
+  uint32_t generation = 0;
+};
+// `programs`: each program's root signature (as its .rs holds it). nullptr when they cannot be
+// merged (said once a reason) or the host refuses the result.
+const LiftedRoot* lifted_root_signature(const void* title_object, const std::vector<RootSignatureDesc>& programs);
+
 // Device slot 16, CreateRootSignature(node mask, blob, size, riid, out).
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* riid, void** out);
 

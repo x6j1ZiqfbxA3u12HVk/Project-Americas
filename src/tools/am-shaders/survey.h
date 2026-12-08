@@ -31,6 +31,9 @@ int intent(const std::filesystem::path& used_file, const std::filesystem::path& 
 int lift(const std::string& wanted, const std::filesystem::path& pack_dir, const std::filesystem::path& out_dir);
 // --install: validated PC forms also into <cache>/shaders/lifted, by marker (lift_cmd.cpp).
 void lift_install(bool on, const std::filesystem::path& pack_dir);
+// install-rs: each lift directory's root signatures (<name>.rs) into <cache>/shaders/lifted as
+// <marker>.rs, beside the installed program when it is the very one that lift made.
+int install_root_signatures(const std::vector<std::filesystem::path>& raw_dirs, const std::filesystem::path& pack_dir);
 
 }  // namespace am::tools
 

@@ -535,7 +535,8 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     return;
   }
   std::vector<uint8_t> blob;
-  ID3D12RootSignature* root = host_root_signature(p->root_signature, &blob);
+  const LiftedRoot* lifted = nullptr;
+  ID3D12RootSignature* root = lifted_pipeline_root(p->root_signature, {marker}, blob, &lifted);
   uint64_t key = 0xCBF29CE484222325ull;  // the root signature, as FNV-1a
   for (const uint8_t b : blob) key = (key ^ b) * 0x100000001B3ull;
   const std::shared_ptr<MadeCompute> m = made_compute("lifted " + marker + " " + std::to_string(key));
@@ -548,6 +549,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     const PipelineResult result = root ? last_pipeline_result() : PipelineResult{PipelineOutcome::kFailed, E_FAIL};
     m->hr = made ? S_OK : FAILED(result.hr) ? result.hr : E_FAIL;
     m->pso.Attach(made);
+    note_pipeline_root(made, lifted);
     ++(SUCCEEDED(m->hr) ? g_compute_made : g_compute_refused);
     static std::atomic<int> told{0};
     if (FAILED(m->hr) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -911,7 +913,7 @@ void make_stream_host(PipelineState* p) {
   for (size_t k = 0; k < s.elements.size(); ++k) s.elements[k].SemanticName = s.names[k].c_str();
   host.InputLayout = {s.elements.empty() ? nullptr : s.elements.data(), static_cast<UINT>(s.elements.size())};
   if (lifted) {
-    p->host.Attach(make_lifted_graphics_pipeline(host, p->root_signature, "a stream pipeline"));
+    p->host.Attach(make_lifted_graphics_pipeline(host, p->root_signature, {recipe.vs, recipe.ps}, "a stream pipeline"));
     if (p->host) note_lifted_made({recipe.vs, recipe.ps}, "graphics");
     return;
   }
@@ -1725,12 +1727,14 @@ struct MeshStream {
 }  // namespace
 
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
-                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result, const void* root_signature) {
+                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result, const void* root_signature,
+                                             const std::vector<std::string>& markers) {
   if (result) *result = E_FAIL;
   present::GpuUse use;  // the root signature and the pipeline on one device (make_host_graphics_pipeline)
   if (!use.ok()) return nullptr;
   std::vector<uint8_t> blob;  // a lifted pipeline's root signature: part of its name
-  ID3D12RootSignature* root = root_signature ? host_root_signature(root_signature, &blob) : translated_mesh_root_signature();
+  const LiftedRoot* lifted = nullptr;
+  ID3D12RootSignature* root = root_signature ? lifted_pipeline_root(root_signature, markers, blob, &lifted) : translated_mesh_root_signature();
   if (!root || ms.empty()) return nullptr;
   MeshStream s{};
   s.root.value = root;
@@ -1758,7 +1762,9 @@ ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, con
   std::vector<std::span<const uint8_t>> identity = {
       {reinterpret_cast<const uint8_t*>(named.data()), named.size()}, {ms.data(), ms.size()}, {ps.data(), ps.size()}};
   if (!blob.empty()) identity.push_back(blob);
-  return cached_stream_pipeline(root_signature ? "lifted mesh" : "mesh", desc, identity, ms.size() + ps.size(), result);
+  ID3D12PipelineState* pso = cached_stream_pipeline(root_signature ? "lifted mesh" : "mesh", desc, identity, ms.size() + ps.size(), result);
+  if (root_signature) note_pipeline_root(pso, lifted);
+  return pso;
 }
 
 namespace {
@@ -1818,7 +1824,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   // run 1202-0148). Only a miss is queued for the driver.
   {
     set_library_only(true);
-    ID3D12PipelineState* held = make_host_mesh_pipeline(job->ms, job->ps, job->states, nullptr, root_object);
+    ID3D12PipelineState* held = make_host_mesh_pipeline(job->ms, job->ps, job->states, nullptr, root_object, job->markers);
     set_library_only(false);
     if (held) {
       name_host_pipeline(held, describe_pipeline(owner));
@@ -1836,7 +1842,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     HRESULT hr = E_FAIL;
     const uint64_t item = core::Progress::get().begin(core::Progress::kMesh, what, job->ms.size() + job->ps.size());
-    pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr, root_object));  // from the library, or compiled
+    pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr, root_object, job->markers));  // from the library, or compiled
     if (pso && root_object) note_lifted_made(job->markers, "mesh");
     core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
     static std::atomic<int> told{0};
@@ -2021,7 +2027,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     std::vector<std::string> markers;   // its programs (lifted mode: note_lifted_made)
     ID3D12PipelineState* make(const char* what) const {
       if (!root_object) return make_host_graphics_pipeline(d, what);
-      ID3D12PipelineState* made = make_lifted_graphics_pipeline(d, root_object, what);
+      ID3D12PipelineState* made = make_lifted_graphics_pipeline(d, root_object, markers, what);
       if (made) note_lifted_made(markers, "graphics");
       return made;
     }

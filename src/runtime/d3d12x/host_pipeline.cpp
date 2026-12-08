@@ -16,8 +16,10 @@
 #include <deque>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "core/compile_state.h"
@@ -144,6 +146,9 @@ bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil) {
   return !dxil.empty();
 }
 
+// Lifted pipelines this run (the frame log's line, which scripts\shaders-dashboard.py reads).
+std::atomic<uint64_t> g_lifted_graphics_made{0}, g_lifted_graphics_refused{0}, g_lifted_missing{0};
+
 bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
   TitleProcess* p = process();
   if (marker.empty() || !p || p->cache_dir().empty()) return false;
@@ -152,12 +157,20 @@ bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
     static std::mutex lock;
     static std::set<std::string> told;
     std::lock_guard g(lock);
-    if (told.insert(marker).second && told.size() <= 64) logf("gpu: no lifted program %s: its pipeline is not made", marker.c_str());
+    if (told.insert(marker).second) {
+      ++g_lifted_missing;
+      if (told.size() <= 64) logf("gpu: no lifted program %s: its pipeline is not made", marker.c_str());
+    }
     return false;
   }
   dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   feedback_note_program(marker);
   return !dxil.empty();
+}
+
+std::string lifted_pipeline_counts() {
+  return "graphics " + std::to_string(g_lifted_graphics_made.load()) + " made, " + std::to_string(g_lifted_graphics_refused.load()) +
+         " refused; programs not lifted " + std::to_string(g_lifted_missing.load());
 }
 
 void note_lifted_made(const std::vector<std::string>& markers, const char* kind) {
@@ -698,11 +711,73 @@ ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_D
   return SUCCEEDED(hr) ? pso : nullptr;
 }
 
-ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature, const char* what) {
+namespace {
+
+// Each lifted pipeline's host root signature (lifted_pipeline_root), for bind_lifted.
+std::shared_mutex g_roots_lock;
+std::unordered_map<const ID3D12PipelineState*, const LiftedRoot*> g_roots;
+
+}  // namespace
+
+bool load_lifted_root(const std::string& marker, RootSignatureDesc& out) {
+  TitleProcess* p = process();
+  if (marker.empty() || !p || p->cache_dir().empty()) return false;
+  std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (marker + ".rs"), std::ios::binary);
+  if (!in) return false;
+  const std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return parse_root_signature(b.data(), b.size(), out);
+}
+
+ID3D12RootSignature* lifted_pipeline_root(const void* title_root, const std::vector<std::string>& markers, std::vector<uint8_t>& blob,
+                                          const LiftedRoot** used) {
+  *used = nullptr;
+  std::vector<RootSignatureDesc> programs;
+  bool all = true;
+  for (const std::string& m : markers) {
+    if (m.empty()) continue;
+    RootSignatureDesc d;
+    if (!load_lifted_root(m, d)) {
+      all = false;
+      static std::mutex lock;
+      static std::set<std::string> told;
+      std::lock_guard g(lock);
+      if (told.size() < 32 && told.insert(m).second) {
+        logf("gpu: lifted program %s has no root signature of its own (am-shaders install-rs): the title's is used", m.c_str());
+      }
+      break;
+    }
+    programs.push_back(std::move(d));
+  }
+  if (all && !programs.empty()) {
+    if (const LiftedRoot* r = lifted_root_signature(title_root, programs)) {
+      blob = r->blob;
+      *used = r;
+      return r->root;
+    }
+  }
+  return host_root_signature(title_root, &blob);
+}
+
+void note_pipeline_root(const ID3D12PipelineState* pso, const LiftedRoot* root) {
+  if (!pso) return;
+  std::unique_lock g(g_roots_lock);
+  if (root) g_roots[pso] = root;
+  else g_roots.erase(pso);
+}
+
+const LiftedRoot* pipeline_root(const ID3D12PipelineState* pso) {
+  std::shared_lock g(g_roots_lock);
+  const auto it = g_roots.find(pso);
+  return it == g_roots.end() ? nullptr : it->second;
+}
+
+ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
+                                                   const std::vector<std::string>& markers, const char* what) {
   present::GpuUse use;  // the root signature and the pipeline on one device (as above)
   if (!use.ok()) return nullptr;
   std::vector<uint8_t> blob;
-  ID3D12RootSignature* root = host_root_signature(root_signature, &blob);
+  const LiftedRoot* lifted = nullptr;
+  ID3D12RootSignature* root = lifted_pipeline_root(root_signature, markers, blob, &lifted);
   if (!root) return nullptr;
   desc.pRootSignature = root;
   legal_blend(desc.BlendState, desc.NumRenderTargets, desc.RTVFormats);
@@ -710,6 +785,8 @@ ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE
   ID3D12PipelineState* pso = cached_graphics_pipeline(desc, &hr, blob);  // from the library, or compiled
   if (pso) hr = S_OK;
   if (!pso && library_only()) return nullptr;  // not in the library: made elsewhere, not refused
+  ++(pso ? g_lifted_graphics_made : g_lifted_graphics_refused);
+  note_pipeline_root(pso, lifted);
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < (SUCCEEDED(hr) ? 16 : 64)) {
     logf("gpu: lifted pipeline for %s: %s (0x%08lx)%s%s", what, SUCCEEDED(hr) ? "made" : "refused", static_cast<unsigned long>(hr),

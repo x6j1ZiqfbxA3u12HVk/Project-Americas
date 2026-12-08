@@ -826,34 +826,56 @@ D3D12_GPU_VIRTUAL_ADDRESS set_heaps(HostList& h, ID3D12GraphicsCommandList* list
 // the host heaps behind the title's, the title's root signature `root_object` made on the host,
 // its arguments (a table's handle at the same slot of the host heap, a root view's title address
 // as the host's, constants as given). Returns false when it cannot be bound (counted, skipped).
-bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs, const void* root_object, bool compute) {
-  ID3D12RootSignature* root = host_root_signature(root_object);
+bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& title_rs, const void* root_object,
+                 ID3D12PipelineState* pso, bool compute) {
+  // The pipeline's own host root signature (its programs' registers at the title's slots:
+  // lifted_pipeline_root), else the title's made on the host.
+  const LiftedRoot* lifted = pipeline_root(pso);
+  ID3D12RootSignature* root = lifted ? lifted->root : host_root_signature(root_object);
+  const RootSignatureDesc& rs = lifted ? lifted->desc : title_rs;
   if (!root) {
     note_skip(compute ? "lifted dispatch: the host takes no root signature like the title's" : "lifted draw: the host takes no root signature like the title's");
     return false;
   }
   const uint64_t* args = compute ? h.compute_args : h.args;
   const std::vector<uint32_t>* constants = compute ? h.compute_constants : h.constants;
-  native_make_tables(rs, args, HostList::kParams);
+  native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()));
   ID3D12DescriptorHeap* heaps[2] = {};
   const uint32_t count = native_heaps_for(h.heap_address, heaps);
+  // Tables and directly indexed heaps need the host heaps behind the title's set on the list
+  // (D3D12: before the root signature): without them nothing it reads can be bound.
+  bool tables = (rs.flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)) != 0;
+  for (const RootParameter& p : rs.parameters) tables = tables || p.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  if (tables && !count) {
+    note_skip(compute ? "lifted dispatch: the title set no heaps the host has" : "lifted draw: the title set no heaps the host has");
+    return false;
+  }
+  if (rs.flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
+    bool sampler_heap = false;
+    for (uint32_t k = 0; k < count; ++k) sampler_heap = sampler_heap || heaps[k]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    if (!sampler_heap) {
+      note_skip(compute ? "lifted dispatch: its sampler heap is indexed, the title set none" : "lifted draw: its sampler heap is indexed, the title set none");
+      return false;
+    }
+  }
   if (count && (heaps[0] != h.native_heaps[0] || (count > 1 ? heaps[1] : nullptr) != h.native_heaps[1])) {
     list->SetDescriptorHeaps(count, heaps);
     h.native_heaps[0] = heaps[0];
     h.native_heaps[1] = count > 1 ? heaps[1] : nullptr;
     h.heaps_set = false;  // the translated programs' heaps are set again at their next use
   }
-  if (compute && (h.native_compute_root != root_object || h.compute_bound)) {
+  if (compute && (h.native_compute_root != root || h.compute_bound)) {
     list->SetComputeRootSignature(root);
-    h.native_compute_root = root_object;
+    h.native_compute_root = root;
     h.compute_bound = false;  // the translated root signature is set again at its next dispatch
   }
-  if (!compute && (h.native_graphics_root != root_object || h.bound)) {
+  if (!compute && (h.native_graphics_root != root || h.bound)) {
     list->SetGraphicsRootSignature(root);
-    h.native_graphics_root = root_object;
+    h.native_graphics_root = root;
     h.bound = h.mesh_bound = false;  // the translated root signature is set again at its next draw
   }
-  for (size_t k = 0; k < rs.parameters.size() && k < HostList::kParams; ++k) {
+  // The title's arguments at its slots (a merged root signature keeps the title's slots and types).
+  for (size_t k = 0; k < rs.parameters.size() && k < title_rs.parameters.size() && k < HostList::kParams; ++k) {
     const RootParameter& p = rs.parameters[k];
     const UINT slot = static_cast<UINT>(k);
     switch (p.type) {
@@ -1661,7 +1683,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
                      const void* root_object, const Indirect* indirect) {
   if (indirect) {
     if (op_left_out(h.pipeline, "indirect dispatch")) return;
-    if (!bind_lifted(h, list, rs, root_object, true)) {
+    if (!bind_lifted(h, list, rs, root_object, pso, true)) {
       ++g_dispatches_skipped;
       return;
     }
@@ -1696,7 +1718,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
   }
   if (gx == 0 || gy == 0 || gz == 0) return;
   if (op_left_out(h.pipeline, "dispatch")) return;
-  if (!bind_lifted(h, list, rs, root_object, true)) {
+  if (!bind_lifted(h, list, rs, root_object, pso, true)) {
     ++g_dispatches_skipped;
     return;
   }
@@ -2553,7 +2575,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
   // Lifted mode: the title's root signature and arguments (bind_lifted); else the translated ones.
   const void* root_object = h.root_signature ? h.root_signature : rs_object;
-  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, false) : !bind_translated_draw(h, list, *rs, indirect)) {
+  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, pso, false) : !bind_translated_draw(h, list, *rs, indirect)) {
     if (lifted_graphics()) ++g_draws_skipped;
     return;
   }
@@ -2696,7 +2718,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   }
   // Lifted mode: the title's root signature and arguments (bind_lifted); else the translated ones.
   const void* root_object = h.root_signature ? h.root_signature : rs_object;
-  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, false) : !bind_translated_mesh(h, list, *rs, root, indirect)) {
+  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, pso, false) : !bind_translated_mesh(h, list, *rs, root, indirect)) {
     if (lifted_graphics()) ++g_draws_skipped;
     return;
   }
@@ -5987,6 +6009,7 @@ void frame_present() {
          static_cast<unsigned long long>(g_gpu_copies.load() + g_texel_copies.load()),
          static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
          static_cast<unsigned long long>(g_clears_skipped.load()));
+    if (lifted_mode()) logf("frame %llu: lifted pipelines: %s", static_cast<unsigned long long>(f.frame), lifted_pipeline_counts().c_str());
     logf("frame %llu: skipped so far: %s", static_cast<unsigned long long>(f.frame), skip_counts().c_str());
     if (traced_summary(f.frame)) {
       report_pipeline_stats();  // AMERICAS_PIPELINE_STATS
