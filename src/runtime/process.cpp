@@ -807,6 +807,8 @@ void* TitleProcess::resolve_import(std::string_view dll_view, std::string_view f
       }
       return stubs_.stub(dll, label, "not on this PC");
     case loader::Route::Title: {
+      // A title module we serve ourselves (FidelityFX on its PC build: hle/fidelityfx.cpp).
+      if (const hle::Function* f = fn.empty() ? nullptr : registry_.find(dll, fn)) return f->address;
       std::string error;
       MappedImage* t = loaded_ ? load_module(dll, error) : require_module(dll, error);
       if (!t) return stubs_.stub(dll, label, "title module did not load: " + error);

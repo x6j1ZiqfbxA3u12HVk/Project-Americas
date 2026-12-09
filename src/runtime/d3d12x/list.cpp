@@ -5570,6 +5570,7 @@ const char* op_name(uint16_t op) {
     case kWaitValue64: return "Wait64BitValueX";
     case kReset: return "ResetX";
     case kBarrier: return "Barrier";
+    case kHostStep: return "HostStep";
     default: return nullptr;
   }
 }
@@ -5577,6 +5578,38 @@ const char* op_name(uint16_t op) {
 const Recording* recording_of(const void* list) {
   Object* o = object_of_kind(list, list_kind());
   return o ? &static_cast<CommandList*>(o)->rec : nullptr;
+}
+
+bool record_host_step(void* list, const std::vector<std::pair<const void*, D3D12_RESOURCE_STATES>>& resources,
+                      const std::function<void(ID3D12GraphicsCommandList*, const std::vector<ID3D12Resource*>&)>& run) {
+  Object* o = object_of_kind(list, list_kind());
+  if (!o) return false;
+  CommandList* l = static_cast<CommandList*>(o);
+  Command c;
+  c.op = kHostStep;
+  l->rec.commands.push_back(c);
+  note_state(l->host, l->rec.commands.back(), static_cast<uint32_t>(l->rec.commands.size() - 1));
+  present::GpuUse use;
+  if (!use.ok()) return false;
+  ID3D12GraphicsCommandList* host = host_begin(l);
+  if (!host) return false;
+  HostList& h = l->host;
+  if (h.replay) {
+    h.replay = false;
+    replay_state(l);
+  }
+  std::vector<ID3D12Resource*> textures;
+  for (const auto& [resource, state] : resources) {
+    ID3D12Resource* t = resource ? host_texture(resource) : nullptr;
+    if (t) host_use(h, t, state);
+    textures.push_back(t);
+  }
+  run(host, textures);
+  // What the step bound is not the list's: its root signatures and heaps are set again.
+  h.bound = h.mesh_bound = h.heaps_set = h.compute_bound = false;
+  h.native_heaps[0] = h.native_heaps[1] = nullptr;
+  h.native_compute_root = h.native_graphics_root = nullptr;
+  return true;
 }
 
 std::atomic<uint64_t> g_last_submitted{0};  // the host fence of the latest submission

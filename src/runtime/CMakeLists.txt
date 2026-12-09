@@ -30,6 +30,7 @@ add_library(am_runtime STATIC
   hle/wait_trace.cpp
   hle/audio_streams.cpp
   hle/d3d12x.cpp
+  hle/fidelityfx.cpp
   d3d12x/bindings.cpp
   d3d12x/native_views.cpp
   d3d12x/feedback.cpp

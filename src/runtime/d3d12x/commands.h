@@ -98,6 +98,7 @@ enum Op : uint16_t {
   kReset = 139,                // ResetX
   kSetQuadSampleMask = 142,    // OMSetSampleMaskX: a sample mask a pixel of each 2x2 quad
   kBarrier = 146,
+  kHostStep = 0xF000,  // ours, not a console slot: record_host_step
 };
 
 const char* op_name(uint16_t op);
@@ -119,6 +120,15 @@ struct Recording {
   bool closed = false;
 };
 const Recording* recording_of(const void* list);
+
+// A step of the host's own on a title list (hle/fidelityfx.cpp: AMD's PC FidelityFX upscaling in
+// place of the console build's): at this point of the list's host recording, each console
+// resource's host texture moved into its state, then `run` with the host list and those textures
+// (nullptr where a resource has none). The list's root signatures and heaps are set again after
+// it. Kept in the recording as a command of its own (kHostStep), which replays leave out. False
+// when `list` is not a title list or has no host list now (the step did not run).
+bool record_host_step(void* list, const std::vector<std::pair<const void*, D3D12_RESOURCE_STATES>>& resources,
+                      const std::function<void(ID3D12GraphicsCommandList*, const std::vector<ID3D12Resource*>&)>& run);
 
 // queue.cpp's ExecuteCommandLists2X: submits the lists' host command lists, in order (their
 // memory-value waits already met, or let go).

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime/hle/fidelityfx.h"
 #include "runtime/log.h"
 #include "runtime/process.h"
 
@@ -24,11 +25,12 @@ constexpr size_t kBlockSize = 0x6f8;
 // The upscaler pick, frame_upscaler_pick_mode (+0x7e93f0; ref\larp-main hooks.rs UpscalerMode):
 // on a Series S it answers 7, AMD's FidelityFX upscaler (amd_fidelityfx_upscaler_xbox.dll, whose
 // 20 programs are its own, not the game's archives'), elsewhere 6, the title's own temporal
-// upscaler. Until FidelityFX's programs are lifted its passes are skipped and the 3D picture is
-// black (run 66), so for now (the user, 2026-12-09) the title's own: the Series S answer
-// `mov ecx, 7` (less one when the caps lack 0x40, which FidelityFX's backend always sets) becomes
-// 6, the rest of the function as it was. AMERICAS_TITLE_SETTINGS=upscaler=fidelityfx keeps the
-// title's pick.
+// upscaler. FidelityFX runs on AMD's PC build (hle/fidelityfx.cpp) when that is there, and the
+// pick is kept. Without it the console build's passes are skipped and the 3D picture is black
+// (run 66), so then the title's own: the Series S answer `mov ecx, 7` (less one when the caps lack
+// 0x40, which FidelityFX's backend always sets) becomes 6, the rest of the function as it was.
+// AMERICAS_TITLE_SETTINGS=upscaler=fidelityfx keeps the pick anyway; upscaler=title patches it
+// even with the PC build.
 constexpr uint32_t kPickRva = 0x7e9414;
 // cmp cl, 1; mov ecx, 7; sbb ecx, 0
 constexpr uint8_t kPickSeriesS[] = {0x80, 0xF9, 0x01, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x83, 0xD9, 0x00};
@@ -63,6 +65,7 @@ struct Choice {
 Choice g_choice[kFieldCount];
 bool g_keep_title = false;
 bool g_fidelityfx = false;  // the title's own upscaler pick (FidelityFX on a Series S)
+bool g_title_upscaler = false;  // upscaler=title: the title's temporal upscaler even with FidelityFX's PC build
 
 using Apply = uint64_t (*)(uint64_t manager, uint8_t* block, uint64_t flag, uint64_t r9);
 Apply g_apply = nullptr;  // the title's apply, through its stub
@@ -101,6 +104,9 @@ void read_choices() {
     bool known = false;
     if (item == "upscaler=fidelityfx") {
       g_fidelityfx = true;
+      known = true;
+    } else if (item == "upscaler=title") {
+      g_title_upscaler = true;
       known = true;
     } else if (eq != std::string::npos) {
       for (size_t k = 0; k < kFieldCount; ++k) {
@@ -164,7 +170,10 @@ void use_title_upscaler(uint8_t* base, size_t size) {
 void install_title_settings(uint8_t* base, size_t size) {
   if (size < kApplyRva + sizeof kApplyEntry) return;  // not this title (the test fixture is small)
   read_choices();
-  if (!g_fidelityfx) use_title_upscaler(base, size);
+  // FidelityFX on the PC build when it is there (hle/fidelityfx.cpp): the title's pick kept.
+  const bool pc_fidelityfx = !g_title_upscaler && hle::fidelityfx_on_pc();
+  if (!g_fidelityfx && !pc_fidelityfx) use_title_upscaler(base, size);
+  if (pc_fidelityfx) g_fidelityfx = true;
   uint8_t* at = base + kApplyRva;
   if (std::memcmp(at, kApplyEntry, sizeof kApplyEntry) != 0) {
     logf("title settings: the settings apply is not where build 1.0.2.1 has it; the title's settings are kept");
@@ -194,7 +203,7 @@ void install_title_settings(uint8_t* base, size_t size) {
   for (size_t k = 0; k < kFieldCount; ++k) {
     ours += std::string(" ") + kFields[k].name + "=" + (g_choice[k].set ? std::to_string(g_choice[k].value) : std::string("title's"));
   }
-  logf("title settings: %s:%s", g_keep_title ? "the title's kept (AMERICAS_TITLE_SETTINGS=title)" : g_fidelityfx ? "ray tracing off, the rest the title's own" : "ray tracing off, the title's own temporal upscaler (FidelityFX not lifted yet), the rest the title's own",
+  logf("title settings: %s:%s", g_keep_title ? "the title's kept (AMERICAS_TITLE_SETTINGS=title)" : g_fidelityfx ? (pc_fidelityfx ? "ray tracing off, FidelityFX on its PC build, the rest the title's own" : "ray tracing off, the rest the title's own") : "ray tracing off, the title's own temporal upscaler, the rest the title's own",
        g_keep_title ? "" : ours.c_str());
 }
 
