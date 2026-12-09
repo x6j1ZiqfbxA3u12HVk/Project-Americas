@@ -236,6 +236,31 @@ bool compiler_crashes_on(const GraphicsRecipe& r) {
   return true;
 }
 
+// Lifted compute programs AMD's compiler ran out of memory or crashed on in a prebuild
+// (prebuild-skip.txt, "lifted <marker>"; it stands until the program is lifted anew). In a game run
+// the same compile ran on one thread through the whole world load and took the process's commit
+// with it (runs 35-41: 24ea80d5..., past the PC's 24 GiB of RAM in the prebuild); so it is not
+// made and its dispatches are skipped, as a graphics pipeline's draws are.
+bool lifted_compiler_fails_on(const std::string& marker) {
+  static const std::set<std::string> skip = [] {
+    std::set<std::string> out;
+    TitleProcess* p = process();
+    if (!p || p->cache_dir().empty()) return out;
+    for (const std::string& s : skip_list(p->cache_dir())) {
+      if (s.rfind("lifted ", 0) == 0) out.insert(s.substr(7));
+    }
+    return out;
+  }();
+  if (skip.empty() || !skip.count(marker)) return false;
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("gpu: lifted CS %s: not made (AMD's compiler ran out of memory or crashed on it in a prebuild, prebuild-skip.txt; its "
+         "dispatches are skipped)",
+         marker.c_str());
+  }
+  return true;
+}
+
 void save_once(const std::string& name, const uint8_t* bytes, size_t size) {
   static std::mutex lock;
   static std::set<std::string> saved;
@@ -551,10 +576,17 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
   if (uint32_t g[3]; dxil_group_size(code, g)) {
     for (int i = 0; i < 3; ++i) p->compute_threads[i] = g[i];
   }
+  if (lifted_compiler_fails_on(marker)) {
+    ++g_compute_refused;
+    p->compute_done = true;
+    release(p);
+    return;
+  }
   if (code.size() > kLargeDxil && !large_lane) {
     large_pipeline_maker().add([p] { make_lifted_compute(p, true); });
     return;
   }
+  const uint64_t large_start = large_lane ? GetTickCount64() : 0;
   std::vector<uint8_t> blob;
   const LiftedRoot* lifted = nullptr;
   ID3D12RootSignature* root = lifted_pipeline_root(p->root_signature, {marker}, blob, &lifted);
@@ -572,6 +604,10 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     m->pso.Attach(made);
     note_pipeline_root(made, lifted);
     ++(SUCCEEDED(m->hr) ? g_compute_made : g_compute_refused);
+    if (large_lane) {  // the driver can take minutes and GBs over these: said with their time
+      logf("gpu: lifted CS %s (%zu KiB of DXIL, the large lane) %s in %.1f s", marker.c_str(), code.size() >> 10,
+           SUCCEEDED(m->hr) ? "made" : "refused", static_cast<double>(GetTickCount64() - large_start) / 1000.0);
+    }
     static std::atomic<int> told{0};
     if (FAILED(m->hr) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
       logf("gpu: lifted compute pipeline for %s (%zu bytes of DXIL) refused (0x%08lx): %s", marker.c_str(), code.size(),

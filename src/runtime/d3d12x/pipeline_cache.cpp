@@ -567,6 +567,16 @@ std::set<std::string> skip_list(const fs::path& cache) {
   size_t retried = 0;
   for (const Entry& e : entries) {
     bool stands = e.when > 0;
+    if (e.name.rfind("lifted ", 0) == 0) {
+      // A lifted program: its lifted DXIL (shaders\lifted\<marker>.dxil), not a translation's;
+      // lifted anew (a lifter fix) it is tried again.
+      const auto when = fs::last_write_time(cache / "shaders" / "lifted" / (e.name.substr(7) + ".dxil"), ec);
+      const int64_t t = ec ? -1 : std::chrono::duration_cast<std::chrono::seconds>(std::chrono::clock_cast<std::chrono::system_clock>(when).time_since_epoch()).count();
+      stands = stands && t >= 0 && t <= e.when;
+      if (stands) out.insert(e.name);
+      else ++retried;
+      continue;
+    }
     for (const std::string& p : named_programs(e.name)) stands = stands && newest[p] >= 0 && newest[p] <= e.when;
     if (stands) out.insert(e.name);
     else ++retried;

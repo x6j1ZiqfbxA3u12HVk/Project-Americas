@@ -98,6 +98,29 @@ What the SDK says (gdkx-docs, D3D12.X descriptor pages) and what the furthest re
 Installed (2026-12-08, `cache\shaders\lift-install\<stage>`): CS 2,610 of 2,682 (64 ray-tracing
 programs, 8 refused), VS 2,191 of 2,191, PS 12,054 of 12,056, MS 8,765, ES 195, GS 195.
 
+**A program AMD's compiler cannot finish (2026-12-08/09).** Runs 35-41 each had one compute
+pipeline that never finished: 24ea80d5 (`8ae931bd...`), a random placement with a neighbourhood
+search the back end unrolled (10,922 blocks, 1,895 tests of bit 29 of a typed buffer; 10,865 of
+the blocks inside one loop, 5,331 inside a nested one; 1,942, 1,930 and 968 early exits into
+three blocks). AMD's driver compiled it on its own thread through the whole world load while the
+process's commit grew until it ran out (run 35). In RGA (gfx1200, `rga-2.15`, its own
+`amdxc64.dll`) its memory grows steadily, about 65 MB/s for 250 s to about 19 GiB, drops, then
+climbs past the PC's 24 GiB within a minute: the two phases the 2026-11-27 measurements found
+(docs/archive/HANDOFF-2026-11-24-to-11-30.md, "The giants in AMD's driver"). A stack sample of
+the compile (dbghelp, lab) puts nearly all of it under one function of AMD's own back end, not
+its LLVM part. Lab variants of the lifted program, each past 24 GiB like the original (360 s):
+exits rerouted through guards at the joins (a selector set at each exit, passed on at each join;
+done on SSA after the optimizer it validated and ran right on the GPU in a test, 4,800 exits
+through 3,390 guards): 138 s, worse; one annotateHandle per handle (1,527 made where each
+handle is, not at each use): 306 s; the 33 unused wave ballots dropped: 288 s; scalar branches'
+conditions read from the first lane (uniform to the driver): 291 s. Earlier: the skip-optimization
+flag, removing loops, read-first-lanes kept (all 11-27, or tonight's first try). So no change of
+form found so far makes it fit; the ways on are the 11-27 ones (split it into several dispatches;
+a one-time build with the page file, which the prebuild's limit at physical memory does not allow
+now; keep shrinking it). Meanwhile a lifted program on `prebuild-skip.txt` is not made in game
+runs (its dispatches skipped, logged) until it is lifted anew (the entry then no longer stands,
+`skip_list`), so it no longer takes the process's commit.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to

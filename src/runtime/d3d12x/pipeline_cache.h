@@ -46,10 +46,11 @@ void set_compile_slots(int slots);
 std::string pipeline_cache_counts();
 
 // cache\d3d12\prebuild-skip.txt: what a compile crashed on or ran out of memory on, one a line,
-// "<name><TAB><unix seconds>" (names: "graphics <VS16> / <PS16>", "mesh <MS16> / <PS16>", or a
-// compute program's marker). An entry stands only while the DXIL of every program it names is
-// older than it: a program translated anew (a translator fix) is tried again, and if it still
-// crashes it is listed again. Entries without a time (older lists) are tried again once.
+// "<name><TAB><unix seconds>" (names: "graphics <VS16> / <PS16>", "mesh <MS16> / <PS16>", a
+// compute program's marker, or "lifted <marker>"). An entry stands only while the DXIL of every
+// program it names is older than it (a lifted one's: shaders\lifted\<marker>.dxil): a program
+// translated or lifted anew is tried again, and if it still crashes it is listed again. Entries
+// without a time (older lists) are tried again once.
 std::set<std::string> skip_list(const std::filesystem::path& cache);
 void add_to_skip_list(const std::filesystem::path& cache, const std::string& name);
 

@@ -72,7 +72,7 @@ const std::map<std::string, std::string> learned_moves = [] {
   if (GetEnvironmentVariableA("AMERICAS_LIFT_MOVES", buf, sizeof buf) > 0 && buf[0] == '0') return out;
   std::ifstream f(AM_LIFT_MOVES_FILE);
   for (std::string line; std::getline(f, line);) {
-    while (!line.empty() && (line.back() == '' || line.back() == ' ')) line.pop_back();
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
     const size_t tab = line.find('	');
     if (line.empty() || line[0] == '#' || tab == std::string::npos) continue;
     out[line.substr(0, tab)] = line.substr(tab + 1);
