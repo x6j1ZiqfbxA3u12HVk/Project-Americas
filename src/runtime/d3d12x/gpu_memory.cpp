@@ -1871,6 +1871,12 @@ void release_view_slot(uint32_t index) {
   if (GpuMemory* m = ready()) m->release_view(index);
 }
 
+void release_unused_view_slot(uint32_t index) {
+  if (!index) return;
+  std::lock_guard g(memory().lock);
+  if (GpuMemory* m = ready()) m->release_view(index);
+}
+
 void view_slot_bits(std::vector<uint32_t>& bits, uint64_t* generation) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();

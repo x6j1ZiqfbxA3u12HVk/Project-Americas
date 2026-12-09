@@ -45,6 +45,8 @@ D3D12_SAMPLER_DESC sampler_from(const uint32_t w[4], bool& compare) {
   return d;
 }
 
+uint64_t Bindings::version_without() const { return lifted_mode() ? 0 : table_version + 1; }
+
 bool Bindings::slot_check() {
   static const bool on = GetEnvironmentVariableA("AMERICAS_SLOT_CHECK", nullptr, 0) != 0;
   return on;
@@ -63,6 +65,56 @@ void Bindings::note_made(uint64_t address) {
   if (it == gone_at.end()) return;
   if (GetTickCount64() - it->second.tick < kProtectMs) ++refaults_by[it->second.cause];
   gone_at.erase(it);
+}
+
+void Bindings::push_texture(Texture&& t) {
+  const uint32_t k = static_cast<uint32_t>(textures.size());
+  by_address.emplace(t.address, k);
+  by_view[t.view] = k;
+  largest_texture = std::max(largest_texture, t.size);
+  textures.push_back(std::move(t));
+}
+
+void Bindings::erase_texture(size_t k) {
+  const auto unindex = [this](size_t at) {
+    const Texture& t = textures[at];
+    for (auto [it, end] = by_address.equal_range(t.address); it != end; ++it) {
+      if (it->second == at) {
+        by_address.erase(it);
+        break;
+      }
+    }
+    if (const auto v = by_view.find(t.view); v != by_view.end() && v->second == at) by_view.erase(v);
+  };
+  unindex(k);
+  const size_t last = textures.size() - 1;
+  if (k != last) {
+    for (auto [it, end] = by_address.equal_range(textures[last].address); it != end; ++it) {
+      if (it->second == last) {
+        it->second = static_cast<uint32_t>(k);
+        break;
+      }
+    }
+    if (const auto v = by_view.find(textures[last].view); v != by_view.end() && v->second == last) v->second = static_cast<uint32_t>(k);
+    textures[k] = std::move(textures[last]);
+  }
+  textures.pop_back();
+}
+
+void Bindings::clear_textures() {
+  textures.clear();
+  by_address.clear();
+  by_view.clear();
+  largest_texture = 0;
+}
+
+void Bindings::erase_image_of(const Texture& t) {
+  if (const shader::ImageBinding* it = images.find(t.words); it && it->srv == t.view) {
+    images.erase(it);
+    return;
+  }
+  const uint32_t view = t.view;
+  images.erase_if([view](const shader::ImageBinding& i) { return i.srv == view; });
 }
 
 std::string Bindings::drop_line() const {
@@ -100,7 +152,7 @@ void Bindings::forget() {
   next_sampler = 0;
   sampler_bindings.clear();
   images.clear();
-  textures.clear();
+  clear_textures();
   target_copies.clear();
   host_views.clear();
   table.Reset();
@@ -143,6 +195,7 @@ void Bindings::forget() {
   g_table_address.store(0, std::memory_order_release);
   usable = false;
   lost = true;
+  ++generation;
 }
 
 void Bindings::renew() {
@@ -513,29 +566,21 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   // than its copy has memory for is dropped instead (as an overlapped one: only the table names
   // it); the shaders ask for it again and it is made from the new first held level. Before the
   // uploads, which keep pointers into `textures`.
-  if (levels_on_demand() && std::any_of(textures.begin(), textures.end(), [](const Texture& tex) { return tex.dirty && tex.first_level; })) {
-    std::vector<uint64_t> starts;
-    for (const Texture& tex : textures) starts.push_back(tex.address);
-    std::sort(starts.begin(), starts.end());
+  if (levels_on_demand()) {
     size_t remade = 0;
-    for (auto it = textures.begin(); it != textures.end();) {
-      if (!it->dirty || !it->first_level) {
-        ++it;
+    for (size_t k = 0; k < textures.size();) {
+      Texture& tex = textures[k];
+      if (!tex.dirty || !tex.first_level || first_held_level(tex.address, tex.layout, next_texture_after(tex.address)) >= tex.first_level) {
+        ++k;
         continue;
       }
-      const auto next = std::upper_bound(starts.begin(), starts.end(), it->address);
-      if (first_held_level(it->address, it->layout, next == starts.end() ? UINT64_MAX : *next) >= it->first_level) {
-        ++it;
-        continue;
-      }
-      const uint32_t view_index = it->view;
-      images.erase_if([view_index](const shader::ImageBinding& i) { return i.srv == view_index; });
-      note_gone(it->address, kDropLevels);
-      evicted.push_back({frames, 0, g_drop_epoch.load(), std::move(it->resource), view_index, table_version + 1, it->address, 1, it->host_bytes});
+      erase_image_of(tex);
+      note_gone(tex.address, kDropLevels);
+      evicted.push_back({frames, 0, g_drop_epoch.load(), std::move(tex.resource), tex.view, version_without(), tex.address, 1, tex.host_bytes});
       ++g_drop_epoch;
       ++evictions;
       ++remade;
-      it = textures.erase(it);
+      erase_texture(k);  // the last texture comes to k: looked at next
       table_dirty = true;
     }
     if (remade) {
@@ -701,6 +746,14 @@ void Bindings::flush(ID3D12GraphicsCommandList* list) {
   // Freed once the GPU has run the lists that read them.
   reclaim();
   recording = list;
+  // Lifted programs bind the views the native heaps make (native_views.cpp) and read no binding
+  // table: its hash of every image (50,000 in the world) built and uploaded (up to 16 MiB) at each
+  // submission that made or dropped a texture, under this lock, the misses' readback and the
+  // translated programs' feedback are not theirs.
+  if (lifted_mode()) {
+    table_dirty = false;
+    return;
+  }
   take_misses();
   feedback_take();
   std::vector<uint32_t> slot_bits;
@@ -983,11 +1036,11 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   if (!copies.empty()) {
     for (auto& [copy, view] : copies) {
       b.note_gone(0, Bindings::kDropTargetCopy);
-      b.evicted.push_back({b.frames, 0, epoch, std::move(copy), view, b.table_version + 1, 0, 4});
+      b.evicted.push_back({b.frames, 0, epoch, std::move(copy), view, b.version_without(), 0, 4});
     }
     b.table_dirty = true;
   }
-  const uint64_t version = slots.empty() ? 0 : b.table_version + 1;  // in the table: until a table without it has run
+  const uint64_t version = slots.empty() ? 0 : b.version_without();  // in the table: until a table without it has run
   b.note_gone(0, Bindings::kDropConsole);
   b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0], version, 0, 3});
   for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k], version, 0, 3});
@@ -1002,45 +1055,18 @@ void bindings_frame_ended() {
 
 namespace {
 
-// (census, docs/notes/memory-plan.md step 2) Our copies hold every level of a texture; the title
-// places a texture's whole chain but may hold only its smaller levels: the larger levels' memory
-// not mapped, or holding the next texture (ref\jaxe-main, tiles.rs). A level counts as held when
-// all of its title memory is there (the page table maps it: the title's GPU mappings of physical
-// pages, which have no CPU memory at that address; or it is committed: allocations no window has
-// opened yet) and it ends before the next texture starts; the levels
-// above the first held one are what levels on demand would not make. One-plane, one-layer
-// textures; their share of our copy's memory is estimated by their share of the title's bytes.
-std::string held_levels_census(const std::vector<Texture>& textures) {
-  std::vector<uint64_t> starts;
-  starts.reserve(textures.size());
-  for (const Texture& t : textures) starts.push_back(t.address);
-  std::sort(starts.begin(), starts.end());
-  uint64_t partial = 0, title_unheld = 0, host_unheld = 0, none_held = 0, host_all = 0, on_demand = 0, on_demand_saved = 0;
+// What levels on demand leaves out: the copies made from a held level and the video memory their
+// levels above it would take (each texture's own fields). The census of every texture's held
+// levels that this line carried before (memory-plan step 2's research: a memory query a level of
+// 50,000 textures, under this lock, at every memory line) is gone with the research done.
+std::string levels_line(const std::vector<Texture>& textures) {
+  uint64_t on_demand = 0, saved = 0;
   for (const Texture& t : textures) {
-    host_all += t.host_bytes;
-    if (t.first_level) {
-      ++on_demand;
-      on_demand_saved += t.full_bytes > t.host_bytes ? t.full_bytes - t.host_bytes : 0;
-    }
-    const TextureLayout& l = t.layout;
-    if (l.planes != 1 || l.layers != 1 || l.mips < 2 || l.subresources.size() < l.mips || !l.size) continue;
-    const auto next = std::upper_bound(starts.begin(), starts.end(), t.address);
-    const uint32_t first_held = first_held_level(t.address, l, next == starts.end() ? UINT64_MAX : *next);
-    if (first_held == 0) continue;
-    if (first_held == l.mips) {
-      ++none_held;
-      continue;
-    }
-    uint64_t bytes = 0;
-    for (uint32_t m = 0; m < first_held; ++m) bytes += l.subresources[m].size;
-    ++partial;
-    title_unheld += bytes;
-    host_unheld += static_cast<uint64_t>(static_cast<double>(t.host_bytes) * static_cast<double>(bytes) / static_cast<double>(l.size));
+    if (!t.first_level) continue;
+    ++on_demand;
+    saved += t.full_bytes > t.host_bytes ? t.full_bytes - t.host_bytes : 0;
   }
-  return "held levels: " + std::to_string(partial) + " textures hold only their smaller levels (" + format_bytes(title_unheld) +
-         " of title memory, about " + format_bytes(host_unheld) + " of our " + format_bytes(host_all) + " of copies), " +
-         std::to_string(none_held) + " hold none; levels on demand: " + std::to_string(on_demand) + " textures made from a held level (" +
-         format_bytes(on_demand_saved) + " not made)";
+  return "levels on demand: " + std::to_string(on_demand) + " textures made from a held level (" + format_bytes(saved) + " not made)";
 }
 
 }  // namespace
@@ -1060,8 +1086,8 @@ std::string host_memory_counts() {
            ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +
            std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +
            ", watched writes tried again " + std::to_string(mem::retried_watched_writes()) + "; ";
-    text += held_levels_census(bindings().textures) + "; ";
-    text += bindings().feedback_line() + "; ";
+    text += levels_line(bindings().textures) + "; ";
+    if (!lifted_mode()) text += bindings().feedback_line() + "; ";
   }
   text += ledger_line() + "; " + host_target_cover();
   if (const std::string more = gpu_memory_counts(); !more.empty()) text += "; " + more;

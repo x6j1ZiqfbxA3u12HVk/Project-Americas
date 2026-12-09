@@ -100,6 +100,9 @@ uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
 // Gives a slot back (once no submitted work reads it): the next allocation takes it. The slot
 // holds a null view until then: a stale read of it reads zeros, not a freed texture's memory.
 void release_view_slot(uint32_t index);
+// A slot whose view nothing was given (no table, heap or copy named it): free again at once, no
+// release pass of the native heaps (whose pass would make null the copies of the slot's next view).
+void release_unused_view_slot(uint32_t index);
 // The heap's slots in use, a bit each (the page table, windows, the null view, views handed out
 // and not given back): 65536 bits in 2048 words. `generation` counts the changes.
 void view_slot_bits(std::vector<uint32_t>& bits, uint64_t* generation);

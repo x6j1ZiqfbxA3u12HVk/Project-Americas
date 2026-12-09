@@ -134,6 +134,7 @@ struct Texture {
   bool watched = false;
   std::vector<std::pair<uint64_t, uint64_t>> watch_ranges;
   uint32_t view = 0;  // its view slot (the table's srv index)
+  uint32_t words[8] = {};  // the T# it was made for (its entry in `images`)
   // The frame (Bindings::frames) it was last made, named again by a T# (a view of it, a miss) or
   // written: the budget drops the least recently used first (drop_least_used).
   uint64_t last_use = 0;
@@ -146,8 +147,10 @@ struct Texture {
 constexpr uint64_t kProtectMs = 60000;
 
 struct Bindings;
+// Under the bindings' lock. With `held` (that lock, as the caller holds it), a texture made from
+// title memory is made with the lock let go, and the lock is held again on return.
 void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
-                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout);
+                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout, std::unique_lock<std::mutex>* held = nullptr);
 // A depth texture's binding made on its twin: its reads from the depth texture itself.
 void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* console_depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& view);
 // Every T# made (diagnosis: which ones a depth texture's memory had before it, bindings_report_views_in).
@@ -172,8 +175,6 @@ size_t drop_least_used(Bindings* b, uint64_t bytes);
 // when none is. One-plane, one-layer layouts (others: 0).
 bool title_committed(uint64_t at, uint64_t size);
 uint32_t first_held_level(uint64_t address, const TextureLayout& layout, uint64_t next_start);
-// The start of the first texture after `address` (UINT64_MAX: none).
-uint64_t next_texture_start(const std::vector<Texture>& textures, uint64_t address);
 // Textures whose title memory holds only their smaller levels are made as reserved textures with
 // memory from the first held level on (default; AMERICAS_LEVELS_ON_DEMAND=0: off).
 bool levels_on_demand();
@@ -276,12 +277,46 @@ struct Bindings {
   std::mutex lock;
   bool started = false, usable = false;
   bool lost = false;  // a reattach forgot the host objects (forget): made again at the next ready()
+  uint64_t generation = 0;  // forgets so far: a texture made with the lock let go across one is not kept
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12DescriptorHeap> samplers;
   UINT sampler_step = 0, next_sampler = 0;
   ImageList images;
   std::vector<shader::SamplerBinding> sampler_bindings;
   std::vector<Texture> textures;
+  // `textures` by title address (several may start at one) and by view slot, as indices, and the
+  // largest one's size (how far before an address a texture over it can start). Kept by
+  // push_texture and erase_texture: an erase moves the last texture into the gap, so no erase
+  // shifts the rest and each index mends one entry. add_texture's checks (the textures a new one
+  // overlaps, the next one's start, a T# named again), check_live and apply_title_writes walked
+  // every texture for each texture made or range written: run 53, 0.83 ms a texture made among
+  // 50,000, under this lock, which the title's threads making views wait for.
+  std::multimap<uint64_t, uint32_t> by_address;
+  std::unordered_map<uint32_t, uint32_t> by_view;
+  uint64_t largest_texture = 0;
+  void push_texture(Texture&& t);
+  void erase_texture(size_t k);  // the last texture moves to k
+  void clear_textures();
+  // f(index) for every texture over [lo, hi); f neither adds nor erases textures.
+  template <class F>
+  void each_texture_over(uint64_t lo, uint64_t hi, F&& f) {
+    if (lo >= hi) return;
+    for (auto it = by_address.lower_bound(lo > largest_texture ? lo - largest_texture : 0); it != by_address.end() && it->first < hi; ++it) {
+      const Texture& t = textures[it->second];
+      if (lo < t.address + t.size) f(static_cast<size_t>(it->second));
+    }
+  }
+  // The start of the first texture after `address` (UINT64_MAX: none).
+  uint64_t next_texture_after(uint64_t address) const {
+    const auto it = by_address.upper_bound(address);
+    return it == by_address.end() ? UINT64_MAX : it->first;
+  }
+  Texture* texture_of_view(uint32_t view) {
+    const auto it = by_view.find(view);
+    return it == by_view.end() ? nullptr : &textures[it->second];
+  }
+  // A dropped texture's image out of `images`: its T#'s entry (found by the words), else by its view.
+  void erase_image_of(const Texture& t);
   // Copies of render targets in another format (see target_has_copies).
   struct TargetCopy {
     ComPtr<ID3D12Resource> target, copy;
@@ -380,6 +415,9 @@ struct Bindings {
   // an older table back over a newer one: views of textures freed since, a GPU page fault.)
   uint64_t table_version = 0;  // the newest uploaded
   uint64_t version_done = 0;   // the newest the GPU has run
+  // The first table version without a texture dropped now: the next one; 0 in lifted mode, which
+  // uploads no table (lifted programs bind the native heaps' views), so no texture is in one.
+  uint64_t version_without() const;
   struct VersionUpload {
     uint64_t version, fence;
     const void* list;
@@ -490,7 +528,7 @@ struct Bindings {
 
   // A texture the title described itself (it wrote the T# into memory, no view call of ours):
   // made from the descriptor's own fields.
-  bool add_from_descriptor(const uint32_t words[8]);
+  bool add_from_descriptor(const uint32_t words[8], std::unique_lock<std::mutex>* held = nullptr);
 
   // A texture's upload in three steps: begin_upload (under the lock: watched, its upload buffer
   // mapped), fill_upload (its bytes read and detiled into that buffer: no shared state, so the

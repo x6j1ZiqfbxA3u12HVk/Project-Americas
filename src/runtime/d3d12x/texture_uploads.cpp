@@ -218,6 +218,7 @@ bool gpu_uploads_on() {
 // title's thread-start code (its TLS callbacks and DLL entry points, process.cpp on_thread), which
 // waited for a title lock whose holder waited for ours: a game run froze in the menus so.
 struct UploadWorkers {
+  std::mutex runs;  // held by run() for its whole job
   std::mutex lock;
   std::condition_variable wake, done;
   std::function<void(size_t)> job;
@@ -256,7 +257,10 @@ struct UploadWorkers {
 
   // Runs f(0) ... f(n - 1) on the workers and this thread; returns once every worker has taken this
   // job and finished it (so none takes it late), all done.
+  // One job at a time: a second caller waits for the first's (its job and count would be
+  // overwritten under the workers; the heap scans' texture asks run here too, native_views.cpp).
   void run(size_t n, const std::function<void(size_t)>& f) {
+    std::lock_guard one(runs);
     {
       std::lock_guard g(lock);
       if (!workers) {

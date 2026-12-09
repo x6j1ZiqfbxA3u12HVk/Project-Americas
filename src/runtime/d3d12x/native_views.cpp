@@ -1587,7 +1587,9 @@ void native_make_written() {
     std::vector<Native::Image> images(keys.size());
     std::vector<char> found(keys.size());
     const auto a0 = std::chrono::steady_clock::now();
-    for (size_t k = 0; k < keys.size(); ++k) found[k] = ask_image(n, keys[k], &images[k]);
+    // On every hardware thread: textures are made with the bindings' lock let go (add_texture),
+    // each T# by one thread. One by one they took 0.93 s of a world frame (run 53).
+    run_on_upload_workers(keys.size(), [&](size_t k) { found[k] = ask_image(n, keys[k], &images[k]); });
     n.image_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - a0).count()),
                          std::memory_order_relaxed);
     std::lock_guard g(n.lock);

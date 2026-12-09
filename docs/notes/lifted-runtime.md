@@ -169,6 +169,25 @@ private memory, never those mapped pages); a range D3D12 refused is not asked ag
 told so without a query. Run 53: the title's recording threads waited on the lock 2.2 of 100
 thread-seconds (run 52: 53.9), 1807 frames by 130k storage requests, no loss.
 
+Then what lifted mode ran and did not need, and the bindings' walks of every texture (run 53's
+sampler and counters; the loading screen fell from 33 ms a frame to 300-800 ms while the world's
+textures were made behind it). Removed in lifted mode: the translated programs' binding table (a
+hash of every image built and uploaded, up to 16 MiB, at each submission that made or dropped a
+texture, under the bindings' lock the title's threads making views wait for), its misses' and
+the feedback buffer's readbacks; a dropped texture is in no table (version 0), so it waits only for
+the native heaps' copies and its fence. Removed: the memory line's census of every texture's held
+levels (a memory query a level of 50,000 textures under that lock). Changed: the textures are
+indexed by address and by view slot (an erase moves the last into the gap), so a new texture's
+overlap check, the next texture's start, a T# named again and the title writes look up instead of
+walking every texture; check_live sorts and merges the written ranges and passes over the textures
+once; a texture from title memory is made (D3D12's calls, its levels' memory queries) with the
+bindings' lock let go, and a scan asks its unknown T#s on every hardware thread. Run 54 (CPU timing
+on): 1918 frames by 130k storage requests, no loss; the world's last frames 1.12 s each (run 53:
+5.4 s), the loading screen's 113-392 ms (run 53: 223-1846 ms), texture asks 98 ms a world frame
+(run 53: 934 ms). What is left of a world frame: the submissions' path 55 ms each (about 12 a
+frame: uploads 17 ms, the scan about 20 ms, the page table 9 ms, live checksums 6 ms), under one
+lock in submission order; the title's recording 450 us an ExecuteIndirect, 230 us a Dispatch.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to
