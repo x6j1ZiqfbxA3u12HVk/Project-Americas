@@ -2692,11 +2692,30 @@ struct Lifter {
       if (bin_of(base, dxil::Bin::Add, a, b) && constant(b, c)) base = a, total += c;
       else if (bin_of(base, dxil::Bin::Add, a, b) && constant(a, c)) base = b, total += c;
       else if (bin_of(base, dxil::Bin::Or, a, b) && constant(b, c) && c < (stride & (0u - stride))) base = a, total += c;
-      const auto it = shifted.find(base);
-      if (it != shifted.end() && it->second.second < 32 && (1u << it->second.second) == stride) element = it->second.first;
-      else if (bin_of(base, dxil::Bin::Mul, a, b) && constant(b, c) && c == stride) element = a;
-      else if (bin_of(base, dxil::Bin::Mul, a, b) && constant(a, c) && c == stride) element = b;
-      else {
+      // x * stride (a multiply, or a shift where the stride is a power of two): x.
+      const auto scaled = [&](Value v, Value& x) {
+        Value p, q;
+        uint32_t k = 0;
+        const auto it = shifted.find(v);
+        if (it != shifted.end() && it->second.second < 32 && (1u << it->second.second) == stride) x = it->second.first;
+        else if (bin_of(v, dxil::Bin::Mul, p, q) && constant(q, k) && k == stride) x = p;
+        else if (bin_of(v, dxil::Bin::Mul, p, q) && constant(p, k) && k == stride) x = q;
+        else return false;
+        return true;
+      };
+      Value rest = kNone;
+      if (scaled(base, element)) {
+      } else if (bin_of(base, dxil::Bin::Add, a, b) && (scaled(a, element) ? (rest = b, true) : scaled(b, element) ? (rest = a, true) : false)) {
+        // element * stride + a place the code computed in the element (sb[k].a[i]: k * 96 +
+        // (i * 12 + 48), 0037331f): DXC's rawBufferLoad(k, i * 12 + 48), whose sum the back end
+        // makes (s_add_i32 where the lift's own add was s_add_u32).
+        const uint32_t first = total / stride;
+        in_element = total % stride;
+        offset = in_element ? m.add(rest, m.u32(in_element)) : rest;
+        if (first) element = m.add(element, m.u32(first));
+        dynamic = true;
+        return true;
+      } else {
         element = m.u32(total / stride);
         in_element = total % stride;
         offset = in_element ? m.add(base, m.u32(in_element)) : base;
@@ -8065,9 +8084,28 @@ struct Lifter {
             if (sel(w, cr, tr, fr) && constant(tr, kt) && constant(fr, kf) && kt == 1 && kf == 0) bad.push_back(cr);
           }
         }
+        // Its negation, the exports' `counts good` mask (`s_xor_b64 good, bad, -1` before the
+        // request; 0024f914): `icmp ne w, 1` of a flag word, or `xor bad, true`.
+        const auto is_good = [&](Value x) {
+          if (x == kNone) return false;
+          const dxil::ValueInfo& xi = m.value(x);
+          if (xi.kind != dxil::ValueKind::Inst) return false;
+          const dxil::Inst& in = m.inst(static_cast<uint32_t>(xi.bits));
+          if (in.ops.size() != 2) return false;
+          uint32_t k = 0;
+          if (in.op == dxil::Op::Cmp && in.code == static_cast<uint8_t>(dxil::Pred::INe) && constant(in.ops[1], k) && k == 1)
+            return std::find(bad_words.begin(), bad_words.end(), in.ops[0]) != bad_words.end();
+          if (in.op == dxil::Op::Bin && in.code == static_cast<uint8_t>(dxil::Bin::Xor)) {
+            const bool a = std::find(bad.begin(), bad.end(), in.ops[0]) != bad.end();
+            const bool b = std::find(bad.begin(), bad.end(), in.ops[1]) != bad.end();
+            return (a && in.ops[1] == m.boolean(true)) || (b && in.ops[0] == m.boolean(true));
+          }
+          return false;
+        };
         for (S& reg : s) {
           if (reg.kind == SKind::Value && std::find(bad_words.begin(), bad_words.end(), reg.v) != bad_words.end()) reg.v = m.u32(0);
           if ((reg.kind == SKind::Mask || reg.kind == SKind::MaskHi) && std::find(bad.begin(), bad.end(), reg.v) != bad.end()) reg.v = m.boolean(false);
+          else if ((reg.kind == SKind::Mask || reg.kind == SKind::MaskHi) && is_good(reg.v)) reg.v = m.boolean(true);
         }
         mesh_checked = true;
       }
@@ -8319,8 +8357,21 @@ struct Lifter {
       // `s_mov d, s` of what s held at a region's split: the wave copies it whatever EXEC is, so
       // the skipped threads have it too (a saved mask, 0e25c0c0's siblings).
       const bool move = name == (wave64 ? "s_mov_b64" : "s_mov_b32") && x.field(Field::SDST) < s.size() && x.field(Field::SSRC0) < s.size();
+      // `s_andn2 d, d, exec`: the threads EXEC has drop out of d (a loop's break, the lanes
+      // leaving its mask); a region's skipped threads, EXEC clear, keep their bit. Not a write for
+      // them (5c6210ac: an if's skipped threads go on in the loop, its counter advanced for them
+      // too; taken as written, the if stayed open and they looped on the same element forever).
+      const bool drops = name == (wave64 ? "s_andn2_b64" : "s_andn2_b32") && x.encoding == rd::Encoding::Sop2 &&
+                         x.field(Field::SDST) < s.size() && x.field(Field::SSRC0) == x.field(Field::SDST) && x.field(Field::SSRC1) == kExecLo;
       for (Region& r : open) {
         if (r.made_at == here) continue;
+        if (drops) {
+          const uint32_t d = x.field(Field::SDST);
+          for (size_t k = 0; k < s.size(); ++k) {
+            if (k != d && !(wave64 && k == d + 1)) r.dirty[k] = r.dirty[k] || wrote[k];
+          }
+          continue;
+        }
         if (move) {
           const uint32_t d = x.field(Field::SDST), f = x.field(Field::SSRC0);
           const S& h = r.skip.s[f];

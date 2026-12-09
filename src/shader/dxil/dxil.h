@@ -394,6 +394,8 @@ class Module {
   void fold_thread_fields();  // SV_GroupIndex taken apart into bit fields and put together again: the index
   void index_arrays();   // dxc_layout_: select chains on i == 1 .. N-1 as DXC's local array (alloca, stores, load)
   void sink_to_uses();   // dxc_layout_: values just before their first use
+  void mesh_outputs();   // dxc_layout_: a mesh program's output stores in the ifs that compute them
+  void remove_dead();    // what nothing with an effect reads, forwarded to undef
   bool size_heap_handles(std::string& error);  // kSizeFromUses
   std::string producer_ = "Project Americas DXIL writer";
   std::string triple_ = "dxil-ms-dx";

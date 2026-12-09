@@ -77,14 +77,71 @@ differences left: `v_readfirstlane | s_bfe_u32` 3,440 and `v_readfirstlane | v_m
 (mostly the vector loads below: the game's first readfirstlane reads v5 earlier, ours later),
 `s_mov_b32 | s_or_b32` 1,005, `v_mbcnt_hi | s_or_b32` 860.
 
-**Open: vector loads of uniform words.** In ~5,700 programs the game reads two words of
+**Open: vector loads of uniform words** (batch 2's scan: 219 programs, not the ~5,700 first
+written here; that count was the `v_cmpx` class below). The game reads two words of
 structured buffers (here `a[0].w[5]`, then `b[x].w[9]`) with `buffer_load_dword` + readfirstlane
 where ours gets `s_buffer_load_dword`, while another word of the same buffer at the same index
 (`b[x].w[1]`) is a scalar load in both. Lab (scratchpad m1.hlsl through dxc and `xbox-roundtrip
 mesh`): a plain StructuredBuffer, a RWStructuredBuffer, WaveReadLaneFirst of the word, 16-bit
 members (alignment) and dxc's own precompile all give scalar loads; `globallycoherent` gives the
 vector loads but with `glc dlc`, which the game's do not have. The program writes no memory, so no
-store makes them unsafe. Not found yet.
+store makes them unsafe. Not found yet. Also not: a `uint3` member read for its `.x` (no
+s_buffer_load_dwordx3; still scalar), the index through SV_GroupThreadID.y (folded early: scalar)
+or `tid >> 6` (not folded: all three vector).
+
+## Batch 2 (2026-12-09): outputs stored where they are computed
+
+Classes over all programs (classes.tsv of the batch 1 run, by programs): the game's
+`v_cmpx_gt_u32` where ours has `v_cmp_gt_u32` + `s_and_saveexec_b64` + `s_cselect_b64` (5,636
+programs, two each), the game's `v_pack_b32_f16` where ours has `v_perm_b32` / `v_and_b32` /
+`v_or_b32` (3,996), `s_add_i32` | `s_add_u32` (2,703).
+
+**The output ifs** (dxil.cpp `mesh_outputs`, console form). The console compiler computes a mesh
+program's outputs above its output request (`s_sendmsg MSG_GS_ALLOC_REQ`) and exports them after
+it, under guards on the same counts, so the lift had `if (tid < n) x = ...; SetMeshOutputCounts;
+if (tid < n) store x` (x through a phi). Lab (scratchpad lab\pa.hlsl, shapes A and B): the source's
+shape A, `SetMeshOutputCounts(nv, np); if (tid < np) { compute; tris[tid] = ...; }`, compiles to
+the game's `s_mov_b64 s, exec; v_cmpx_gt_u32 n, v0`; the lift's shape B to `v_cmp` +
+`s_and_saveexec` and a block of its own around the packed primitive (`v_and_b32 0x3fffffff` under
+`(128 < nv || 128 < np) != 1`), which the game has not. The pass takes each store block (`br c, E,
+K`, E only output stores and what only they read) to the end of the earlier if on the same
+condition (J, its join, read as that if's last block gives it), and the call, with the pure values
+its counts need, to the end of the first such if's block. The conditions are the same modulo
+WaveReadLaneFirst and operand order: the back end reads a count it cannot prove uniform with
+`v_readfirstlane` and its guards compare that copy (`n' > tid`) where the source's if compares n
+(`tid < n`; 00104e0e); the call gets the count without it (the back end reads it so again).
+
+**The counts-good mask** (lift.cpp `mesh_counts`). Batch 1 rewrote the registers holding the back
+end's `counts bad` flag; its negation, the exports' `counts good` mask made before the request
+(`s_xor_b64 good, bad, -1`; 0024f914), stayed `icmp ne w, 1` and kept the guards' `and`. Now true.
+
+**The halves** (`mesh_outputs` again). A 16-bit output read through J's phi was the packed dword
+taken apart again (`fptrunc(f16tof32(w >> 16))`: lift_vs.cpp's halves cannot see through the phi);
+with the store in the if, `w` is `f32tof16(fpext a) | f32tof16(fpext b) << 16` and the store takes
+a or b. The back end joins the two halves of a packed dword at the first of their stores, so a
+half whose value sink_to_uses put at the second store stopped it ("Instruction does not dominate
+all uses", 94 of 259): both halves fold or neither, and sink_to_uses makes a second half's value
+before the first half's store. On 00104e0e the game's 8 `v_pack_b32_f16` and 1 `v_perm_b32` are
+ours too (were 0 and 9).
+
+Sample (259 programs of the two classes): distance 92,852 -> 72,680, 246 closer, 13 further. The
+further ones checked (7cdfa3bf, 02f00777, 38f00f47) have the game's structure now (38f00f47: 606
+lines to the game's 603, the same v_cmpx, v_pack, v_perm and readfirstlane counts; was 643): the
+hunks' alignment moves.
+
+**`s_add_i32` against our `s_add_u32`** (lift.cpp `element_of`, shared with every stage). A
+structured buffer read at `k * stride + (place in the element)` (`sb[k].a[i]`: `k * 96 + (i * 12 +
+48)`, 0037331f) was one raw byte address, which the back end adds as `s_add_u32`. DXC writes
+`rawBufferLoad(k, i * 12 + 48)`, and the back end makes that sum itself, as `s_add_i32`. Now
+element_of also splits a sum where one side is the element times the stride (a multiply, or a
+shift when the stride is a power of two). This is in the batch, and the guards pass (PS, VS, CS),
+but its effect on the 2,703 programs is not measured yet: that comes from the full MS run below.
+
+The full MS run of batch 2 is still to come (`am-shaders lift ms --raw cache\shaders\lift-ms`,
+then roundtrip.py and hunks.py against hunks-b1.tsv). Never run it without `--raw`: the default
+directory is `cache\shaders\lift`, the compute lift's, and on 2026-12-09 one such run wrote 8,765
+MS programs there. They were removed and the CS lift.tsv was regenerated, and nothing was
+installed.
 
 ## The two loss pipelines (runs 18 and 19)
 
@@ -125,3 +182,5 @@ Run 19: PS f8a6cb97... (2f9d80d5c56bfe03...), MS 975665c5... (cf1d80d5f155fe03..
 - `undef-reach.py --stage ps|ms [--only list]`: where an undef (or a constant >= 2^20) of the PC
   form reaches a heap index, a buffer address, a branch or an output. Not yet run on all programs:
   next step (dxc per program; add the memory gate to it first).
+- `spin-loops.py <out.tsv> <dir>...`: lifted programs with a loop that can spin forever (the
+  5c6210ac hang; decompile-ps.md). Run it on a lift's --raw directory before installing.
