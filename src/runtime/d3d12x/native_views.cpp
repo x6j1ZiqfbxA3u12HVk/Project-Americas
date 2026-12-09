@@ -27,6 +27,7 @@
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
+#include "runtime/present/removal_watch.h"
 #include "runtime/process.h"
 
 namespace am::rt::d3d12x {
@@ -124,7 +125,8 @@ enum Count {
   kMadeTextureSrv, kMadeTextureUav, kMadeBufferSrv, kMadeBufferUav, kMadeCbv, kMadeSampler, kMadeNull, kUnchanged,
   kTextureMissing, kTextureOnCbv, kBufferUnknown, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
-  kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kCounts
+  kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
+  kTypedClamped, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -135,7 +137,10 @@ constexpr const char* kCountNames[kCounts] = {
     "buffer of no bytes",
     "buffer views made on an aligned copy (offset off their element or 256 bytes)",
     "CBV slots read as the V# of their first 16 bytes (other words after it)",
-    "structured views made on a buffer placed over their memory where their first element starts (in place, not a copy)"};
+    "structured views made on a buffer placed over their memory where their first element starts (in place, not a copy)",
+    "buffer of fewer bytes than one element (read as nothing: null)",
+    "structured view of a stride over D3D12's 2048 bytes (null)",
+    "typed view of over 2^27 elements (D3D12's most: the first 2^27 made)"};
 
 struct Native {
   std::mutex lock;
@@ -278,6 +283,7 @@ void write_null(ID3D12Device* d, uint32_t heap_type, uint32_t type, D3D12_CPU_DE
     s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
     s.MaxLOD = D3D12_FLOAT32_MAX;
     d->CreateSampler(&s, at);
+    present::check_removed(d, "CreateSampler", [&] { return present::describe_sampler(s); });
     return;
   }
   if (type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
@@ -285,8 +291,10 @@ void write_null(ID3D12Device* d, uint32_t heap_type, uint32_t type, D3D12_CPU_DE
     u.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     d->CreateUnorderedAccessView(nullptr, nullptr, &u, at);
+    present::check_removed(d, "CreateUnorderedAccessView", [&] { return present::describe_uav(nullptr, nullptr, &u); });
   } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
     d->CreateConstantBufferView(nullptr, at);
+    present::check_removed(d, "CreateConstantBufferView", [&] { return present::describe_cbv(nullptr); });
   } else {
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -294,6 +302,7 @@ void write_null(ID3D12Device* d, uint32_t heap_type, uint32_t type, D3D12_CPU_DE
     v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     v.Texture2D.MipLevels = 1;
     d->CreateShaderResourceView(nullptr, &v, at);
+    present::check_removed(d, "CreateShaderResourceView", [&] { return present::describe_srv(nullptr, &v); });
   }
 }
 
@@ -321,11 +330,13 @@ bool fill_null(ID3D12Device* d, HostHeap& h) {
   for (uint32_t filled = 1; filled < bd.NumDescriptors;) {
     const uint32_t n = std::min(filled, bd.NumDescriptors - filled);
     d->CopyDescriptorsSimple(n, at(filled), start, type);
+    present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(n, at(filled), start, type); });
     filled += n;
   }
   for (uint32_t done = 0; done < h.host_count;) {
     const uint32_t n = std::min(bd.NumDescriptors, h.host_count - done);
     d->CopyDescriptorsSimple(n, h.cpu(done), start, type);
+    present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(n, h.cpu(done), start, type); });
     done += n;
   }
   return true;
@@ -462,6 +473,15 @@ void shadow_free(Native& n, uint32_t index, uint64_t fence) {
   ++n.shadows_freed;
 }
 
+// A typed buffer view's element count as D3D12 takes it: at most 2^27 texels
+// (D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP; a console V# may give more), counted.
+UINT host_elements(const BufferView& b, uint64_t elements) {
+  constexpr uint64_t kMost = uint64_t{1} << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+  if (b.raw || b.stride || elements <= kMost) return static_cast<UINT>(elements);
+  count(kTypedClamped, ("0x" + hex(b.address) + " " + std::to_string(elements) + " texels").c_str());
+  return static_cast<UINT>(kMost);
+}
+
 // Buffer view `b` of range type `type` at slot i, made on a shadow of its bytes (seen by the host
 // at `src` + `src_offset`), `element` bytes an element; false: none could be made.
 bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const BufferView& b, ID3D12Resource* src, uint64_t src_offset,
@@ -506,16 +526,18 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   if (cbv) {
     const D3D12_CONSTANT_BUFFER_VIEW_DESC c{sh.dst->GetGPUVirtualAddress() + sh.dst_offset, static_cast<UINT>(view_bytes)};
     d->CreateConstantBufferView(&c, h.cpu(i));
+    present::check_removed(d, "CreateConstantBufferView", [&] { return present::describe_cbv(&c); });
   } else {
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     v.Format = b.raw ? DXGI_FORMAT_R32_TYPELESS : b.stride ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(b.format);
     v.Buffer.FirstElement = sh.dst_offset / element;
-    v.Buffer.NumElements = static_cast<UINT>(view_bytes / element);
+    v.Buffer.NumElements = host_elements(b, view_bytes / element);
     v.Buffer.StructureByteStride = b.raw ? 0 : b.stride;
     v.Buffer.Flags = b.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
     d->CreateShaderResourceView(sh.dst, &v, h.cpu(i));
+    present::check_removed(d, "CreateShaderResourceView", [&] { return present::describe_srv(sh.dst, &v); });
   }
   count(kShadowed);
   return true;
@@ -562,6 +584,7 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
     }
     D3D12_CONSTANT_BUFFER_VIEW_DESC c{at, static_cast<UINT>(bytes)};
     d->CreateConstantBufferView(&c, h.cpu(i));
+    present::check_removed(d, "CreateConstantBufferView", [&] { return present::describe_cbv(&c); });
     count(kMadeCbv);
     return true;
   }
@@ -579,6 +602,19 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   }
   if (!element) {
     count(kBufferPlain);
+    return false;
+  }
+  if (b.bytes < element) {
+    // Fewer bytes than one element: the console reads nothing through it (a load past its
+    // records reads 0), and D3D12 takes no view of no elements: made as it was, AMD's driver
+    // removed the device (DXGI_ERROR_INVALID_CALL; run 1209-0346: a raw view of under 4 bytes,
+    // found by AMERICAS_FIND_REMOVAL). Null reads the same zeros.
+    count(kBufferUnderElement, ("0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " element " + std::to_string(element)).c_str());
+    return false;
+  }
+  if (!b.raw && b.stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES) {
+    // D3D12 takes structured views of strides up to 2048 bytes; a V#'s goes to 16383.
+    count(kStrideOverHost, ("0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " stride " + std::to_string(b.stride)).c_str());
     return false;
   }
   ID3D12Resource* placed = nullptr;
@@ -602,10 +638,11 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     u.Format = b.raw ? DXGI_FORMAT_R32_TYPELESS : b.stride ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(b.format);
     u.Buffer.FirstElement = first;
-    u.Buffer.NumElements = static_cast<UINT>(elements);
+    u.Buffer.NumElements = host_elements(b, elements);
     u.Buffer.StructureByteStride = b.raw ? 0 : b.stride;
     u.Buffer.Flags = b.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
     d->CreateUnorderedAccessView(resource, nullptr, &u, h.cpu(i));
+    present::check_removed(d, "CreateUnorderedAccessView", [&] { return present::describe_uav(resource, nullptr, &u); });
     count(kMadeBufferUav);
     return true;
   }
@@ -614,10 +651,11 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   v.Format = b.raw ? DXGI_FORMAT_R32_TYPELESS : b.stride ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(b.format);
   v.Buffer.FirstElement = first;
-  v.Buffer.NumElements = static_cast<UINT>(elements);
+  v.Buffer.NumElements = host_elements(b, elements);
   v.Buffer.StructureByteStride = b.raw ? 0 : b.stride;
   v.Buffer.Flags = b.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
   d->CreateShaderResourceView(resource, &v, h.cpu(i));
+  present::check_removed(d, "CreateShaderResourceView", [&] { return present::describe_srv(resource, &v); });
   count(kMadeBufferSrv);
   return true;
 }
@@ -682,6 +720,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
       const uint32_t index = w[2], generation = w[3];
       if (index && index < n.samplers.size() && generation == 1) {
         d->CreateSampler(&n.samplers[index], h.cpu(i));
+        present::check_removed(d, "CreateSampler", [&] { return present::describe_sampler(n.samplers[index]); });
         count(kMadeSampler);
         made = true;
       } else {
@@ -741,6 +780,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     const D3D12_CPU_DESCRIPTOR_HANDLE from = view ? view_slot_twin(view) : D3D12_CPU_DESCRIPTOR_HANDLE{};
     if (from.ptr) {
       d->CopyDescriptorsSimple(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); });
       s.source = view;
       n.copies[view].emplace_back(&h, i);
       count(type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? kMadeTextureUav : kMadeTextureSrv);

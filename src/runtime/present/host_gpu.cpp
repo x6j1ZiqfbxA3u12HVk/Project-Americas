@@ -14,6 +14,7 @@
 
 #include "core/text.h"
 #include "runtime/log.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::present {
 
@@ -28,7 +29,9 @@ uint64_t HostGpu::signal() {
 
 uint64_t HostGpu::submit(UINT count, ID3D12CommandList* const* lists) {
   std::lock_guard g(submit_lock);
+  check_removed(device.Get(), "the submissions before this one", [] { return std::string("(found at a submission)"); });
   if (count) queue->ExecuteCommandLists(count, lists);
+  check_removed(device.Get(), "ExecuteCommandLists", [&] { return describe_lists(count, lists); });
   const uint64_t v = next_++;
   queue->Signal(fence.Get(), v);
   if (FAILED(device->GetDeviceRemovedReason())) note_gpu_lost(device.Get());

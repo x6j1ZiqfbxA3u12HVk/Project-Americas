@@ -115,6 +115,7 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_D3D12_DEBUG=1` | the D3D12 debug layer; `d3d12 debug (error` lines name invalid calls |
 | `AMERICAS_D3D12_GBV=<markers>` | GPU-based validation for those programs (heavy) |
 | `AMERICAS_D3D12_DRED=1` | on by default in runs: a lost device names the list and operation |
+| `AMERICAS_FIND_REMOVAL=1` | the removed reason read after every view, sampler, descriptor copy, tile mapping and submission: the first call that finds the device gone is logged with its arguments (`found removed`); DXGI_ERROR_INVALID_CALL there is AMD's driver refusing that call (0.7 us a call) |
 | `AMERICAS_GPU_TIMING=1` | GPU time by program every 5 s (`gpu timing:`), any call over 250 ms |
 | `AMERICAS_SAMPLE=10` | every thread sampled every 4 ms; top places every 10 s (`sample:`) |
 | `AMERICAS_TRACE_FRAMES=auto` | a millisecond timeline of 3 frames (`trace:`) |

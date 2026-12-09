@@ -23,6 +23,7 @@
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -436,6 +437,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
   v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D;
   if (v.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
   gpu->device->CreateRenderTargetView(texture, &v, slot);
+  present::check_removed(gpu->device, "CreateRenderTargetView", [&] { return present::describe_rtv(texture, &v); });
   h.rtvs[key] = slot;
   return slot;
 }
@@ -480,6 +482,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
   v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DARRAY : D3D12_DSV_DIMENSION_TEXTURE2D;
   if (v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
   gpu->device->CreateDepthStencilView(texture, &v, slot);
+  present::check_removed(gpu->device, "CreateDepthStencilView", [&] { return present::describe_dsv(texture, &v); });
   h.dsvs[key] = slot;
   return slot;
 }

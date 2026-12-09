@@ -1,5 +1,6 @@
 #include "runtime/d3d12x/bindings_internal.h"
 #include "runtime/d3d12x/native_views.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
 
@@ -200,6 +201,7 @@ void Bindings::add_sampler(const uint32_t w[4]) {
     D3D12_CPU_DESCRIPTOR_HANDLE h = samplers->GetCPUDescriptorHandleForHeapStart();
     h.ptr += SIZE_T{next_sampler} * sampler_step;
     device->CreateSampler(&d, h);
+    present::check_removed(device, "CreateSampler", [&] { return present::describe_sampler(d); });
     index = next_sampler++;
     sampler_slots.emplace_back(d, index);
   }

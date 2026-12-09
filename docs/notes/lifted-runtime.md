@@ -121,6 +121,24 @@ now; keep shrinking it). Meanwhile a lifted program on `prebuild-skip.txt` is no
 runs (its dispatches skipped, logged) until it is lifted anew (the entry then no longer stands,
 `skip_list`), so it no longer takes the process's commit.
 
+**Device losses at the world's first frames (2026-12-09).** Two kinds, both around frame 1350-1500
+(runs 33-46): DXGI_ERROR_INVALID_CALL (runs 36, 38, 39, 43, 45) and DXGI_ERROR_DEVICE_HUNG with a
+page fault (runs 33, 34, 42, 44, 46). D3D12Core's text for the first is "Removing device due to
+driver-reported app error": AMD's driver refused the arguments of a call that returns nothing
+(a view, a sampler, a descriptor copy, a tile mapping; a recording call's would fail its list's
+Close), and DRED holds nothing (no list in flight). `AMERICAS_FIND_REMOVAL=1`
+(`present/removal_watch.cpp`) reads the removed reason after each such call and each submission
+(a kernel call, 0.74 us) and logs the first call that finds the device gone, with its arguments.
+Run 45 named it: a raw buffer SRV of no elements (a title V# of under 4 bytes; `make_buffer` made
+`bytes / 4` = 0 elements; the CBV path already knew a misaligned CBV does the same). Such a view
+reads nothing on the console (a load past its records reads 0): now null, counted ("buffer of
+fewer bytes than one element"), with D3D12's other two buffer-view limits counted where a V# can
+pass them (structured strides over 2048 bytes: null; typed views of over 2^27 texels: the first
+2^27). The page faults are a different cause: a mesh ExecuteIndirect (type 10) reads a heap slot
+far past the host view heap (run 42: programs 6e2880d5, slot 59,841,792; run 46: 106080d5, slot
+10,883,200, the program whose andn2 fault was fixed on 12-08), so a heap index from data that is
+wrong when it runs (as e6be80d5's in run 25).
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to

@@ -56,6 +56,7 @@
 #include "runtime/memory/title_memory.h"
 #include "runtime/script.h"
 #include "runtime/present/host_gpu.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -1473,6 +1474,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
   u.Buffer.NumElements = 64;
   u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
   gpu->device->CreateUnorderedAccessView(pass.sums.Get(), nullptr, &u, handle);
+  present::check_removed(gpu->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(pass.sums.Get(), nullptr, &u); });
   D3D12_HEAP_PROPERTIES rb{};
   rb.Type = D3D12_HEAP_TYPE_READBACK;
   D3D12_RESOURCE_DESC back = b;
@@ -1520,6 +1522,7 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
       u.Format = DXGI_FORMAT_R32_UINT;
       u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
       present::host_gpu()->device->CreateUnorderedAccessView(image, nullptr, &u, handle);
+      present::check_removed(present::host_gpu()->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(image, nullptr, &u); });
       v.first = image;
       logf("gpu: ambient stand-in on the light image %llux%u at 0x%llx", static_cast<unsigned long long>(hd.Width), hd.Height,
            static_cast<unsigned long long>(address));
@@ -1666,6 +1669,7 @@ void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const 
       u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
       u.Texture3D = {0, 0, UINT_MAX};
       present::host_gpu()->device->CreateUnorderedAccessView(table, nullptr, &u, handle);
+      present::check_removed(present::host_gpu()->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(table, nullptr, &u); });
       logf("gpu: grading stand-in on the table %llux%ux%u at 0x%llx", static_cast<unsigned long long>(hd.Width), hd.Height,
            hd.DepthOrArraySize, static_cast<unsigned long long>(address));
     }
@@ -3358,6 +3362,7 @@ uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint3
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
     sv.Texture2DArray = {mip, 1, slice, 1, plane, 0.0f};
     gpu->device->CreateShaderResourceView(texture, &sv, handle);
+    present::check_removed(gpu->device, "CreateShaderResourceView", [&] { return present::describe_srv(texture, &sv); });
     v = {texture, index};
     return index;
   }
@@ -3366,6 +3371,7 @@ uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint3
   u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
   u.Texture2DArray = {mip, slice, 1, 0};
   gpu->device->CreateUnorderedAccessView(texture, nullptr, &u, handle);
+  present::check_removed(gpu->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(texture, nullptr, &u); });
   v = {texture, index};
   return index;
 }
@@ -3611,6 +3617,7 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
       sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
       sv.Texture2D = {0, 1, 0, 0.0f};
       present::host_gpu()->device->CreateShaderResourceView(twin, &sv, slot);
+      present::check_removed(present::host_gpu()->device, "CreateShaderResourceView", [&] { return present::describe_srv(twin, &sv); });
     }
     view = v;
   }

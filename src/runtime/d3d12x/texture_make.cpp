@@ -1,4 +1,5 @@
 #include "runtime/d3d12x/bindings_internal.h"
+#include "runtime/present/removal_watch.h"
 
 #include <unordered_set>
 
@@ -256,6 +257,10 @@ ComPtr<ID3D12Resource> make_from_level(ID3D12Device* device, const D3D12_RESOURC
   if (FAILED(device->CreateHeap(&hd, IID_PPV_ARGS(&heap)))) return nullptr;
   gpu->queue->UpdateTileMappings(r.Get(), static_cast<UINT>(at.size()), at.data(), size.data(), heap.Get(), static_cast<UINT>(starts.size()),
                                  nullptr, starts.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+  present::check_queue_removed(gpu->queue.Get(), "UpdateTileMappings (a texture's held levels)", [&] {
+    return present::describe_tiles(r.Get(), static_cast<UINT>(at.size()), at.data(), size.data(), heap.Get(), static_cast<UINT>(starts.size()),
+                                   nullptr, starts.data(), counts.data());
+  });
   r->SetPrivateDataInterface(kLevelsHeapGuid, heap.Get());
   ledger_track(MemoryKind::Texture, heap.Get(), 0, address, "a title texture's held levels");
   bytes = hd.SizeInBytes;
@@ -401,6 +406,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       image_flags |= shader::kImageArray;
     }
     b->device->CreateShaderResourceView(host, &v, slot);
+    present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(host, &v); });
     twin_srv(index, host, &v);
     shader::ImageBinding ib;
     std::copy(words, words + 8, ib.words);
@@ -416,6 +422,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
       a.Texture2DArray = {0, view_mips, 0, slices, 0, 0.0f};
       b->device->CreateShaderResourceView(host, &a, alt_slot);
+      present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(host, &a); });
       twin_srv(alt, host, &a);
       ib.alt = alt;
     }
@@ -445,6 +452,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
             u.Texture2DArray = {0, 0, 1, 0};  // its first slice, as the srv
           }
           b->device->CreateUnorderedAccessView(host, nullptr, &u, uav_slot);
+          present::check_removed(b->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(host, nullptr, &u); });
           twin_uav(uav, host, &u);
           ib.uav = uav;
           ib.flags |= shader::kImageHasUav;
@@ -540,6 +548,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         return;
       }
       b->device->CreateShaderResourceView(copy.Get(), &v, slot);
+      present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(copy.Get(), &v); });
       twin_srv(index, copy.Get(), &v);
       shader::ImageBinding ib;
       std::copy(words, words + 8, ib.words);
@@ -812,6 +821,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     v.Texture2DArray.ResourceMinLODClamp = std::max(v.Texture2DArray.ResourceMinLODClamp, static_cast<float>(t.first_level));
   }
   b->device->CreateShaderResourceView(t.resource.Get(), &v, slot);
+  present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(t.resource.Get(), &v); });
   twin_srv(index, t.resource.Get(), &v);
   shader::ImageBinding ib;
   std::copy(words, words + 8, ib.words);
@@ -863,6 +873,7 @@ void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* consol
     image_flags |= shader::kImageArray;
   }
   b->device->CreateShaderResourceView(depth, &v, slot);
+  present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(depth, &v); });
   twin_srv(index, depth, &v);
   // The twin's read view goes; its writable view stays. The binding goes with the twin
   // (bindings_forget_host: the depth texture and its twin are released together).

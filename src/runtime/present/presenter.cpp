@@ -1,10 +1,12 @@
 #include "runtime/present/presenter.h"
+#include "runtime/present/removal_watch.h"
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -323,8 +325,14 @@ bool Presenter::present(const Image& image, std::vector<uint8_t>* capture) {
     std::lock_guard q(s.gpu->submit_lock);
     ID3D12CommandList* lists[] = {s.list.Get()};
     s.gpu->queue->ExecuteCommandLists(1, lists);
+    check_removed(s.gpu->device.Get(), "the presenter's ExecuteCommandLists", [&] { return describe_lists(1, lists); });
     s.set_color_space(image.color_space);
     hr = s.swap->Present(1, 0);
+    check_removed(s.gpu->device.Get(), "Present", [&] {
+      char t[24];
+      std::snprintf(t, sizeof t, "returned 0x%08lx", static_cast<unsigned long>(hr));
+      return std::string(t);
+    });
   }
   slot.fence_value = s.gpu->signal();
   ++s.frame;

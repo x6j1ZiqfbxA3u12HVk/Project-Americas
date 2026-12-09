@@ -27,6 +27,7 @@
 #include "runtime/memory/title_memory.h"
 #include "runtime/memory/write_watch.h"
 #include "runtime/present/host_gpu.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -230,6 +231,10 @@ struct GpuMemory {
       std::vector<UINT> counts(count, 1u);
       queue->UpdateTileMappings(va_segments[seg].Get(), count, g.at.data(), ones.data(), nullptr, count, flags.data(), nullptr, counts.data(),
                                 D3D12_TILE_MAPPING_FLAG_NONE);
+      present::check_queue_removed(queue, "UpdateTileMappings (address space pages to null)", [&] {
+        return present::describe_tiles(va_segments[seg].Get(), count, g.at.data(), ones.data(), nullptr, count, flags.data(), nullptr,
+                                       counts.data());
+      });
     }
     for (auto& [key, g] : maps) {
       const UINT count = static_cast<UINT>(g.at.size());
@@ -237,6 +242,10 @@ struct GpuMemory {
       std::vector<UINT> counts(count, 1u);
       queue->UpdateTileMappings(va_segments[key.first].Get(), count, g.at.data(), ones.data(), tile_heaps[key.second].heap.Get(), count, nullptr,
                                 g.offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+      present::check_queue_removed(queue, "UpdateTileMappings (address space pages)", [&] {
+        return present::describe_tiles(va_segments[key.first].Get(), count, g.at.data(), ones.data(), tile_heaps[key.second].heap.Get(), count,
+                                       nullptr, g.offsets.data(), counts.data());
+      });
     }
   }
   // Which pages of the GPU's address space show each pool page (by its entry value: the pool's
@@ -612,12 +621,19 @@ struct GpuMemory {
       const UINT count = static_cast<UINT>(g.at.size());
       gpu->queue->UpdateTileMappings(resource, count, g.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count,
                                      D3D12_TILE_MAPPING_FLAG_NONE);
+      present::check_queue_removed(gpu->queue.Get(), "UpdateTileMappings (pages to null)", [&] {
+        return present::describe_tiles(resource, count, g.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count);
+      });
     }
     for (auto& [key, g] : maps) {
       const std::vector<UINT> ones(g.at.size(), 1u);
       gpu->queue->UpdateTileMappings(key.first, static_cast<UINT>(g.at.size()), g.at.data(), nullptr, tile_heaps[key.second].heap.Get(),
                                      static_cast<UINT>(g.offsets.size()), nullptr, g.offsets.data(), ones.data(),
                                      D3D12_TILE_MAPPING_FLAG_NONE);
+      present::check_queue_removed(gpu->queue.Get(), "UpdateTileMappings (pages)", [&] {
+        return present::describe_tiles(key.first, static_cast<UINT>(g.at.size()), g.at.data(), nullptr, tile_heaps[key.second].heap.Get(),
+                                       static_cast<UINT>(g.offsets.size()), nullptr, g.offsets.data(), ones.data());
+      });
     }
     remap_va(va_now, gpu->queue.Get());
   }
@@ -752,6 +768,7 @@ struct GpuMemory {
     sv.Buffer.NumElements = static_cast<UINT>(kTableEntries);
     sv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     device->CreateShaderResourceView(table.Get(), &sv, heap->GetCPUDescriptorHandleForHeapStart());
+    present::check_removed(device, "CreateShaderResourceView", [&] { return present::describe_srv(table.Get(), &sv); });
     // The null view (shader::kNullMemoryView, the heap's top slot): a raw UAV over no resource, which
     // reads zeros and drops writes. Translated programs reach title memory without a GPU window
     // through it instead of branching around the access.
@@ -771,6 +788,7 @@ struct GpuMemory {
         D3D12_CPU_DESCRIPTOR_HANDLE slot = at;
         slot.ptr += SIZE_T{k} * step;
         device->CreateUnorderedAccessView(nullptr, nullptr, &nv, slot);
+        present::check_removed(device, "CreateUnorderedAccessView", [&] { return present::describe_uav(nullptr, nullptr, &nv); });
       }
     }
     set_live(0, true);
@@ -795,6 +813,7 @@ struct GpuMemory {
         D3D12_CPU_DESCRIPTOR_HANDLE slot = heap->GetCPUDescriptorHandleForHeapStart();
         slot.ptr += SIZE_T{view} * step;
         device->CreateUnorderedAccessView(b.Get(), nullptr, &fv, slot);
+        present::check_removed(device, "CreateUnorderedAccessView", [&] { return present::describe_uav(b.Get(), nullptr, &fv); });
       } else {
         logf("gpu memory: no %s: translated programs' reports to it are dropped", what);
       }
@@ -905,6 +924,7 @@ struct GpuMemory {
     D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
     h.ptr += SIZE_T{n} * step;
     device->CreateUnorderedAccessView(w.buffer.Get(), nullptr, &uv, h);
+    present::check_removed(device, "CreateUnorderedAccessView", [&] { return present::describe_uav(w.buffer.Get(), nullptr, &uv); });
   }
 
   // After forget, on the new device: everything as it was, at the same numbers (the page table's
@@ -973,6 +993,10 @@ struct GpuMemory {
             gpu->queue->UpdateTileMappings(c.vram.Get(), static_cast<UINT>(g.first.size()), g.first.data(), nullptr,
                                            tile_heaps[h].heap.Get(), static_cast<UINT>(g.second.size()), nullptr, g.second.data(),
                                            ones.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+            present::check_queue_removed(gpu->queue.Get(), "UpdateTileMappings (a lazy chunk again)", [&] {
+              return present::describe_tiles(c.vram.Get(), static_cast<UINT>(g.first.size()), g.first.data(), nullptr, tile_heaps[h].heap.Get(),
+                                             static_cast<UINT>(g.second.size()), nullptr, g.second.data(), ones.data());
+            });
           }
         }
       } else if (w.size) {
@@ -1429,6 +1453,7 @@ struct GpuMemory {
     D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
     h.ptr += SIZE_T{n} * step;
     device->CreateShaderResourceView(nullptr, &v, h);
+    present::check_removed(device, "CreateShaderResourceView", [&] { return present::describe_srv(nullptr, &v); });
     set_live(n, false);
     free_views.push_back(n);
   }
@@ -1733,7 +1758,10 @@ void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOU
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
-  if (GpuMemory* m = ready()) m->device->CreateShaderResourceView(resource, view, h);
+  if (GpuMemory* m = ready()) {
+    m->device->CreateShaderResourceView(resource, view, h);
+    present::check_removed(m->device, "CreateShaderResourceView", [&] { return present::describe_srv(resource, view); });
+  }
 }
 
 void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view) {
@@ -1741,7 +1769,10 @@ void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_AC
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
-  if (GpuMemory* m = ready()) m->device->CreateUnorderedAccessView(resource, nullptr, view, h);
+  if (GpuMemory* m = ready()) {
+    m->device->CreateUnorderedAccessView(resource, nullptr, view, h);
+    present::check_removed(m->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(resource, nullptr, view); });
+  }
 }
 
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
