@@ -76,3 +76,51 @@ TEST_CASE(present_image_reaches_the_swap_chain) {
   }
   DestroyWindow(window);
 }
+
+// Two planes as a Series S title presents them: a picture behind (here 4x2, opaque red) and a
+// HUD of twice its size in front (8x4), premultiplied: its left half transparent, its right half
+// half-transparent green (0, 128, 0, 128). Shown at the HUD's size: the left half the picture,
+// the right half green over the picture's red at half strength (SDK page hardware-overlays).
+TEST_CASE(present_planes_are_put_together) {
+  HWND window = hidden_window();
+  CHECK(window != nullptr);
+  Presenter presenter(window);
+  std::vector<uint8_t> back(4 * 2 * 4), hud(8 * 4 * 4, 0);
+  for (size_t at = 0; at < back.size(); at += 4) back[at] = 255, back[at + 3] = 255;
+  for (uint32_t y = 0; y < 4; ++y) {
+    for (uint32_t x = 4; x < 8; ++x) {
+      uint8_t* p = hud.data() + (y * 8 + x) * 4;
+      p[1] = 128;
+      p[3] = 128;
+    }
+  }
+  Image planes[2];
+  planes[0].memory = back.data();
+  planes[0].width = 4;
+  planes[0].height = 2;
+  planes[0].row_pitch = 16;
+  planes[0].format = 28;
+  planes[1].memory = hud.data();
+  planes[1].width = 8;
+  planes[1].height = 4;
+  planes[1].row_pitch = 32;
+  planes[1].format = 28;
+  std::vector<uint8_t> shown;
+  const bool ok = presenter.present(planes, 2, &shown);
+  if (!presenter.usable()) {
+    CHECK(!ok);
+  } else {
+    CHECK(ok);
+    uint32_t w = 0, h = 0;
+    presenter.shown_size(&w, &h);
+    CHECK(w == 8 && h == 4);
+    CHECK(shown.size() == size_t{8} * 4 * 4);
+    if (shown.size() == size_t{8} * 4 * 4) {
+      const uint8_t* left = shown.data() + (1 * 8 + 1) * 4;   // the picture alone
+      const uint8_t* right = shown.data() + (2 * 8 + 6) * 4;  // green over half the red
+      CHECK(left[0] == 255 && left[1] == 0 && left[2] == 0);
+      CHECK(right[0] >= 125 && right[0] <= 129 && right[1] >= 126 && right[1] <= 130 && right[2] == 0);
+    }
+  }
+  DestroyWindow(window);
+}

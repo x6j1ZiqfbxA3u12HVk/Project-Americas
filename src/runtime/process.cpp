@@ -622,7 +622,7 @@ bool TitleProcess::prepare(MappedImage& m, bool is_executable, std::string& erro
   if (is_executable) {
     install_page_release_clamp(m.base);
     install_watchdog_patience(m.base, m.size);
-    install_title_settings(m.base, m.size);  // ray tracing off, half render size (title_settings.h)
+    install_title_settings(m.base, m.size);  // ray tracing off (title_settings.h)
     install_constant_alignment(m.base, m.size);  // constant buffers on 256 bytes (constant_ring.h)
   }
   return true;

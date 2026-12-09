@@ -290,6 +290,30 @@ the texture budget is bounded by the commit the run has left as well as DXGI's b
 lost the device (0x887a0020) with AMERICAS_WATCH_COMMITS on (it patches heap functions in the
 driver's modules); not used since.
 
+A Series S as the console has it (2026-12-09, runs 61-66; the user: a Series S with ray tracing off,
+every other setting the title's own). The title's ray-tracing settings are the five fields we set
+(title_settings.cpp); its lighting (screen probes, irradiance cache), distant and laser-light
+shadows still trace rays with no setting of their own: 12 programs with ray queries, none lifted,
+asked for as a Series X too (run 58). As a Series S the title upscales with AMD's FidelityFX
+(amd_fidelityfx_upscaler_xbox.dll; frame_upscaler_pick_mode +0x7e93f0 picks it on a Series S,
+the caps' 0x40 always set): it makes its resources with device slot 76, CreateCommittedResourceX
+(run 61 crashed on it), sizes its uploads with slot 38, GetCopyableFootprints (run 63: its HRESULT
+check threw), and asks pipeline slot 11 for a blob it may go without. Its 20 programs are in its
+DLL, not the game's archives (kept in cache\shadersuntime as .cpipe): until they are lifted
+its passes are skipped and the 3D picture is black (run 66, after loading). The title presents
+two planes as a Series S (run 60 as a Series X: one at 3840x2160): its picture, 1920x1080, and a
+3840x2160 HUD in front with the loading screens and the interface; we showed the first only, so
+loading screens were black. The presenter now puts the planes together as the console's display
+does (SDK page hardware-overlays: plane 0 behind, premultiplied alpha, each from its source
+rectangle to its destination). Run 66: the loading screens shown; no device loss to 130k storage.
+Runs 62 and 65 lost the device (0x887a0006, a GPU hang) in CS_DefragHeap_ProcessFreeRequests
+(85d880d5..., 1x1x1), the title's GPU heap defragmenting, never run as a Series X: each
+submission spent ~750 ms in the page table's upkeep (UpdateTileMappings) for 16 s before.
+Memory as a Series S (run 62, 16.5 GiB of commit): video memory 9.7 GiB (ours 9.4), GPU memory in
+RAM 1.6 (uploads 1.0), the game's allocations 3.0 and images 0.18, heaps 1.9 (ours 0.5); the
+game's pages 5.0 GiB touched: the game holds 8.1 GiB (the console gives 7.8), our textures' copies
+in video memory are the rest.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to

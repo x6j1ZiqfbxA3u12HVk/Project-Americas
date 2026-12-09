@@ -18,6 +18,7 @@
 #include "core/text.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/log.h"
+#include "runtime/present/host_gpu.h"
 #include "runtime/shader_service.h"
 
 namespace am::rt::d3d12x {
@@ -140,6 +141,38 @@ HRESULT WINAPI create_committed_resource_slot(Device* self, const D3D12_HEAP_PRO
                                               const D3D12_RESOURCE_DESC* desc, UINT initial_state,
                                               const D3D12_CLEAR_VALUE* clear, const GUID* riid, void** out) {
   return create_committed_resource(self, heap, heap_flags, desc, initial_state, clear, riid, out);
+}
+
+// Slot 76: CreateCommittedResourceX (SDK page id3d12device_createcommittedresourcex): D3D12's
+// arguments with a D3D12XBOX_RESOURCE_DESC, D3D12_RESOURCE_DESC followed by DCC options (the
+// compression of the console's colour targets, nothing on the PC). AMD's FidelityFX upscaler makes
+// its resources with it (the Series S's upscaler).
+HRESULT WINAPI create_committed_resource_dcc(Device* self, const D3D12_HEAP_PROPERTIES* heap, UINT heap_flags,
+                                             const D3D12_RESOURCE_DESC* desc, UINT initial_state,
+                                             const D3D12_CLEAR_VALUE* clear, const GUID* riid, void** out) {
+  return create_committed_resource(self, heap, heap_flags, desc, initial_state, clear, riid, out);
+}
+
+// Slot 38: GetCopyableFootprints(description, first subresource, count, base offset, layouts,
+// row counts, row sizes, total), as in D3D12. The layouts only describe a buffer the title fills
+// and hands back to CopyTextureRegion, which reads them as given (copy.cpp), so D3D12's own
+// rules answer (the host device's). The description's console flags and alignment are not
+// D3D12's and change no footprint. FidelityFX sizes its upload buffers with it.
+void WINAPI get_copyable_footprints(Device*, const D3D12_RESOURCE_DESC* desc, UINT first, UINT count, UINT64 base,
+                                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, UINT* rows, UINT64* row_sizes,
+                                    UINT64* total) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (!desc || !gpu || !gpu->device) {
+    if (total) *total = UINT64_MAX;
+    return;
+  }
+  D3D12_RESOURCE_DESC d = *desc;
+  d.Alignment = 0;
+  d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+             D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+  if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  else if (d.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR) d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  gpu->device->GetCopyableFootprints(&d, first, count, base, layouts, rows, row_sizes, total);
 }
 
 // Slot 133: the console's placed resource creation at a GPU virtual address: (address,
@@ -313,9 +346,11 @@ std::vector<Method> device_methods() {
       {67, "DeserializeComputePipelineStateX", reinterpret_cast<void*>(&deserialize_compute_pipeline_state_x)},
       {70, "CreatePlacedRawShaderResourceViewX", reinterpret_cast<void*>(&create_view_x)},
       {71, "CreatePlacedRawUnorderedAccessViewX", reinterpret_cast<void*>(&create_uav_x)},
+      {38, "GetCopyableFootprints", reinterpret_cast<void*>(&get_copyable_footprints)},
       {39, "CreateQueryHeap", reinterpret_cast<void*>(&create_query_heap)},
       {41, "CreateCommandSignature", reinterpret_cast<void*>(&create_command_signature)},
       {74, "RegisterPagePoolX", reinterpret_cast<void*>(&register_page_pool_x)},
+      {76, "CreateCommittedResourceX", reinterpret_cast<void*>(&create_committed_resource_dcc)},
       {73, "CreateCommandListX", reinterpret_cast<void*>(&create_command_list_x)},
       {86, "CreatePipelineState", reinterpret_cast<void*>(&create_pipeline_state)},
       {127, "CreateCommittedResource3", reinterpret_cast<void*>(&create_committed_resource_x)},
