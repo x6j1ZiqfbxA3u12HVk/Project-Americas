@@ -129,7 +129,12 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
   const auto c = view ? shader::parse_container(view->bytes(), error) : std::nullopt;
   const shader::Part* dxil = c ? c->find("DXIL") : nullptr;
   const shader::Part* psv = c ? c->find("PSV0") : nullptr;
-  const auto console = dxil ? shader::read_console_shader(dxil->data, error) : std::nullopt;
+  // (A title DLL's program, FidelityFX's: an ACCC part instead of DXIL; console_program.h.)
+  const shader::Part* accc = c && !dxil ? c->find("ACCC") : nullptr;
+  const shader::Part* rts0 = c ? c->find("RTS0") : nullptr;
+  const auto console = dxil   ? shader::read_console_shader(dxil->data, error)
+                       : accc ? (rts0 ? shader::read_fspx_shader(accc->data, rts0->data, error) : (error = "ACCC without RTS0", std::nullopt))
+                              : std::nullopt;
   phase_us[kRead] += since(t0);
   if (!console) {
     results.push_back({stem, "", "unreadable", error});

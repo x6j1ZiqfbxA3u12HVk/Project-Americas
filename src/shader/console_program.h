@@ -140,4 +140,23 @@ struct ConsoleShader {
 // From a DXIL part's data. Unknown versions are refused, so a format change shows as an error.
 std::optional<ConsoleShader> read_console_shader(std::span<const uint8_t> dxil_part, std::string& error);
 
+// A compute program that a title's own DLL carries (AMD's FidelityFX upscaler,
+// amd_fidelityfx_upscaler_xbox.dll): its container has no DXIL part but an ACCC part in FSPX
+// form, which the title hands to pipeline creation as it is (the runtime's .cpipe blocks are its
+// entries). Layout, read on all 20 of the DLL's programs:
+//
+//   +0x00 "FSPX", u32 version 1, u32 entry count, u32 total bytes; entries from +0x10 of u32 kind,
+//         offset, size, 0. Kind 0 the registers (28 bytes), 1 (20 bytes, unread), 6 the code (its
+//         first 24 bytes the runtime's marker), 7 the resource records.
+//   kind 0 +0x0c u16 x, u16 y threads; +0x10 u16 z threads, bit 20 wave32; +0x14
+//         COMPUTE_PGM_RSRC1; +0x18 COMPUTE_PGM_RSRC2 (user SGPRs, group ids, LDS granules).
+//   kind 7 u32 0x403, u32 the records' bytes, u32 the code's dwords, u32 0, u32 0, u32 info
+//         (bits 8-14 the first user SGPR, 15 a static sampler used, 16-31 used records), then
+//         32-byte records: u32 tag, then 0x41 a used resource (UsedResource's 20 bytes),
+//         0x42 a descriptor load (DescriptorLoad's 16 bytes; code offset 0), 0x43 the HASH part.
+//
+// The root layout is not recorded; it follows from `rts0` (the container's RTS0 part), checked
+// against every used record's user SGPR and table place and against RSRC2's user SGPRs.
+std::optional<ConsoleShader> read_fspx_shader(std::span<const uint8_t> accc, std::span<const uint8_t> rts0, std::string& error);
+
 }  // namespace am::shader

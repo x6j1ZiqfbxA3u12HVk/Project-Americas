@@ -260,4 +260,190 @@ std::optional<ConsoleShader> read_console_shader(std::span<const uint8_t> part, 
   return shader;
 }
 
+std::optional<ConsoleShader> read_fspx_shader(std::span<const uint8_t> accc, std::span<const uint8_t> rts0, std::string& error) {
+  uint32_t version = 0, count = 0, total = 0;
+  if (!tag(accc, 0, "FSPX") || !read(accc, 4, version) || !read(accc, 8, count) || !read(accc, 12, total)) {
+    error = "ACCC part lacks its FSPX header";
+    return std::nullopt;
+  }
+  if (version != 1 || count > 16) {
+    error = "unknown FSPX version " + std::to_string(version);
+    return std::nullopt;
+  }
+  std::span<const uint8_t> regs, code, meta;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t kind = 0, offset = 0, size = 0;
+    if (!read(accc, 16 + 16 * uint64_t{i}, kind) || !read(accc, 20 + 16 * uint64_t{i}, offset) || !read(accc, 24 + 16 * uint64_t{i}, size) ||
+        offset > accc.size() || accc.size() - offset < size) {
+      error = "FSPX entry out of bounds";
+      return std::nullopt;
+    }
+    const auto d = accc.subspan(offset, size);
+    if (kind == 0) regs = d;
+    if (kind == 6) code = d;
+    if (kind == 7) meta = d;
+  }
+  if (regs.size() < 28 || code.size() < 24 || code.size() % 4 || meta.size() < 24) {
+    error = "FSPX lacks its registers, code or resource records";
+    return std::nullopt;
+  }
+  NativeBlob blob;
+  blob.payload.assign(code.begin(), code.end());
+  NativeProgram prog;
+  prog.stage = HwStage::Cs;
+  prog.code_size = code.size();
+  uint32_t xy = 0, zf = 0, rsrc1 = 0;
+  read(regs, 12, xy);
+  read(regs, 16, zf);
+  read(regs, 20, rsrc1);
+  read(regs, 24, prog.cs_rsrc2);
+  prog.cs_threads[0] = xy & 0xFFFF;
+  prog.cs_threads[1] = xy >> 16;
+  prog.cs_threads[2] = zf & 0xFFFF;
+  prog.wave32 = (zf >> 20) & 1;
+  prog.flags = prog.wave32 ? 1u << 5 : 0;
+  prog.vgprs = ((rsrc1 & 63) + 1) * (prog.wave32 ? 8 : 4);
+  prog.sgprs = (((rsrc1 >> 6) & 15) + 1) * 8;
+  prog.lds_bytes = ((prog.cs_rsrc2 >> 15) & 0x1FF) * 512;  // LDS_SIZE: 128-dword granules
+  uint32_t meta_version = 0, info = 0;
+  read(meta, 0, meta_version);
+  read(meta, 20, info);
+  if (meta_version != 0x403) {
+    error = "unknown FSPX resource records version " + std::to_string(meta_version);
+    return std::nullopt;
+  }
+  for (uint64_t at = 24; at + 32 <= meta.size(); at += 32) {
+    uint32_t t = 0;
+    read(meta, at, t);
+    const uint64_t r = at + 4;
+    if (t == 0x41) {
+      UsedResource u;
+      u.kind = meta[r];
+      u.root = meta[r + 1];
+      read(meta, r + 4, u.table_offset);
+      read(meta, r + 8, u.reg);
+      read(meta, r + 12, u.stride);
+      u.regs = meta[r + 16];
+      u.user = meta[r + 17];
+      u.slot = meta[r + 18];
+      prog.used.push_back(u);
+    } else if (t == 0x42) {
+      DescriptorLoad d;
+      read(meta, r, d.code_offset);
+      d.type = meta[r + 4];
+      d.cls = meta[r + 5];
+      read(meta, r + 6, d.kind);
+      read(meta, r + 8, d.reg);
+      read(meta, r + 12, d.space);
+      prog.descriptor_loads.push_back(d);
+    } else if (t != 0x43) {
+      error = "unknown FSPX resource record " + std::to_string(t);
+      return std::nullopt;
+    }
+  }
+  if (prog.used.size() != info >> 16) {
+    error = "FSPX resource records: " + std::to_string(prog.used.size()) + " used, the header says " + std::to_string(info >> 16);
+    return std::nullopt;
+  }
+  // Where the root parameters arrive: from the root signature (RTS0 1.1), packed in order from
+  // the first user SGPR (header byte 1): a table one SGPR, a root descriptor two, constants their
+  // count; a table one entry per used descriptor in it (a range nothing uses: one at its start),
+  // as the used records place them (8 dwords a resource, 4 a sampler); static samplers apart.
+  uint32_t rs_version = 0, n = 0, params = 0, nsamplers = 0, samplers = 0;
+  if (!read(rts0, 0, rs_version) || rs_version != 2 || !read(rts0, 4, n) || !read(rts0, 8, params) || !read(rts0, 12, nsamplers) || !read(rts0, 16, samplers) || n > 64 || nsamplers > 64) {
+    error = "RTS0 unreadable (or not version 1.1)";
+    return std::nullopt;
+  }
+  uint32_t user = (info >> 8) & 0x7F;
+  for (uint32_t k = 0; k < n; ++k) {
+    uint32_t type = 0, at = 0;
+    if (!read(rts0, params + 12 * uint64_t{k}, type) || !read(rts0, params + 12 * uint64_t{k} + 8, at)) {
+      error = "RTS0 parameter out of bounds";
+      return std::nullopt;
+    }
+    RootArrival a;
+    a.user = static_cast<uint8_t>(user);
+    a.slot = static_cast<uint8_t>(k);
+    if (type == 0) {
+      uint32_t ranges = 0, first = 0, place = 0;
+      if (!read(rts0, at, ranges) || !read(rts0, uint64_t{at} + 4, first) || ranges > 64) {
+        error = "RTS0 table out of bounds";
+        return std::nullopt;
+      }
+      a.root = 3;
+      a.sgprs = 1;
+      for (uint32_t j = 0; j < ranges; ++j) {
+        uint32_t rt = 0, num = 0, base = 0, offset = 0;
+        const uint64_t q = uint64_t{first} + 24 * uint64_t{j};
+        if (!read(rts0, q, rt) || !read(rts0, q + 4, num) || !read(rts0, q + 8, base) || !read(rts0, q + 20, offset)) {
+          error = "RTS0 range out of bounds";
+          return std::nullopt;
+        }
+        if (offset != 0xFFFFFFFFu) place = offset;
+        const uint32_t dwords = rt == 3 ? 4 : 8;
+        static const uint8_t kClass[] = {0, 3, 2, 1};  // SRV, UAV, CBV, sampler -> UsedResource's
+        bool any = false;
+        for (const UsedResource& u : prog.used) {
+          if (u.root != 3 || u.slot != k || u.kind != kClass[rt & 3] || u.reg < base || (num != 0xFFFFFFFFu && u.reg - base >= num)) continue;
+          if (u.table_offset != (place + (u.reg - base)) * dwords) {
+            error = "FSPX used descriptor t/u" + std::to_string(u.reg) + " not where the root signature's table puts it";
+            return std::nullopt;
+          }
+          a.table_offset = u.table_offset;
+          a.base_register = u.reg;
+          prog.root_layout.push_back(a);
+          any = true;
+        }
+        if (!any) {
+          a.table_offset = place * dwords;
+          a.base_register = base;
+          prog.root_layout.push_back(a);
+        }
+        if (num != 0xFFFFFFFFu) place += num;
+      }
+    } else if (type == 1) {
+      uint32_t reg = 0, values = 0;
+      read(rts0, at, reg);
+      read(rts0, uint64_t{at} + 8, values);
+      a.root = 0;
+      a.sgprs = static_cast<uint8_t>(values);
+      a.base_register = reg;
+      prog.root_layout.push_back(a);
+    } else if (type >= 2 && type <= 4) {
+      read(rts0, at, a.base_register);
+      a.root = 1;
+      a.sgprs = 2;
+      prog.root_layout.push_back(a);
+    } else {
+      error = "RTS0 parameter type " + std::to_string(type);
+      return std::nullopt;
+    }
+    user += a.sgprs;
+    for (const UsedResource& u : prog.used) {
+      if (u.root != 4 && u.slot == k && u.user != a.user) {
+        error = "FSPX root parameter " + std::to_string(k) + " arrives in s" + std::to_string(u.user) + ", the packing says s" +
+                std::to_string(a.user);
+        return std::nullopt;
+      }
+    }
+  }
+  if (user != ((prog.cs_rsrc2 >> 1) & 31)) {
+    error = "FSPX root parameters take " + std::to_string(user) + " user SGPRs, COMPUTE_PGM_RSRC2 " + std::to_string((prog.cs_rsrc2 >> 1) & 31);
+    return std::nullopt;
+  }
+  for (uint32_t k = 0; k < nsamplers; ++k) {
+    RootArrival a;
+    a.root = 4;
+    if (!read(rts0, samplers + 52 * uint64_t{k} + 40, a.base_register)) {
+      error = "RTS0 static sampler out of bounds";
+      return std::nullopt;
+    }
+    prog.root_layout.push_back(a);
+  }
+  blob.programs.push_back(prog);
+  ConsoleShader shader;
+  shader.blobs.push_back(std::move(blob));
+  return shader;
+}
+
 }  // namespace am::shader
