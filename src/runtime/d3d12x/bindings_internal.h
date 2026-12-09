@@ -71,6 +71,11 @@ inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 bool read_guarded(const void* from, void* to, size_t size);
 bool read_gpu(uint64_t address, void* to, uint64_t size);
 ID3D12PipelineState* upload_texels_pipeline();
+// The same program reading a raw copy of the bytes (Upload::staged) through its own root
+// signature: 12 root constants (b0), the upkeep's upload buffer (a root SRV, t0), the staging
+// buffer (a root UAV, u0).
+ID3D12RootSignature* upload_staged_root();
+ID3D12PipelineState* upload_staged_pipeline();
 bool gpu_uploads_on();
 // texture_watch.cpp
 uint64_t checksum_span(uint64_t h, const uint64_t* p, uint64_t words);
@@ -97,6 +102,9 @@ struct Texture {
   // would take.
   uint32_t first_level = 0;
   uint64_t full_bytes = 0;
+  // Its view as made before the first level's clamp (levels on demand: the view made again when
+  // larger levels arrive, grow_levels).
+  D3D12_SHADER_RESOURCE_VIEW_DESC view_desc{};
   D3D12_RESOURCE_DESC desc{};
   TextureLayout layout;
   ComPtr<ID3D12Resource> resource;
@@ -178,6 +186,15 @@ uint32_t first_held_level(uint64_t address, const TextureLayout& layout, uint64_
 // Textures whose title memory holds only their smaller levels are made as reserved textures with
 // memory from the first held level on (default; AMERICAS_LEVELS_ON_DEMAND=0: off).
 bool levels_on_demand();
+// Larger levels arrived for reserved texture `resource` (made from level `first_now` on): memory
+// of their own for levels [from, first_now), mapped on the host queue now (before any upload
+// recorded later), held by the texture; `bytes`: that memory. False when the device refuses (then
+// nothing is mapped).
+bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t from, uint32_t first_now, uint64_t address, uint64_t& bytes);
+// A title texture's view `v` (before the first level's clamp) of `resource`, from level
+// `first_level` on, written into view slot `index` at `slot` and its twin.
+void write_title_view(ID3D12Device* device, ID3D12Resource* resource, D3D12_SHADER_RESOURCE_VIEW_DESC v, uint32_t first_level, uint32_t index,
+                      D3D12_CPU_DESCRIPTOR_HANDLE slot);
 
 void forget_bindings();  // a reattach (Bindings::forget)
 
@@ -545,6 +562,16 @@ struct Bindings {
     bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
     bool shared = false;  // in the upkeep's one upload buffer (fp's offsets): mapped and retired once, not by this upload
     std::vector<UINT> which;  // gpu: the subresources uploaded (those over the dirty range)
+    // gpu, from memory the GPU does not see as the CPU does (not mapped, or a stale lazy-pool
+    // copy): the CPU copies the subresources' bytes as they lie (`raw`: from the texture's start,
+    // to the upkeep's upload buffer) and the upload program detiles them from there (`src`: each
+    // subresource's offset in it). Before, the CPU detiled them element by element.
+    bool staged = false;
+    struct RawSpan {
+      uint64_t from, to, size;
+    };
+    std::vector<RawSpan> raw;
+    std::vector<uint64_t> src;
   };
 
   // gpu: its footprints placed in the upkeep's staging buffer from *staging_end on (moved past
@@ -554,7 +581,8 @@ struct Bindings {
   // one world upkeep for 647 textures, run 1202-0315).
   // The upkeep's time in begin_upload arming write watches (traced frames: the "begin" split).
   double begin_watch_ms = 0.0;
-  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr);
+  // staged (with gpu): the raw bytes placed in the upkeep's upload buffer from *cpu_end on.
+  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr, bool staged = false);
 
   static void fill_upload(Upload& u);
 
@@ -568,7 +596,8 @@ struct Bindings {
 
   // The uploads read on the GPU (Upload::gpu), recorded into the upkeep list: each subresource
   // detiled into `staging` by the upload program, then the staging buffer copied into the textures.
-  void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging);
+  // `raw`: the upkeep's upload buffer, which the staged ones read.
+  void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging, ID3D12Resource* raw);
 
   // Fills the uploads, several threads at once (the CPU's other cores were idle while one thread
   // detiled up to 64 MiB a submission, 100-230 ms in the world).
@@ -593,7 +622,8 @@ struct Bindings {
   // memory changed, are marked.
   std::vector<std::pair<uint64_t, uint64_t>> written_ranges;
   uint64_t hashed_writes = 0;  // written ranges that marked a hashed texture (check_live)
-  uint64_t levels_remade = 0;  // levels on demand: textures made again from a larger held level
+  uint64_t levels_remade = 0;  // levels on demand: textures made again from a larger held level (grow_levels refused)
+  uint64_t levels_grown = 0;   // and those given the larger levels in place (grow_levels)
   int hashed_writes_told = 0;
   void check_live();
 
@@ -613,11 +643,13 @@ struct Bindings {
   void set_live_picks(std::vector<Watched>&& picks) { live_picks = std::move(picks); }
   // Uploads by what marked them (kWhy*), logged every 5 s with the textures uploaded most.
   uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
-  // And by the path they took: read on the GPU, or on the CPU (all uploads, 3D textures, memory
-  // the GPU sees through lazy-pool copies, memory it does not see).
+  // And by the path they took: read on the GPU; copied as they lie by the CPU and detiled on the
+  // GPU (memory the GPU sees through lazy-pool copies not refreshed, memory it does not see); or
+  // detiled on the CPU (all uploads, thick 3D textures).
   enum : int { kPathGpu, kPathGpuLazy, kPathCpuOnly, kPathThick, kPathLazyCopy, kPathUnmapped, kPathCount };
   static constexpr const char* kPathNames[kPathCount] = {"on the GPU", "on the GPU (lazy-pool copies refreshed)", "on the CPU (all)",
-                                                         "on the CPU (3D)", "on the CPU (lazy-pool copy)", "on the CPU (not mapped)"};
+                                                         "on the CPU (thick 3D)", "copied, detiled on the GPU (lazy-pool copy)",
+                                                         "copied, detiled on the GPU (not mapped)"};
   uint64_t path_uploads[kPathCount] = {}, path_bytes[kPathCount] = {};
   uint64_t why_logged_at = 0;
   int why_lines = 0;

@@ -94,6 +94,11 @@ struct Slot {
   uint32_t made;    // 0: not made (or made null since); else the range type it was made as + 1
   uint32_t source;  // the translated heap's slot its view was copied from (textures); 0: none
   uint32_t shadow;  // the shadow (Native::shadows) its buffer view was made on + 1; 0: none
+  // The null view the host slot holds: its range type + 1 (a sampler heap's: the sampler type +
+  // 1); 0: a view. A slot made null again as the same null is not written again (make_null): the
+  // title rewrites constants among its descriptors every frame (run 54: 60% of the slots scans
+  // made were such words, made null each time).
+  uint32_t null;
 };
 
 struct HostHeap {
@@ -127,7 +132,7 @@ enum Count {
   kTextureMissing, kTextureOnCbv, kBufferUnknown, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
   kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
-  kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kCounts
+  kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kNotTexture, kNullKept, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -143,7 +148,9 @@ constexpr const char* kCountNames[kCounts] = {
     "structured view of a stride over D3D12's 2048 bytes (null)",
     "typed view of over 2^27 elements (D3D12's most: the first 2^27 made)",
     "T#s asked of the bindings that made no view: 2D", "3D", "cube", "2D array", "other types",
-    "texture slots made after the scan let the lock go (their views asked of the bindings meanwhile)"};
+    "texture slots made after the scan let the lock go (their views asked of the bindings meanwhile)",
+    "words of no texture kind the host makes (not 2D, 3D, cube or 2D array: null, the bindings not asked)",
+    "null kept (the slot held that null view already: not written again)"};
 
 struct Native {
   std::mutex lock;
@@ -281,10 +288,17 @@ bool buffer_at(const Native& n, uint32_t index, BufferView* out) {
   return true;
 }
 
-void count(Count c, const char* what = nullptr) {
+void count(Count c) { native().counts[c].fetch_add(1, std::memory_order_relaxed); }
+// The same, the first few logged with `what()` (text made only for those: built at every count,
+// the texts of title V#s and missing T#s cost each scan's slots a string or two).
+template <class What>
+void count(Count c, What&& what) {
   Native& n = native();
   n.counts[c].fetch_add(1, std::memory_order_relaxed);
-  if (what && n.told[c].fetch_add(1, std::memory_order_relaxed) < 6) logf("native: %s: %s", kCountNames[c], what);
+  if (n.told[c].load(std::memory_order_relaxed) < 6 && n.told[c].fetch_add(1, std::memory_order_relaxed) < 6) {
+    const std::string text = what();
+    logf("native: %s: %s", kCountNames[c], text.c_str());
+  }
 }
 
 ID3D12Device* device() {
@@ -441,6 +455,10 @@ bool ready(HostHeap& h) {
   h.shadow.reset(new uint32_t[size_t{h.host_count} * (h.size / 4)]());
   h.found.reset(new uint32_t[h.host_count]);
   const bool null = fill_null(d, h);
+  if (null) {
+    const uint32_t kind = (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : D3D12_DESCRIPTOR_RANGE_TYPE_SRV) + 1;
+    for (uint32_t i = 0; i < h.host_count; ++i) h.slots[i].null = kind;
+  }
   const uint64_t gpu_at = h.heap->GetGPUDescriptorHandleForHeapStart().ptr;
   note_heap_range(h.address, gpu_at, gpu_at + uint64_t{h.host_count} * h.step, h.host_count, h.step);
   note_heap_place(h);
@@ -450,8 +468,33 @@ bool ready(HostHeap& h) {
   return true;
 }
 
-void make_null(HostHeap& h, uint32_t i, uint32_t type) {
-  if (ID3D12Device* d = device()) write_null(d, h.type, type, h.cpu(i));
+// Slot i made a null view of range type `type`; false when it held that null already (not
+// written again).
+bool make_null(HostHeap& h, uint32_t i, uint32_t type) {
+  const uint32_t null = (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : type) + 1;
+  Slot& s = h.slots[i];
+  if (s.null == null) return false;
+  ID3D12Device* d = device();
+  if (!d) return false;
+  write_null(d, h.type, type, h.cpu(i));
+  s.null = null;
+  return true;
+}
+
+// Notes host slot (h, i) among `users`, the slots made from one view or shadow. As the list fills,
+// the slots made from something else since (`still(slot)` false) and repeats are dropped: every
+// texture slot a scan made added one for good before (a translated slot's list grew by each time
+// a slot was made from it).
+template <class Still>
+void add_user(std::vector<std::pair<HostHeap*, uint32_t>>& users, HostHeap* h, uint32_t i, Still&& still) {
+  if (!users.empty() && users.size() == users.capacity()) {
+    std::erase_if(users, [&](const std::pair<HostHeap*, uint32_t>& u) {
+      return !u.first->heap || u.second >= u.first->host_count || !still(u.first->slots[u.second]);
+    });
+    std::sort(users.begin(), users.end());
+    users.erase(std::unique(users.begin(), users.end()), users.end());
+  }
+  users.emplace_back(h, i);
 }
 
 // --- Shadows (Native::Shadow): aligned copies of the buffer views D3D12 cannot place.
@@ -526,7 +569,7 @@ void shadow_free(Native& n, uint32_t index, uint64_t fence) {
 UINT host_elements(const BufferView& b, uint64_t elements) {
   constexpr uint64_t kMost = uint64_t{1} << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
   if (b.raw || b.stride || elements <= kMost) return static_cast<UINT>(elements);
-  count(kTypedClamped, ("0x" + hex(b.address) + " " + std::to_string(elements) + " texels").c_str());
+  count(kTypedClamped, [&] { return "0x" + hex(b.address) + " " + std::to_string(elements) + " texels"; });
   return static_cast<UINT>(kMost);
 }
 
@@ -569,8 +612,8 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   Native::Shadow& sh = *n.shadows[index];
   sh.used = true;
   sh.last_use = GetTickCount64();
-  sh.slots.emplace_back(&h, i);
   h.slots[i].shadow = index + 1;
+  add_user(sh.slots, &h, i, [index](const Slot& s) { return s.shadow == index + 1; });
   if (cbv) {
     const D3D12_CONSTANT_BUFFER_VIEW_DESC c{sh.dst->GetGPUVirtualAddress() + sh.dst_offset, static_cast<UINT>(view_bytes)};
     d->CreateConstantBufferView(&c, h.cpu(i));
@@ -619,7 +662,7 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
       // (Made as it is, D3D12 removes the device: DXGI_ERROR_INVALID_CALL, with or without its
       // debug layer, on AMD's hardware too, whose V# would take it.) On a shadow (make_shadowed).
       if (make_shadowed(native(), h, i, type, b, resource, offset, 1)) return true;
-      count(kCbvMisaligned, ("0x" + hex(b.address) + " +" + std::to_string(b.bytes)).c_str());
+      count(kCbvMisaligned, [&] { return "0x" + hex(b.address) + " +" + std::to_string(b.bytes); });
       return false;
     }
     const uint64_t room = resource->GetDesc().Width - offset;
@@ -657,12 +700,12 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
     // records reads 0), and D3D12 takes no view of no elements: made as it was, AMD's driver
     // removed the device (DXGI_ERROR_INVALID_CALL; run 1209-0346: a raw view of under 4 bytes,
     // found by AMERICAS_FIND_REMOVAL). Null reads the same zeros.
-    count(kBufferUnderElement, ("0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " element " + std::to_string(element)).c_str());
+    count(kBufferUnderElement, [&] { return "0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " element " + std::to_string(element); });
     return false;
   }
   if (!b.raw && b.stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES) {
     // D3D12 takes structured views of strides up to 2048 bytes; a V#'s goes to 16383.
-    count(kStrideOverHost, ("0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " stride " + std::to_string(b.stride)).c_str());
+    count(kStrideOverHost, [&] { return "0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " stride " + std::to_string(b.stride); });
     return false;
   }
   ID3D12Resource* placed = nullptr;
@@ -677,7 +720,7 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
     // Read-only views on a shadow (make_shadowed); a UAV's writes would not reach the title's
     // memory: null, counted.
     if (type != D3D12_DESCRIPTOR_RANGE_TYPE_UAV && make_shadowed(native(), h, i, type, b, resource, offset, element)) return true;
-    count(misaligned, ("0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " element " + std::to_string(element)).c_str());
+    count(misaligned, [&] { return "0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " element " + std::to_string(element); });
     return false;
   }
   const uint64_t first = offset / element, elements = b.bytes / element;
@@ -727,7 +770,7 @@ const Native::Image* record_image(Native& n, const TKey& key, const Native::Imag
   if (!made) {
     const uint32_t kind = key[3] >> 28;
     const Count c = kind == 9 ? kNoImage2D : kind == 10 ? kNoImage3D : kind == 11 ? kNoImageCube : kind == 13 ? kNoImageArray : kNoImageOther;
-    count(c, ("T# " + hex_bytes(key.data(), 32)).c_str());
+    count(c, [&] { return "T# " + hex_bytes(key.data(), 32); });
     if (n.no_image.size() >= 2 * std::max<uint64_t>(n.no_image_swept, 4096)) {  // the expired ones out, now and then
       std::erase_if(n.no_image, [now](const auto& e) { return now >= e.second; });
       n.no_image_swept = n.no_image.size();
@@ -805,7 +848,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
         count(kSamplerUnknown);
       }
     } else if (w[0] | w[1] | w[2] | w[3]) {
-      count(kSamplerOther, ("words " + hex_bytes(w, 16)).c_str());
+      count(kSamplerOther, [&] { return "words " + hex_bytes(w, 16); });
     }
   } else if (!(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
     // null
@@ -818,7 +861,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
       count(kBufferUnknown);
     }
   } else if (w[0] == kRecordMagic) {
-    if ((w[1] & 0xFFFF) != kRecordNull) count(kRecordView, ("kind " + std::to_string(w[1] & 0xFFFF)).c_str());
+    if ((w[1] & 0xFFFF) != kRecordNull) count(kRecordView, [&] { return "kind " + std::to_string(w[1] & 0xFFFF); });
   } else if ((w[3] >> 30) == 0 && !(w[4] | w[5] | w[6] | w[7])) {
     // A buffer descriptor (V#) the title wrote itself, not through CreateShaderResourceView (its
     // engine writes console descriptors; an image's T# has type 8 or above in word 3's top
@@ -831,7 +874,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     b.raw = b.stride == 0;
     b.bytes = uint64_t{w[2]} * std::max(b.stride, 1u);
     b.kind = type;
-    count(kTitleBuffer, ("V# " + hex_bytes(w, 16)).c_str());
+    count(kTitleBuffer, [&] { return "V# " + hex_bytes(w, 16); });
     made = make_buffer(h, i, type, b);
   } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && (w[3] >> 30) == 0) {
     // A CBV range's slot: the console's program loads its first 4 dwords (a V#) and reads
@@ -843,10 +886,16 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     b.raw = true;
     b.bytes = uint64_t{w[2]} * std::max(b.stride, 1u);
     b.kind = type;
-    count(kCbvUpperWords, ("V# " + hex_bytes(w, 32)).c_str());
+    count(kCbvUpperWords, [&] { return "V# " + hex_bytes(w, 32); });
     made = make_buffer(h, i, type, b);
   } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
-    count(kTextureOnCbv, ("slot " + std::to_string(i) + ": " + hex_bytes(w, 32)).c_str());
+    count(kTextureOnCbv, [&] { return "slot " + std::to_string(i) + ": " + hex_bytes(w, 32); });
+  } else if (const uint32_t kind = w[3] >> 28; kind != 9 && kind != 10 && kind != 11 && kind != 13) {
+    // Words of no texture kind the host makes (a T#'s type: 2D, 3D, cube or 2D array, as
+    // texture_from_descriptor takes them): mostly constants the title keeps among its descriptors
+    // (floats: 1.0 is 0x3f800000), rewritten every frame. Null, as the bindings would answer,
+    // without asking them (run 54: 335,504 such asks).
+    count(kNotTexture, [&] { return "words " + hex_bytes(w, 32); });
   } else {
     TKey key;
     std::copy(w, w + 8, key.begin());
@@ -870,16 +919,17 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
       d->CopyDescriptorsSimple(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
       present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); });
       s.source = view;
-      n.copies[view].emplace_back(&h, i);
+      add_user(n.copies[view], &h, i, [view](const Slot& slot) { return slot.source == view; });
       count(type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? kMadeTextureUav : kMadeTextureSrv);
       made = true;
     } else {
-      count(kTextureMissing, ("T# " + hex_bytes(w, 32)).c_str());
+      count(kTextureMissing, [&] { return "T# " + hex_bytes(w, 32); });
     }
   }
-  if (!made) {
-    make_null(h, i, type);
-    count(kMadeNull);
+  if (made) {
+    s.null = 0;
+  } else {
+    count(make_null(h, i, type) ? kMadeNull : kNullKept);
   }
 }
 
@@ -1163,10 +1213,18 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
     Native& n;
     ~Undefer() { n.defer = 0; }
   } undefer{n};
-  // The shadows the tables' slots are made on, to refresh in `list` before its draw or dispatch.
+  // The shadows the tables' slots are made on, to refresh in `list` before its draw or dispatch
+  // (without a list: marked bound, so native_record_shadows keeps them).
   std::vector<uint32_t> stale;
   const auto note_shadow = [&](const HostHeap& h, uint32_t slot) {
-    if (const uint32_t s = list ? h.slots[slot].shadow : 0) stale.push_back(s - 1);
+    const uint32_t s = h.slots[slot].shadow;
+    if (!s) return;
+    if (list) {
+      stale.push_back(s - 1);
+    } else if (s <= n.shadows.size() && n.shadows[s - 1]) {
+      n.shadows[s - 1]->used = true;
+      n.shadows[s - 1]->last_use = GetTickCount64();
+    }
   };
   const size_t params = std::min(rs.parameters.size(), count_args);
   for (size_t k = 0; k < params; ++k) {
@@ -1179,12 +1237,12 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
     }
     auto it = n.heaps.upper_bound(handle);
     if (it == n.heaps.begin()) {
-      count(kTableOutside, ("0x" + hex(handle)).c_str());
+      count(kTableOutside, [&] { return "0x" + hex(handle); });
       continue;
     }
     HostHeap& h = *std::prev(it)->second;
     if (handle - h.address >= uint64_t{h.count} * h.size) {
-      count(kTableOutside, ("0x" + hex(handle)).c_str());
+      count(kTableOutside, [&] { return "0x" + hex(handle); });
       continue;
     }
     if (!ready(h)) continue;
@@ -1203,7 +1261,11 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
           count(kPastHostHeap);
           break;
         }
-        make_slot(n, h, static_cast<uint32_t>(slot), r.type);
+        // What the title wrote is the scans' (one before each submission makes every slot it
+        // changed); a table says how its slots are read: one made as another range type, or
+        // never, is made here. Reading and comparing every bound slot at every draw (run 54:
+        // 2.4 million unchanged in 5 frames, under this lock) told nothing the scan did not.
+        if (h.slots[slot].made != r.type + 1) make_slot(n, h, static_cast<uint32_t>(slot), r.type);
         note_shadow(h, static_cast<uint32_t>(slot));
       }
       at = start + r.count;

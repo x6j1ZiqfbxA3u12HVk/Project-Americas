@@ -188,6 +188,30 @@ on): 1918 frames by 130k storage requests, no loss; the world's last frames 1.12
 frame: uploads 17 ms, the scan about 20 ms, the page table 9 ms, live checksums 6 ms), under one
 lock in submission order; the title's recording 450 us an ExecuteIndirect, 230 us a Dispatch.
 
+Then the work the submissions and recordings did for nothing (run 54's counters). Tables make a
+slot only when its range type differs from what it holds (they read and compared every bound slot:
+4,988,360 unchanged); a scan makes words of no texture kind the host makes null without asking the
+bindings (run 55: 1,007,458) and leaves a slot that holds that null already (1,488,136 not written
+again; nulls written 142,486, run 54: 1,470,643); counters build their text only for the lines
+they print; the copy and shadow lists of a slot drop dead entries when full (they grew without
+end). Recording: ExecuteIndirect builds its text only for DRED or a watch, draw counts and DRED
+names take no global lock (names per recording), lifted draws make no second table pass. Uploads:
+memory the GPU does not see as the CPU does is copied as it lies into the upkeep's upload buffer
+and detiled on the GPU (a root SRV over that buffer, the same program; only thick 3D textures are
+detiled on the CPU now). Levels on demand: a texture whose title memory holds larger levels gets
+their memory in place (a heap and a tile mapping on the upload workers, a new view from the new
+first level; the old view goes as a dropped texture's): run 55 grew 2,401 so, none made again (run
+54: about 290 a world frame dropped and made again). CPU timing splits the scans, the shadows and
+the uploads' choice, reads and commands. Run 55: 1829 frames by 130k storage requests, no loss.
+World frames 1500-1800: 224 ms on average (run 54: 225 ms), the best stretches 97 and 143 ms (run
+54: 234 ms). Per submission now: choosing uploads 21-33 ms, the scan 19-27 ms, CPU reads 7-14 ms,
+the page table 8-16 ms, live checksums 6-11 ms; recording 250 us-1.2 ms an ExecuteIndirect (title
+threads wait in host_compute_pipeline_waiting for pipelines loading from the library). Both runs
+end in the world's entry (root views' runs 4,200 to 6,161): run 55 spent 50 s there (run 54: 11 s),
+and title windows for root views' reach grew 0.8 to 5.0 GiB, staging and upload buffers to 4 GiB
+(2.1 GiB of them waiting for the release thread), video memory past its budget (15.5 of 14.4 GiB),
+RAM 65 MiB free: 49,551 textures dropped for the budget and made again, frames 2.5-12 s.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to

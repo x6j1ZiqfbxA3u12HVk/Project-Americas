@@ -121,7 +121,9 @@ uint64_t offset_4k_s(int log2_bytes, uint32_t x, uint32_t y, uint32_t pitch) {
 // the source (x | y << 16), source slice pitch, destination slice pitch, dwords a row. Modes: 0
 // rows of bytes (width and pitch in bytes; slices by z), 1 SW_4KB_S (pitch in elements), 2 rows
 // of elements (pitch in elements: a mip tail kept linear).
-std::string upload_texels_hlsl() {
+// `staged`: the source is an offset into a raw copy of the bytes (am_src, the upkeep's upload
+// buffer: Upload::staged), not title memory.
+std::string upload_texels_hlsl(bool staged) {
   std::string pat = "static const uint am_pat[60] = {", tw = "static const uint am_tw[5] = {", th = "static const uint am_th[5] = {";
   for (int lg = 0; lg < 5; ++lg) {
     uint32_t xbits = 0, ybits = 0;
@@ -139,8 +141,15 @@ std::string upload_texels_hlsl() {
   pat.back() = '}';
   tw.back() = '}';
   th.back() = '}';
-  return shader::runtime_prelude() + pat + ";\n" + tw + ";\n" + th + ";\n" + R"(
-RWByteAddressBuffer am_dst : register(u3);
+  const std::string head = staged ? std::string(R"(
+cbuffer am_args : register(b0) { uint4 am_user[3]; };
+ByteAddressBuffer am_src : register(t0);
+RWByteAddressBuffer am_dst : register(u0);
+uint64_t am_u64(uint lo, uint hi) { return (uint64_t(hi) << 32) | uint64_t(lo); }
+uint am_load(uint64_t a) { return am_src.Load(uint(a) & ~3u); }
+)")
+                                  : shader::runtime_prelude() + "RWByteAddressBuffer am_dst : register(u3);\n";
+  return head + pat + ";\n" + tw + ";\n" + th + ";\n" + R"(
 uint64_t am_tiled(uint lg, uint x, uint y, uint pitch) {
   uint in_tile = 0u;
   for (uint b = 0u; b < 12u; ++b) {
@@ -192,7 +201,7 @@ ID3D12PipelineState* upload_texels_pipeline() {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_split_root_signature();
     if (!gpu || !root) return nullptr;
-    const host::CompileResult r = host::compile_hlsl(upload_texels_hlsl(), "am_upload_texels", "cs_6_6");
+    const host::CompileResult r = host::compile_hlsl(upload_texels_hlsl(false), "am_upload_texels", "cs_6_6");
     if (!r.ok) {
       logf("gpu: the texture upload program does not compile: %s", r.messages.substr(0, 300).c_str());
       return nullptr;
@@ -203,6 +212,53 @@ ID3D12PipelineState* upload_texels_pipeline() {
     ID3D12PipelineState* pso = nullptr;
     if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
     if (present::gpu_generation() == 0) logf("gpu: textures are uploaded on the GPU");
+    return pso;
+  });
+}
+
+ID3D12RootSignature* upload_staged_root() {
+  static present::OncePerDevice<ID3D12RootSignature*> once;
+  return once.get([]() -> ID3D12RootSignature* {
+    present::HostGpu* gpu = present::host_gpu();
+    if (!gpu) return nullptr;
+    D3D12_ROOT_PARAMETER1 params[3]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0, 0, 12};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;  // the raw bytes, t0
+    params[1].Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;  // the staging buffer, u0
+    params[2].Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rd{};
+    rd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    rd.Desc_1_1 = {3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> blob, errors;
+    ID3D12RootSignature* root = nullptr;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&rd, &blob, &errors)) ||
+        FAILED(gpu->device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) {
+      logf("gpu: no root signature for staged texture uploads");
+      return nullptr;
+    }
+    return root;
+  });
+}
+
+ID3D12PipelineState* upload_staged_pipeline() {
+  static present::OncePerDevice<ID3D12PipelineState*> once;
+  return once.get([]() -> ID3D12PipelineState* {
+    present::HostGpu* gpu = present::host_gpu();
+    ID3D12RootSignature* root = upload_staged_root();
+    if (!gpu || !root) return nullptr;
+    const host::CompileResult r = host::compile_hlsl(upload_texels_hlsl(true), "am_upload_texels", "cs_6_6");
+    if (!r.ok) {
+      logf("gpu: the staged texture upload program does not compile: %s", r.messages.substr(0, 300).c_str());
+      return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = root;
+    d.CS = {r.dxil.data(), r.dxil.size()};
+    ID3D12PipelineState* pso = nullptr;
+    if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
+    if (present::gpu_generation() == 0) logf("gpu: textures the GPU does not see are copied as they lie and detiled on the GPU");
     return pso;
   });
 }
@@ -412,7 +468,7 @@ void Bindings::trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& de
   }
 }
 
-bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_end, uint64_t* cpu_end) {
+bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_end, uint64_t* cpu_end, bool staged) {
   t.dirty = false;
   // Watched before it is read: a write from here on is seen.
   static const bool watch = GetEnvironmentVariableA("AMERICAS_NO_WRITE_WATCH", nullptr, 0) == 0;
@@ -442,6 +498,7 @@ bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_e
     // The subresources over the dirty range, each placed after the last in the staging buffer.
     const uint64_t lo = t.dirty_lo, hi = std::min(t.dirty_hi, t.size);
     uint64_t at = *staging_end;
+    if (staged) u.src.assign(u.subs, 0);
     for (UINT k = 0; k < u.subs; ++k) {
       const SubresourceLayout& sl = t.layout.subresources[k];
       const uint64_t span = sl.in_tail ? t.layout.block_bytes : std::max<uint64_t>(sl.size, 1);
@@ -451,11 +508,24 @@ bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_e
       device->GetCopyableFootprints(&hd, k, 1, at, &u.fp[k], &u.rows[k], &u.row_bytes[k], &one);
       at += one;
       u.which.push_back(k);
+      if (staged) {
+        // Its bytes as they lie, once for the levels that share them (the mip tail's block).
+        const auto same = std::find_if(u.raw.begin(), u.raw.end(), [&](const Upload::RawSpan& r) { return r.from == sl.offset && r.size == span; });
+        if (same != u.raw.end()) {
+          u.src[k] = same->to;
+        } else {
+          u.src[k] = align_up(*cpu_end, 256);
+          u.raw.push_back({sl.offset, u.src[k], span});
+          *cpu_end = u.src[k] + span;
+        }
+      }
     }
     t.dirty_lo = 0;
     t.dirty_hi = UINT64_MAX;
     *staging_end = at;
     u.gpu = true;
+    u.staged = staged;
+    u.shared = staged;  // its raw bytes in the upkeep's one upload buffer
     return true;
   }
   if (cpu_end) {
@@ -482,6 +552,10 @@ bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_e
 void Bindings::fill_upload(Upload& u) {
   const Texture& t = *u.t;
   if (u.hash) u.t->checksum = checksum_of(t.address, t.size);
+  if (u.staged) {
+    for (const Upload::RawSpan& r : u.raw) read_gpu(t.address + r.from, u.p + r.to, r.size);
+    return;
+  }
   if (u.gpu) return;
   uint8_t* const p = u.p;
   const auto& fp = u.fp;
@@ -552,7 +626,7 @@ void Bindings::fill_upload(Upload& u) {
 }
 
 void Bindings::end_upload(ID3D12GraphicsCommandList* list, Upload& u) {
-  if (!u.up) return;
+  if (!u.up || u.gpu) return;  // (a staged one's copies are record_gpu_uploads')
   if (!u.shared) u.up->Unmap(0, nullptr);
   Texture& t = *u.t;
   D3D12_RESOURCE_BARRIER b{};
@@ -606,66 +680,82 @@ void Bindings::probe_r32(const Texture& t) {
        static_cast<unsigned long long>(zero_count), w * h, static_cast<unsigned long long>(nans));
 }
 
-void Bindings::record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging) {
-  // Our own sampler heap, not sampler_heap(): the upkeep holds the bindings' lock here, and
-  // sampler_heap() takes it the first time a device asks (lifted draws never ask before this,
-  // so the second lock threw resource_deadlock_would_occur in the first lifted run).
-  ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), samplers.Get()};
-  list->SetDescriptorHeaps(2, heaps);
+void Bindings::record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging, ID3D12Resource* raw) {
   D3D12_RESOURCE_BARRIER sb{};
   sb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   sb.Transition = {staging, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
   list->ResourceBarrier(1, &sb);
-  list->SetComputeRootSignature(translated_split_root_signature());
-  list->SetComputeRootUnorderedAccessView(1, table->GetGPUVirtualAddress());
-  list->SetComputeRootUnorderedAccessView(2, staging->GetGPUVirtualAddress());
-  list->SetPipelineState(upload_texels_pipeline());
-  std::vector<D3D12_RESOURCE_BARRIER> to_copy, back;
+  bool through_table = false, from_raw = false;
   for (const Upload& u : uploads) {
-    if (!u.gpu || u.which.empty()) continue;
-    const Texture& t = *u.t;
-    probe_r32(t);
-    const int lg = element_log2(t.layout.element_bytes);
-    const bool detile = t.layout.swizzle_mode == kSw4kS && lg >= 0;
-    for (const UINT k : u.which) {
-      const SubresourceLayout& s = t.layout.subresources[k];
-      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = u.fp[k];
-      const uint32_t eb = t.layout.element_bytes;
-      uint32_t mode = 0, width = 0, pitch = 0, corner = 0, depth = 1;
-      const uint32_t rows = std::min<uint32_t>(u.rows[k], s.rows);
-      uint32_t element = 1;
-      if (s.in_tail && fp.Footprint.Depth == 1) {
-        mode = detile ? 1 : 2;
-        element = eb;
-        width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
-        pitch = t.layout.block_width;
-        corner = (s.tail_x & 0xFFFF) | (s.tail_y << 16);
-      } else if (detile && fp.Footprint.Depth == 1) {
-        mode = 1;
-        element = eb;
-        width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
-        pitch = s.row_pitch / eb;
-      } else {
-        width = static_cast<uint32_t>(std::min<uint64_t>(u.row_bytes[k], s.row_pitch));
-        pitch = s.row_pitch;
-        depth = fp.Footprint.Depth;
-      }
-      if (!width || !rows) continue;
-      const uint32_t row_dwords = static_cast<uint32_t>((uint64_t{width} * element + 3) / 4);
-      const uint64_t src = t.address + s.offset;
-      const uint32_t user[12] = {static_cast<uint32_t>(src), static_cast<uint32_t>(src >> 32), static_cast<uint32_t>(fp.Offset),
-                                 fp.Footprint.RowPitch, width, rows, element | (static_cast<uint32_t>(std::max(lg, 0)) << 8) | (mode << 16), pitch,
-                                 corner, static_cast<uint32_t>(uint64_t{s.row_pitch} * s.padded_rows),
-                                 u.rows[k] * fp.Footprint.RowPitch, row_dwords};
-      list->SetComputeRoot32BitConstants(0, 12, user, 0);
-      list->Dispatch((row_dwords + 63) / 64, rows, depth);
+    through_table = through_table || (u.gpu && !u.staged && !u.which.empty());
+    from_raw = from_raw || (u.gpu && u.staged && !u.which.empty());
+  }
+  // Those reading title memory through the page table first, then the staged ones from `raw`.
+  std::vector<D3D12_RESOURCE_BARRIER> to_copy, back;
+  for (const bool staged : {false, true}) {
+    if (staged ? !from_raw : !through_table) continue;
+    if (staged) {
+      list->SetComputeRootSignature(upload_staged_root());
+      list->SetComputeRootShaderResourceView(1, raw->GetGPUVirtualAddress());
+      list->SetComputeRootUnorderedAccessView(2, staging->GetGPUVirtualAddress());
+      list->SetPipelineState(upload_staged_pipeline());
+    } else {
+      // Our own sampler heap, not sampler_heap(): the upkeep holds the bindings' lock here, and
+      // sampler_heap() takes it the first time a device asks (lifted draws never ask before this,
+      // so the second lock threw resource_deadlock_would_occur in the first lifted run).
+      ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), samplers.Get()};
+      list->SetDescriptorHeaps(2, heaps);
+      list->SetComputeRootSignature(translated_split_root_signature());
+      list->SetComputeRootUnorderedAccessView(1, table->GetGPUVirtualAddress());
+      list->SetComputeRootUnorderedAccessView(2, staging->GetGPUVirtualAddress());
+      list->SetPipelineState(upload_texels_pipeline());
     }
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition = {t.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-    to_copy.push_back(b);
-    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-    back.push_back(b);
+    for (const Upload& u : uploads) {
+      if (!u.gpu || u.which.empty() || u.staged != staged) continue;
+      const Texture& t = *u.t;
+      probe_r32(t);
+      const int lg = element_log2(t.layout.element_bytes);
+      const bool detile = t.layout.swizzle_mode == kSw4kS && lg >= 0;
+      for (const UINT k : u.which) {
+        const SubresourceLayout& s = t.layout.subresources[k];
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = u.fp[k];
+        const uint32_t eb = t.layout.element_bytes;
+        uint32_t mode = 0, width = 0, pitch = 0, corner = 0, depth = 1;
+        const uint32_t rows = std::min<uint32_t>(u.rows[k], s.rows);
+        uint32_t element = 1;
+        if (s.in_tail && fp.Footprint.Depth == 1) {
+          mode = detile ? 1 : 2;
+          element = eb;
+          width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
+          pitch = t.layout.block_width;
+          corner = (s.tail_x & 0xFFFF) | (s.tail_y << 16);
+        } else if (detile && fp.Footprint.Depth == 1) {
+          mode = 1;
+          element = eb;
+          width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
+          pitch = s.row_pitch / eb;
+        } else {
+          width = static_cast<uint32_t>(std::min<uint64_t>(u.row_bytes[k], s.row_pitch));
+          pitch = s.row_pitch;
+          depth = fp.Footprint.Depth;
+        }
+        if (!width || !rows) continue;
+        const uint32_t row_dwords = static_cast<uint32_t>((uint64_t{width} * element + 3) / 4);
+        const uint64_t src = staged ? u.src[k] : t.address + s.offset;
+        const uint32_t user[12] = {static_cast<uint32_t>(src), static_cast<uint32_t>(src >> 32), static_cast<uint32_t>(fp.Offset),
+                                   fp.Footprint.RowPitch, width, rows, element | (static_cast<uint32_t>(std::max(lg, 0)) << 8) | (mode << 16), pitch,
+                                   corner, static_cast<uint32_t>(uint64_t{s.row_pitch} * s.padded_rows),
+                                   u.rows[k] * fp.Footprint.RowPitch, row_dwords};
+        list->SetComputeRoot32BitConstants(0, 12, user, 0);
+        list->Dispatch((row_dwords + 63) / 64, rows, depth);
+      }
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition = {t.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+      to_copy.push_back(b);
+      std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+      back.push_back(b);
+    }
   }
   sb.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   sb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;

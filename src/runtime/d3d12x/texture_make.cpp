@@ -243,6 +243,13 @@ namespace {
 
 // {3d1c4a7e-52b8-4f0e-8c61-9a2e7d0b5f13}: a reserved texture's heap, held by the texture.
 constexpr GUID kLevelsHeapGuid = {0x3d1c4a7e, 0x52b8, 0x4f0e, {0x8c, 0x61, 0x9a, 0x2e, 0x7d, 0x0b, 0x5f, 0x13}};
+// The heap of the levels from `from` on that arrived later (map_more_levels): one GUID each (a
+// texture's first level only moves down, so each is set once).
+GUID more_levels_guid(uint32_t from) {
+  GUID g = kLevelsHeapGuid;
+  g.Data2 = static_cast<unsigned short>(0x8000u | from);
+  return g;
+}
 
 // A reserved texture of `desc` (every level, so level numbers and sizes are the title's) with a
 // heap of its own under the levels from `first` on, mapped on the host queue now: the queue runs
@@ -303,10 +310,71 @@ ComPtr<ID3D12Resource> make_from_level(ID3D12Device* device, const D3D12_RESOURC
   return r;
 }
 
+}  // namespace
+
+bool map_more_levels(ID3D12Device* device, ID3D12Resource* r, uint32_t from, uint32_t first_now, uint64_t address, uint64_t& bytes) {
+  bytes = 0;
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu || !device || !r || from >= first_now) return false;
+  const D3D12_RESOURCE_DESC d = r->GetDesc();
+  UINT total = 0, count = d.MipLevels;
+  D3D12_PACKED_MIP_INFO packed{};
+  D3D12_TILE_SHAPE shape{};
+  std::vector<D3D12_SUBRESOURCE_TILING> tilings(count);
+  device->GetResourceTiling(r, &total, &packed, &shape, &count, 0, tilings.data());
+  // The standard levels among them (the packed ones, the smallest, were mapped with the first).
+  std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
+  std::vector<D3D12_TILE_REGION_SIZE> size;
+  std::vector<UINT> starts, counts;
+  UINT tiles = 0;
+  for (UINT m = from; m < first_now && m < packed.NumStandardMips && m < count; ++m) {
+    const UINT n = tilings[m].WidthInTiles * tilings[m].HeightInTiles * tilings[m].DepthInTiles;
+    if (!n) continue;
+    at.push_back({0, 0, 0, m});
+    size.push_back({n, FALSE, 0, 0, 0});
+    starts.push_back(tiles);
+    counts.push_back(n);
+    tiles += n;
+  }
+  if (!tiles) return true;  // packed levels only: there already
+  D3D12_HEAP_DESC hd{};
+  hd.SizeInBytes = uint64_t{tiles} * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+  hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+  hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+  ComPtr<ID3D12Heap> heap;
+  if (FAILED(device->CreateHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
+  gpu->queue->UpdateTileMappings(r, static_cast<UINT>(at.size()), at.data(), size.data(), heap.Get(), static_cast<UINT>(starts.size()), nullptr,
+                                 starts.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+  present::check_queue_removed(gpu->queue.Get(), "UpdateTileMappings (a texture's larger levels)", [&] {
+    return present::describe_tiles(r, static_cast<UINT>(at.size()), at.data(), size.data(), heap.Get(), static_cast<UINT>(starts.size()), nullptr,
+                                   starts.data(), counts.data());
+  });
+  r->SetPrivateDataInterface(more_levels_guid(from), heap.Get());
+  ledger_track(MemoryKind::Texture, heap.Get(), 0, address, "a title texture's larger levels");
+  bytes = hd.SizeInBytes;
+  return true;
+}
+
+void write_title_view(ID3D12Device* device, ID3D12Resource* resource, D3D12_SHADER_RESOURCE_VIEW_DESC v, uint32_t first_level, uint32_t index,
+                      D3D12_CPU_DESCRIPTOR_HANDLE slot) {
+  if (first_level && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+    v.Texture2D.ResourceMinLODClamp = std::max(v.Texture2D.ResourceMinLODClamp, static_cast<float>(first_level));
+  } else if (first_level && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+    v.Texture2DArray.ResourceMinLODClamp = std::max(v.Texture2DArray.ResourceMinLODClamp, static_cast<float>(first_level));
+  }
+  device->CreateShaderResourceView(resource, &v, slot);
+  present::check_removed(device, "CreateShaderResourceView", [&] { return present::describe_srv(resource, &v); });
+  twin_srv(index, resource, &v);
+}
+
+namespace {
+
 struct MadeTexture {
   ComPtr<ID3D12Resource> resource;
   uint32_t view = 0, image_flags = 0, first_level = 0;
   uint64_t host_bytes = 0, full_bytes = 0;
+  D3D12_SHADER_RESOURCE_VIEW_DESC view_desc{};  // before the first level's clamp
 };
 
 // A texture from title memory and its view slot: D3D12's calls and the levels' memory queries
@@ -382,15 +450,9 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
            width, height, slices, sl.count, sl.first, mips, format, layout.swizzle_mode, hex(address).c_str());
     }
   }
-  if (m.first_level && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
-    v.Texture2D.ResourceMinLODClamp = std::max(v.Texture2D.ResourceMinLODClamp, static_cast<float>(m.first_level));
-  } else if (m.first_level && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
-    v.Texture2DArray.ResourceMinLODClamp = std::max(v.Texture2DArray.ResourceMinLODClamp, static_cast<float>(m.first_level));
-  }
-  device->CreateShaderResourceView(m.resource.Get(), &v, slot);
-  present::check_removed(device, "CreateShaderResourceView", [&] { return present::describe_srv(m.resource.Get(), &v); });
-  twin_srv(index, m.resource.Get(), &v);
+  write_title_view(device, m.resource.Get(), v, m.first_level, index, slot);
   m.view = index;
+  m.view_desc = v;
   return m;
 }
 
@@ -921,6 +983,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   t.first_level = m.first_level;
   t.host_bytes = m.host_bytes;
   t.full_bytes = m.full_bytes;
+  t.view_desc = m.view_desc;
   std::copy(words, words + 8, t.words);
   shader::ImageBinding ib;
   std::copy(words, words + 8, ib.words);

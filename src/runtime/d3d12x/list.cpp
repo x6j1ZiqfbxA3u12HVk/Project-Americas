@@ -127,6 +127,15 @@ struct Part {
 // The host command list of a console list. It opens on the first command after a Reset, keeps
 // each resource's state within itself (every resource enters and leaves the list in COMMON, so
 // lists can be submitted in any order) and closes with the console list.
+// With DRED: one recording's operations by kind, in order (what runs, with its grid or
+// arguments), to name the one a lost device stopped at (note_name, name_of). Its own lock: the
+// recording's thread adds to it, a device loss reads it. Under one lock for all recordings, every
+// draw and dispatch of every recording thread waited on the others' (run 54).
+struct RecordingNames {
+  std::mutex lock;
+  std::vector<std::string> of[5];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh, 3 DrawInstanced, 4 DrawIndexedInstanced
+};
+
 struct HostList {
   struct Allocator {
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -177,6 +186,7 @@ struct HostList {
   int stats_index = -1;  // AMERICAS_PIPELINE_STATS: its query in the world frame's statistics
   std::string stats_targets;  // and the targets it bound meanwhile
   std::string dred_name;      // with DRED: this recording's debug name (mesh_name)
+  std::shared_ptr<RecordingNames> dred_names;  // with DRED: its operations' names (note_name)
   std::string dred_roots;     // with DRED: the root views the last lifted bind set (host address, bytes to its buffer's end)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
@@ -336,11 +346,11 @@ std::string indirect_name(const std::string& list, uint32_t nth);
 std::string mesh_name(const std::string& list, uint32_t nth);
 std::string draw_name(const std::string& list, uint32_t nth);
 std::string indexed_draw_name(const std::string& list, uint32_t nth);
-void note_name(const std::string& list, int kind, std::string name);
+void note_name(const std::shared_ptr<RecordingNames>& names, int kind, std::string name);
 // With DRED: the recording a host list holds now (its dred_name), so the dispatches of ours
 // recorded into it (copies, fills, stand-ins) are named too, and the names after them stay in
-// step with DRED's count of the list's dispatches.
-void note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name);
+// step with DRED's count of the list's dispatches. Returns the recording's names.
+std::shared_ptr<RecordingNames> note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name);
 void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
@@ -597,7 +607,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
     h.dred_name = "am list " + std::to_string(recordings.fetch_add(1, std::memory_order_relaxed));
     const std::wstring wn(h.dred_name.begin(), h.dred_name.end());
     h.list->SetName(wn.c_str());
-    note_list_recording(h.list.Get(), h.dred_name);
+    h.dred_names = note_list_recording(h.list.Get(), h.dred_name);
     static std::once_flag once;
     std::call_once(once, [] {
       present::set_dispatch_namer(&dispatch_name);
@@ -957,40 +967,35 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
   return true;
 }
 
-// With DRED: each recording's dispatches, ExecuteIndirects and mesh dispatches, in order (what
-// runs, with its grid or arguments), by the recording's debug name (HostList::dred_name; DRED
-// reports a reset list's address as 0 but keeps its name), to name the one a lost device stopped
-// at. The latest 4096 recordings are kept.
+// With DRED: each recording's names (RecordingNames) by its debug name (HostList::dred_name; DRED
+// reports a reset list's address as 0 but keeps its name). The latest 4096 recordings are kept.
 std::mutex g_dispatch_names_lock;
-struct RecordingNames {
-  std::vector<std::string> of[5];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh, 3 DrawInstanced, 4 DrawIndexedInstanced
-};
-std::map<std::string, RecordingNames> g_recording_names;
+std::map<std::string, std::shared_ptr<RecordingNames>> g_recording_names;
 std::deque<std::string> g_recording_order;
+std::unordered_map<const ID3D12GraphicsCommandList*, std::shared_ptr<RecordingNames>> g_list_recordings;  // under g_dispatch_names_lock
 
-void note_name(const std::string& list, int kind, std::string name) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto [it, added] = g_recording_names.try_emplace(list);
-  if (added) {
-    g_recording_order.push_back(list);
-    if (g_recording_order.size() > 4096) {
-      g_recording_names.erase(g_recording_order.front());
-      g_recording_order.pop_front();
-    }
-  }
-  if (it->second.of[kind].size() < 16384) it->second.of[kind].push_back(std::move(name));
+void note_name(const std::shared_ptr<RecordingNames>& names, int kind, std::string name) {
+  if (!names) return;
+  std::lock_guard g(names->lock);
+  if (names->of[kind].size() < 16384) names->of[kind].push_back(std::move(name));
 }
 
-std::unordered_map<const ID3D12GraphicsCommandList*, std::string> g_list_recordings;  // under g_dispatch_names_lock
-
-void note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name) {
+std::shared_ptr<RecordingNames> note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name) {
+  auto names = std::make_shared<RecordingNames>();
   std::lock_guard g(g_dispatch_names_lock);
-  g_list_recordings[list] = name;
+  g_recording_names[name] = names;
+  g_recording_order.push_back(name);
+  if (g_recording_order.size() > 4096) {
+    g_recording_names.erase(g_recording_order.front());
+    g_recording_order.pop_front();
+  }
+  g_list_recordings[list] = names;
+  return names;
 }
 
 void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...) {
   if (!present::dred_enabled()) return;
-  std::string recording;
+  std::shared_ptr<RecordingNames> recording;
   {
     std::lock_guard g(g_dispatch_names_lock);
     const auto it = g_list_recordings.find(list);
@@ -1006,9 +1011,15 @@ void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* for
 }
 
 std::string name_of(const std::string& list, int kind, uint32_t nth) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto it = g_recording_names.find(list);
-  return it == g_recording_names.end() || nth >= it->second.of[kind].size() ? std::string() : it->second.of[kind][nth];
+  std::shared_ptr<RecordingNames> names;
+  {
+    std::lock_guard g(g_dispatch_names_lock);
+    const auto it = g_recording_names.find(list);
+    if (it == g_recording_names.end()) return {};
+    names = it->second;
+  }
+  std::lock_guard g(names->lock);
+  return nth >= names->of[kind].size() ? std::string() : names->of[kind][nth];
 }
 
 std::string dispatch_name(const std::string& list, uint32_t nth) {
@@ -1288,7 +1299,7 @@ struct Indirect {
 // its name behind, and every later ExecuteIndirect of its list took the name before its own: run
 // 30's loss named a dispatch of no groups, of a program not lifted.)
 void record_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Indirect* indirect) {
-  if (present::dred_enabled()) note_name(h.dred_name, 1, indirect->name);
+  if (present::dred_enabled()) note_name(h.dred_names, 1, indirect->name);
   list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
 }
 
@@ -1799,7 +1810,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
   }
   describe_if_asked(h, pso, rs, c, true);  // AMERICAS_DESCRIBE_DRAWS
   if (present::dred_enabled()) {
-    note_name(h.dred_name, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
+    note_name(h.dred_names, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
                                  "x" + std::to_string(gz) + h.dred_roots);
   }
   list->SetPipelineState(pso);
@@ -2170,7 +2181,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   }
   if (gx == 0 || gy == 0 || gz == 0) return;  // nothing to run
   if (present::dred_enabled()) {  // names the dispatch's program and grid in DRED's breadcrumbs
-    note_name(h.dred_name, 0, compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" +
+    note_name(h.dred_names, 0, compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" +
                                  std::to_string(gz));
     char text[96];
     std::snprintf(text, sizeof text, "CS %s %llux%llux%llu", compute_marker_of(h.pipeline).substr(0, 16).c_str(),
@@ -2308,7 +2319,7 @@ struct DrawCounts {
   static constexpr UINT kMax = 4096;
   std::mutex lock;
   std::string text;
-  bool armed = false;
+  std::atomic<bool> armed{false};  // also read without the lock: every draw asks (count_begin)
   ComPtr<ID3D12QueryHeap> occlusion, stats;
   ComPtr<ID3D12Resource> back;  // occlusion results (8 bytes each), then the statistics
   std::vector<std::string> names;
@@ -2336,15 +2347,18 @@ bool op_left_out(const void* pipeline, const char* kind) {
   return n > limit;
 }
 
-// A counted draw's query index, or -1 (not armed, not matching, or full).
-int count_begin(ID3D12GraphicsCommandList* list, const void* pipeline, const std::string& what) {
+// A counted draw's query index, or -1 (not armed, not matching, or full). `what()`: its name.
+// Unarmed (nearly always), no lock and no text: every draw of every recording thread asks.
+template <class What>
+int count_begin(ID3D12GraphicsCommandList* list, const void* pipeline, What&& what) {
   DrawCounts& d = draw_counts();
+  if (!d.armed.load(std::memory_order_acquire)) return -1;
   std::lock_guard g(d.lock);
   if (!d.armed || !d.occlusion || d.names.size() >= DrawCounts::kMax) return -1;
   const std::string name = describe_pipeline(pipeline);
   if (name.find(d.text) == std::string::npos) return -1;
   const UINT i = static_cast<UINT>(d.names.size());
-  d.names.push_back(what + " " + name.substr(0, 140));
+  d.names.push_back(what() + " " + name.substr(0, 140));
   list->BeginQuery(d.occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, i);
   list->BeginQuery(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
   return static_cast<int>(i);
@@ -2712,7 +2726,11 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     }
     return;
   }
-  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
+  // Native heaps (native_views.h): the tables' slots. Lifted draws make theirs as they bind
+  // (bind_lifted, by the pipeline's own root signature): made here too, by the title's, each draw
+  // took the native lock twice, and a slot the two read as different range types was made again
+  // twice a draw.
+  if (!lifted_graphics()) native_make_tables(*rs, h.args, HostList::kParams);
   describe_if_asked(h, pso, *rs, c);
   // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
   // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
@@ -2732,7 +2750,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   const int64_t timed = timing_begin(list, [&] { return std::string(indirect ? "draw (indirect) " : "draw ") + describe_pipeline(h.pipeline).substr(0, 100); });
   if (op_left_out(h.pipeline, indirect ? "indirect draw" : "draw")) return;
   if (indirect) {
-    const int counted = count_begin(list, h.pipeline, "indirect draw");
+    const int counted = count_begin(list, h.pipeline, [] { return std::string("indirect draw"); });
     record_indirect(h, list, indirect);
     count_end(list, counted);
     timing_end(list, timed);
@@ -2740,10 +2758,10 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     return;
   }
   script_on_draw(h.pipeline, [&] { return describe_pipeline(h.pipeline); }, c.a[0] | (c.a[1] << 32));  // a scripted step may wait for it
-  const int counted = count_begin(list, h.pipeline, "draw(" + std::to_string(c.a[0]) + " x " + std::to_string(c.a[1]) + ")");
+  const int counted = count_begin(list, h.pipeline, [&] { return "draw(" + std::to_string(c.a[0]) + " x " + std::to_string(c.a[1]) + ")"; });
   // DRED keeps no marker text on this driver: the draw is named by its place in the list.
   if (present::dred_enabled()) {
-    note_name(h.dred_name, c.op == kDrawIndexedInstanced ? 4 : 3,
+    note_name(h.dred_names, c.op == kDrawIndexedInstanced ? 4 : 3,
               describe_pipeline(h.pipeline).substr(0, 320) + " (" + std::to_string(c.a[0] & 0xFFFFFFFF) + " x " + std::to_string(c.a[1] & 0xFFFFFFFF) + ")" +
                   (lifted_graphics() ? h.dred_roots : std::string()));
   }
@@ -2840,7 +2858,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     }
     return;
   }
-  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
+  if (!lifted_graphics()) native_make_tables(*rs, h.args, HostList::kParams);  // native heaps: as draw()'s
   describe_if_asked(h, pso, *rs, c);  // AMERICAS_DESCRIBE_DRAWS: mesh draws too, skipped or not
   // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
   // elsewhere, and to bisect a frame's draws in the lab.
@@ -2893,14 +2911,14 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   if (op_left_out(h.pipeline, "mesh draw")) return;  // (before its name: DRED names draws by their place in the list)
   if (present::dred_enabled()) {
     const std::string name = describe_pipeline(h.pipeline).substr(0, 320) + ", " + std::to_string(groups) + " groups" + (lifted_graphics() ? h.dred_roots : std::string());
-    note_name(h.dred_name, 2, name);
+    note_name(h.dred_names, 2, name);
     // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
     const std::string marker = "DispatchMesh " + name;
     const std::wstring w(marker.begin(), marker.end());
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
   }
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
-  const int counted = count_begin(list, h.pipeline, "mesh(" + std::to_string(groups) + " groups)");
+  const int counted = count_begin(list, h.pipeline, [&] { return "mesh(" + std::to_string(groups) + " groups)"; });
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
   count_end(list, counted);
   timing_end(list, timed);
@@ -3635,7 +3653,7 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
   list->RSSetViewports(1, &vp);
   list->RSSetScissorRects(1, &sc);
   list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  if (present::dred_enabled()) note_name(h.dred_name, 3, "plane pass: depth from its twin");
+  if (present::dred_enabled()) note_name(h.dred_names, 3, "plane pass: depth from its twin");
   list->DrawInstanced(3, 1, 0, 0);
   host_use(h, twin, D3D12_RESOURCE_STATE_COMMON);
   h.bound = h.mesh_bound = false, h.native_graphics_root = nullptr;  // the next draw binds its root signature and table again
@@ -4004,7 +4022,8 @@ void report_indirect() {
 
 // Copies the call's first record (up to 48 bytes) and its count into the next slot; the slot's
 // number, or -1 without a trace.
-int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64_t at, uint64_t records, std::string name) {
+template <class Name>
+int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64_t at, uint64_t records, Name&& name) {
   IndirectTrace* t = indirect_trace();
   if (!t) return -1;
   uint32_t slot;
@@ -4013,7 +4032,7 @@ int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64
     std::lock_guard g(t->lock);
     n = t->next++;
     slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
-    t->names[slot] = std::move(name);
+    t->names[slot] = name();
     std::memset(t->p + uint64_t{slot} * IndirectTrace::kSlotBytes, 0xEE, IndirectTrace::kSlotBytes);
   }
   D3D12_RESOURCE_BARRIER b{};
@@ -4114,9 +4133,10 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? "I "
                                                                                    : "D ";
-  const int traced = trace_indirect(list, a.indirect.Get(), at, records,
-                                    kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
-                                                                                                   : describe_pipeline(h.pipeline).substr(0, 110)));
+  const int traced = trace_indirect(list, a.indirect.Get(), at, records, [&] {
+    return kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
+                                                                          : describe_pipeline(h.pipeline).substr(0, 110));
+  });
   D3D12_RESOURCE_BARRIER to_args{};
   to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   to_args.Transition.pResource = a.indirect.Get();
@@ -4133,40 +4153,44 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   ind.count_offset = at + records;
   {
     // What it runs, with its arguments as the CPU sees them now (the GPU writes them; these are
-    // the last ones it wrote): in DRED's breadcrumbs, and the first few of each kind logged.
-    uint32_t words[8] = {};
-    guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
-    char text[256];
-    // (A dispatch's program by its marker: the pipeline's blocks name no program.)
-    const std::string what = describe_pipeline(h.pipeline).substr(0, 120) +
-                             (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
-    std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", type, what.c_str(),
-                  words[0], words[1], words[2], words[3], words[4], traced >= 0 ? (", trace " + std::to_string(traced)).c_str() : "");
-    ind.name = text;  // named as its ExecuteIndirect is recorded (record_indirect)
-    if (present::dred_enabled()) {
-      // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
-      const std::string marker = std::string("ExecuteIndirect ") + text;
-      const std::wstring w(marker.begin(), marker.end());
-      list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
-    }
-    static std::mutex told_lock;
-    static std::map<uint32_t, int> told;
-    std::lock_guard g(told_lock);
-    if (told[type]++ < 6) logf("gpu: ExecuteIndirect %s", text);
+    // the last ones it wrote): in DRED's breadcrumbs, and the first few of each kind logged. The
+    // text only where it goes (built at every call, under one lock for the count of each kind,
+    // it held every recording thread's ExecuteIndirect in turn).
+    static std::atomic<int> told[128] = {};
+    std::atomic<int>& said = told[std::min<uint32_t>(type, 127)];
+    const bool tell = said.load(std::memory_order_relaxed) < 6 && said.fetch_add(1, std::memory_order_relaxed) < 6;
     // AMERICAS_WATCH_DRAW: the watched pipelines' argument and count addresses (title memory),
     // for "who writes them".
     static const std::string watch = [] {
       char w[64] = {};
       return GetEnvironmentVariableA("AMERICAS_WATCH_DRAW", w, sizeof w) ? std::string(w) : std::string();
     }();
-    static int watched = 0;
-    if (!watch.empty() && watched < 48 && describe_pipeline(h.pipeline).find(watch) != std::string::npos) {
-      ++watched;
-      uint32_t count_now = 0;
-      if (count_source) guarded_copy(&count_now, reinterpret_cast<const void*>(count_source), 4);
-      logf("gpu: watched ExecuteIndirect: arguments at 0x%llx (stride %u, max %u), count at 0x%llx (now %u); %s",
-           static_cast<unsigned long long>(source), stride, max, static_cast<unsigned long long>(count_source), count_now, text);
-      watch_writes_from(source);  // AMERICAS_WATCH_WRITES=draw: these arguments
+    static std::atomic<int> watched{0};
+    const bool watching = !watch.empty() && watched.load(std::memory_order_relaxed) < 48 && describe_pipeline(h.pipeline).find(watch) != std::string::npos;
+    if (present::dred_enabled() || tell || watching) {
+      uint32_t words[8] = {};
+      guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
+      char text[256];
+      // (A dispatch's program by its marker: the pipeline's blocks name no program.)
+      const std::string what = describe_pipeline(h.pipeline).substr(0, 120) +
+                               (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
+      std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", type, what.c_str(),
+                    words[0], words[1], words[2], words[3], words[4], traced >= 0 ? (", trace " + std::to_string(traced)).c_str() : "");
+      if (present::dred_enabled()) {
+        ind.name = text;  // named as its ExecuteIndirect is recorded (record_indirect)
+        // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
+        const std::string marker = std::string("ExecuteIndirect ") + text;
+        const std::wstring w(marker.begin(), marker.end());
+        list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
+      }
+      if (tell) logf("gpu: ExecuteIndirect %s", text);
+      if (watching && watched.fetch_add(1, std::memory_order_relaxed) < 48) {
+        uint32_t count_now = 0;
+        if (count_source) guarded_copy(&count_now, reinterpret_cast<const void*>(count_source), 4);
+        logf("gpu: watched ExecuteIndirect: arguments at 0x%llx (stride %u, max %u), count at 0x%llx (now %u); %s",
+             static_cast<unsigned long long>(source), stride, max, static_cast<unsigned long long>(count_source), count_now, text);
+        watch_writes_from(source);  // AMERICAS_WATCH_WRITES=draw: these arguments
+      }
     }
   }
   const uint64_t before = g_draws_run.load() + g_dispatches_run.load();
@@ -4464,7 +4488,7 @@ struct CpuTiming {
   // After the commands' slots: host list closes, then (the lab's replays) list resets, list
   // closes as a whole, submissions; in each submission: the title's copies and value writes on
   // the host, the upkeep, the host queue's ExecuteCommandLists.
-  static constexpr size_t kExtra = 16;  // and the upkeep's page table, live hashes, end_upkeep (and its phases)
+  static constexpr size_t kExtra = 21;  // and the upkeep's page table, live hashes, end_upkeep (and its phases), the scans
   std::atomic<uint64_t> ticks[kMaxSlots + kExtra] = {}, calls[kMaxSlots + kExtra] = {};
   std::atomic<uint64_t> since{0};
 };
@@ -5654,10 +5678,12 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   // Lifted mode: the host heaps' slots the title changed since (slots read by heap index too),
   // before the upkeep, which uploads the textures new views name.
   native_make_written();
+  const uint64_t scanned = c0 ? cpu_ticks() : 0;
   ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
   const uint64_t u1 = c0 ? cpu_ticks() : 0;
-  if (c0) cpu_timing_add(kMaxSlots + 5, u1 - u0);
+  if (c0) cpu_timing_add(kMaxSlots + 16, scanned - u0);  // (until 2026-12-09 counted in the upkeep's)
+  if (c0) cpu_timing_add(kMaxSlots + 5, u1 - scanned);
   if (traced) QueryPerformanceCounter(&t2);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
   if (c0) cpu_timing_add(kMaxSlots + 6, cpu_ticks() - u1);
@@ -6614,13 +6640,15 @@ void cpu_timing_report(bool now) {
   if (top.empty()) return;
   std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
   std::string line;
-  for (size_t k = 0; k < top.size() && k < 12; ++k) {
+  for (size_t k = 0; k < top.size() && k < 20; ++k) {
     const size_t slot = top[k].second;
     static const char* const extra[CpuTiming::kExtra] = {"(host list closes)", "(lab: list resets)", "(lab: list closes)", "(lab: submissions)",
                                                             "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)",
                                                             "(upkeep: page table)", "(upkeep: live hashes)", "(upkeep: end_upkeep)",
                                                             "(end_upkeep: reclaim)", "(end_upkeep: title writes)", "(end_upkeep: misses)",
-                                                            "(end_upkeep: live check)", "(end_upkeep: uploads)", "(end_upkeep: table)"};
+                                                            "(end_upkeep: live check)", "(end_upkeep: uploads)", "(end_upkeep: table)",
+                                                            "(submit: scans)", "(upkeep: shadows)", "(uploads: choose)", "(uploads: CPU reads)",
+                                                            "(uploads: GPU commands)"};
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];
     std::snprintf(part, sizeof part, "%s%s %.1f ms / %llu (%.1f us)", line.empty() ? "" : "; ", name ? name : "?", top[k].first,
