@@ -21,6 +21,19 @@ constexpr uint32_t kApplyRva = 0x1d70c40;
 constexpr uint8_t kApplyEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
 constexpr size_t kBlockSize = 0x6f8;
 
+// The upscaler pick, frame_upscaler_pick_mode (+0x7e93f0; ref\larp-main hooks.rs UpscalerMode):
+// on a Series S it answers 7, AMD's FidelityFX upscaler (amd_fidelityfx_upscaler_xbox.dll, whose
+// 20 programs are its own, not the game's archives'), elsewhere 6, the title's own temporal
+// upscaler. Until FidelityFX's programs are lifted its passes are skipped and the 3D picture is
+// black (run 66), so for now (the user, 2026-12-09) the title's own: the Series S answer
+// `mov ecx, 7` (less one when the caps lack 0x40, which FidelityFX's backend always sets) becomes
+// 6, the rest of the function as it was. AMERICAS_TITLE_SETTINGS=upscaler=fidelityfx keeps the
+// title's pick.
+constexpr uint32_t kPickRva = 0x7e9414;
+// cmp cl, 1; mov ecx, 7; sbb ecx, 0
+constexpr uint8_t kPickSeriesS[] = {0x80, 0xF9, 0x01, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x83, 0xD9, 0x00};
+constexpr size_t kPickMode = 4;  // the 7
+
 enum class Kind { Bool, I32 };
 struct Field {
   const char* name;
@@ -49,6 +62,7 @@ struct Choice {
 };
 Choice g_choice[kFieldCount];
 bool g_keep_title = false;
+bool g_fidelityfx = false;  // the title's own upscaler pick (FidelityFX on a Series S)
 
 using Apply = uint64_t (*)(uint64_t manager, uint8_t* block, uint64_t flag, uint64_t r9);
 Apply g_apply = nullptr;  // the title's apply, through its stub
@@ -76,6 +90,7 @@ void read_choices() {
   const std::string s = text;
   if (s == "title") {
     g_keep_title = true;
+    g_fidelityfx = true;
     return;
   }
   for (size_t at = 0; at < s.size();) {
@@ -84,7 +99,10 @@ void read_choices() {
     const std::string item = s.substr(at, end - at);
     const size_t eq = item.find('=');
     bool known = false;
-    if (eq != std::string::npos) {
+    if (item == "upscaler=fidelityfx") {
+      g_fidelityfx = true;
+      known = true;
+    } else if (eq != std::string::npos) {
       for (size_t k = 0; k < kFieldCount; ++k) {
         if (item.compare(0, eq, kFields[k].name) == 0) {
           const std::string v = item.substr(eq + 1);
@@ -127,11 +145,26 @@ uint64_t applying(uint64_t manager, uint8_t* block, uint64_t flag, uint64_t r9) 
   return g_apply(manager, block, flag, r9);
 }
 
+// The title's own temporal upscaler on a Series S too (kPickRva).
+void use_title_upscaler(uint8_t* base, size_t size) {
+  uint8_t* at = base + kPickRva;
+  if (size < kPickRva + sizeof kPickSeriesS || std::memcmp(at, kPickSeriesS, sizeof kPickSeriesS) != 0) {
+    logf("title settings: the upscaler pick is not where build 1.0.2.1 has it; the title picks its upscaler");
+    return;
+  }
+  DWORD old = 0;
+  if (!VirtualProtect(at + kPickMode, 1, PAGE_EXECUTE_READWRITE, &old)) return;
+  at[kPickMode] = 6;
+  VirtualProtect(at + kPickMode, 1, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), at + kPickMode, 1);
+}
+
 }  // namespace
 
 void install_title_settings(uint8_t* base, size_t size) {
   if (size < kApplyRva + sizeof kApplyEntry) return;  // not this title (the test fixture is small)
   read_choices();
+  if (!g_fidelityfx) use_title_upscaler(base, size);
   uint8_t* at = base + kApplyRva;
   if (std::memcmp(at, kApplyEntry, sizeof kApplyEntry) != 0) {
     logf("title settings: the settings apply is not where build 1.0.2.1 has it; the title's settings are kept");
@@ -161,7 +194,7 @@ void install_title_settings(uint8_t* base, size_t size) {
   for (size_t k = 0; k < kFieldCount; ++k) {
     ours += std::string(" ") + kFields[k].name + "=" + (g_choice[k].set ? std::to_string(g_choice[k].value) : std::string("title's"));
   }
-  logf("title settings: %s:%s", g_keep_title ? "the title's kept (AMERICAS_TITLE_SETTINGS=title)" : "ray tracing off, the rest the title's own",
+  logf("title settings: %s:%s", g_keep_title ? "the title's kept (AMERICAS_TITLE_SETTINGS=title)" : g_fidelityfx ? "ray tracing off, the rest the title's own" : "ray tracing off, the title's own temporal upscaler (FidelityFX not lifted yet), the rest the title's own",
        g_keep_title ? "" : ours.c_str());
 }
 

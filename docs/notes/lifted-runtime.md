@@ -300,7 +300,10 @@ the caps' 0x40 always set): it makes its resources with device slot 76, CreateCo
 (run 61 crashed on it), sizes its uploads with slot 38, GetCopyableFootprints (run 63: its HRESULT
 check threw), and asks pipeline slot 11 for a blob it may go without. Its 20 programs are in its
 DLL, not the game's archives (kept in cache\shadersuntime as .cpipe): until they are lifted
-its passes are skipped and the 3D picture is black (run 66, after loading). The title presents
+its passes are skipped and the 3D picture is black (run 66, after loading). For now the title
+upscales with its own temporal upscaler on the Series S too (the user, 2026-12-09): the pick's
+mode 7 (FidelityFX) is patched to 6 at +0x7e9414 (title_settings.cpp; `upscaler=fidelityfx` in
+AMERICAS_TITLE_SETTINGS keeps the title's pick); run 67: no FidelityFX resources made. The title presents
 two planes as a Series S (run 60 as a Series X: one at 3840x2160): its picture, 1920x1080, and a
 3840x2160 HUD in front with the loading screens and the interface; we showed the first only, so
 loading screens were black. The presenter now puts the planes together as the console's display
