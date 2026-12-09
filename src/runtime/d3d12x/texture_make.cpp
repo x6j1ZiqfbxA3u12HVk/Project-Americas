@@ -9,6 +9,26 @@ namespace am::rt::d3d12x {
 
 namespace binding {
 
+// A depth format, or a view-only format of a depth texture's plane (X32_TYPELESS_G8X24_UINT and
+// the like): D3D12 makes a texture of one without the depth flag, but any view of it removes the
+// device (0x887a0001: run 56, a 2560x1440 texture of format 22 from title memory, measured again
+// 2026-12-09). The console's own 16-bit depth formats: title_texture_format.
+bool depth_plane_format(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_D16_UNORM:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // The texture an RDNA 2 image descriptor (T#) describes, from its first mip: 2D of one slice; 3D
 // (depth in dword 4 minus 1; SW_4KB_S is thick, layout.cpp); a cube or 2D array (type 11 or 13) of
 // the slices up to its last (tsharp_slices). The census of textures not made (report_not_made)
@@ -42,30 +62,18 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
   // 0xff0000000000 taken for a 16 GiB 65536x65536): past D3D12's sizes, or a format no DXGI format
   // has (191, A4B4G4R4, is the last).
   if (format > 191) return false;
-  // A depth format, or a view-only format of a depth texture's plane (X32_TYPELESS_G8X24_UINT and
-  // the like): only our own T#s have one (256 + the format: bind_texture_view's, of the title's
-  // stencil and depth views of its depth targets, which find their target's view by their words).
-  // One asked for here lost that view (its target went); the title's own T#s of depth planes have
-  // colour formats (R16_UNORM of a D16 target: its twin, below). No texture: made from title
-  // memory, D3D12 makes it but any view of it removes the device (run 56, and measured 2026-12-09:
-  // a 2560x1440 texture of format 22, then its view: 0x887a0001).
-  switch (format) {
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_D16_UNORM: {
-      static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-        logf("gpu: our T# of a depth plane's view (format %u at 0x%llx, %ux%u) whose target's view went: no texture", static_cast<uint32_t>(format),
-             static_cast<unsigned long long>(address), width, height);
-      }
-      return false;
+  // A depth or depth-plane format (depth_plane_format): only our own T#s have one (256 + the
+  // format: bind_texture_view's, of the title's stencil and depth views of its depth targets, which
+  // find their target's view by their words). One asked for here lost that view (its target went);
+  // the title's own T#s of depth planes have colour formats (R16_UNORM of a D16 target: its twin,
+  // below). No texture.
+  if (depth_plane_format(format)) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: our T# of a depth plane's view (format %u at 0x%llx, %ux%u) whose target's view went: no texture", static_cast<uint32_t>(format),
+           static_cast<unsigned long long>(address), width, height);
     }
-    default: break;
+    return false;
   }
   if (volume ? width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
                    depth + 1 > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
@@ -451,7 +459,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
   hd.Height = height;
   hd.DepthOrArraySize = static_cast<UINT16>(volume ? resource.DepthOrArraySize : slices);
   hd.MipLevels = static_cast<UINT16>(mips);
-  hd.Format = static_cast<DXGI_FORMAT>(host_format(resource.Format));
+  hd.Format = static_cast<DXGI_FORMAT>(title_texture_format(title_texture_plane(resource.Format, view.Format) == 1 ? 120u : resource.Format));
   hd.SampleDesc.Count = 1;
   if (const uint64_t all = device->GetResourceAllocationInfo(0, 1, &hd).SizeInBytes; all != UINT64_MAX) m.full_bytes = all;
   // Levels on demand: memory only from the first level the title holds (the smallest level when
@@ -497,7 +505,8 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
   const uint32_t index = allocate_view_slot(&slot);
   if (!index) return {};
   D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
-  if (!host_view_desc(device, resource.Format, v, mips, m.image_flags)) {
+  if (v.Format) v.Format = static_cast<DXGI_FORMAT>(title_texture_format(v.Format));  // as the texture's (title_texture_format)
+  if (!host_view_desc(device, hd.Format, v, mips, m.image_flags)) {
     release_unused_view_slot(index);
     return {};
   }
@@ -529,8 +538,13 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
 }  // namespace
 
 void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
-                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout, std::unique_lock<std::mutex>* held) {
+                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& all_planes, std::unique_lock<std::mutex>* held) {
   const uint32_t format = view.Format ? view.Format : resource.Format;
+  // From title memory, the console's 16-bit depth with stencil: the plane its view reads, the one
+  // plane the texture has (title_texture_plane).
+  const int title_plane = host ? -1 : title_texture_plane(static_cast<uint32_t>(resource.Format), view.Format);
+  const TextureLayout one_plane = title_plane >= 0 ? layout_plane(all_planes, static_cast<uint32_t>(title_plane)) : TextureLayout{};
+  const TextureLayout& layout = title_plane >= 0 ? one_plane : all_planes;
   const uint32_t mips = std::max<uint32_t>(resource.MipLevels, 1);
   const uint32_t width = static_cast<uint32_t>(resource.Width), height = resource.Height;
   // The same view again: kept, unless this one is writable and that one is not (a depth
@@ -695,6 +709,12 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       DXGI_FORMAT f = v.Format;
       if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) f = DXGI_FORMAT_R8G8B8A8_UNORM;
       if (f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) f = DXGI_FORMAT_B8G8R8A8_UNORM;
+      // R32_FLOAT as R32_UINT where the texture casts to it: D3D12 runs atomics on R32_UINT and
+      // R32_SINT views only (the light list's pixel program 7fa880d52437ff03 takes the maximum
+      // into its R32_FLOAT images, and hung the GPU in runs 57, 73 and 75). The console's atomics
+      // ignore the view's format (ref larp-main emit/lower.rs binds R32_UINT), and loads and
+      // stores of 32 bits move the same bits through either.
+      if (f == DXGI_FORMAT_R32_FLOAT && host_texture_castable(host, DXGI_FORMAT_R32_UINT)) f = DXGI_FORMAT_R32_UINT;
       D3D12_FEATURE_DATA_FORMAT_SUPPORT support{f, {}, {}};
       D3D12_CPU_DESCRIPTOR_HANDLE uav_slot{};
       if (SUCCEEDED(b->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) &&
@@ -764,7 +784,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
         logf("gpu: a title T# of the GPU's own texture %ux%u, format %u, at 0x%s: bound to it", width, height, format, hex(address).c_str());
       }
-      add_texture(b, resource, view, address, words, target, layout);
+      add_texture(b, resource, view, address, words, target, all_planes);
       return;
     }
     const FormatSize a = format_size(td.Format), c = format_size(resource.Format);
@@ -780,7 +800,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         logf("gpu: texture %ux%u, format %u, at 0x%s: the GPU's own (format %u), viewed in that format", width, height, resource.Format,
              hex(address).c_str(), td.Format);
       }
-      add_texture(b, resource, view, address, words, target, layout);
+      add_texture(b, resource, view, address, words, target, all_planes);
       return;
     }
     // Not of a depth target: D3D12 copies depth only into depth of its own format. 2D only (the

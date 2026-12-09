@@ -299,7 +299,7 @@ asked for as a Series X too (run 58). As a Series S the title upscales with AMD'
 the caps' 0x40 always set): it makes its resources with device slot 76, CreateCommittedResourceX
 (run 61 crashed on it), sizes its uploads with slot 38, GetCopyableFootprints (run 63: its HRESULT
 check threw), and asks pipeline slot 11 for a blob it may go without. Its 20 programs are in its
-DLL, not the game's archives (kept in cache\shadersuntime as .cpipe): until they are lifted
+DLL, not the game's archives (kept in cache\shaders\runtime as .cpipe): until they are lifted
 its passes are skipped and the 3D picture is black (run 66, after loading). For now the title
 upscales with its own temporal upscaler on the Series S too (the user, 2026-12-09): the pick's
 mode 7 (FidelityFX) is patched to 6 at +0x7e9414 (title_settings.cpp; `upscaler=fidelityfx` in
@@ -316,6 +316,68 @@ Memory as a Series S (run 62, 16.5 GiB of commit): video memory 9.7 GiB (ours 9.
 RAM 1.6 (uploads 1.0), the game's allocations 3.0 and images 0.18, heaps 1.9 (ours 0.5); the
 game's pages 5.0 GiB touched: the game holds 8.1 GiB (the console gives 7.8), our textures' copies
 in video memory are the rest.
+
+The defrag hang (runs 62, 65, 67): CS_DefragHeap_ProcessFreeRequests reads its request count
+from a CBV off D3D12's 256-byte alignment, so on an aligned copy (a shadow, native_views.cpp). A
+shadow nothing bound for a moment was given back at once, its slots made null, while lists not
+yet run by the GPU still named them: the CBV read zeros, the count less one (s_ff1 of 0, -1) made
+a loop of ~4 billion steps. Now a shadow is given back only when no slot is made on it (and after
+the fence of the lists that used it); one with slots, unbound for a while, is looked at again
+each 2 s and copied when the title's bytes changed. Each GPU snapshot now carries the shadow's
+bytes as well as the title's (`<name>-shadow`). Not done the same way yet: texture views the
+title releases (take_released) also null their slots at once.
+
+Compile slots (core/compile_state.cpp): DXC and driver compiles share one slot per hardware thread
+(two before: run 69 left the world's first compute pipelines, 10 to 20 KiB of DXIL, queued 75 to
+260 s behind graphics compiles, and the title's watchdog wrote address 0 at game+0x23cf683 when
+frames stalled). Programs over 1 MiB of DXIL still compile alone.
+
+Run 73 (lifted, Series S, the title's own upscaler): past the world load for the first time, the
+intro cinematic in 3D (its geometry and lights, the "NINE MONTHS AGO" card, lens flares), to
+172k storage and frame 2100. Texture views took the translated heap's 65536 slots (60,924
+textures alive), windows could not open (11,613 refused) and 220,151 buffer views were null.
+Lifted mode's texture views are numbered from 65536 up now, in CPU-only heaps made as they fill
+(gpu_memory.cpp, allocate_lifted_view; the native heaps copy them); the translated heap's slots
+are the windows'. Run 74: no window refused. Runs 74 and 76 lost the device (0x887a0001) at 120k
+on a 1280x720 texture of the console's format 119 (16-bit depth plane view) made from title
+memory as R24_UNORM_X8_TYPELESS: such textures are R16_UNORM now (119, 118) and R8_UINT (120,
+the stencil plane): their bytes in title memory, as ref\lobomfz--victory-xmem makes the depth
+plane (resource.rs: R16 typeless), title_texture_format.
+
+Hangs (0x887a0006) in the deferred lights' light-list draws: runs 57, 73, 75 and 79, each a cube
+or cone (36 or 42 indices) of pixel program 7fa880d52437ff03 (container
+5c6210acd4224aa0139c9c10baaafa1c_0, ps_light_proxy_conservative) after earlier draws of it in the
+same list finished. Its lift is not the game's program: lift-ps/semantics.tsv "differs: loop" (the
+game's 8 loops branch back on SCC, a scalar counter; ours on EXEC). The lifted DXIL has a path
+that never leaves its loop (block 1891, latch 1914): when the pixel is outside an entry's bounds
+the index is not advanced and the loop goes on, reading the same entry for ever; on the console
+the scalar counter moves on for every lane. Bit-identity, so the lift worker's (2026-12-09, sent
+with this evidence); 6,445 lifted pixel and 888 vertex programs differ in their loops, any of that
+shape can hang. Its UAVs were R32_UINT already (format 42; the views of run 79's snapshot), not
+R32_FLOAT as first read; R32_FLOAT UAVs are made R32_UINT anyway (buffers always, textures that
+cast to it): D3D12 runs atomics on R32_UINT and R32_SINT only, and the console's ignore the view's
+format (ref\larp-main emit/lower.rs).
+
+Run 78 (D3D12 debug layer) found three faults of ours, all gone in run 79 (passed run 78's mesh
+ExecuteIndirect hang at 164k, lost the device in 7fa8 at frame 1800+):
+- id 527: the shadow chunks' legacy barriers (COMMON to COPY_DEST) after a shader had read the
+  chunk in the same list (implicitly promoted). Enhanced buffer barriers now (shadow_barrier,
+  native_views.cpp): read accesses to COPY_DEST and back, no state to track.
+- ids 739/850 and 1296: textures of the console's 16-bit depth (118-120) made from title memory
+  have one plane (R16_UNORM, R8_UINT) but their layout had two: uploads copied the stencil plane
+  to subresource 1 of 1, and its footprint (all ones) gave the texel upload's Dispatch
+  5 x 720 x 4294967295 groups. Their layout keeps the plane the view reads now (layout_plane,
+  title_texture_plane).
+Open from run 79: id 666, mesh program 858580d514f5ff03 does not write TEXCOORD11/12 that pixel
+program 0e0980d5581bfe03 reads (r15, r16 free in the mesh program): D3D12 refuses the pipeline;
+the console gives such inputs the record's default value (PsInput.def). A lift option for the
+pixel program's unwritten inputs (their default) would make it. id 1088: windows asked over the
+read-only allocation at 0x100000000 (refused, retried every kRefusedRetryMs). At the loss video
+memory was full (14.4 of 14.4 GiB local).
+
+Runs 69 to 72 and fidelityfx-pc-1/2 (2026-12-09) ran without `AMERICAS_PROGRAMS=lifted`: they ran
+translated programs, their pictures (white, magenta) and faults (CS_Gather_Classified_2) say nothing
+of lifted mode. scripts\run-game.ps1 now sets it unless `-Set` names AMERICAS_PROGRAMS.
 
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);

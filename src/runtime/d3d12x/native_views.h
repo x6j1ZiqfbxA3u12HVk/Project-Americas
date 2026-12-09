@@ -105,6 +105,10 @@ struct DescribedView {
   uint64_t address = 0, bytes = 0;
   bool root = false;  // a root view (its size is not known)
   std::string host;   // the host memory it is read from ("; host: ...")
+  // A view made on a shadow (an aligned copy, native_views.cpp): where the program reads it, the
+  // snapshot copies from there (the title's bytes are another view of the same name).
+  ID3D12Resource* shadow = nullptr;
+  uint64_t shadow_offset = 0;
 };
 void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count, const std::string& tag,
                             std::vector<DescribedView>* views = nullptr, bool heaps = true);

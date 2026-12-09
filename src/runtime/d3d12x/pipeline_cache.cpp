@@ -3,8 +3,8 @@
 // of commit while it compiles); later runs load them. Each pipeline is named by a SHA-256 of
 // what its description holds; the driver refuses a library from another driver or adapter (an
 // empty one is used then) and an entry whose description differs. Library calls are serialised:
-// D3D12 does not promise that stores, loads and serialising may overlap. Driver compiles run at
-// most two at a time, and slow or memory-hungry ones are logged with the commit they added.
+// D3D12 does not promise that stores, loads and serialising may overlap. Driver compiles run one
+// a hardware thread, and slow or memory-hungry ones are logged with the commit they added.
 
 #include "runtime/d3d12x/pipeline_cache.h"
 
@@ -160,9 +160,8 @@ std::span<const uint8_t> code_of(const D3D12_SHADER_BYTECODE& b) {
   return {static_cast<const uint8_t*>(b.pShaderBytecode), b.pShaderBytecode ? b.BytecodeLength : 0};
 }
 
-// Driver compiles take slots of the pool they share with DXC (core/compile_state.h): two in game
-// runs (each can take gigabytes while it runs); a compile, with no game beside it, sets more
-// (set_compile_slots).
+// Driver compiles take slots of the pool they share with DXC (core/compile_state.h): one a
+// hardware thread; a program over 1 MiB of DXIL takes all of them (compile, below).
 thread_local bool g_compiler_crashed = false;  // the last compile on this thread crashed the driver's compiler
 
 uint64_t commit_now() {
@@ -290,6 +289,15 @@ ID3D12PipelineState* compile(const char* what, uint64_t code_bytes, Make make) {
   return pso;
 }
 
+// The first library misses and refused stores of a run are logged (run 69 loaded none of the
+// library's pipelines: a miss whose store is then refused had its name there with another
+// description, one whose store goes had no entry), every one with AMERICAS_TRACE_LIBRARY.
+std::atomic<int> g_misses_told{0}, g_refusals_told{0};
+bool tell_library(std::atomic<int>& told) {
+  static const bool all = GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0) != 0;
+  return all || told.fetch_add(1, std::memory_order_relaxed) < 6;
+}
+
 void store(const std::wstring& name, ID3D12PipelineState* pso) {
   if (name.empty() || !pso) return;
   Cache& c = cache();
@@ -301,7 +309,7 @@ void store(const std::wstring& name, ID3D12PipelineState* pso) {
     // Saved every 64 new pipelines, 10 s after the last save (and by save_pipeline_cache), so
     // a run that ends early keeps what it compiled.
     if (++c.stored_since_save >= 64 || GetTickCount64() - c.saved_at >= 10000) save_locked();
-  } else if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
+  } else if (tell_library(g_refusals_told)) {
     logf("gpu: library store refused (0x%08lx): %s", static_cast<unsigned long>(hr), narrow(name).substr(0, 16).c_str());
   }
 }
@@ -369,9 +377,14 @@ ID3D12PipelineState* cached_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_
   if (!name.empty()) {
     std::lock_guard g(c.lock);
     ID3D12PipelineState* pso = nullptr;
-    if (ID3D12PipelineLibrary* lib = library(); lib && SUCCEEDED(lib->LoadComputePipeline(name.c_str(), &desc, IID_PPV_ARGS(&pso)))) {
+    ID3D12PipelineLibrary* lib = library();
+    const HRESULT got = lib ? lib->LoadComputePipeline(name.c_str(), &desc, IID_PPV_ARGS(&pso)) : E_FAIL;
+    if (SUCCEEDED(got)) {
       ++c.loaded;
       return outcome(pso, PipelineOutcome::kBuiltBefore);
+    }
+    if (lib && tell_library(g_misses_told)) {
+      logf("gpu: library miss (0x%08lx): compute %s", static_cast<unsigned long>(got), narrow(name).substr(0, 16).c_str());
     }
   }
   if (compiler_crashed_on(name)) return outcome(nullptr, PipelineOutcome::kOnCrashList);
@@ -430,7 +443,7 @@ ID3D12PipelineState* cached_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STAT
       if (result) *result = S_OK;
       return outcome(pso, PipelineOutcome::kBuiltBefore);
     }
-    if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
+    if (lib && tell_library(g_misses_told)) {
       logf("gpu: library miss (0x%08lx): graphics %s, GS %zu bytes", static_cast<unsigned long>(got), narrow(name).substr(0, 16).c_str(),
            static_cast<size_t>(desc.GS.BytecodeLength));
     }
@@ -490,7 +503,7 @@ ID3D12PipelineState* cached_stream_pipeline(const char* kind, const D3D12_PIPELI
       if (result) *result = S_OK;
       return outcome(pso, PipelineOutcome::kBuiltBefore);
     }
-    if (GetEnvironmentVariableA("AMERICAS_TRACE_LIBRARY", nullptr, 0)) {
+    if (l && tell_library(g_misses_told)) {
       logf("gpu: library miss (0x%08lx): %s %s", static_cast<unsigned long>(got), kind, narrow(name).substr(0, 16).c_str());
     }
   }

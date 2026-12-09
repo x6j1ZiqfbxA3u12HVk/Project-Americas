@@ -290,4 +290,24 @@ bool texture_layout(const D3D12_RESOURCE_DESC& d, TextureLayout& out) {
   return true;
 }
 
+TextureLayout layout_plane(const TextureLayout& l, uint32_t plane) {
+  if (l.planes < 2) return l;
+  TextureLayout out = l;
+  out.subresources.clear();
+  for (const SubresourceLayout& s : l.subresources) {
+    if (s.plane != plane) continue;
+    out.subresources.push_back(s);
+    out.subresources.back().plane = 0;
+  }
+  if (!out.subresources.empty()) {
+    const SubresourceLayout& s = out.subresources.front();
+    out.element_bytes = s.element_bytes;
+    out.block_width = s.block_width;
+    out.block_bytes = s.block_bytes;
+    out.block_height = std::max<uint32_t>(s.block_bytes / std::max(s.element_bytes, 1u) / std::max(s.block_width, 1u), 1u);
+  }
+  out.planes = 1;
+  return out;
+}
+
 }  // namespace am::rt::d3d12x

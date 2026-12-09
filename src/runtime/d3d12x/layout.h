@@ -77,4 +77,9 @@ uint32_t suggest_swizzle_mode(const D3D12_RESOURCE_DESC& d);
 // False for buffers and descriptions we cannot size.
 bool texture_layout(const D3D12_RESOURCE_DESC& d, TextureLayout& out);
 
+// One plane of a two-plane layout (depth with stencil) as a layout of its own: that plane's
+// subresources (offsets still from the texture's start, `size` still the whole texture's) and its
+// element and block sizes. A one-plane layout comes back as it is.
+TextureLayout layout_plane(const TextureLayout& l, uint32_t plane);
+
 }  // namespace am::rt::d3d12x

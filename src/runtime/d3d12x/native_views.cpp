@@ -43,7 +43,21 @@ using Microsoft::WRL::ComPtr;
 
 // Per texture view, the host slots holding a copy of it (Slot::source): kept at every change of
 // a slot's source (set_source), read apart from the native lock (native_view_refs).
-std::atomic<uint32_t> g_view_refs[kViewSlots];
+// In blocks of 65536 made at a view's first count: lifted mode numbers views past the translated
+// heap's slots, as many as the title's textures need (gpu_memory.cpp, allocate_lifted_view).
+constexpr uint32_t kRefBlock = 1u << 16;
+std::atomic<std::atomic<uint32_t>*> g_view_refs[(uint64_t{1} << 32) / kRefBlock];
+
+std::atomic<uint32_t>* view_refs(uint32_t view, bool make) {
+  std::atomic<std::atomic<uint32_t>*>& block = g_view_refs[view / kRefBlock];
+  std::atomic<uint32_t>* p = block.load(std::memory_order_acquire);
+  if (!p && make) {
+    auto* fresh = new std::atomic<uint32_t>[kRefBlock]();
+    if (block.compare_exchange_strong(p, fresh, std::memory_order_acq_rel)) p = fresh;
+    else delete[] fresh;  // another thread made it: `p` is theirs
+  }
+  return p ? &p[view % kRefBlock] : nullptr;
+}
 
 bool env_text_is(const char* name, const char* value) {
   char text[32] = {};
@@ -96,7 +110,7 @@ struct TKeyHash {
 // How a host heap's slot was made (the title words it was made from: HostHeap::shadow).
 struct Slot {
   uint32_t made;    // 0: not made (or made null since); else the range type it was made as + 1
-  uint32_t source;  // the translated heap's slot its view was copied from (textures); 0: none
+  uint32_t source;  // the texture view it was copied from (allocate_view_slot's number); 0: none
   uint32_t shadow;  // the shadow (Native::shadows) its buffer view was made on + 1; 0: none
   // The null view the host slot holds: its range type + 1 (a sampler heap's: the sampler type +
   // 1); 0: a view. A slot made null again as the same null is not written again (make_null): the
@@ -422,9 +436,9 @@ void note_heap_place(const HostHeap& h) {
 // Slot `s` copies texture view `view` now (0: none): the views' counts follow.
 void set_source(Slot& s, uint32_t view) {
   if (s.source == view) return;
-  if (s.source && s.source < kViewSlots) g_view_refs[s.source].fetch_sub(1, std::memory_order_relaxed);
+  if (s.source) view_refs(s.source, true)->fetch_sub(1, std::memory_order_relaxed);
   s.source = view;
-  if (view && view < kViewSlots) g_view_refs[view].fetch_add(1, std::memory_order_relaxed);
+  if (view) view_refs(view, true)->fetch_add(1, std::memory_order_relaxed);
 }
 
 // A host heap's slots let go of their views (the heap forgotten or made again).
@@ -517,6 +531,47 @@ void add_user(std::vector<std::pair<HostHeap*, uint32_t>>& users, HostHeap* h, u
 }
 
 // --- Shadows (Native::Shadow): aligned copies of the buffer views D3D12 cannot place.
+
+// The barrier before (`to_copy`) or after copies into a shadow's buffer, in a title's list between
+// its draws or ahead of a submission: earlier reads of it (constant buffer, shader resource, a
+// snapshot's copy) done before the copy writes; the copy's writes seen by every later read.
+// Enhanced barriers, which keep no state: a list that read the buffer before the copy had it in
+// the read state D3D12 promoted it to, not COMMON, and the legacy COMMON -> COPY_DEST there is
+// not valid (the debug layer, id 527, run 78; runs 77 and 78 faulted or hung in the draw right
+// after such copies). Legacy barriers only where the device has no enhanced ones.
+void shadow_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, bool to_copy) {
+  static const bool enhanced = [] {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 o{};
+    ID3D12Device* d = device();
+    const bool on = d && SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o, sizeof o)) && o.EnhancedBarriersSupported;
+    if (!on) logf("native: no enhanced barriers on this device: copies into aligned copies of views take legacy barriers from COMMON");
+    return on;
+  }();
+  ComPtr<ID3D12GraphicsCommandList7> l7;
+  if (enhanced && SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l7)))) {
+    constexpr D3D12_BARRIER_ACCESS reads =
+        D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    D3D12_BUFFER_BARRIER b{};
+    b.SyncBefore = to_copy ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_COPY;
+    b.SyncAfter = to_copy ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_ALL;
+    b.AccessBefore = to_copy ? reads : D3D12_BARRIER_ACCESS_COPY_DEST;
+    b.AccessAfter = to_copy ? D3D12_BARRIER_ACCESS_COPY_DEST : reads;
+    b.pResource = dst;
+    b.Offset = 0;
+    b.Size = UINT64_MAX;  // the whole buffer
+    D3D12_BARRIER_GROUP g{};
+    g.Type = D3D12_BARRIER_TYPE_BUFFER;
+    g.NumBarriers = 1;
+    g.pBufferBarriers = &b;
+    l7->Barrier(1, &g);
+    return;
+  }
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  b.Transition = to_copy ? D3D12_RESOURCE_TRANSITION_BARRIER{dst, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}
+                         : D3D12_RESOURCE_TRANSITION_BARRIER{dst, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+  list->ResourceBarrier(1, &b);
+}
 
 // A place of `bytes` whose offset is a multiple of `align`, for shadow `sh`; false: none.
 bool shadow_place(Native& n, Native::Shadow& sh, uint64_t bytes, uint64_t align) {
@@ -747,6 +802,11 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     u.Format = b.raw ? DXGI_FORMAT_R32_TYPELESS : b.stride ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(b.format);
+    // R32_FLOAT as R32_UINT: D3D12 runs atomics on R32_UINT and R32_SINT views only (the light
+    // list's pixel program 7fa880d52437ff03 ORs bits into its R32_FLOAT buffers u43 and u45, and
+    // hung the GPU in runs 57, 73 and 75). The console's atomics ignore the view's format (ref
+    // larp-main emit/lower.rs binds R32_UINT); loads and stores of 32 bits move the same bits.
+    if (u.Format == DXGI_FORMAT_R32_FLOAT) u.Format = DXGI_FORMAT_R32_UINT;
     u.Buffer.FirstElement = first;
     u.Buffer.NumElements = host_elements(b, elements);
     u.Buffer.StructureByteStride = b.raw ? 0 : b.stride;
@@ -1183,7 +1243,10 @@ void native_heap_gone(uint64_t address) {
 
 uint64_t native_release_epoch() { return g_release_done.load(std::memory_order_acquire); }
 
-uint32_t native_view_refs(uint32_t index) { return index < kViewSlots ? g_view_refs[index].load(std::memory_order_relaxed) : 0; }
+uint32_t native_view_refs(uint32_t index) {
+  const std::atomic<uint32_t>* r = view_refs(index, false);
+  return r ? r->load(std::memory_order_relaxed) : 0;
+}
 
 std::string native_fault_owner(uint64_t va) {
   if (!native_heaps_on()) return {};
@@ -1314,11 +1377,8 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
       it->second.push_back(k);
     }
   }
-  D3D12_RESOURCE_BARRIER b{};
-  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   for (const auto& [dst, list_of] : by_dst) {
-    b.Transition = {dst, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-    list->ResourceBarrier(1, &b);
+    shadow_barrier(list, dst, true);
     for (const uint32_t k : list_of) {
       Native::Shadow& sh = *n.shadows[k];
       list->CopyBufferRegion(dst, sh.dst_offset, sh.src, sh.src_offset, sh.bytes);
@@ -1326,8 +1386,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
       ++n.shadow_list_copies;
       n.shadow_copied_bytes += sh.bytes;
     }
-    b.Transition = {dst, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
-    list->ResourceBarrier(1, &b);
+    shadow_barrier(list, dst, false);
   }
 }
 
@@ -1459,6 +1518,19 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
           std::snprintf(name, sizeof name, "p%zu-%s%u-space%u", k, range_name(r.type), r.base_register + j, r.space);
           dump(std::string(name) + ".bin", address, bytes);
           if (views) views->push_back({name, address, bytes, false, host});
+          // On a shadow: what the program reads (the copy made before it), its bytes too.
+          const uint32_t shadow = slot < h.host_count && h.slots ? h.slots[slot].shadow : 0;
+          if (shadow && shadow <= n.shadows.size() && n.shadows[shadow - 1]) {
+            const Native::Shadow& sh = *n.shadows[shadow - 1];
+            index += "    on shadow " + std::to_string(shadow - 1) + " (" + std::to_string(sh.bytes) + " bytes copied, " +
+                     (sh.copied ? "copied" : "never copied") + ")\n";
+            if (views) {
+              DescribedView v{std::string(name) + "-shadow", address, sh.bytes, false, "; read from its shadow"};
+              v.shadow = sh.dst;
+              v.shadow_offset = sh.dst_offset;
+              views->push_back(std::move(v));
+            }
+          }
         }
       }
       if (r.count == UINT32_MAX) break;
@@ -1538,7 +1610,7 @@ void write_snapshot(const Snapshot& s, const char* why) {
     index += v.name + ": title 0x" + hex(v.address) + " +" + std::to_string(v.bytes) + (v.root ? " (root view)" : "") + v.host + "; copied " +
              std::to_string(s.copied[i]) + (s.copied[i] && s.copied[i] < v.bytes ? " (cut)" : "") + "\n";
     if (s.copied[i]) write_file(dir / ("gpu-" + v.name + ".bin"), s.p + s.at[i], static_cast<size_t>(s.copied[i]));
-    dump_title(dir / ("cpu-now-" + v.name + ".bin"), v.address, std::min(v.bytes, kSnapshotViewBytes));
+    if (!v.shadow) dump_title(dir / ("cpu-now-" + v.name + ".bin"), v.address, std::min(v.bytes, kSnapshotViewBytes));
   }
   write_file(dir / "views.txt", index.data(), index.size());
   logf("native: GPU snapshot %llu of %s (instance %d) written to %s", static_cast<unsigned long long>(s.seq), s.text.c_str(), s.instance,
@@ -1584,7 +1656,9 @@ void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& t
     const DescribedView& v = views[i];
     ID3D12Resource* r = nullptr;
     uint64_t offset = 0;
-    const bool found = v.root ? host_root_buffer_at(v.address, &r, &offset) : host_buffer_at(v.address, v.bytes, &r, &offset);
+    const bool found = v.shadow ? (r = v.shadow, offset = v.shadow_offset, true)
+                       : v.root   ? host_root_buffer_at(v.address, &r, &offset)
+                                  : host_buffer_at(v.address, v.bytes, &r, &offset);
     uint64_t n = 0;
     if (found && r) {
       const uint64_t width = r->GetDesc().Width;
@@ -1797,21 +1871,38 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
     n.shadow_bytes = 0;
     n.shadow_generation = generation;
   }
-  // Those bound since the last submission, copied when the title's bytes changed; those not bound
-  // for a while given back (their slots made again when bound).
+  // Those bound since the last submission, copied when the title's bytes changed; those no host
+  // slot is made on any more (the title wrote them over) and not bound for a while, given back.
+  // Not one a slot is still made on: giving it back made that slot null at once, and lists
+  // recorded before and not yet run read the slot when the GPU runs them (the title's heap is
+  // read then, as the console's): CS_DefragHeap_ProcessFreeRequests, run once in minutes, read
+  // its constants (48 bytes off 256) as zeros where the GPU ran seconds behind at the world's
+  // load, its count 0, and its firstbitlow(count) - 1 rounds ran ~4 billion times: the GPU hung
+  // (runs 62, 65, 67, 2026-12-09).
   constexpr uint64_t kIdleMs = 2000;
   const uint64_t now = GetTickCount64();
   std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;  // copies grouped by their buffer
   uint64_t fence = 0;  // one for all given back now: the work submitted until now
+  const auto has_slots = [&](const Native::Shadow& sh, uint32_t k) {
+    for (const auto& [heap, slot] : sh.slots) {
+      if (heap->heap && slot < heap->host_count && heap->slots[slot].shadow == k + 1) return true;
+    }
+    return false;
+  };
   for (uint32_t k = 0; k < n.shadows.size(); ++k) {
     Native::Shadow* sh = n.shadows[k].get();
     if (!sh) continue;
     if (!sh->used) {
-      if (now - sh->last_use >= kIdleMs) {
+      if (now - sh->last_use < kIdleMs) continue;
+      if (!has_slots(*sh, k)) {
         if (!fence) fence = gpu->signal();
         shadow_free(n, k, fence);
+        continue;
       }
-      continue;
+      // Slots still made on it that no table bound for a while (programs that index the heaps
+      // read them without one): looked at again each kIdleMs, copied when the title's bytes
+      // changed (given back and made again, as before, they were so refreshed every 2 s).
+      sh->last_use = now;
     }
     sh->used = false;
     // (The checksum takes whole 8-byte words: a view of under 64 bytes is copied each time.)
@@ -1823,11 +1914,8 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
     it->second.push_back(k);
   }
   if (by_dst.empty()) return;
-  D3D12_RESOURCE_BARRIER b{};
-  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   for (const auto& [dst, list_of] : by_dst) {
-    b.Transition = {dst, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-    list->ResourceBarrier(1, &b);
+    shadow_barrier(list, dst, true);
     for (const uint32_t k : list_of) {
       Native::Shadow& sh = *n.shadows[k];
       list->CopyBufferRegion(dst, sh.dst_offset, sh.src, sh.src_offset, sh.bytes);
@@ -1835,8 +1923,7 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
       ++n.shadow_copies;
       n.shadow_copied_bytes += sh.bytes;
     }
-    b.Transition = {dst, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
-    list->ResourceBarrier(1, &b);
+    shadow_barrier(list, dst, false);
   }
 }
 

@@ -316,6 +316,16 @@ struct GpuMemory {
   UINT step = 0;
   uint32_t next_view = shader::kFeedbackView;  // the lowest index handed out to a texture view so far (the feedback and null views above)
   std::vector<uint32_t> free_views;  // given back (release_view_slot), handed out first
+  // Lifted mode's texture views: numbered from kViewSlots up, in CPU-only heaps of kViewSlots
+  // slots made as they fill (as many as the title's textures need); the native heaps copy them
+  // (native_views.cpp) and no program reads the translated heap's. Its 65536 slots (a layout the
+  // translated programs keep) are the windows' then: run 73 (2026-12-09) had 60,924 textures alive,
+  // their views took every slot, no window opened after (11,613 refused, 220,151 buffer views
+  // made null) and the GPU hung in a draw.
+  std::vector<ComPtr<ID3D12DescriptorHeap>> lifted_heaps;
+  std::vector<uint32_t> lifted_live;  // a bit a lifted view handed out (a reattach forgets them)
+  uint32_t next_lifted = kViewSlots;
+  std::vector<uint32_t> free_lifted;
   std::vector<uint32_t> live = std::vector<uint32_t>(kHeapSize / 32, 0u);  // slots in use (view_slot_bits)
   uint64_t live_generation = 0;
   void set_live(uint32_t n, bool on) {
@@ -941,6 +951,10 @@ struct GpuMemory {
     ++live_generation;
     next_view = shader::kFeedbackView;
     free_views.clear();
+    lifted_heaps.clear();
+    lifted_live.clear();
+    next_lifted = kViewSlots;
+    free_lifted.clear();
     if (!make_device_objects()) return false;
     for (TileHeap& t : tile_heaps) {
       D3D12_HEAP_DESC hd{};
@@ -1505,8 +1519,48 @@ struct GpuMemory {
     return why;
   }
 
-  // A heap index for a texture view, from the top down; 0 when the heap is full.
+  // Lifted view `n`'s slot ({} for one not in a heap made on this device).
+  D3D12_CPU_DESCRIPTOR_HANDLE lifted_handle(uint32_t n) const {
+    if (n < kViewSlots) return {};
+    const uint32_t k = n - kViewSlots;
+    if (k / kViewSlots >= lifted_heaps.size()) return {};
+    D3D12_CPU_DESCRIPTOR_HANDLE h = lifted_heaps[k / kViewSlots]->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += SIZE_T{k % kViewSlots} * step;
+    return h;
+  }
+  bool lifted_handed_out(uint32_t n) const {
+    const uint32_t k = n - kViewSlots;
+    return n >= kViewSlots && k / 32 < lifted_live.size() && (lifted_live[k / 32] & (1u << (k % 32)));
+  }
+
+  // A lifted mode texture view's number (lifted_heaps); 0 only when D3D12 makes no more heaps.
+  uint32_t allocate_lifted_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
+    uint32_t n = 0;
+    if (!free_lifted.empty()) {
+      n = free_lifted.back();
+      free_lifted.pop_back();
+    } else {
+      if (next_lifted == UINT32_MAX) return 0;
+      if ((next_lifted - kViewSlots) / kViewSlots >= lifted_heaps.size()) {
+        D3D12_DESCRIPTOR_HEAP_DESC d{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViewSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        ComPtr<ID3D12DescriptorHeap> h;
+        if (FAILED(device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&h)))) return fail("no heap for more texture views"), 0;
+        lifted_heaps.push_back(std::move(h));
+        lifted_live.resize(lifted_heaps.size() * (kViewSlots / 32), 0u);
+        logf("gpu memory: texture views: heap %zu made (%zu views)", lifted_heaps.size(), lifted_heaps.size() * size_t{kViewSlots});
+      }
+      n = next_lifted++;
+    }
+    const uint32_t k = n - kViewSlots;
+    lifted_live[k / 32] |= 1u << (k % 32);
+    if (handle) *handle = lifted_handle(n);
+    return n;
+  }
+
+  // A heap index for a texture view, from the top down; 0 when the heap is full. Lifted mode:
+  // allocate_lifted_view.
   uint32_t allocate_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
+    if (lifted_mode()) return allocate_lifted_view(handle);
     uint32_t n = 0;
     if (!free_views.empty()) {
       n = free_views.back();
@@ -1526,6 +1580,20 @@ struct GpuMemory {
   // A slot given back: a null view in it until it is handed out again (no submitted work reads
   // it by then; one that still did would read zeros, not the memory of the texture it viewed).
   void release_view(uint32_t n) {
+    if (n >= kViewSlots) {
+      if (!lifted_handed_out(n)) return;  // (a reattach forgot it)
+      D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+      v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      v.Texture2D.MipLevels = 1;
+      device->CreateShaderResourceView(nullptr, &v, lifted_handle(n));  // copied from it later: a null view
+      present::check_removed(device, "CreateShaderResourceView", [&] { return present::describe_srv(nullptr, &v); });
+      const uint32_t k = n - kViewSlots;
+      lifted_live[k / 32] &= ~(1u << (k % 32));
+      free_lifted.push_back(n);
+      return;
+    }
     if (!n || n >= kHeapSize || n >= shader::kFeedbackView || n < windows.size()) return;
     if (!(live[n >> 5] & (1u << (n & 31)))) return;  // not handed out (on this device: a reattach freed every view)
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
@@ -1830,6 +1898,7 @@ D3D12_GPU_VIRTUAL_ADDRESS host_root_address(uint64_t address) {
 D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
+  if (m && index >= kViewSlots) return m->lifted_handle(index);  // a lifted view's slot is its only one
   if (!m || !m->twins || !index || index >= kHeapSize) return {};
   D3D12_CPU_DESCRIPTOR_HANDLE h = m->twins->GetCPUDescriptorHandleForHeapStart();
   h.ptr += SIZE_T{index} * m->step;
@@ -1837,7 +1906,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
 }
 
 void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view) {
-  if (!native_heaps_on()) return;
+  if (!native_heaps_on() || index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
@@ -1848,7 +1917,7 @@ void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOU
 }
 
 void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view) {
-  if (!native_heaps_on()) return;
+  if (!native_heaps_on() || index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
