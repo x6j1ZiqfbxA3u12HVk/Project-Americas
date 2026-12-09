@@ -211,7 +211,7 @@ class Module {
   Value call(Value fn, const std::vector<Value>& args);  // kNone for a void function
   Value load(Type t, Value ptr, uint32_t align);
   void store(Value ptr, Value v, uint32_t align);
-  Value gep(Type source, Value base, const std::vector<Value>& indices);  // inbounds
+  Value gep(Type source, Value base, const std::vector<Value>& indices, bool inbounds = true);
   Value alloca_(Type t, uint32_t align);  // made in the entry block, before its terminator
   Value extract(Value aggregate, uint32_t index);
   Value insert(Value aggregate, Value element, uint32_t index);  // insertvalue
@@ -390,6 +390,8 @@ class Module {
   void bool_flags();
   void retype_floats();  // dxc_layout_: float loads and stores as floats, constants of their type
   void hoist_common();   // dxc_layout_: what both sides of an if compute alike, made before it
+  void hoist_heap_handles();  // dxc_layout_: one heap handle where its index is, for uses no copy dominates
+  void index_arrays();   // dxc_layout_: select chains on i == 1 .. N-1 as DXC's local array (alloca, stores, load)
   void sink_to_uses();   // dxc_layout_: values just before their first use
   bool size_heap_handles(std::string& error);  // kSizeFromUses
   std::string producer_ = "Project Americas DXIL writer";

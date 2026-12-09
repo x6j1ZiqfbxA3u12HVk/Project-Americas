@@ -332,7 +332,7 @@ void Module::store(Value ptr, Value v, uint32_t align) {
   emit(Op::Store, void_, {ptr, v}, 0, align, type_of(v));
 }
 
-Value Module::gep(Type source, Value base, const std::vector<Value>& indices) {
+Value Module::gep(Type source, Value base, const std::vector<Value>& indices, bool inbounds) {
   const TypeInfo bt = types_[type_of(base)];
   need(bt.kind == TypeKind::Pointer && bt.sub[0] == source, "a getelementptr on a pointer to another type");
   need(!indices.empty(), "a getelementptr without indices");
@@ -351,7 +351,7 @@ Value Module::gep(Type source, Value base, const std::vector<Value>& indices) {
   }
   std::vector<uint32_t> ops{base};
   ops.insert(ops.end(), indices.begin(), indices.end());
-  return emit(Op::Gep, pointer(t, bt.n), std::move(ops), 0, 0, source);
+  return emit(Op::Gep, pointer(t, bt.n), std::move(ops), 0, inbounds ? 0 : 1, source);  // aux 1: not inbounds
 }
 
 Value Module::alloca_(Type t, uint32_t align) {
@@ -872,6 +872,7 @@ bool Module::finish(std::string& error) {
   if (!GetEnvironmentVariableA("AM_DXIL_NO_OPT", nullptr, 0)) optimize();
   if (!size_heap_handles(error)) return false;
   if (dxc_layout_) {
+    index_arrays();
     bool_flags();
     retype_floats();
     hoist_common();
@@ -1506,6 +1507,245 @@ std::vector<Block> Module::idoms() const {
     }
   }
   return idom;
+}
+
+// A vector or array read at an index (`v[i]`): DXC writes a local array (lab h2: `alloca [4 x
+// float]`, a store of each element, `getelementptr` at i and a load) and the console back end
+// turns it into its own chain, compare 1 then its select, compare 2, ... (005ffbaf). The lift
+// reads that chain back as select(i == N-1, xN-1, ... select(i == 1, x1, x0)); left so, the
+// compares came out in another order (`v_cmp_eq 1 | 3`, 509 pixel programs). Such a chain of 3 or
+// more elements (inner selects used once) becomes the array again: the alloca in the entry, the
+// stores and the load right before the chain's last select.
+void Module::index_arrays() {
+  forward_.resize(values_.size(), kNone);
+  if (order_.empty()) return;
+  const auto def = [&](Value v) -> Inst* {
+    v = resolve(v);
+    return values_[v].kind == ValueKind::Inst ? &insts_[values_[v].bits] : nullptr;
+  };
+  const auto live = [&](const Inst& in) { return in.result == kNone || resolve(in.result) == in.result; };
+  std::unordered_map<Value, uint32_t> uses;
+  const auto count = [&](Value v) { ++uses[resolve(v)]; };
+  for (Block b : order_) {
+    for (uint32_t pi : blocks_[b].phis) {
+      const Inst& p = insts_[pi];
+      if (!live(p)) continue;
+      for (size_t k = 0; k < p.ops.size(); k += 2) count(p.ops[k]);
+    }
+    for (uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      if (!live(in)) continue;
+      if (in.op == Op::Br) continue;
+      if (in.op == Op::CondBr || in.op == Op::Switch) {
+        count(in.ops[0]);
+        continue;
+      }
+      const size_t n = in.op == Op::Extract ? 1 : in.op == Op::Insert ? 2 : in.ops.size();
+      for (size_t k = in.op == Op::Call ? 1 : 0; k < n; ++k) count(in.ops[k]);
+    }
+  }
+  // One step of a chain: select(icmp eq i, k, x, rest) -> i, k, x, rest.
+  const auto step = [&](const Inst& s, Value& i, uint64_t& k, Value& x, Value& rest) {
+    if (s.op != Op::Select) return false;
+    const Inst* c = def(s.ops[0]);
+    if (!c || c->op != Op::Cmp || static_cast<Pred>(c->code) != Pred::IEq) return false;
+    const Value a = resolve(c->ops[0]), b = resolve(c->ops[1]);
+    if (constant_int(b, k) && !is_constant(a)) i = a;
+    else if (constant_int(a, k) && !is_constant(b)) i = b;
+    else return false;
+    x = resolve(s.ops[1]);
+    rest = resolve(s.ops[2]);
+    return true;
+  };
+  std::unordered_set<uint32_t> inner;
+  for (Block b : order_) {
+    for (size_t pos = blocks_[b].insts.size(); pos-- > 0;) {
+      const uint32_t top = blocks_[b].insts[pos];
+      if (inner.count(top) || !live(insts_[top]) || insts_[top].result == kNone) continue;
+      Value i = kNone, x = kNone, rest = kNone;
+      uint64_t k = 0;
+      if (!step(insts_[top], i, k, x, rest) || k < 2) continue;
+      const Type t = values_[insts_[top].result].type;
+      if (values_[i].type != i32_) continue;
+      // A chain on i == 1 .. k is k selects in this block: a larger constant is no chain (and
+      // must not size the arrays below).
+      if (k > pos) continue;
+      std::vector<Value> xs(k + 1, kNone);  // x0 .. x_k
+      std::vector<uint32_t> members{top};
+      xs[k] = x;
+      bool ok = true;
+      for (uint64_t want = k - 1; want >= 1 && ok; --want) {
+        Inst* s = def(rest);
+        Value i2 = kNone, x2 = kNone, r2 = kNone;
+        uint64_t k2 = 0;
+        if (!s || uses[resolve(rest)] != 1 || !step(*s, i2, k2, x2, r2) || i2 != i || k2 != want) {
+          ok = false;
+          break;
+        }
+        members.push_back(static_cast<uint32_t>(values_[resolve(rest)].bits));
+        xs[want] = x2;
+        rest = r2;
+      }
+      if (!ok) continue;
+      xs[0] = rest;
+      for (Value v : xs) ok = ok && values_[v].type == t;
+      if (!ok) continue;
+      for (uint32_t mm : members) inner.insert(mm);
+      // The element type decides the back end's compare order (lab d1/d2 on 005ffbaf: a float
+      // array gives the game's 1, 2, 3; a uint array of the same words 3, 2, 1). Words read
+      // only as floats (every use a bitcast to float) were a float array: one of floats, the
+      // bitcasts then read its load.
+      std::vector<uint32_t> as_float;
+      if (t == i32_) {
+        for (Block cb : order_) {
+          for (uint32_t ci : blocks_[cb].insts) {
+            const Inst& c = insts_[ci];
+            if (c.op == Op::Cast && static_cast<Cast>(c.code) == Cast::Bitcast && live(c) && c.result != kNone &&
+                values_[c.result].type == f32_ && resolve(c.ops[0]) == insts_[top].result) {
+              as_float.push_back(ci);
+            }
+          }
+        }
+        if (as_float.size() != uses[insts_[top].result]) as_float.clear();
+      }
+      const Type et = as_float.empty() ? t : f32_;
+      // The array, its stores and the load, made at the block's end and moved before `top`.
+      const Type at = array(et, static_cast<uint32_t>(k + 1));
+      const Value arr = alloca_(at, 4);
+      // alloca_ put it before the entry's terminator: in front of the stores where the chain is
+      // in the entry (DXC's place), else at the entry's start.
+      const uint32_t alloca_inst = static_cast<uint32_t>(values_[arr].bits);
+      {
+        std::vector<uint32_t>& entry = blocks_[0].insts;  // alloca_ writes into block 0
+        entry.erase(std::remove(entry.begin(), entry.end(), alloca_inst), entry.end());
+        if (b != 0) entry.insert(entry.begin(), alloca_inst);
+      }
+      std::vector<uint32_t>& list = blocks_[b].insts;
+      const uint32_t term = list.back();
+      list.pop_back();
+      const size_t before = list.size();
+      const Block keep = cur_;
+      cur_ = b;
+      for (uint64_t e = 0; e <= k; ++e) {
+        const Value word = et == t ? xs[e] : bitcast(xs[e], et);
+        store(gep(at, arr, {u32(0), u32(static_cast<uint32_t>(e))}), word, 4);
+      }
+      const Value loaded = load(et, gep(at, arr, {u32(0), i}, false), 4);  // DXC: a dynamic index is not inbounds
+      const Value got = et == t ? loaded : bitcast(loaded, t);
+      cur_ = keep;
+      std::vector<uint32_t> made(list.begin() + static_cast<std::ptrdiff_t>(before), list.end());
+      if (b == 0) made.insert(made.begin(), alloca_inst);
+      list.resize(before);
+      list.push_back(term);
+      const auto it = std::find(list.begin(), list.end(), top);
+      list.insert(it, made.begin(), made.end());
+      forward_.resize(values_.size(), kNone);
+      forward_[insts_[top].result] = got;
+      for (uint32_t ci : as_float) forward_[insts_[ci].result] = loaded;
+      // The inner selects had their one use in the chain: dead, and no longer users of the words
+      // (retype_floats then reads a load whose words are only floats as an f32 load).
+      for (size_t mi = 1; mi < members.size(); ++mi) forward_[insts_[members[mi]].result] = undef(t);
+      pos = static_cast<size_t>(std::find(list.begin(), list.end(), top) - list.begin()) - made.size();
+    }
+  }
+}
+
+// A heap descriptor used in blocks none of which dominates the others (`if (c) a = t.Sample(..);
+// b = t.Sample(..);` with `Texture2D t = ResourceDescriptorHeap[i]` above): DXC writes one
+// createHandleFromHeap + annotateHandle where the variable is declared and the console back end
+// loads the descriptor once there (lab h1, 07f9d0d0: the game's code loads its three descriptors
+// before the first branch). The lifter makes a handle at each use and shares it only where the
+// first dominates, so the back end loaded it on each path. One copy of the pair goes right after
+// the index's definition (DXC's declaration after its index); cse() then merges the rest into
+// it. Not ByteAddressBuffers (their annotateHandle is made at each access anyway).
+void Module::hoist_heap_handles() {
+  forward_.resize(values_.size(), kNone);
+  if (order_.empty()) return;
+  const std::vector<Block> idom = idoms();
+  const size_t nb = blocks_.size();
+  std::vector<uint32_t> depth(nb, 0);
+  for (size_t i = 1; i < order_.size(); ++i) depth[order_[i]] = depth[idom[order_[i]]] + 1;
+  const auto ncd = [&](Block a, Block b) {
+    while (a != b) {
+      if (depth[a] >= depth[b]) a = idom[a];
+      else b = idom[b];
+    }
+    return a;
+  };
+  const auto dominates = [&](Block a, Block b) {
+    while (depth[b] > depth[a]) b = idom[b];
+    return a == b;
+  };
+  std::unordered_map<uint32_t, Block> block_of;  // instruction -> block (phis too)
+  for (Block b : order_) {
+    for (uint32_t i : blocks_[b].phis) block_of[i] = b;
+    for (uint32_t i : blocks_[b].insts) block_of[i] = b;
+  }
+  const auto name_of = [&](const Inst& in) -> const std::string& { return functions_[values_[in.ops[0]].bits].name; };
+  // The annotateHandle of each live createHandleFromHeap (the one right after it in its block).
+  struct Pair {
+    uint32_t create, annotate;
+    Block block;
+  };
+  std::map<std::vector<uint64_t>, std::vector<Pair>> groups;
+  for (Block b : order_) {
+    const std::vector<uint32_t>& list = blocks_[b].insts;
+    for (size_t k = 0; k + 1 < list.size(); ++k) {
+      const Inst& c = insts_[list[k]];
+      const Inst& a = insts_[list[k + 1]];
+      if (c.op != Op::Call || a.op != Op::Call || c.result == kNone || a.result == kNone || resolve(c.result) != c.result ||
+          resolve(a.result) != a.result || c.ops.size() < 5 || a.ops.size() < 4 || name_of(c) != "dx.op.createHandleFromHeap" ||
+          name_of(a) != "dx.op.annotateHandle" || resolve(a.ops[2]) != c.result) {
+        continue;
+      }
+      const Value props = resolve(a.ops[3]);
+      if (values_[props].kind != ValueKind::Aggregate) continue;
+      std::vector<uint64_t> key{resolve(c.ops[2]), resolve(c.ops[3]), resolve(c.ops[4])};
+      for (Value e : aggregate_elements(props)) {
+        uint64_t x = 0;
+        if (!constant_int(e, x)) {
+          key.clear();
+          break;
+        }
+        key.push_back(x);
+      }
+      if (key.size() < 4 || (key[3] & 0xff) == static_cast<uint64_t>(ResourceKind::RawBuffer)) continue;
+      groups[key].push_back({list[k], list[k + 1], b});
+    }
+  }
+  // An index used as more than one kind (a Texture2D and a Texture2DArray of one descriptor,
+  // 554534b4): left where it is (both hoisted, the back end merged their loads; the game's
+  // code loads each on its own path).
+  std::unordered_map<uint64_t, uint32_t> kinds;
+  for (const auto& [key, pairs] : groups) ++kinds[key[0]];
+  for (auto& [key, pairs] : groups) {
+    if (pairs.size() < 2 || kinds[key[0]] > 1) continue;
+    Block at = pairs[0].block;
+    for (const Pair& p : pairs) at = ncd(at, p.block);
+    bool covered = false;  // a copy in the common dominator dominates the rest (cse merges them)
+    for (const Pair& p : pairs) covered |= p.block == at;
+    if (covered) continue;
+    // Right after the index's definition where it dominates the common dominator, else at the
+    // common dominator's start.
+    const Value index = static_cast<Value>(key[0]);
+    Block to = at;
+    size_t pos = 0;
+    if (values_[index].kind == ValueKind::Inst) {
+      const uint32_t di = static_cast<uint32_t>(values_[index].bits);
+      if (const auto it = block_of.find(di); it != block_of.end() && dominates(it->second, at)) {
+        to = it->second;
+        const std::vector<uint32_t>& list = blocks_[to].insts;
+        const auto f = std::find(list.begin(), list.end(), di);
+        pos = f == list.end() ? 0 : static_cast<size_t>(f - list.begin()) + 1;  // a phi: the block's start
+      }
+    }
+    const Pair p = pairs[0];
+    std::vector<uint32_t>& from = blocks_[p.block].insts;
+    from.erase(std::remove_if(from.begin(), from.end(), [&](uint32_t i) { return i == p.create || i == p.annotate; }), from.end());
+    std::vector<uint32_t>& list = blocks_[to].insts;
+    pos = std::min(pos, list.empty() ? size_t{0} : list.size() - 1);  // before the terminator
+    list.insert(list.begin() + static_cast<std::ptrdiff_t>(pos), {p.create, p.annotate});
+  }
 }
 
 // Common subexpressions (what DXC's GVN does): an instruction with no effect that computes
@@ -3089,7 +3329,10 @@ void Module::optimize() {
   // Folding; then common subexpressions and what branches say (which leaves constants for
   // folding again); then branches on constants become jumps and the CFG is simplified.
   for (int pass = 0; pass < 3; ++pass) {
-  if (pass == 1) cse();
+  if (pass == 1) {
+    if (dxc_layout_) hoist_heap_handles();
+    cse();
+  }
   if (pass == 2) {
     fold_constant_branches();
     simplify_cfg();

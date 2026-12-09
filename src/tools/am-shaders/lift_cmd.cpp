@@ -2,6 +2,8 @@
 // through the console compiler (xbox-roundtrip, scripts\roundtrip.py; docs/notes/decompile.md).
 
 #include <windows.h>
+// (after windows.h)
+#include <psapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -72,7 +74,7 @@ const std::map<std::string, std::string> learned_moves = [] {
   if (GetEnvironmentVariableA("AMERICAS_LIFT_MOVES", buf, sizeof buf) > 0 && buf[0] == '0') return out;
   std::ifstream f(AM_LIFT_MOVES_FILE);
   for (std::string line; std::getline(f, line);) {
-    while (!line.empty() && (line.back() == '' || line.back() == ' ')) line.pop_back();
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
     const size_t tab = line.find('	');
     if (line.empty() || line[0] == '#' || tab == std::string::npos) continue;
     out[line.substr(0, tab)] = line.substr(tab + 1);
@@ -425,14 +427,47 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
   // Where a run starts in the log (scripts\shaders-dashboard.py counts the program lines after it).
   std::fprintf(stderr, "lift start %s: %zu containers on %u threads, into %s%s\n", wanted.c_str(), files.size(), n,
                narrow(out_dir.wstring()).c_str(), install_dir.empty() ? "" : ", installed");
+  // A memory gate: a worker starts its next program only while the free physical memory the
+  // system reports covers the largest footprint one lift has had so far (the process's private
+  // bytes over the lifts running when measured), whatever else runs on the machine. One lift
+  // always runs, so the job never stalls.
+  std::atomic<unsigned> running{0};
+  std::mutex gate;
+  std::atomic<uint64_t> per_lift{0};
+  const auto measure = [&] {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    const unsigned r = running.load();
+    if (r == 0 || !K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) return;
+    const uint64_t each = pmc.PrivateUsage / r;
+    for (uint64_t was = per_lift.load(); each > was && !per_lift.compare_exchange_weak(was, each);) {
+    }
+  };
+  const auto may_start = [&] {
+    measure();
+    if (running.load() == 0) return true;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    return !GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys > per_lift.load();
+  };
   for (unsigned w = 0; w < n; ++w) {
     workers.emplace_back([&] {
       for (size_t i; (i = next++) < files.size();) {
+        for (;;) {
+          const std::lock_guard<std::mutex> g(gate);
+          if (may_start()) {
+            ++running;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         std::vector<Result> mine;
         std::string stem = narrow(files[i].stem().wstring());
         for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         const auto it = listed.find(stem);
         lift_file(files[i], out_dir, only, it == listed.end() ? std::vector<int>{} : it->second, mine);
+        measure();
+        --running;
         const std::lock_guard<std::mutex> g(lock);
         results.insert(results.end(), mine.begin(), mine.end());
       }

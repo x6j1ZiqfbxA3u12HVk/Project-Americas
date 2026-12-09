@@ -419,7 +419,7 @@ std::vector<uint8_t> write_bitcode(const Module& m) {
             code = kFnStore;
             break;
           case Op::Gep:
-            ops.push_back(1);  // inbounds
+            ops.push_back(in.aux ? 0 : 1);  // inbounds unless aux
             ops.push_back(in.type);
             for (uint32_t o : in.ops) push_typed(o);
             code = kFnGep;

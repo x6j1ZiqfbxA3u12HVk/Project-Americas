@@ -219,6 +219,64 @@ under fast math: `ddx_fine(a) * b` became `a[1,1,3,3] * b` and `- a[0,0,2,2] * b
 chains, so no `v_sub_f32` of the two reads exists. Lifting them needs the products found and
 regrouped; not done.
 
+## Batch 4: heap handles at their declaration, local arrays (2026-12-08)
+
+**Heap handles** (`dxil::Module::hoist_heap_handles`, console form only). DXC writes one
+createHandleFromHeap + annotateHandle where `T t = ResourceDescriptorHeap[i]` is declared, right
+after the index (lab h1); the lifter made a handle at each use and shared it only where the first
+dominates, so on uses in sibling branches the console back end loaded the descriptor once per path
+(810 programs with more register-indexed descriptor loads than the game's). One copy of each pair
+goes after its index's definition and cse() merges the rest. ByteAddressBuffers are left alone
+(their annotateHandle is made at each access), and so is an index used with two resource kinds. On
+the 810: descriptor-load counts equal to the game's in 425 (0 before), 407 closer / 160 further by
+hunks, no identical program lost (guard 1,280/1,280; VS 780/780, CS 283/283).
+
+**Local arrays** (`dxil::Module::index_arrays`, console form only). The class `v_cmp_eq_u32
+vcc_lo, 1 | 3` (509 first differences): the game compares a dynamic index with 1, 2, 3 where ours
+compared 3, 2, 1 (005ffbaf: a 2×2 dither, the pixel position picking one of four thresholds). The
+lab (scratchpad d1/d2 guesses on 005ffbaf): `float d[4] = {v.x, v.y, v.z, v.w}; d[i]` is
+identical to the game's code; DXC writes it as `alloca [4 x float]`, a store per element and a
+non-inbounds gep at i, which the back end turns into compare 1 / select, compare 2 / select, ...
+The element type decides the order: the same words in a `uint d[4]` read with asfloat give our
+3, 2, 1. So a select chain `select(i == k, x_k, select(i == k-1, ...))` on 1 .. k (k >= 2, each
+inner select used once, one i32 index) becomes that array: of floats when every use of the result
+is a bitcast to float (those bitcasts then read the float load, and retype_floats makes the
+buffer load an f32 one), else of the result's type. gep has an `inbounds` argument now (bitcode:
+aux 1 = not inbounds). The class on its own: **347 identical gained, 0 lost**, 162 still
+different (first difference earlier in 7, same in 155).
+
+**A memory fault found on the way.** The first index_arrays sized its element list by the compared
+constant before walking the chain: a compare with a large constant (`i == 0x7fffffff`) allocated
+gigabytes, and a lift on a list reached 28.5 GB in seconds (likely the 17:23 machine reset, with a
+prebuild beside it). A chain on 1 .. k is k selects in the block, so a k larger than the block's
+position is no chain. The lift (`am-shaders lift`, lift_cmd.cpp) is gated by memory since: a worker
+starts its next program only while the free physical memory the system reports covers the largest
+footprint one lift has had so far (the process's private bytes over its running lifts); one lift
+always runs. (The round trip was already gated so, memgate.py.)
+
+**The batch's full run** (2026-12-09; `am-shaders lift ps` from build\lift-child, 12,056 lifted,
+`roundtrip.py --stage ps`; kept as `roundtrip-b1.tsv` / `hunks-b1.tsv`): **1,629 identical**
+(1,280 before: 349 gained, none lost), 10,426 different, 1 compile failed (the same one as
+before, f7e37f5a: "Do not know how to load resource descriptor from arg"). Against hunks-b0:
+4,136 programs closer, 1,670 further, 4,969 the same; distance 12,020,548 -> 11,711,877. Guards:
+VS 780/780, CS 283/283. First differences left (classes.py): the FLAT_SCR setreg prologue
+1,995 + 918 + 672 + 175 (register pressure, below), `s_waitcnt | s_mov_b64` 376, `s_mov_b32 s, 0
+| s_mov_b32 s, s` 301, v_interp order 294 + 273, `s_load_dwordx4 | s_mov_b32` 251.
+
+**The FLAT_SCR prologue** (`s_setreg_imm32_b32` against `s_mov_b64` at the start, ~3,700
+programs) is not tied to any instruction or header field we found: it appears in wave64 programs
+of 32 to 127 VGPRs about half the time on either side, so it follows the back end's register
+pressure (scratch set up for possible spills). Left as a symptom: the programs' other differences
+come first.
+
+**The 3,877 "compile failed" of 17:27.** The round trip started right after the reset: 3,876 of
+the 3,950 programs it compiled failed with nothing on stderr within 3 minutes; the same programs
+compile again later (00017773: different from dword 37, as before). The cause is not proven:
+xbox-roundtrip creates the GDK's PC-side D3D12.x device (d3d12_xs.dll; it compiles on the CPU and
+submits no GPU work) through D3D12CreateDevice, most likely not ready yet after the reset, or the
+processes were cut. Failures are not cached, so the next run compiles them again. Not used as a
+baseline.
+
 ## The round trip
 
 `roundtrip.py --stage ps` compiles `<name>.partner.dxil` + `<name>.dxil` through one graphics
