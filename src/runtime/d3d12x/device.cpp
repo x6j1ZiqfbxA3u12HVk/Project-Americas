@@ -17,6 +17,7 @@
 #include "runtime/d3d12x/root_signature.h"
 #include "core/text.h"
 #include "runtime/d3d12x/formats.h"
+#include "runtime/descriptor_marks.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/shader_service.h"
@@ -27,9 +28,15 @@ namespace {
 // The game asks for this interface (read from its call of D3D12XboxCreateDevice).
 constexpr GUID kDeviceIid = {0x5405c344, 0xd457, 0x444e, {0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39}};
 
+// Laid out as the title's inlined d3d12_x.h code reads it (docs/notes/descriptor-writes.md): its
+// CreateConstantBufferView and CopyDescriptorsSimple test byte +0x18 and call the device when it
+// is non-zero, else write the descriptors themselves (the reference's device.rs `out_of_line`).
+// Through the device, every slot they write is ours to mark and is written whole.
 struct Device : Object {
-  uint32_t params[20] = {};  // the creation parameters, as passed
-  Object* dxgi = nullptr;    // the DXGI view, made on first request
+  uint8_t unread[0x10] = {};  // +0x08: the console device's fields the title's inlined code does not read
+  uint8_t out_of_line = 1;    // +0x18
+  uint32_t params[20] = {};   // the creation parameters, as passed
+  Object* dxgi = nullptr;     // the DXGI view, made on first request
 };
 
 // Slot 0: D3D12 interfaces answer with the device itself; DXGI's with the device's DXGI view.
@@ -187,6 +194,7 @@ HRESULT WINAPI create_placed_resource_x(Device* self, uint64_t address, const D3
 // Slot 70: the console's view creation from a description: (resource description, view
 // description followed by the resource's GPU address at +40, destination descriptor).
 void WINAPI create_view_x(Device*, const D3D12_RESOURCE_DESC* resource, const uint8_t* view, uint64_t dest) {
+  const DescriptorsWritten written{dest, 32};  // (a shader-visible heap's slots marked: descriptor_marks.h)
   if (!view || !dest) return;
   D3D12_SHADER_RESOURCE_VIEW_DESC v{};
   std::memcpy(&v, view, sizeof v);
@@ -199,6 +207,7 @@ void WINAPI create_view_x(Device*, const D3D12_RESOURCE_DESC* resource, const ui
 // by the resource's GPU address at +40, destination descriptor). Buffers get a V# over the
 // address range (raw views in dwords); a texture gets the T# of a view over its memory.
 void WINAPI create_uav_x(Device*, const D3D12_RESOURCE_DESC* resource, const uint8_t* view, uint64_t dest) {
+  const DescriptorsWritten written{dest, 32};
   if (!view || !dest) return;
   D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
   std::memcpy(&u, view, sizeof u);
@@ -386,6 +395,7 @@ uint32_t descriptor_size(uint32_t type) {
 HRESULT WINAPI create_device(void* adapter, const uint32_t* params, const GUID* riid, void** out) {
   if (!out) return E_POINTER;
   *out = nullptr;
+  static_assert(offsetof(Device, out_of_line) == 0x18);
   auto* d = make_object<Device>(device_kind());
   if (params) std::memcpy(d->params, params, sizeof d->params);
   logf("D3D12XboxCreateDevice(adapter %p, iid %s)", adapter, riid ? guid_text(*riid).c_str() : "null");

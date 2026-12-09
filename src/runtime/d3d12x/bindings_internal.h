@@ -317,26 +317,36 @@ struct Bindings {
   ImageList images;
   std::vector<shader::SamplerBinding> sampler_bindings;
   std::vector<Texture> textures;
-  // `textures` by title address (several may start at one) and by view slot, as indices, and the
-  // largest one's size (how far before an address a texture over it can start). Kept by
-  // push_texture and erase_texture: an erase moves the last texture into the gap, so no erase
-  // shifts the rest and each index mends one entry. add_texture's checks (the textures a new one
-  // overlaps, the next one's start, a T# named again), check_live and apply_title_writes walked
-  // every texture for each texture made or range written: run 53, 0.83 ms a texture made among
-  // 50,000, under this lock, which the title's threads making views wait for.
+  // `textures` by title address (several may start at one), by view slot, and by 64 KiB block of
+  // title memory (each block's textures: those with a byte in it, with their range, so a lookup
+  // reads no Texture), as indices. Kept by push_texture and erase_texture: an erase moves the last
+  // texture into the gap, so no erase shifts the rest and each index mends one texture's entries.
+  // add_texture's checks (the textures a new one overlaps, the next one's start, a T# named again),
+  // check_live and apply_title_writes walked every texture for each texture made or range written:
+  // run 53, 0.83 ms a texture made among 50,000, under this lock, which the title's threads making
+  // views wait for. Then a walk by address from the largest texture's size before the range (a
+  // size that only grew): run 82, 20-42 ms a submission applying the title's writes.
   std::multimap<uint64_t, uint32_t> by_address;
   std::unordered_map<uint32_t, uint32_t> by_view;
-  uint64_t largest_texture = 0;
+  struct BlockEntry {
+    uint64_t address, end;
+    uint32_t index;
+  };
+  static constexpr uint32_t kBlockShift = 16;
+  std::map<uint64_t, std::vector<BlockEntry>> by_block;
   void push_texture(Texture&& t);
   void erase_texture(size_t k);  // the last texture moves to k
   void clear_textures();
-  // f(index) for every texture over [lo, hi); f neither adds nor erases textures.
+  // f(index) for every texture over [lo, hi), once each (from the block where it and the range
+  // first meet); f neither adds nor erases textures.
   template <class F>
   void each_texture_over(uint64_t lo, uint64_t hi, F&& f) {
     if (lo >= hi) return;
-    for (auto it = by_address.lower_bound(lo > largest_texture ? lo - largest_texture : 0); it != by_address.end() && it->first < hi; ++it) {
-      const Texture& t = textures[it->second];
-      if (lo < t.address + t.size) f(static_cast<size_t>(it->second));
+    const uint64_t last = (hi - 1) >> kBlockShift;
+    for (auto it = by_block.lower_bound(lo >> kBlockShift); it != by_block.end() && it->first <= last; ++it) {
+      for (const BlockEntry& e : it->second) {
+        if (e.address < hi && lo < e.end && (std::max(lo, e.address) >> kBlockShift) == it->first) f(static_cast<size_t>(e.index));
+      }
     }
   }
   // The start of the first texture after `address` (UINT64_MAX: none).

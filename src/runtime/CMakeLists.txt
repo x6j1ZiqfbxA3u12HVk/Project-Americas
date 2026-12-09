@@ -1,6 +1,7 @@
 add_library(am_runtime STATIC
   console.cpp
   constant_ring.cpp
+  descriptor_marks.cpp
   cpu_compat.cpp
   host_patch.cpp
   image.cpp

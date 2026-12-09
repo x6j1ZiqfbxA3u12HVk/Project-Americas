@@ -67,11 +67,21 @@ void Bindings::note_made(uint64_t address) {
   gone_at.erase(it);
 }
 
+namespace {
+
+// The 64 KiB blocks [first, last] a texture's memory touches (one for a texture of no bytes).
+std::pair<uint64_t, uint64_t> blocks_of(const Texture& t, uint32_t shift) {
+  return {t.address >> shift, (t.address + std::max<uint64_t>(t.size, 1) - 1) >> shift};
+}
+
+}  // namespace
+
 void Bindings::push_texture(Texture&& t) {
   const uint32_t k = static_cast<uint32_t>(textures.size());
   by_address.emplace(t.address, k);
   by_view[t.view] = k;
-  largest_texture = std::max(largest_texture, t.size);
+  const auto [first, last] = blocks_of(t, kBlockShift);
+  for (uint64_t b = first; b <= last; ++b) by_block[b].push_back({t.address, t.address + t.size, k});
   textures.push_back(std::move(t));
 }
 
@@ -85,17 +95,42 @@ void Bindings::erase_texture(size_t k) {
       }
     }
     if (const auto v = by_view.find(t.view); v != by_view.end() && v->second == at) by_view.erase(v);
+    const auto [first, last] = blocks_of(t, kBlockShift);
+    for (uint64_t b = first; b <= last; ++b) {
+      const auto it = by_block.find(b);
+      if (it == by_block.end()) continue;
+      std::vector<BlockEntry>& entries = it->second;
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].index != at) continue;
+        entries[i] = entries.back();
+        entries.pop_back();
+        break;
+      }
+      if (entries.empty()) by_block.erase(it);
+    }
   };
   unindex(k);
   const size_t last = textures.size() - 1;
   if (k != last) {
-    for (auto [it, end] = by_address.equal_range(textures[last].address); it != end; ++it) {
+    const Texture& moved = textures[last];
+    for (auto [it, end] = by_address.equal_range(moved.address); it != end; ++it) {
       if (it->second == last) {
         it->second = static_cast<uint32_t>(k);
         break;
       }
     }
-    if (const auto v = by_view.find(textures[last].view); v != by_view.end() && v->second == last) v->second = static_cast<uint32_t>(k);
+    if (const auto v = by_view.find(moved.view); v != by_view.end() && v->second == last) v->second = static_cast<uint32_t>(k);
+    const auto [first, last_block] = blocks_of(moved, kBlockShift);
+    for (uint64_t b = first; b <= last_block; ++b) {
+      const auto it = by_block.find(b);
+      if (it == by_block.end()) continue;
+      for (BlockEntry& e : it->second) {
+        if (e.index == last) {
+          e.index = static_cast<uint32_t>(k);
+          break;
+        }
+      }
+    }
     textures[k] = std::move(textures[last]);
   }
   textures.pop_back();
@@ -105,7 +140,7 @@ void Bindings::clear_textures() {
   textures.clear();
   by_address.clear();
   by_view.clear();
-  largest_texture = 0;
+  by_block.clear();
 }
 
 void Bindings::erase_image_of(const Texture& t) {
@@ -1194,6 +1229,65 @@ std::string levels_line(const std::vector<Texture>& textures) {
   return "levels on demand: " + std::to_string(on_demand) + " textures made from a held level (" + format_bytes(saved) + " not made)";
 }
 
+// What the textures' video memory is (2026-12-09: 9.4 GiB of textures in run 81, more than a Series S
+// gives the whole game): their host bytes by format (the largest five), and how much of the title
+// memory they copy more than one texture describes, with those textures' host bytes (the same
+// memory made again as another texture: other T#s of it, or the title's later use of it).
+std::string texture_memory_line(const std::vector<Texture>& textures) {
+  std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> by_format;
+  std::vector<const Texture*> order;
+  order.reserve(textures.size());
+  uint64_t host = 0;
+  for (const Texture& t : textures) {
+    host += t.host_bytes;
+    auto& f = by_format[static_cast<uint32_t>(t.desc.Format)];
+    f.first += t.host_bytes;
+    ++f.second;
+    if (t.size) order.push_back(&t);
+  }
+  std::sort(order.begin(), order.end(), [](const Texture* a, const Texture* b) { return a->address < b->address; });
+  uint64_t covered = 0, described = 0, shared_host = 0, reach = 0;
+  size_t shared = 0;
+  // Those over another's memory, by how they lie against the texture reaching furthest before
+  // them: its very range in its format, its range in another format, inside it, partly over it.
+  enum { kSameFormat, kOtherFormat, kInside, kPartly, kHow };
+  static constexpr const char* kHowNames[kHow] = {"the same range and format", "the same range in another format", "inside a larger one",
+                                                  "partly over one"};
+  uint64_t how_host[kHow] = {}, how_count[kHow] = {};
+  const Texture* owner = nullptr;
+  for (const Texture* t : order) {
+    const uint64_t end = t->address + t->size;
+    described += t->size;
+    if (t->address < reach && owner) {
+      ++shared;
+      shared_host += t->host_bytes;
+      const int how = t->address == owner->address && t->size == owner->size ? (t->desc.Format == owner->desc.Format ? kSameFormat : kOtherFormat)
+                      : end <= reach                                          ? kInside
+                                                                              : kPartly;
+      how_host[how] += t->host_bytes;
+      ++how_count[how];
+    }
+    if (end > reach) {
+      covered += end - std::max(t->address, reach);
+      reach = end;
+      owner = t;
+    }
+  }
+  std::vector<std::pair<uint32_t, std::pair<uint64_t, uint32_t>>> top(by_format.begin(), by_format.end());
+  std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+  std::string text = "texture memory: " + format_bytes(host) + " on the card for " + format_bytes(covered) + " of title memory (" +
+                     format_bytes(described - covered) + " of it described again by " + std::to_string(shared) + " textures, " +
+                     format_bytes(shared_host) + " on the card:";
+  for (int k = 0; k < kHow; ++k) {
+    text += std::string(k ? "," : "") + " " + kHowNames[k] + " " + std::to_string(how_count[k]) + " (" + format_bytes(how_host[k]) + ")";
+  }
+  text += "); by format:";
+  for (size_t k = 0; k < top.size() && k < 5; ++k) {
+    text += " " + std::to_string(top[k].first) + " " + format_bytes(top[k].second.first) + " (" + std::to_string(top[k].second.second) + ")";
+  }
+  return text;
+}
+
 }  // namespace
 
 std::string host_memory_counts() {
@@ -1212,7 +1306,7 @@ std::string host_memory_counts() {
            ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +
            std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +
            ", watched writes tried again " + std::to_string(mem::retried_watched_writes()) + "; ";
-    text += levels_line(bindings().textures) + "; ";
+    text += levels_line(bindings().textures) + "; " + texture_memory_line(bindings().textures) + "; ";
     if (!lifted_mode()) text += bindings().feedback_line() + "; ";
   }
   text += ledger_line() + "; " + host_target_cover();

@@ -33,7 +33,10 @@ agent's preference.
    (`tools\gdkx-docs`, `grep -rli "<feature>"`; e.g. mesh shaders are in
    `features\graphics\newfeatures\ms\`), then how the furthest reference does it** (`ref\`,
    git-ignored; section 3 says where). The SDK says what the console does; the reference shows
-   one working way to do it on PC; neither is always right, so judge both. Write in the notes
+   one working way to do it on PC; neither is always right, so judge both. When neither answers,
+   search for it; only then work it out ourselves (CLAUDE.md, principle 4). Read the whole feature
+   in each (every file of the reference, every site in the title's code, found by scanning the
+   image) and write the design down before writing code (user, 2026-12-09). Write in the notes
    what each says and whether we match. A smart method: implement it ourselves, our own code.
    Never copy code or text; never run the reference's executables (the SDK's tools: see below).
    **Name them** (which reference
@@ -55,7 +58,8 @@ agent's preference.
    `scripts\analyze-run.py` and offline data first; never start a run to check one small thing.
    Stop it as soon as it has answered (the log is kept automatically). One game at a time. Never
    leave a game running at the end of a session.
-   Heavy jobs (long runs, prebuilds, bulk shader compiles) only when the user is away or agrees.
+   Ask the user before every game run (2026-12-09). Heavy jobs (long runs, prebuilds, bulk shader
+   compiles) only when the user is away or agrees.
    The shader service stays off during measured runs (a run starts it in demand mode itself).
 7. **Do not break the shader cache.** `C:\Project Americas\cache\shaders\dxil\rt6` holds ~20,000
    compiled programs (days of compiling). Never move or delete it wholesale, never bump

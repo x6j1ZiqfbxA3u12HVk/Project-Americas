@@ -121,6 +121,19 @@ TEST_CASE(d3d12x_descriptor_sizes_and_heap_over_title_memory) {
   CHECK(magic == 0x56444D41);
   slot<void(WINAPI*)(void*, UINT, uint64_t, uint64_t, UINT)>(device, 24)(device, 1, start + 5 * 32, start + 32, 0);
   CHECK(std::memcmp(memory.data() + 5 * 32, memory.data() + 32, 32) == 0);
+
+  // The title's inlined CreateConstantBufferView and CopyDescriptorsSimple test the device's byte
+  // +0x18 and call slots 17 and 24 when it is set (docs/notes/descriptor-writes.md).
+  CHECK(static_cast<const uint8_t*>(device)[0x18] != 0);
+  // A CBV writes its whole slot: the V# over its range, and zeros where an earlier view's words
+  // were (the native maker would read them as that view).
+  std::memset(memory.data() + 7 * 32, 0xEE, 32);
+  const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{0x123456700, 512};
+  slot<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, uint64_t)>(device, 17)(device, &cbv, start + 7 * 32);
+  uint32_t v[8] = {};
+  std::memcpy(v, memory.data() + 7 * 32, 32);
+  CHECK(v[0] == 0x23456700 && (v[1] & 0xFFFF) == 0x1 && v[2] == 512);
+  CHECK(!(v[4] | v[5] | v[6] | v[7]));
 }
 
 TEST_CASE(d3d12x_resource_allocation_info) {

@@ -3,6 +3,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <iterator>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -24,6 +25,7 @@
 
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/descriptor_marks.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/log.h"
@@ -36,6 +38,8 @@ namespace am::rt::d3d12x {
 namespace binding {
 uint64_t checksum_of(uint64_t address, uint64_t size);  // texture_watch.cpp: the bytes the GPU sees (0: unreadable)
 }
+uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING (0: off)
+void cpu_timing_stop(size_t part, uint64_t started);
 
 namespace {
 
@@ -128,14 +132,23 @@ struct HostHeap {
   uint32_t size = 32;            // bytes per title descriptor
   ComPtr<ID3D12DescriptorHeap> heap;
   uint32_t generation = 0;  // the device it was made on (present::gpu_generation)
+  uint64_t serial = 0;      // never reused (a heap's address is): a scan's heap still the one it compared
   bool failed = false;
+  // Its slots the title's stores mark as written (descriptor_marks.h): scans take the marks and
+  // compare it once a second; a heap not marked is compared at each scan.
+  bool marked = false;
+  // Compared whole at the next scan: its shadow new (made or made again after a reattach), slots
+  // written before it marked and taken meanwhile.
+  bool compare_all = true;
   UINT step = 0;
   std::unique_ptr<Slot[]> slots;
   // The title's words each slot was made from, slot after slot as in the title's heap (`size`
   // bytes each; zeros for a slot not made), so a scan compares whole pages of the two at once.
-  std::unique_ptr<uint32_t[]> shadow;
+  // Shared: a scan compares on its own references with the native lock let go (a reattach makes
+  // new ones meanwhile).
+  std::shared_ptr<uint32_t[]> shadow;
   // A scan's slots found changed, each chunk in its own part (host_count entries).
-  std::unique_ptr<uint32_t[]> found;
+  std::shared_ptr<uint32_t[]> found;
   uint32_t* words(uint32_t i) const { return shadow.get() + size_t{i} * (size / 4); }
   D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const {
     D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
@@ -171,7 +184,11 @@ constexpr const char* kCountNames[kCounts] = {
     "null kept (the slot held that null view already: not written again)"};
 
 struct Native {
-  std::mutex lock;
+  // Shared by the binds that find every slot their tables read made (native_make_tables) and by a
+  // scan's compare; alone where slots, heaps or shadows are made or let go.
+  std::shared_mutex lock;
+  std::mutex scan_lock;  // one scan at a time (a heap's `found` is the scan's between its compare and its making)
+  uint64_t next_heap_serial = 1;
   // The buffer views the title made (native_note_buffer), under their own lock: the title's
   // threads make views while a scan holds `lock` (run 25: they waited on it up to half their time
   // while the title loaded). Read by copy (buffer_at).
@@ -227,9 +244,10 @@ struct Native {
     ID3D12Resource* dst = nullptr;
     uint64_t dst_offset = 0;
     uint64_t hash = 0;     // the title's bytes when last copied (checksum_of)
-    bool copied = false;   // copied at least once
-    bool used = true;      // bound since the last copy check
-    uint64_t last_use = 0; // GetTickCount64
+    // Set by binds under the lock shared too (native_make_tables), hence atomic.
+    std::atomic<bool> copied{false};    // copied at least once
+    std::atomic<bool> used{true};       // bound since the last copy check
+    std::atomic<uint64_t> last_use{0};  // GetTickCount64
     uint32_t generation = 0;
     uint64_t serial = 0;  // never reused (an index is): for the lists' refreshed sets (fresh)
     // Held by the allocators of the lists that used it (native_make_tables' `keep`), so its place
@@ -247,7 +265,7 @@ struct Native {
   // the memory held before, and the GPU faulted (runs 29-32, 2026-12-08).
   std::mutex fresh_lock;  // taken inside `lock` where both are
   std::unordered_map<const ID3D12GraphicsCommandList*, std::unordered_set<uint64_t>> fresh;
-  uint64_t shadow_list_copies = 0;
+  std::atomic<uint64_t> shadow_list_copies{0};
   std::vector<std::unique_ptr<Shadow>> shadows;  // by index (Slot::shadow - 1); null: free index
   std::vector<uint32_t> free_shadows;
   std::unordered_map<BufferKey, uint32_t, BufferKeyHash> shadow_index;
@@ -276,7 +294,8 @@ struct Native {
   };
   std::vector<ShadowGone> shadows_gone;
   uint32_t shadow_generation = 0;
-  uint64_t shadow_bytes = 0, shadow_copies = 0, shadow_copied_bytes = 0, shadows_freed = 0;
+  uint64_t shadow_bytes = 0, shadow_copies = 0, shadows_freed = 0;
+  std::atomic<uint64_t> shadow_copied_bytes{0};
   std::atomic<uint64_t> counts[kCounts] = {};
   std::atomic<int> told[kCounts] = {};
   // Translated slots given back, taken under `lock` at the next call (their release runs under
@@ -291,6 +310,12 @@ struct Native {
   // scans and tables alike (microseconds); of it asks that found or made views and asks that made
   // none, and how many of each.
   std::atomic<uint64_t> image_us{0}, image_found_us{0}, image_none_us{0}, image_found{0}, image_none{0};
+  // Binds (native_make_tables) that only looked (every slot made as read, the lock shared) and
+  // those that made slots or counted something (the lock alone).
+  std::atomic<uint64_t> binds_looked{0}, binds_made{0};
+  // The marked heap's slots the scans took from the marks, and those the checks (a compare once a
+  // second) found written without a mark.
+  std::atomic<uint64_t> scan_marked{0}, scan_unmarked{0}, scan_checks{0};
 };
 
 Native& native() {
@@ -485,8 +510,9 @@ bool ready(HostHeap& h) {
   h.step = d->GetDescriptorHandleIncrementSize(hd.Type);
   drop_sources(h);  // (a reattach: the old heap's copies are gone)
   h.slots.reset(new Slot[h.host_count]());
-  h.shadow.reset(new uint32_t[size_t{h.host_count} * (h.size / 4)]());
-  h.found.reset(new uint32_t[h.host_count]);
+  h.shadow = std::make_shared<uint32_t[]>(size_t{h.host_count} * (h.size / 4));
+  h.found = std::make_shared<uint32_t[]>(h.host_count);
+  h.compare_all = true;
   const bool null = fill_null(d, h);
   if (null) {
     const uint32_t kind = (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : D3D12_DESCRIPTOR_RANGE_TYPE_SRV) + 1;
@@ -630,6 +656,7 @@ void shadow_free(Native& n, uint32_t index, uint64_t fence) {
     s.made = 0;
     s.shadow = 0;
     std::memset(heap->words(slot), 0, heap->size);  // (not made: zeros, so a scan or bind makes it again)
+    if (heap->marked) descriptors_written(heap->address + uint64_t{slot} * heap->size, heap->size);
   }
   if (sh->cls >= 0 || sh->own) n.shadows_gone.push_back({fence, sh->cls, sh->place, std::move(sh->own), sh->users});
   n.shadow_index.erase(sh->key);
@@ -944,7 +971,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
   } else if ((w[3] >> 30) == 0 && !(w[4] | w[5] | w[6] | w[7])) {
     // A buffer descriptor (V#) the title wrote itself, not through CreateShaderResourceView (its
     // engine writes console descriptors; an image's T# has type 8 or above in word 3's top
-    // bits): the view its fields describe. RDNA 2: base address 48 bits, stride 14 bits, the
+    // bits), or a CBV's (views.cpp): the view its fields describe. RDNA 2: base address 48 bits, stride 14 bits, the
     // number of records (elements by the stride, bytes without one): a structured view by the
     // stride, a raw view without one (the reference's book.rs reads them the same way).
     BufferView b;
@@ -983,6 +1010,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
       // then, and what released views take back (its source, its aligned copy); its words zeroed,
       // it is found changed by the scan before the submission and made then.
       std::memset(h.words(i), 0, h.size);
+      if (h.marked) descriptors_written(h.address + uint64_t{i} * h.size, h.size);
       set_source(s, old_source);
       s.shadow = old_shadow;
       if (n.defer == 2) n.pending.push_back({&h, h.address, i, type, key});
@@ -1041,6 +1069,7 @@ void take_released(Native& n) {
         s.made = 0;
         set_source(s, 0);
         std::memset(heap->words(slot), 0, heap->size);  // (not made: zeros, so a scan makes it again)
+        if (heap->marked) descriptors_written(heap->address + uint64_t{slot} * heap->size, heap->size);
       }
       n.copies.erase(it);
     }
@@ -1083,24 +1112,58 @@ int64_t changed_slots(const uint8_t* title, const uint8_t* shadow, uint32_t size
   return n;
 }
 
-// Makes every slot of `h` whose title slot holds something else than it was made from (zeros for a
-// slot not made); returns how many. The compare runs over all cores, the making after it (under
-// the lock, as the tables'). `compare_us`: the compare's time.
-uint64_t scan_heap(Native& n, HostHeap& h, uint64_t* compare_us) {
+// What a scan compares of a heap, taken under the native lock and compared without it: the title
+// heap's place and the arrays (its own references, kept whatever the heap does meanwhile).
+struct HeapView {
+  HostHeap* heap = nullptr;  // compared again by address and serial before it is used
+  uint64_t address = 0, serial = 0;
+  uint32_t generation = 0, size = 0, total = 0;
+  std::shared_ptr<uint32_t[]> shadow, found;
+  bool marked = false, compare_all = false;
+};
+
+// `slots` (ascending) laid out as compare_heap lays out what it finds: in v.found, each chunk of
+// kScanChunk slots in its part; returns the counts.
+std::vector<int64_t> place_found(const HeapView& v, const std::vector<uint32_t>& slots);
+
+constexpr uint32_t kScanChunk = 16384;  // slots (512 KiB of views)
+
+// The slots of the heap whose title slot holds something else than it was made from (zeros for a
+// slot not made), into v.found: how many in each chunk of kScanChunk slots (-1: unreadable). Over
+// all cores, without the native lock: binds look and make meanwhile (a slot made meanwhile may be
+// found changed and made again, as when the title writes it during a scan). `compare_us`: its time.
+std::vector<int64_t> compare_heap(const HeapView& v, uint64_t* compare_us) {
   const auto t0 = std::chrono::steady_clock::now();
-  const uint32_t total = std::min(h.count, h.host_count);
-  constexpr uint32_t kChunk = 16384;  // slots (512 KiB of views)
-  const uint32_t chunks = (total + kChunk - 1) / kChunk;
+  constexpr uint32_t kChunk = kScanChunk;
+  const uint32_t chunks = (v.total + kChunk - 1) / kChunk;
   std::vector<int64_t> found(chunks, 0);
   std::vector<uint32_t> order(chunks);
   std::iota(order.begin(), order.end(), 0u);
-  const auto* title = reinterpret_cast<const uint8_t*>(h.address);
-  const auto* shadow = reinterpret_cast<const uint8_t*>(h.shadow.get());
+  const auto* title = reinterpret_cast<const uint8_t*>(v.address);
+  const auto* shadow = reinterpret_cast<const uint8_t*>(v.shadow.get());
   std::for_each(std::execution::par, order.begin(), order.end(), [&](uint32_t c) {
-    const uint32_t first = c * kChunk, end = std::min(total, first + kChunk);
-    found[c] = changed_slots(title + uint64_t{first} * h.size, shadow + uint64_t{first} * h.size, h.size, first, end, h.found.get() + first);
+    const uint32_t first = c * kChunk, end = std::min(v.total, first + kChunk);
+    found[c] = changed_slots(title + uint64_t{first} * v.size, shadow + uint64_t{first} * v.size, v.size, first, end, v.found.get() + first);
   });
   *compare_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+  return found;
+}
+
+std::vector<int64_t> place_found(const HeapView& v, const std::vector<uint32_t>& slots) {
+  std::vector<int64_t> counts((v.total + kScanChunk - 1) / kScanChunk, 0);
+  for (const uint32_t i : slots) {
+    if (i >= v.total) continue;
+    const uint32_t c = i / kScanChunk;
+    v.found[uint64_t{c} * kScanChunk + static_cast<uint64_t>(counts[c]++)] = i;
+  }
+  return counts;
+}
+
+// Makes the slots compare_heap found (`indices`, `found` its counts); returns how many. Under the
+// lock alone.
+uint64_t make_found(Native& n, HostHeap& h, const uint32_t* indices, const std::vector<int64_t>& found) {
+  constexpr uint32_t kChunk = kScanChunk;
+  const uint32_t chunks = static_cast<uint32_t>(found.size());
   uint64_t made = 0;
   for (uint32_t c = 0; c < chunks; ++c) {
     if (found[c] < 0) {
@@ -1108,7 +1171,7 @@ uint64_t scan_heap(Native& n, HostHeap& h, uint64_t* compare_us) {
       continue;
     }
     for (int64_t k = 0; k < found[c]; ++k) {
-      const uint32_t i = h.found[c * kChunk + k];
+      const uint32_t i = indices[c * kChunk + k];
       uint32_t w[8] = {};
       read_title(h.address + uint64_t{i} * h.size, w, h.size);
       make_slot(n, h, i, scan_type(n, h, i, w));
@@ -1207,6 +1270,7 @@ D3D12_SAMPLER_DESC sampler_desc_from_x(const uint32_t* x) {
 // read freed descriptors. Under n.lock.
 static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>::iterator it) {
   const HostHeap* gone = it->second.get();
+  if (gone->marked) descriptor_marks_heap_gone(it->first);
   drop_sources(*it->second);
   for (auto& [index, list] : n.copies) std::erase_if(list, [&](const auto& e) { return e.first == gone; });
   for (auto& sh : n.shadows) {
@@ -1230,7 +1294,9 @@ void native_heap_made(uint64_t address, uint32_t count, uint32_t type) {
   h->type = type;
   h->size = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 16 : 32;
   std::lock_guard g(n.lock);
+  h->serial = n.next_heap_serial++;
   if (const auto it = n.heaps.find(address); it != n.heaps.end()) forget_heap(n, it);
+  if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h->marked = descriptor_marks_heap(address, count);
   n.heaps[address] = std::move(h);
 }
 
@@ -1285,10 +1351,106 @@ uint64_t native_view_slot_released(uint32_t index) {
   return g_release_taken;  // the pass that takes it is a later one
 }
 
+// The shadows `stale` (indices) refreshed in `list` before its draw or dispatch: those not refreshed
+// in it since its last write of title memory, copied now, in the list's order (the title's bytes as
+// the GPU has them when it reaches this draw or dispatch). Under the native lock, shared or alone.
+static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D12GraphicsCommandList* list,
+                            std::vector<std::shared_ptr<void>>* keep) {
+  if (stale.empty()) return;
+  const uint32_t generation = present::gpu_generation();
+  std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
+  {
+    std::lock_guard f(n.fresh_lock);
+    std::unordered_set<uint64_t>& fresh = n.fresh[list];
+    const uint64_t now = GetTickCount64();
+    for (const uint32_t k : stale) {
+      Native::Shadow* sh = k < n.shadows.size() ? n.shadows[k].get() : nullptr;
+      if (!sh || !sh->dst || !sh->src || sh->generation != generation) continue;
+      sh->used = true;  // bound (native_record_shadows gives back those not bound for a while)
+      sh->last_use = now;
+      if (!fresh.insert(sh->serial).second) continue;
+      if (keep) keep->push_back(sh->users);  // its place outlives this list
+      auto it = std::find_if(by_dst.begin(), by_dst.end(), [&](const auto& e) { return e.first == sh->dst; });
+      if (it == by_dst.end()) it = by_dst.insert(by_dst.end(), {sh->dst, {}});
+      it->second.push_back(k);
+    }
+  }
+  for (const auto& [dst, list_of] : by_dst) {
+    shadow_barrier(list, dst, true);
+    for (const uint32_t k : list_of) {
+      Native::Shadow& sh = *n.shadows[k];
+      list->CopyBufferRegion(dst, sh.dst_offset, sh.src, sh.src_offset, sh.bytes);
+      sh.copied = true;
+      ++n.shadow_list_copies;
+      n.shadow_copied_bytes += sh.bytes;
+    }
+    shadow_barrier(list, dst, false);
+  }
+}
+
+// A bind's tables, looked at only: true when every slot they read is made as they read it, in a
+// host heap made on this device, with the shadows those slots are made on in `shadows`; false at
+// the first that is not, or at a table unset, outside the heaps, past its host heap or unbounded
+// (the full pass makes and counts those). Under the native lock shared.
+static bool tables_made(const Native& n, const RootSignatureDesc& rs, const uint64_t* args, size_t params, std::vector<uint32_t>& shadows) {
+  const uint32_t generation = present::gpu_generation();
+  for (size_t k = 0; k < params; ++k) {
+    const RootParameter& p = rs.parameters[k];
+    if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || p.ranges.empty()) continue;
+    const uint64_t handle = args[k];
+    if (!handle) return false;
+    const auto it = n.heaps.upper_bound(handle);
+    if (it == n.heaps.begin()) return false;
+    const HostHeap& h = *std::prev(it)->second;
+    if (handle - h.address >= uint64_t{h.count} * h.size || !h.heap || h.generation != generation) return false;
+    const uint32_t first = static_cast<uint32_t>((handle - h.address) / h.size);
+    uint32_t at = 0;
+    for (const RootRange& r : p.ranges) {
+      const uint32_t start = r.table_offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? at : r.table_offset;
+      if (r.count == UINT32_MAX) return false;
+      for (uint32_t j = 0; j < r.count; ++j) {
+        const uint64_t slot = uint64_t{first} + start + j;
+        if (slot >= h.count) break;
+        if (slot >= h.host_count) return false;
+        const Slot& s = h.slots[slot];
+        if (s.made != r.type + 1) return false;
+        if (s.shadow) shadows.push_back(s.shadow - 1);
+      }
+      at = start + r.count;
+    }
+  }
+  return true;
+}
+
 void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args, ID3D12GraphicsCommandList* list,
                         std::vector<std::shared_ptr<void>>* keep) {
   if (!native_heaps_on()) return;
   Native& n = native();
+  const size_t params = std::min(rs.parameters.size(), count_args);
+  // Most binds find every slot their tables read made (the scans before submissions make what the
+  // title wrote): they only look, under the lock shared, the title's recording threads together.
+  // Under the lock alone, each bind waited for the others and for every scan (run 82: the five
+  // recording threads in the world waited there in 35 of 55 samples; 3 frames a second).
+  std::vector<uint32_t> stale;
+  {
+    const uint64_t waited = cpu_timing_start();
+    std::shared_lock r(n.lock);
+    cpu_timing_stop(19, waited);  // AMERICAS_CPU_TIMING: "(native tables: lock wait)"
+    if (tables_made(n, rs, args, params, stale)) {
+      if (list) {
+        refresh_shadows(n, stale, list, keep);
+      } else {
+        const uint64_t now = GetTickCount64();
+        for (const uint32_t k : stale) {
+          if (k < n.shadows.size() && n.shadows[k]) n.shadows[k]->used = true, n.shadows[k]->last_use = now;
+        }
+      }
+      n.binds_looked.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+  stale.clear();
+  n.binds_made.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard g(n.lock);
   take_released(n);
   // Texture slots whose views are not known yet: left for the scan before the submission, which
@@ -1300,7 +1462,6 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
   } undefer{n};
   // The shadows the tables' slots are made on, to refresh in `list` before its draw or dispatch
   // (without a list: marked bound, so native_record_shadows keeps them).
-  std::vector<uint32_t> stale;
   const auto note_shadow = [&](const HostHeap& h, uint32_t slot) {
     const uint32_t s = h.slots[slot].shadow;
     if (!s) return;
@@ -1311,7 +1472,6 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
       n.shadows[s - 1]->last_use = GetTickCount64();
     }
   };
-  const size_t params = std::min(rs.parameters.size(), count_args);
   for (size_t k = 0; k < params; ++k) {
     const RootParameter& p = rs.parameters[k];
     if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || p.ranges.empty()) continue;
@@ -1356,38 +1516,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
       at = start + r.count;
     }
   }
-  if (stale.empty()) return;
-  // Those not refreshed in this list since its last write of title memory: copied now, in the
-  // list's order (the title's bytes as the GPU has them when it reaches this draw or dispatch).
-  const uint32_t generation = present::gpu_generation();
-  std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
-  {
-    std::lock_guard f(n.fresh_lock);
-    std::unordered_set<uint64_t>& fresh = n.fresh[list];
-    const uint64_t now = GetTickCount64();
-    for (const uint32_t k : stale) {
-      Native::Shadow* sh = k < n.shadows.size() ? n.shadows[k].get() : nullptr;
-      if (!sh || !sh->dst || !sh->src || sh->generation != generation) continue;
-      sh->used = true;  // bound (native_record_shadows gives back those not bound for a while)
-      sh->last_use = now;
-      if (!fresh.insert(sh->serial).second) continue;
-      if (keep) keep->push_back(sh->users);  // its place outlives this list
-      auto it = std::find_if(by_dst.begin(), by_dst.end(), [&](const auto& e) { return e.first == sh->dst; });
-      if (it == by_dst.end()) it = by_dst.insert(by_dst.end(), {sh->dst, {}});
-      it->second.push_back(k);
-    }
-  }
-  for (const auto& [dst, list_of] : by_dst) {
-    shadow_barrier(list, dst, true);
-    for (const uint32_t k : list_of) {
-      Native::Shadow& sh = *n.shadows[k];
-      list->CopyBufferRegion(dst, sh.dst_offset, sh.src, sh.src_offset, sh.bytes);
-      sh.copied = true;
-      ++n.shadow_list_copies;
-      n.shadow_copied_bytes += sh.bytes;
-    }
-    shadow_barrier(list, dst, false);
-  }
+  if (list) refresh_shadows(n, stale, list, keep);
 }
 
 void native_list_begun(const ID3D12GraphicsCommandList* list) {
@@ -1716,18 +1845,102 @@ void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& t
 void native_make_written() {
   if (!lifted_mode()) return;
   Native& n = native();
+  std::lock_guard one(n.scan_lock);
   const auto t0 = std::chrono::steady_clock::now();
   uint64_t made = 0, compare_us = 0, wait_us = 0;
-  std::vector<Native::Pending> pending;
   {
+    // Views let go before the compare: their slots (made null, their words zeroed) made again by
+    // this scan, as before the compare was apart.
     std::lock_guard g(n.lock);
     wait_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     take_released(n);
+  }
+  // The compare without the lock, the making with it alone. Held alone for the whole scan (4-6 ms,
+  // ~66 scans a second in the world), the title's recording threads waited on every scan (run 82:
+  // 41% of the time); held shared for the compare, a bind that had to make a slot queued for it
+  // alone, and every later bind queued behind that (run 83).
+  std::vector<HeapView> views;
+  {
+    std::shared_lock r(n.lock);
     const uint32_t generation = present::gpu_generation();
-    n.defer = 2;  // texture slots of T#s not known yet: in `pending` (Native::defer)
     for (auto& [address, heap] : n.heaps) {
       if (!heap->heap || heap->failed || heap->generation != generation) continue;  // made at its first bind
-      made += scan_heap(n, *heap, &compare_us);
+      views.push_back({heap.get(), address, heap->serial, generation, heap->size, std::min(heap->count, heap->host_count), heap->shadow, heap->found,
+                       heap->marked, heap->compare_all});
+    }
+  }
+  // A marked heap: its marked slots, compared whole only when new (compare_all) and once a second
+  // (the check: slots found written that no mark names are counted). The compare first: a slot the
+  // title writes meanwhile is marked by the time the marks are taken.
+  static uint64_t checked_at = 0;  // (under scan_lock)
+  const uint64_t now = GetTickCount64();
+  const bool check = now - checked_at >= 1000;
+  if (check) checked_at = now;
+  std::vector<std::vector<int64_t>> found(views.size());
+  for (size_t k = 0; k < views.size(); ++k) {
+    const HeapView& v = views[k];
+    if (!v.marked) {
+      found[k] = compare_heap(v, &compare_us);
+      continue;
+    }
+    std::vector<uint32_t> compared;
+    if (v.compare_all || check) {
+      const std::vector<int64_t> counts = compare_heap(v, &compare_us);
+      for (size_t c = 0; c < counts.size(); ++c) {
+        for (int64_t j = 0; j < counts[c]; ++j) compared.push_back(v.found[c * kScanChunk + static_cast<size_t>(j)]);
+      }
+    }
+    std::vector<uint32_t> marked;
+    take_marked_slots(v.address, marked);
+    n.scan_marked.fetch_add(marked.size(), std::memory_order_relaxed);
+    if (!compared.empty()) {
+      if (!v.compare_all) {
+        n.scan_checks.fetch_add(1, std::memory_order_relaxed);
+        std::vector<uint32_t> unmarked;
+        std::set_difference(compared.begin(), compared.end(), marked.begin(), marked.end(), std::back_inserter(unmarked));
+        n.scan_unmarked.fetch_add(unmarked.size(), std::memory_order_relaxed);
+        {
+          std::vector<uint64_t> at(unmarked.size());
+          for (size_t j = 0; j < unmarked.size(); ++j) at[j] = v.address + uint64_t{unmarked[j]} * v.size;
+          descriptor_writers_found(at.data(), at.size(), v.size);
+        }
+        uint64_t trapped = UINT64_MAX;
+        for (const uint32_t i : unmarked) {
+          const uint64_t at = v.address + uint64_t{i} * v.size;
+          if ((at >> 12) != trapped) descriptor_writers_trap(at);
+          trapped = at >> 12;
+        }
+        descriptor_writers_report();
+        static std::atomic<int> told{0};
+        for (const uint32_t i : unmarked) {
+          if (told.fetch_add(1, std::memory_order_relaxed) >= 16) break;
+          uint32_t w[8] = {};
+          read_title(v.address + uint64_t{i} * v.size, w, v.size);
+          logf("native: slot %u of the marked heap written without a mark: %s", i, hex_bytes(w, v.size).c_str());
+        }
+      }
+      std::vector<uint32_t> both;
+      std::set_union(compared.begin(), compared.end(), marked.begin(), marked.end(), std::back_inserter(both));
+      marked.swap(both);
+    }
+    found[k] = place_found(v, marked);
+  }
+  std::vector<Native::Pending> pending;
+  {
+    std::lock_guard g(n.lock);
+    take_released(n);
+    const uint32_t generation = present::gpu_generation();
+    n.defer = 2;  // texture slots of T#s not known yet: in `pending` (Native::defer)
+    for (size_t k = 0; k < views.size(); ++k) {
+      const HeapView& v = views[k];
+      // The heap may have gone, or been made again (a reattach), meanwhile.
+      const auto it = n.heaps.find(v.address);
+      if (it == n.heaps.end() || it->second.get() != v.heap || v.heap->serial != v.serial || !v.heap->heap || v.heap->generation != generation ||
+          v.heap->shadow != v.shadow) {
+        continue;
+      }
+      made += make_found(n, *v.heap, v.found.get(), found[k]);
+      if (v.compare_all) v.heap->compare_all = false;
     }
     n.defer = 0;
     pending.swap(n.pending);
@@ -1743,16 +1956,16 @@ void native_make_written() {
       }
     }
     std::vector<Native::Image> images(keys.size());
-    std::vector<char> found(keys.size());
+    std::vector<char> answered(keys.size());
     const auto a0 = std::chrono::steady_clock::now();
     // On every hardware thread: textures are made with the bindings' lock let go (add_texture),
     // each T# by one thread. One by one they took 0.93 s of a world frame (run 53).
-    run_on_upload_workers(keys.size(), [&](size_t k) { found[k] = ask_image(n, keys[k], &images[k]); });
+    run_on_upload_workers(keys.size(), [&](size_t k) { answered[k] = ask_image(n, keys[k], &images[k]); });
     n.image_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - a0).count()),
                          std::memory_order_relaxed);
     std::lock_guard g(n.lock);
     // The answers first: views released meanwhile are taken back out by take_released after them.
-    for (size_t k = 0; k < keys.size(); ++k) record_image(n, keys[k], images[k], found[k] != 0);
+    for (size_t k = 0; k < keys.size(); ++k) record_image(n, keys[k], images[k], answered[k] != 0);
     take_released(n);
     const uint32_t generation = present::gpu_generation();
     for (const Native::Pending& p : pending) {
@@ -1977,7 +2190,12 @@ std::string native_counts() {
          std::to_string(samplers) + " samplers; title heaps " + std::to_string(heaps) + "; aligned copies of views: " + std::to_string(shadows) +
          " alive in " + format_bytes(shadow_bytes) + ", " + std::to_string(shadows_freed) + " given back, copied " + std::to_string(shadow_copies) +
          " times before submissions and " + std::to_string(list_copies) + " in lists before their draws and dispatches" +
-         " (" + format_bytes(shadow_copied) + "); buffers placed for structured views " + std::to_string(host_aligned_buffers()) + scans;
+         " (" + format_bytes(shadow_copied) + "); buffers placed for structured views " + std::to_string(host_aligned_buffers()) +
+         "; binds that only looked " + std::to_string(n.binds_looked.load(std::memory_order_relaxed)) + ", that made slots " +
+         std::to_string(n.binds_made.load(std::memory_order_relaxed)) + "; marked slots taken " +
+         std::to_string(n.scan_marked.load(std::memory_order_relaxed)) + ", written without a mark " +
+         std::to_string(n.scan_unmarked.load(std::memory_order_relaxed)) + " in " + std::to_string(n.scan_checks.load(std::memory_order_relaxed)) +
+         " checks" + scans;
 }
 
 }  // namespace am::rt::d3d12x

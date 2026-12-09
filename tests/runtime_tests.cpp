@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "runtime/constant_ring.h"
+#include "runtime/descriptor_marks.h"
 #include "runtime/gdk/runtime.h"
 #include "runtime/gdk/task_queue.h"
 #include "runtime/files/console_paths.h"
@@ -401,4 +402,131 @@ TEST_CASE(constant_ring_alignment_raised) {
   CHECK(call(nullptr, 96, 512) == 512);
   CHECK(!am::rt::raise_ring_alignment(entries, 1));  // patched already: no longer the title's shape
   VirtualFree(code, 0, MEM_RELEASE);
+}
+
+// The table fillers' stores (descriptor_marks.h): a fake loop body of the title's shape (`and ecx,
+// 7FE0h ; vmovups ymm0, [rax] ; vmovups [rcx+rsi], ymm0`) still stores its record once patched,
+// and marks the slot when the table lies in the marked heap; our own writes mark theirs.
+TEST_CASE(descriptor_stores_marked) {
+  auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+  auto* heap = static_cast<uint8_t*>(VirtualAlloc(nullptr, 131072, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));  // the marked 64 KiB, then more
+  CHECK(code != nullptr && heap != nullptr);
+  if (!code || !heap) return;
+  alignas(32) static uint8_t record[32];
+  // push rsi ; mov rax, record ; mov rcx, offset ; mov rsi, table ; the window ; vzeroupper ;
+  // pop rsi ; ret (the offset and table patched in per call below)
+  uint8_t body[] = {0x56, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xBE, 0, 0, 0, 0, 0, 0, 0,
+                    0,    0x81, 0xE1, 0xE0, 0x7F, 0, 0, 0xC5, 0xFC, 0x10, 0x00, 0xC5, 0xFC, 0x11, 0x04, 0x31, 0xC5, 0xF8, 0x77, 0x5E, 0xC3};
+  constexpr size_t kStore = 41;  // the store's place in `body`
+  const uint64_t at_record = reinterpret_cast<uint64_t>(record);
+  std::memcpy(body + 3, &at_record, 8);
+  std::memcpy(code, body, sizeof body);
+  using Run = void (*)();
+  const auto run = [&](uint64_t offset, uint64_t table) {
+    std::memcpy(code + 13, &offset, 8);
+    std::memcpy(code + 23, &table, 8);
+    FlushInstructionCache(GetCurrentProcess(), code, 4096);
+    reinterpret_cast<Run>(code)();
+  };
+  const uint64_t table = reinterpret_cast<uint64_t>(heap);
+  std::memset(record, 0x5A, sizeof record);
+  run(0x40, table);
+  CHECK(heap[0x40] == 0x5A && heap[0x5F] == 0x5A);
+  uint8_t* const stores[1] = {code + kStore};
+  CHECK(am::rt::patch_descriptor_stores(stores, 1));
+  CHECK(code[kStore] == 0xE9);
+  CHECK(am::rt::descriptor_marks_heap(table, 2048));
+  std::vector<uint32_t> taken;
+  CHECK(am::rt::take_marked_slots(table, taken) && taken.empty());
+  std::memset(record, 0xA5, sizeof record);
+  run(0x7FE0 + 0x8000, table);  // the `and` keeps 0x7FE0: slot 1023
+  run(0x60, table);             // slot 3
+  CHECK(heap[0x7FE0] == 0xA5 && heap[0x60] == 0xA5 && heap[0x7F] == 0xA5);
+  CHECK(am::rt::take_marked_slots(table, taken) && taken == std::vector<uint32_t>({3, 1023}));
+  taken.clear();
+  CHECK(am::rt::take_marked_slots(table, taken) && taken.empty());  // taken: cleared
+  run(0x20, table + 65536);  // past the heap: stored, not marked
+  CHECK(am::rt::take_marked_slots(table, taken) && taken.empty());
+  am::rt::descriptors_written(table + 5 * 32 + 8, 40);  // slots 5 and 6
+  CHECK(am::rt::take_marked_slots(table, taken) && taken == std::vector<uint32_t>({5, 6}));
+  am::rt::descriptor_marks_heap_gone(table);
+  taken.clear();
+  CHECK(!am::rt::take_marked_slots(table, taken));
+  run(0x80, table);  // no heap marked: stored only
+  CHECK(heap[0x80] == 0xA5);
+  VirtualFree(code, 0, MEM_RELEASE);  // (its stubs stay: never freed, as in the title)
+  VirtualFree(heap, 0, MEM_RELEASE);
+}
+
+namespace {
+void* copy_bytes(void* to, const void* from, size_t bytes) { return std::memcpy(to, from, bytes); }
+}  // namespace
+
+// The frame allocator's 128-byte table copy (descriptor_marks.h): its last two stores, patched,
+// still store and mark the slots of the 128 bytes from rbx that lie in the heap (whole or cut at
+// its end); the runtime's memcpy, bound as the title's import, copies and marks what it wrote.
+TEST_CASE(descriptor_copies_marked) {
+  auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+  auto* buffer = static_cast<uint8_t*>(VirtualAlloc(nullptr, 131072, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(code != nullptr && buffer != nullptr);
+  if (!code || !buffer) return;
+  uint8_t* const heap = buffer + 4096;  // 2048 slots marked, room on both sides
+  alignas(32) static uint8_t record[32];
+  alignas(32) static uint8_t from[96];
+  // push rbx ; mov rbx, table ; mov rax, record ; vmovups ymm0, [rax] ; vmovups ymm1, [rax] ;
+  // vmovups [rbx+20h], ymm1 ; vmovups [rbx], ymm0 ; vzeroupper ; pop rbx ; ret
+  uint8_t copy[] = {0x53, 0x48, 0xBB, 0,    0,    0,    0,    0,    0,    0,    0,    0x48, 0xB8, 0,    0,
+                    0,    0,    0,    0,    0,    0,    0xC5, 0xFC, 0x10, 0x00, 0xC5, 0xFC, 0x10, 0x08, 0xC5,
+                    0xFC, 0x11, 0x4B, 0x20, 0xC5, 0xFC, 0x11, 0x03, 0xC5, 0xF8, 0x77, 0x5B, 0xC3};
+  constexpr size_t kTail = 29;
+  const uint64_t at_record = reinterpret_cast<uint64_t>(record);
+  std::memcpy(copy + 13, &at_record, 8);
+  std::memcpy(code, copy, sizeof copy);
+  using Run = void (*)();
+  const auto run_copy = [&](uint8_t* table) {
+    const auto at = reinterpret_cast<uint64_t>(table);
+    std::memcpy(code + 3, &at, 8);
+    FlushInstructionCache(GetCurrentProcess(), code, 4096);
+    reinterpret_cast<Run>(code)();
+  };
+  std::memset(record, 0x3C, sizeof record);
+  run_copy(heap + 0x100);
+  CHECK(heap[0x100] == 0x3C && heap[0x13F] == 0x3C);
+  CHECK(am::rt::patch_descriptor_copies(code + kTail));
+  CHECK(code[kTail] == 0xE9);
+  CHECK(!am::rt::patch_descriptor_copies(code + kTail));  // patched already: no longer the title's stores
+  const auto table = reinterpret_cast<uint64_t>(heap);
+  CHECK(am::rt::descriptor_marks_heap(table, 2048));
+  std::vector<uint32_t> taken;
+  CHECK(am::rt::take_marked_slots(table, taken) && taken.empty());
+  std::memset(record, 0xC3, sizeof record);
+  run_copy(heap + 0x40);  // slots 2-5
+  CHECK(heap[0x40] == 0xC3 && heap[0x5F] == 0xC3 && heap[0x60] == 0xC3 && heap[0x7F] == 0xC3);
+  CHECK(am::rt::take_marked_slots(table, taken) && taken == std::vector<uint32_t>({2, 3, 4, 5}));
+  taken.clear();
+  run_copy(heap + 0x10);  // 16 bytes into slot 0: slots 0-4
+  CHECK(am::rt::take_marked_slots(table, taken) && taken == std::vector<uint32_t>({0, 1, 2, 3, 4}));
+  taken.clear();
+  run_copy(heap + 65536 - 0x40);  // cut at the heap's end: slots 2046 and 2047
+  CHECK(am::rt::take_marked_slots(table, taken) && taken == std::vector<uint32_t>({2046, 2047}));
+  taken.clear();
+  run_copy(heap + 65536);  // past the heap, then below it: stored, not marked
+  run_copy(buffer);
+  CHECK(heap[65536] == 0xC3 && buffer[0] == 0xC3);
+  CHECK(am::rt::take_marked_slots(table, taken) && taken.empty());
+  // The runtime's memcpy as an import: bound to ours, which copies and marks.
+  for (size_t k = 0; k < sizeof from; ++k) from[k] = static_cast<uint8_t>(k + 1);
+  SetEnvironmentVariableA("AMERICAS_DESCRIPTOR_MARKS", "1");
+  void* const runtime = reinterpret_cast<void*>(&copy_bytes);
+  void* const bound = am::rt::descriptor_marks_import("VCRUNTIME140.dll", "memcpy", runtime);
+  CHECK(am::rt::descriptor_marks_import("kernel32.dll", "memcpy", runtime) == runtime);
+  SetEnvironmentVariableA("AMERICAS_DESCRIPTOR_MARKS", nullptr);
+  CHECK(bound != runtime);
+  using Copy = void* (*)(void*, const void*, size_t);
+  CHECK(reinterpret_cast<Copy>(bound)(heap + 20 * 32, from, 64) == heap + 20 * 32);  // slots 20 and 21
+  CHECK(std::memcmp(heap + 20 * 32, from, 64) == 0);
+  CHECK(am::rt::take_marked_slots(table, taken) && taken == std::vector<uint32_t>({20, 21}));
+  am::rt::descriptor_marks_heap_gone(table);
+  VirtualFree(code, 0, MEM_RELEASE);  // (its stub stays)
+  VirtualFree(buffer, 0, MEM_RELEASE);
 }
