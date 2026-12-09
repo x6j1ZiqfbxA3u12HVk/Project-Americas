@@ -38,6 +38,10 @@ struct ViewInfo {
   uint16_t kind = 0;
   uint16_t format = 0;
   uint64_t resource = 0;
+  // A render-target or depth view's subresource: its mip, first slice and slice count (0: from
+  // the first to the last). The title draws a texture's levels one by one (each a view of its
+  // own) and a shadow map's faces slice by slice.
+  uint16_t mip = 0, first_slice = 0, slices = 0;
 };
 bool read_view(uint64_t descriptor, ViewInfo& out);
 // The descriptor a shader resource view writes for translated shaders, which read it as the

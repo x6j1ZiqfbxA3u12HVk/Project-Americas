@@ -81,27 +81,54 @@ void Bindings::check_live() {
   // Watched textures the title wrote.
   written_ranges.clear();
   mem::take_written(written_ranges);
-  for (const auto& [first, end] : written_ranges) {
-    lazy_pool_range_written(first, end - first);  // the GPU's copies of lazy-pool pages there too
+  if (!written_ranges.empty()) {
+    // Sorted and merged, then each texture looked up in them: one pass over the textures, not one
+    // a range written (thousands of ranges an upkeep while the world loads, 50,000 textures).
+    std::sort(written_ranges.begin(), written_ranges.end());
+    size_t merged = 0;
+    for (const auto& r : written_ranges) {
+      if (merged && r.first <= written_ranges[merged - 1].second) {
+        written_ranges[merged - 1].second = std::max(written_ranges[merged - 1].second, r.second);
+      } else {
+        written_ranges[merged++] = r;
+      }
+    }
+    written_ranges.resize(merged);
+    for (const auto& [first, end] : written_ranges) lazy_pool_range_written(first, end - first);  // the GPU's copies of lazy-pool pages there too
+    // The first written range ending after `lo` (end() when none does).
+    const auto from = [this](uint64_t lo) {
+      return std::upper_bound(written_ranges.begin(), written_ranges.end(), lo, [](uint64_t a, const auto& r) { return a < r.second; });
+    };
     for (Texture& t : textures) {
-      if (t.watched && std::any_of(t.watch_ranges.begin(), t.watch_ranges.end(),
-                                   [&](const auto& r) { return r.first < end && first < r.second; })) {
-        t.watched = false;
-        t.mark_whole();
-        t.why = kWhyWatched;
-      } else if (!t.watched && t.resource && t.address < end && first < t.address + t.size) {
-        // A texture in physical pages (hashed, not watched itself) under a written view of the
-        // lazy pool (watch_lazy_views watches every view of its pages): before, only the live
-        // check or the watcher's rounds noticed, seconds later for a quiet texture (a glyph
-        // atlas the title fills as new text appears).
+      if (t.watched) {
+        // Its watch ranges are where the CPU writes its bytes (gpu_write_ranges: a physical page's
+        // view may lie elsewhere than the texture's GPU address).
+        if (std::any_of(t.watch_ranges.begin(), t.watch_ranges.end(), [&](const auto& w) {
+              const auto it = from(w.first);
+              return it != written_ranges.end() && it->first < w.second;
+            })) {
+          t.watched = false;
+          t.mark_whole();
+          t.why = kWhyWatched;
+        }
+        continue;
+      }
+      if (!t.resource) continue;
+      // A texture in physical pages (hashed, not watched itself) under a written view of the lazy
+      // pool (watch_lazy_views watches every view of its pages): before, only the live check or
+      // the watcher's rounds noticed, seconds later for a quiet texture (a glyph atlas the title
+      // fills as new text appears).
+      const uint64_t t_end = t.address + t.size;
+      for (auto it = from(t.address); it != written_ranges.end() && it->first < t_end; ++it) {
         if (!t.dirty && hashed_writes_told < 24) {
           ++hashed_writes_told;
           logf("bindings: the CPU wrote 0x%llx+0x%llx over hashed texture 0x%llx %llux%u fmt %u (quiet %u): uploaded again now",
-               static_cast<unsigned long long>(first), static_cast<unsigned long long>(end - first), static_cast<unsigned long long>(t.address),
-               static_cast<unsigned long long>(t.desc.Width), t.desc.Height, static_cast<unsigned>(t.desc.Format), t.quiet);
+               static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second - it->first),
+               static_cast<unsigned long long>(t.address), static_cast<unsigned long long>(t.desc.Width), t.desc.Height,
+               static_cast<unsigned>(t.desc.Format), t.quiet);
         }
         ++hashed_writes;
-        t.mark_range(first, end);
+        t.mark_range(it->first, it->second);
         t.why = kWhyWatched;
         t.quiet = 0;
       }
@@ -200,27 +227,14 @@ void Bindings::apply_title_writes() {
   std::erase_if(writes, [](const TitleWrite& w) { return w.live; });
   writes.insert(writes.end(), held_gpu_writes.begin(), held_gpu_writes.end());
   held_gpu_writes.swap(later);
-  if (writes.empty() || textures.empty()) return;
-  std::vector<std::pair<uint64_t, Texture*>> by_end;  // (end, texture), sorted by end
-  by_end.reserve(textures.size());
-  for (Texture& t : textures) by_end.emplace_back(t.address + t.size, &t);
-  std::sort(by_end.begin(), by_end.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-  uint64_t largest = 0;
-  for (const Texture& t : textures) largest = std::max(largest, t.size);
   for (const TitleWrite& w : writes) {
-    // Textures ending after the write starts, and starting before it ends (none starts more than
-    // `largest` before its end).
-    auto it = std::upper_bound(by_end.begin(), by_end.end(), w.address, [](uint64_t a, const auto& e) { return a < e.first; });
-    for (; it != by_end.end(); ++it) {
-      Texture& t = *it->second;
-      if (it->first >= w.end + largest) break;
-      if (t.address < w.end && w.address < t.address + t.size) {
-        t.mark_range(w.address, w.end);
-        t.last_use = frames;
-        t.why = w.live ? kWhyGpuWrite : kWhyCopy;
-        if (w.live) t.quiet = 0;
-      }
-    }
+    each_texture_over(w.address, w.end, [&](size_t k) {
+      Texture& t = textures[k];
+      t.mark_range(w.address, w.end);
+      t.last_use = frames;
+      t.why = w.live ? kWhyGpuWrite : kWhyCopy;
+      if (w.live) t.quiet = 0;
+    });
   }
 }
 

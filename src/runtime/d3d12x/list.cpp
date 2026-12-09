@@ -56,6 +56,7 @@
 #include "runtime/memory/title_memory.h"
 #include "runtime/script.h"
 #include "runtime/present/host_gpu.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -126,6 +127,15 @@ struct Part {
 // The host command list of a console list. It opens on the first command after a Reset, keeps
 // each resource's state within itself (every resource enters and leaves the list in COMMON, so
 // lists can be submitted in any order) and closes with the console list.
+// With DRED: one recording's operations by kind, in order (what runs, with its grid or
+// arguments), to name the one a lost device stopped at (note_name, name_of). Its own lock: the
+// recording's thread adds to it, a device loss reads it. Under one lock for all recordings, every
+// draw and dispatch of every recording thread waited on the others' (run 54).
+struct RecordingNames {
+  std::mutex lock;
+  std::vector<std::string> of[5];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh, 3 DrawInstanced, 4 DrawIndexedInstanced
+};
+
 struct HostList {
   struct Allocator {
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -137,6 +147,9 @@ struct HostList {
     ComPtr<ID3D12Resource> indirect;
     uint64_t indirect_used = 0;
     std::vector<ComPtr<ID3D12Resource>> indirect_retired;  // outgrown, kept until reused
+    // The shadows its list used (native_make_tables): their places are not given to another
+    // shadow, nor their buffers let go, until the GPU is past this list.
+    std::vector<std::shared_ptr<void>> keep;
   };
   ComPtr<ID3D12GraphicsCommandList> list;
   std::deque<Allocator> allocators;  // a deque: held work keeps pointers to its allocator
@@ -173,6 +186,8 @@ struct HostList {
   int stats_index = -1;  // AMERICAS_PIPELINE_STATS: its query in the world frame's statistics
   std::string stats_targets;  // and the targets it bound meanwhile
   std::string dred_name;      // with DRED: this recording's debug name (mesh_name)
+  std::shared_ptr<RecordingNames> dred_names;  // with DRED: its operations' names (note_name)
+  std::string dred_roots;     // with DRED: the root views the last lifted bind set (host address, bytes to its buffer's end)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
   uint32_t target_count = 0;
@@ -331,11 +346,11 @@ std::string indirect_name(const std::string& list, uint32_t nth);
 std::string mesh_name(const std::string& list, uint32_t nth);
 std::string draw_name(const std::string& list, uint32_t nth);
 std::string indexed_draw_name(const std::string& list, uint32_t nth);
-void note_name(const std::string& list, int kind, std::string name);
+void note_name(const std::shared_ptr<RecordingNames>& names, int kind, std::string name);
 // With DRED: the recording a host list holds now (its dred_name), so the dispatches of ours
 // recorded into it (copies, fills, stand-ins) are named too, and the names after them stay in
-// step with DRED's count of the list's dispatches.
-void note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name);
+// step with DRED's count of the list's dispatches. Returns the recording's names.
+std::shared_ptr<RecordingNames> note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name);
 void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
@@ -579,10 +594,12 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.allocators[pick].fence = UINT64_MAX;
   h.allocators[pick].indirect_used = 0;
   h.allocators[pick].indirect_retired.clear();
+  h.allocators[pick].keep.clear();
   h.current = pick;
   h.open = true;
   h.dispatched.clear();
   h.epoch = bindings_drop_epoch();
+  native_list_begun(h.list.Get());  // its shadows refreshed anew (native_make_tables)
   if (present::dred_enabled()) {
     // A name of its own for each recording: DRED reports a reset list's address as 0 but keeps
     // its debug name, by which its operations' names are found.
@@ -590,13 +607,15 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
     h.dred_name = "am list " + std::to_string(recordings.fetch_add(1, std::memory_order_relaxed));
     const std::wstring wn(h.dred_name.begin(), h.dred_name.end());
     h.list->SetName(wn.c_str());
-    note_list_recording(h.list.Get(), h.dred_name);
+    h.dred_names = note_list_recording(h.list.Get(), h.dred_name);
     static std::once_flag once;
     std::call_once(once, [] {
       present::set_dispatch_namer(&dispatch_name);
       present::set_indirect_namer(&indirect_name);
       present::set_mesh_namer(&mesh_name);
       present::set_draw_namers(&draw_name, &indexed_draw_name);
+      present::set_reach_namer(&host_root_reach);
+      present::set_fault_namer([](uint64_t va) { return native_fault_owner(va) + host_memory_fault_owner(va); });
     });
   }
   h.ready = false;
@@ -690,7 +709,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_view(HostList& h, uint64_t descriptor, bool dep
   if (!read_view(descriptor, v) || v.kind != (depth ? 5 : 4)) return {};
   ID3D12Resource* t = host_texture(reinterpret_cast<const void*>(v.resource));
   if (!t) return {};
-  const D3D12_CPU_DESCRIPTOR_HANDLE view = depth ? host_dsv(t, v.format) : host_rtv(t, v.format);
+  const D3D12_CPU_DESCRIPTOR_HANDLE view =
+      depth ? host_dsv(t, v.format, v.mip, v.first_slice, v.slices) : host_rtv(t, v.format, v.mip, v.first_slice, v.slices);
   if (view.ptr) host_use(h, t, depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
   return view;
 }
@@ -847,7 +867,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
   }
   const uint64_t* args = compute ? h.compute_args : h.args;
   const std::vector<uint32_t>* constants = compute ? h.compute_constants : h.constants;
-  native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()));
+  native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), list, &h.allocators[h.current].keep);
   ID3D12DescriptorHeap* heaps[2] = {};
   const uint32_t count = native_heaps_for(h.heap_address, heaps);
   // Tables and directly indexed heaps need the host heaps behind the title's set on the list
@@ -883,6 +903,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
     h.bound = h.mesh_bound = false;  // the translated root signature is set again at its next draw
   }
   // The title's arguments at its slots (a merged root signature keeps the title's slots and types).
+  std::string roots;
   for (size_t k = 0; k < rs.parameters.size() && k < title_rs.parameters.size() && k < HostList::kParams; ++k) {
     const RootParameter& p = rs.parameters[k];
     const UINT slot = static_cast<UINT>(k);
@@ -909,10 +930,22 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
       case D3D12_ROOT_PARAMETER_TYPE_SRV:
       case D3D12_ROOT_PARAMETER_TYPE_UAV: {
         const uint64_t at = args[k];
-        const D3D12_GPU_VIRTUAL_ADDRESS va = at ? host_gpu_address(at, 4) : 0;
+        const D3D12_GPU_VIRTUAL_ADDRESS va = at ? host_root_address(at) : 0;
         if (!va) {
           note_skip(compute ? "lifted dispatch: a root view the host cannot reach" : "lifted draw: a root view the host cannot reach");
           return false;
+        }
+        if (present::dred_enabled()) {
+          // A root view has no size (D3D12 checks no bounds): how far its buffer reaches, to set
+          // against a page fault's address.
+          ID3D12Resource* buffer = nullptr;
+          uint64_t offset = 0;
+          const uint64_t left = host_root_buffer_at(at, &buffer, &offset) && buffer ? buffer->GetDesc().Width - offset : 0;
+          char text[160];
+          std::snprintf(text, sizeof text, " r%zu %s 0x%llx (title 0x%llx, %llu B left)", k,
+                        p.type == D3D12_ROOT_PARAMETER_TYPE_CBV ? "cbv" : p.type == D3D12_ROOT_PARAMETER_TYPE_SRV ? "srv" : "uav",
+                        static_cast<unsigned long long>(va), static_cast<unsigned long long>(at), static_cast<unsigned long long>(left));
+          roots += text;
         }
         if (p.type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
           if (va % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) note_skip(compute ? "lifted dispatch: a root constant buffer off 256 bytes (bound as it is)" : "lifted draw: a root constant buffer off 256 bytes (bound as it is)");
@@ -931,43 +964,39 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
         break;
     }
   }
+  h.dred_roots = std::move(roots);
   return true;
 }
 
-// With DRED: each recording's dispatches, ExecuteIndirects and mesh dispatches, in order (what
-// runs, with its grid or arguments), by the recording's debug name (HostList::dred_name; DRED
-// reports a reset list's address as 0 but keeps its name), to name the one a lost device stopped
-// at. The latest 4096 recordings are kept.
+// With DRED: each recording's names (RecordingNames) by its debug name (HostList::dred_name; DRED
+// reports a reset list's address as 0 but keeps its name). The latest 4096 recordings are kept.
 std::mutex g_dispatch_names_lock;
-struct RecordingNames {
-  std::vector<std::string> of[5];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh, 3 DrawInstanced, 4 DrawIndexedInstanced
-};
-std::map<std::string, RecordingNames> g_recording_names;
+std::map<std::string, std::shared_ptr<RecordingNames>> g_recording_names;
 std::deque<std::string> g_recording_order;
+std::unordered_map<const ID3D12GraphicsCommandList*, std::shared_ptr<RecordingNames>> g_list_recordings;  // under g_dispatch_names_lock
 
-void note_name(const std::string& list, int kind, std::string name) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto [it, added] = g_recording_names.try_emplace(list);
-  if (added) {
-    g_recording_order.push_back(list);
-    if (g_recording_order.size() > 4096) {
-      g_recording_names.erase(g_recording_order.front());
-      g_recording_order.pop_front();
-    }
-  }
-  if (it->second.of[kind].size() < 16384) it->second.of[kind].push_back(std::move(name));
+void note_name(const std::shared_ptr<RecordingNames>& names, int kind, std::string name) {
+  if (!names) return;
+  std::lock_guard g(names->lock);
+  if (names->of[kind].size() < 16384) names->of[kind].push_back(std::move(name));
 }
 
-std::unordered_map<const ID3D12GraphicsCommandList*, std::string> g_list_recordings;  // under g_dispatch_names_lock
-
-void note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name) {
+std::shared_ptr<RecordingNames> note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name) {
+  auto names = std::make_shared<RecordingNames>();
   std::lock_guard g(g_dispatch_names_lock);
-  g_list_recordings[list] = name;
+  g_recording_names[name] = names;
+  g_recording_order.push_back(name);
+  if (g_recording_order.size() > 4096) {
+    g_recording_names.erase(g_recording_order.front());
+    g_recording_order.pop_front();
+  }
+  g_list_recordings[list] = names;
+  return names;
 }
 
 void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...) {
   if (!present::dred_enabled()) return;
-  std::string recording;
+  std::shared_ptr<RecordingNames> recording;
   {
     std::lock_guard g(g_dispatch_names_lock);
     const auto it = g_list_recordings.find(list);
@@ -983,9 +1012,15 @@ void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* for
 }
 
 std::string name_of(const std::string& list, int kind, uint32_t nth) {
-  std::lock_guard g(g_dispatch_names_lock);
-  auto it = g_recording_names.find(list);
-  return it == g_recording_names.end() || nth >= it->second.of[kind].size() ? std::string() : it->second.of[kind][nth];
+  std::shared_ptr<RecordingNames> names;
+  {
+    std::lock_guard g(g_dispatch_names_lock);
+    const auto it = g_recording_names.find(list);
+    if (it == g_recording_names.end()) return {};
+    names = it->second;
+  }
+  std::lock_guard g(names->lock);
+  return nth >= names->of[kind].size() ? std::string() : names->of[kind][nth];
 }
 
 std::string dispatch_name(const std::string& list, uint32_t nth) {
@@ -1257,7 +1292,17 @@ struct Indirect {
   uint64_t offset = 0;
   ID3D12Resource* count = nullptr;
   uint64_t count_offset = 0;
+  std::string name;  // what it runs, for DRED's breadcrumbs (record_indirect)
 };
+
+// An indirect's ExecuteIndirect, named for DRED as it is recorded. (Named where execute_indirect
+// was asked for it, one whose draw or dispatch was then not recorded (its pipeline not made) left
+// its name behind, and every later ExecuteIndirect of its list took the name before its own: run
+// 30's loss named a dispatch of no groups, of a program not lifted.)
+void record_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Indirect* indirect) {
+  if (present::dred_enabled()) note_name(h.dred_names, 1, indirect->name);
+  list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+}
 
 // The title's barriers (Barrier, ResourceBarrier, the pipeline syncs) order our work, as the
 // console's: there dispatches run back to back and overlap unless the title asks for a barrier
@@ -1441,6 +1486,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
   u.Buffer.NumElements = 64;
   u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
   gpu->device->CreateUnorderedAccessView(pass.sums.Get(), nullptr, &u, handle);
+  present::check_removed(gpu->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(pass.sums.Get(), nullptr, &u); });
   D3D12_HEAP_PROPERTIES rb{};
   rb.Type = D3D12_HEAP_TYPE_READBACK;
   D3D12_RESOURCE_DESC back = b;
@@ -1488,6 +1534,7 @@ void record_ambient(HostList& h, ID3D12GraphicsCommandList* list) {
       u.Format = DXGI_FORMAT_R32_UINT;
       u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
       present::host_gpu()->device->CreateUnorderedAccessView(image, nullptr, &u, handle);
+      present::check_removed(present::host_gpu()->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(image, nullptr, &u); });
       v.first = image;
       logf("gpu: ambient stand-in on the light image %llux%u at 0x%llx", static_cast<unsigned long long>(hd.Width), hd.Height,
            static_cast<unsigned long long>(address));
@@ -1634,6 +1681,7 @@ void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const 
       u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
       u.Texture3D = {0, 0, UINT_MAX};
       present::host_gpu()->device->CreateUnorderedAccessView(table, nullptr, &u, handle);
+      present::check_removed(present::host_gpu()->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(table, nullptr, &u); });
       logf("gpu: grading stand-in on the table %llux%ux%u at 0x%llx", static_cast<unsigned long long>(hd.Width), hd.Height,
            hd.DepthOrArraySize, static_cast<unsigned long long>(address));
     }
@@ -1715,6 +1763,8 @@ bool builder_runs() {
 // (DispatchX counted in threads: the groups that hold them). An indirect one: its arguments copied
 // by execute_indirect, run with a signature of the one argument (the title's signatures hold one:
 // no root arguments change in them).
+void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c, bool compute = false);
+
 void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, ID3D12PipelineState* pso, const RootSignatureDesc& rs,
                      const void* root_object, const Indirect* indirect) {
   if (indirect) {
@@ -1723,9 +1773,10 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
       ++g_dispatches_skipped;
       return;
     }
+    describe_if_asked(h, pso, rs, c, true);  // AMERICAS_DESCRIBE_DRAWS
     list->SetPipelineState(pso);
     const int64_t timed = timing_begin(list, [&] { return "lifted CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (indirect)"; });
-    list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    record_indirect(h, list, indirect);
     if (barrier_after_each_dispatch()) {
       D3D12_RESOURCE_BARRIER b{};
       b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1758,9 +1809,10 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
     ++g_dispatches_skipped;
     return;
   }
+  describe_if_asked(h, pso, rs, c, true);  // AMERICAS_DESCRIBE_DRAWS
   if (present::dred_enabled()) {
-    note_name(h.dred_name, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
-                                 "x" + std::to_string(gz));
+    note_name(h.dred_names, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
+                                 "x" + std::to_string(gz) + h.dred_roots);
   }
   list->SetPipelineState(pso);
   const int64_t timed = timing_begin(list, [&] { return "lifted CS " + compute_marker_of(h.pipeline).substr(0, 16); });
@@ -2079,11 +2131,11 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
         sliced[18] = shader::kSlices;
         sliced[19] = k;
         list->SetComputeRoot32BitConstants(0, kUserDataConstants, sliced, 0);
-        list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+        record_indirect(h, list, indirect);
       }
     } else {
       list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
-      list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+      record_indirect(h, list, indirect);
     }
     if (barrier_after_each_dispatch()) {
       D3D12_RESOURCE_BARRIER b{};
@@ -2130,7 +2182,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   }
   if (gx == 0 || gy == 0 || gz == 0) return;  // nothing to run
   if (present::dred_enabled()) {  // names the dispatch's program and grid in DRED's breadcrumbs
-    note_name(h.dred_name, 0, compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" +
+    note_name(h.dred_names, 0, compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" +
                                  std::to_string(gz));
     char text[96];
     std::snprintf(text, sizeof text, "CS %s %llux%llux%llu", compute_marker_of(h.pipeline).substr(0, 16).c_str(),
@@ -2268,7 +2320,7 @@ struct DrawCounts {
   static constexpr UINT kMax = 4096;
   std::mutex lock;
   std::string text;
-  bool armed = false;
+  std::atomic<bool> armed{false};  // also read without the lock: every draw asks (count_begin)
   ComPtr<ID3D12QueryHeap> occlusion, stats;
   ComPtr<ID3D12Resource> back;  // occlusion results (8 bytes each), then the statistics
   std::vector<std::string> names;
@@ -2296,15 +2348,18 @@ bool op_left_out(const void* pipeline, const char* kind) {
   return n > limit;
 }
 
-// A counted draw's query index, or -1 (not armed, not matching, or full).
-int count_begin(ID3D12GraphicsCommandList* list, const void* pipeline, const std::string& what) {
+// A counted draw's query index, or -1 (not armed, not matching, or full). `what()`: its name.
+// Unarmed (nearly always), no lock and no text: every draw of every recording thread asks.
+template <class What>
+int count_begin(ID3D12GraphicsCommandList* list, const void* pipeline, What&& what) {
   DrawCounts& d = draw_counts();
+  if (!d.armed.load(std::memory_order_acquire)) return -1;
   std::lock_guard g(d.lock);
   if (!d.armed || !d.occlusion || d.names.size() >= DrawCounts::kMax) return -1;
   const std::string name = describe_pipeline(pipeline);
   if (name.find(d.text) == std::string::npos) return -1;
   const UINT i = static_cast<UINT>(d.names.size());
-  d.names.push_back(what + " " + name.substr(0, 140));
+  d.names.push_back(what() + " " + name.substr(0, 140));
   list->BeginQuery(d.occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, i);
   list->BeginQuery(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
   return static_cast<int>(i);
@@ -2582,8 +2637,73 @@ bool bind_translated_draw(HostList& h, ID3D12GraphicsCommandList* list, const Ro
   return true;
 }
 
+// AMERICAS_DESCRIBE_DRAWS=<text>,... (diagnosis): the first two draws of lifted pipelines whose
+// description holds one of the texts have their tables, the buffers those view and the title's
+// heaps written out (native_describe_tables), skipped by AMERICAS_SKIP_DRAWS or not. Lifted
+// dispatches too (`compute`: the compute arguments; a compute pipeline's description names its
+// program by the words of its marker, as "03ff6bba2f856100").
+void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c, bool compute) {
+  static const std::vector<std::string> texts = [] {
+    std::vector<std::string> out;
+    char text[1024] = {};
+    const DWORD n = GetEnvironmentVariableA("AMERICAS_DESCRIBE_DRAWS", text, sizeof text);
+    const std::string all = n && n < sizeof text ? std::string(text, n) : std::string();
+    for (size_t at = 0; at < all.size();) {
+      size_t end = all.find(',', at);
+      if (end == std::string::npos) end = all.size();
+      if (end > at) out.push_back(all.substr(at, end - at));
+      at = end + 1;
+    }
+    return out;
+  }();
+  if (texts.empty() || !lifted_graphics()) return;
+  // (A compute pipeline's description has no program marker: its own is added, as DRED names it.)
+  const std::string d = describe_pipeline(h.pipeline) + (compute ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
+  for (const std::string& t : texts) {
+    if (d.find(t) == std::string::npos) continue;
+    static std::mutex lock;
+    static std::map<std::string, int> seen;
+    int k = 0;
+    {
+      std::lock_guard g(lock);
+      k = seen[t]++;
+    }
+    const LiftedRoot* lifted = pso ? pipeline_root(pso) : nullptr;
+    const RootSignatureDesc& rs = lifted ? lifted->desc : title_rs;
+    std::string constants;  // (the root constants: a program's offsets into its tables' buffers)
+    const std::vector<uint32_t>* held = compute ? h.compute_constants : h.constants;
+    for (size_t p = 0; p < HostList::kParams; ++p) {
+      if (held[p].empty()) continue;
+      constants += " p" + std::to_string(p) + ":";
+      for (const uint32_t v : held[p]) constants += " 0x" + hex(v);
+    }
+    const uint64_t* args = compute ? h.compute_args : h.args;
+    const size_t count = std::min<size_t>(HostList::kParams, title_rs.parameters.size());
+    std::vector<DescribedView> views;
+    if (k < 2) {
+      logf("native: describing %s %d of %s: (%llu x %llu, from %llu, instance %llu)%s", compute ? "dispatch" : "draw", k, d.substr(0, 300).c_str(),
+           static_cast<unsigned long long>(c.a[0] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[1] & 0xFFFFFFFF),
+           static_cast<unsigned long long>(c.a[2] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[3] & 0xFFFFFFFF),
+           lifted ? "" : " (the title's root signature: no lifted one)");
+      if (!constants.empty()) logf("native: %s %d of %s: root constants%s", compute ? "dispatch" : "draw", k, t.c_str(), constants.c_str());
+      native_describe_tables(rs, args, count, t + "-" + std::to_string(k), &views);
+    } else {
+      native_describe_tables(rs, args, count, std::string(), &views, false);  // the views only, nothing written
+    }
+    // Every instance: what the GPU reads where it runs, copied before it (written at a device
+    // loss: the draw a hang stopped in is a later instance than the two described).
+    native_snapshot_views(h.list.Get(), t, k, views, constants, &h.allocators[h.current].keep);
+    return;
+  }
+}
+
 void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   if (skip_draws_of(h.pipeline)) {
+    if (lifted_graphics()) {  // AMERICAS_DESCRIBE_DRAWS: skipped draws are described too
+      const void* rs_object = nullptr;
+      ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
+      if (const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object)) describe_if_asked(h, pso, *rs, c);
+    }
     ++g_draws_skipped;
     note_skip("draw: skipped by AMERICAS_SKIP_DRAWS");
     return;
@@ -2607,7 +2727,12 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     }
     return;
   }
-  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
+  // Native heaps (native_views.h): the tables' slots. Lifted draws make theirs as they bind
+  // (bind_lifted, by the pipeline's own root signature): made here too, by the title's, each draw
+  // took the native lock twice, and a slot the two read as different range types was made again
+  // twice a draw.
+  if (!lifted_graphics()) native_make_tables(*rs, h.args, HostList::kParams);
+  describe_if_asked(h, pso, *rs, c);
   // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
   // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
   if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
@@ -2626,17 +2751,21 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   const int64_t timed = timing_begin(list, [&] { return std::string(indirect ? "draw (indirect) " : "draw ") + describe_pipeline(h.pipeline).substr(0, 100); });
   if (op_left_out(h.pipeline, indirect ? "indirect draw" : "draw")) return;
   if (indirect) {
-    const int counted = count_begin(list, h.pipeline, "indirect draw");
-    list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    const int counted = count_begin(list, h.pipeline, [] { return std::string("indirect draw"); });
+    record_indirect(h, list, indirect);
     count_end(list, counted);
     timing_end(list, timed);
     ++g_draws_run;
     return;
   }
   script_on_draw(h.pipeline, [&] { return describe_pipeline(h.pipeline); }, c.a[0] | (c.a[1] << 32));  // a scripted step may wait for it
-  const int counted = count_begin(list, h.pipeline, "draw(" + std::to_string(c.a[0]) + " x " + std::to_string(c.a[1]) + ")");
+  const int counted = count_begin(list, h.pipeline, [&] { return "draw(" + std::to_string(c.a[0]) + " x " + std::to_string(c.a[1]) + ")"; });
   // DRED keeps no marker text on this driver: the draw is named by its place in the list.
-  if (present::dred_enabled()) note_name(h.dred_name, c.op == kDrawIndexedInstanced ? 4 : 3, describe_pipeline(h.pipeline).substr(0, 200));
+  if (present::dred_enabled()) {
+    note_name(h.dred_names, c.op == kDrawIndexedInstanced ? 4 : 3,
+              describe_pipeline(h.pipeline).substr(0, 320) + " (" + std::to_string(c.a[0] & 0xFFFFFFFF) + " x " + std::to_string(c.a[1] & 0xFFFFFFFF) + ")" +
+                  (lifted_graphics() ? h.dred_roots : std::string()));
+  }
   if (c.op == kDrawIndexedInstanced) {
     list->DrawIndexedInstanced(static_cast<UINT>(c.a[0]), static_cast<UINT>(c.a[1]), static_cast<UINT>(c.a[2]),
                                static_cast<INT>(c.a[3]), static_cast<UINT>(c.a[4]));
@@ -2730,7 +2859,8 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     }
     return;
   }
-  native_make_tables(*rs, h.args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
+  if (!lifted_graphics()) native_make_tables(*rs, h.args, HostList::kParams);  // native heaps: as draw()'s
+  describe_if_asked(h, pso, *rs, c);  // AMERICAS_DESCRIBE_DRAWS: mesh draws too, skipped or not
   // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
   // elsewhere, and to bisect a frame's draws in the lab.
   if (skip_draws_of(h.pipeline)) {
@@ -2763,7 +2893,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   list->SetPipelineState(pso);
   if (indirect) {
     const int64_t timed = timing_begin(list, [&] { return "mesh (indirect) " + describe_pipeline(h.pipeline).substr(0, 100); });
-    list->ExecuteIndirect(indirect->signature, indirect->max, indirect->arguments, indirect->offset, indirect->count, indirect->count_offset);
+    record_indirect(h, list, indirect);
     timing_end(list, timed);
     ++g_draws_run;
     return;
@@ -2779,17 +2909,17 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     if (c.a[0]) note_skip("mesh draw: over 65,535 groups");
     return;
   }
+  if (op_left_out(h.pipeline, "mesh draw")) return;  // (before its name: DRED names draws by their place in the list)
   if (present::dred_enabled()) {
-    const std::string name = describe_pipeline(h.pipeline).substr(0, 120) + ", " + std::to_string(groups) + " groups";
-    note_name(h.dred_name, 2, name);
+    const std::string name = describe_pipeline(h.pipeline).substr(0, 320) + ", " + std::to_string(groups) + " groups" + (lifted_graphics() ? h.dred_roots : std::string());
+    note_name(h.dred_names, 2, name);
     // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
     const std::string marker = "DispatchMesh " + name;
     const std::wstring w(marker.begin(), marker.end());
     list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
   }
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
-  if (op_left_out(h.pipeline, "mesh draw")) return;
-  const int counted = count_begin(list, h.pipeline, "mesh(" + std::to_string(groups) + " groups)");
+  const int counted = count_begin(list, h.pipeline, [&] { return "mesh(" + std::to_string(groups) + " groups)"; });
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
   count_end(list, counted);
   timing_end(list, timed);
@@ -3068,6 +3198,7 @@ bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRE
   list->Dispatch(groups, 1, 1);
   list->ResourceBarrier(1, &uav);  // before the work after it
   notify_title_write(to, bytes, true);  // textures over it: checked again once it has run
+  native_title_written(list, to, bytes);  // shadows read after it: refreshed again first
   ++g_gpu_copies;
   return true;
 }
@@ -3250,6 +3381,7 @@ uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint3
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
     sv.Texture2DArray = {mip, 1, slice, 1, plane, 0.0f};
     gpu->device->CreateShaderResourceView(texture, &sv, handle);
+    present::check_removed(gpu->device, "CreateShaderResourceView", [&] { return present::describe_srv(texture, &sv); });
     v = {texture, index};
     return index;
   }
@@ -3258,6 +3390,7 @@ uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint3
   u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
   u.Texture2DArray = {mip, slice, 1, 0};
   gpu->device->CreateUnorderedAccessView(texture, nullptr, &u, handle);
+  present::check_removed(gpu->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(texture, nullptr, &u); });
   v = {texture, index};
   return index;
 }
@@ -3503,6 +3636,7 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
       sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
       sv.Texture2D = {0, 1, 0, 0.0f};
       present::host_gpu()->device->CreateShaderResourceView(twin, &sv, slot);
+      present::check_removed(present::host_gpu()->device, "CreateShaderResourceView", [&] { return present::describe_srv(twin, &sv); });
     }
     view = v;
   }
@@ -3520,7 +3654,7 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
   list->RSSetViewports(1, &vp);
   list->RSSetScissorRects(1, &sc);
   list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  if (present::dred_enabled()) note_name(h.dred_name, 3, "plane pass: depth from its twin");
+  if (present::dred_enabled()) note_name(h.dred_names, 3, "plane pass: depth from its twin");
   list->DrawInstanced(3, 1, 0, 0);
   host_use(h, twin, D3D12_RESOURCE_STATE_COMMON);
   h.bound = h.mesh_bound = false, h.native_graphics_root = nullptr;  // the next draw binds its root signature and table again
@@ -3889,7 +4023,8 @@ void report_indirect() {
 
 // Copies the call's first record (up to 48 bytes) and its count into the next slot; the slot's
 // number, or -1 without a trace.
-int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64_t at, uint64_t records, std::string name) {
+template <class Name>
+int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64_t at, uint64_t records, Name&& name) {
   IndirectTrace* t = indirect_trace();
   if (!t) return -1;
   uint32_t slot;
@@ -3898,7 +4033,7 @@ int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64
     std::lock_guard g(t->lock);
     n = t->next++;
     slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
-    t->names[slot] = std::move(name);
+    t->names[slot] = name();
     std::memset(t->p + uint64_t{slot} * IndirectTrace::kSlotBytes, 0xEE, IndirectTrace::kSlotBytes);
   }
   D3D12_RESOURCE_BARRIER b{};
@@ -3999,9 +4134,10 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? "I "
                                                                                    : "D ";
-  const int traced = trace_indirect(list, a.indirect.Get(), at, records,
-                                    kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
-                                                                                                   : describe_pipeline(h.pipeline).substr(0, 110)));
+  const int traced = trace_indirect(list, a.indirect.Get(), at, records, [&] {
+    return kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
+                                                                          : describe_pipeline(h.pipeline).substr(0, 110));
+  });
   D3D12_RESOURCE_BARRIER to_args{};
   to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   to_args.Transition.pResource = a.indirect.Get();
@@ -4018,37 +4154,44 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   ind.count_offset = at + records;
   {
     // What it runs, with its arguments as the CPU sees them now (the GPU writes them; these are
-    // the last ones it wrote): in DRED's breadcrumbs, and the first few of each kind logged.
-    uint32_t words[8] = {};
-    guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
-    char text[256];
-    std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", type, describe_pipeline(h.pipeline).substr(0, 120).c_str(),
-                  words[0], words[1], words[2], words[3], words[4], traced >= 0 ? (", trace " + std::to_string(traced)).c_str() : "");
-    if (present::dred_enabled()) {
-      note_name(h.dred_name, 1, text);
-      // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
-      const std::string marker = std::string("ExecuteIndirect ") + text;
-      const std::wstring w(marker.begin(), marker.end());
-      list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
-    }
-    static std::mutex told_lock;
-    static std::map<uint32_t, int> told;
-    std::lock_guard g(told_lock);
-    if (told[type]++ < 6) logf("gpu: ExecuteIndirect %s", text);
+    // the last ones it wrote): in DRED's breadcrumbs, and the first few of each kind logged. The
+    // text only where it goes (built at every call, under one lock for the count of each kind,
+    // it held every recording thread's ExecuteIndirect in turn).
+    static std::atomic<int> told[128] = {};
+    std::atomic<int>& said = told[std::min<uint32_t>(type, 127)];
+    const bool tell = said.load(std::memory_order_relaxed) < 6 && said.fetch_add(1, std::memory_order_relaxed) < 6;
     // AMERICAS_WATCH_DRAW: the watched pipelines' argument and count addresses (title memory),
     // for "who writes them".
     static const std::string watch = [] {
       char w[64] = {};
       return GetEnvironmentVariableA("AMERICAS_WATCH_DRAW", w, sizeof w) ? std::string(w) : std::string();
     }();
-    static int watched = 0;
-    if (!watch.empty() && watched < 48 && describe_pipeline(h.pipeline).find(watch) != std::string::npos) {
-      ++watched;
-      uint32_t count_now = 0;
-      if (count_source) guarded_copy(&count_now, reinterpret_cast<const void*>(count_source), 4);
-      logf("gpu: watched ExecuteIndirect: arguments at 0x%llx (stride %u, max %u), count at 0x%llx (now %u); %s",
-           static_cast<unsigned long long>(source), stride, max, static_cast<unsigned long long>(count_source), count_now, text);
-      watch_writes_from(source);  // AMERICAS_WATCH_WRITES=draw: these arguments
+    static std::atomic<int> watched{0};
+    const bool watching = !watch.empty() && watched.load(std::memory_order_relaxed) < 48 && describe_pipeline(h.pipeline).find(watch) != std::string::npos;
+    if (present::dred_enabled() || tell || watching) {
+      uint32_t words[8] = {};
+      guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
+      char text[256];
+      // (A dispatch's program by its marker: the pipeline's blocks name no program.)
+      const std::string what = describe_pipeline(h.pipeline).substr(0, 120) +
+                               (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
+      std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", type, what.c_str(),
+                    words[0], words[1], words[2], words[3], words[4], traced >= 0 ? (", trace " + std::to_string(traced)).c_str() : "");
+      if (present::dred_enabled()) {
+        ind.name = text;  // named as its ExecuteIndirect is recorded (record_indirect)
+        // Also a marker (DRED did not keep marker texts on this PC, but may elsewhere).
+        const std::string marker = std::string("ExecuteIndirect ") + text;
+        const std::wstring w(marker.begin(), marker.end());
+        list->SetMarker(0, w.c_str(), static_cast<UINT>((w.size() + 1) * sizeof(wchar_t)));
+      }
+      if (tell) logf("gpu: ExecuteIndirect %s", text);
+      if (watching && watched.fetch_add(1, std::memory_order_relaxed) < 48) {
+        uint32_t count_now = 0;
+        if (count_source) guarded_copy(&count_now, reinterpret_cast<const void*>(count_source), 4);
+        logf("gpu: watched ExecuteIndirect: arguments at 0x%llx (stride %u, max %u), count at 0x%llx (now %u); %s",
+             static_cast<unsigned long long>(source), stride, max, static_cast<unsigned long long>(count_source), count_now, text);
+        watch_writes_from(source);  // AMERICAS_WATCH_WRITES=draw: these arguments
+      }
     }
   }
   const uint64_t before = g_draws_run.load() + g_dispatches_run.load();
@@ -4346,7 +4489,7 @@ struct CpuTiming {
   // After the commands' slots: host list closes, then (the lab's replays) list resets, list
   // closes as a whole, submissions; in each submission: the title's copies and value writes on
   // the host, the upkeep, the host queue's ExecuteCommandLists.
-  static constexpr size_t kExtra = 16;  // and the upkeep's page table, live hashes, end_upkeep (and its phases)
+  static constexpr size_t kExtra = 24;  // and the upkeep's page table, live hashes, end_upkeep (and its phases), the scans
   std::atomic<uint64_t> ticks[kMaxSlots + kExtra] = {}, calls[kMaxSlots + kExtra] = {};
   std::atomic<uint64_t> since{0};
 };
@@ -5533,10 +5676,15 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   std::unique_lock in_order(order);
   if (traced) QueryPerformanceCounter(&t1);
   const uint64_t u0 = c0 ? cpu_ticks() : 0;
+  // Lifted mode: the host heaps' slots the title changed since (slots read by heap index too),
+  // before the upkeep, which uploads the textures new views name.
+  native_make_written();
+  const uint64_t scanned = c0 ? cpu_ticks() : 0;
   ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
   const uint64_t u1 = c0 ? cpu_ticks() : 0;
-  if (c0) cpu_timing_add(kMaxSlots + 5, u1 - u0);
+  if (c0) cpu_timing_add(kMaxSlots + 16, scanned - u0);  // (until 2026-12-09 counted in the upkeep's)
+  if (c0) cpu_timing_add(kMaxSlots + 5, u1 - scanned);
   if (traced) QueryPerformanceCounter(&t2);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
   if (c0) cpu_timing_add(kMaxSlots + 6, cpu_ticks() - u1);
@@ -5828,9 +5976,13 @@ VirtualAllocFn g_virtual_alloc = nullptr;
 
 LPVOID WINAPI watched_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
   LPVOID r = g_virtual_alloc(address, size, type, protect);
-  if ((type & MEM_COMMIT) && size >= (15u << 20) && size <= (17u << 20)) {
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 6) {
+  // Also write-combined commits of 32 MiB and more (run 35's world load: 128 MiB ones among the
+  // 15.8 MiB). The first 6 of each, then every 64th: the world load's, not only the boot's.
+  const bool combined = (protect & PAGE_WRITECOMBINE) && size >= (32u << 20);
+  if ((type & MEM_COMMIT) && ((size >= (15u << 20) && size <= (17u << 20)) || combined)) {
+    static std::atomic<int> told[2] = {0, 0};
+    const int n = told[combined].fetch_add(1, std::memory_order_relaxed);
+    if (n < 6 || n % 64 == 0) {
       void* frames[14] = {};
       const USHORT got = RtlCaptureStackBackTrace(1, 14, frames, nullptr);
       std::string text;
@@ -5843,16 +5995,139 @@ LPVOID WINAPI watched_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWO
   return r;
 }
 
+// The heap's live bytes by caller, sampled (AMERICAS_WATCH_COMMITS): run 36 caught no ~16 MiB
+// heap block nor VirtualAlloc commit while commit ran away, so its 15.8 MiB allocations are heap
+// segments grown by many small blocks. One allocation in every kSample bytes allocated (on each
+// thread) is sampled with its stack and stands for kSample bytes (or its own size, if larger),
+// live until it is freed (RtlFreeHeap, RtlReAllocateHeap); log_heap_profile prints the stacks
+// holding most. Blocks freed by a module whose imports were not patched stay counted.
+namespace heap_profile {
+constexpr int64_t kSample = int64_t{1} << 20;
+constexpr int kFrames = 48;  // deep enough to leave a driver compiler's recursion (run 38: 12 stayed inside amdxc64.dll)
+constexpr uint32_t kStacks = 8192;         // distinct stacks kept (more are counted as dropped)
+constexpr uint32_t kLive = uint32_t{1} << 21;  // sampled blocks alive at once (open addressing)
+constexpr uint64_t kEmpty = 0, kGone = 1, kWriting = 2;
+struct Stack {
+  std::atomic<uint32_t> hash{0};
+  std::atomic<bool> ready{false};
+  void* frames[kFrames] = {};
+  int frame_count = 0;
+  std::atomic<int64_t> live{0}, total{0};
+  int64_t printed = 0;  // live at the last print (the printing thread's)
+};
+struct Block {
+  std::atomic<uint64_t> address{kEmpty};
+  uint32_t stack = 0;
+  int64_t bytes = 0;
+};
+Stack* g_stacks = nullptr;  // kStacks, made when the watch starts
+Block* g_blocks = nullptr;  // kLive
+std::atomic<bool> g_on{false};
+std::atomic<uint64_t> g_dropped_stacks{0}, g_dropped_blocks{0};
+thread_local int64_t t_left = kSample;
+
+uint32_t slot_of(uint64_t address) { return static_cast<uint32_t>((address >> 4) * 0x9E3779B97F4A7C15ull >> 43) & (kLive - 1); }
+
+void sample(void* block, SIZE_T size) {
+  void* frames[kFrames] = {};
+  ULONG hash = 0;
+  const int got = RtlCaptureStackBackTrace(2, kFrames, frames, &hash);
+  if (!hash) hash = 1;
+  uint32_t index = UINT32_MAX;
+  for (uint32_t k = 0; k < 64; ++k) {
+    Stack& st = g_stacks[(hash + k) & (kStacks - 1)];
+    uint32_t seen = st.hash.load(std::memory_order_acquire);
+    if (seen == 0) {
+      if (st.hash.compare_exchange_strong(seen, hash, std::memory_order_acq_rel)) {
+        std::memcpy(st.frames, frames, sizeof frames);
+        st.frame_count = got;
+        st.ready.store(true, std::memory_order_release);
+        index = (hash + k) & (kStacks - 1);
+        break;
+      }
+    }
+    if (seen == hash) {
+      index = (hash + k) & (kStacks - 1);
+      break;
+    }
+  }
+  if (index == UINT32_MAX) {
+    g_dropped_stacks.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  const int64_t bytes = std::max<int64_t>(static_cast<int64_t>(size), kSample);
+  const uint64_t address = reinterpret_cast<uint64_t>(block);
+  const uint32_t home = slot_of(address);
+  for (uint32_t k = 0; k < 64; ++k) {
+    Block& b = g_blocks[(home + k) & (kLive - 1)];
+    uint64_t seen = b.address.load(std::memory_order_relaxed);
+    if ((seen == kEmpty || seen == kGone) && b.address.compare_exchange_strong(seen, kWriting, std::memory_order_acquire)) {
+      b.stack = index;
+      b.bytes = bytes;
+      b.address.store(address, std::memory_order_release);
+      g_stacks[index].live.fetch_add(bytes, std::memory_order_relaxed);
+      g_stacks[index].total.fetch_add(bytes, std::memory_order_relaxed);
+      return;
+    }
+  }
+  g_dropped_blocks.fetch_add(1, std::memory_order_relaxed);
+}
+
+void allocated(void* block, SIZE_T size) {
+  if (!block || !g_on.load(std::memory_order_relaxed)) return;
+  t_left -= static_cast<int64_t>(size);
+  if (t_left > 0) return;
+  t_left = kSample;
+  sample(block, size);
+}
+
+void freed(void* block) {
+  if (!block || !g_on.load(std::memory_order_relaxed)) return;
+  const uint64_t address = reinterpret_cast<uint64_t>(block);
+  const uint32_t home = slot_of(address);
+  for (uint32_t k = 0; k < 64; ++k) {
+    Block& b = g_blocks[(home + k) & (kLive - 1)];
+    uint64_t seen = b.address.load(std::memory_order_acquire);
+    if (seen == kEmpty) return;
+    if (seen == address && b.address.compare_exchange_strong(seen, kWriting, std::memory_order_acquire)) {
+      g_stacks[b.stack].live.fetch_sub(b.bytes, std::memory_order_relaxed);
+      b.address.store(kGone, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+}  // namespace heap_profile
+
 // The same for heap blocks (malloc and HeapAlloc of ~16 MiB are served by the heap straight from
 // the kernel, without VirtualAlloc).
 using HeapAllocFn = PVOID(NTAPI*)(PVOID, ULONG, SIZE_T);
 HeapAllocFn g_heap_alloc = nullptr;
+using HeapFreeFn = BOOLEAN(NTAPI*)(PVOID, ULONG, PVOID);
+HeapFreeFn g_heap_free = nullptr;
+using HeapReAllocFn = PVOID(NTAPI*)(PVOID, ULONG, PVOID, SIZE_T);
+HeapReAllocFn g_heap_realloc = nullptr;
+
+BOOLEAN NTAPI watched_heap_free(PVOID heap, ULONG flags, PVOID block) {
+  heap_profile::freed(block);
+  return g_heap_free(heap, flags, block);
+}
+
+PVOID NTAPI watched_heap_realloc(PVOID heap, ULONG flags, PVOID block, SIZE_T size) {
+  PVOID r = g_heap_realloc(heap, flags, block, size);
+  if (r) {
+    heap_profile::freed(block);
+    heap_profile::allocated(r, size);
+  }
+  return r;
+}
 
 PVOID NTAPI watched_heap_alloc(PVOID heap, ULONG flags, SIZE_T size) {
   PVOID r = g_heap_alloc(heap, flags, size);
+  heap_profile::allocated(r, size);
   if (size >= (15u << 20) && size <= (17u << 20)) {
     static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 6) {
+    if (const int n = told.fetch_add(1, std::memory_order_relaxed); n < 6 || n % 64 == 0) {
       void* frames[14] = {};
       const USHORT got = RtlCaptureStackBackTrace(1, 14, frames, nullptr);
       std::string text;
@@ -5866,17 +6141,35 @@ PVOID NTAPI watched_heap_alloc(PVOID heap, ULONG flags, SIZE_T size) {
 }
 
 void watch_large_commits() {
-  // AMERICAS_WATCH_COMMITS=1 (diagnosis): it costs a check on every heap allocation.
+  // AMERICAS_WATCH_COMMITS=1 (diagnosis): it costs a check on every heap allocation and free.
   if (!GetEnvironmentVariableA("AMERICAS_WATCH_COMMITS", nullptr, 0)) return;
   static std::once_flag heap_once;
   std::call_once(heap_once, [] {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     void* original = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlAllocateHeap")) : nullptr;
-    if (!original) return;
+    void* free_original = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlFreeHeap")) : nullptr;
+    void* realloc_original = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlReAllocateHeap")) : nullptr;
+    if (!original || !free_original || !realloc_original) return;
+    heap_profile::g_stacks = new heap_profile::Stack[heap_profile::kStacks];
+    heap_profile::g_blocks = new heap_profile::Block[heap_profile::kLive];
     g_heap_alloc = reinterpret_cast<HeapAllocFn>(original);
+    g_heap_free = reinterpret_cast<HeapFreeFn>(free_original);
+    g_heap_realloc = reinterpret_cast<HeapReAllocFn>(realloc_original);
+    // Frees and reallocations first: a block sampled is freed through a patched import.
+    const size_t frees = patch_loaded_imports(free_original, reinterpret_cast<void*>(&watched_heap_free));
+    const size_t reallocs = patch_loaded_imports(realloc_original, reinterpret_cast<void*>(&watched_heap_realloc));
+    heap_profile::g_on.store(true, std::memory_order_release);
     const size_t patched = patch_loaded_imports(original, reinterpret_cast<void*>(&watched_heap_alloc));
-    logf("memory: watching heap blocks of ~16 MiB in %zu import slots", patched);
+    logf("memory: watching heap blocks of ~16 MiB in %zu import slots; the heap's live bytes sampled every %s (frees in %zu slots, "
+         "reallocations in %zu)",
+         patched, format_bytes(heap_profile::kSample).c_str(), frees, reallocs);
   });
+  // Modules loaded since (the driver's compiler, ...): their imports too.
+  if (g_heap_alloc && g_heap_free && g_heap_realloc) {
+    patch_loaded_imports(reinterpret_cast<void*>(g_heap_free), reinterpret_cast<void*>(&watched_heap_free));
+    patch_loaded_imports(reinterpret_cast<void*>(g_heap_realloc), reinterpret_cast<void*>(&watched_heap_realloc));
+    patch_loaded_imports(reinterpret_cast<void*>(g_heap_alloc), reinterpret_cast<void*>(&watched_heap_alloc));
+  }
   static std::once_flag once;
   std::call_once(once, [] {
     HMODULE base = GetModuleHandleW(L"kernelbase.dll");
@@ -5888,47 +6181,52 @@ void watch_large_commits() {
   });
 }
 
-// Where commit grew since the last call: the process's committed private memory by allocation
-// (VirtualQuery over the whole address space), the allocations that grew most and how many are
-// new. Commit that rises while the working set stays flat is committed and never touched: this
-// names the allocations doing it (their size and protection tell a driver heap from ours).
-void log_commit_growth() {
-  static std::unordered_map<uint64_t, uint64_t> last;
-  std::unordered_map<uint64_t, uint64_t> now;
-  std::unordered_map<uint64_t, uint32_t> protect;
-  MEMORY_BASIC_INFORMATION m;
-  for (uint64_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof m) == sizeof m;) {
-    if (m.State == MEM_COMMIT && m.Type == MEM_PRIVATE) {
-      const uint64_t base = reinterpret_cast<uint64_t>(m.AllocationBase);
-      now[base] += m.RegionSize;
-      protect[base] = m.Protect;
+// The sampled heap's stacks holding most (AMERICAS_WATCH_COMMITS), with what each gained since
+// the last print: their frames as module+offset (scripts\symbolize.py names ours from the map).
+void log_heap_profile() {
+  using namespace heap_profile;
+  if (!g_on.load(std::memory_order_acquire) || !g_stacks) return;
+  std::vector<uint32_t> order;
+  int64_t live = 0;
+  for (uint32_t k = 0; k < kStacks; ++k) {
+    if (!g_stacks[k].ready.load(std::memory_order_acquire)) continue;
+    const int64_t l = g_stacks[k].live.load(std::memory_order_relaxed);
+    live += l;
+    if (l > 0) order.push_back(k);
+  }
+  std::sort(order.begin(), order.end(), [](uint32_t a, uint32_t b) {
+    return g_stacks[a].live.load(std::memory_order_relaxed) > g_stacks[b].live.load(std::memory_order_relaxed);
+  });
+  logf("memory: heap live (sampled every %s): %s in %zu stacks (stacks not kept %llu, blocks not kept %llu); the most:",
+       format_bytes(kSample).c_str(), format_bytes(static_cast<uint64_t>(std::max<int64_t>(live, 0))).c_str(), order.size(),
+       static_cast<unsigned long long>(g_dropped_stacks.load()), static_cast<unsigned long long>(g_dropped_blocks.load()));
+  for (size_t k = 0; k < order.size() && k < 12; ++k) {
+    Stack& st = g_stacks[order[k]];
+    const int64_t l = st.live.load(std::memory_order_relaxed);
+    // The first 4 frames, then each frame where the module changes and every one of ours (the
+    // way from a driver's depths out to the call of ours that led there).
+    std::string text, module_before;
+    int shown = 0;
+    bool skipped = false;
+    for (int f = 0; f < st.frame_count && shown < 28; ++f) {
+      const std::string frame = process() ? process()->describe_address(reinterpret_cast<uint64_t>(st.frames[f])) : std::string("?");
+      const std::string module = frame.substr(0, frame.find('+'));
+      if (f < 4 || module != module_before || module == "americas_rt.dll") {
+        text += (skipped ? " .. " : " ") + frame;
+        skipped = false;
+        ++shown;
+      } else {
+        skipped = true;
+      }
+      module_before = module;
     }
-    const uint64_t next = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
-    if (next <= at) break;
-    at = next;
+    logf("memory:   %s live (%s%s since the last look, %s allocated in all) from%s", format_bytes(static_cast<uint64_t>(l)).c_str(),
+         l >= st.printed ? "+" : "-", format_bytes(static_cast<uint64_t>(l >= st.printed ? l - st.printed : st.printed - l)).c_str(),
+         format_bytes(static_cast<uint64_t>(st.total.load(std::memory_order_relaxed))).c_str(), text.c_str());
   }
-  std::vector<std::pair<int64_t, uint64_t>> grew;
-  uint64_t fresh = 0, fresh_bytes = 0;
-  for (const auto& [base, bytes] : now) {
-    const auto it = last.find(base);
-    const uint64_t before = it == last.end() ? 0 : it->second;
-    if (it == last.end()) ++fresh, fresh_bytes += bytes;
-    if (bytes > before) grew.emplace_back(static_cast<int64_t>(bytes - before), base);
+  for (uint32_t k = 0; k < kStacks; ++k) {
+    if (g_stacks[k].ready.load(std::memory_order_acquire)) g_stacks[k].printed = g_stacks[k].live.load(std::memory_order_relaxed);
   }
-  std::sort(grew.begin(), grew.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-  std::string text;
-  for (size_t k = 0; k < grew.size() && k < 8; ++k) {
-    char line[128];
-    std::snprintf(line, sizeof line, "%s0x%llx +%s (now %s, protect 0x%x)", k ? "; " : "", static_cast<unsigned long long>(grew[k].second),
-                  format_bytes(static_cast<uint64_t>(grew[k].first)).c_str(), format_bytes(now[grew[k].second]).c_str(),
-                  protect[grew[k].second]);
-    text += line;
-  }
-  if (!last.empty()) {
-    logf("memory: commit grew most in %s; %llu allocations new since the last look (%s)", text.c_str(),
-         static_cast<unsigned long long>(fresh), format_bytes(fresh_bytes).c_str());
-  }
-  last = std::move(now);
 }
 
 std::atomic<uint64_t> g_frames_presented{0};
@@ -5993,23 +6291,31 @@ void frame_present() {
   timing_frame(false);
   FrameLog& f = frame_log();
   {
-    // The memory line also from a thread of its own, every 2 s while commit grows by 1 GiB or
-    // more: during loading the title presents no frames for long stretches, and commit jumped
-    // there unseen.
+    // The memory thread: who holds the process's memory (log_memory_owners, a walk of the
+    // address space) every 10 s, at once when a commit is refused for the memory limit, and with
+    // the memory line every 2 s while commit grows by 1 GiB or more (during loading the title
+    // presents no frames for long stretches, and commit jumped there unseen).
     static std::once_flag once;
     std::call_once(once, [] {
       std::thread([] {
         uint64_t logged_at = 0;
+        ULONGLONG owners_at = 0;
         for (;;) {
-          Sleep(2000);
+          const bool limit = WaitForSingleObject(mem::memory_limit_event(), 2000) == WAIT_OBJECT_0;
           PROCESS_MEMORY_COUNTERS_EX pm{};
           pm.cb = sizeof pm;
           GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm);
-          if (pm.PrivateUsage >= logged_at + (uint64_t{1} << 30)) {
+          const bool grew = pm.PrivateUsage >= logged_at + (uint64_t{1} << 30);
+          if (grew) {
             logged_at = pm.PrivateUsage;
             log_memory(frame_log().frame);
-            log_commit_growth();
             watch_large_commits();
+            log_heap_profile();
+          }
+          if (limit || grew || GetTickCount64() >= owners_at + 10000) {
+            owners_at = GetTickCount64();
+            log_memory_owners(limit ? "a commit refused for the memory limit" : grew ? "commit grew 1 GiB" : nullptr);
+            if (limit) Sleep(5000);  // one breakdown per refusal burst
           }
         }
       }).detach();
@@ -6299,13 +6605,16 @@ void cpu_timing_report(bool now) {
   if (top.empty()) return;
   std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
   std::string line;
-  for (size_t k = 0; k < top.size() && k < 12; ++k) {
+  for (size_t k = 0; k < top.size() && k < 20; ++k) {
     const size_t slot = top[k].second;
     static const char* const extra[CpuTiming::kExtra] = {"(host list closes)", "(lab: list resets)", "(lab: list closes)", "(lab: submissions)",
                                                             "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)",
                                                             "(upkeep: page table)", "(upkeep: live hashes)", "(upkeep: end_upkeep)",
                                                             "(end_upkeep: reclaim)", "(end_upkeep: title writes)", "(end_upkeep: misses)",
-                                                            "(end_upkeep: live check)", "(end_upkeep: uploads)", "(end_upkeep: table)"};
+                                                            "(end_upkeep: live check)", "(end_upkeep: uploads)", "(end_upkeep: table)",
+                                                            "(submit: scans)", "(upkeep: shadows)", "(uploads: choose)", "(uploads: CPU reads)",
+                                                            "(uploads: GPU commands)", "(uploads: levels grown)", "(uploads: write watches)",
+                                                            "(uploads: lazy-pool copies)"};
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];
     std::snprintf(part, sizeof part, "%s%s %.1f ms / %llu (%.1f us)", line.empty() ? "" : "; ", name ? name : "?", top[k].first,

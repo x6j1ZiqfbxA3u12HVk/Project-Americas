@@ -104,6 +104,8 @@ struct LiftedRoot {
 // `programs`: each program's root signature (as its .rs holds it). nullptr when they cannot be
 // merged (said once a reason) or the host refuses the result.
 const LiftedRoot* lifted_root_signature(const void* title_object, const std::vector<RootSignatureDesc>& programs);
+// The same over a title description (a prebuild: the title's root signatures runs recorded).
+const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const std::vector<RootSignatureDesc>& programs);
 
 // Device slot 16, CreateRootSignature(node mask, blob, size, riid, out).
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* riid, void** out);

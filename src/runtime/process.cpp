@@ -622,7 +622,7 @@ bool TitleProcess::prepare(MappedImage& m, bool is_executable, std::string& erro
   if (is_executable) {
     install_page_release_clamp(m.base);
     install_watchdog_patience(m.base, m.size);
-    install_title_settings(m.base, m.size);  // ray tracing off, half render size (title_settings.h)
+    install_title_settings(m.base, m.size);  // ray tracing off (title_settings.h)
     install_constant_alignment(m.base, m.size);  // constant buffers on 256 bytes (constant_ring.h)
   }
   return true;
@@ -716,6 +716,16 @@ void TitleProcess::publish(MappedImage* m) {
   if (n >= kMaxImages) return;
   images_[n].store(m, std::memory_order_release);
   image_count_.store(n + 1, std::memory_order_release);
+}
+
+void TitleProcess::image_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+  out.clear();
+  const size_t n = image_count_.load(std::memory_order_acquire);
+  for (size_t k = 0; k < n; ++k) {
+    if (const MappedImage* m = images_[k].load(std::memory_order_acquire)) {
+      out.emplace_back(reinterpret_cast<uint64_t>(m->base), reinterpret_cast<uint64_t>(m->base) + m->size);
+    }
+  }
 }
 
 HMODULE TitleProcess::pseudo_module(std::string_view name) {
@@ -1046,18 +1056,22 @@ void TitleProcess::start_sampler(unsigned seconds) {
         }
       }
       for (auto& [id, t] : threads) {
-        uint64_t frames[16];
+        // Deep enough to leave a driver's compiler (run 38: AMD's held 4.4 GiB of the heap from
+        // frames 12 deep that never left it).
+        uint64_t frames[64];
         int count = 0;
         // Nothing that allocates while the thread is stopped: it may hold the heap's lock.
         if (SuspendThread(t) == static_cast<DWORD>(-1)) continue;
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (GetThreadContext(t, &ctx)) count = unwind_frames(ctx, frames, 16);
+        if (GetThreadContext(t, &ctx)) count = unwind_frames(ctx, frames, 64);
         ResumeThread(t);
         if (!count) continue;
-        // The leaf's module if it is the system's (a wait), then the first two frames outside it.
+        // The leaf's module if it is the system's (a wait), then the first four frames outside it;
+        // when none of those is ours, the first two of ours further down ("<<<"), or else the
+        // thread's base (the last frame outside the system's).
         std::string place;
-        int outside = 0;
+        int outside = 0, last = -1;
         for (int k = 0; k < count && outside < 4; ++k) {
           std::string where = describe_address(frames[k]);
           if (system_module(where)) {
@@ -1066,6 +1080,27 @@ void TitleProcess::start_sampler(unsigned seconds) {
           }
           place += (outside ? " < " : "") + where;
           ++outside;
+          last = k;
+        }
+        // (Not for the title's threads: their stacks are deep and theirs.)
+        if (outside == 4 && place.find("americas_rt.dll") == std::string::npos && place.find("game_scarlett") == std::string::npos) {
+          std::string deeper, base;
+          for (int k = last + 1; k < count; ++k) {
+            std::string where = describe_address(frames[k]);
+            if (system_module(where)) continue;
+            if (where.compare(0, 15, "americas_rt.dll") == 0) {
+              deeper += (deeper.empty() ? "" : " < ") + where;
+              if (deeper.find(" < ") != std::string::npos) break;
+            } else if (!deeper.empty()) {
+              break;
+            }
+            base = where;
+          }
+          if (!deeper.empty()) {
+            place += " <<< " + deeper;
+          } else if (!base.empty()) {
+            place += " <<< base " + base;
+          }
         }
         Seen& s = seen[id];
         ++s.samples;

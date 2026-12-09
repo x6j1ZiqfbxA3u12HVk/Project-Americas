@@ -9,7 +9,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Name,  # what the run tests, a few words: names its log
   [int]$Minutes = 15,                           # it ends itself after this (thread stacks in logs\hang.txt)
   [int]$MemoryMiB = 0,                          # the commit cap; 0: what Windows has free to commit at start
-  [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too)
+  [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too; a value may hold commas)
   [switch]$Menus,                               # no menu script: the game waits in its menus
   [switch]$Start,                               # A (Enter) pressed until the intro video draws, then every 3 s until the
                                                 # world loads (35,000 storage requests: dialogs such as "error loading" take
@@ -22,11 +22,16 @@ param(
                                                 # the menu script up to its first capture, then `storage N` + `capture` each
 )
 $ErrorActionPreference = 'Stop'
-# One game run at a time; a compile (americas --compile, scripts\prebuild.ps1) may run beside it
-# (they then share the CPU, and the run is slower).
+# One game run at a time, and none beside a compile (americas --compile, scripts\prebuild.ps1):
+# both save the pipeline library (cache\d3d12\host-pipelines.bin), and the last to save drops what
+# the other added since it opened it.
 $games = @(Get-CimInstance Win32_Process -Filter "Name='americas.exe'" | Where-Object { $_.CommandLine -notlike '*--compile*' })
 if ($games.Count) {
   throw 'a game run is still going: end it first (Stop-Process -Name americas); one run at a time'
+}
+$compiles = @(Get-CimInstance Win32_Process -Filter "Name='americas.exe'" | Where-Object { $_.CommandLine -like '*--compile*' })
+if ($compiles.Count) {
+  throw 'a compile (scripts\prebuild.ps1) is going: let it finish first (a run beside it would lose pipelines from the library)'
 }
 $root = 'C:\Project Americas'
 # The commit cap as the system reports it (HANDOFF rule 4: no invented caps): the commit Windows
@@ -67,7 +72,7 @@ if ($Start) {
 }
 if (-not $NoDred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
 foreach ($item in $Set) {
-  foreach ($s in ($item -split ',')) {
+  foreach ($s in ($item -split ',(?=\s*AMERICAS_)')) {  # a value's own commas stay (AMERICAS_SKIP_DRAWS=a,b)
     $s = $s.Trim()
     if (-not $s) { continue }
     if ($s -notmatch '^AMERICAS_[A-Z0-9_]+=') { throw "not an AMERICAS_* switch: $s" }

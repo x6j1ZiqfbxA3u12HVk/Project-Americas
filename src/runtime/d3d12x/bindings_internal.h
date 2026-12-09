@@ -18,12 +18,14 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <span>
 #include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <deque>
 #include <vector>
 
 #include "core/text.h"
@@ -70,6 +72,11 @@ inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 bool read_guarded(const void* from, void* to, size_t size);
 bool read_gpu(uint64_t address, void* to, uint64_t size);
 ID3D12PipelineState* upload_texels_pipeline();
+// The same program reading a raw copy of the bytes (Upload::staged) through its own root
+// signature: 12 root constants (b0), the upkeep's upload buffer (a root SRV, t0), the staging
+// buffer (a root UAV, u0).
+ID3D12RootSignature* upload_staged_root();
+ID3D12PipelineState* upload_staged_pipeline();
 bool gpu_uploads_on();
 // texture_watch.cpp
 uint64_t checksum_span(uint64_t h, const uint64_t* p, uint64_t words);
@@ -96,10 +103,17 @@ struct Texture {
   // would take.
   uint32_t first_level = 0;
   uint64_t full_bytes = 0;
+  // Its view as made before the first level's clamp (levels on demand: the view made again when
+  // larger levels arrive, grow_levels).
+  D3D12_SHADER_RESOURCE_VIEW_DESC view_desc{};
   D3D12_RESOURCE_DESC desc{};
   TextureLayout layout;
   ComPtr<ID3D12Resource> resource;
   bool dirty = true;
+  // An upload of its memory (all of it that has memory) is recorded. Until then its tiles hold
+  // what the pool's last texture there left (texture_pool.cpp), which the draws would read: its
+  // first upload is never left for a later upkeep (end_upkeep). False again when it grows levels.
+  bool uploaded = false;
   // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
   // writes mark their range; everything else marks the whole. Only the subresources there are
   // uploaded again (on the GPU path).
@@ -133,6 +147,7 @@ struct Texture {
   bool watched = false;
   std::vector<std::pair<uint64_t, uint64_t>> watch_ranges;
   uint32_t view = 0;  // its view slot (the table's srv index)
+  uint32_t words[8] = {};  // the T# it was made for (its entry in `images`)
   // The frame (Bindings::frames) it was last made, named again by a T# (a view of it, a miss) or
   // written: the budget drops the least recently used first (drop_least_used).
   uint64_t last_use = 0;
@@ -145,8 +160,10 @@ struct Texture {
 constexpr uint64_t kProtectMs = 60000;
 
 struct Bindings;
+// Under the bindings' lock. With `held` (that lock, as the caller holds it), a texture made from
+// title memory is made with the lock let go, and the lock is held again on return.
 void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
-                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout);
+                 const uint32_t words[8], ID3D12Resource* host, const TextureLayout& layout, std::unique_lock<std::mutex>* held = nullptr);
 // A depth texture's binding made on its twin: its reads from the depth texture itself.
 void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* console_depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& view);
 // Every T# made (diagnosis: which ones a depth texture's memory had before it, bindings_report_views_in).
@@ -171,24 +188,168 @@ size_t drop_least_used(Bindings* b, uint64_t bytes);
 // when none is. One-plane, one-layer layouts (others: 0).
 bool title_committed(uint64_t at, uint64_t size);
 uint32_t first_held_level(uint64_t address, const TextureLayout& layout, uint64_t next_start);
-// The start of the first texture after `address` (UINT64_MAX: none).
-uint64_t next_texture_start(const std::vector<Texture>& textures, uint64_t address);
 // Textures whose title memory holds only their smaller levels are made as reserved textures with
 // memory from the first held level on (default; AMERICAS_LEVELS_ON_DEMAND=0: off).
 bool levels_on_demand();
+// Larger levels arrived for reserved texture `resource` (made from level `first_now` on): memory
+// of their own for levels [from, first_now), mapped on the host queue now (before any upload
+// recorded later), held by the texture; `bytes`: that memory. False when the device refuses (then
+// nothing is mapped).
+bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t from, uint32_t first_now, uint64_t address, uint64_t& bytes);
+// The texture tile pool (texture_pool.cpp): title textures' video memory in shared heaps of 64 KiB
+// tiles. `tiles` tiles of one heap (`*heap`), in one run (`contiguous`: a placed texture) or in
+// runs (a reserved texture's mapping); the holder returned gives them back when released (set it
+// as the resource's private data). Null when the device refuses a heap.
+struct PoolRun {
+  uint32_t first, count;  // tiles of the heap
+};
+Microsoft::WRL::ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous, ID3D12Heap** heap, std::vector<PoolRun>& runs);
+// Tiles free in the pool's heaps: video memory DXGI counts as used that new textures take first.
+uint64_t pool_free_bytes();
+std::string pool_line();  // for the memory line
+// A title texture's view `v` (before the first level's clamp) of `resource`, from level
+// `first_level` on, written into view slot `index` at `slot` and its twin.
+void write_title_view(ID3D12Device* device, ID3D12Resource* resource, D3D12_SHADER_RESOURCE_VIEW_DESC v, uint32_t first_level, uint32_t index,
+                      D3D12_CPU_DESCRIPTOR_HANDLE slot);
 
 void forget_bindings();  // a reattach (Bindings::forget)
+
+// The images the table binds, with an index by T#: the scans of the title's heaps look up every
+// T# a changed slot holds, and walking every image for each (four walks a new T#) held the
+// bindings' and the native heaps' locks for minutes while the title loads (run 25: 128 s of its
+// 142 s of scans; the title's threads making views waited on those locks). A removal moves the
+// last image into its place and mends the index there (run 26: making the index again after every
+// removal, as the first form did, took most of add_texture's time while the title loaded). The
+// order is not the table's business: build_bindings places images by their words. Equal T#s (not
+// made: add_texture looks first): the index names one; removing it makes the index again at the
+// next lookup.
+class ImageList {
+ public:
+  using Item = shader::ImageBinding;
+  Item* find(const uint32_t words[8]) {
+    if (!indexed_) {
+      index_.clear();
+      index_.reserve(items_.size());
+      duplicates_ = 0;
+      for (size_t k = 0; k < items_.size(); ++k) {
+        if (!index_.emplace(key_of(items_[k].words), static_cast<uint32_t>(k)).second) ++duplicates_;
+      }
+      indexed_ = true;
+    }
+    const auto it = index_.find(key_of(words));
+    return it == index_.end() ? nullptr : &items_[it->second];
+  }
+  void push_back(const Item& item) {
+    items_.push_back(item);
+    if (indexed_ && !index_.emplace(key_of(item.words), static_cast<uint32_t>(items_.size() - 1)).second) ++duplicates_;
+  }
+  // Each image is asked once.
+  template <class Pred>
+  size_t erase_if(Pred pred) {
+    size_t n = 0;
+    for (size_t k = 0; k < items_.size();) {
+      if (pred(static_cast<const Item&>(items_[k]))) {
+        remove_at(k);
+        ++n;
+      } else {
+        ++k;
+      }
+    }
+    return n;
+  }
+  void erase(const Item* item) { remove_at(static_cast<size_t>(item - items_.data())); }
+  void clear() {
+    items_.clear();
+    index_.clear();
+    duplicates_ = 0;
+    indexed_ = true;
+  }
+  size_t size() const { return items_.size(); }
+  Item& back() { return items_.back(); }
+  std::span<const Item> items() const { return items_; }
+
+ private:
+  void remove_at(size_t k) {
+    if (indexed_) {
+      const auto it = index_.find(key_of(items_[k].words));
+      if (it != index_.end() && it->second == k) {
+        index_.erase(it);
+        if (duplicates_) indexed_ = false;  // another of these words may be left
+      }
+    }
+    const size_t last = items_.size() - 1;
+    if (k != last) {
+      items_[k] = items_[last];
+      if (indexed_) {
+        const auto moved = index_.find(key_of(items_[k].words));
+        if (moved != index_.end() && moved->second == last) moved->second = static_cast<uint32_t>(k);
+      }
+    }
+    items_.pop_back();
+  }
+  using Key = std::array<uint32_t, 8>;
+  struct KeyHash {
+    size_t operator()(const Key& k) const noexcept {
+      uint64_t h = 0x9E3779B97F4A7C15ull;
+      for (const uint32_t w : k) h = (h ^ w) * 0x100000001B3ull + (h >> 29);
+      return static_cast<size_t>(h);
+    }
+  };
+  static Key key_of(const uint32_t w[8]) {
+    Key k;
+    std::copy(w, w + 8, k.begin());
+    return k;
+  }
+  std::vector<Item> items_;
+  std::unordered_map<Key, uint32_t, KeyHash> index_;
+  size_t duplicates_ = 0;
+  bool indexed_ = true;
+};
 
 struct Bindings {
   std::mutex lock;
   bool started = false, usable = false;
   bool lost = false;  // a reattach forgot the host objects (forget): made again at the next ready()
+  uint64_t generation = 0;  // forgets so far: a texture made with the lock let go across one is not kept
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12DescriptorHeap> samplers;
   UINT sampler_step = 0, next_sampler = 0;
-  std::vector<shader::ImageBinding> images;
+  ImageList images;
   std::vector<shader::SamplerBinding> sampler_bindings;
   std::vector<Texture> textures;
+  // `textures` by title address (several may start at one) and by view slot, as indices, and the
+  // largest one's size (how far before an address a texture over it can start). Kept by
+  // push_texture and erase_texture: an erase moves the last texture into the gap, so no erase
+  // shifts the rest and each index mends one entry. add_texture's checks (the textures a new one
+  // overlaps, the next one's start, a T# named again), check_live and apply_title_writes walked
+  // every texture for each texture made or range written: run 53, 0.83 ms a texture made among
+  // 50,000, under this lock, which the title's threads making views wait for.
+  std::multimap<uint64_t, uint32_t> by_address;
+  std::unordered_map<uint32_t, uint32_t> by_view;
+  uint64_t largest_texture = 0;
+  void push_texture(Texture&& t);
+  void erase_texture(size_t k);  // the last texture moves to k
+  void clear_textures();
+  // f(index) for every texture over [lo, hi); f neither adds nor erases textures.
+  template <class F>
+  void each_texture_over(uint64_t lo, uint64_t hi, F&& f) {
+    if (lo >= hi) return;
+    for (auto it = by_address.lower_bound(lo > largest_texture ? lo - largest_texture : 0); it != by_address.end() && it->first < hi; ++it) {
+      const Texture& t = textures[it->second];
+      if (lo < t.address + t.size) f(static_cast<size_t>(it->second));
+    }
+  }
+  // The start of the first texture after `address` (UINT64_MAX: none).
+  uint64_t next_texture_after(uint64_t address) const {
+    const auto it = by_address.upper_bound(address);
+    return it == by_address.end() ? UINT64_MAX : it->first;
+  }
+  Texture* texture_of_view(uint32_t view) {
+    const auto it = by_view.find(view);
+    return it == by_view.end() ? nullptr : &textures[it->second];
+  }
+  // A dropped texture's image out of `images`: its T#'s entry (found by the words), else by its view.
+  void erase_image_of(const Texture& t);
   // Copies of render targets in another format (see target_has_copies).
   struct TargetCopy {
     ComPtr<ID3D12Resource> target, copy;
@@ -226,25 +387,57 @@ struct Bindings {
   // Buffers the GPU may still read (uploads), each with the fence value after the lists that use
   // them; kPending until those lists are submitted.
   static constexpr uint64_t kPending = UINT64_MAX;
+  // The upkeeps' upload and staging memory: one heap each, sized to what the upkeeps ask (made
+  // anew, twice the size, when an upkeep's buffer does not fit), handed out in submission order as
+  // a ring. An upkeep's buffer is placed in it (CreatePlacedResource: no allocation, no zeroing)
+  // and its span is free again once the GPU is past it (reclaim). Made and released for every
+  // upkeep, those buffers piled up under memory pressure (run 55: 2.1 GiB of staging buffers and
+  // 1.8 GiB of upload buffers alive, most waiting for the release thread, video memory past its
+  // budget). An outgrown heap is held by the buffers placed in it until the GPU is past them.
+  struct Ring {
+    struct Span {
+      uint64_t start, end;
+      bool done;
+    };
+    ComPtr<ID3D12Heap> heap;
+    uint64_t size = 0, head = 0;
+    std::deque<Span> spans;  // in flight, oldest first
+    uint64_t idle_since = 0;
+  };
+  Ring upload_ring, staging_ring;
+  // A buffer of `size` bytes placed in `ring` (upload: CPU-written; else the GPU's UAV staging),
+  // and the heap and span end it holds (for ring_done); null when the device refuses the heap.
+  ComPtr<ID3D12Resource> ring_buffer(Ring& ring, uint64_t size, bool cpu_written, ComPtr<ID3D12Heap>& heap, uint64_t& end);
+  // The GPU is past the buffer placed at the span ending at `end` of `heap`.
+  static void ring_done(Ring& ring, const ID3D12Heap* heap, uint64_t end);
   struct Retired {
     uint64_t fence;
     const void* list;  // the list that reads it
     ComPtr<ID3D12Resource> resource;
     uint64_t bytes = 0;  // its size (upload memory in flight)
+    Ring* ring = nullptr;  // a ring's buffer (ring_buffer): its span freed, not pooled
+    ComPtr<ID3D12Heap> ring_heap;
+    uint64_t ring_end = 0;
   };
   static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
   uint64_t uploads_deferred = 0;
+  uint64_t first_uploads_past = 0;  // first uploads made past the allowances (Texture::uploaded)
   std::vector<Retired> retired;
   // Upload buffers the GPU is done with, by size (powers of two from 64 KiB), to be used again:
   // making one per texture upload (a committed resource each) cost more than the upload itself.
   // Kept while their memory is within DXGI's budget (recycle).
-  std::multimap<uint64_t, ComPtr<ID3D12Resource>> upload_pool;
+  // Each with the tick it went idle at: let go once idle for kPoolIdleMs (trim_pools).
+  struct Pooled {
+    ComPtr<ID3D12Resource> resource;
+    uint64_t idle_since = 0;
+  };
+  std::multimap<uint64_t, Pooled> upload_pool;
   uint64_t upload_pool_bytes = 0;
 
   ComPtr<ID3D12Resource> upload_buffer(uint64_t size);
 
   // The GPU uploads' staging buffers (video memory the upload program writes), pooled the same way.
-  std::multimap<uint64_t, ComPtr<ID3D12Resource>> staging_pool;
+  std::multimap<uint64_t, Pooled> staging_pool;
   uint64_t staging_pool_bytes = 0;
   ComPtr<ID3D12Resource> staging_buffer(uint64_t size);
 
@@ -268,7 +461,12 @@ struct Bindings {
   // At each reclaim: the pools are a cache of idle buffers, let go when memory is short (as the
   // reference's residency.rs trims idle upload storage under pressure, ref/jaxe-main): the upload
   // pool when Windows signals low memory or less RAM is free than the pool holds (it never keeps
-  // more idle than is left), the staging pool when video memory is over its budget.
+  // more idle than is left), the staging pool when video memory is over its budget. And a buffer
+  // no upkeep took again within kPoolIdleMs goes too: a burst's buffers serve the bursts close
+  // after it (what the pools are for), not the quiet after them. Run 10 kept 572 MiB of staging
+  // buffers in video memory and 338 MiB of upload buffers in RAM at the world's start so, with
+  // nothing uploading (user, 2026-12-08: both to go).
+  static constexpr uint64_t kPoolIdleMs = 1000;
   void trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& dead);
   void recycle(ComPtr<ID3D12Resource>& r);
   // The table's versions. Each upload of it is one, made by the upkeep ahead of a submission
@@ -277,6 +475,9 @@ struct Bindings {
   // an older table back over a newer one: views of textures freed since, a GPU page fault.)
   uint64_t table_version = 0;  // the newest uploaded
   uint64_t version_done = 0;   // the newest the GPU has run
+  // The first table version without a texture dropped now: the next one; 0 in lifted mode, which
+  // uploads no table (lifted programs bind the native heaps' views), so no texture is in one.
+  uint64_t version_without() const;
   struct VersionUpload {
     uint64_t version, fence;
     const void* list;
@@ -302,8 +503,18 @@ struct Bindings {
     uint64_t address = 0;  // what it was (for a slot check's report): its title address
     uint32_t why = 0;      // 1 overlapped by a new texture, 2 the budget, 3 its console resource gone, 4 a target's copy
     uint64_t bytes = 0;    // its memory (the budget check counts what is on its way out)
+    // Native heaps (lifted mode): the pass number its view's host copies are made null after
+    // (native_view_slot_released, native_release_epoch); UINT64_MAX: not asked yet.
+    uint64_t native_epoch = UINT64_MAX;
   };
   std::vector<Evicted> evicted;
+  // Objects let go by their owners (bindings_release_after_lists), each with its drop epoch and
+  // the fence signalled once no held list begun before it remains.
+  struct Later {
+    uint64_t epoch = 0, fence = 0;
+    std::shared_ptr<void> keep;
+  };
+  std::vector<Later> let_go;
   // When the budget last dropped a texture at each title address (a texture made there again
   // within kProtectMs is kept), and how many came back that way.
   std::unordered_map<uint64_t, uint64_t> dropped_at;
@@ -340,6 +551,7 @@ struct Bindings {
   std::map<uint32_t, ID3D12Resource*> host_views;
   uint64_t frames = 0, evictions = 0;
   uint64_t made_since_check = 0, budget_drops = 0, budget_refusals = 0;  // the video memory budget (add_texture)
+  uint64_t budget_drops_named = 0;  // of budget_drops, textures a title heap still named (none other was left)
   const void* recording = nullptr;  // the list being flushed into
   const void* readback_list = nullptr;
 
@@ -377,7 +589,7 @@ struct Bindings {
 
   // A texture the title described itself (it wrote the T# into memory, no view call of ours):
   // made from the descriptor's own fields.
-  bool add_from_descriptor(const uint32_t words[8]);
+  bool add_from_descriptor(const uint32_t words[8], std::unique_lock<std::mutex>* held = nullptr);
 
   // A texture's upload in three steps: begin_upload (under the lock: watched, its upload buffer
   // mapped), fill_upload (its bytes read and detiled into that buffer: no shared state, so the
@@ -390,10 +602,21 @@ struct Bindings {
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
     std::vector<UINT> rows;
     std::vector<UINT64> row_bytes;
+    bool first = false;  // its texture's first upload (Texture::uploaded was false)
     bool hash = false;  // not watched: its checksum is taken while it is read
     bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
     bool shared = false;  // in the upkeep's one upload buffer (fp's offsets): mapped and retired once, not by this upload
     std::vector<UINT> which;  // gpu: the subresources uploaded (those over the dirty range)
+    // gpu, from memory the GPU does not see as the CPU does (not mapped, or a stale lazy-pool
+    // copy): the CPU copies the subresources' bytes as they lie (`raw`: from the texture's start,
+    // to the upkeep's upload buffer) and the upload program detiles them from there (`src`: each
+    // subresource's offset in it). Before, the CPU detiled them element by element.
+    bool staged = false;
+    struct RawSpan {
+      uint64_t from, to, size;
+    };
+    std::vector<RawSpan> raw;
+    std::vector<uint64_t> src;
   };
 
   // gpu: its footprints placed in the upkeep's staging buffer from *staging_end on (moved past
@@ -403,7 +626,9 @@ struct Bindings {
   // one world upkeep for 647 textures, run 1202-0315).
   // The upkeep's time in begin_upload arming write watches (traced frames: the "begin" split).
   double begin_watch_ms = 0.0;
-  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr);
+  uint64_t watch_ticks = 0, lazy_ticks = 0;  // an upkeep's write watches and lazy-pool copies (CPU timing)
+  // staged (with gpu): the raw bytes placed in the upkeep's upload buffer from *cpu_end on.
+  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr, bool staged = false);
 
   static void fill_upload(Upload& u);
 
@@ -417,7 +642,8 @@ struct Bindings {
 
   // The uploads read on the GPU (Upload::gpu), recorded into the upkeep list: each subresource
   // detiled into `staging` by the upload program, then the staging buffer copied into the textures.
-  void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging);
+  // `raw`: the upkeep's upload buffer, which the staged ones read.
+  void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging, ID3D12Resource* raw);
 
   // Fills the uploads, several threads at once (the CPU's other cores were idle while one thread
   // detiled up to 64 MiB a submission, 100-230 ms in the world).
@@ -442,7 +668,8 @@ struct Bindings {
   // memory changed, are marked.
   std::vector<std::pair<uint64_t, uint64_t>> written_ranges;
   uint64_t hashed_writes = 0;  // written ranges that marked a hashed texture (check_live)
-  uint64_t levels_remade = 0;  // levels on demand: textures made again from a larger held level
+  uint64_t levels_remade = 0;  // levels on demand: textures made again from a larger held level (grow_levels refused)
+  uint64_t levels_grown = 0;   // and those given the larger levels in place (grow_levels)
   int hashed_writes_told = 0;
   void check_live();
 
@@ -462,11 +689,13 @@ struct Bindings {
   void set_live_picks(std::vector<Watched>&& picks) { live_picks = std::move(picks); }
   // Uploads by what marked them (kWhy*), logged every 5 s with the textures uploaded most.
   uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
-  // And by the path they took: read on the GPU, or on the CPU (all uploads, 3D textures, memory
-  // the GPU sees through lazy-pool copies, memory it does not see).
+  // And by the path they took: read on the GPU; copied as they lie by the CPU and detiled on the
+  // GPU (memory the GPU sees through lazy-pool copies not refreshed, memory it does not see); or
+  // detiled on the CPU (all uploads, thick 3D textures).
   enum : int { kPathGpu, kPathGpuLazy, kPathCpuOnly, kPathThick, kPathLazyCopy, kPathUnmapped, kPathCount };
   static constexpr const char* kPathNames[kPathCount] = {"on the GPU", "on the GPU (lazy-pool copies refreshed)", "on the CPU (all)",
-                                                         "on the CPU (3D)", "on the CPU (lazy-pool copy)", "on the CPU (not mapped)"};
+                                                         "on the CPU (thick 3D)", "copied, detiled on the GPU (lazy-pool copy)",
+                                                         "copied, detiled on the GPU (not mapped)"};
   uint64_t path_uploads[kPathCount] = {}, path_bytes[kPathCount] = {};
   uint64_t why_logged_at = 0;
   int why_lines = 0;

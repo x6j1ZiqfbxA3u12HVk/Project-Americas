@@ -69,17 +69,42 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size);
 // own allocation, or the committed page pool where its pages lie in a row there (as
 // host_gpu_address); false when neither (native views, native_views.h).
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset);
+// As host_buffer_at, a buffer in which `address` lies a whole number of `element`-byte elements
+// from its start (`offset` a multiple of `element`): one placed on the heap of the window that
+// shows the memory, at a 64 KiB boundary below `address` (D3D12 starts a structured view at a whole
+// element of its buffer; the console's V# at any byte). False when none can be (the address not
+// on a multiple of the largest power of 2 in `element`, or memory with no heap to place on).
+bool host_aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset);
+uint64_t host_aligned_buffers();  // how many such buffers were placed (the frame summary)
+// A root view's buffer (no size: D3D12 checks no bounds): as host_buffer_at, the host memory
+// reaching as far past `address` as it can (a window kRootReach on, the whole run of lazy-pool
+// pages mapped from it in a row, with tiles).
+bool host_root_buffer_at(uint64_t address, ID3D12Resource** resource, uint64_t* offset);
+D3D12_GPU_VIRTUAL_ADDRESS host_root_address(uint64_t address);
+// For the device-lost report: what the host shows of a root view's memory at `address` (the run
+// of pages mapped from it on; of them, shown through the mirror, the committed pool's, untiled).
+std::string host_root_reach(uint64_t address);
+// Why no host buffer reaches [address, address + size) (a view made null): for the log.
+std::string host_unreachable_why(uint64_t address, uint64_t size);
+// Where a page fault's GPU address lies against the windows, the mirror's segments, the translated
+// heap and the page table (in one, or just past one); for the loss report.
+std::string host_memory_fault_owner(uint64_t va);
 // The texture views' CPU-only twins, kept with native heaps on (native_views.h): those heaps copy
 // views from them, as D3D12 copies descriptors only out of heaps shaders do not see. The twin of
 // slot `index` ({} without one), and making a slot's twin next to its own view.
 D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index);
 void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view);
 void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view);
+// The translated heap's slots: every texture view index is below it.
+constexpr uint32_t kViewSlots = 65536;
 // A shader heap index for a texture view (and its CPU handle); 0 when the heap is full.
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
 // Gives a slot back (once no submitted work reads it): the next allocation takes it. The slot
 // holds a null view until then: a stale read of it reads zeros, not a freed texture's memory.
 void release_view_slot(uint32_t index);
+// A slot whose view nothing was given (no table, heap or copy named it): free again at once, no
+// release pass of the native heaps (whose pass would make null the copies of the slot's next view).
+void release_unused_view_slot(uint32_t index);
 // The heap's slots in use, a bit each (the page table, windows, the null view, views handed out
 // and not given back): 65536 bits in 2048 words. `generation` counts the changes.
 void view_slot_bits(std::vector<uint32_t>& bits, uint64_t* generation);
@@ -101,6 +126,9 @@ const void* gpu_bytes_at(uint64_t address, uint64_t* bytes);
 // Our GPU memory alive (lazy-pool copies and how much of them is mapped, windows, the page
 // table), for the memory line.
 std::string gpu_memory_counts();
+// The title memory opened as windows (allocations or their parts; not the pool's mirror, not the
+// lazy-pool copies), as sorted [first, end) ranges that do not overlap: for the memory census.
+std::vector<std::pair<uint64_t, uint64_t>> opened_title_ranges();
 // Where the title's CPU writes the bytes the GPU sees at [address, address + size), as
 // [first, end) ranges: its views of the pages the GPU's own mapping placed, elsewhere the
 // addresses themselves. False where the GPU sees pages no view of the title's shows.

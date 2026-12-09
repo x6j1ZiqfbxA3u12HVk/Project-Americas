@@ -1,7 +1,7 @@
 #pragma once
 
-// The title's graphics settings as the user chose them for the PC (2026-12-08): ray tracing off and
-// the Series S at its performance size (its 1080p output rendered at half: 960x540). The title
+// The title's graphics settings as the user chose them for the PC (2026-12-09): a Series S with
+// ray tracing off, every other setting (render size, upscaler, ...) the title's own. The title
 // keeps its settings in a block of 0x6F8 bytes that `frame_settings_mgr_apply(manager, block,
 // flag)` (+0x1d70c40 in build 1.0.2.1) copies over the current one and applies: the boot preset,
 // the pending and the restart-pending blocks all pass through it (ref\larp-main,

@@ -98,6 +98,222 @@ What the SDK says (gdkx-docs, D3D12.X descriptor pages) and what the furthest re
 Installed (2026-12-08, `cache\shaders\lift-install\<stage>`): CS 2,610 of 2,682 (64 ray-tracing
 programs, 8 refused), VS 2,191 of 2,191, PS 12,054 of 12,056, MS 8,765, ES 195, GS 195.
 
+**A program AMD's compiler cannot finish (2026-12-08/09).** Runs 35-41 each had one compute
+pipeline that never finished: 24ea80d5 (`8ae931bd...`), a random placement with a neighbourhood
+search the back end unrolled (10,922 blocks, 1,895 tests of bit 29 of a typed buffer; 10,865 of
+the blocks inside one loop, 5,331 inside a nested one; 1,942, 1,930 and 968 early exits into
+three blocks). AMD's driver compiled it on its own thread through the whole world load while the
+process's commit grew until it ran out (run 35). In RGA (gfx1200, `rga-2.15`, its own
+`amdxc64.dll`) its memory grows steadily, about 65 MB/s for 250 s to about 19 GiB, drops, then
+climbs past the PC's 24 GiB within a minute: the two phases the 2026-11-27 measurements found
+(docs/archive/HANDOFF-2026-11-24-to-11-30.md, "The giants in AMD's driver"). A stack sample of
+the compile (dbghelp, lab) puts nearly all of it under one function of AMD's own back end, not
+its LLVM part. Lab variants of the lifted program, each past 24 GiB like the original (360 s):
+exits rerouted through guards at the joins (a selector set at each exit, passed on at each join;
+done on SSA after the optimizer it validated and ran right on the GPU in a test, 4,800 exits
+through 3,390 guards): 138 s, worse; one annotateHandle per handle (1,527 made where each
+handle is, not at each use): 306 s; the 33 unused wave ballots dropped: 288 s; scalar branches'
+conditions read from the first lane (uniform to the driver): 291 s. Earlier: the skip-optimization
+flag, removing loops, read-first-lanes kept (all 11-27, or tonight's first try). So no change of
+form found so far makes it fit; the ways on are the 11-27 ones (split it into several dispatches;
+a one-time build with the page file, which the prebuild's limit at physical memory does not allow
+now; keep shrinking it). Meanwhile a lifted program on `prebuild-skip.txt` is not made in game
+runs (its dispatches skipped, logged) until it is lifted anew (the entry then no longer stands,
+`skip_list`), so it no longer takes the process's commit.
+
+**Device losses at the world's first frames (2026-12-09).** Two kinds, both around frame 1350-1500
+(runs 33-46): DXGI_ERROR_INVALID_CALL (runs 36, 38, 39, 43, 45) and DXGI_ERROR_DEVICE_HUNG with a
+page fault (runs 33, 34, 42, 44, 46). D3D12Core's text for the first is "Removing device due to
+driver-reported app error": AMD's driver refused the arguments of a call that returns nothing
+(a view, a sampler, a descriptor copy, a tile mapping; a recording call's would fail its list's
+Close), and DRED holds nothing (no list in flight). `AMERICAS_FIND_REMOVAL=1`
+(`present/removal_watch.cpp`) reads the removed reason after each such call and each submission
+(a kernel call, 0.74 us) and logs the first call that finds the device gone, with its arguments.
+Run 45 named it: a raw buffer SRV of no elements (a title V# of under 4 bytes; `make_buffer` made
+`bytes / 4` = 0 elements; the CBV path already knew a misaligned CBV does the same). Such a view
+reads nothing on the console (a load past its records reads 0): now null, counted ("buffer of
+fewer bytes than one element"), with D3D12's other two buffer-view limits counted where a V# can
+pass them (structured strides over 2048 bytes: null; typed views of over 2^27 texels: the first
+2^27). The page faults are a different cause: a mesh ExecuteIndirect (type 10) reads a heap slot
+far past the host view heap (run 42: programs 6e2880d5, slot 59,841,792; run 46: 106080d5, slot
+10,883,200, the program whose andn2 fault was fixed on 12-08), so a heap index from data that is
+wrong when it runs (as e6be80d5's in run 25).
+
+**Slow frames at the world's first frames (2026-12-09).** Runs 49-50 at frames 1500-1524: 3.3 s a
+frame on average, 7.5 s at 1520-1524, the GPU busy 33-88 ms of it (`AMERICAS_GPU_TIMING`). The CPU
+side: the scans before submissions took 2.7 s a frame (about 14 of them), 1.5 s of it in image_of
+(the bindings' views of a T#: their lock, a texture made from title memory if new), all under the
+native lock, which the title's recording threads take for every table (native_make_tables) and
+every heap handle (native_gpu_handle): a third of their time waiting on it (`AMERICAS_SAMPLE`,
+run 49's last 30 s). A queue's wait for a value a later list writes held its queue 2 s before it
+was let go, about once a frame: the list that writes it was not yet submitted (the CPU's slowness,
+not a cause of its own). And the T#s no texture was made of were asked again every scan, their
+2-second negative cache shorter than a frame: those were our own T#s of cubes and 3D textures in
+title memory (1x1 RGBA8 3D textures in SW_4KB_S_X and 1x1 cubes, the title's placeholders), which
+`bind_texture_view` wrote and then made nothing of, and 2D array views, written as 2D. Changed:
+cubes (type 11), 2D arrays (type 13, their slices in dword 4: DEPTH the last, BASE_ARRAY the first)
+and 3D textures in every mode are made from title memory (the SDK's texture layouts: an array is
+its slices' mip chains end to end, a cube a 2D array of 6; layout.cpp already laid them out so,
+the uploads go by subresource) and viewed as lifted programs declare them (TextureCube,
+TextureCubeArray, Texture2DArray, Texture3D); the scans and tables no longer ask the bindings under
+the native lock (a slot of an unknown T# is left changed, the scan asks with the lock let go, then
+makes those slots under it again); native_gpu_handle and native_heaps_for read the heaps' places
+without it; the asks are counted by outcome and by T# type in the frame summary.
+
+Then the native lock's holder sat in `GpuMemory::open` (make_buffer < host_buffer_at < buffer_at):
+VirtualQuery, slow while the write watch's protection changes hold the address space's lock, and
+open's walk of an allocation's regions (thousands: the write watch splits them). Changed: an
+allocation's size is kept by its base and checked with two queries; buffer_at looks in the open
+title windows, the pool's pages and the mirror before open asks VirtualQuery (which opens only
+private memory, never those mapped pages); a range D3D12 refused is not asked again for 2 s and
+told so without a query. Run 53: the title's recording threads waited on the lock 2.2 of 100
+thread-seconds (run 52: 53.9), 1807 frames by 130k storage requests, no loss.
+
+Then what lifted mode ran and did not need, and the bindings' walks of every texture (run 53's
+sampler and counters; the loading screen fell from 33 ms a frame to 300-800 ms while the world's
+textures were made behind it). Removed in lifted mode: the translated programs' binding table (a
+hash of every image built and uploaded, up to 16 MiB, at each submission that made or dropped a
+texture, under the bindings' lock the title's threads making views wait for), its misses' and
+the feedback buffer's readbacks; a dropped texture is in no table (version 0), so it waits only for
+the native heaps' copies and its fence. Removed: the memory line's census of every texture's held
+levels (a memory query a level of 50,000 textures under that lock). Changed: the textures are
+indexed by address and by view slot (an erase moves the last into the gap), so a new texture's
+overlap check, the next texture's start, a T# named again and the title writes look up instead of
+walking every texture; check_live sorts and merges the written ranges and passes over the textures
+once; a texture from title memory is made (D3D12's calls, its levels' memory queries) with the
+bindings' lock let go, and a scan asks its unknown T#s on every hardware thread. Run 54 (CPU timing
+on): 1918 frames by 130k storage requests, no loss; the world's last frames 1.12 s each (run 53:
+5.4 s), the loading screen's 113-392 ms (run 53: 223-1846 ms), texture asks 98 ms a world frame
+(run 53: 934 ms). What is left of a world frame: the submissions' path 55 ms each (about 12 a
+frame: uploads 17 ms, the scan about 20 ms, the page table 9 ms, live checksums 6 ms), under one
+lock in submission order; the title's recording 450 us an ExecuteIndirect, 230 us a Dispatch.
+
+Then the work the submissions and recordings did for nothing (run 54's counters). Tables make a
+slot only when its range type differs from what it holds (they read and compared every bound slot:
+4,988,360 unchanged); a scan makes words of no texture kind the host makes null without asking the
+bindings (run 55: 1,007,458) and leaves a slot that holds that null already (1,488,136 not written
+again; nulls written 142,486, run 54: 1,470,643); counters build their text only for the lines
+they print; the copy and shadow lists of a slot drop dead entries when full (they grew without
+end). Recording: ExecuteIndirect builds its text only for DRED or a watch, draw counts and DRED
+names take no global lock (names per recording), lifted draws make no second table pass. Uploads:
+memory the GPU does not see as the CPU does is copied as it lies into the upkeep's upload buffer
+and detiled on the GPU (a root SRV over that buffer, the same program; only thick 3D textures are
+detiled on the CPU now). Levels on demand: a texture whose title memory holds larger levels gets
+their memory in place (a heap and a tile mapping on the upload workers, a new view from the new
+first level; the old view goes as a dropped texture's): run 55 grew 2,401 so, none made again (run
+54: about 290 a world frame dropped and made again). CPU timing splits the scans, the shadows and
+the uploads' choice, reads and commands. Run 55: 1829 frames by 130k storage requests, no loss.
+World frames 1500-1800: 224 ms on average (run 54: 225 ms), the best stretches 97 and 143 ms (run
+54: 234 ms). Per submission now: choosing uploads 21-33 ms, the scan 19-27 ms, CPU reads 7-14 ms,
+the page table 8-16 ms, live checksums 6-11 ms; recording 250 us-1.2 ms an ExecuteIndirect (title
+threads wait in host_compute_pipeline_waiting for pipelines loading from the library). Both runs
+end in the world's entry (root views' runs 4,200 to 6,161): run 55 spent 50 s there (run 54: 11 s),
+and title windows for root views' reach grew 0.8 to 5.0 GiB, staging and upload buffers to 4 GiB
+(2.1 GiB of them waiting for the release thread), video memory past its budget (15.5 of 14.4 GiB),
+RAM 65 MiB free: 49,551 textures dropped for the budget and made again, frames 2.5-12 s.
+
+Memory as the game keeps it (runs 56-58, 2026-12-09). The title holds a fixed pool of physical
+pages (7.0 GiB) and reuses it; what it binds is what its descriptor heaps name. So drops for the
+budget go by the native heaps: every native slot keeps the bindings view it copies, and a count per
+view says how many title heap slots name it (native_view_refs). Budget drops take unmapped textures
+first, then those no heap names, then the least recently used of the named. Video memory "not in
+the ledger" was AMD's granule: every heap and committed resource from 64 KiB up takes 256 KiB at
+least, in 256 KiB steps (measured on the RX 9060 XT: a 64 KiB texture took 256 KiB, a 1408 KiB one
+1536 KiB; placed side by side in one heap, each took its size; committed textures of 16 KiB are
+packed). Textures now take tiles of a pool of 64 MiB heaps (texture_pool.cpp): a placed texture
+one run of tiles, a reserved one (levels on demand) any tiles, given back when the resource goes.
+Upload and staging memory: one heap each, a ring (each upkeep's buffer placed in it, its span free
+when the fence passes; an aliasing barrier for the staging buffer), not a buffer an upkeep. The
+release thread runs at normal priority (below normal, it fell 2.1 GiB behind in run 55). The
+uploads' choice is timed in parts (levels grown, write watches, lazy-pool copies). Run 56 against
+run 55 at the same frames (1800-1830): not in the ledger 187-381 MiB (2.5-3.4 GiB), local video
+memory 10-11.5 GiB of 13.8-15.1 (15.7 of 14.4), budget drops 0 (49,551), frames 94-169 ms
+(750 ms-12 s), upload and staging rings 256 MiB each (4 GiB of buffers). Per submission at the
+world's entry: choosing uploads 11 ms (levels grown 4, lazy-pool copies 4, write watches 2), the
+page table 12 ms, the scans 18 ms.
+
+Run 56 ended at frame 2021 on our own T# of a depth target's stencil view (format 22,
+X32_TYPELESS_G8X24_UINT) whose target's view had gone: made from title memory, D3D12 makes the
+texture but its view removes the device (a probe: any SRV of a 2560x1440 texture of format 22,
+0x887a0001). Such T#s (depth and depth-plane view formats; only ours have them, the title's are
+colour formats) make no texture now. Run 57 hung the GPU at frame 1939 (0x887a0006, no page
+fault): a deferred light's cube (36 indices, 4 instances; PS 7fa880d52437ff03, no loops; the same
+draw ran in runs 55 and 56). The pool had changed what a texture holds before its first upload:
+another texture's tiles (a fresh heap of its own was zeros), and run 57 left first uploads for a
+later upkeep 609 times, most at the world's entry, where it hung. First uploads are not left for
+later now (the allowances hold back uploads of textures that have their contents already).
+World entry costs found in run 57: mesh pipelines compiled there (3 not in the library: draws
+waited 3 s each, 8 s of DispatchMesh in 10 s), buffer slots made at about 7 us each (400k in 19
+frames), the scans' comparing (12.6 s of 24.8 s over the run).
+Run 58 (first uploads not left for later): 37,686 first uploads went past the allowances by frame
+1800 (each would have shown another texture's tiles), the upkeep 24 ms a submission on average
+(run 57: 30 ms), RAM at the world's entry 1.8 GiB free at frame 1800 (run 57: 5.4 GiB; the
+upload ring 512 MiB, title windows 1.3 GiB in RAM), 0.35 GiB at the end. It lost the device at
+frame 1803 on the mesh ExecuteIndirect of PS 106080d5cbaffe03 again: a page fault 2.5 GiB past the
+host view heap (slot 86,430,976), a heap index from data wrong when it runs (runs 42-52's fault;
+not the pool's). The light draw run 57 hung in ran without hanging (AMERICAS_DESCRIBE_DRAWS on it:
+a snapshot of every instance's views is kept and written at a loss; 39 kept).
+
+Views of one level or slice (2026-12-09). The title's views of a texture's level (a UAV of mip N,
+an SRV from mip N) and its target views of a level or slice were all taken as the first: our T#s
+had no levels and the target records no subresource. The compute chain that writes each level
+of the 1280x720 R11G11B10 texture from the one above landed every level in the first level's
+top-left corner (a screenshot: the frame repeated smaller and smaller toward the corner), and
+the faces of the 3- and 6-slice shadow maps all in their first slice. Our T#s now carry the
+view's levels as the console's do (BASE_LEVEL, LAST_LEVEL; GPU-written textures only), each its
+own image with views of that level; render-target and depth records carry mip, first slice and
+count (their 64-byte descriptors). Run 59 (that and the describers on 106080d5 and 7fa880d5):
+no device loss, frame 2773, the furthest yet; it ended at 120k storage requests on the title's
+own crash: a 64 KiB commit refused at the run's memory limit (27.6 GiB: the process's private
+commit, 20.0 GiB, and the title's 7.6 GiB of pages), then a read of the memory it did not get
+(0xc0000005 at +0x17df6c). Process commit rose 17.8 to 20.0 GiB in frames 2700-2773, in 64 MiB
+write-combined steps (driver memory: shared GPU memory 2.4 to 3.4 GiB), RAM 1.9 GiB free.
+
+Where the memory goes (2026-12-09). Measured outside the game first (a probe on this PC's AMD
+driver): every D3D12 heap or committed resource, in video memory or in RAM, is a private
+write-combined region of its own size charged to the process's commit, so a byte of video memory
+costs a byte of commit; windows over title memory cost none. The memory thread now logs `memory
+owners` (every 10 s, on 1 GiB of growth and when the limit refuses a commit): one walk of the
+address space split into video memory, GPU memory in RAM (ours by the ledger, the driver's), the
+game's allocations (title memory's own list) and images (the loader's list), heaps (our C++ heap
+and the game's malloc by striped counts: our operator new and delete are ours, americas_rt only),
+thread stacks, and what is not seen; beside it the game's physical pages. Run 60 (16.1 GiB of
+commit): video memory 9.4 GiB, GPU memory in RAM 0.4, the game's committed allocations and image
+4.8, heaps and the rest 1.5 (ours 0.5, the driver's and Windows' 1.0), stacks 13 MiB; the game's
+pages 5.1 GiB touched of 7.0 in use. Nothing leaked: the game ran as a Series X (`console = auto`
+and no device type: it read `ConsoleMode` under HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM,
+missing on a PC) and sized itself for one: 13.5 GiB of title memory, 4K targets, 11.4 GiB of its
+own. The device type is now answered from the console setting (0x60 Series S, 0x64 Series X; SDK
+page XSystemDeviceType, ref\larp-main `xsystem.rs` device_type), Series S by default; the title's
+XMemGetWorkingSetStatistics counts its own allocations and malloc as well as its physical pages;
+the texture budget is bounded by the commit the run has left as well as DXGI's budget. Run 60
+lost the device (0x887a0020) with AMERICAS_WATCH_COMMITS on (it patches heap functions in the
+driver's modules); not used since.
+
+A Series S as the console has it (2026-12-09, runs 61-66; the user: a Series S with ray tracing off,
+every other setting the title's own). The title's ray-tracing settings are the five fields we set
+(title_settings.cpp); its lighting (screen probes, irradiance cache), distant and laser-light
+shadows still trace rays with no setting of their own: 12 programs with ray queries, none lifted,
+asked for as a Series X too (run 58). As a Series S the title upscales with AMD's FidelityFX
+(amd_fidelityfx_upscaler_xbox.dll; frame_upscaler_pick_mode +0x7e93f0 picks it on a Series S,
+the caps' 0x40 always set): it makes its resources with device slot 76, CreateCommittedResourceX
+(run 61 crashed on it), sizes its uploads with slot 38, GetCopyableFootprints (run 63: its HRESULT
+check threw), and asks pipeline slot 11 for a blob it may go without. Its 20 programs are in its
+DLL, not the game's archives (kept in cache\shadersuntime as .cpipe): until they are lifted
+its passes are skipped and the 3D picture is black (run 66, after loading). The title presents
+two planes as a Series S (run 60 as a Series X: one at 3840x2160): its picture, 1920x1080, and a
+3840x2160 HUD in front with the loading screens and the interface; we showed the first only, so
+loading screens were black. The presenter now puts the planes together as the console's display
+does (SDK page hardware-overlays: plane 0 behind, premultiplied alpha, each from its source
+rectangle to its destination). Run 66: the loading screens shown; no device loss to 130k storage.
+Runs 62 and 65 lost the device (0x887a0006, a GPU hang) in CS_DefragHeap_ProcessFreeRequests
+(85d880d5..., 1x1x1), the title's GPU heap defragmenting, never run as a Series X: each
+submission spent ~750 ms in the page table's upkeep (UpdateTileMappings) for 16 s before.
+Memory as a Series S (run 62, 16.5 GiB of commit): video memory 9.7 GiB (ours 9.4), GPU memory in
+RAM 1.6 (uploads 1.0), the game's allocations 3.0 and images 0.18, heaps 1.9 (ours 0.5); the
+game's pages 5.0 GiB touched: the game holds 8.1 GiB (the console gives 7.8), our textures' copies
+in video memory are the rest.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to
@@ -105,8 +321,8 @@ compare pictures; never for game runs, which are lifted only).
 
 Still open in the heaps: tables with unbounded ranges and programs that index the heaps directly
 (SM 6.6) need every slot the title wrote, not only those tables name (the title's heap pages
-written: a write watch); views D3D12's alignments refuse (a copy per submission); texture views
-of other dimensions than the bindings make (cubes, 3D and arrays from title memory).
+written: a write watch); views D3D12's alignments refuse (a copy per submission); 2D views of one
+slice of an array texture from title memory (still not made).
 
 ## Order of work
 

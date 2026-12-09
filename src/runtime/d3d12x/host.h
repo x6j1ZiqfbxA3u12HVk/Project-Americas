@@ -24,8 +24,10 @@ namespace am::rt::d3d12x {
 ID3D12Resource* host_texture(const void* console_resource, bool create = true);
 // Host render-target and depth views (format 0: the resource's own, made typed for depth).
 // ptr 0 when none can be made.
-D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format);
-D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format);
+// Views of `texture` to draw into: of mip `mip`, slices from `first_slice` (`slices` of them,
+// 0: to the last), as the title's view names them (ViewInfo).
+D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format, uint32_t mip = 0, uint32_t first_slice = 0, uint32_t slices = 0);
+D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format, uint32_t mip = 0, uint32_t first_slice = 0, uint32_t slices = 0);
 // The formats host_rtv and host_dsv give a texture's views.
 DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format);
 DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format);
@@ -135,6 +137,17 @@ bool split_program_made(const std::string& marker);
 // dispatched (wanted-first.txt, dispatched.txt); "all" for those, then every other compute
 // program in rt<N>, smallest first. Returns how many failed.
 int prebuild_compute_pipelines(const std::string& markers, const std::wstring& cache);
+// Lifted mode: a title root signature a lifted compute pipeline was made with, kept for the
+// prebuild below (<cache>\d3d12\title-roots\<hash>.rs, listed in compute.txt), once each.
+void note_compute_title_root(const void* title_root);
+// Lifted mode's compute pipelines before a run (americas --compile lifted, prebuild.ps1 -What
+// lifted): each installed lifted compute program with each title root signature runs made lifted
+// compute pipelines with (note_compute_title_root), merged as the runtime merges them: the same
+// pipeline under the same library name, which the game then loads instead of compiling. A
+// program whose own root signature does not fit a title one is not built with it. The programs
+// runs dispatched (used.txt) first, then the rest, smallest first. `only`: one marker (the
+// supervisor's suspect), else all. Returns how many failed.
+int prebuild_lifted_compute(const std::wstring& cache, const std::string& only = std::string(), bool used_only = false);
 // A program a draw or dispatch waited for: listed in rt<N>\wanted-first.txt, which the next
 // `am-shaders precompile` compiles before everything else.
 void note_wanted(const std::string& marker);

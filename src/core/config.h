@@ -12,7 +12,7 @@ struct Config {
   std::filesystem::path ini_path;  // <root>\americas.ini
   bool ini_found = false;
   std::filesystem::path game_dir;  // the unpacked game; read-only; empty when not configured
-  std::string console = "auto";    // auto, series_s or series_x
+  std::string console = "series_s";  // series_s (the user, 2026-12-08), series_x or auto
   bool shader_service = true;      // game runs start `am-shaders serve` (shader_service = on|off)
   unsigned shader_jobs = 0;        // its compiles at a time; 0 = about half the host's threads
 

@@ -85,8 +85,14 @@ def clip(s, width):
 
 def bar(fraction, width, colour):
     fraction = max(0.0, min(1.0, fraction))
-    full = int(round(fraction * width))
+    full = int(fraction * width)  # down: a bar is full only when all is done
     return colour + "█" * full + GREY + "░" * (width - full) + RESET
+
+
+def percent(fraction, width):
+    """A share as whole percent, rounded down: 100 % only when nothing is missing (user, 2026-12-08:
+    12,054 of 12,056 showed 100 %)."""
+    return f"{int(max(0.0, min(1.0, fraction)) * 100):{width}d}%"
 
 
 def number(n):
@@ -166,8 +172,9 @@ class Tables:
                     if len(parts) < 3:
                         continue
                     name, stage, status = parts[0], parts[1], parts[2]
-                    st = stages.setdefault(stage, {"status": {}, "reasons": {}, "lifted": []})
+                    st = stages.setdefault(stage, {"status": {}, "reasons": {}, "lifted": [], "rows": {}})
                     st["status"][status] = st["status"].get(status, 0) + 1
+                    reason = ""
                     if status == "lifted":
                         st["lifted"].append(name)
                     else:
@@ -175,6 +182,7 @@ class Tables:
                         reason = re.sub(r"\(dword \d+\)|\b0x[0-9a-f]+\b|\b\d+\b", "#", message).strip() or status
                         reason = re.sub(r"^dword #:\s*", "", reason)
                         st["reasons"][reason] = st["reasons"].get(reason, 0) + 1
+                    st["rows"][name] = (status, reason)
         except OSError:
             return None
         folder = os.path.dirname(path)
@@ -189,9 +197,9 @@ class Tables:
             found = []
             for part in self.pool.map(read_markers, groups):
                 found.extend(part)
-            for (stage, _), m in zip(names, found):
+            for (stage, n), m in zip(names, found):
                 if m:
-                    markers.setdefault(stage, []).append(m)  # one a program (programs in several containers share one)
+                    markers.setdefault(stage, {})[n] = m  # one a program (programs in several containers share one)
         rows = sum(sum(st["status"].values()) for st in stages.values())
         return {"stages": stages, "markers": markers, "mtime": os.path.getmtime(path), "installed": installed, "runtime": runtime,
                 "rows": rows}
@@ -329,8 +337,23 @@ def game_state(logs, running):
     lines, _ = read_tail(path, 8 << 20)
     if not lines:
         return None
-    s = {"name": name, "frame": 0, "storage": 0, "compute": None, "graphics": None, "skips": {}, "crash": "", "made_lines": [0, 0]}
+    s = {"name": name, "frame": 0, "storage": 0, "compute": None, "graphics": None, "skips": {}, "crash": "", "made_lines": [0, 0],
+         "made": None, "now": ""}
     for l in lines:
+        # The pipeline maker's own count (every pipeline the game asked for, by kind: made of asked,
+        # from the library, compiled by the driver in this run, failed; then what it compiles now).
+        # The frame lines' "compute pipelines N made" and "lifted pipelines: graphics N made" count
+        # other things (run 26: 8 and 30 while the game had 682 compute and 142 graphics).
+        if l.startswith("pipelines being made: "):
+            made = {}
+            for kind, done, asked, lib, now_, failed in re.findall(
+                    r"(compute|graphics|mesh) pipelines (\d+) of (\d+) \((\d+) from the library, (\d+) compiled now, (\d+) failed\)", l):
+                made[kind] = tuple(int(x) for x in (done, asked, lib, now_, failed))
+            if made:
+                s["made"] = made
+                m = re.search(r"; now: (.*)$", l)
+                s["now"] = m.group(1).strip() if m else ""
+            continue
         m = re.match(r"frame (\d+): ", l)
         if m:
             s["frame"] = max(s["frame"], int(m.group(1)))
@@ -427,34 +450,38 @@ def picture(root, tables, background, logjob, width, plain):
         pass
     procs, asked_at, runtime_count = background.get()
 
-    # Per stage: lifted from the newest table holding at least 90 % of its shaders; installed and
-    # compiled from the newest install table of it (it grows while an install runs).
+    # Per stage: lifted from the newest table holding at least 90 % of its shaders, with the later
+    # (smaller) lifts of that stage over it, program by program; installed and compiled from every
+    # install table of it (a small install of a few programs, lift-install\rest-cs, made the newest
+    # table alone show 8 of 2,610 installed, 2026-12-08).
     per = {}
     reasons = {}
     for stage in ["CS", "VS", "PS", "MS", "ES", "GS"]:
         total = int(totals.get(stage, 0))
+        tables_of = sorted((t for t in found.values() if t["stages"].get(stage) and not t["runtime"]), key=lambda t: t["mtime"])
         best = None
-        newest_install = None
-        for path, t in found.items():
-            st = t["stages"].get(stage)
-            if not st or t["runtime"]:
-                continue
-            if t["installed"] and (newest_install is None or t["mtime"] > newest_install["mtime"]):
-                newest_install = t
-            if total and sum(st["status"].values()) < 0.9 * total:
-                continue
-            if best is None or t["mtime"] > best["mtime"]:
+        for t in tables_of:
+            if not total or sum(t["stages"][stage]["status"].values()) >= 0.9 * total:
                 best = t
-        lifted = best["stages"][stage]["status"].get("lifted", 0) if best else 0
+        rows = {}
         if best:
-            for r, n in best["stages"][stage]["reasons"].items():
-                reasons[(stage, r)] = n
-        markers = newest_install["markers"].get(stage, []) if newest_install else []
-        per[stage] = (total, lifted, sum(1 for m in markers if m in installed_files), sum(1 for m in markers if m in compiled))
+            rows = dict(best["stages"][stage]["rows"])
+            for t in tables_of:
+                if t["mtime"] > best["mtime"]:
+                    rows.update(t["stages"][stage]["rows"])
+        lifted = sum(1 for status, _ in rows.values() if status == "lifted")
+        for status, r in rows.values():
+            if status != "lifted":
+                reasons[(stage, r)] = reasons.get((stage, r), 0) + 1
+        markers = {}  # program -> marker, over every install table of the stage
+        for t in tables_of:
+            if t["installed"]:
+                markers.update(t["markers"].get(stage, {}))
+        per[stage] = (total, lifted, sum(1 for m in markers.values() if m in installed_files), sum(1 for m in markers.values() if m in compiled))
     # The shaders the game makes while it plays.
     rt_tables = [t for t in found.values() if t["runtime"]]
     rt = max(rt_tables, key=lambda t: t["mtime"]) if rt_tables else None
-    rt_markers = [m for ms in rt["markers"].values() for m in ms] if rt else []
+    rt_markers = [m for ms in rt["markers"].values() for m in ms.values()] if rt else []
     rt_lifted = sum(st["status"].get("lifted", 0) for st in rt["stages"].values()) if rt else 0
     rt_total = max(runtime_count or 0, rt["rows"] if rt else 0)
     if rt:
@@ -478,14 +505,14 @@ def picture(root, tables, background, logjob, width, plain):
     def cell(n, total):
         f = share(n, total)
         c = colour_for(f)
-        return pad(f"{c}{number(n):>7}{RESET} {GREY}{f * 100:4.0f}%{RESET}", cols[2])
+        return pad(f"{c}{number(n):>7}{RESET} {GREY}{percent(f, 4)}{RESET}", cols[2])
 
     def row(label, total, lifted, installed, done, bold=False):
         overall = (share(lifted, total) + share(installed, total) + share(done, total)) / 3
         name = f"{BOLD} {label}{RESET}" if bold else f" {label}"
         tot = f"{BOLD}{number(total)}{RESET}" if bold else number(total)
         return (pad(name, cols[0]) + pad(tot, cols[1], True) + "   " + cell(lifted, total) + cell(installed, total) + cell(done, total) +
-                bar(overall, 16, colour_for(overall)) + f" {overall * 100:3.0f}%")
+                bar(overall, 16, colour_for(overall)) + f" {percent(overall, 3)}")
 
     sums = [0, 0, 0, 0]
     for label, stages in ROWS:
@@ -500,7 +527,8 @@ def picture(root, tables, background, logjob, width, plain):
     out.append("")
 
     # The game's pipelines.
-    running = any(describe_process(cmd)[0] == "americas" for _, _, cmd in procs)
+    # A game run, not the prebuild (the same program with --compile).
+    running = any(name == "americas" and "--compile" not in args for name, args in (describe_process(cmd) for _, _, cmd in procs))
     g = game_state(os.path.join(root, "logs"), running)
     out.append(f"{BOLD} IN THE GAME{RESET}  {GREY}{g['name'] if g else 'no game run yet'}{RESET}")
     if g:
@@ -513,9 +541,25 @@ def picture(root, tables, background, logjob, width, plain):
             made_g, refused_g, missing = g["graphics"]
         else:
             made_g, refused_g, missing = g["made_lines"][0], g["made_lines"][1], None
-        out.append(f"   Pipelines compiled:        {GREEN}{number(made_g)}{RESET} graphics, {GREEN}{number(made_c)}{RESET} compute")
         red = lambda n: f"{RED if n else GREY}{number(n)}{RESET}"
-        out.append(f"   Refused by the driver:     {red(refused_g)} graphics, {red(refused_c)} compute")
+        if g["made"]:
+            parts, comp, fail = [], [], []
+            for kind in ("compute", "graphics", "mesh"):
+                if kind not in g["made"]:
+                    continue
+                done, asked, lib, now_, failed = g["made"][kind]
+                parts.append(f"{GREEN}{number(done)}{RESET} of {number(asked)} {kind}")
+                comp.append(f"{number(now_)} {kind}")
+                fail.append(f"{red(failed)} {kind}")
+            libs = sum(v[2] for v in g["made"].values())
+            out.append("   Pipelines made:            " + ", ".join(parts))
+            out.append("   Compiled by the driver:    " + ", ".join(comp) + f"   {GREY}(this run; {number(libs)} came from the library){RESET}")
+            if g["now"]:
+                out.append(f"   Compiling now:             {YELLOW}{g['now'][:110]}{RESET}")
+            out.append("   Refused by the driver:     " + ", ".join(fail))
+        else:
+            out.append(f"   Pipelines compiled:        {GREEN}{number(made_g)}{RESET} graphics, {GREEN}{number(made_c)}{RESET} compute")
+            out.append(f"   Refused by the driver:     {red(refused_g)} graphics, {red(refused_c)} compute")
         need = f"{red(missing)} shaders" if missing is not None else "—"
         out.append(f"   Missing a lifted shader:   {need}, {red(waiting_c)} compute pipelines waiting for one")
         sk = g["skips"]
@@ -541,7 +585,7 @@ def picture(root, tables, background, logjob, width, plain):
         state = f"{GREEN}▶{RESET}" if alive else f"{RED}■ stopped{RESET}"
         if total_job:
             f = share(job["done"], total_job)
-            progress = f"{number(job['done'])} of {number(total_job)}  {bar(f, 20, CYAN)} {f * 100:3.0f}%"
+            progress = f"{number(job['done'])} of {number(total_job)}  {bar(f, 20, CYAN)} {percent(f, 3)}"
         else:
             progress = f"{number(job['done'])} shaders"
         speed_text = f"{speed * 60:.0f} a minute" if speed > 0 else "measuring speed"

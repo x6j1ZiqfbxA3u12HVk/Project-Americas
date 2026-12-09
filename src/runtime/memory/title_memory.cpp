@@ -44,6 +44,15 @@ const PlaceholderApi& placeholders() {
   return api;
 }
 
+}  // namespace
+
+HANDLE memory_limit_event() {
+  static const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  return event;
+}
+
+namespace {
+
 uint64_t private_commit() {
   PROCESS_MEMORY_COUNTERS_EX counters{};
   counters.cb = sizeof counters;
@@ -198,6 +207,12 @@ void* TitleMemory::allocate(const ConsoleRequest& request) {
       SetLastError(ERROR_INVALID_ADDRESS);
       return nullptr;
     }
+    uint64_t was = 0;
+    if (const Region* old = region_at(request.address, &was)) {
+      region.origin = old->origin, region.origin_size = old->origin_size;
+    } else {
+      region.origin = request.address, region.origin_size = h.size;
+    }
     add_region(request.address, region);
     return ptr(request.address);
   }
@@ -228,6 +243,7 @@ void* TitleMemory::allocate(const ConsoleRequest& request) {
     ++refused_;
     return nullptr;
   }
+  region.origin = reinterpret_cast<uint64_t>(p), region.origin_size = h.size;
   if (h.type & MEM_RESERVE) add_region(reinterpret_cast<uint64_t>(p), region);
   return p;
 }
@@ -343,6 +359,10 @@ bool TitleMemory::ensure_pool() {
   }
   allocated_.assign((capacity_ + 63) / 64, 0);
   committed_.assign((capacity_ + 63) / 64, 0);
+  fresh_.assign((capacity_ + 63) / 64, 0);
+  slot_of_.resize(capacity_ - lazy_pages_);
+  owner_of_.resize(capacity_ - lazy_pages_);
+  for (uint64_t k = 0; k < capacity_ - lazy_pages_; ++k) slot_of_[k] = owner_of_[k] = static_cast<uint32_t>(k);
   for (uint64_t i = lazy_pages_; i < capacity_; ++i) set_bit(committed_, i);  // committed with the section
   committed_count_ += capacity_ - lazy_pages_;
   logf("memory: physical page pool of %s (%llu pages of 64 KiB), %s of them committed for the GPU",
@@ -440,6 +460,48 @@ bool TitleMemory::allocate_pages(uint64_t flags, uint64_t count, uint64_t* pages
   }
   uint64_t& hint = lo ? hint_gpu_ : hint_;
   uint64_t i = std::max(hint, lo), given = 0;
+  // The whole request on one free run of the pool when there is one: a run is mapped as one view,
+  // and the title's large buffers (its 174 MiB indirect/UAV buffer) reach the GPU through the pool
+  // window only over consecutive pool pages. Otherwise the first free pages from the hint.
+  if (count > 1) {
+    auto find_run = [&](uint64_t from, uint64_t to) -> uint64_t {
+      uint64_t run = 0;
+      for (uint64_t k = from; k < to;) {
+        if ((k & 63) == 0 && k + 64 <= to) {
+          const uint64_t w = allocated_[k >> 6];
+          if (w == ~uint64_t{0}) { run = 0; k += 64; continue; }
+          if (w == 0) {
+            run += 64;
+            k += 64;
+            if (run >= count) return k - run;
+            continue;
+          }
+        }
+        if (test_bit(allocated_, k)) run = 0;
+        else if (++run == count) return k + 1 - count;
+        ++k;
+      }
+      return UINT64_MAX;
+    };
+    uint64_t at = find_run(i, hi);
+    if (at == UINT64_MAX && i > lo) at = find_run(lo, hi);
+    if (at != UINT64_MAX) {
+      for (uint64_t k = at; k < at + count; ++k) {
+        set_bit(allocated_, k);
+        pages[given++] = (k + 1) * kFramesPerPage;
+      }
+      i = at + count;
+      if (lo) {
+        for (uint64_t k = at; k < at + count; ++k) set_bit(fresh_, k);
+        // Records of earlier allocations over these (freed) pages are stale.
+        auto g = groups_.upper_bound(at);
+        if (g != groups_.begin() && std::prev(g)->first + std::prev(g)->second.count > at) --g;
+        while (g != groups_.end() && g->first < at + count) g = groups_.erase(g);
+        groups_[at] = Group{count};
+        normalize_group(at, count);
+      }
+    }
+  }
   while (given < count) {
     if (i >= hi) i = lo;
     if ((i & 63) == 0 && i + 64 <= hi && allocated_[i >> 6] == ~uint64_t{0}) {
@@ -448,13 +510,14 @@ bool TitleMemory::allocate_pages(uint64_t flags, uint64_t count, uint64_t* pages
     }
     if (!test_bit(allocated_, i)) {
       set_bit(allocated_, i);
+      if (i >= lazy_pages_) set_bit(fresh_, i);
       pages[given++] = (i + 1) * kFramesPerPage;
     }
     ++i;
   }
   hint = i;
   allocated_count_ += count;
-  peak_ = std::max(peak_, allocated_count_);
+  peak_ = std::max(peak_, allocated_count_.load());
   logf("memory: %s of physical pages (flags 0x%s), %s in use", format_bytes(count * kPage).c_str(), hex(flags).c_str(),
        format_bytes(allocated_count_ * kPage).c_str());
   return true;
@@ -475,10 +538,83 @@ bool TitleMemory::free_pages(uint64_t count, const uint64_t* pages) {
     }
     // Views still showing the page keep showing it until unmapped, as on the console.
     clear_bit(allocated_, i);
+    clear_bit(fresh_, i);
     --allocated_count_;
   }
   if (!ok) SetLastError(ERROR_INVALID_PARAMETER);
   return ok;
+}
+
+void TitleMemory::swap_slots(uint64_t i, uint64_t j) {
+  const uint64_t a = i - lazy_pages_, b = j - lazy_pages_;
+  std::swap(slot_of_[a], slot_of_[b]);
+  owner_of_[slot_of_[a]] = static_cast<uint32_t>(a);
+  owner_of_[slot_of_[b]] = static_cast<uint32_t>(b);
+  ++moved_;
+}
+
+// A new allocation's pages back on their own slots where earlier moves left them elsewhere:
+// swapped with the slot's owner when that page is free or fresh too.
+void TitleMemory::normalize_group(uint64_t start, uint64_t count) {
+  for (uint64_t i = start; i < start + count; ++i) {
+    const uint64_t want = i - lazy_pages_;
+    if (slot_of_[want] == want) continue;
+    const uint64_t j = lazy_pages_ + owner_of_[want];
+    if (test_bit(allocated_, j) && !test_bit(fresh_, j)) continue;
+    swap_slots(i, j);
+  }
+}
+
+// Fresh pages of one allocation take its slots in the order of the title addresses they are
+// mapped at: from the start of the reservation when the allocation fits there from it (the
+// title maps an allocation into a reservation of its size, in parts and out of order), else
+// from this mapping's start.
+void TitleMemory::place_fresh(uint64_t address, const std::vector<uint64_t>& index) {
+  const uint64_t count = index.size();
+  if (!count || index[0] < lazy_pages_) return;
+  auto g = groups_.upper_bound(index[0]);
+  if (g == groups_.begin()) return;
+  --g;
+  const uint64_t start = g->first, n = g->second.count;
+  if (index[0] >= start + n) return;
+  // The whole reservation the title cut this piece from (it maps one allocation across pieces).
+  uint64_t base = 0, region = 0, piece = 0;
+  if (const Region* r = region_at(address, &piece)) base = r->origin, region = r->origin_size;
+  if (g->second.anchor == UINT64_MAX && test_bit(fresh_, index[0])) {
+    g->second.anchor = region && address >= base && (address - base) / kPage + count <= n ? base : address;
+  }
+  const uint64_t anchor = g->second.anchor, moved = moved_;
+  uint64_t stale = 0, outside = 0, busy = 0;
+  for (uint64_t k = 0; anchor != UINT64_MAX && k < count; ++k) {
+    const uint64_t i = index[k], at = address + k * kPage;
+    if (i < start || i >= start + n || !test_bit(fresh_, i)) {
+      ++stale;
+      continue;
+    }
+    const uint64_t want = at >= anchor ? start + (at - anchor) / kPage : UINT64_MAX;
+    if (want >= start + n) {
+      ++outside;
+      continue;
+    }
+    clear_bit(fresh_, i);  // placed (a page mapped twice in one call stays where it went first)
+    if (slot(i) == want) continue;
+    const uint64_t j = lazy_pages_ + owner_of_[want - lazy_pages_];
+    if (!test_bit(fresh_, j)) {
+      ++busy;
+      continue;
+    }
+    swap_slots(i, j);
+  }
+  // The large allocations' mappings, the first ones (how the title maps them).
+  static std::atomic<int> told{0};
+  if (n >= 1024 && told.fetch_add(1, std::memory_order_relaxed) < 48) {
+    logf("memory: %llu pages mapped at 0x%s: from page %llu of an allocation of %llu (anchor 0x%s; reservation 0x%s of %s); moved %llu, "
+         "not fresh %llu, outside %llu, slot taken %llu",
+         static_cast<unsigned long long>(count), hex(address).c_str(), static_cast<unsigned long long>(index[0] - start),
+         static_cast<unsigned long long>(n), anchor == UINT64_MAX ? "none" : hex(anchor).c_str(), hex(base).c_str(),
+         format_bytes(region).c_str(), static_cast<unsigned long long>(moved_ - moved), static_cast<unsigned long long>(stale),
+         static_cast<unsigned long long>(outside), static_cast<unsigned long long>(busy));
+  }
 }
 
 bool TitleMemory::commit_allowed(uint64_t first, uint64_t pages) {
@@ -490,6 +626,7 @@ bool TitleMemory::commit_allowed(uint64_t first, uint64_t pages) {
   if (total <= options_.commit_cap) return true;
   logf("memory: committing %s more would pass the memory limit of %s", format_bytes(fresh * kPage).c_str(),
        format_bytes(options_.commit_cap).c_str());
+  SetEvent(memory_limit_event());
   SetLastError(ERROR_COMMITMENT_LIMIT);
   return false;
 }
@@ -684,15 +821,37 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
     }
   }
   unmap(a, count * kPage);
+  place_fresh(a, index);
+  std::vector<uint64_t> at(count);
+  for (uint64_t k = 0; k < count; ++k) {
+    at[k] = slot(index[k]);
+    if (index[k] >= lazy_pages_) clear_bit(fresh_, index[k]);
+  }
+  uint64_t runs = 0;
   for (uint64_t k = 0; k < count;) {
     uint64_t run = 1;
-    while (k + run < count && index[k + run] == index[k] + run && (index[k] < lazy_pages_) == (index[k + run] < lazy_pages_)) ++run;
-    if (!map_view(a + k * kPage, run, index[k])) {
+    while (k + run < count && at[k + run] == at[k] + run && (at[k] < lazy_pages_) == (at[k + run] < lazy_pages_)) ++run;
+    if (!map_view(a + k * kPage, run, at[k])) {
       unmap(a, k * kPage);
       ++refused_;
       return nullptr;
     }
     k += run;
+    ++runs;
+  }
+  // Large mappings in parts of the committed pool: the GPU reaches such a range through the pool
+  // window only up to the first break.
+  static std::atomic<int> told{0};
+  if (runs > 1 && count >= 64 && at[0] >= lazy_pages_ && told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    std::string parts;
+    for (uint64_t k = 0, shown = 0; k < count && shown < 6; ++shown) {
+      uint64_t run = 1;
+      while (k + run < count && at[k + run] == at[k] + run) ++run;
+      parts += (shown ? ", " : "") + std::to_string(k) + "+" + std::to_string(run) + " at slot " + std::to_string(at[k] - lazy_pages_);
+      k += run;
+    }
+    logf("memory: %llu committed-pool pages mapped at 0x%s in %llu runs (%s)", static_cast<unsigned long long>(count),
+         hex(a).c_str(), static_cast<unsigned long long>(runs), parts.c_str());
   }
   return address;
 }
@@ -736,11 +895,14 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
       }
+      if (index[k - first] >= lazy_pages_) clear_bit(fresh_, index[k - first]);
+      index[k - first] = slot(index[k - first]);  // (slots from here on)
     }
     uint64_t fresh = 0;
     for (uint64_t i : index) fresh += !test_bit(committed_, i);
     if (fresh && options_.commit_cap && private_commit() + (committed_count_ + fresh) * kPage > options_.commit_cap) {
       logf("memory: writing physical pages would pass the memory limit of %s", format_bytes(options_.commit_cap).c_str());
+      SetEvent(memory_limit_event());
       SetLastError(ERROR_COMMITMENT_LIMIT);
       return false;
     }
@@ -785,6 +947,35 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
     pages_written_(codes.data(), codes.size());
   }
   return true;
+}
+
+int64_t TitleMemory::commit_room() const {
+  if (!options_.commit_cap) return INT64_MAX;
+  const uint64_t pages = std::max(allocated_count_.load(std::memory_order_relaxed), committed_count_.load(std::memory_order_relaxed));
+  return static_cast<int64_t>(options_.commit_cap) - static_cast<int64_t>(private_commit() + pages * kPage);
+}
+
+void TitleMemory::allocation_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  out.clear();
+  out.reserve(regions_.size());
+  for (const auto& [base, r] : regions_) out.emplace_back(base, base + r.size);
+}
+
+uint64_t TitleMemory::committed_bytes() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint64_t bytes = 0;
+  for (const auto& [base, r] : regions_) {
+    if (r.physical) continue;
+    MEMORY_BASIC_INFORMATION m;
+    for (uint64_t at = base, end = base + r.size; at < end && VirtualQuery(ptr(at), &m, sizeof m) == sizeof m;) {
+      const uint64_t next = std::min(end, reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize);
+      if (m.State == MEM_COMMIT) bytes += next - at;
+      if (next <= at) break;
+      at = next;
+    }
+  }
+  return bytes;
 }
 
 MemoryStats TitleMemory::stats() const {

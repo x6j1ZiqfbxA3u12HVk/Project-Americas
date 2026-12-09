@@ -14,6 +14,7 @@
 
 #include "core/text.h"
 #include "runtime/log.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::present {
 
@@ -28,7 +29,9 @@ uint64_t HostGpu::signal() {
 
 uint64_t HostGpu::submit(UINT count, ID3D12CommandList* const* lists) {
   std::lock_guard g(submit_lock);
+  check_removed(device.Get(), "the submissions before this one", [] { return std::string("(found at a submission)"); });
   if (count) queue->ExecuteCommandLists(count, lists);
+  check_removed(device.Get(), "ExecuteCommandLists", [&] { return describe_lists(count, lists); });
   const uint64_t v = next_++;
   queue->Signal(fence.Get(), v);
   if (FAILED(device->GetDeviceRemovedReason())) note_gpu_lost(device.Get());
@@ -103,8 +106,18 @@ void set_draw_namers(DispatchNamer draws, DispatchNamer indexed_draws) {
   g_draw_namer = draws;
   g_indexed_draw_namer = indexed_draws;
 }
-std::atomic<LossReporter> g_loss_reporter{nullptr};
-void set_loss_reporter(LossReporter reporter) { g_loss_reporter = reporter; }
+std::atomic<ReachNamer> g_reach_namer{nullptr};
+void set_reach_namer(ReachNamer namer) { g_reach_namer = namer; }
+std::atomic<FaultNamer> g_fault_namer{nullptr};
+void set_fault_namer(FaultNamer namer) { g_fault_namer = namer; }
+// Each reporter set, in the order set (the indirect trace, the describer's snapshots, ...).
+std::atomic<LossReporter> g_loss_reporters[8] = {};
+void set_loss_reporter(LossReporter reporter) {
+  for (std::atomic<LossReporter>& r : g_loss_reporters) {
+    LossReporter none = nullptr;
+    if (r.load() == reporter || r.compare_exchange_strong(none, reporter)) return;
+  }
+}
 std::atomic<UnfinishedNamer> g_unfinished_namer{nullptr};
 void set_unfinished_namer(UnfinishedNamer namer) { g_unfinished_namer = namer; }
 
@@ -142,7 +155,9 @@ void report_loss_once(ID3D12Device* device) {
   }
   report_dred(device);
   report_loss_state(device);
-  if (const LossReporter more = g_loss_reporter.load()) more();
+  for (const std::atomic<LossReporter>& r : g_loss_reporters) {
+    if (const LossReporter more = r.load()) more();
+  }
 }
 }  // namespace
 
@@ -206,6 +221,13 @@ void report_dred(ID3D12Device* device) {
         }
         logf("gpu: DRED:   %s%u %s%s%s", i == done ? "-> " : "   ", i, name ? name : ("op " + std::to_string(n->pCommandHistory[i])).c_str(),
              context.empty() ? "" : ": ", context.c_str());
+        // The stopped operation's root views: what of their memory the host shows.
+        if (const ReachNamer reach = g_reach_namer.load(); i == done && reach) {
+          for (size_t at = context.find("title 0x"); at != std::string::npos; at = context.find("title 0x", at + 8)) {
+            const unsigned long long title = std::strtoull(context.c_str() + at + 8, nullptr, 16);
+            logf("gpu: DRED:        title 0x%llx: %s", title, reach(title).c_str());
+          }
+        }
         // The indirect trace's calls these markers name ("trace N"): the loss reporter lists them.
         if (const size_t at = context.find("trace "); at != std::string::npos) {
           const unsigned long long traced = std::strtoull(context.c_str() + at + 6, nullptr, 10);
@@ -227,6 +249,10 @@ void report_dred(ID3D12Device* device) {
     };
     list("live", fault.pHeadExistingAllocationNode);
     list("freed", fault.pHeadRecentFreedAllocationNode);
+    if (const FaultNamer name = g_fault_namer.load()) {
+      const std::string where = name(fault.PageFaultVA);
+      logf("gpu: DRED:   the address against our own objects: %s", where.empty() ? "near none of them" : where.c_str());
+    }
   }
   // Every list that had not finished, and the last operations of the rest.
   int shown = 0;

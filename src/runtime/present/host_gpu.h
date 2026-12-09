@@ -132,13 +132,22 @@ void set_indirect_namer(DispatchNamer namer);
 void set_mesh_namer(DispatchNamer namer);
 // And its DrawInstanced and DrawIndexedInstanced operations (DRED keeps no marker text here).
 void set_draw_namers(DispatchNamer draws, DispatchNamer indexed_draws);
+// What the host shows of the memory a root view at title address `title` reads (the operation
+// DRED stopped at names its root views "title 0x..."): set by the D3D12.X layer.
+using ReachNamer = std::string (*)(uint64_t title);
+void set_reach_namer(ReachNamer namer);
+// What a page fault's GPU address lies in or next to among the host's own objects (heaps of
+// descriptors, windows, the mirror): set by the D3D12.X layer, asked once at a loss.
+using FaultNamer = std::string (*)(uint64_t gpu_address);
+void set_fault_namer(FaultNamer namer);
 // The programs of the submissions the GPU had not finished, host fence values (completed, last]:
 // for the device-lost report (set by the D3D12.X layer).
 using UnfinishedNamer = std::string (*)(uint64_t completed, uint64_t last);
 void set_unfinished_namer(UnfinishedNamer namer);
 // The time of day as hh:mm:ss.mmm (log lines that must line up with Windows' own records).
 std::string wall_clock();
-// More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces).
+// More for the device-lost report, after DRED's (the D3D12.X layer's diagnosis traces): each
+// reporter set is called, in the order set (up to 8).
 using LossReporter = void (*)();
 void set_loss_reporter(LossReporter reporter);
 // The indirect trace's calls DRED's markers named near where the GPU stopped ("trace N").

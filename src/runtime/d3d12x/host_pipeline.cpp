@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -436,6 +437,177 @@ int prebuild_compute_pipelines(const std::string& markers, const std::wstring& c
   work();
   for (std::thread& t : others) t.join();
   logf("prebuild: done, %d failed", failed.load());
+  return failed.load();
+}
+
+namespace {
+
+std::vector<uint8_t> read_whole(const std::filesystem::path& f) {
+  std::ifstream in(f, std::ios::binary);
+  return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::string fnv_hex(const std::vector<uint8_t>& bytes) {
+  uint64_t h = 0xCBF29CE484222325ull;
+  for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001B3ull;
+  char text[17];
+  std::snprintf(text, sizeof text, "%016llx", static_cast<unsigned long long>(h));
+  return text;
+}
+
+// A DXIL container's program kind (its DXIL part's program version, high half: 5 compute), from
+// its header and that part's first words only; -1 when it is no container.
+int container_program_kind(const std::filesystem::path& f) {
+  std::ifstream in(f, std::ios::binary);
+  uint32_t head[8] = {};
+  if (!in.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != 0x43425844) return -1;  // "DXBC"
+  const uint32_t parts = head[7];
+  std::vector<uint32_t> offsets(std::min<uint32_t>(parts, 64));
+  if (!in.read(reinterpret_cast<char*>(offsets.data()), static_cast<std::streamsize>(offsets.size() * 4))) return -1;
+  for (const uint32_t at : offsets) {
+    uint32_t part[3] = {};  // fourcc, size, program version
+    in.seekg(at);
+    if (!in.read(reinterpret_cast<char*>(part), sizeof part)) return -1;
+    if (part[0] == 0x4C495844) return static_cast<int>(part[2] >> 16);  // "DXIL"
+  }
+  return -1;
+}
+
+}  // namespace
+
+void note_compute_title_root(const void* title_root) {
+  const RootSignatureDesc* d = root_signature_desc(title_root);
+  TitleProcess* p = process();
+  if (!d || !p || p->cache_dir().empty()) return;
+  const std::vector<uint8_t> blob = serialize_root_signature(*d);
+  const std::string hash = fnv_hex(blob);
+  static std::mutex lock;
+  static std::set<std::string> listed;
+  static bool read = false;
+  const std::filesystem::path dir = p->cache_dir() / "d3d12" / "title-roots";
+  std::lock_guard g(lock);
+  if (!read) {
+    read = true;
+    std::ifstream in(dir / "compute.txt");
+    for (std::string h; in >> h;) listed.insert(h);
+  }
+  if (!listed.insert(hash).second) return;
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  std::ofstream(dir / (hash + ".rs"), std::ios::binary).write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+  std::ofstream(dir / "compute.txt", std::ios::app) << hash << '\n';
+  logf("gpu: a title root signature for lifted compute kept for prebuilds (%s, %zu parameters)", hash.c_str(), d->parameters.size());
+}
+
+int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only, bool used_only) {
+  if (!present::host_gpu()) {
+    logf("prebuild: no host GPU");
+    return 1;
+  }
+  set_pipeline_cache_dir(cache_w);
+  const std::filesystem::path cache(cache_w), lifted = cache / "shaders" / "lifted", roots = cache / "d3d12" / "title-roots";
+  std::vector<std::pair<std::string, RootSignatureDesc>> titles;
+  {
+    std::ifstream in(roots / "compute.txt");
+    for (std::string h; in >> h;) {
+      const std::vector<uint8_t> b = read_whole(roots / (h + ".rs"));
+      RootSignatureDesc d;
+      if (!b.empty() && parse_root_signature(b.data(), b.size(), d)) titles.emplace_back(h, std::move(d));
+    }
+  }
+  if (titles.empty()) {
+    logf("prebuild: lifted: no title root signatures recorded yet (a lifted game run keeps them in %s)", roots.string().c_str());
+    return 0;
+  }
+  // The programs: one, or those runs dispatched first, then every other lifted compute program
+  // (not with used_only).
+  std::vector<std::string> list;
+  std::error_code ec;
+  if (!only.empty()) {
+    list.push_back(only);
+  } else {
+    std::set<std::string> seen;
+    std::ifstream used(cache / "d3d12" / "used.txt");
+    for (std::string l; std::getline(used, l);) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      if (l.rfind("compute ", 0) != 0) continue;
+      const std::string m = l.substr(8);
+      if (std::filesystem::exists(lifted / (m + ".dxil"), ec) && seen.insert(m).second) list.push_back(m);
+    }
+    std::vector<std::pair<uintmax_t, std::string>> rest;
+    for (const auto& e : std::filesystem::directory_iterator(lifted, ec)) {
+      if (used_only) break;
+      if (e.path().extension() != ".dxil") continue;
+      std::string m = e.path().stem().string();
+      if (seen.count(m) || container_program_kind(e.path()) != 5) continue;
+      rest.emplace_back(e.file_size(ec), std::move(m));
+    }
+    std::sort(rest.begin(), rest.end());
+    for (auto& r : rest) list.push_back(std::move(r.second));
+  }
+  std::set<std::string> skip;
+  for (const std::string& s : skip_list(cache)) {
+    if (s.rfind("lifted ", 0) == 0) skip.insert(s.substr(7));
+  }
+  logf("prebuild: lifted: %zu compute programs, %zu title root signatures, %zu on the skip list", list.size(), titles.size(), skip.size());
+  core::Progress& progress = core::Progress::get();
+  progress.set_total(core::Progress::kCompute, list.size() * titles.size());
+  std::atomic<int> failed{0};
+  const auto handle = [&](const std::string& m) {
+    if (skip.count(m)) {
+      for (size_t k = 0; k < titles.size(); ++k) {
+        progress.failed_item(core::Progress::kCompute, "lifted CS " + m, "not tried: a compile crashed or ran out of memory on it before (prebuild-skip.txt)");
+      }
+      return;
+    }
+    const std::vector<uint8_t> code = read_whole(lifted / (m + ".dxil"));
+    const std::vector<uint8_t> own_blob = read_whole(lifted / (m + ".rs"));
+    RootSignatureDesc own;
+    if (code.empty() || own_blob.empty() || !parse_root_signature(own_blob.data(), own_blob.size(), own)) {
+      for (size_t k = 0; k < titles.size(); ++k) progress.failed_item(core::Progress::kCompute, "lifted CS " + m, "no lifted DXIL or no root signature of its own");
+      ++failed;
+      return;
+    }
+    for (const auto& [hash, title] : titles) {
+      const LiftedRoot* r = lifted_root_signature_of(&title, {own});
+      if (!r || !r->root) {  // its registers do not fit this title root signature: never made with it
+        progress.drop(core::Progress::kCompute);
+        continue;
+      }
+      D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+      d.pRootSignature = r->root;
+      d.CS = {code.data(), code.size()};
+      const std::string what = "lifted " + m + " with " + hash;
+      logf("prebuild: building %s", what.c_str());  // the supervisor's suspect if the compiler crashes
+      const ULONGLONG t0 = GetTickCount64();
+      const uint64_t item = progress.begin(core::Progress::kCompute, "lifted CS " + m.substr(0, 16), code.size());
+      ID3D12PipelineState* pso = cached_compute_pipeline(d, r->blob);
+      const PipelineResult res = last_pipeline_result();
+      progress.end(item, !pso ? core::Progress::kFailed : res.outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore : core::Progress::kCompiled,
+                   pipeline_result_text(res));
+      logf("prebuild: %s: %s in %.1f s", what.c_str(), pso ? (res.outcome == PipelineOutcome::kBuiltBefore ? "in the library" : "built") : "FAILED",
+           (GetTickCount64() - t0) / 1000.0);
+      if (!pso) {
+        ++failed;
+        continue;
+      }
+      if (res.outcome != PipelineOutcome::kBuiltBefore) save_pipeline_cache();
+      pso->Release();
+    }
+  };
+  const int workers = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
+  set_compile_slots(workers);
+  progress.set_workers(workers);
+  std::atomic<size_t> next{0};
+  const auto work = [&] {
+    for (size_t at; (at = next.fetch_add(1)) < list.size();) handle(list[at]);
+  };
+  std::vector<std::thread> others;
+  for (int k = 1; k < workers; ++k) others.emplace_back(work);
+  work();
+  for (std::thread& t : others) t.join();
+  save_pipeline_cache();
+  logf("prebuild: lifted: done, %d failed", failed.load());
   return failed.load();
 }
 

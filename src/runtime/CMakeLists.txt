@@ -22,6 +22,7 @@ add_library(am_runtime STATIC
   memory/console_flags.cpp
   storage/dstorage.cpp
   memory/default_alloc.cpp
+  memory/heap_counts.cpp
   memory/title_memory.cpp
   memory/write_watch.cpp
   hle/audio.cpp
@@ -35,6 +36,7 @@ add_library(am_runtime STATIC
   d3d12x/copy.cpp
   d3d12x/target_dump.cpp
   d3d12x/texture_make.cpp
+  d3d12x/texture_pool.cpp
   d3d12x/texture_uploads.cpp
   d3d12x/texture_watch.cpp
   d3d12x/replay.cpp
@@ -49,6 +51,7 @@ add_library(am_runtime STATIC
   d3d12x/layout.cpp
   d3d12x/list.cpp
   d3d12x/memory_ledger.cpp
+  d3d12x/memory_owners.cpp
   d3d12x/object.cpp
   d3d12x/pipeline.cpp
   d3d12x/pipeline_cache.cpp
@@ -61,6 +64,7 @@ add_library(am_runtime STATIC
   d3d12x/xg.cpp
   hle/files.cpp
   present/host_gpu.cpp
+  present/removal_watch.cpp
   present/presenter.cpp
   present/window.cpp
   input/game_input.cpp
@@ -70,10 +74,11 @@ add_library(am_runtime STATIC
   hle/system.cpp
   hle/xmem.cpp
   compile.cpp)
-target_link_libraries(am_runtime PUBLIC am_core am_pe am_loader am_x86 am_formats am_shader PRIVATE am_shader_build am_host ws2_32 winhttp d3d12 dxgi psapi)
+target_link_libraries(am_runtime PUBLIC am_core am_pe am_loader am_x86 am_formats am_shader PRIVATE am_shader_build am_host ws2_32 winhttp d3d12 dxgi dxguid psapi)
 
 # The runtime proper, loaded by americas.exe.
-add_library(americas_rt SHARED rt_main.cpp)
+# runtime_new.cpp: this DLL's operator new and delete, counted (memory/heap_counts.h).
+add_library(americas_rt SHARED rt_main.cpp runtime_new.cpp)
 target_link_libraries(americas_rt PRIVATE am_runtime am_host am_tls_1 am_tls_2 am_tls_3 am_tls_4)
 # A map file beside the DLL: crash and hang reports give its addresses as americas_rt.dll+offset.
 target_link_options(americas_rt PRIVATE /MAP)

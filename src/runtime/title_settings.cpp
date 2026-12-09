@@ -29,10 +29,12 @@ struct Field {
   int32_t ours;  // the value we put in (the user's choice), unless AMERICAS_TITLE_SETTINGS says otherwise
 };
 // Offsets of the block as ref\larp-main (crates\larp-game\src\settings.rs) reads the title's code.
-// The ray-tracing fields are quality levels (0 low ... 3 ultra) or switches: at their lowest the
-// title should leave its ray tracing out; the first apply logs the title's own values beside ours.
+// Ray tracing off and nothing else (the user, 2026-12-09: a Series S with ray tracing off, every
+// other setting the title's own). The fields are quality levels (0 low ... 3 ultra) or switches;
+// the first apply logs the title's own values beside ours. They are the title's ray-tracing
+// settings, not all its ray tracing: its lighting (screen probes, irradiance cache), distant and
+// laser-light shadows trace rays with no setting of their own (runs 58 and 62).
 const Field kFields[] = {
-    {"scaling_mode", 0x594, Kind::I32, 1},            // the render size, a part of the output: 1 = 1/2
     {"rt_directional_shadows", 0x588, Kind::I32, 0},  // ray-traced sun shadows
     {"rt_local_shadows", 0x58c, Kind::I32, 0},        // ray-traced shadows of local lights
     {"rt_lod_light_shadows", 0x590, Kind::Bool, 0},   // ray-traced shadows of distant lights
@@ -129,12 +131,12 @@ uint64_t applying(uint64_t manager, uint8_t* block, uint64_t flag, uint64_t r9) 
 
 void install_title_settings(uint8_t* base, size_t size) {
   if (size < kApplyRva + sizeof kApplyEntry) return;  // not this title (the test fixture is small)
+  read_choices();
   uint8_t* at = base + kApplyRva;
   if (std::memcmp(at, kApplyEntry, sizeof kApplyEntry) != 0) {
     logf("title settings: the settings apply is not where build 1.0.2.1 has it; the title's settings are kept");
     return;
   }
-  read_choices();
   // The stub: the twelve bytes, then jmp [rip] to the apply's thirteenth byte.
   auto* stub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
   if (!stub) return;
@@ -159,7 +161,7 @@ void install_title_settings(uint8_t* base, size_t size) {
   for (size_t k = 0; k < kFieldCount; ++k) {
     ours += std::string(" ") + kFields[k].name + "=" + (g_choice[k].set ? std::to_string(g_choice[k].value) : std::string("title's"));
   }
-  logf("title settings: %s:%s", g_keep_title ? "the title's kept (AMERICAS_TITLE_SETTINGS=title)" : "ray tracing off, render at half size",
+  logf("title settings: %s:%s", g_keep_title ? "the title's kept (AMERICAS_TITLE_SETTINGS=title)" : "ray tracing off, the rest the title's own",
        g_keep_title ? "" : ours.c_str());
 }
 

@@ -73,7 +73,10 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
     // A suspect alone: a graphics or mesh pipeline (by its recipe's name), or a compute program.
     logf("compile: %s alone", one.c_str());
     progress.line("compile: trying " + one + " alone");
-    if (one.rfind("graphics ", 0) == 0 || one.rfind("mesh ", 0) == 0) {
+    if (one.rfind("lifted ", 0) == 0) {  // "lifted <marker> with <title root>"
+      const std::string marker = one.substr(7, one.find(' ', 7) == std::string::npos ? std::string::npos : one.find(' ', 7) - 7);
+      failed = d3d12x::prebuild_lifted_compute(cache_w, marker);
+    } else if (one.rfind("graphics ", 0) == 0 || one.rfind("mesh ", 0) == 0) {
       const fs::path only = logs / "compile-one.txt";
       std::ofstream(only) << one << '\n';
       SetEnvironmentVariableA("AMERICAS_PREBUILD_ONLY", only.string().c_str());
@@ -91,6 +94,23 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   g_failures_file = failures_file;
   d3d12x::set_after_compiler_crash(&after_compiler_crash);
   progress.set_activity("starting");
+  if (mode == "lifted" || mode == "lifted-used") {
+    // Lifted mode's programs are compiled already (am-shaders lift --install): only the driver's
+    // part, the compute pipelines the game will ask for (prebuild_lifted_compute). lifted-used:
+    // only the programs game runs dispatched (used.txt), after a re-lift (user, 2026-12-08: not
+    // every lifted program with every root signature).
+    const bool used_only = mode == "lifted-used";
+    progress.set_phase(used_only ? "lifted compute pipelines: the compute programs game runs used, with the title's root signatures runs used"
+                                 : "lifted compute pipelines: every lifted compute program with the title's root signatures runs used");
+    failed = d3d12x::prebuild_lifted_compute(cache_w, std::string(), used_only);
+    const size_t failures = progress.write_failures(failures_file);
+    progress.set_phase("finished");
+    progress.set_activity(failures ? "finished: " + std::to_string(failures) + " items failed (logs\\compile-failures.txt); this window can be closed"
+                                   : "finished: every lifted compute pipeline is made; this window can be closed");
+    progress.dashboard(true);
+    logf("compile: lifted: finished, %zu failed", failures);
+    return 0;
+  }
   // `used`: only what the last game run used (cache\d3d12\used.txt, note_used), in that order:
   // its pipelines (graphics and mesh by recipe name, compute by program) and their programs.
   const bool used_only = mode == "used";
@@ -262,7 +282,11 @@ std::vector<std::string> unfinished(const fs::path& log) {
 // The skip list takes compute programs by marker and pipelines by their recipe's name.
 void add_to_skip_list(const fs::path& cache, const std::string& item) {
   std::string name = item;
-  if (name.rfind("graphics ", 0) != 0 && name.rfind("mesh ", 0) != 0) name = name.substr(0, name.find(' '));  // "marker part 2"
+  if (name.rfind("lifted ", 0) == 0) {
+    name = name.substr(0, name.find(' ', 7));  // "lifted <marker>" (with any title root signature)
+  } else if (name.rfind("graphics ", 0) != 0 && name.rfind("mesh ", 0) != 0) {
+    name = name.substr(0, name.find(' '));  // "marker part 2"
+  }
   d3d12x::add_to_skip_list(cache, name);  // with the time: it stands while its programs are unchanged
   logf("compile: %s goes on the skip list (the compiler crashed on it, or it ran out of memory)", name.c_str());
   std::printf("compile: %s goes on the skip list (the compiler crashed on it, or it ran out of memory)\n", name.c_str());

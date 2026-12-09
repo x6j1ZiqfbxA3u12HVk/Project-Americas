@@ -65,6 +65,26 @@ void write_record(uint64_t dest, ViewKind kind, uint32_t format, uint64_t resour
   std::memcpy(reinterpret_cast<void*>(dest), &r, sizeof r);
 }
 
+// A render-target or depth view's subresource, after its record (their descriptors are 64 bytes,
+// copied whole by CopyDescriptors): which mip and slices the view draws into. Dropped, every view
+// of a texture drew into its first mip and slice: the bloom's levels landed one inside another in
+// its top-left corner, smaller each time, and a shadow map's faces all in its first.
+constexpr uint32_t kSubresourceMagic = 0x53444D41;  // "AMDS"
+struct Subresource {
+  uint32_t magic;
+  uint16_t mip, first_slice, slices, unused;
+};
+static_assert(sizeof(Record) + sizeof(Subresource) <= 64);
+
+uint16_t clamp16(UINT v) { return v >= 0xFFFF ? 0 : static_cast<uint16_t>(v); }  // (UINT(-1): all of them, as 0)
+
+void write_target_record(uint64_t dest, ViewKind kind, uint32_t format, uint64_t resource, UINT mip, UINT first_slice, UINT slices) {
+  if (!dest) return;
+  write_record(dest, kind, format, resource);
+  const Subresource s{kSubresourceMagic, clamp16(mip), clamp16(first_slice), clamp16(slices), 0};
+  std::memcpy(reinterpret_cast<void*>(dest + sizeof(Record)), &s, sizeof s);
+}
+
 // A CBV is a buffer descriptor (V#) over its range: translated shaders read it with
 // s_buffer_load as the console GPU does.
 void WINAPI create_cbv(Object* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, uint64_t dest) {
@@ -155,6 +175,20 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
       D3D12_SHADER_RESOURCE_VIEW_DESC v{};
       v.Format = desc ? desc->Format : d.Format;
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      // The one mip it writes (every texture kind's UAV starts with its mip): its own T#, so its
+      // own views (bind_texture_view). The bloom writes its levels one by one, each through a
+      // UAV of that level; taken as the first, each landed in the first level's corner.
+      if (desc) {
+        switch (desc->ViewDimension) {
+          case D3D12_UAV_DIMENSION_TEXTURE1D: v.Texture2D.MostDetailedMip = desc->Texture1D.MipSlice; break;
+          case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: v.Texture2D.MostDetailedMip = desc->Texture1DArray.MipSlice; break;
+          case D3D12_UAV_DIMENSION_TEXTURE2D: v.Texture2D.MostDetailedMip = desc->Texture2D.MipSlice; break;
+          case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: v.Texture2D.MostDetailedMip = desc->Texture2DArray.MipSlice; break;
+          case D3D12_UAV_DIMENSION_TEXTURE3D: v.Texture2D.MostDetailedMip = desc->Texture3D.MipSlice; break;
+          default: break;
+        }
+      }
+      v.Texture2D.MipLevels = 1;
       // A UAV of the depth plane of the console's 16-bit depth with stencil (118-120) in a 16-bit
       // format: its colour twin, which the plane pass draws into the depth plane (a host depth
       // texture takes no UAV). The tiled lighting writes each pixel's material class there and
@@ -176,12 +210,63 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
 
 void WINAPI create_rtv(Object* self, Object* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc, uint64_t dest) {
   trace(self, 20, "CreateRenderTargetView", reinterpret_cast<uint64_t>(resource), reinterpret_cast<uint64_t>(desc), dest);
-  write_record(dest, resource ? ViewKind::Rtv : ViewKind::Null, desc ? desc->Format : 0, reinterpret_cast<uint64_t>(resource));
+  UINT mip = 0, first = 0, slices = 0;
+  if (desc) {
+    switch (desc->ViewDimension) {
+      case D3D12_RTV_DIMENSION_TEXTURE1D: mip = desc->Texture1D.MipSlice; break;
+      case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
+        mip = desc->Texture1DArray.MipSlice;
+        first = desc->Texture1DArray.FirstArraySlice;
+        slices = desc->Texture1DArray.ArraySize;
+        break;
+      case D3D12_RTV_DIMENSION_TEXTURE2D: mip = desc->Texture2D.MipSlice; break;
+      case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
+        mip = desc->Texture2DArray.MipSlice;
+        first = desc->Texture2DArray.FirstArraySlice;
+        slices = desc->Texture2DArray.ArraySize;
+        break;
+      case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
+        first = desc->Texture2DMSArray.FirstArraySlice;
+        slices = desc->Texture2DMSArray.ArraySize;
+        break;
+      case D3D12_RTV_DIMENSION_TEXTURE3D:
+        mip = desc->Texture3D.MipSlice;
+        first = desc->Texture3D.FirstWSlice;
+        slices = desc->Texture3D.WSize;
+        break;
+      default: break;
+    }
+  }
+  write_target_record(dest, resource ? ViewKind::Rtv : ViewKind::Null, desc ? desc->Format : 0, reinterpret_cast<uint64_t>(resource), mip, first,
+                      slices);
 }
 
 void WINAPI create_dsv(Object* self, Object* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, uint64_t dest) {
   trace(self, 21, "CreateDepthStencilView", reinterpret_cast<uint64_t>(resource), reinterpret_cast<uint64_t>(desc), dest);
-  write_record(dest, resource ? ViewKind::Dsv : ViewKind::Null, desc ? desc->Format : 0, reinterpret_cast<uint64_t>(resource));
+  UINT mip = 0, first = 0, slices = 0;
+  if (desc) {
+    switch (desc->ViewDimension) {
+      case D3D12_DSV_DIMENSION_TEXTURE1D: mip = desc->Texture1D.MipSlice; break;
+      case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
+        mip = desc->Texture1DArray.MipSlice;
+        first = desc->Texture1DArray.FirstArraySlice;
+        slices = desc->Texture1DArray.ArraySize;
+        break;
+      case D3D12_DSV_DIMENSION_TEXTURE2D: mip = desc->Texture2D.MipSlice; break;
+      case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
+        mip = desc->Texture2DArray.MipSlice;
+        first = desc->Texture2DArray.FirstArraySlice;
+        slices = desc->Texture2DArray.ArraySize;
+        break;
+      case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
+        first = desc->Texture2DMSArray.FirstArraySlice;
+        slices = desc->Texture2DMSArray.ArraySize;
+        break;
+      default: break;
+    }
+  }
+  write_target_record(dest, resource ? ViewKind::Dsv : ViewKind::Null, desc ? desc->Format : 0, reinterpret_cast<uint64_t>(resource), mip, first,
+                      slices);
 }
 
 void WINAPI create_sampler(Object* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
@@ -344,6 +429,20 @@ bool read_view(uint64_t descriptor, ViewInfo& out) {
   out.kind = static_cast<uint16_t>(r.kind);
   out.format = r.format;
   out.resource = r.resource;
+  out.mip = out.first_slice = out.slices = 0;
+  if (r.kind == ViewKind::Rtv || r.kind == ViewKind::Dsv) {
+    Subresource s{};
+    __try {
+      std::memcpy(&s, reinterpret_cast<const void*>(descriptor + sizeof(Record)), sizeof s);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      s.magic = 0;
+    }
+    if (s.magic == kSubresourceMagic) {
+      out.mip = s.mip;
+      out.first_slice = s.first_slice;
+      out.slices = s.slices;
+    }
+  }
   return true;
 }
 

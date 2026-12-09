@@ -48,6 +48,185 @@ say which pages programs touch). Knowing it needs the programs' memory prelude t
 a page with no tile (as the binding misses are recorded and read back): a change of every program,
 so a full recompile: **the user's decision** (rule: no mass recompiles without asking).
 
+## Lifted mode (2026-12-08, runs 9-15)
+
+Lifted programs read memory only through views the host makes (`host_buffer_at`, root views
+`host_root_address`, vertex and index buffers), never through the page table, so in lifted mode:
+
+- **Window parts are the default** (`AMERICAS_WINDOW_PARTS=0` turns them off): a sized view opens
+  a 2 MiB part (`kViewPart`), a root view, which has no size, a part reaching 64 MiB or to its
+  allocation's end (`kRootReach`). Opening a part brings its pages into the working set (VMMap,
+  run 11), so parts stay small.
+- **Lazy-pool tiles on demand** (`AMERICAS_LAZY_TILES=all` gives every mapped page one): a page
+  gets a tile only when a host view reads it (`want_lazy`).
+- **The mirror of the title's GPU addresses**: reserved buffers over the title's GPU address space
+  in 1 GiB segments (offset = the title's GPU address), whose pages map onto the same tiles as the
+  lazy-pool copies (`want_va`, `remap_va`, an aliasing barrier after the copies). The copies are
+  laid out by pool page; a buffer at consecutive GPU addresses lies on pool pages in any order, so
+  views into the copies read the wrong bytes past their first page (runs 11, 12: mesh draws with a
+  root SRV hung the GPU). The same idea as lobomfz--victory-xmem's victory-gpu `shadow.rs`. One
+  buffer over all 1 TiB lost the device at once (run 13), 4 GiB segments did too (run 15,
+  DXGI_ERROR_INVALID_CALL); 1 GiB segments hold the geometry heaps once a root view reads the whole
+  run the title maps (run 14 read only 64 MiB of it). A root view's run is every page mapped from it
+  on in a row, to the segment's end, and grows as the title maps more (`va_root`).
+- **Idle pool buffers go after 1 s** (`kPoolIdleMs`), besides the pressure rules.
+
+| | run 9/10 (translated binding) | run 12 (110k) | run 14 (~113k) |
+|---|---|---|---|
+| shared GPU memory | 5.9-6.0 GiB | 1.9 GiB | 2.4 GiB |
+| title memory opened as windows | 4.4 GiB (whole allocations) | 542 MiB | 872 MiB (493 MiB in RAM) |
+| RAM under targets (private) | (run 11: 805 MiB) | 157 MiB | 275 MiB |
+| lazy tiles (video memory) | 2.2 GiB | 832 MiB | 1.0 GiB |
+| staging buffers (video memory) | 572 MiB | 12 MiB | 13.6 MiB |
+| upload buffers (RAM) | 338 MiB | 179 MiB | 136 MiB |
+| null buffer views | 567k | 23k | 37.6k |
+
+Left: free RAM is still low at the world (535-700 MiB, working set 8+ GiB); texture churn (137k
+textures made, 14.9 GiB in all, and the native heap scan's cost); the parts' ~500 MiB in RAM.
+The memory line measures residency (`QueryWorkingSetEx` per 64 KiB) of opened title memory, the
+pool and the memory under targets, and counts the mirror's pages asked but not shown (the
+committed pool's, lazy without a tile, unmapped).
+
+### Native heaps and the hangs (runs 16-21)
+
+- **Texture slots copy the translated heap's views** (CopyDescriptorsSimple), so an evicted
+  texture is released only after every copy is null: each copy is registered (`n.copies`), the
+  upkeep nulls them in numbered passes (`native_release_epoch`), and an eviction waits for a pass
+  begun after its mark (`native_release_mark`), then for the table version and the GPU fence.
+- **What a held list may still use goes through `bindings_release_after_lists`**: replaced host
+  heaps (and shadows' slots in them), pipelines (host, split, console parts). They go once no list
+  begun before the release is held and the GPU passed a fence.
+- **Shadow heaps** (`make_shadowed`) give a list a snapshot of slots it uses while the title
+  rewrites them (`native_record_shadows`).
+- **Bindless**: lifted programs index heaps from data (`createHandleFromHeap`). A page fault at
+  an address no allocation owns is checked against our objects (`set_fault_namer`: host heaps,
+  their ends, windows, mirror segments, the page table) in the DRED report.
+- **The title's 185 MiB of physical pages** hold its view heap (1,245,184 descriptors, 38 MiB) and,
+  from +11 MiB, a 174 MiB buffer (UAV, indirect arguments) overlapping the heap's last 27 MiB: the
+  GPU writes descriptors there. The title cuts the reservation into five placeholder pieces
+  (10, 1, 27, 47, 100 MiB) and maps the allocation rotated: pages 0-2351 from +38 MiB on, pages
+  2352-2959 at +0 (run 22's trace). So the buffer lay on two runs of the committed pool and every
+  view of it was null. The committed pool's pages now have slots: an allocation takes one free run
+  of the pool when there is one, and its pages take the slots in the order of the title addresses
+  they are first mapped at, counted from the start of the reservation the pieces were cut from
+  (`place_fresh`, `Region::origin`; only pages never mapped or written move).
+- **The pixel program 106080d5 (mesh 40d280d5, 27 groups) faults at about 115k storage requests**
+  in runs 18, 20 and 21, at an address 3 GiB past the host view heap: a heap index of ~100
+  million. Its 64 heap indices come from t36 (the 174 MiB buffer: a null view, zeros, through run 22),
+  stride-100/128 buffers, constants and phis with `undef` incoming.
+- **Next (2026-12-08, after run 22):** run 23 with the reservation-anchored slots (the 174 MiB
+  buffer should be reachable: no "buffer not reachable: <its address>" line; the trace
+  `pages mapped at ... moved N` shows the moves), `AMERICAS_DESCRIBE_DRAWS=106080d5cbaffe03`
+  (now with the root constants: t36's offset is constant 1 of p4) and, if it still faults,
+  `AMERICAS_D3D12_GBV=106080d5cbaffe03` (GPU-based validation names a bad heap index).
+  Run 22 (the debug layer on) lost the device at 111k on another draw (programs d62380d5 /
+  000080d5, 2 groups, no page fault reported); the layer also found an amplification program
+  reading a raw view of the pool window as a structured buffer of stride 68, and a window opened
+  over reserved (uncommitted) title memory (OpenExistingHeapFromAddress1, 1.6 MiB at
+  0x6F74600000). The two described draws of 106080d5 read t36 at 0x347fc70 and 0x33d4180.
+- **Tile mappings onto a heap opened from an address** (OpenExistingHeapFromAddress) remove the
+  device (DXGI_ERROR_INVALID_CALL, RX 9060 XT, tier 4; scratch test): the committed pool can only
+  be reached through its window, by consecutive pages.
+- **The 106080d5 fault's cause (worker, lift-rest 4cbbe33):** the lifter read the kept bool of
+  `s_andn2_b64 vcc, exec, vcc` after writing VCC, so the branch went the other way: the record
+  block (stride-100 buffer) ran with no record loaded and sampled heap[a stale register] (the
+  0x18500000 phi). The same instruction is in 1,867 lifted containers (PS 1,200, MS 353, CS 130,
+  VS 10); those are lifted and installed again (`lift-install\andn2`, the list in
+  `containers.txt` there: the GDK dump's `s_andn2_b(64|32) vcc(_lo), exec(_lo), vcc(_lo)`).
+- **Run 25** (GBV on 106080d5's lists: drawn, no report) lost the device at 111k on another
+  program: compute e6be80d5 (CS_BatchCullPreSkinnedMeshlets, container e63924b0, no andn2), run
+  by ExecuteIndirect, page fault at heap slot 11,671,808 (318 MiB past the host view heap). Its
+  heap indices are data: a list entry at t77's base + groupId*4 picks a 24-byte record whose word
+  0 & 0xFFFFFF is the index (and cb0[0].y/.z/.w). So the record data or the group count (the
+  indirect arguments, copied from 0x2ce5fdc0) is wrong when it runs. AMERICAS_DESCRIBE_DRAWS now
+  describes lifted dispatches too (their description names a compute program by its marker's
+  words: `03ff6bba2f856100`).
+- **The slow boot (run 25, `AMERICAS_SAMPLE=10`): the heap scans before submissions took 189 s
+  of the first ~9 minutes (one scan 16.4 s), 167 s of it looking up or making texture views**
+  (`image_of` → `bindings_image_views`), under the native heaps' lock and the bindings' lock. Each
+  new T# walked every image four times (`bindings_image_views` twice, `add_from_descriptor`,
+  `add_texture`) and every host texture (`host_depth_covering`, a lock and an object lookup each,
+  only to log 64 lines). The title's threads making views waited on those locks
+  (`native_note_buffer`: up to 51% of a thread's time, `bind_texture_view`), its loading thread
+  on them, and the CPU, GPU and disk sat idle. Now the images have an index by T# (`ImageList`),
+  `host_depth_covering` walks the depth textures only and is not called once its log is full, and
+  the title's buffer views have a lock of their own (`Native::buffers_lock`), so making a view
+  no longer waits for a scan.
+- **The PC reset at 17:23 (2026-12-08), during `prebuild -What lifted-used`:** no crash dump and
+  nothing in the System log (Kernel-Power 41 only). Today's nine GPU timeouts (LiveKernelEvent
+  141, `WATCHDOG-*.dmp` 12:25-16:14) are runs 16-25's device losses, to the second. When the
+  prebuild was started again, the worker's `check.py --stage ps` ran `am-shaders lift @names.txt`
+  (build `lift-child`) at 28.5 GB private in one process; with the prebuild beside it the machine
+  reached 40.2 of 45 GB committed (24 GB RAM, 1.3 GB free). Most likely the same at 17:23. The
+  worker is to size the lift's parallel work by the free memory Windows reports and fix what holds
+  it. The dashboard also took the prebuild (`americas --compile`) for a game run: it no longer does.
+- **The losses at about 112k storage requests (runs 25-32, 2026-12-08 night): stale views.** Every
+  run lost the device at the world's first big load, a page fault at a wild heap index in a
+  different compute program each time. Three causes, found in order:
+  1. *DRED named the wrong program for indirect dispatches.* Each ExecuteIndirect's name was noted
+     before its dispatch, which is skipped when the program has no host pipeline (12 programs runs
+     dispatch are not lifted); every later ExecuteIndirect of the list took the name before its own
+     (runs 29-30 named dispatches of 0 groups). Now named as recorded (`record_indirect`). A
+     pipeline's program: `cache\shaders\dxil\rt6\cpipe-index.tsv` maps its blocks hash to it.
+  2. *Structured views off their stride* (819 UAVs null, their writes lost; 1,507 read-only views
+     on copies refreshed only before submissions, 7.4 GiB copied): windows start at 2 MiB, the
+     console's V# anywhere, and D3D12 starts a structured view at a whole element of its buffer.
+     Now a buffer is placed on the window's heap at the 64 KiB boundary below the view where its
+     first element starts (`host_aligned_buffer_at`): the view reads and writes the title's bytes in
+     place. Run 30: 484 such buffers, 1 view left (stride 64 at an address 16 past 64), copies
+     alive 135 instead of 1,507 and 35 MiB copied instead of 7.4 GiB.
+  3. *A constant buffer off 256 bytes, filled by a GPU copy.* The deterministic fault (runs 30-32:
+     the same address, list position and program `1c5d80d52445fe03`) read a texture's heap index
+     from cb15 (row 33) at `0xdea510b40`; the title stages its constants in a ring and copies them
+     on the GPU into its buffers before the dispatch. The shadow (D3D12 needs CBVs on 256 bytes)
+     was refreshed before the submission, before that copy ran: it held what the memory held before,
+     a pointer (`1087191324` as an index); the GPU snapshot showed `10773` there when it ran. Now
+     each lifted draw and dispatch refreshes its shadows in its own list first, once per list and
+     again after each GPU copy or fill of title memory the list records (`native_make_tables` with a
+     list, `native_title_written`). Run 33 passed 123k. Its loss: a shadow's own buffer let go
+     while a list recorded but not yet submitted still copied into it. Waiting for the lists held
+     queues keep (`bindings_release_after_lists`, run 34: 141k) missed lists still recording or
+     closed and not yet submitted; now each list's allocator holds the shadows it used
+     (`Allocator::keep`, `Shadow::users`) until the GPU is past it, and a shadow's place or buffer
+     goes only when none holds it.
+  Still open: GPU writes by dispatches (UAVs) into memory a later draw reads through a shadow are
+  not tracked (only copies and fills); the 12 programs not lifted are skipped (their consumers read
+  what is there).
+- **Run 35 (2026-12-08, 19:32): no lost device; out of host memory at 137k.** Process commit rose
+  from 17 to 31 GiB in the 20 frames before (working set flat at 16 GiB), 1-2 GiB of new private
+  allocations every look, mostly 15.8 MiB blocks (amdxc64.dll's, as on 11-27) and some 128 MiB
+  write-combined ones; one thread ran in amdxc64.dll for the whole 260 s of the world load; a
+  `bad_alloc` in `apply_title_writes` ended it. Run 34 had reached 27 GiB at 141k. Next run with
+  `AMERICAS_WATCH_COMMITS=1` (now sampling every 64th block after the first 6, and write-combined
+  commits of 32 MiB and up) to name the caller.
+- **Texture churn while the world loads (run 35).** 165,403 textures made in all (19.8 GiB, 22.8 GiB
+  of uploads) for 16,000 alive. Two causes found:
+  1. *A texture that cannot fit dropped thousands that could.* A 16.0 GiB texture asked for in a
+     15.1 GiB budget dropped 19,099 of 20,679 textures; 10,500 were asked for again within 8 s and
+     made again; it was not made all the same (a 7.8 GiB one later dropped 1,480). Now a texture that
+     does not fit even with every idle texture gone drops none and is said once with its T#, and the
+     budget is checked against what its copy takes (from its first held level with levels on
+     demand), not the whole texture. `drop_least_used` takes the dropped images out of the table in
+     one pass (one pass a texture walked every image for each).
+  2. *"Memory reused": 121,257 drops, 83,718 made again within 60 s.* add_texture drops a dirty
+     texture another one overlaps; neighbours that overlap only by our layout's size (256x256 BC1
+     textures 40 KiB apart, 80 KiB each by our layout) take turns dropping each other. Now a
+     dirty texture another overlaps is kept when it is still in use (drawn within 4 frames or
+     protected for 60 s after a drop) and when it has not changed; a drop records the address so
+     the texture made there again is protected. Runs 38-41: about a sixth of the drops. Open: check
+     the layout's size against the console's for these.
+  3. *Garbage T#s.* Heap slots never written by the title read as T#s with all-ones words, image
+     formats past 191 (run 37: 247, 248) or 3D sizes past D3D12's (4045 wide): none is made now.
+- **Who commits the memory (runs 38-41).** A sampled live-heap profiler (`AMERICAS_WATCH_COMMITS=1`:
+  every 1 MiB of `RtlAllocateHeap`, frees and reallocations hooked, the top stacks every 2 s) and
+  the thread sampler (`AMERICAS_SAMPLE=10`, now 64 frames deep and naming our first frame under a
+  driver's, `<<<`) both name one caller: AMD's driver (amdxc64.dll) compiling a large lifted
+  compute program in the game, `cached_compute_pipeline` -> `CreateComputePipelineState` in the
+  large lane (DXIL over 256 KiB), minutes on one thread and 4.4 GiB live from one stack (run 38).
+  The large ones dispatched: `3db480d5...` (510 KiB DXIL) and `24ea80d5...` (421 KiB). They were not
+  in the pipeline library because the re-lift came after the last prebuild: `prebuild.ps1 -What
+  lifted-used` builds them outside the game (HANDOFF section 2).
+
 ## The steps, in order
 
 1. **Windows over parts of title allocations** (done as a prototype, 0acae6a,

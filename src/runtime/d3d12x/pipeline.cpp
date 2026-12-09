@@ -36,6 +36,7 @@
 
 #include "core/compile_state.h"
 #include "core/progress.h"
+#include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/gpu_memory.h"
@@ -145,6 +146,21 @@ struct PipelineState : Object {
   std::unique_ptr<ConsolePipeline> console;
 
   ~PipelineState() {
+    // Its host pipelines stay until no list that may have set them can still run: the title lets
+    // a pipeline go once its own lists are done, and a queue of ours may still hold a list it
+    // executed (waits not met yet), which the GPU runs later (bindings_release_after_lists).
+    if (host || split || console) {
+      struct Kept {
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> host;
+        std::shared_ptr<const HostSplit> split;
+        std::unique_ptr<ConsolePipeline> console;
+      };
+      auto kept = std::make_shared<Kept>();
+      kept->host = std::move(host);
+      kept->split = std::move(split);
+      kept->console = std::move(console);
+      bindings_release_after_lists(std::move(kept));
+    }
     if (root_signature) release(root_signature);
     std::lock_guard g(g_all_pipelines_lock);
     g_all_pipelines.erase(this);
@@ -220,13 +236,42 @@ bool compiler_crashes_on(const GraphicsRecipe& r) {
   return true;
 }
 
+// Lifted compute programs AMD's compiler ran out of memory or crashed on in a prebuild
+// (prebuild-skip.txt, "lifted <marker>"; it stands until the program is lifted anew). In a game run
+// the same compile ran on one thread through the whole world load and took the process's commit
+// with it (runs 35-41: 24ea80d5..., past the PC's 24 GiB of RAM in the prebuild); so it is not
+// made and its dispatches are skipped, as a graphics pipeline's draws are.
+bool lifted_compiler_fails_on(const std::string& marker) {
+  static const std::set<std::string> skip = [] {
+    std::set<std::string> out;
+    TitleProcess* p = process();
+    if (!p || p->cache_dir().empty()) return out;
+    for (const std::string& s : skip_list(p->cache_dir())) {
+      if (s.rfind("lifted ", 0) == 0) out.insert(s.substr(7));
+    }
+    return out;
+  }();
+  if (skip.empty() || !skip.count(marker)) return false;
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("gpu: lifted CS %s: not made (AMD's compiler ran out of memory or crashed on it in a prebuild, prebuild-skip.txt; its "
+         "dispatches are skipped)",
+         marker.c_str());
+  }
+  return true;
+}
+
 void save_once(const std::string& name, const uint8_t* bytes, size_t size) {
   static std::mutex lock;
   static std::set<std::string> saved;
   const std::filesystem::path dir = runtime_shader_dir();
   if (dir.empty() || name.empty()) return;
-  std::lock_guard g(lock);
-  if (!saved.insert(name).second) return;
+  {
+    // Only the names under the lock: the title makes its pipelines on many threads at once, and
+    // they waited here while one looked at the disk (run 25: eight threads, 70% of their first 10 s).
+    std::lock_guard g(lock);
+    if (!saved.insert(name).second) return;
+  }
   const std::filesystem::path file = dir / name;
   std::error_code ec;
   if (std::filesystem::exists(file, ec)) return;
@@ -531,10 +576,17 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
   if (uint32_t g[3]; dxil_group_size(code, g)) {
     for (int i = 0; i < 3; ++i) p->compute_threads[i] = g[i];
   }
+  if (lifted_compiler_fails_on(marker)) {
+    ++g_compute_refused;
+    p->compute_done = true;
+    release(p);
+    return;
+  }
   if (code.size() > kLargeDxil && !large_lane) {
     large_pipeline_maker().add([p] { make_lifted_compute(p, true); });
     return;
   }
+  const uint64_t large_start = large_lane ? GetTickCount64() : 0;
   std::vector<uint8_t> blob;
   const LiftedRoot* lifted = nullptr;
   ID3D12RootSignature* root = lifted_pipeline_root(p->root_signature, {marker}, blob, &lifted);
@@ -552,6 +604,10 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     m->pso.Attach(made);
     note_pipeline_root(made, lifted);
     ++(SUCCEEDED(m->hr) ? g_compute_made : g_compute_refused);
+    if (large_lane) {  // the driver can take minutes and GBs over these: said with their time
+      logf("gpu: lifted CS %s (%zu KiB of DXIL, the large lane) %s in %.1f s", marker.c_str(), code.size() >> 10,
+           SUCCEEDED(m->hr) ? "made" : "refused", static_cast<double>(GetTickCount64() - large_start) / 1000.0);
+    }
     static std::atomic<int> told{0};
     if (FAILED(m->hr) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
       logf("gpu: lifted compute pipeline for %s (%zu bytes of DXIL) refused (0x%08lx): %s", marker.c_str(), code.size(),
@@ -563,6 +619,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     p->lifted = true;
     p->host_compute.store(p->host.Get(), std::memory_order_release);
     note_lifted_made({marker}, "CS");
+    note_compute_title_root(p->root_signature);  // for prebuilds of the lifted compute programs not run yet
   }
   p->compute_done = true;
   release(p);
@@ -831,6 +888,10 @@ std::string describe_pipeline(const void* object) {
     text += std::string(" ") + stage + " " + container_hash(s.bytecode.data(), s.bytecode.size()).substr(0, 12);
   }
   if (!p->console_name.empty()) text += " blocks " + p->console_name;
+  if (p->console && !p->console->markers.empty()) {  // its programs by marker (as lifted\ names them)
+    text += " programs";
+    for (const std::string& m : p->console->markers) text += " " + m.substr(0, 16);
+  }
   return text;
 }
 
@@ -2169,6 +2230,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     if (held) {
       name_host_pipeline(held, describe_pipeline(owner));
       if (root_object) note_lifted_made(job->markers, "mesh");
+      core::Progress::get().built_before(core::Progress::kMesh, 1);  // the progress line's "from the library" (only misses are queued)
       c.made[key].Attach(held);
       return held;
     }
@@ -2392,6 +2454,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     ID3D12PipelineState* held = job->make("a DeserializeGraphicsPipelineStateX pipeline");
     set_library_only(false);
     if (held) {
+      core::Progress::get().built_before(core::Progress::kGraphics, 1);  // the progress line's "from the library" (only misses are queued)
       c.made[key].Attach(held);
       return held;
     }

@@ -291,6 +291,48 @@ TEST_CASE(memory_gpu_pool_pages_are_committed_and_reported) {
   CHECK(memory.free(a, 0, MEM_RELEASE));
 }
 
+// An allocation mapped in parts and out of its order (the game's 185 MiB of a descriptor heap and
+// an indirect buffer) still lies in one run of the committed pool, in the order of the title's
+// addresses (the GPU reaches it through the pool window only so), and each page keeps its bytes.
+TEST_CASE(memory_gpu_pool_pages_follow_the_title_order) {
+  TitleMemory memory({16 * kPage64K, 0});
+  void* a = memory.allocate(request(0, 4 * kPage64K, 0x20402000, 0x21, PAGE_READWRITE));
+  uint64_t pages[4] = {};
+  CHECK(a && memory.allocate_pages(0x280, 4, pages));
+  CHECK(memory.map_pages(at(a, kPage64K), 3, pages) == at(a, kPage64K));
+  CHECK(memory.map_pages(a, 1, pages + 3) == a);
+  int64_t codes[4] = {};
+  memory.gpu_pages_at(addr(a), 4, codes);
+  CHECK(codes[0] >= 0 && codes[1] == codes[0] + 1 && codes[2] == codes[0] + 2 && codes[3] == codes[0] + 3);
+  *at(a, 2 * kPage64K + 5) = 0x5a;  // pages[1]
+  void* b = memory.allocate(request(0, kPage64K, 0x20402000, 0x21, PAGE_READWRITE));
+  CHECK(b && memory.map_pages(b, 1, pages + 1) == b && *at(b, 5) == 0x5a);
+  CHECK(memory.free(b, 0, MEM_RELEASE));
+  CHECK(memory.free(a, 0, MEM_RELEASE));
+}
+
+// The game's own shape (run 22): its 185 MiB reservation is a placeholder it splits into pieces,
+// each made a physical-page reservation of its own, and the allocation's pages go in rotated
+// (the first ones after the descriptor heap's piece, the last ones into it).
+TEST_CASE(memory_gpu_pool_pages_follow_the_title_order_across_pieces) {
+  TitleMemory memory({16 * kPage64K, 0});
+  void* p = memory.allocate(request(0, 4 * kPage64K, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 7, PAGE_NOACCESS));
+  CHECK(p != nullptr);
+  if (!p) return;
+  CHECK(memory.free(p, kPage64K, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+  CHECK(memory.allocate(request(addr(p), kPage64K, 0x20406000, 0x27, 0x8404)) == p);
+  CHECK(memory.allocate(request(addr(at(p, kPage64K)), 3 * kPage64K, 0x20406000, 0x27, 0x8404)) == at(p, kPage64K));
+  uint64_t pages[4] = {};
+  CHECK(memory.allocate_pages(0x280, 4, pages));
+  CHECK(memory.map_pages(at(p, kPage64K), 3, pages) == at(p, kPage64K));
+  CHECK(memory.map_pages(p, 1, pages + 3) == p);
+  int64_t codes[4] = {};
+  memory.gpu_pages_at(addr(p), 4, codes);
+  CHECK(codes[0] >= 0 && codes[1] == codes[0] + 1 && codes[2] == codes[0] + 2 && codes[3] == codes[0] + 3);
+  CHECK(memory.free(p, 0, MEM_RELEASE));
+  CHECK(memory.free(at(p, kPage64K), 0, MEM_RELEASE));
+}
+
 // Many threads writing a watched page at the same moment: each faults, the first fault's handler
 // lets the watch go, and the others must have their writes tried again, not reach the crash
 // filter (run 1203-0815: the title's "access violation writing" at a committed read-write page).

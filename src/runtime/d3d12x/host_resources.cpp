@@ -1,14 +1,17 @@
 #include <algorithm>
 #include <windows.h>
 #include <d3d12.h>
+#include <psapi.h>
 #include <wrl/client.h>
 
 #include <atomic>
 #include <map>
+#include <tuple>
 #include <set>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -16,10 +19,12 @@
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/formats.h"
+#include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
+#include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -195,9 +200,32 @@ class ViewHeap {
 struct Host {
   std::mutex lock;
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> textures;  // by console resource
+  // Those of them that are depth textures (host_depth_covering walks these, not every texture).
+  std::unordered_set<const void*> depths;
+  // Their title addresses, both ways (host_texture_at looks up an address: run 26 walked every
+  // texture for each view the title made while it loaded).
+  std::unordered_map<const void*, uint64_t> address_of;
+  std::multimap<uint64_t, const void*> at_address;
+  void index(const void* console, uint64_t address) {
+    unindex(console);
+    address_of[console] = address;
+    at_address.emplace(address, console);
+  }
+  void unindex(const void* console) {
+    const auto a = address_of.find(console);
+    if (a == address_of.end()) return;
+    for (auto [it, end] = at_address.equal_range(a->second); it != end; ++it) {
+      if (it->second == console) {
+        at_address.erase(it);
+        break;
+      }
+    }
+    address_of.erase(a);
+  }
   // Colour twins of depth textures (host_depth_twin), by console resource.
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> twins;
-  std::map<std::pair<ID3D12Resource*, uint32_t>, D3D12_CPU_DESCRIPTOR_HANDLE> rtvs, dsvs;
+  // By texture, format, mip, first slice and slice count.
+  std::map<std::tuple<ID3D12Resource*, uint32_t, uint32_t, uint32_t, uint32_t>, D3D12_CPU_DESCRIPTOR_HANDLE> rtvs, dsvs;
   ViewHeap rtv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4096};
   ViewHeap dsv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024};
   // Textures of resources the title released, kept until the GPU work submitted before is done.
@@ -220,6 +248,9 @@ void forget_host_targets() {
   Host& h = host();
   std::lock_guard g(h.lock);
   h.textures.clear();
+  h.depths.clear();
+  h.address_of.clear();
+  h.at_address.clear();
   h.twins.clear();
   h.rtvs.clear();
   h.dsvs.clear();
@@ -245,6 +276,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   uint64_t address = 0;
   if (!resource_memory(console_resource, &d, &address)) return nullptr;
   if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !(d.Flags & kGpuWritten)) return nullptr;
+  const bool depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
   if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
     // A depth texture shaders may also write: the views its memory had before it came.
     D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(d);
@@ -293,6 +325,8 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
          FAILED(hr) ? (" failed: 0x" + std::to_string(static_cast<unsigned long>(hr))).c_str() : "");
   }
   h.textures[console_resource] = t;  // a failure is remembered too: not tried every frame
+  if (depth) h.depths.insert(console_resource);
+  h.index(console_resource, address);
   {
     // (diagnosis) Another console resource with a host texture of its own at the same memory:
     // the title aliases them (placed resources), and here they are two textures.
@@ -335,12 +369,28 @@ std::string host_target_cover() {
   // What the CPU has under them (memory-plan step 5: only private memory can be MEM_RESET; views
   // of the physical-page sections cannot): committed private, committed views, nothing committed.
   uint64_t kinds[3] = {};
+  // And how much of the committed part is in the PC's memory (in the process's working set), by
+  // kind: one 4 KiB page sampled per 64 KiB (the console's page; QueryWorkingSetEx). The GPU
+  // draws into the targets in video memory; their title memory is the console's copy, which only
+  // what touches it brings into RAM.
+  constexpr uint64_t kSample = 64 * 1024;
+  std::vector<PSAPI_WORKING_SET_EX_INFORMATION> samples;
+  std::vector<uint8_t> sample_kind;
   const auto census = [&](uint64_t a, uint64_t b) {
     MEMORY_BASIC_INFORMATION m{};
     for (uint64_t p = a; p < b && VirtualQuery(reinterpret_cast<const void*>(p), &m, sizeof m) == sizeof m;) {
       const uint64_t region_end = std::min(b, reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize);
       if (region_end <= p) break;
-      kinds[m.State != MEM_COMMIT ? 2 : m.Type == MEM_PRIVATE ? 0 : 1] += region_end - p;
+      const uint8_t kind = m.State != MEM_COMMIT ? 2 : m.Type == MEM_PRIVATE ? 0 : 1;
+      kinds[kind] += region_end - p;
+      if (kind < 2) {
+        for (uint64_t at = (p + kSample - 1) / kSample * kSample; at < region_end; at += kSample) {
+          PSAPI_WORKING_SET_EX_INFORMATION w{};
+          w.VirtualAddress = reinterpret_cast<void*>(at);
+          samples.push_back(w);
+          sample_kind.push_back(kind);
+        }
+      }
       p = region_end;
     }
   };
@@ -351,26 +401,72 @@ std::string host_target_cover() {
     covered += b - std::max(a, end);
     end = b;
   }
+  uint64_t resident[2] = {}, locked[2] = {}, opened[2] = {};  // opened: in RAM and under a window (gpu_memory.cpp)
+  const std::vector<std::pair<uint64_t, uint64_t>> windows = opened_title_ranges();
+  const auto under_window = [&windows](uint64_t at) {
+    auto it = std::upper_bound(windows.begin(), windows.end(), std::make_pair(at, UINT64_MAX));
+    return it != windows.begin() && at < std::prev(it)->second;
+  };
+  if (!samples.empty() &&
+      QueryWorkingSetEx(GetCurrentProcess(), samples.data(), static_cast<DWORD>(samples.size() * sizeof(samples[0])))) {
+    for (size_t k = 0; k < samples.size(); ++k) {
+      if (!samples[k].VirtualAttributes.Valid) continue;
+      resident[sample_kind[k]] += kSample;
+      if (samples[k].VirtualAttributes.Locked) locked[sample_kind[k]] += kSample;
+      if (under_window(reinterpret_cast<uint64_t>(samples[k].VirtualAddress))) opened[sample_kind[k]] += kSample;
+    }
+  }
   return "targets stand for " + format_bytes(summed) + " of title memory, which covers " + format_bytes(covered) + " (CPU side: private " +
-         format_bytes(kinds[0]) + ", views of sections " + format_bytes(kinds[1]) + ", not committed " + format_bytes(kinds[2]) + ")";
+         format_bytes(kinds[0]) + " (in RAM about " + format_bytes(resident[0]) + ", of it under windows " + format_bytes(opened[0]) + ", locked " +
+         format_bytes(locked[0]) + "), views of sections " + format_bytes(kinds[1]) + " (in RAM about " + format_bytes(resident[1]) +
+         ", locked " + format_bytes(locked[1]) + "), not committed " +
+         format_bytes(kinds[2]) + ")";
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
+namespace {
+// The subresource a target view draws into, within `d`: its mip, first slice and slice count
+// (slices of a 3D texture's level are its depth there).
+struct TargetRange {
+  uint32_t mip, first, count;
+};
+TargetRange target_range(const D3D12_RESOURCE_DESC& d, uint32_t mip, uint32_t first_slice, uint32_t slices) {
+  TargetRange r{};
+  r.mip = std::min<uint32_t>(mip, std::max<uint32_t>(d.MipLevels, 1) - 1);
+  const uint32_t total = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max<uint32_t>(d.DepthOrArraySize >> r.mip, 1)
+                                                                            : std::max<uint32_t>(d.DepthOrArraySize, 1);
+  r.first = std::min(first_slice, total - 1);
+  r.count = slices ? std::min(slices, total - r.first) : total - r.first;
+  return r;
+}
+}  // namespace
+
+D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format, uint32_t mip, uint32_t first_slice, uint32_t slices) {
   present::GpuUse use;  // as host_texture
   if (!use.ok()) return {};
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !texture) return {};
+  const D3D12_RESOURCE_DESC td = texture->GetDesc();
+  const TargetRange range = target_range(td, mip, first_slice, slices);
   Host& h = host();
   std::lock_guard g(h.lock);
-  const auto key = std::make_pair(texture, format);
+  const auto key = std::make_tuple(texture, format, range.mip, range.first, range.count);
   if (auto it = h.rtvs.find(key); it != h.rtvs.end()) return it->second;
   const D3D12_CPU_DESCRIPTOR_HANDLE slot = h.rtv_heap.take(gpu->device.Get());
   if (!slot.ptr) return {};
   D3D12_RENDER_TARGET_VIEW_DESC v{};
-  v.Format = typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
-  v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D;
-  if (v.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
+  v.Format = typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : td.Format);
+  if (td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+    v.Texture3D = {range.mip, range.first, range.count};
+  } else if (td.DepthOrArraySize > 1) {
+    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    v.Texture2DArray = {range.mip, range.first, range.count, 0};
+  } else {
+    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    v.Texture2D = {range.mip, 0};
+  }
   gpu->device->CreateRenderTargetView(texture, &v, slot);
+  present::check_removed(gpu->device, "CreateRenderTargetView", [&] { return present::describe_rtv(texture, &v); });
   h.rtvs[key] = slot;
   return slot;
 }
@@ -399,22 +495,30 @@ DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format) {
   return typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
+D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format, uint32_t mip, uint32_t first_slice, uint32_t slices) {
   present::GpuUse use;  // as host_texture
   if (!use.ok()) return {};
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !texture) return {};
+  const D3D12_RESOURCE_DESC td = texture->GetDesc();
+  const TargetRange range = target_range(td, mip, first_slice, slices);
   Host& h = host();
   std::lock_guard g(h.lock);
-  const auto key = std::make_pair(texture, format);
+  const auto key = std::make_tuple(texture, format, range.mip, range.first, range.count);
   if (auto it = h.dsvs.find(key); it != h.dsvs.end()) return it->second;
   const D3D12_CPU_DESCRIPTOR_HANDLE slot = h.dsv_heap.take(gpu->device.Get());
   if (!slot.ptr) return {};
   D3D12_DEPTH_STENCIL_VIEW_DESC v{};
   v.Format = dsv_view_format(texture, format);
-  v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DARRAY : D3D12_DSV_DIMENSION_TEXTURE2D;
-  if (v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
+  if (td.DepthOrArraySize > 1) {
+    v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    v.Texture2DArray = {range.mip, range.first, range.count};
+  } else {
+    v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    v.Texture2D = {range.mip};
+  }
   gpu->device->CreateDepthStencilView(texture, &v, slot);
+  present::check_removed(gpu->device, "CreateDepthStencilView", [&] { return present::describe_dsv(texture, &v); });
   h.dsvs[key] = slot;
   return slot;
 }
@@ -466,10 +570,11 @@ ID3D12Resource* host_depth_twin(const void* console_resource, bool create) {
 const void* host_depth_covering(uint64_t address, uint64_t* base) {
   Host& h = host();
   std::lock_guard g(h.lock);
-  for (const auto& [console, texture] : h.textures) {
+  for (const void* console : h.depths) {
+    const auto t = h.textures.find(console);
     uint64_t at = 0;
     D3D12_RESOURCE_DESC d{};
-    if (!texture || !resource_memory(console, &d, &at) || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) continue;
+    if (t == h.textures.end() || !t->second || !resource_memory(console, &d, &at) || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) continue;
     // At most 8 bytes a texel over every plane (32-bit depth with stencil), padding aside.
     const uint64_t bound = d.Width * d.Height * std::max<uint64_t>(d.DepthOrArraySize, 1) * 8 + (1ull << 20);
     if (address >= at && address < at + bound) {
@@ -508,12 +613,13 @@ bool host_texture_castable(ID3D12Resource* texture, uint32_t format) {
 ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc) {
   Host& h = host();
   std::lock_guard g(h.lock);
-  for (const auto& [console, texture] : h.textures) {
+  for (auto [it, end] = h.at_address.equal_range(address); it != end; ++it) {
+    const auto t = h.textures.find(it->second);
     uint64_t at = 0;
     D3D12_RESOURCE_DESC d{};
-    if (texture && resource_memory(console, &d, &at) && at == address) {
+    if (t != h.textures.end() && t->second && resource_memory(it->second, &d, &at) && at == address) {
       if (desc) *desc = d;
-      return texture.Get();
+      return t->second.Get();
     }
   }
   return nullptr;
@@ -528,7 +634,7 @@ void forget_host_texture(const void* console_resource) {
   if (it == h.textures.end()) return;
   ID3D12Resource* t = it->second.Get();
   for (auto v = h.rtvs.begin(); v != h.rtvs.end();) {
-    if (v->first.first == t) {
+    if (std::get<0>(v->first) == t) {
       h.rtv_heap.give_back(v->second);
       v = h.rtvs.erase(v);
     } else {
@@ -536,7 +642,7 @@ void forget_host_texture(const void* console_resource) {
     }
   }
   for (auto v = h.dsvs.begin(); v != h.dsvs.end();) {
-    if (v->first.first == t) {
+    if (std::get<0>(v->first) == t) {
       h.dsv_heap.give_back(v->second);
       v = h.dsvs.erase(v);
     } else {
@@ -545,6 +651,8 @@ void forget_host_texture(const void* console_resource) {
   }
   gone = std::move(it->second);
   h.textures.erase(it);
+  h.depths.erase(console_resource);
+  h.unindex(console_resource);
   if (auto tw = h.twins.find(console_resource); tw != h.twins.end()) {
     twin = std::move(tw->second);
     h.twins.erase(tw);

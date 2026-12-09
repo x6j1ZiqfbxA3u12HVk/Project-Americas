@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
-
+#include <memory>
 #include <string>
 
 // Images and samplers for translated shaders (shader/image_bindings.h). A console shader reads
@@ -53,6 +53,11 @@ uint64_t bindings_drop_epoch();
 // the old entry and read the freed texture.
 void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host);
 uint64_t oldest_held_list_epoch();  // list.cpp; UINT64_MAX when none is held
+// An object host lists may still name whose owner let it go (a pipeline's host pipelines, a
+// title descriptor heap's host heap): kept until no held queue keeps a list begun before now and
+// the GPU is past what was submitted by then, as dropped textures are. Any thread, under no lock
+// of ours (it takes only its own).
+void bindings_release_after_lists(std::shared_ptr<void> keep);
 // Where element (x, y) of a subresource lies in a texture's memory, as uploads read it (the 4 KiB
 // standard swizzle for that mode, row by row in our layout for the others, mip tails placed).
 struct TextureLayout;

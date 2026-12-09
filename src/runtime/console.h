@@ -1,8 +1,10 @@
 #pragma once
 
-// Which console the title believes it runs on. The choice sizes the title's memory budget (and,
-// once XGameRuntime exists, what XSystem reports). Plan, section 10, decision 2: chosen from the
-// host's memory unless americas.ini or --console says otherwise.
+// Which console the title believes it runs on. The title sizes its memory and its render targets by
+// it (the device type it reads, hle\system.cpp; what XSystem and XMem report). Series S unless
+// americas.ini or --console says otherwise (the user, 2026-12-08: Series S; the plan's section 10,
+// decision 2, chose from the host's memory, and a 24 GB PC ran as a Series X with 11.4 GiB of the
+// game's own memory and 4K targets, run 60).
 
 #include <cstdint>
 #include <string_view>

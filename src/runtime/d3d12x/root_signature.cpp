@@ -600,10 +600,14 @@ bool merge_lifted(const RootSignatureDesc* title, const std::vector<RootSignatur
 }  // namespace
 
 const LiftedRoot* lifted_root_signature(const void* title_object, const std::vector<RootSignatureDesc>& programs) {
+  return lifted_root_signature_of(root_signature_desc(title_object), programs);
+}
+
+const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const std::vector<RootSignatureDesc>& programs) {
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || programs.empty()) return nullptr;
   RootSignatureDesc d;
-  if (!merge_lifted(root_signature_desc(title_object), programs, d)) return nullptr;
+  if (!merge_lifted(title, programs, d)) return nullptr;
   std::string error;
   std::vector<uint8_t> blob = host_serialize_1_1(d, error);
   if (blob.empty()) {

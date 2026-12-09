@@ -51,5 +51,14 @@ std::string ledger_line();
 uint64_t ledger_alive_bytes(MemoryKind kind);
 // Bytes alive now in video memory, all kinds.
 uint64_t ledger_video_bytes();
+// Bytes alive now in the PC's RAM per kind, windows apart (title memory opened as a heap: no
+// memory of its own), as text ("uploads 512.0 MiB, readback 4.0 MiB"); `total` gets their sum.
+std::string ledger_ram_text(uint64_t* total);
+
+// Who holds the process's memory (memory_owners.cpp): the process's commit split into video
+// memory, GPU memory in RAM, the game's allocations, heaps (ours, the game's malloc, the rest),
+// thread stacks and the rest, with the game's physical pages beside it. Walks the address space
+// (tens of milliseconds): for the memory thread, never a frame's. `why` heads the line.
+void log_memory_owners(const char* why);
 
 }  // namespace am::rt::d3d12x
