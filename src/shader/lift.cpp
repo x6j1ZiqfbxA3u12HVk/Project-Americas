@@ -3610,14 +3610,31 @@ struct Lifter {
           // The request's culled primitive where the counts were bad: primitive 0 (1 and 1).
           uint32_t k = 0;
           if (!constant(src[0], k) || !(k >> 31)) return fail("the output request's primitive not culled");
+          if (mesh_checked) return true;  // the back end's, made again by it
           const Value z = m.u32(0);
           m.dx_call(169, "emitIndices", kNone, m.void_type(), {m.i32(), m.i32(), m.i32(), m.i32()}, dxil::Attr::None, {z, z, z, z});
           wrote();
           return true;
         }
-        const Value x0 = src[0];
-        const Value cull = m.cmp(dxil::Pred::ISlt, x0, m.u32(0));
+        Value x0 = src[0];
         Value idx[3];
+        // The back end packs EmitIndices' three indices in 10-bit fields and culls a primitive
+        // with one past the vertices (`select(i >= n, 0x80000000, packed)`), its own check: the
+        // packed word's fields are the indices it was given (it checks them again).
+        const dxil::ValueInfo& xi = m.value(x0);
+        uint32_t top = 0;
+        if (mesh_checked && xi.kind == dxil::ValueKind::Inst) {
+          const dxil::Inst& in = m.inst(static_cast<uint32_t>(xi.bits));
+          if (in.op == dxil::Op::Select && in.ops.size() == 3 && constant(in.ops[1], top) && (top >> 31)) {
+            x0 = in.ops[2];
+            for (int k = 0; k < 3; ++k) idx[k] = m.and_(k ? m.lshr(x0, m.u32(10u * k)) : x0, m.u32(0x3FF));
+            m.dx_call(169, "emitIndices", kNone, m.void_type(), {m.i32(), m.i32(), m.i32(), m.i32()}, dxil::Attr::None,
+                      {mesh_flat, idx[0], idx[1], idx[2]});
+            wrote();
+            return true;
+          }
+        }
+        const Value cull = m.cmp(dxil::Pred::ISlt, x0, m.u32(0));
         for (int k = 0; k < 3; ++k) {
           const Value f9 = m.and_(k ? m.lshr(x0, m.u32(10u * k)) : x0, m.u32(0x1FF));
           idx[k] = m.select(cull, m.u32(0), f9);
@@ -8015,6 +8032,46 @@ struct Lifter {
       verts = m.and_(r.v, m.u32(0xFFF));
       prims = m.lshr(r.v, m.u32(12));
     }
+    // The back end's own check (1 and 1 where a count is 0 or past the maxima, and the culled
+    // primitive below): DXC's SetMeshOutputCounts has the counts as the source gave them, and the
+    // console compiler puts the check back (000c62f8: kept, it ran twice, the second time through
+    // LDS). The flag is false from here: what reads it (the exports' `counts good` mask) folds.
+    {
+      const auto sel = [&](Value x, Value& c, Value& t, Value& f) {
+        const dxil::ValueInfo& vi = m.value(x);
+        if (vi.kind != dxil::ValueKind::Inst) return false;
+        const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+        if (in.op != dxil::Op::Select || in.ops.size() != 3) return false;
+        c = in.ops[0], t = in.ops[1], f = in.ops[2];
+        return true;
+      };
+      Value c1, t1, f1, c2, t2, f2;
+      uint32_t k1 = 0, k2 = 0;
+      if (sel(verts, c1, t1, f1) && sel(prims, c2, t2, f2) && c1 == c2 && constant(t1, k1) && constant(t2, k2) && k1 == 1 && k2 == 1) {
+        verts = f1;
+        prims = f2;
+        // The flag's forms: c, and back through `icmp eq (and (select r, 1, 0), 1), 1`.
+        std::vector<Value> bad{c1};
+        std::vector<Value> bad_words;
+        const dxil::ValueInfo& ci = m.value(c1);
+        if (ci.kind == dxil::ValueKind::Inst) {
+          const dxil::Inst& cmp = m.inst(static_cast<uint32_t>(ci.bits));
+          uint32_t one = 0;
+          if (cmp.op == dxil::Op::Cmp && cmp.ops.size() == 2 && constant(cmp.ops[1], one) && one == 1) {
+            Value w = cmp.ops[0], a, b, cr, tr, fr;
+            uint32_t kk = 0, kt = 0, kf = 1;
+            bad_words.push_back(w);
+            if (bin_of(w, dxil::Bin::And, a, b) && constant(b, kk) && kk == 1) bad_words.push_back(w = a);
+            if (sel(w, cr, tr, fr) && constant(tr, kt) && constant(fr, kf) && kt == 1 && kf == 0) bad.push_back(cr);
+          }
+        }
+        for (S& reg : s) {
+          if (reg.kind == SKind::Value && std::find(bad_words.begin(), bad_words.end(), reg.v) != bad_words.end()) reg.v = m.u32(0);
+          if ((reg.kind == SKind::Mask || reg.kind == SKind::MaskHi) && std::find(bad.begin(), bad.end(), reg.v) != bad.end()) reg.v = m.boolean(false);
+        }
+        mesh_checked = true;
+      }
+    }
     if (mesh_capped) {
       verts = dx_i32(40, "binary", {verts, m.u32(mesh_max_v)});  // UMin
       prims = dx_i32(40, "binary", {prims, m.u32(mesh_max_p)});
@@ -8025,6 +8082,7 @@ struct Lifter {
     return true;
   }
   bool mesh_counted = false;
+  bool mesh_checked = false;  // the back end's count check was taken off (the culled primitives go too)
   uint32_t mesh_max_v = 0, mesh_max_p = 0;  // the maxima declared
   bool mesh_capped = false;                 // below the record's (the 32 KiB cap)
   // The lane's index in the console's wave: the group's flat index modulo the wave.

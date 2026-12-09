@@ -3285,7 +3285,89 @@ void Module::sink_to_uses() {
   }
 }
 
+// The console hands a mesh (or compute) wave its lanes as the wave's index in the group (s3 bits
+// 24-27) and v_mbcnt's lane: the code puts the thread's index together as wave * 64 + lane, and
+// the lift writes that from SV_GroupIndex taken apart: ((i >> 6) & 15) << 6 + (i & 63) (000c62f8).
+// That is i itself (a group has at most 1,024 threads, i < 1024), and DXC's program uses i: the
+// back end then compares lanes with v0 itself (`v_cmpx_gt_u32 n, v0`), where the put-together
+// form made it mask v0 with 0x3ff first (7,376 mesh programs, the game's two v_cmpx). A value is
+// tracked as a field of i, (i >> lo) & (2^w - 1) placed at bit sh; shifts, masks with 2^k - 1 and
+// add / or of fields that do not overlap keep it one. A field of all of i's 10 bits in place is i.
+void Module::fold_thread_fields() {
+  forward_.resize(values_.size(), kNone);
+  struct Field {
+    Value of = kNone;
+    int lo = 0, w = 0, sh = 0;
+  };
+  std::unordered_map<Value, Field> fields;
+  const auto field = [&](Value v, Field& f) {
+    const auto it = fields.find(resolve(v));
+    if (it == fields.end()) return false;
+    f = it->second;
+    return true;
+  };
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      if (in.result == kNone || resolve(in.result) != in.result || values_[in.result].type != i32_) continue;
+      if (in.op == Op::Call) {
+        if (functions_[values_[in.ops[0]].bits].name == "dx.op.flattenedThreadIdInGroup.i32") fields[in.result] = {in.result, 0, 10, 0};
+        continue;
+      }
+      if (in.op != Op::Bin) continue;
+      const Bin op = static_cast<Bin>(in.code);
+      uint64_t c = 0;
+      Field f, g;
+      bool made = false;
+      if ((op == Bin::LShr || op == Bin::Shl || op == Bin::And) && field(in.ops[0], f) && constant_int(in.ops[1], c)) {
+        made = true;
+        if (op == Bin::LShr) {
+          if (c >= 32) {
+            made = false;
+          } else if (f.sh >= static_cast<int>(c)) {
+            f.sh -= static_cast<int>(c);
+          } else {
+            const int cut = static_cast<int>(c) - f.sh;
+            f.lo += cut;
+            f.w -= cut;
+            f.sh = 0;
+          }
+        } else if (op == Bin::Shl) {
+          if (c >= 32) made = false;
+          f.sh += static_cast<int>(c);
+          f.w = std::min(f.w, 32 - f.sh);
+        } else {
+          // A mask of the low k bits only.
+          if (c == 0 || ((c + 1) & c) != 0 || c > 0xffffffffu) {
+            made = false;
+          } else {
+            int k = 0;
+            while (k < 32 && ((c >> k) & 1)) ++k;
+            f.w = std::min(f.w, k - f.sh);
+          }
+        }
+        made = made && f.w > 0;
+      } else if ((op == Bin::Add || op == Bin::Or) && field(in.ops[0], f) && field(in.ops[1], g) && f.of == g.of &&
+                 f.sh == f.lo && g.sh == g.lo) {
+        // Two fields of i in place that meet: one field (an add of fields that do not overlap is an or).
+        if (f.lo > g.lo) std::swap(f, g);
+        if (f.lo + f.w == g.lo) {
+          f.w += g.w;
+          made = true;
+        }
+      }
+      if (!made) continue;
+      if (f.lo == 0 && f.sh == 0 && f.w >= 10) {
+        forward_[in.result] = f.of;
+        continue;
+      }
+      fields[in.result] = f;
+    }
+  }
+}
+
 void Module::optimize() {
+  fold_thread_fields();
   forward_.resize(values_.size(), kNone);
   const auto def = [&](Value v) -> const Inst* {
     v = resolve(v);

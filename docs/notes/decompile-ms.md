@@ -39,6 +39,53 @@ release build's tool has no mesh mode and answers every program with its usage t
 compile, first difference later in 211, earlier in none. Next: the full mesh run, then
 hunks/classes for mesh.
 
+## Batch 1 (2026-12-09): the back end's mesh epilogue and the thread index
+
+Full mesh run on b123d4b (`am-shaders lift ms`, `roundtrip.py --stage ms --tool <lift-child
+bin>\xbox-roundtrip.exe`; kept as `roundtrip-b0.tsv` / `hunks-b0.tsv`): **8,765 compile** (the
+4,328 packed-half failures are gone with the output rule), 0 identical. First differences: game
+`v_readfirstlane` | ours `s_bfe_u32` 5,459, `v_readfirstlane | v_mbcnt_lo` 986, ...; by hunks the
+extra `v_lshlrev; ds_read_b32; s_waitcnt` of ours is in 8,733 programs.
+
+**The epilogue** (lift.cpp `mesh_counts`, `export_`). The console compiler wraps the source's
+SetMeshOutputCounts / EmitIndices in its own check: lane 0 sends the counts (M0 = prims << 12 |
+verts) with 1 and 1 where a count is 0 or past the maxima; where they were bad it exports one
+culled primitive (0x80000000) and an empty position; every primitive with an index at or past the
+vertex count is culled (`select(i >= n, 0x80000000, i0 | i1 << 10 | i2 << 20)`), under a
+`counts good` mask. The lift had written all of it into the DXIL, and the console compiler put its
+check around it once more: the second time through LDS (the packed primitive written to
+`tid * 4` before the request's barrier and read back after it). Now the counts' selects go back to
+the source's counts, the flag is false from the request on (the registers holding it, word or
+mask, are rewritten, so the exports' guards fold), the request's culled primitive is not emitted,
+and a primitive's cull select goes back to its packed word, whose 10-bit fields are EmitIndices'
+indices. On 000c62f8 the epilogue is then the game's instruction for instruction (registers
+apart), and the LDS read and write are gone.
+
+**The thread index** (dxil.cpp `fold_thread_fields`). The console gives a wave its index in the
+group (s3 bits 24-27) and v_mbcnt the lane; the code builds the thread's index as wave * 64 +
+lane, and the lift wrote that from SV_GroupIndex taken apart: `((i >> 6) & 15) << 6 + (i & 63)`.
+That is i (a group has at most 1,024 threads), and DXC's program uses i: with the taken-apart form
+the back end masked v0 with 0x3ff before its lane compares, the game's code compares v0 itself.
+A value is followed as a field of i (shifts, low masks, add / or of fields that meet); one of all
+10 bits in place is i. Every 10th mesh program (876): 585 closer, 176 further (distance 530,324
+-> 524,335), first difference earlier in 22, later in 24.
+
+**The batch's full run** (both rules; kept as `roundtrip-b1.tsv` / `hunks-b1.tsv`): 8,765
+compile, still 0 identical; against hunks-b0 **7,417 closer, 1,261 further**, 87 the same,
+distance 5,600,521 -> 5,341,729. Guards: PS 1,629/1,629, VS 780/780, CS 283/283. First
+differences left: `v_readfirstlane | s_bfe_u32` 3,440 and `v_readfirstlane | v_mbcnt_lo` 1,267
+(mostly the vector loads below: the game's first readfirstlane reads v5 earlier, ours later),
+`s_mov_b32 | s_or_b32` 1,005, `v_mbcnt_hi | s_or_b32` 860.
+
+**Open: vector loads of uniform words.** In ~5,700 programs the game reads two words of
+structured buffers (here `a[0].w[5]`, then `b[x].w[9]`) with `buffer_load_dword` + readfirstlane
+where ours gets `s_buffer_load_dword`, while another word of the same buffer at the same index
+(`b[x].w[1]`) is a scalar load in both. Lab (scratchpad m1.hlsl through dxc and `xbox-roundtrip
+mesh`): a plain StructuredBuffer, a RWStructuredBuffer, WaveReadLaneFirst of the word, 16-bit
+members (alignment) and dxc's own precompile all give scalar loads; `globallycoherent` gives the
+vector loads but with `glc dlc`, which the game's do not have. The program writes no memory, so no
+store makes them unsafe. Not found yet.
+
 ## The two loss pipelines (runs 18 and 19)
 
 Run 18: PS 106d9aaf... (marker 106080d5cbaffe03...), MS 6977166d... (40d280d59fffff03...).

@@ -391,6 +391,7 @@ class Module {
   void retype_floats();  // dxc_layout_: float loads and stores as floats, constants of their type
   void hoist_common();   // dxc_layout_: what both sides of an if compute alike, made before it
   void hoist_heap_handles();  // dxc_layout_: one heap handle where its index is, for uses no copy dominates
+  void fold_thread_fields();  // SV_GroupIndex taken apart into bit fields and put together again: the index
   void index_arrays();   // dxc_layout_: select chains on i == 1 .. N-1 as DXC's local array (alloca, stores, load)
   void sink_to_uses();   // dxc_layout_: values just before their first use
   bool size_heap_handles(std::string& error);  // kSizeFromUses
