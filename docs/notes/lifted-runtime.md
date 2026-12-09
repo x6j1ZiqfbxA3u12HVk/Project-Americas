@@ -160,6 +160,15 @@ the native lock (a slot of an unknown T# is left changed, the scan asks with the
 makes those slots under it again); native_gpu_handle and native_heaps_for read the heaps' places
 without it; the asks are counted by outcome and by T# type in the frame summary.
 
+Then the native lock's holder sat in `GpuMemory::open` (make_buffer < host_buffer_at < buffer_at):
+VirtualQuery, slow while the write watch's protection changes hold the address space's lock, and
+open's walk of an allocation's regions (thousands: the write watch splits them). Changed: an
+allocation's size is kept by its base and checked with two queries; buffer_at looks in the open
+title windows, the pool's pages and the mirror before open asks VirtualQuery (which opens only
+private memory, never those mapped pages); a range D3D12 refused is not asked again for 2 s and
+told so without a query. Run 53: the title's recording threads waited on the lock 2.2 of 100
+thread-seconds (run 52: 53.9), 1807 frames by 130k storage requests, no loss.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to

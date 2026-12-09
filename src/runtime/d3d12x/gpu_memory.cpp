@@ -1037,6 +1037,11 @@ struct GpuMemory {
   }
 
   // The title allocation around `address`: its base and size (one host allocation).
+  // An allocation's reserved span never changes while it lives, so its size is kept by its base and
+  // checked with two queries (its last page still its, the page after not) instead of walking its
+  // regions again: the write watch splits the title's 2 GiB allocations into thousands of regions
+  // of other protections, and every new part opened walked them all (run 49: 12 s of thread time in
+  // 30 s in open's walk, some of it under the native lock).
   static bool allocation(uint64_t address, uint64_t& base, uint64_t& size) {
     MEMORY_BASIC_INFORMATION m;
     if (VirtualQuery(reinterpret_cast<void*>(address), &m, sizeof m) != sizeof m || m.State != MEM_COMMIT ||
@@ -1044,12 +1049,34 @@ struct GpuMemory {
       return false;
     }
     base = reinterpret_cast<uint64_t>(m.AllocationBase);
+    static std::mutex sizes_lock;
+    static std::unordered_map<uint64_t, uint64_t> sizes;  // by base
+    uint64_t known = 0;
+    {
+      std::lock_guard g(sizes_lock);
+      if (const auto it = sizes.find(base); it != sizes.end()) known = it->second;
+    }
+    if (known) {
+      MEMORY_BASIC_INFORMATION last, after;
+      const bool last_ok = VirtualQuery(reinterpret_cast<void*>(base + known - 1), &last, sizeof last) == sizeof last &&
+                           reinterpret_cast<uint64_t>(last.AllocationBase) == base && last.State != MEM_FREE;
+      const bool after_ok = VirtualQuery(reinterpret_cast<void*>(base + known), &after, sizeof after) != sizeof after ||
+                            reinterpret_cast<uint64_t>(after.AllocationBase) != base || after.State == MEM_FREE;
+      if (last_ok && after_ok) {
+        size = known;
+        return true;
+      }
+    }
     uint64_t p = base;
     while (VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof m) == sizeof m && reinterpret_cast<uint64_t>(m.AllocationBase) == base &&
            m.State != MEM_FREE) {
       p = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
     }
     size = p - base;
+    if (size) {
+      std::lock_guard g(sizes_lock);
+      sizes[base] = size;
+    }
     return size != 0;
   }
 
@@ -1087,6 +1114,32 @@ struct GpuMemory {
   // largest one's size (how far back a window holding an address can start).
   std::multimap<uint64_t, uint32_t> title_windows;
   uint64_t largest_title_window = 0;
+  // Ranges D3D12 refused to open, by base (open): their size, the allocation they are in, the
+  // part size open was asked with and whether it opened parts, and when.
+  static constexpr uint64_t kRefusedRetryMs = 2000;
+  struct Refused {
+    uint64_t size, allocation_base, allocation_end, part, when;
+    bool whole;
+  };
+  std::map<uint64_t, Refused> refused_ranges;
+  // Whether open(address, len, part, reach) would ask for a range D3D12 refused under
+  // kRefusedRetryMs ago, told from that refusal without a VirtualQuery (a refused allocation's
+  // views asked three each, under the native lock).
+  bool recently_refused(uint64_t address, uint64_t len, uint64_t part, bool reach, uint64_t now) const {
+    auto it = refused_ranges.upper_bound(address);
+    if (it == refused_ranges.begin()) return false;
+    --it;
+    const Refused& r = it->second;
+    if (now - r.when >= kRefusedRetryMs || address - it->first >= r.size || part != r.part) return false;
+    if (reach) len = std::min(kRootReach, r.allocation_end - address);
+    if (address + len > r.allocation_end) return false;
+    uint64_t lo = r.allocation_base, hi = r.allocation_end;
+    if (!r.whole) {
+      lo = r.allocation_base + (address - r.allocation_base) / part * part;
+      hi = std::min(r.allocation_end, r.allocation_base + ((address + len - 1 - r.allocation_base) / part + 1) * part);
+    }
+    return lo == it->first && hi - lo == r.size;
+  }
   // The title window holding [address, address + len), or with `reach` one holding `address` and
   // reaching kRootReach past it or to its allocation's end; 0 when none does.
   uint32_t title_window_over(uint64_t address, uint64_t len, bool reach) const {
@@ -1116,9 +1169,11 @@ struct GpuMemory {
   uint32_t open(uint64_t address, uint64_t len = 1, uint64_t part = kWindowPart, bool reach = false) {
     if (!len) len = 1;
     if (const uint32_t n = title_window_over(address, len, reach)) return n;
+    const uint64_t now = GetTickCount64();
+    if (recently_refused(address, len, part, reach, now)) return 0;
     uint64_t base = 0, size = 0;
     if ((address >> kAddressBits) || !allocation(address, base, size)) return 0;
-    const uint64_t allocation_end = base + size;
+    const uint64_t allocation_base = base, allocation_end = base + size;
     if (reach) len = std::min(kRootReach, allocation_end - address);
     if (address + len > allocation_end) return 0;
     bool whole = true;
@@ -1139,6 +1194,15 @@ struct GpuMemory {
     }
     if (base % kPage || (base + size) >> kAddressBits || size > (uint64_t{0xFFFF} + 1) * kPage) return 0;
     if (windows.size() + 1 >= next_view) return fail("no room for more windows"), 0;
+    // A range D3D12 refused to open is not asked again for kRefusedRetryMs: every view into it
+    // tried again (release_for_host_write, OpenExistingHeapFromAddress, a walk of its regions), all
+    // under the native lock (run 51: 61,496 views not reachable, most into the 108 KiB allocation
+    // at 0x100000000, small integers read as a V#'s address; the title's recording threads waited
+    // 43% of their time on that lock).
+    if (const auto r = refused_ranges.find(base); r != refused_ranges.end()) {
+      if (r->second.size == size && now - r->second.when < kRefusedRetryMs) return 0;
+      refused_ranges.erase(r);
+    }
     Window w;
     w.base = base;
     w.size = size;
@@ -1150,6 +1214,7 @@ struct GpuMemory {
     // released first: reported written, their textures are uploaded again.
     mem::release_for_host_write(reinterpret_cast<const void*>(base), size);
     if (FAILED(open_heap(base, size, whole, w.heap))) {
+      refused_ranges[base] = {size, allocation_base, allocation_end, part, now, whole};
       uint64_t committed = 0;
       MEMORY_BASIC_INFORMATION m;
       for (uint64_t p = base; p < base + size && VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof m) == sizeof m;
@@ -1268,16 +1333,31 @@ struct GpuMemory {
   // a window over title memory (opened now if need be), the pool's, or a lazy-pool chunk's copy.
   // Under lock.
   // `reach`: a root view (size unknown; see kRootReach).
+  // The places that need no system call come first: a title window over it, the pool's pages, the
+  // lazy pool's mirror; only then a new window over a title allocation (open: VirtualQuery). The
+  // pool's and lazy pool's pages are views of sections, never the private memory open takes, so
+  // the order changes no answer; asked first, every view of them queried its address (run 52: the
+  // title's recording threads waited on the native lock behind make_buffer's queries, each slow
+  // while the write watch's protection changes hold the process's address-space lock).
   bool buffer_at(uint64_t address, uint64_t size, bool reach, ID3D12Resource** resource, uint64_t* offset) {
-    if (const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach)) {
+    const auto from_window = [&](uint32_t n) {
       const Window& w = windows[n];
       if (!w.buffer) return false;
       *resource = w.buffer.Get();
       *offset = address - w.base;
       return true;
+    };
+    // Open title windows first, then the pool's and the mirror's pages, and only then open asks
+    // VirtualQuery (which opens only private memory, never those mapped pages): under contention
+    // for the address space (the write watch's protection changes) one query took most of the
+    // native lock's time (run 52: allocation < open < buffer_at the top stack while the title's
+    // recording threads waited 54% of their time on that lock).
+    if (const uint32_t n = title_window_over(address, size ? size : 1, reach)) return from_window(n);
+    if (!pool_window || pool_window == UINT32_MAX) {
+      const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach);
+      return n && from_window(n);
     }
-    if (!pool_window || pool_window == UINT32_MAX) return false;
-    std::lock_guard p(pending_lock);
+    std::unique_lock p(pending_lock);
     const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
     auto it = pool_views.upper_bound(page);
     if (it != pool_views.begin()) {
@@ -1327,6 +1407,9 @@ struct GpuMemory {
         return true;
       }
     }
+    p.unlock();  // (open as before, outside it)
+    if (const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach)) return from_window(n);
+    p.lock();
     uint32_t n = 0;
     if (!window_by_table(address, size, reach, &n, offset)) return false;
     *resource = windows[n].buffer.Get();
