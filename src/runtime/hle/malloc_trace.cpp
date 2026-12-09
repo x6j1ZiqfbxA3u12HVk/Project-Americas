@@ -1,7 +1,11 @@
-// AMERICAS_TRACE_MALLOC (diagnosis): the title's CRT heap calls (malloc, calloc, realloc, free)
-// go through here, and every 10 s the call stacks holding the most live bytes are logged,
-// as module+offset. For finding what fills the process's commit.
+// The title's CRT heap calls (malloc, calloc, realloc, free) go through here and count their
+// live bytes: the memory line's "the game's malloc" (the host CRT puts them in the process heap
+// with the driver's and Windows' own; runtime\memory\heap_counts.h). A block a host DLL made and
+// the title frees (or the other way round) is counted on one side only: the count is close, not
+// exact. AMERICAS_TRACE_MALLOC (diagnosis) also keeps each block's call stack, and every 10 s the
+// stacks holding the most live bytes are logged, as module+offset.
 #include <windows.h>
+#include <malloc.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -16,6 +20,7 @@
 
 #include "runtime/hle/registry.h"
 #include "runtime/log.h"
+#include "runtime/memory/heap_counts.h"
 
 namespace am::rt::hle {
 namespace {
@@ -84,24 +89,44 @@ void forget(void* p) {
   t.blocks.erase(it);
 }
 
+bool g_trace = false;  // AMERICAS_TRACE_MALLOC
+
+void count(int64_t bytes) { mem::count_heap(mem::HeapUser::Title, bytes); }
+
 void* __cdecl my_malloc(size_t n) {
   void* p = std::malloc(n);
-  note(p, n);
+  if (p) {
+    count(static_cast<int64_t>(_msize(p)));
+    if (g_trace) note(p, n);
+  }
   return p;
 }
 void* __cdecl my_calloc(size_t n, size_t each) {
   void* p = std::calloc(n, each);
-  note(p, n * each);
+  if (p) {
+    count(static_cast<int64_t>(_msize(p)));
+    if (g_trace) note(p, n * each);
+  }
   return p;
 }
 void* __cdecl my_realloc(void* old, size_t n) {
-  forget(old);
+  const int64_t before = old ? static_cast<int64_t>(_msize(old)) : 0;
+  if (g_trace) forget(old);
   void* p = std::realloc(old, n);
-  note(p, n);
+  if (p) {
+    count(static_cast<int64_t>(_msize(p)) - before);
+    if (g_trace) note(p, n);
+  } else if (n == 0) {
+    count(-before);  // the CRT's realloc(p, 0) frees p
+  } else if (g_trace && old) {
+    note(old, static_cast<size_t>(before));  // failed: the old block stays
+  }
   return p;
 }
 void __cdecl my_free(void* p) {
-  forget(p);
+  if (!p) return;
+  count(-static_cast<int64_t>(_msize(p)));
+  if (g_trace) forget(p);
   std::free(p);
 }
 
@@ -136,8 +161,9 @@ void reporter() {
 }  // namespace
 
 void add_malloc_trace(std::vector<Function>& out) {
-  if (!GetEnvironmentVariableA("AMERICAS_TRACE_MALLOC", nullptr, 0)) return;
-  std::thread(reporter).detach();
+  mem::set_heap_counted(mem::HeapUser::Title);
+  g_trace = GetEnvironmentVariableA("AMERICAS_TRACE_MALLOC", nullptr, 0) != 0;
+  if (g_trace) std::thread(reporter).detach();
   for (const char* dll : {"api-ms-win-crt-heap-l1-1-0.dll", "ucrtbase.dll"}) {
     out.push_back(Function{dll, "malloc", reinterpret_cast<void*>(&my_malloc)});
     out.push_back(Function{dll, "calloc", reinterpret_cast<void*>(&my_calloc)});

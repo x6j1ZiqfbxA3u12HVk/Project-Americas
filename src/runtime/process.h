@@ -77,6 +77,8 @@ class TitleProcess {
   friend void on_abort(int);
   std::string describe_stack(CONTEXT ctx);
   std::string describe_address(uint64_t address);
+  // The title's images as [base, end) ranges, without the lock (the memory line's owners).
+  void image_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const;
 
   // report.json: what the title called that we do not provide yet.
   void write_report() const;

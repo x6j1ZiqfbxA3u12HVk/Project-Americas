@@ -269,6 +269,27 @@ commit, 20.0 GiB, and the title's 7.6 GiB of pages), then a read of the memory i
 (0xc0000005 at +0x17df6c). Process commit rose 17.8 to 20.0 GiB in frames 2700-2773, in 64 MiB
 write-combined steps (driver memory: shared GPU memory 2.4 to 3.4 GiB), RAM 1.9 GiB free.
 
+Where the memory goes (2026-12-09). Measured outside the game first (a probe on this PC's AMD
+driver): every D3D12 heap or committed resource, in video memory or in RAM, is a private
+write-combined region of its own size charged to the process's commit, so a byte of video memory
+costs a byte of commit; windows over title memory cost none. The memory thread now logs `memory
+owners` (every 10 s, on 1 GiB of growth and when the limit refuses a commit): one walk of the
+address space split into video memory, GPU memory in RAM (ours by the ledger, the driver's), the
+game's allocations (title memory's own list) and images (the loader's list), heaps (our C++ heap
+and the game's malloc by striped counts: our operator new and delete are ours, americas_rt only),
+thread stacks, and what is not seen; beside it the game's physical pages. Run 60 (16.1 GiB of
+commit): video memory 9.4 GiB, GPU memory in RAM 0.4, the game's committed allocations and image
+4.8, heaps and the rest 1.5 (ours 0.5, the driver's and Windows' 1.0), stacks 13 MiB; the game's
+pages 5.1 GiB touched of 7.0 in use. Nothing leaked: the game ran as a Series X (`console = auto`
+and no device type: it read `ConsoleMode` under HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM,
+missing on a PC) and sized itself for one: 13.5 GiB of title memory, 4K targets, 11.4 GiB of its
+own. The device type is now answered from the console setting (0x60 Series S, 0x64 Series X; SDK
+page XSystemDeviceType, ref\larp-main `xsystem.rs` device_type), Series S by default; the title's
+XMemGetWorkingSetStatistics counts its own allocations and malloc as well as its physical pages;
+the texture budget is bounded by the commit the run has left as well as DXGI's budget. Run 60
+lost the device (0x887a0020) with AMERICAS_WATCH_COMMITS on (it patches heap functions in the
+driver's modules); not used since.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to

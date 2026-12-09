@@ -35,7 +35,7 @@ void add_network(std::vector<Function>& out);
 void add_memory(std::vector<Function>& out);
 void add_graphics(std::vector<Function>& out);
 void add_audio(std::vector<Function>& out);          // AcpHal.dll
-void add_malloc_trace(std::vector<Function>& out);   // AMERICAS_TRACE_MALLOC: the CRT heap, traced
+void add_malloc_trace(std::vector<Function>& out);   // the title's CRT heap: counted (AMERICAS_TRACE_MALLOC: traced)
 void add_wait_trace(std::vector<Function>& out);     // AMERICAS_TRACE_WAITS: the title's long kernel waits
 void add_audio_streams(std::vector<Function>& out);  // xapu.dll, chad.dll
 

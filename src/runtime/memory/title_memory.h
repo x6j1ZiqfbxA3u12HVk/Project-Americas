@@ -99,6 +99,18 @@ class TitleMemory {
   void views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const;
 
   MemoryStats stats() const;
+  // The commit the memory limit leaves for our own memory once every physical page the game
+  // holds is touched (pages commit on touch; on the console all are backed): negative past it,
+  // INT64_MAX without a limit. Without the lock: the textures' budget asks under the bindings'.
+  // (Pages allocated or committed, whichever is more: the committed pool counts whole from the
+  // start, so the GPU pool's pages the game has not taken may be missed while it holds others.)
+  int64_t commit_room() const;
+  // Every allocation made here, physical-page reservations included, as sorted [base, end)
+  // ranges: whose memory an address is (the memory line's owners).
+  void allocation_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const;
+  // The commit of the title's own allocations, physical-page reservations apart (their pages are
+  // stats()' physical_allocated): with those pages, what the console charges the title.
+  uint64_t committed_bytes() const;
 
   // The GPU's view of physical pages: the committed pool's section (null until pages exist),
   // its size in pages, and every mapping change of views: `pool_page` is the first page's index
@@ -182,7 +194,9 @@ class TitleMemory {
   std::vector<uint32_t> slot_of_, owner_of_;     // the committed pool's page <-> slot, from lazy_pages_
   std::map<uint64_t, Group> groups_;             // by first page
   uint64_t moved_ = 0;                           // pages given another slot
-  uint64_t allocated_count_ = 0, committed_count_ = 0, peak_ = 0, hint_ = 0;
+  // Pages allocated and committed: atomic, commit_room reads them without the lock.
+  std::atomic<uint64_t> allocated_count_{0}, committed_count_{0};
+  uint64_t peak_ = 0, hint_ = 0;
   uint64_t map_calls_ = 0, refused_ = 0;
   // Every address a view ever covered lies in [views_low_, views_high_): a cheap test first.
   std::atomic<uint64_t> views_low_{UINT64_MAX}, views_high_{0};
@@ -194,6 +208,10 @@ bool host_supports_placeholders();
 // A plain host allocation in the title's address range ([4 GiB, 2^40)), outside the bookkeeping
 // above: for title images the loader has to move.
 void* allocate_title_range(uint64_t size, uint32_t type, uint32_t protect);
+
+// Set when a commit is refused for the memory limit: the memory thread then logs who holds the
+// process's memory (the refusing thread holds the title memory's lock and cannot).
+HANDLE memory_limit_event();
 
 // The process's title memory, made on first use with the options given here before.
 void configure_title_memory(const MemoryOptions& options);

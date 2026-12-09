@@ -44,6 +44,15 @@ const PlaceholderApi& placeholders() {
   return api;
 }
 
+}  // namespace
+
+HANDLE memory_limit_event() {
+  static const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  return event;
+}
+
+namespace {
+
 uint64_t private_commit() {
   PROCESS_MEMORY_COUNTERS_EX counters{};
   counters.cb = sizeof counters;
@@ -508,7 +517,7 @@ bool TitleMemory::allocate_pages(uint64_t flags, uint64_t count, uint64_t* pages
   }
   hint = i;
   allocated_count_ += count;
-  peak_ = std::max(peak_, allocated_count_);
+  peak_ = std::max(peak_, allocated_count_.load());
   logf("memory: %s of physical pages (flags 0x%s), %s in use", format_bytes(count * kPage).c_str(), hex(flags).c_str(),
        format_bytes(allocated_count_ * kPage).c_str());
   return true;
@@ -617,6 +626,7 @@ bool TitleMemory::commit_allowed(uint64_t first, uint64_t pages) {
   if (total <= options_.commit_cap) return true;
   logf("memory: committing %s more would pass the memory limit of %s", format_bytes(fresh * kPage).c_str(),
        format_bytes(options_.commit_cap).c_str());
+  SetEvent(memory_limit_event());
   SetLastError(ERROR_COMMITMENT_LIMIT);
   return false;
 }
@@ -892,6 +902,7 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
     for (uint64_t i : index) fresh += !test_bit(committed_, i);
     if (fresh && options_.commit_cap && private_commit() + (committed_count_ + fresh) * kPage > options_.commit_cap) {
       logf("memory: writing physical pages would pass the memory limit of %s", format_bytes(options_.commit_cap).c_str());
+      SetEvent(memory_limit_event());
       SetLastError(ERROR_COMMITMENT_LIMIT);
       return false;
     }
@@ -936,6 +947,35 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
     pages_written_(codes.data(), codes.size());
   }
   return true;
+}
+
+int64_t TitleMemory::commit_room() const {
+  if (!options_.commit_cap) return INT64_MAX;
+  const uint64_t pages = std::max(allocated_count_.load(std::memory_order_relaxed), committed_count_.load(std::memory_order_relaxed));
+  return static_cast<int64_t>(options_.commit_cap) - static_cast<int64_t>(private_commit() + pages * kPage);
+}
+
+void TitleMemory::allocation_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  out.clear();
+  out.reserve(regions_.size());
+  for (const auto& [base, r] : regions_) out.emplace_back(base, base + r.size);
+}
+
+uint64_t TitleMemory::committed_bytes() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint64_t bytes = 0;
+  for (const auto& [base, r] : regions_) {
+    if (r.physical) continue;
+    MEMORY_BASIC_INFORMATION m;
+    for (uint64_t at = base, end = base + r.size; at < end && VirtualQuery(ptr(at), &m, sizeof m) == sizeof m;) {
+      const uint64_t next = std::min(end, reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize);
+      if (m.State == MEM_COMMIT) bytes += next - at;
+      if (next <= at) break;
+      at = next;
+    }
+  }
+  return bytes;
 }
 
 MemoryStats TitleMemory::stats() const {

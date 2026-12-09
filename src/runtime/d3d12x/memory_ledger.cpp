@@ -184,6 +184,20 @@ uint64_t ledger_video_bytes() {
   return static_cast<uint64_t>(video);
 }
 
+std::string ledger_ram_text(uint64_t* total) {
+  std::string text;
+  int64_t sum = 0;
+  for (int k = 0; k < kKinds; ++k) {
+    if (k == static_cast<int>(MemoryKind::Window)) continue;
+    const int64_t r = std::max<int64_t>(g_totals[k].alive_bytes[1].load(), 0);
+    if (!r) continue;
+    sum += r;
+    text += (text.empty() ? "" : ", ") + std::string(kNames[k]) + " " + format_bytes(static_cast<uint64_t>(r));
+  }
+  if (total) *total = static_cast<uint64_t>(sum);
+  return text;
+}
+
 std::string ledger_line() {
   std::string alive, made;
   int64_t video = 0, ram = 0;

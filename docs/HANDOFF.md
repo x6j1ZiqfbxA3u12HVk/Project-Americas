@@ -102,7 +102,9 @@ tool call is a fresh shell: enter the developer shell in the same command.
 
 **Game runs** (`scripts\run-game.ps1`): a console window of its own (the user watches it), the
 menu script to the world (`scripts-run\to-world.txt`), DRED on, a commit cap of what Windows has free to commit at start (the PC's
-commit limit is 64 GiB: 16 GB RAM and a 48 GB page file), the switches you pass. When it ends, the
+commit limit is 44.9 GiB: 24 GB RAM and a 21 GiB page file, measured 2026-12-09; other programs hold
+~15-18 GiB of it), the console the game believes it runs on (Series S unless `-Set 'AMERICAS_CONSOLE=...'`
+or `console =` in americas.ini says otherwise), the switches you pass. When it ends, the
 log is kept as `logs\run-<MMdd-HHmm>-<name>.txt`; `logs\run.log` is the current run's. Captures:
 `logs\script-N.bmp` (3840x2160; shrink before looking). `logs\hang.txt` holds every thread's stack
 when the timeout ends a run. A frozen game whose log stops: `scripts\stacks.py` (no debugger

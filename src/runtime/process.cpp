@@ -718,6 +718,16 @@ void TitleProcess::publish(MappedImage* m) {
   image_count_.store(n + 1, std::memory_order_release);
 }
 
+void TitleProcess::image_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+  out.clear();
+  const size_t n = image_count_.load(std::memory_order_acquire);
+  for (size_t k = 0; k < n; ++k) {
+    if (const MappedImage* m = images_[k].load(std::memory_order_acquire)) {
+      out.emplace_back(reinterpret_cast<uint64_t>(m->base), reinterpret_cast<uint64_t>(m->base) + m->size);
+    }
+  }
+}
+
 HMODULE TitleProcess::pseudo_module(std::string_view name) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   const std::string n = normalize_module_name(name);

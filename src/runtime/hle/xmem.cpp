@@ -11,6 +11,7 @@
 #include "core/text.h"
 #include "runtime/console.h"
 #include "runtime/hle/registry.h"
+#include "runtime/memory/heap_counts.h"
 #include "runtime/hle/xmem.h"
 #include "runtime/log.h"
 #include "runtime/memory/default_alloc.h"
@@ -259,20 +260,26 @@ struct WorkingSetStatistics {
 };
 static_assert(sizeof(WorkingSetStatistics) == 0x50);
 
-// The console's title memory as the budget; our process's private commit plus the physical
-// pages the title holds as what it uses. No tools memory: a retail console.
+// The console's title memory as the budget, and what the title holds of it: its physical pages,
+// the commit of its own allocations and its CRT heap's live bytes (the console takes all three
+// from title memory). Our process's commit is no part of it: it was before 2026-12-09, our video
+// memory and heaps included, so the title read 16 GiB and more used of a 13.5 GiB budget
+// (ref\larp-main's XMemGetWorkingSetStatistics names the same trap). No tools memory: a retail
+// console.
 BOOL WINAPI my_XMemGetWorkingSetStatistics(DWORD /*which*/, WorkingSetStatistics* out) {
   if (!out) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
-  PROCESS_MEMORY_COUNTERS_EX counters{};
-  counters.cb = sizeof counters;
-  GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof counters);
   const ConsoleProfile& console = current_console();
   WorkingSetStatistics s{};
   s.title_limit = console.title_memory;
-  s.title_used = counters.PrivateUsage + title_memory().stats().physical_allocated;
+  s.title_used = title_memory().stats().physical_allocated + title_memory().committed_bytes() + mem::heap_bytes(mem::HeapUser::Title);
+  static std::atomic<uint64_t> asked{0};
+  if (asked.fetch_add(1, std::memory_order_relaxed) % 1024 == 0) {
+    logf("xmem: the title asked how much memory it uses: %s of %s (%llu times)", format_bytes(s.title_used).c_str(),
+         format_bytes(s.title_limit).c_str(), static_cast<unsigned long long>(asked.load()));
+  }
   s.gpu_optimal_limit = console.gpu_optimal;
   *out = s;
   return TRUE;

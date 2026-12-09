@@ -6181,49 +6181,6 @@ void watch_large_commits() {
   });
 }
 
-// Where commit grew since the last call: the process's committed private memory by allocation
-// (VirtualQuery over the whole address space), the allocations that grew most and how many are
-// new. Commit that rises while the working set stays flat is committed and never touched: this
-// names the allocations doing it (their size and protection tell a driver heap from ours).
-void log_commit_growth() {
-  static std::unordered_map<uint64_t, uint64_t> last;
-  std::unordered_map<uint64_t, uint64_t> now;
-  std::unordered_map<uint64_t, uint32_t> protect;
-  MEMORY_BASIC_INFORMATION m;
-  for (uint64_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof m) == sizeof m;) {
-    if (m.State == MEM_COMMIT && m.Type == MEM_PRIVATE) {
-      const uint64_t base = reinterpret_cast<uint64_t>(m.AllocationBase);
-      now[base] += m.RegionSize;
-      protect[base] = m.Protect;
-    }
-    const uint64_t next = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
-    if (next <= at) break;
-    at = next;
-  }
-  std::vector<std::pair<int64_t, uint64_t>> grew;
-  uint64_t fresh = 0, fresh_bytes = 0;
-  for (const auto& [base, bytes] : now) {
-    const auto it = last.find(base);
-    const uint64_t before = it == last.end() ? 0 : it->second;
-    if (it == last.end()) ++fresh, fresh_bytes += bytes;
-    if (bytes > before) grew.emplace_back(static_cast<int64_t>(bytes - before), base);
-  }
-  std::sort(grew.begin(), grew.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-  std::string text;
-  for (size_t k = 0; k < grew.size() && k < 8; ++k) {
-    char line[128];
-    std::snprintf(line, sizeof line, "%s0x%llx +%s (now %s, protect 0x%x)", k ? "; " : "", static_cast<unsigned long long>(grew[k].second),
-                  format_bytes(static_cast<uint64_t>(grew[k].first)).c_str(), format_bytes(now[grew[k].second]).c_str(),
-                  protect[grew[k].second]);
-    text += line;
-  }
-  if (!last.empty()) {
-    logf("memory: commit grew most in %s; %llu allocations new since the last look (%s)", text.c_str(),
-         static_cast<unsigned long long>(fresh), format_bytes(fresh_bytes).c_str());
-  }
-  last = std::move(now);
-}
-
 // The sampled heap's stacks holding most (AMERICAS_WATCH_COMMITS), with what each gained since
 // the last print: their frames as module+offset (scripts\symbolize.py names ours from the map).
 void log_heap_profile() {
@@ -6334,24 +6291,31 @@ void frame_present() {
   timing_frame(false);
   FrameLog& f = frame_log();
   {
-    // The memory line also from a thread of its own, every 2 s while commit grows by 1 GiB or
-    // more: during loading the title presents no frames for long stretches, and commit jumped
-    // there unseen.
+    // The memory thread: who holds the process's memory (log_memory_owners, a walk of the
+    // address space) every 10 s, at once when a commit is refused for the memory limit, and with
+    // the memory line every 2 s while commit grows by 1 GiB or more (during loading the title
+    // presents no frames for long stretches, and commit jumped there unseen).
     static std::once_flag once;
     std::call_once(once, [] {
       std::thread([] {
         uint64_t logged_at = 0;
+        ULONGLONG owners_at = 0;
         for (;;) {
-          Sleep(2000);
+          const bool limit = WaitForSingleObject(mem::memory_limit_event(), 2000) == WAIT_OBJECT_0;
           PROCESS_MEMORY_COUNTERS_EX pm{};
           pm.cb = sizeof pm;
           GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm);
-          if (pm.PrivateUsage >= logged_at + (uint64_t{1} << 30)) {
+          const bool grew = pm.PrivateUsage >= logged_at + (uint64_t{1} << 30);
+          if (grew) {
             logged_at = pm.PrivateUsage;
             log_memory(frame_log().frame);
-            log_commit_growth();
             watch_large_commits();
             log_heap_profile();
+          }
+          if (limit || grew || GetTickCount64() >= owners_at + 10000) {
+            owners_at = GetTickCount64();
+            log_memory_owners(limit ? "a commit refused for the memory limit" : grew ? "commit grew 1 GiB" : nullptr);
+            if (limit) Sleep(5000);  // one breakdown per refusal burst
           }
         }
       }).detach();
