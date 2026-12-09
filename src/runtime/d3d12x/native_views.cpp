@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -126,7 +127,7 @@ enum Count {
   kTextureMissing, kTextureOnCbv, kBufferUnknown, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
   kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
-  kTypedClamped, kCounts
+  kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -140,7 +141,9 @@ constexpr const char* kCountNames[kCounts] = {
     "structured views made on a buffer placed over their memory where their first element starts (in place, not a copy)",
     "buffer of fewer bytes than one element (read as nothing: null)",
     "structured view of a stride over D3D12's 2048 bytes (null)",
-    "typed view of over 2^27 elements (D3D12's most: the first 2^27 made)"};
+    "typed view of over 2^27 elements (D3D12's most: the first 2^27 made)",
+    "T#s asked of the bindings that made no view: 2D", "3D", "cube", "2D array", "other types",
+    "texture slots made after the scan let the lock go (their views asked of the bindings meanwhile)"};
 
 struct Native {
   std::mutex lock;
@@ -163,6 +166,21 @@ struct Native {
   // times, each a search of every image and a try to make one, 346 s in all.
   std::unordered_map<TKey, uint64_t, TKeyHash> no_image;
   uint64_t no_image_swept = 0;  // no_image's size at its last sweep
+  // Texture slots whose T# is in neither cache, while `defer` is set (under `lock`): the bindings
+  // are asked for their views apart from `lock` (native_make_written), since asking takes the
+  // bindings' lock and may make a texture. Under `lock` the title's recording threads waited on
+  // each scan in turn while it did so (run 49: a third of their time; scans 2.7 s a frame, 1.5 s of
+  // it in image_of, at the world's first frames, 7.5 s a frame). 0: asked at once; 1 (tables): the
+  // slot left changed (its words zeroed) for the scan before the submission; 2 (scans): also noted
+  // in `pending`, made once the views are known.
+  int defer = 0;
+  struct Pending {
+    HostHeap* heap;
+    uint64_t address;  // the heap's title address (the heap may go while the lock is let go)
+    uint32_t slot, type;
+    TKey key;
+  };
+  std::vector<Pending> pending;
   std::unordered_map<uint32_t, std::vector<std::pair<HostHeap*, uint32_t>>> copies;  // translated slot -> host slots copied from it
   std::unordered_map<uint32_t, std::vector<TKey>> image_keys;                       // translated slot -> T#s cached with it
   // Buffer views D3D12 cannot place where the title's are (make_buffer): a structured view's
@@ -245,8 +263,9 @@ struct Native {
   // heap they could not read.
   std::atomic<uint64_t> scans{0}, scan_made{0}, scan_us{0}, scan_longest_us{0}, scan_unreadable{0}, scan_wait_us{0}, scan_compare_us{0};
   // Time in image_of (the bindings' views of a T#, the texture made from title memory if new),
-  // scans and tables alike (microseconds).
-  std::atomic<uint64_t> image_us{0};
+  // scans and tables alike (microseconds); of it asks that found or made views and asks that made
+  // none, and how many of each.
+  std::atomic<uint64_t> image_us{0}, image_found_us{0}, image_none_us{0}, image_found{0}, image_none{0};
 };
 
 Native& native() {
@@ -357,6 +376,31 @@ void note_heap_range(uint64_t title, uint64_t start, uint64_t end, uint32_t coun
   if (end > start) g_ranges.push_back({title, start, end, count, step});
 }
 
+// The host heaps made on the current device, apart from the native lock, for native_gpu_handle and
+// native_heaps_for: the title's recording threads ask at every table and heap they set, and waited
+// behind each scan holding that lock (run 49: 16 s of their 180 in 30 s in native_gpu_handle).
+// Written under the native lock (ready, forget_heap); a heap gone from here is kept until the lists
+// that may have set it are done (forget_heap), as before.
+struct HeapPlace {
+  uint64_t bytes = 0;  // of the title heap
+  uint32_t size = 0, host_count = 0, generation = 0;
+  UINT step = 0;
+  uint64_t gpu_start = 0;
+  ID3D12DescriptorHeap* heap = nullptr;
+};
+std::shared_mutex g_places_lock;
+std::map<uint64_t, HeapPlace> g_places;  // by title address
+
+void note_heap_place(const HostHeap& h) {
+  std::unique_lock g(g_places_lock);
+  if (!h.heap) {
+    g_places.erase(h.address);
+    return;
+  }
+  g_places[h.address] = {uint64_t{h.count} * h.size, h.size, h.host_count, h.generation, h.step, h.heap->GetGPUDescriptorHandleForHeapStart().ptr,
+                         h.heap.Get()};
+}
+
 // The host heap behind `h`, made (again after a reattach) on first use.
 bool ready(HostHeap& h) {
   const uint32_t generation = present::gpu_generation();
@@ -364,6 +408,7 @@ bool ready(HostHeap& h) {
   if (h.failed && h.generation == generation) return false;
   h.heap.Reset();
   h.generation = generation;
+  note_heap_place(h);  // (none until made again)
   ID3D12Device* d = device();
   if (!d) return false;
   D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -382,6 +427,8 @@ bool ready(HostHeap& h) {
   }
   if (FAILED(made)) {
     h.failed = true;
+    h.heap.Reset();
+    note_heap_place(h);
     count(kHeapFailed);
     logf("native: no host heap of %u %s descriptors behind the title's at 0x%s (0x%08lx)", h.count, h.type ? "sampler" : "view",
          hex(h.address).c_str(), static_cast<unsigned long>(made));
@@ -396,6 +443,7 @@ bool ready(HostHeap& h) {
   const bool null = fill_null(d, h);
   const uint64_t gpu_at = h.heap->GetGPUDescriptorHandleForHeapStart().ptr;
   note_heap_range(h.address, gpu_at, gpu_at + uint64_t{h.host_count} * h.step, h.host_count, h.step);
+  note_heap_place(h);
   logf("native: host heap of %u %s descriptors behind the title's %u at 0x%s, at GPU 0x%s-0x%s (%u bytes a descriptor)%s", h.host_count,
        h.type ? "sampler" : "view", h.count, hex(h.address).c_str(), hex(gpu_at).c_str(), hex(gpu_at + uint64_t{h.host_count} * h.step).c_str(),
        h.step, null ? ", every slot null" : "; its slots NOT made null");
@@ -664,15 +712,22 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
 // A T# no views were made of is asked again after kNoImageRetryMs (its memory may hold a texture
 // the bindings can make by then).
 constexpr uint64_t kNoImageRetryMs = 2000;
-const Native::Image* image_of(Native& n, const TKey& key) {
-  if (const auto it = n.images.find(key); it != n.images.end()) return &it->second;
+
+// Whether `key` is in neither cache (nor in no_image's still: one asked again after its time).
+bool image_unknown(Native& n, const TKey& key) {
+  if (n.images.count(key)) return false;
+  const auto it = n.no_image.find(key);
+  return it == n.no_image.end() || GetTickCount64() >= it->second;
+}
+
+// The bindings' answer for `key` (views[0] set: views) into the caches; the cached image or null.
+const Native::Image* record_image(Native& n, const TKey& key, const Native::Image& image, bool made) {
   const uint64_t now = GetTickCount64();
-  if (const auto it = n.no_image.find(key); it != n.no_image.end()) {
-    if (now < it->second) return nullptr;
-    n.no_image.erase(it);
-  }
-  Native::Image image{};
-  if (!bindings_image_views(key.data(), image.views, &image.flags) || !image.views[0]) {
+  n.no_image.erase(key);
+  if (!made) {
+    const uint32_t kind = key[3] >> 28;
+    const Count c = kind == 9 ? kNoImage2D : kind == 10 ? kNoImage3D : kind == 11 ? kNoImageCube : kind == 13 ? kNoImageArray : kNoImageOther;
+    count(c, ("T# " + hex_bytes(key.data(), 32)).c_str());
     if (n.no_image.size() >= 2 * std::max<uint64_t>(n.no_image_swept, 4096)) {  // the expired ones out, now and then
       std::erase_if(n.no_image, [now](const auto& e) { return now >= e.second; });
       n.no_image_swept = n.no_image.size();
@@ -681,10 +736,32 @@ const Native::Image* image_of(Native& n, const TKey& key) {
     return nullptr;
   }
   const auto [it, added] = n.images.emplace(key, image);
-  for (const uint32_t v : image.views) {
-    if (v) n.image_keys[v].push_back(key);
+  if (added) {
+    for (const uint32_t v : image.views) {
+      if (v) n.image_keys[v].push_back(key);
+    }
   }
   return &it->second;
+}
+
+// Asks the bindings for `key`'s views (their lock; a texture made from title memory if new),
+// timed by its outcome.
+bool ask_image(Native& n, const TKey& key, Native::Image* image) {
+  *image = {};
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool made = bindings_image_views(key.data(), image->views, &image->flags) && image->views[0];
+  const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+  (made ? n.image_found_us : n.image_none_us).fetch_add(us, std::memory_order_relaxed);
+  (made ? n.image_found : n.image_none).fetch_add(1, std::memory_order_relaxed);
+  return made;
+}
+
+const Native::Image* image_of(Native& n, const TKey& key) {
+  if (const auto it = n.images.find(key); it != n.images.end()) return &it->second;
+  if (!image_unknown(n, key)) return nullptr;
+  Native::Image image;
+  const bool made = ask_image(n, key, &image);
+  return record_image(n, key, image, made);
 }
 
 // Makes slot i of `h` as range type `type` from the title's descriptor `w`.
@@ -710,6 +787,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
   }
   std::memcpy(h.words(i), w, h.size);
   s.made = type + 1;
+  const uint32_t old_source = s.source, old_shadow = s.shadow;  // kept if the slot is left for later (defer)
   s.source = 0;
   s.shadow = 0;
   ID3D12Device* d = device();
@@ -772,6 +850,16 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
   } else {
     TKey key;
     std::copy(w, w + 8, key.begin());
+    if (n.defer && image_unknown(n, key)) {
+      // Asked of the bindings apart from the lock (Native::defer): the slot keeps its view until
+      // then, and what released views take back (its source, its aligned copy); its words zeroed,
+      // it is found changed by the scan before the submission and made then.
+      std::memset(h.words(i), 0, h.size);
+      s.source = old_source;
+      s.shadow = old_shadow;
+      if (n.defer == 2) n.pending.push_back({&h, h.address, i, type, key});
+      return;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const Native::Image* image = image_of(n, key);
     n.image_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
@@ -995,6 +1083,10 @@ static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>
     if (sh) std::erase_if(sh->slots, [&](const auto& e) { return e.first == gone; });
   }
   note_heap_range(it->first, 0, 0, 0, 0);
+  {
+    std::unique_lock g(g_places_lock);
+    g_places.erase(it->first);
+  }
   if (it->second->heap) bindings_release_after_lists(std::shared_ptr<void>(std::make_shared<ComPtr<ID3D12DescriptorHeap>>(std::move(it->second->heap))));
   n.heaps.erase(it);
 }
@@ -1064,6 +1156,13 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
   Native& n = native();
   std::lock_guard g(n.lock);
   take_released(n);
+  // Texture slots whose views are not known yet: left for the scan before the submission, which
+  // asks the bindings apart from this lock (Native::defer).
+  n.defer = 1;
+  struct Undefer {
+    Native& n;
+    ~Undefer() { n.defer = 0; }
+  } undefer{n};
   // The shadows the tables' slots are made on, to refresh in `list` before its draw or dispatch.
   std::vector<uint32_t> stale;
   const auto note_shadow = [&](const HostHeap& h, uint32_t slot) {
@@ -1461,14 +1560,46 @@ void native_make_written() {
   Native& n = native();
   const auto t0 = std::chrono::steady_clock::now();
   uint64_t made = 0, compare_us = 0, wait_us = 0;
+  std::vector<Native::Pending> pending;
   {
     std::lock_guard g(n.lock);
     wait_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     take_released(n);
     const uint32_t generation = present::gpu_generation();
+    n.defer = 2;  // texture slots of T#s not known yet: in `pending` (Native::defer)
     for (auto& [address, heap] : n.heaps) {
       if (!heap->heap || heap->failed || heap->generation != generation) continue;  // made at its first bind
       made += scan_heap(n, *heap, &compare_us);
+    }
+    n.defer = 0;
+    pending.swap(n.pending);
+  }
+  if (!pending.empty()) {
+    // Their T#s asked of the bindings with the native lock let go (the title's threads record
+    // meanwhile), then the slots made under it again.
+    std::vector<TKey> keys;
+    {
+      std::unordered_set<TKey, TKeyHash> seen;
+      for (const Native::Pending& p : pending) {
+        if (seen.insert(p.key).second) keys.push_back(p.key);
+      }
+    }
+    std::vector<Native::Image> images(keys.size());
+    std::vector<char> found(keys.size());
+    const auto a0 = std::chrono::steady_clock::now();
+    for (size_t k = 0; k < keys.size(); ++k) found[k] = ask_image(n, keys[k], &images[k]);
+    n.image_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - a0).count()),
+                         std::memory_order_relaxed);
+    std::lock_guard g(n.lock);
+    // The answers first: views released meanwhile are taken back out by take_released after them.
+    for (size_t k = 0; k < keys.size(); ++k) record_image(n, keys[k], images[k], found[k] != 0);
+    take_released(n);
+    const uint32_t generation = present::gpu_generation();
+    for (const Native::Pending& p : pending) {
+      const auto it = n.heaps.find(p.address);
+      if (it == n.heaps.end() || it->second.get() != p.heap || !p.heap->heap || p.heap->generation != generation) continue;  // gone meanwhile
+      make_slot(n, *p.heap, p.slot, p.type);
+      count(kTextureDeferred);
     }
   }
   const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -1503,6 +1634,20 @@ bool lifted_graphics() {
 }
 
 uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* out[2]) {
+  {
+    // Heaps made on this device: from their places, without the native lock.
+    const uint32_t generation = present::gpu_generation();
+    std::shared_lock r(g_places_lock);
+    uint32_t count = 0;
+    bool all = true;
+    for (int k = 0; k < 2 && all; ++k) {
+      if (!heap_address[k]) continue;
+      const auto it = g_places.find(heap_address[k]);
+      all = it != g_places.end() && it->second.generation == generation;
+      if (all) out[count++] = it->second.heap;
+    }
+    if (all) return count;
+  }
   Native& n = native();
   std::lock_guard g(n.lock);
   uint32_t count = 0;
@@ -1515,6 +1660,20 @@ uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* 
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE native_gpu_handle(uint64_t title_handle) {
+  if (!title_handle) return {};
+  {
+    // In a heap made on this device: from its place, without the native lock.
+    std::shared_lock r(g_places_lock);
+    const auto it = g_places.upper_bound(title_handle);
+    if (it != g_places.begin()) {
+      const auto& [address, place] = *std::prev(it);
+      if (title_handle - address < place.bytes && place.generation == present::gpu_generation()) {
+        const uint64_t slot = (title_handle - address) / place.size;
+        if (slot >= place.host_count) return {};  // past the host heap (counted where its slots are made)
+        return {place.gpu_start + slot * place.step};
+      }
+    }
+  }
   Native& n = native();
   std::lock_guard g(n.lock);
   auto it = n.heaps.upper_bound(title_handle);
@@ -1623,16 +1782,22 @@ std::string native_counts() {
   }
   std::string scans;
   if (const uint64_t s = n.scans.load(std::memory_order_relaxed)) {
-    char line[400];
+    char line[600];
     std::snprintf(line, sizeof line,
                   "; scans before submissions %llu (%.1f ms in all: %.1f waiting for the lock, %.1f comparing; longest %.2f ms), slots they made %llu; "
-                  "texture views looked up or made in %.1f ms (scans and tables)%s",
+                  "texture views looked up or made in %.1f ms (scans and tables; asked of the bindings: %llu found or made views in %.1f ms, %llu "
+                  "made none in %.1f ms)%s",
                   static_cast<unsigned long long>(s), static_cast<double>(n.scan_us.load(std::memory_order_relaxed)) / 1000.0,
                   static_cast<double>(n.scan_wait_us.load(std::memory_order_relaxed)) / 1000.0,
                   static_cast<double>(n.scan_compare_us.load(std::memory_order_relaxed)) / 1000.0,
                   static_cast<double>(n.scan_longest_us.load(std::memory_order_relaxed)) / 1000.0,
                   static_cast<unsigned long long>(n.scan_made.load(std::memory_order_relaxed)),
-                  static_cast<double>(n.image_us.load(std::memory_order_relaxed)) / 1000.0, n.scan_unreadable.load(std::memory_order_relaxed) ? (", chunks unreadable " + std::to_string(n.scan_unreadable.load())).c_str() : "");
+                  static_cast<double>(n.image_us.load(std::memory_order_relaxed)) / 1000.0,
+                  static_cast<unsigned long long>(n.image_found.load(std::memory_order_relaxed)),
+                  static_cast<double>(n.image_found_us.load(std::memory_order_relaxed)) / 1000.0,
+                  static_cast<unsigned long long>(n.image_none.load(std::memory_order_relaxed)),
+                  static_cast<double>(n.image_none_us.load(std::memory_order_relaxed)) / 1000.0,
+                  n.scan_unreadable.load(std::memory_order_relaxed) ? (", chunks unreadable " + std::to_string(n.scan_unreadable.load())).c_str() : "");
     scans = line;
   }
   return "slots made: " + (text.empty() ? std::string("none") : text) + "; views known: " + std::to_string(buffers) + " buffers, " +

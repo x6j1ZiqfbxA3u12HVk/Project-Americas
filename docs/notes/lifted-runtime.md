@@ -139,6 +139,27 @@ far past the host view heap (run 42: programs 6e2880d5, slot 59,841,792; run 46:
 10,883,200, the program whose andn2 fault was fixed on 12-08), so a heap index from data that is
 wrong when it runs (as e6be80d5's in run 25).
 
+**Slow frames at the world's first frames (2026-12-09).** Runs 49-50 at frames 1500-1524: 3.3 s a
+frame on average, 7.5 s at 1520-1524, the GPU busy 33-88 ms of it (`AMERICAS_GPU_TIMING`). The CPU
+side: the scans before submissions took 2.7 s a frame (about 14 of them), 1.5 s of it in image_of
+(the bindings' views of a T#: their lock, a texture made from title memory if new), all under the
+native lock, which the title's recording threads take for every table (native_make_tables) and
+every heap handle (native_gpu_handle): a third of their time waiting on it (`AMERICAS_SAMPLE`,
+run 49's last 30 s). A queue's wait for a value a later list writes held its queue 2 s before it
+was let go, about once a frame: the list that writes it was not yet submitted (the CPU's slowness,
+not a cause of its own). And the T#s no texture was made of were asked again every scan, their
+2-second negative cache shorter than a frame: those were our own T#s of cubes and 3D textures in
+title memory (1x1 RGBA8 3D textures in SW_4KB_S_X and 1x1 cubes, the title's placeholders), which
+`bind_texture_view` wrote and then made nothing of, and 2D array views, written as 2D. Changed:
+cubes (type 11), 2D arrays (type 13, their slices in dword 4: DEPTH the last, BASE_ARRAY the first)
+and 3D textures in every mode are made from title memory (the SDK's texture layouts: an array is
+its slices' mip chains end to end, a cube a 2D array of 6; layout.cpp already laid them out so,
+the uploads go by subresource) and viewed as lifted programs declare them (TextureCube,
+TextureCubeArray, Texture2DArray, Texture3D); the scans and tables no longer ask the bindings under
+the native lock (a slot of an unknown T# is left changed, the scan asks with the lock let go, then
+makes those slots under it again); native_gpu_handle and native_heaps_for read the heaps' places
+without it; the asks are counted by outcome and by T# type in the frame summary.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to
@@ -146,8 +167,8 @@ compare pictures; never for game runs, which are lifted only).
 
 Still open in the heaps: tables with unbounded ranges and programs that index the heaps directly
 (SM 6.6) need every slot the title wrote, not only those tables name (the title's heap pages
-written: a write watch); views D3D12's alignments refuse (a copy per submission); texture views
-of other dimensions than the bindings make (cubes, 3D and arrays from title memory).
+written: a write watch); views D3D12's alignments refuse (a copy per submission); 2D views of one
+slice of an array texture from title memory (still not made).
 
 ## Order of work
 
