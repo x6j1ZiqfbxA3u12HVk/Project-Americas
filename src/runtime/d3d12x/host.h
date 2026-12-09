@@ -24,8 +24,10 @@ namespace am::rt::d3d12x {
 ID3D12Resource* host_texture(const void* console_resource, bool create = true);
 // Host render-target and depth views (format 0: the resource's own, made typed for depth).
 // ptr 0 when none can be made.
-D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format);
-D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format);
+// Views of `texture` to draw into: of mip `mip`, slices from `first_slice` (`slices` of them,
+// 0: to the last), as the title's view names them (ViewInfo).
+D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format, uint32_t mip = 0, uint32_t first_slice = 0, uint32_t slices = 0);
+D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format, uint32_t mip = 0, uint32_t first_slice = 0, uint32_t slices = 0);
 // The formats host_rtv and host_dsv give a texture's views.
 DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format);
 DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format);

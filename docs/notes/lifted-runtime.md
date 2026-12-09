@@ -254,6 +254,21 @@ host view heap (slot 86,430,976), a heap index from data wrong when it runs (run
 not the pool's). The light draw run 57 hung in ran without hanging (AMERICAS_DESCRIBE_DRAWS on it:
 a snapshot of every instance's views is kept and written at a loss; 39 kept).
 
+Views of one level or slice (2026-12-09). The title's views of a texture's level (a UAV of mip N,
+an SRV from mip N) and its target views of a level or slice were all taken as the first: our T#s
+had no levels and the target records no subresource. The compute chain that writes each level
+of the 1280x720 R11G11B10 texture from the one above landed every level in the first level's
+top-left corner (a screenshot: the frame repeated smaller and smaller toward the corner), and
+the faces of the 3- and 6-slice shadow maps all in their first slice. Our T#s now carry the
+view's levels as the console's do (BASE_LEVEL, LAST_LEVEL; GPU-written textures only), each its
+own image with views of that level; render-target and depth records carry mip, first slice and
+count (their 64-byte descriptors). Run 59 (that and the describers on 106080d5 and 7fa880d5):
+no device loss, frame 2773, the furthest yet; it ended at 120k storage requests on the title's
+own crash: a 64 KiB commit refused at the run's memory limit (27.6 GiB: the process's private
+commit, 20.0 GiB, and the title's 7.6 GiB of pages), then a read of the memory it did not get
+(0xc0000005 at +0x17df6c). Process commit rose 17.8 to 20.0 GiB in frames 2700-2773, in 64 MiB
+write-combined steps (driver memory: shared GPU memory 2.4 to 3.4 GiB), RAM 1.9 GiB free.
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to

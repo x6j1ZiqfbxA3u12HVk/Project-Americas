@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <map>
+#include <tuple>
 #include <set>
 #include <mutex>
 #include <string>
@@ -223,7 +224,8 @@ struct Host {
   }
   // Colour twins of depth textures (host_depth_twin), by console resource.
   std::unordered_map<const void*, ComPtr<ID3D12Resource>> twins;
-  std::map<std::pair<ID3D12Resource*, uint32_t>, D3D12_CPU_DESCRIPTOR_HANDLE> rtvs, dsvs;
+  // By texture, format, mip, first slice and slice count.
+  std::map<std::tuple<ID3D12Resource*, uint32_t, uint32_t, uint32_t, uint32_t>, D3D12_CPU_DESCRIPTOR_HANDLE> rtvs, dsvs;
   ViewHeap rtv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4096};
   ViewHeap dsv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024};
   // Textures of resources the title released, kept until the GPU work submitted before is done.
@@ -421,21 +423,48 @@ std::string host_target_cover() {
          format_bytes(kinds[2]) + ")";
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format) {
+namespace {
+// The subresource a target view draws into, within `d`: its mip, first slice and slice count
+// (slices of a 3D texture's level are its depth there).
+struct TargetRange {
+  uint32_t mip, first, count;
+};
+TargetRange target_range(const D3D12_RESOURCE_DESC& d, uint32_t mip, uint32_t first_slice, uint32_t slices) {
+  TargetRange r{};
+  r.mip = std::min<uint32_t>(mip, std::max<uint32_t>(d.MipLevels, 1) - 1);
+  const uint32_t total = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max<uint32_t>(d.DepthOrArraySize >> r.mip, 1)
+                                                                            : std::max<uint32_t>(d.DepthOrArraySize, 1);
+  r.first = std::min(first_slice, total - 1);
+  r.count = slices ? std::min(slices, total - r.first) : total - r.first;
+  return r;
+}
+}  // namespace
+
+D3D12_CPU_DESCRIPTOR_HANDLE host_rtv(ID3D12Resource* texture, uint32_t format, uint32_t mip, uint32_t first_slice, uint32_t slices) {
   present::GpuUse use;  // as host_texture
   if (!use.ok()) return {};
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !texture) return {};
+  const D3D12_RESOURCE_DESC td = texture->GetDesc();
+  const TargetRange range = target_range(td, mip, first_slice, slices);
   Host& h = host();
   std::lock_guard g(h.lock);
-  const auto key = std::make_pair(texture, format);
+  const auto key = std::make_tuple(texture, format, range.mip, range.first, range.count);
   if (auto it = h.rtvs.find(key); it != h.rtvs.end()) return it->second;
   const D3D12_CPU_DESCRIPTOR_HANDLE slot = h.rtv_heap.take(gpu->device.Get());
   if (!slot.ptr) return {};
   D3D12_RENDER_TARGET_VIEW_DESC v{};
-  v.Format = typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
-  v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D;
-  if (v.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
+  v.Format = typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : td.Format);
+  if (td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+    v.Texture3D = {range.mip, range.first, range.count};
+  } else if (td.DepthOrArraySize > 1) {
+    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    v.Texture2DArray = {range.mip, range.first, range.count, 0};
+  } else {
+    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    v.Texture2D = {range.mip, 0};
+  }
   gpu->device->CreateRenderTargetView(texture, &v, slot);
   present::check_removed(gpu->device, "CreateRenderTargetView", [&] { return present::describe_rtv(texture, &v); });
   h.rtvs[key] = slot;
@@ -466,21 +495,28 @@ DXGI_FORMAT host_rtv_format(ID3D12Resource* texture, uint32_t format) {
   return typed_format(format ? static_cast<DXGI_FORMAT>(host_format(format)) : texture->GetDesc().Format);
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format) {
+D3D12_CPU_DESCRIPTOR_HANDLE host_dsv(ID3D12Resource* texture, uint32_t format, uint32_t mip, uint32_t first_slice, uint32_t slices) {
   present::GpuUse use;  // as host_texture
   if (!use.ok()) return {};
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !texture) return {};
+  const D3D12_RESOURCE_DESC td = texture->GetDesc();
+  const TargetRange range = target_range(td, mip, first_slice, slices);
   Host& h = host();
   std::lock_guard g(h.lock);
-  const auto key = std::make_pair(texture, format);
+  const auto key = std::make_tuple(texture, format, range.mip, range.first, range.count);
   if (auto it = h.dsvs.find(key); it != h.dsvs.end()) return it->second;
   const D3D12_CPU_DESCRIPTOR_HANDLE slot = h.dsv_heap.take(gpu->device.Get());
   if (!slot.ptr) return {};
   D3D12_DEPTH_STENCIL_VIEW_DESC v{};
   v.Format = dsv_view_format(texture, format);
-  v.ViewDimension = texture->GetDesc().DepthOrArraySize > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DARRAY : D3D12_DSV_DIMENSION_TEXTURE2D;
-  if (v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.ArraySize = texture->GetDesc().DepthOrArraySize;
+  if (td.DepthOrArraySize > 1) {
+    v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    v.Texture2DArray = {range.mip, range.first, range.count};
+  } else {
+    v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    v.Texture2D = {range.mip};
+  }
   gpu->device->CreateDepthStencilView(texture, &v, slot);
   present::check_removed(gpu->device, "CreateDepthStencilView", [&] { return present::describe_dsv(texture, &v); });
   h.dsvs[key] = slot;
@@ -598,7 +634,7 @@ void forget_host_texture(const void* console_resource) {
   if (it == h.textures.end()) return;
   ID3D12Resource* t = it->second.Get();
   for (auto v = h.rtvs.begin(); v != h.rtvs.end();) {
-    if (v->first.first == t) {
+    if (std::get<0>(v->first) == t) {
       h.rtv_heap.give_back(v->second);
       v = h.rtvs.erase(v);
     } else {
@@ -606,7 +642,7 @@ void forget_host_texture(const void* console_resource) {
     }
   }
   for (auto v = h.dsvs.begin(); v != h.dsvs.end();) {
-    if (v->first.first == t) {
+    if (std::get<0>(v->first) == t) {
       h.dsv_heap.give_back(v->second);
       v = h.dsvs.erase(v);
     } else {

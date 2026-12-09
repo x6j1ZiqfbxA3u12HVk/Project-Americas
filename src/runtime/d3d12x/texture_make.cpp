@@ -104,22 +104,23 @@ TSlices tsharp_slices(const uint32_t words[8], uint32_t slices) {
 // A layered T#'s view of its slices: a cube's 6 faces from slice 0 as a TextureCube, other cubes
 // as a TextureCubeArray, a 2D array as a Texture2DArray, as lifted programs declare them (lift.cpp:
 // dim 3 a TextureCube, a cube array's sample a TextureCubeArray, dim 5 a Texture2DArray).
-void layered_view(const uint32_t words[8], uint32_t slices, UINT mips, D3D12_SHADER_RESOURCE_VIEW_DESC& v, uint32_t& image_flags) {
+void layered_view(const uint32_t words[8], uint32_t slices, UINT mips, D3D12_SHADER_RESOURCE_VIEW_DESC& v, uint32_t& image_flags,
+                  UINT first_mip = 0) {
   const TSlices s = tsharp_slices(words, slices);
   const UINT plane = v.Texture2D.PlaneSlice;
   if ((words[3] >> 28) == 11 && s.first % 6 == 0 && s.count % 6 == 0) {
     if (s.first == 0 && s.count == 6) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-      v.TextureCube = {0, mips, 0.0f};
+      v.TextureCube = {first_mip, mips, 0.0f};
     } else {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-      v.TextureCubeArray = {0, mips, s.first, s.count / 6, 0.0f};
+      v.TextureCubeArray = {first_mip, mips, s.first, s.count / 6, 0.0f};
       image_flags |= shader::kImageArray;
     }
     return;
   }
   v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-  v.Texture2DArray = {0, mips, s.first, s.count, plane, 0.0f};
+  v.Texture2DArray = {first_mip, mips, s.first, s.count, plane, 0.0f};
   image_flags |= shader::kImageArray;
 }
 
@@ -575,15 +576,20 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (host) {
     // A texture the GPU renders into: its own view, no copy from title memory.
     if (host->GetDesc().SampleDesc.Count > 1) return;  // multisampled: a view of its own kind, not yet
-    // Its mips as the host texture has them: a T# may name more (the title placed textures of
-    // other shapes at this memory), and a view past the texture's mips reads past its memory (a
-    // page fault in a gap of the GPU's address space; the "sole" analysis of 868f80d5, 2026-12-03).
+    // The levels the T# names (BASE_LEVEL to LAST_LEVEL: our own T# of a view of one level, as
+    // the bloom writes and reads its chain, names that level), as the host texture has them: a T#
+    // may name more (the title placed textures of other shapes at this memory), and a view past
+    // the texture's mips reads past its memory (a page fault in a gap of the GPU's address space;
+    // the "sole" analysis of 868f80d5, 2026-12-03).
     const UINT host_mips = std::max<UINT>(host->GetDesc().MipLevels, 1u);
-    const UINT view_mips = std::min<UINT>(mips, host_mips);
-    if (view_mips < mips) {
+    const UINT named_last = (words[3] >> 16) & 15;
+    const UINT base = std::min<UINT>((words[3] >> 12) & 15, host_mips - 1);
+    const UINT last = std::min<UINT>(std::max<UINT>(named_last, base), host_mips - 1);
+    const UINT view_mips = last - base + 1;
+    if (named_last >= host_mips) {
       static std::atomic<int> told{0};
       if (told.fetch_add(1, std::memory_order_relaxed) < 24) {
-        logf("gpu: a T# of %u mips over a host texture of %u (%llux%u format %u, type %u, at 0x%llx): its view takes %u", mips, host_mips,
+        logf("gpu: a T# of levels to %u over a host texture of %u (%llux%u format %u, type %u, at 0x%llx): its view takes %u", named_last, host_mips - 1,
              static_cast<unsigned long long>(host->GetDesc().Width), host->GetDesc().Height, host->GetDesc().Format, words[3] >> 28,
              static_cast<unsigned long long>(address), view_mips);
       }
@@ -597,6 +603,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       release_view_slot(index);  // a view the host takes none of: the slot is free again
       return;
     }
+    v.Texture2D.MostDetailedMip = base;
     // A 3D texture or a cube (its T#'s type, a host texture of that kind): views of its own kind,
     // as the shaders' image helpers read them (a 3D view to sample, load and store; a cube view
     // to sample, a 2D array of its faces to load and store). A 2D view of either, read by a 3D or
@@ -612,22 +619,22 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     // 2D reads give an array view slice 0).
     const bool array2d = !three_d && !cube && hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && slices > 1;
     if (array2d && kind == 13) {  // a 2D array's T#: the slices it names
-      layered_view(words, slices, view_mips, v, image_flags);
+      layered_view(words, slices, view_mips, v, image_flags, base);
     } else if (array2d) {
       const UINT plane = v.Texture2D.PlaneSlice;
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-      v.Texture2DArray = {0, view_mips, 0, 1, plane, 0.0f};
+      v.Texture2DArray = {base, view_mips, 0, 1, plane, 0.0f};
       image_flags |= shader::kImageArray;
     }
     if (three_d) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-      v.Texture3D = {0, view_mips, 0.0f};
+      v.Texture3D = {base, view_mips, 0.0f};
     } else if (cube && slices == 6) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-      v.TextureCube = {0, view_mips, 0.0f};
+      v.TextureCube = {base, view_mips, 0.0f};
     } else if (cube) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-      v.TextureCubeArray = {0, view_mips, 0, slices / 6, 0.0f};
+      v.TextureCubeArray = {base, view_mips, 0, slices / 6, 0.0f};
       image_flags |= shader::kImageArray;
     }
     b->device->CreateShaderResourceView(host, &v, slot);
@@ -645,15 +652,15 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       }
       D3D12_SHADER_RESOURCE_VIEW_DESC a = v;
       a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-      a.Texture2DArray = {0, view_mips, 0, slices, 0, 0.0f};
+      a.Texture2DArray = {base, view_mips, 0, slices, 0, 0.0f};
       b->device->CreateShaderResourceView(host, &a, alt_slot);
       present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(host, &a); });
       twin_srv(alt, host, &a);
       ib.alt = alt;
     }
     ib.flags = image_flags;
-    // A texture shaders write: a writable view of its first mip too (typed stores need a format
-    // the device stores; sRGB views write through their UNORM twin).
+    // A texture shaders write: a writable view of the T#'s first level too (typed stores need a
+    // format the device stores; sRGB views write through their UNORM twin).
     if (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
       DXGI_FORMAT f = v.Format;
       if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) f = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -666,19 +673,20 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
           D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
           u.Format = f;
           u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+          u.Texture2D = {base, 0};
           if (three_d) {
             u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-            u.Texture3D = {0, 0, UINT_MAX};  // every depth slice of the first mip
+            u.Texture3D = {base, 0, UINT_MAX};  // every depth slice of the level
           } else if (cube) {
             u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-            u.Texture2DArray = {0, 0, slices, 0};  // every face
+            u.Texture2DArray = {base, 0, slices, 0};  // every face
           } else if (array2d && kind == 13) {
             const TSlices s = tsharp_slices(words, slices);
             u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-            u.Texture2DArray = {0, s.first, s.count, 0};  // the slices it names, as the srv
+            u.Texture2DArray = {base, s.first, s.count, 0};  // the slices it names, as the srv
           } else if (array2d) {
             u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-            u.Texture2DArray = {0, 0, 1, 0};  // its first slice, as the srv
+            u.Texture2DArray = {base, 0, 1, 0};  // its first slice, as the srv
           }
           b->device->CreateUnorderedAccessView(host, nullptr, &u, uav_slot);
           present::check_removed(b->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(host, nullptr, &u); });
@@ -1207,7 +1215,22 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   words[2] |= ((height - 1) & 0xFFFF) << 14;
   words[2] |= 1u << 31;  // resource level
   const uint32_t sel = bgra ? (6u | (5u << 3) | (4u << 6) | (7u << 9)) : (4u | (5u << 3) | (6u << 6) | (7u << 9));
-  words[3] = sel | ((mips - 1) << 16) | ((layout.swizzle_mode & 31) << 20) | (type << 28);
+  // The levels the view names, as the console's T# has them (BASE_LEVEL, LAST_LEVEL), for a
+  // texture the GPU writes: a view of one level (the bloom's chain: a UAV of each level, then an
+  // SRV of it) is a T# of its own, so views of its own (add_texture). Every texture kind's SRV
+  // starts with its first mip and count. Textures from title memory keep the whole chain here
+  // (a T# of theirs from a later level makes none: texture_from_descriptor).
+  uint32_t base = 0, last = mips - 1;
+  const bool levelled = view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1DARRAY ||
+                        view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY ||
+                        view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
+                        view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+  if (host && levelled) {
+    base = std::min<uint32_t>(view.Texture2D.MostDetailedMip, std::min<uint32_t>(mips - 1, 15));
+    const uint32_t count = view.Texture2D.MipLevels;  // 0 or UINT(-1): the rest
+    last = std::min<uint32_t>(count == 0 || count == UINT_MAX ? mips - 1 : base + count - 1, std::min<uint32_t>(mips - 1, 15));
+  }
+  words[3] = sel | (base << 12) | ((last & 15) << 16) | ((layout.swizzle_mode & 31) << 20) | (type << 28);
   words[5] = ((mips - 1) & 15) << 4;
   const uint32_t slices = std::max<uint32_t>(resource.DepthOrArraySize, 1);
   if (type == 10) words[4] = (slices - 1) & 0x1FFF;  // a 3D texture's depth

@@ -709,7 +709,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_view(HostList& h, uint64_t descriptor, bool dep
   if (!read_view(descriptor, v) || v.kind != (depth ? 5 : 4)) return {};
   ID3D12Resource* t = host_texture(reinterpret_cast<const void*>(v.resource));
   if (!t) return {};
-  const D3D12_CPU_DESCRIPTOR_HANDLE view = depth ? host_dsv(t, v.format) : host_rtv(t, v.format);
+  const D3D12_CPU_DESCRIPTOR_HANDLE view =
+      depth ? host_dsv(t, v.format, v.mip, v.first_slice, v.slices) : host_rtv(t, v.format, v.mip, v.first_slice, v.slices);
   if (view.ptr) host_use(h, t, depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
   return view;
 }
