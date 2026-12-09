@@ -95,6 +95,8 @@ std::string host_memory_fault_owner(uint64_t va);
 D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index);
 void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view);
 void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view);
+// The translated heap's slots: every texture view index is below it.
+constexpr uint32_t kViewSlots = 65536;
 // A shader heap index for a texture view (and its CPU handle); 0 when the heap is full.
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
 // Gives a slot back (once no submitted work reads it): the next allocation takes it. The slot

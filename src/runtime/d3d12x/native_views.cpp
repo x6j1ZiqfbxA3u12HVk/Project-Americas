@@ -41,6 +41,10 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+// Per texture view, the host slots holding a copy of it (Slot::source): kept at every change of
+// a slot's source (set_source), read apart from the native lock (native_view_refs).
+std::atomic<uint32_t> g_view_refs[kViewSlots];
+
 bool env_text_is(const char* name, const char* value) {
   char text[32] = {};
   return GetEnvironmentVariableA(name, text, sizeof text) && _stricmp(text, value) == 0;
@@ -415,6 +419,20 @@ void note_heap_place(const HostHeap& h) {
                          h.heap.Get()};
 }
 
+// Slot `s` copies texture view `view` now (0: none): the views' counts follow.
+void set_source(Slot& s, uint32_t view) {
+  if (s.source == view) return;
+  if (s.source && s.source < kViewSlots) g_view_refs[s.source].fetch_sub(1, std::memory_order_relaxed);
+  s.source = view;
+  if (view && view < kViewSlots) g_view_refs[view].fetch_add(1, std::memory_order_relaxed);
+}
+
+// A host heap's slots let go of their views (the heap forgotten or made again).
+void drop_sources(HostHeap& h) {
+  if (!h.slots) return;
+  for (uint32_t i = 0; i < h.host_count; ++i) set_source(h.slots[i], 0);
+}
+
 // The host heap behind `h`, made (again after a reattach) on first use.
 bool ready(HostHeap& h) {
   const uint32_t generation = present::gpu_generation();
@@ -451,6 +469,7 @@ bool ready(HostHeap& h) {
   h.failed = false;
   h.host_count = hd.NumDescriptors;
   h.step = d->GetDescriptorHandleIncrementSize(hd.Type);
+  drop_sources(h);  // (a reattach: the old heap's copies are gone)
   h.slots.reset(new Slot[h.host_count]());
   h.shadow.reset(new uint32_t[size_t{h.host_count} * (h.size / 4)]());
   h.found.reset(new uint32_t[h.host_count]);
@@ -831,7 +850,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
   std::memcpy(h.words(i), w, h.size);
   s.made = type + 1;
   const uint32_t old_source = s.source, old_shadow = s.shadow;  // kept if the slot is left for later (defer)
-  s.source = 0;
+  set_source(s, 0);
   s.shadow = 0;
   ID3D12Device* d = device();
   if (!d) return;
@@ -904,7 +923,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
       // then, and what released views take back (its source, its aligned copy); its words zeroed,
       // it is found changed by the scan before the submission and made then.
       std::memset(h.words(i), 0, h.size);
-      s.source = old_source;
+      set_source(s, old_source);
       s.shadow = old_shadow;
       if (n.defer == 2) n.pending.push_back({&h, h.address, i, type, key});
       return;
@@ -918,7 +937,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     if (from.ptr) {
       d->CopyDescriptorsSimple(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
       present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); });
-      s.source = view;
+      set_source(s, view);
       add_user(n.copies[view], &h, i, [view](const Slot& slot) { return slot.source == view; });
       count(type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? kMadeTextureUav : kMadeTextureSrv);
       made = true;
@@ -960,7 +979,7 @@ void take_released(Native& n) {
         if (s.source != index || !heap->heap) continue;
         make_null(*heap, slot, s.made ? s.made - 1 : 0);
         s.made = 0;
-        s.source = 0;
+        set_source(s, 0);
         std::memset(heap->words(slot), 0, heap->size);  // (not made: zeros, so a scan makes it again)
       }
       n.copies.erase(it);
@@ -1128,6 +1147,7 @@ D3D12_SAMPLER_DESC sampler_desc_from_x(const uint32_t* x) {
 // read freed descriptors. Under n.lock.
 static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>::iterator it) {
   const HostHeap* gone = it->second.get();
+  drop_sources(*it->second);
   for (auto& [index, list] : n.copies) std::erase_if(list, [&](const auto& e) { return e.first == gone; });
   for (auto& sh : n.shadows) {
     if (sh) std::erase_if(sh->slots, [&](const auto& e) { return e.first == gone; });
@@ -1162,6 +1182,8 @@ void native_heap_gone(uint64_t address) {
 }
 
 uint64_t native_release_epoch() { return g_release_done.load(std::memory_order_acquire); }
+
+uint32_t native_view_refs(uint32_t index) { return index < kViewSlots ? g_view_refs[index].load(std::memory_order_relaxed) : 0; }
 
 std::string native_fault_owner(uint64_t va) {
   if (!native_heaps_on()) return {};

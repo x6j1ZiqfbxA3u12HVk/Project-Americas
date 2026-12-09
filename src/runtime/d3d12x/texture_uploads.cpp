@@ -2,6 +2,8 @@
 
 namespace am::rt::d3d12x {
 
+uint64_t cpu_timing_start();  // list.cpp: AMERICAS_CPU_TIMING (0: off)
+
 namespace binding {
 
 // The title's memory may be bad: a fault leaves zeros.
@@ -353,6 +355,85 @@ ComPtr<ID3D12Resource> Bindings::upload_buffer(uint64_t size) {
   return buffer(rounded, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, true);
 }
 
+ComPtr<ID3D12Resource> Bindings::ring_buffer(Ring& ring, uint64_t size, bool cpu_written, ComPtr<ID3D12Heap>& heap, uint64_t& end) {
+  constexpr uint64_t kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  const uint64_t need = (std::max<uint64_t>(size, 1) + kAlign - 1) / kAlign * kAlign;
+  // Where it fits: after the newest span, else from the start (wrapping) before the oldest.
+  uint64_t at = UINT64_MAX;
+  if (ring.heap) {
+    if (ring.spans.empty()) {
+      ring.head = 0;
+      if (need <= ring.size) at = 0;
+    } else {
+      const uint64_t tail = ring.spans.front().start;
+      if (ring.head > tail) {  // (equal: full)
+        if (ring.size - ring.head >= need) {
+          at = ring.head;
+        } else if (tail >= need) {
+          at = 0;
+        }
+      } else if (ring.head < tail && tail - ring.head >= need) {
+        at = ring.head;
+      }
+    }
+  }
+  if (at == UINT64_MAX) {
+    // Outgrown (or none yet): a new heap twice what it had or what this upkeep needs. The old one
+    // stays with the buffers placed in it until the GPU is past them.
+    uint64_t grow = std::max<uint64_t>(ring.size * 2, need * 2);
+    uint64_t rounded = kAlign;
+    while (rounded < grow) rounded <<= 1;
+    D3D12_HEAP_DESC hd{};
+    hd.SizeInBytes = rounded;
+    hd.Properties.Type = cpu_written ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT;
+    hd.Alignment = kAlign;
+    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    ComPtr<ID3D12Heap> made;
+    if (FAILED(device->CreateHeap(&hd, IID_PPV_ARGS(&made)))) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        logf("bindings: no %s ring of %s (the device refused it)", cpu_written ? "upload" : "staging", format_bytes(rounded).c_str());
+      }
+      return nullptr;
+    }
+    ledger_track(cpu_written ? MemoryKind::Upload : MemoryKind::Buffer, made.Get(), rounded, 0, cpu_written ? "the upkeeps' upload ring" : "the upkeeps' staging ring");
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+      logf("bindings: the upkeeps' %s ring: %s (was %s; an upkeep asked %s)", cpu_written ? "upload" : "staging", format_bytes(rounded).c_str(),
+           format_bytes(ring.size).c_str(), format_bytes(need).c_str());
+    }
+    ring.heap = std::move(made);
+    ring.size = rounded;
+    ring.head = 0;
+    ring.spans.clear();  // the old heap's spans end with their buffers
+    at = 0;
+  }
+  D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, need, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                         cpu_written ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+  ComPtr<ID3D12Resource> r;
+  if (FAILED(device->CreatePlacedResource(ring.heap.Get(), at, &bd, cpu_written ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON,
+                                          nullptr, IID_PPV_ARGS(&r)))) {
+    return nullptr;
+  }
+  ring.spans.push_back({at, at + need, false});
+  ring.head = at + need;
+  heap = ring.heap;
+  end = at + need;
+  return r;
+}
+
+void Bindings::ring_done(Ring& ring, const ID3D12Heap* heap, uint64_t end) {
+  if (ring.heap.Get() != heap) return;  // an outgrown heap's: it goes with its buffers
+  for (Ring::Span& s : ring.spans) {
+    if (s.end == end && !s.done) {
+      s.done = true;
+      break;
+    }
+  }
+  while (!ring.spans.empty() && ring.spans.front().done) ring.spans.pop_front();
+  if (ring.spans.empty()) ring.idle_since = GetTickCount64();
+}
+
 ComPtr<ID3D12Resource> Bindings::staging_buffer(uint64_t size) {
   uint64_t rounded = uint64_t{64} << 10;
   while (rounded < size) rounded <<= 1;
@@ -425,6 +506,21 @@ void Bindings::recycle(ComPtr<ID3D12Resource>& r) {
 }
 
 void Bindings::trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& dead) {
+  // An idle ring (no span in flight for kPoolIdleMs) while its memory is short: let go; the next
+  // upkeep that uploads makes one of what it needs.
+  {
+    const uint64_t now = GetTickCount64();
+    const auto idle_ring = [&](Ring& ring, bool short_now) {
+      if (ring.heap && ring.spans.empty() && now - ring.idle_since >= kPoolIdleMs && short_now) ring = {};
+    };
+    if (upload_ring.heap || staging_ring.heap) {
+      MEMORYSTATUSEX ram{};
+      ram.dwLength = sizeof ram;
+      const bool ram_short = GlobalMemoryStatusEx(&ram) && ram.ullAvailPhys < upload_ring.size;
+      idle_ring(upload_ring, ram_short || !within_budget(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL));
+      idle_ring(staging_ring, !within_budget(DXGI_MEMORY_SEGMENT_GROUP_LOCAL));
+    }
+  }
   if (!upload_pool_bytes && !staging_pool_bytes) return;
   // Idle too long: let go (kPoolIdleMs).
   const uint64_t now = GetTickCount64();
@@ -474,13 +570,15 @@ bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_e
   static const bool watch = GetEnvironmentVariableA("AMERICAS_NO_WRITE_WATCH", nullptr, 0) == 0;
   LARGE_INTEGER w0{}, w1{};
   const bool traced = frame_traced();
-  if (traced) QueryPerformanceCounter(&w0);
+  const bool timed = cpu_timing_start() != 0;  // AMERICAS_CPU_TIMING: the watches' share of the choice
+  if (traced || timed) QueryPerformanceCounter(&w0);
   t.watch_ranges.clear();
   t.watched = watch && gpu_write_ranges(t.address, t.size, t.watch_ranges) &&
               std::all_of(t.watch_ranges.begin(), t.watch_ranges.end(),
                           [](const auto& r) { return mem::watch_writes(r.first, r.second - r.first); });
+  if (traced || timed) QueryPerformanceCounter(&w1);
+  if (timed) watch_ticks += static_cast<uint64_t>(w1.QuadPart - w0.QuadPart);
   if (traced) {
-    QueryPerformanceCounter(&w1);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     begin_watch_ms += 1000.0 * static_cast<double>(w1.QuadPart - w0.QuadPart) / static_cast<double>(f.QuadPart);
@@ -681,10 +779,14 @@ void Bindings::probe_r32(const Texture& t) {
 }
 
 void Bindings::record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging, ID3D12Resource* raw) {
-  D3D12_RESOURCE_BARRIER sb{};
-  sb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-  sb.Transition = {staging, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-  list->ResourceBarrier(1, &sb);
+  // The staging buffer is placed in the upkeeps' ring over memory earlier buffers had: an
+  // aliasing barrier first, then its state.
+  D3D12_RESOURCE_BARRIER sb[2] = {};
+  sb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+  sb[0].Aliasing = {nullptr, staging};
+  sb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  sb[1].Transition = {staging, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+  list->ResourceBarrier(2, sb);
   bool through_table = false, from_raw = false;
   for (const Upload& u : uploads) {
     through_table = through_table || (u.gpu && !u.staged && !u.which.empty());
@@ -757,9 +859,9 @@ void Bindings::record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<U
       back.push_back(b);
     }
   }
-  sb.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  sb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-  to_copy.push_back(sb);
+  sb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  sb[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  to_copy.push_back(sb[1]);
   list->ResourceBarrier(static_cast<UINT>(to_copy.size()), to_copy.data());
   for (const Upload& u : uploads) {
     if (!u.gpu) continue;

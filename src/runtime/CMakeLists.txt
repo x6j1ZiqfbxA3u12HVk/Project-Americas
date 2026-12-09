@@ -35,6 +35,7 @@ add_library(am_runtime STATIC
   d3d12x/copy.cpp
   d3d12x/target_dump.cpp
   d3d12x/texture_make.cpp
+  d3d12x/texture_pool.cpp
   d3d12x/texture_uploads.cpp
   d3d12x/texture_watch.cpp
   d3d12x/replay.cpp

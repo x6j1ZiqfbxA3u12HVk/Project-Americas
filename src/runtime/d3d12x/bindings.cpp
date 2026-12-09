@@ -6,7 +6,7 @@ namespace am::rt::d3d12x {
 
 uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING
 void cpu_timing_stop(size_t part, uint64_t started);  // part 0 page table, 1 live hashes, 2 end_upkeep, 10 shadows
-void cpu_timing_span(size_t part, uint64_t ticks);    // 3-8: end_upkeep's reclaim ... table; 11-13 the uploads' phases
+void cpu_timing_span(size_t part, uint64_t ticks);    // 3-8: end_upkeep's reclaim ... table; 11-16 the uploads' phases
 
 namespace binding {
 
@@ -179,6 +179,8 @@ void Bindings::forget() {
   upload_pool_bytes = 0;
   staging_pool.clear();
   staging_pool_bytes = 0;
+  upload_ring = {};
+  staging_ring = {};
   version_uploads.clear();
   version_done = table_version;
   evicted.clear();
@@ -368,7 +370,8 @@ void Bindings::release_later(std::vector<ComPtr<ID3D12Resource>>&& dead) {
   static std::once_flag started;
   std::call_once(started, [] {
     std::thread([] {
-      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      // Normal priority: below it, with every core busy at the world's entry, its releases waited
+      // (run 55: 2.1 GiB) while the video memory was past its budget.
       for (;;) {
         std::vector<ComPtr<ID3D12Resource>> now;
         {
@@ -404,6 +407,11 @@ void Bindings::reclaim() {
   std::vector<ComPtr<ID3D12Resource>> dead;
   std::erase_if(retired, [this, gpu, &dead](Retired& r) {
     if (r.fence == kPending || !gpu->done(r.fence)) return false;
+    if (r.ring) {
+      r.resource.Reset();  // placed: no memory of its own
+      ring_done(*r.ring, r.ring_heap.Get(), r.ring_end);
+      return true;
+    }
     recycle(r.resource);
     if (r.resource) dead.push_back(std::move(r.resource));  // not kept for reuse: released on its own thread
     return true;
@@ -569,6 +577,8 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   // host copies made null, then made again from the new view, the slot released after the GPU).
   // Dropped and made again whole instead, ~290 textures a world frame were made and uploaded anew
   // (run 54). Before the uploads, which keep pointers into `textures`.
+  LARGE_INTEGER g0{}, g1{};
+  if (timed) QueryPerformanceCounter(&g0);
   if (levels_on_demand()) {
     struct Grow {
       size_t k;
@@ -625,6 +635,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       tex.first_level = g.from;
       tex.host_bytes += g.bytes;
       tex.mark_whole();  // its new levels' memory holds nothing yet
+      tex.uploaded = false;  // (their tiles: what the pool's last texture left; the new view shows them)
       table_dirty = true;
       ++grown;
     }
@@ -653,6 +664,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
            grown + remade, grown, remade, static_cast<unsigned long long>(levels_grown), static_cast<unsigned long long>(levels_remade));
     }
   }
+  if (timed) QueryPerformanceCounter(&g1);
   uint64_t in_flight = 0;
   for (const Retired& r : retired) in_flight += r.bytes;
   size_t deferred = 0;
@@ -674,7 +686,12 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   const bool staging_ok = on_gpu && upload_staged_pipeline() != nullptr;
   for (Texture& tex : textures) {
     if (!tex.dirty || !tex.resource) continue;
-    if (in_flight >= budget || this_upkeep >= per_upkeep) {
+    // A first upload is not left for later: this submission's draws read the texture, and until
+    // its upload its tiles hold what the pool's last texture there left (before the pool, zeros:
+    // run 57 left first uploads for later 609 times, most at the world's entry, where it hung).
+    // The allowances hold back uploads of textures that have their title's contents already.
+    const bool first = !tex.uploaded;
+    if (!first && (in_flight >= budget || this_upkeep >= per_upkeep)) {
       ++deferred;
       continue;
     }
@@ -683,10 +700,16 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     bool sees = on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size);
     // Lazy-pool memory: on the GPU too, its pages' copies brought up to date first (memory-plan
     // step 3; the copies are recorded below, ahead of the uploads).
+    LARGE_INTEGER l0{}, l1{};
+    if (timed) QueryPerformanceCounter(&l0);
     const bool lazy_now = on_gpu && !sees && !tex.layout.thick && gpu_maps(tex.address, tex.size) &&
                           lazy_copies_for_upload(tex.address, tex.size, tex.why == kWhyLive || tex.why == kWhyWatcher);
+    if (timed) {
+      QueryPerformanceCounter(&l1);
+      lazy_ticks += static_cast<uint64_t>(l1.QuadPart - l0.QuadPart);
+    }
     if (lazy_now) sees = true;
-    if (on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission) {
+    if (!first && on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission) {
       ++deferred;
       continue;
     }
@@ -695,8 +718,13 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     const uint64_t staging_before = staging_end, cpu_before = cpu_end;
     if (!begin_upload(tex, up, sees || staged, &staging_end, &cpu_end, staged)) {
       uploads.pop_back();
+      tex.mark_whole();  // (no upload buffer): tried again at the next upkeep
       continue;
     }
+    up.first = first;
+    tex.uploaded = true;
+    first_uploads_past +=
+        first && (in_flight >= budget || this_upkeep >= per_upkeep || (on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission));
     const int path = up.staged ? (gpu_maps(tex.address, tex.size) ? kPathLazyCopy : kPathUnmapped)
                      : up.gpu  ? (lazy_now ? kPathGpuLazy : kPathGpu)
                      : !on_gpu ? kPathCpuOnly
@@ -712,18 +740,28 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     ++tex.uploads_lately;
   }
   log_upload_reasons();
+  LARGE_INTEGER l0{}, l1{};
+  if (timed) QueryPerformanceCounter(&l0);
   record_lazy_for_uploads(list);  // the lazy-pool pages GPU-path uploads read, before them
+  if (timed) {
+    QueryPerformanceCounter(&l1);
+    lazy_ticks += static_cast<uint64_t>(l1.QuadPart - l0.QuadPart);
+  }
   LARGE_INTEGER chosen{}, filled{};
   if (timed) QueryPerformanceCounter(&chosen);
   // The upkeep's one upload buffer for the uploads read on the CPU, mapped once.
   ComPtr<ID3D12Resource> shared;
+  ComPtr<ID3D12Heap> shared_heap;
+  uint64_t shared_end = 0;
   if (cpu_end) {
     uint8_t* mapped = nullptr;
-    shared = upload_buffer(cpu_end);
+    shared = ring_buffer(upload_ring, cpu_end, true, shared_heap, shared_end);
     if (!shared || FAILED(shared->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
       shared.Reset();
       for (Upload& each : uploads) {
-        if (each.shared) each.t->mark_whole();  // tried again at the next upkeep
+        if (!each.shared) continue;
+        each.t->mark_whole();  // tried again at the next upkeep
+        if (each.first) each.t->uploaded = false;
       }
       std::erase_if(uploads, [](const Upload& each) { return each.shared; });
     } else {
@@ -740,14 +778,18 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   if (traced) QueryPerformanceCounter(&u1);
   if (timed) QueryPerformanceCounter(&filled);
   if (staging_end) {
-    ComPtr<ID3D12Resource> staging = staging_buffer(staging_end);
+    ComPtr<ID3D12Heap> staging_heap;
+    uint64_t staging_span_end = 0;
+    ComPtr<ID3D12Resource> staging = ring_buffer(staging_ring, staging_end, false, staging_heap, staging_span_end);
     if (staging) {
       record_gpu_uploads(list, uploads, staging.Get(), shared.Get());
       const uint64_t bytes = staging->GetDesc().Width;
-      retired.push_back({kPending, recording, std::move(staging), bytes});
+      retired.push_back({kPending, recording, std::move(staging), bytes, &staging_ring, std::move(staging_heap), staging_span_end});
     } else {
       for (Upload& each : uploads) {
-        if (each.gpu) each.t->mark_whole();  // tried again at the next upkeep
+        if (!each.gpu) continue;
+        each.t->mark_whole();  // tried again at the next upkeep
+        if (each.first) each.t->uploaded = false;
       }
     }
   }
@@ -755,7 +797,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   if (shared) {
     shared->Unmap(0, nullptr);
     const uint64_t bytes = shared->GetDesc().Width;
-    retired.push_back({kPending, recording, std::move(shared), bytes});
+    retired.push_back({kPending, recording, std::move(shared), bytes, &upload_ring, std::move(shared_heap), shared_end});
   }
   if (traced || timed) QueryPerformanceCounter(&t[5]);
   if (deferred) {
@@ -774,7 +816,12 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     cpu_timing_span(11, static_cast<uint64_t>(chosen.QuadPart - t[4].QuadPart));
     cpu_timing_span(12, static_cast<uint64_t>(filled.QuadPart - chosen.QuadPart));
     cpu_timing_span(13, static_cast<uint64_t>(t[5].QuadPart - filled.QuadPart));
+    // Inside the choice: levels grown, the write watches set (begin_upload), the lazy pool's copies.
+    cpu_timing_span(14, static_cast<uint64_t>(g1.QuadPart - g0.QuadPart));
+    cpu_timing_span(15, watch_ticks);
+    cpu_timing_span(16, lazy_ticks);
   }
+  watch_ticks = lazy_ticks = 0;
   if (traced) {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
@@ -1156,10 +1203,11 @@ std::string host_memory_counts() {
     uint64_t in_flight = 0;
     for (const auto& r : bindings().retired) in_flight += r.bytes;
     text = "textures alive " + std::to_string(bindings().textures.size()) + ", dropped " + std::to_string(bindings().evictions) +
-           " (for the budget " + std::to_string(bindings().budget_drops) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
+           " (for the budget " + std::to_string(bindings().budget_drops) + ", of them still named in a title heap " +
+           std::to_string(bindings().budget_drops_named) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
            " (by cause: " + bindings().drop_line() + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
-           " (deferred " + std::to_string(bindings().uploads_deferred) + " times), buffers waiting for the release thread " +
+           " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + ", buffers waiting for the release thread " +
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
            ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +
            std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +

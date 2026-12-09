@@ -25,6 +25,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <deque>
 #include <vector>
 
 #include "core/text.h"
@@ -109,6 +110,10 @@ struct Texture {
   TextureLayout layout;
   ComPtr<ID3D12Resource> resource;
   bool dirty = true;
+  // An upload of its memory (all of it that has memory) is recorded. Until then its tiles hold
+  // what the pool's last texture there left (texture_pool.cpp), which the draws would read: its
+  // first upload is never left for a later upkeep (end_upkeep). False again when it grows levels.
+  bool uploaded = false;
   // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
   // writes mark their range; everything else marks the whole. Only the subresources there are
   // uploaded again (on the GPU path).
@@ -191,6 +196,17 @@ bool levels_on_demand();
 // recorded later), held by the texture; `bytes`: that memory. False when the device refuses (then
 // nothing is mapped).
 bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t from, uint32_t first_now, uint64_t address, uint64_t& bytes);
+// The texture tile pool (texture_pool.cpp): title textures' video memory in shared heaps of 64 KiB
+// tiles. `tiles` tiles of one heap (`*heap`), in one run (`contiguous`: a placed texture) or in
+// runs (a reserved texture's mapping); the holder returned gives them back when released (set it
+// as the resource's private data). Null when the device refuses a heap.
+struct PoolRun {
+  uint32_t first, count;  // tiles of the heap
+};
+Microsoft::WRL::ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous, ID3D12Heap** heap, std::vector<PoolRun>& runs);
+// Tiles free in the pool's heaps: video memory DXGI counts as used that new textures take first.
+uint64_t pool_free_bytes();
+std::string pool_line();  // for the memory line
 // A title texture's view `v` (before the first level's clamp) of `resource`, from level
 // `first_level` on, written into view slot `index` at `slot` and its twin.
 void write_title_view(ID3D12Device* device, ID3D12Resource* resource, D3D12_SHADER_RESOURCE_VIEW_DESC v, uint32_t first_level, uint32_t index,
@@ -371,14 +387,41 @@ struct Bindings {
   // Buffers the GPU may still read (uploads), each with the fence value after the lists that use
   // them; kPending until those lists are submitted.
   static constexpr uint64_t kPending = UINT64_MAX;
+  // The upkeeps' upload and staging memory: one heap each, sized to what the upkeeps ask (made
+  // anew, twice the size, when an upkeep's buffer does not fit), handed out in submission order as
+  // a ring. An upkeep's buffer is placed in it (CreatePlacedResource: no allocation, no zeroing)
+  // and its span is free again once the GPU is past it (reclaim). Made and released for every
+  // upkeep, those buffers piled up under memory pressure (run 55: 2.1 GiB of staging buffers and
+  // 1.8 GiB of upload buffers alive, most waiting for the release thread, video memory past its
+  // budget). An outgrown heap is held by the buffers placed in it until the GPU is past them.
+  struct Ring {
+    struct Span {
+      uint64_t start, end;
+      bool done;
+    };
+    ComPtr<ID3D12Heap> heap;
+    uint64_t size = 0, head = 0;
+    std::deque<Span> spans;  // in flight, oldest first
+    uint64_t idle_since = 0;
+  };
+  Ring upload_ring, staging_ring;
+  // A buffer of `size` bytes placed in `ring` (upload: CPU-written; else the GPU's UAV staging),
+  // and the heap and span end it holds (for ring_done); null when the device refuses the heap.
+  ComPtr<ID3D12Resource> ring_buffer(Ring& ring, uint64_t size, bool cpu_written, ComPtr<ID3D12Heap>& heap, uint64_t& end);
+  // The GPU is past the buffer placed at the span ending at `end` of `heap`.
+  static void ring_done(Ring& ring, const ID3D12Heap* heap, uint64_t end);
   struct Retired {
     uint64_t fence;
     const void* list;  // the list that reads it
     ComPtr<ID3D12Resource> resource;
     uint64_t bytes = 0;  // its size (upload memory in flight)
+    Ring* ring = nullptr;  // a ring's buffer (ring_buffer): its span freed, not pooled
+    ComPtr<ID3D12Heap> ring_heap;
+    uint64_t ring_end = 0;
   };
   static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
   uint64_t uploads_deferred = 0;
+  uint64_t first_uploads_past = 0;  // first uploads made past the allowances (Texture::uploaded)
   std::vector<Retired> retired;
   // Upload buffers the GPU is done with, by size (powers of two from 64 KiB), to be used again:
   // making one per texture upload (a committed resource each) cost more than the upload itself.
@@ -508,6 +551,7 @@ struct Bindings {
   std::map<uint32_t, ID3D12Resource*> host_views;
   uint64_t frames = 0, evictions = 0;
   uint64_t made_since_check = 0, budget_drops = 0, budget_refusals = 0;  // the video memory budget (add_texture)
+  uint64_t budget_drops_named = 0;  // of budget_drops, textures a title heap still named (none other was left)
   const void* recording = nullptr;  // the list being flushed into
   const void* readback_list = nullptr;
 
@@ -558,6 +602,7 @@ struct Bindings {
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
     std::vector<UINT> rows;
     std::vector<UINT64> row_bytes;
+    bool first = false;  // its texture's first upload (Texture::uploaded was false)
     bool hash = false;  // not watched: its checksum is taken while it is read
     bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
     bool shared = false;  // in the upkeep's one upload buffer (fp's offsets): mapped and retired once, not by this upload
@@ -581,6 +626,7 @@ struct Bindings {
   // one world upkeep for 647 textures, run 1202-0315).
   // The upkeep's time in begin_upload arming write watches (traced frames: the "begin" split).
   double begin_watch_ms = 0.0;
+  uint64_t watch_ticks = 0, lazy_ticks = 0;  // an upkeep's write watches and lazy-pool copies (CPU timing)
   // staged (with gpu): the raw bytes placed in the upkeep's upload buffer from *cpu_end on.
   bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr, bool staged = false);
 

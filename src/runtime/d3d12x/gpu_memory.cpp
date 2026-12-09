@@ -39,7 +39,7 @@ using Microsoft::WRL::ComPtr;
 constexpr uint64_t kPage = 64 * 1024;
 constexpr uint64_t kAddressBits = 40;
 constexpr uint64_t kTableEntries = (uint64_t{1} << kAddressBits) / kPage;  // 16 Mi entries, 64 MiB
-constexpr uint32_t kHeapSize = 65536;  // windows from index 1 up, texture views from the top down
+constexpr uint32_t kHeapSize = kViewSlots;  // windows from index 1 up, texture views from the top down
 static_assert(shader::kNullMemoryView == kHeapSize - 1, "the null view is the heap's top slot");
 
 struct Window {

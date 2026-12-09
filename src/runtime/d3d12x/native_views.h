@@ -52,6 +52,10 @@ void native_heap_gone(uint64_t address);
 // A view slot of the translated heap is given back (gpu_memory.cpp, before it is): host slots
 // made from its view are made null, by a later pass than the number returned.
 uint64_t native_view_slot_released(uint32_t index);
+// How many slots of the title's descriptor heaps name the texture view `index` (their host
+// slots hold a copy of it): the game's own record of the textures it binds. 0: the game names
+// it in no heap now (it overwrote those slots). Without the native lock (bindings.cpp's drops).
+uint32_t native_view_refs(uint32_t index);
 // Before each submission's work (the upkeep list, after the page table's): the aligned copies of
 // buffer views D3D12 cannot place where the title's are (offset off their element, or a CBV off
 // 256 bytes), refreshed where the lists since bound them and the title's bytes changed.

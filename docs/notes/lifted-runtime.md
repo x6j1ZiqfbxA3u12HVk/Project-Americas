@@ -212,6 +212,48 @@ and title windows for root views' reach grew 0.8 to 5.0 GiB, staging and upload 
 (2.1 GiB of them waiting for the release thread), video memory past its budget (15.5 of 14.4 GiB),
 RAM 65 MiB free: 49,551 textures dropped for the budget and made again, frames 2.5-12 s.
 
+Memory as the game keeps it (runs 56-58, 2026-12-09). The title holds a fixed pool of physical
+pages (7.0 GiB) and reuses it; what it binds is what its descriptor heaps name. So drops for the
+budget go by the native heaps: every native slot keeps the bindings view it copies, and a count per
+view says how many title heap slots name it (native_view_refs). Budget drops take unmapped textures
+first, then those no heap names, then the least recently used of the named. Video memory "not in
+the ledger" was AMD's granule: every heap and committed resource from 64 KiB up takes 256 KiB at
+least, in 256 KiB steps (measured on the RX 9060 XT: a 64 KiB texture took 256 KiB, a 1408 KiB one
+1536 KiB; placed side by side in one heap, each took its size; committed textures of 16 KiB are
+packed). Textures now take tiles of a pool of 64 MiB heaps (texture_pool.cpp): a placed texture
+one run of tiles, a reserved one (levels on demand) any tiles, given back when the resource goes.
+Upload and staging memory: one heap each, a ring (each upkeep's buffer placed in it, its span free
+when the fence passes; an aliasing barrier for the staging buffer), not a buffer an upkeep. The
+release thread runs at normal priority (below normal, it fell 2.1 GiB behind in run 55). The
+uploads' choice is timed in parts (levels grown, write watches, lazy-pool copies). Run 56 against
+run 55 at the same frames (1800-1830): not in the ledger 187-381 MiB (2.5-3.4 GiB), local video
+memory 10-11.5 GiB of 13.8-15.1 (15.7 of 14.4), budget drops 0 (49,551), frames 94-169 ms
+(750 ms-12 s), upload and staging rings 256 MiB each (4 GiB of buffers). Per submission at the
+world's entry: choosing uploads 11 ms (levels grown 4, lazy-pool copies 4, write watches 2), the
+page table 12 ms, the scans 18 ms.
+
+Run 56 ended at frame 2021 on our own T# of a depth target's stencil view (format 22,
+X32_TYPELESS_G8X24_UINT) whose target's view had gone: made from title memory, D3D12 makes the
+texture but its view removes the device (a probe: any SRV of a 2560x1440 texture of format 22,
+0x887a0001). Such T#s (depth and depth-plane view formats; only ours have them, the title's are
+colour formats) make no texture now. Run 57 hung the GPU at frame 1939 (0x887a0006, no page
+fault): a deferred light's cube (36 indices, 4 instances; PS 7fa880d52437ff03, no loops; the same
+draw ran in runs 55 and 56). The pool had changed what a texture holds before its first upload:
+another texture's tiles (a fresh heap of its own was zeros), and run 57 left first uploads for a
+later upkeep 609 times, most at the world's entry, where it hung. First uploads are not left for
+later now (the allowances hold back uploads of textures that have their contents already).
+World entry costs found in run 57: mesh pipelines compiled there (3 not in the library: draws
+waited 3 s each, 8 s of DispatchMesh in 10 s), buffer slots made at about 7 us each (400k in 19
+frames), the scans' comparing (12.6 s of 24.8 s over the run).
+Run 58 (first uploads not left for later): 37,686 first uploads went past the allowances by frame
+1800 (each would have shown another texture's tiles), the upkeep 24 ms a submission on average
+(run 57: 30 ms), RAM at the world's entry 1.8 GiB free at frame 1800 (run 57: 5.4 GiB; the
+upload ring 512 MiB, title windows 1.3 GiB in RAM), 0.35 GiB at the end. It lost the device at
+frame 1803 on the mesh ExecuteIndirect of PS 106080d5cbaffe03 again: a page fault 2.5 GiB past the
+host view heap (slot 86,430,976), a heap index from data wrong when it runs (runs 42-52's fault;
+not the pool's). The light draw run 57 hung in ran without hanging (AMERICAS_DESCRIBE_DRAWS on it:
+a snapshot of every instance's views is kept and written at a loss; 39 kept).
+
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
 `AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to
