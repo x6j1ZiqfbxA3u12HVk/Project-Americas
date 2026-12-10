@@ -491,6 +491,7 @@ WalkTrace WalkRun::run(const WalkWorld& world) const {
       out.error = "the walk did not end";
       return out;
     }
+    out.visited.insert(b);
     const BlockInfo& bi = m.blocks_[b];
     // Phis, all read before any is written.
     std::vector<std::pair<Value, uint64_t>> phis;
@@ -507,7 +508,10 @@ WalkTrace WalkRun::run(const WalkWorld& world) const {
       }
       if (!found) fail("a phi without the edge the run came by");
     }
-    for (const auto& [r, v] : phis) vals[r] = v;
+    for (const auto& [r, v] : phis) {
+      const auto f = world.forced.find(r);
+      vals[r] = f != world.forced.end() ? f->second : v;
+    }
     Block next = kNone;
     for (uint32_t ii : bi.insts) {
       if (!error.empty()) break;

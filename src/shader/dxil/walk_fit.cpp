@@ -15,6 +15,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -639,6 +640,597 @@ WalkFit fit_walk(const Module& m, const std::set<Block>& walk, Block entry, Bloc
       std::fprintf(stderr, "RT edges: hit %u->%u, miss %u->%u%s\n", fit.hit_from, fit.hit_to, fit.miss_from, fit.miss_to,
                    facing ? "" : " (the other facing is culled)");
     }
+    // (Report, for the body's design: the blocks run when the candidate goes to the body and not
+    // when it is opaque, or not in a miss.)
+    if (report && fit.body) {
+      for (const Scene& s : battery) {
+        if (fate(s, fit.flags) != Fate::AnyHit) continue;
+        Scene op = s, miss = s;
+        op.inst_flags = (s.inst_flags | kInstForceOpaque) & ~kInstForceNonOpaque;
+        op.opaque = true;
+        miss.hit = false;
+        const WalkTrace a = runner.run(lay_out(base, s)), o = runner.run(lay_out(base, op)), mr = runner.run(lay_out(base, miss));
+        const auto print = [&](const char* what, const WalkTrace& x, const WalkTrace& y) {
+          std::fprintf(stderr, "  RT body %s:", what);
+          for (Block b : x.visited) {
+            if (!y.visited.count(b)) std::fprintf(stderr, " %u", b);
+          }
+          std::fprintf(stderr, "\n");
+        };
+        std::fprintf(stderr, "RT body probe: inst %x %s %s (opaque fate %d)\n", s.inst_flags, s.opaque ? "opaque" : "non-opaque", s.back ? "back" : "front",
+                     static_cast<int>(fate(op, fit.flags)));
+        print("any-hit minus opaque", a, o);
+        print("opaque minus any-hit", o, a);
+        print("any-hit minus miss", a, mr);
+        break;
+      }
+    }
+  }
+  // The any-hit body (docs/notes/decompile-rt.md, "Walks with an any-hit body"): its blocks, the
+  // decision it makes, and what it reads from the walk and the candidate's nodes, as getters.
+  if (fit.body) {
+    // The run beside it: the same triangle opaque; where every triangle goes to the body
+    // (FORCE_NON_OPAQUE) the same triangle missed, so the body starts where the hit's code does.
+    const Scene* any = nullptr;
+    bool opaque_twin = false;
+    for (const Scene& s : battery) {
+      Scene op = s;
+      op.inst_flags = (s.inst_flags | kInstForceOpaque) & ~kInstForceNonOpaque;
+      op.opaque = true;
+      if (fate(s, fit.flags) != Fate::AnyHit) continue;
+      if (fate(op, fit.flags) == Fate::Opaque) {
+        any = &s;
+        opaque_twin = true;
+        break;
+      }
+      if (!any) any = &s;
+    }
+    if (!any) return fail("an any-hit body that no scene enters");
+    Scene op = *any;
+    if (opaque_twin) {
+      op.inst_flags = (any->inst_flags | kInstForceOpaque) & ~kInstForceNonOpaque;
+      op.opaque = true;
+    } else {
+      op.hit = false;
+    }
+    const WalkTrace a = runner.run(lay_out(base, *any)), o = runner.run(lay_out(base, op));
+    if (!a.ok || !o.ok) return fail("a body probe stopped");
+    // The entry: the first block run for the body and not for the opaque triangle (a block of
+    // the opaque path before it). The body: what is reached from it before the walk's blocks
+    // that the opaque path runs too (where the body rejoins it), including its branches the
+    // probe did not take.
+    const auto succ_of = [&](Block b) {
+      const Inst& t = m.inst(m.block_info(b).insts.back());
+      std::vector<Block> out;
+      if (t.op == Op::Br) out = {t.ops[0]};
+      else if (t.op == Op::CondBr) out = {t.ops[1], t.ops[2]};
+      else if (t.op == Op::Switch) {
+        out.push_back(t.ops[1]);
+        for (size_t k = 3; k < t.ops.size(); k += 2) out.push_back(t.ops[k]);
+      }
+      return out;
+    };
+    for (Block b : a.visited) {
+      if (o.visited.count(b)) continue;
+      for (Block p : m.block_info(b).preds) {
+        if (!o.visited.count(p)) continue;
+        if (fit.body_entry != kNone && fit.body_entry != b) return fail("an any-hit body with two entries");
+        fit.body_entry = b;
+      }
+    }
+    if (fit.body_entry == kNone) return fail("an any-hit body without an entry");
+    {
+      std::vector<Block> stack{fit.body_entry};
+      while (!stack.empty()) {
+        const Block b = stack.back();
+        stack.pop_back();
+        if (!fit.body_blocks.insert(b).second) continue;
+        for (Block x : succ_of(b)) {
+          if (!walk.count(x)) return fail("an any-hit body that leaves the walk");
+          if (!o.visited.count(x)) stack.push_back(x);
+        }
+      }
+    }
+    const std::set<Block>& body = fit.body_blocks;
+    // One entry, one exit edge.
+    for (Block b : body) {
+      for (Block p : m.block_info(b).preds) {
+        if (body.count(p)) continue;
+        if (b != fit.body_entry) return fail("an any-hit body entered in two places");
+      }
+      const Inst& t = m.inst(m.block_info(b).insts.back());
+      std::vector<Block> succ;
+      if (t.op == Op::Br) succ = {t.ops[0]};
+      else if (t.op == Op::CondBr) succ = {t.ops[1], t.ops[2]};
+      else return fail("an any-hit body block that does not end in a branch");
+      for (Block s : succ) {
+        if (body.count(s)) continue;
+        if (fit.body_exit_from != kNone && (fit.body_exit_from != b || fit.body_exit_to != s)) return fail("an any-hit body with two exits");
+        fit.body_exit_from = b;
+        fit.body_exit_to = s;
+      }
+    }
+    if (fit.body_entry == kNone || fit.body_exit_from == kNone) return fail("an any-hit body without an entry or an exit");
+    if (report) {
+      std::fprintf(stderr, "RT body at: entry %u, exit %u->%u, opaque twin %d, blocks", fit.body_entry, fit.body_exit_from, fit.body_exit_to, opaque_twin);
+      for (Block b : body) std::fprintf(stderr, " %u", b);
+      std::fprintf(stderr, "\n");
+    }
+    // Where each value is made, in the body.
+    std::map<Value, uint32_t> made;  // value -> instruction
+    std::map<Value, Block> made_in;  // value -> block
+    for (Block b : body) {
+      for (const auto* list : {&m.block_info(b).phis, &m.block_info(b).insts}) {
+        for (uint32_t ii : *list) {
+          const Inst& in = m.inst(ii);
+          if (in.result != kNone && m.resolve(in.result) == in.result) {
+            made[in.result] = ii;
+            made_in[in.result] = b;
+          }
+        }
+      }
+    }
+    // A path through the body to `target`, each branch condition taken one way along it (the same
+    // condition can branch twice): the conditions to force in `taken`.
+    const auto path_to = [&](Block target, std::map<Value, bool>& taken) -> bool {
+      std::set<Block> on_path;
+      size_t steps = 0;
+      std::function<bool(Block)> reach = [&](Block b) -> bool {
+        if (b == target) return true;
+        if (!body.count(b) || !on_path.insert(b).second || ++steps > 100000) return false;
+        const Inst& t = m.inst(m.block_info(b).insts.back());
+        bool found = false;
+        if (t.op == Op::Br) {
+          found = reach(t.ops[0]);
+        } else if (t.op == Op::CondBr) {
+          const Value c = m.resolve(t.ops[0]);
+          const bool cond = m.value(c).kind == ValueKind::Inst;
+          for (const bool way : {true, false}) {
+            const auto it = taken.find(c);
+            if (cond && it != taken.end() && it->second != way) continue;
+            const bool fresh = cond && it == taken.end();
+            if (fresh) taken[c] = way;
+            if (reach(way ? t.ops[1] : t.ops[2])) {
+              found = true;
+              break;
+            }
+            if (fresh) taken.erase(c);
+          }
+        }
+        on_path.erase(b);
+        return found;
+      };
+      return reach(fit.body_entry);
+    };
+    const auto forcing = [&](const std::map<Value, bool>& taken) {
+      WalkWorld w = base;
+      for (const auto& [c, way] : taken) w.forced[c] = way ? 1 : 0;
+      return w;
+    };
+    // The decision: an i1 of the body's exit block that, forced, commits the candidate or not; or,
+    // where the body's paths decide differently (a body holding the walk's commit, told apart from
+    // a miss), one for each edge into its exit block: the last i1 of the block before it that
+    // decides, or always or never.
+    Scene two = *any;
+    two.two = true;
+    const auto decides = [&](const WalkWorld& w, Value v, bool& commits) {
+      WalkWorld w1 = w, w0 = w;
+      w1.forced[v] = 1;
+      w0.forced[v] = 0;
+      const Obs c1 = observe(w1, two), c0 = observe(w0, two);
+      if (!c1.ok || !c0.ok || c1.committed == c0.committed) return false;
+      commits = c1.committed;
+      return true;
+    };
+    for (uint32_t ii : m.block_info(fit.body_exit_from).phis) {
+      const Value v = m.inst(ii).result;
+      bool c = false;
+      if (v == kNone || m.type_of(v) != m.i1() || !decides(base, v, c)) continue;
+      if (fit.decision != kNone) return fail("an any-hit body with two decisions");
+      fit.decision = v;
+      fit.decision_commits = c;
+    }
+    if (fit.decision == kNone) {
+      for (uint32_t ii : m.block_info(fit.body_exit_from).insts) {
+        const Value v = m.inst(ii).result;
+        bool c = false;
+        if (v == kNone || m.type_of(v) != m.i1() || fit.decision != kNone || !decides(base, v, c)) continue;
+        fit.decision = v;
+        fit.decision_commits = c;
+      }
+    }
+    if (fit.decision == kNone && fit.body_exit_from != fit.body_entry) {
+      for (Block p : m.block_info(fit.body_exit_from).preds) {
+        if (!body.count(p)) return fail("an any-hit body whose exit block is entered from outside it");
+        std::map<Value, bool> taken;
+        if (!path_to(p, taken)) return fail("an any-hit body block no path reaches");
+        const Inst& t = m.inst(m.block_info(p).insts.back());
+        if (t.op == Op::CondBr && m.value(m.resolve(t.ops[0])).kind == ValueKind::Inst) {
+          const Value c = m.resolve(t.ops[0]);
+          const bool way = t.ops[1] == fit.body_exit_from;
+          if (taken.count(c) && taken[c] != way) return fail("an any-hit body edge no path takes");
+          taken[c] = way;
+        }
+        const WalkWorld w = forcing(taken);
+        const Obs ob = observe(w, two);
+        if (!ob.ok) return fail("a body probe stopped");
+        WalkFit::DecisionEdge e;
+        e.from = p;
+        e.commits = ob.committed;
+        const auto& insts = m.block_info(p).insts;
+        for (auto it = insts.rbegin(); it != insts.rend() && e.v == kNone; ++it) {
+          const Value v = m.inst(*it).result;
+          bool c = false;
+          if (v != kNone && m.type_of(v) == m.i1() && !taken.count(m.resolve(v)) && decides(w, v, c)) {
+            e.v = v;
+            e.commits = c;
+          }
+        }
+        fit.decision_edges.push_back(e);
+      }
+    }
+    if (fit.decision == kNone && fit.decision_edges.empty() && report) {
+      // (Report: the body, and what forcing each i1 of it does.)
+      std::fprintf(stderr, "RT body blocks (entry %u, exit %u->%u, opaque twin %d):", fit.body_entry, fit.body_exit_from, fit.body_exit_to, opaque_twin);
+      for (Block b : body) std::fprintf(stderr, " %u", b);
+      std::fprintf(stderr, "\n");
+      const Obs plain = observe(base, two);
+      std::fprintf(stderr, "  RT two-triangle run: ok %d committed %d\n", plain.ok, plain.committed);
+      for (Block b : body) {
+        for (const auto* list : {&m.block_info(b).phis, &m.block_info(b).insts}) {
+          for (uint32_t ii : *list) {
+            const Value v = m.inst(ii).result;
+            if (v == kNone || m.type_of(v) != m.i1()) continue;
+            WalkWorld w1 = base, w0 = base;
+            w1.forced[v] = 1;
+            w0.forced[v] = 0;
+            const Obs c1 = observe(w1, two), c0 = observe(w0, two);
+            std::fprintf(stderr, "  RT force %%%u (block %u): 1 -> ok %d committed %d, 0 -> ok %d committed %d\n", v, b, c1.ok, c1.committed, c0.ok, c0.committed);
+          }
+        }
+      }
+    }
+    if (fit.decision == kNone && fit.decision_edges.empty()) return fail("an any-hit body whose decision was not found");
+    if (report && fit.decision == kNone) {
+      std::fprintf(stderr, "RT body decides by edge:");
+      for (const WalkFit::DecisionEdge& e : fit.decision_edges) {
+        if (e.v == kNone) std::fprintf(stderr, " from %u %s", e.from, e.commits ? "commits" : "rejects");
+        else std::fprintf(stderr, " from %u by %%%u commits when %d", e.from, e.v, e.commits);
+      }
+      std::fprintf(stderr, "\n");
+    }
+    // The probes the body runs in: the getters changed one at a time, and the instance's flags
+    // (its +52 holds them above the contribution): cull disable, counter-clockwise front, forced
+    // opacity. Those the walk sends elsewhere (not to the body) are not used.
+    // (One triangle: a value's last value is then the candidate's.)
+    Scene one = *any;
+    one.two = false;
+    std::vector<Scene> probes(9, one);
+    probes[1].t = 3.0f;
+    probes[2].i = 0.375f;
+    probes[2].j = 0.0625f;
+    probes[3].back = !one.back;
+    probes[4].other = true;
+    probes[5].inst_flags = one.inst_flags ^ kInstCullDisable;
+    probes[6].inst_flags = one.inst_flags ^ kInstFrontCcw;
+    probes[7].inst_flags = (one.inst_flags | kInstForceOpaque) & ~kInstForceNonOpaque;
+    probes[8].inst_flags = (one.inst_flags | kInstForceNonOpaque) & ~kInstForceOpaque;
+    const size_t np = probes.size();
+    std::vector<bool> use(np);
+    for (size_t k = 0; k < np; ++k) use[k] = fate(probes[k], fit.flags) == Fate::AnyHit;
+    if (!use[0]) return fail("an any-hit body its own probe does not enter");
+    std::vector<WalkTrace> runs;
+    for (size_t k = 0; k < np; ++k) {
+      runs.push_back(runner.run(lay_out(base, probes[k])));
+      if (use[k] && !runs.back().ok) return fail("a body probe stopped");
+    }
+    // A body block the probes do not reach (its branches read the title's own data): the probes
+    // again, with the body's branches on a path to it forced.
+    std::map<Block, std::vector<WalkTrace>> forced_runs;
+    const auto runs_reaching = [&](Block target) -> const std::vector<WalkTrace>* {
+      if (runs[0].visited.count(target)) return &runs;
+      if (const auto it = forced_runs.find(target); it != forced_runs.end()) return it->second.empty() ? nullptr : &it->second;
+      std::vector<WalkTrace>& out = forced_runs[target];
+      std::map<Value, bool> taken;
+      if (!path_to(target, taken)) return nullptr;
+      const WalkWorld w = forcing(taken);
+      for (size_t k = 0; k < np; ++k) {
+        out.push_back(runner.run(lay_out(w, probes[k])));
+        if (use[k] && (!out.back().ok || !out.back().visited.count(target))) {
+          if (report) {
+            std::fprintf(stderr, "  RT body block %u not reached by probe %zu (%s)\n", target, k, out.back().ok ? "another path" : out.back().error.c_str());
+          }
+          out.clear();
+          return nullptr;
+        }
+      }
+      return &out;
+    };
+    using Values = std::vector<uint64_t>;
+    const auto values = [&](Value v, Values& out) {
+      out.assign(np, 0);
+      const auto in = made_in.find(v);
+      const std::vector<WalkTrace>* rs = in == made_in.end() ? &runs : runs_reaching(in->second);
+      if (!rs) return false;
+      for (size_t k = 0; k < np; ++k) {
+        if (!use[k]) continue;
+        const auto it = (*rs)[k].values.find(v);
+        if (it == (*rs)[k].values.end()) return false;
+        out[k] = it->second;
+      }
+      return true;
+    };
+    // What each getter gives in a probe (lay_out's fields).
+    const auto expect = [&](WalkFit::Src s, const Scene& p) -> uint64_t {
+      const uint64_t o = p.other ? 1 : 0;
+      using S = WalkFit::Src;
+      switch (s) {
+        case S::RayT: return fbits(p.t);
+        case S::BaryX: return fbits(p.i);
+        case S::BaryY: return fbits(p.j);
+        case S::InstanceIndex: return 5 + 3 * o;
+        case S::InstanceID: return 7 + 2 * o;
+        case S::Contribution: return 3 + 3 * o;
+        case S::GeometryIndex: return 2 + 2 * o;
+        case S::PrimitiveIndex: return 11 + 2 * o;
+        case S::FrontFace: return front_of(p) ? 1 : 0;
+        case S::HitKind: return front_of(p) ? 0xFE : 0xFF;
+        default: return 0;
+      }
+    };
+    // A getter: the value each used probe gives it, varying among them.
+    const auto getter = [&](Value v, WalkFit::Input& in, uint64_t mask = ~uint64_t{0}) {
+      Values x;
+      if (!values(v, x)) return false;
+      using S = WalkFit::Src;
+      for (const S s : {S::RayT, S::BaryX, S::BaryY, S::InstanceIndex, S::InstanceID, S::Contribution, S::GeometryIndex, S::PrimitiveIndex,
+                        S::FrontFace, S::HitKind}) {
+        bool all = true, varies = false;
+        for (size_t k = 0; k < np && all; ++k) {
+          if (!use[k]) continue;
+          all = (x[k] & mask) == expect(s, probes[k]);
+          varies = varies || expect(s, probes[k]) != expect(s, probes[0]);
+        }
+        if (all && varies) {
+          in.s = s;
+          return true;
+        }
+      }
+      return false;
+    };
+    // The same in every used probe.
+    const auto constant = [&](Value v, uint64_t& c) {
+      Values x;
+      if (!values(v, x)) return false;
+      for (size_t k = 0; k < np; ++k) {
+        if (use[k] && x[k] != x[0]) return false;
+      }
+      c = x[0];
+      return true;
+    };
+    const auto zero = [&](Value v) {
+      uint64_t c = 1;
+      return m.constant_int(m.resolve(v), c) && c == 0;
+    };
+    const auto callee = [&](const Inst& in) -> std::string {
+      if (in.op != Op::Call || m.value(in.ops[0]).kind != ValueKind::Function) return {};
+      return m.functions()[m.value(in.ops[0]).bits].name;
+    };
+    const auto pure = [&](const Inst& in) {
+      return in.op == Op::Bin || in.op == Op::Cast || in.op == Op::Cmp || in.op == Op::Select || in.op == Op::Phi || in.op == Op::Extract;
+    };
+    // What depends on the walk or the candidate's nodes (a value of the walk, or an am.rt.load).
+    std::map<Value, bool> memo;
+    std::function<bool(Value)> structural = [&](Value v) -> bool {
+      v = m.resolve(v);
+      if (const auto it = memo.find(v); it != memo.end()) return it->second;
+      memo[v] = false;
+      const ValueInfo& vi = m.value(v);
+      if (vi.kind != ValueKind::Inst) return false;
+      const auto mk = made.find(v);
+      if (mk == made.end()) return memo[v] = walk.count([&] {
+               for (Block b : walk) {
+                 for (const auto* list : {&m.block_info(b).phis, &m.block_info(b).insts}) {
+                   for (uint32_t ii : *list) {
+                     if (ii == vi.bits) return b;
+                   }
+                 }
+               }
+               return kNone;
+             }()) != 0;
+      const Inst& in = m.inst(mk->second);
+      if (callee(in) == "am.rt.load" || callee(in) == "am.rt.desc") return memo[v] = true;
+      if (!pure(in)) return false;
+      bool s = false;
+      for (size_t k = 0; k < in.ops.size(); k += in.op == Op::Phi ? 2 : 1) {
+        if (in.op == Op::Extract && k > 0) break;
+        s = s || structural(in.ops[k]);
+      }
+      return memo[v] = s;
+    };
+    // A walk phi of state only the body changes: the walk's phis it is made of (through phis'
+    // incoming values) take each other, the body's value at its exit edge, or (in the walk's
+    // entry, from before the walk) one value on entry. (By values, not by the lifter's variables:
+    // a register copy merges two variables' phis.)
+    std::map<Value, Block> walk_phi;  // a walk phi (not the body's) -> its block
+    for (Block b : walk) {
+      if (body.count(b)) continue;
+      for (uint32_t ii : m.block_info(b).phis) {
+        const Inst& in = m.inst(ii);
+        if (in.result != kNone && m.resolve(in.result) == in.result) walk_phi[in.result] = b;
+      }
+    }
+    std::string state_why;  // (report: why a walk phi is not the body's state)
+    const auto state_var = [&](Value v) -> int {
+      const auto no = [&](const std::string& why) {
+        state_why = why;
+        return -1;
+      };
+      if (!walk_phi.count(v)) return no("not a phi of the walk");
+      for (size_t k = 0; k < fit.body_state_vars.size(); ++k) {
+        if (fit.body_state_vars[k].phis.count(v)) return static_cast<int>(k);
+      }
+      WalkFit::StateVar sv;
+      std::vector<Value> stack{v};
+      while (!stack.empty()) {
+        const Value p = stack.back();
+        stack.pop_back();
+        if (!sv.phis.insert(p).second) continue;
+        const Block b = walk_phi.at(p);
+        const Inst& in = m.inst(static_cast<uint32_t>(m.value(p).bits));
+        for (size_t k = 0; k + 1 < in.ops.size(); k += 2) {
+          const Value x = m.resolve(in.ops[k]);
+          const Block from = in.ops[k + 1];
+          if (!walk.count(from)) {
+            if (b != entry || (sv.entry != kNone && sv.entry != x)) return no("entered in block " + std::to_string(b) + " (the walk's entry " + std::to_string(entry) + ")");
+            sv.entry = x;
+          } else if (walk_phi.count(x)) {
+            stack.push_back(x);
+          } else if (b == fit.body_exit_to && from == fit.body_exit_from && made.count(x) && (sv.exit == kNone || sv.exit == x)) {
+            sv.exit = x;
+          } else {
+            return no("phi %" + std::to_string(p) + " takes %" + std::to_string(x) + " from block " + std::to_string(from));
+          }
+        }
+      }
+      if (sv.entry == kNone) return no("no value on entry");
+      fit.body_state_vars.push_back(sv);
+      return static_cast<int>(fit.body_state_vars.size() - 1);
+    };
+    // Whether the body reads `v` only within `mask`: through `and` with a constant inside it, or
+    // a right shift by a constant read so in turn.
+    std::map<Value, std::vector<uint32_t>> body_readers;
+    for (const auto& [r, ii] : made) {
+      const Inst& in = m.inst(ii);
+      for (size_t k = in.op == Op::Call ? 1 : 0; k < in.ops.size(); k += in.op == Op::Phi ? 2 : 1) body_readers[m.resolve(in.ops[k])].push_back(ii);
+    }
+    for (Block b : body) {
+      const Inst& t = m.inst(m.block_info(b).insts.back());
+      if (t.op == Op::CondBr) body_readers[m.resolve(t.ops[0])].push_back(m.block_info(b).insts.back());
+    }
+    std::function<bool(Value, uint64_t)> below = [&](Value v, uint64_t mask) -> bool {
+      for (uint32_t ii : body_readers[m.resolve(v)]) {
+        const Inst& in = m.inst(ii);
+        uint64_t c = 0;
+        if (in.op != Op::Bin || !(m.constant_int(m.resolve(in.ops[1]), c) || (static_cast<Bin>(in.code) == Bin::And && m.constant_int(m.resolve(in.ops[0]), c)))) {
+          return false;
+        }
+        const Bin op = static_cast<Bin>(in.code);
+        if (op == Bin::And && (c & ~mask) == 0) continue;
+        if (op == Bin::LShr && c < 32 && below(in.result, mask >> c)) continue;
+        return false;
+      }
+      return true;
+    };
+    // The slice the body's effects and branches read, from the decision and every operand of
+    // what is not pure; each structural value of it a getter, a node pointer's test, or made of
+    // such.
+    std::vector<Value> work;
+    if (fit.decision != kNone) work.push_back(fit.decision);
+    for (const WalkFit::DecisionEdge& e : fit.decision_edges) {
+      if (e.v != kNone) work.push_back(e.v);
+    }
+    for (const auto& [v, ii] : made) {
+      const Inst& in = m.inst(ii);
+      if (!pure(in) && callee(in) != "am.rt.load" && callee(in) != "am.rt.desc") {
+        for (size_t k = 1; k < in.ops.size(); ++k) work.push_back(in.ops[k]);
+      }
+    }
+    for (Block b : body) {
+      const Inst& t = m.inst(m.block_info(b).insts.back());
+      if (t.op == Op::CondBr) work.push_back(t.ops[0]);
+    }
+    std::set<Value> seen;
+    while (!work.empty()) {
+      const Value v = m.resolve(work.back());
+      work.pop_back();
+      if (!seen.insert(v).second || !structural(v)) continue;
+      WalkFit::Input in;
+      if (report) {
+        Values x;
+        const bool have = values(v, x);
+        const auto mk = made.find(v);
+        std::fprintf(stderr, "  RT slice %%%u %s:", v, mk == made.end() ? "walk" : "body");
+        if (have) {
+          for (size_t k = 0; k < np; ++k) std::fprintf(stderr, use[k] ? " %llx" : " -", static_cast<unsigned long long>(x[k]));
+        } else {
+          std::fprintf(stderr, " (not run)");
+        }
+        if (const int64_t d = m.value(v).kind == ValueKind::Inst ? static_cast<int64_t>(m.value(v).bits) : -1; d >= 0 && mk == made.end()) {
+          // (A walk value: its operands in the first probe.)
+          const Inst& dx = m.inst(static_cast<uint32_t>(d));
+          std::fprintf(stderr, " = op %d code %u of", static_cast<int>(dx.op), static_cast<unsigned>(dx.code));
+          for (uint32_t op_v : dx.ops) {
+            const auto it = runs[0].values.find(m.resolve(op_v));
+            if (it != runs[0].values.end()) std::fprintf(stderr, " %%%u=%llx", m.resolve(op_v), static_cast<unsigned long long>(it->second));
+            else std::fprintf(stderr, " %%%u", m.resolve(op_v));
+          }
+        }
+        std::fprintf(stderr, "\n");
+      }
+      if (getter(v, in)) {
+        fit.body_inputs[v] = in;
+        continue;
+      }
+      const auto mk = made.find(v);
+      if (mk == made.end()) {
+        if (const int sv = state_var(v); sv >= 0) {
+          fit.body_inputs[v] = {WalkFit::Src::State, static_cast<uint64_t>(sv)};
+          continue;
+        }
+        return fail("an any-hit body reading a value of the walk that is no getter (%" + std::to_string(v) + (state_why.empty() ? "" : ": " + state_why) + ")");
+      }
+      const Inst& x = m.inst(mk->second);
+      // A node pointer's test against 0: true for every candidate.
+      if (x.op == Op::Cmp && (zero(x.ops[0]) || zero(x.ops[1]))) {
+        uint64_t c = 0;
+        if (constant(v, c) && !made.count(m.resolve(zero(x.ops[0]) ? x.ops[1] : x.ops[0]))) {
+          fit.body_inputs[v] = {WalkFit::Src::Const, c};
+          continue;
+        }
+      }
+      // A node word that holds a getter in its low 24 bits (the instance's ID and contribution,
+      // their mask and flags above), read only below bit 24.
+      if (callee(x) == "am.rt.load" && getter(v, in, 0xFFFFFF) && below(v, 0xFFFFFF)) {
+        fit.body_inputs[v] = in;
+        continue;
+      }
+      if (callee(x) == "am.rt.load" || callee(x) == "am.rt.desc") {
+        return fail("an any-hit body reading structure memory that no getter gives (%" + std::to_string(v) + ")");
+      }
+      // A bit field of a value of the walk (a word it packs for the instance: the opacity the ray
+      // flags force, the instance's flags) the same in every probe: the instance's flags and
+      // facing vary among them.
+      {
+        uint64_t c = 0, mask = 0;
+        if (x.op == Op::Bin && static_cast<Bin>(x.code) == Bin::And && m.constant_int(m.resolve(x.ops[1]), mask)) {
+          Value w = m.resolve(x.ops[0]);
+          for (;;) {
+            const ValueInfo& wi = m.value(w);
+            if (wi.kind != ValueKind::Inst || !made.count(w)) break;
+            const Inst& sh = m.inst(static_cast<uint32_t>(wi.bits));
+            uint64_t k = 0;
+            const Bin sop = static_cast<Bin>(sh.code);
+            if (sh.op != Op::Bin || (sop != Bin::LShr && sop != Bin::AShr && sop != Bin::Shl) || !m.constant_int(m.resolve(sh.ops[1]), k)) break;
+            w = m.resolve(sh.ops[0]);
+          }
+          if (!made.count(w) && structural(w) && constant(v, c)) {
+            fit.body_inputs[v] = {WalkFit::Src::Const, c};
+            continue;
+          }
+        }
+      }
+      for (size_t k = 0; k < x.ops.size(); k += x.op == Op::Phi ? 2 : 1) {
+        if (x.op == Op::Extract && k > 0) break;
+        work.push_back(x.ops[k]);
+      }
+    }
+    if (report) {
+      std::fprintf(stderr, "RT body: %zu blocks, entry %u, exit %u->%u, decision %%%u commits when %d, inputs", body.size(), fit.body_entry,
+                   fit.body_exit_from, fit.body_exit_to, fit.decision, fit.decision_commits);
+      for (const auto& [v, in] : fit.body_inputs) std::fprintf(stderr, " %%%u=%s", v, src_name(in.s));
+      std::fprintf(stderr, "\n");
+    }
   }
   if (report) {
     std::fprintf(stderr, "RT fit: flags %x", fit.flags);
@@ -657,7 +1249,7 @@ WalkFit fit_walk(const Module& m, const std::set<Block>& walk, Block entry, Bloc
 
 const char* src_name(WalkFit::Src s) {
   static const char* const names[] = {"unknown", "same", "const", "input", "entry", "count", "RayT", "BaryX", "BaryY", "InstanceIndex",
-                                      "InstanceID", "Contribution", "GeometryIndex", "PrimitiveIndex", "FrontFace", "HitKind", "pointer"};
+                                      "InstanceID", "Contribution", "GeometryIndex", "PrimitiveIndex", "FrontFace", "HitKind", "pointer", "state"};
   return names[static_cast<size_t>(s)];
 }
 

@@ -41,6 +41,7 @@ struct WalkTrace {
   std::vector<float> extents;      // the ray extent passed to each node test, in order
   std::map<Value, uint64_t> values;  // the last value of every value the walk defines
   uint32_t steps = 0;              // blocks run
+  std::set<Block> visited;         // the blocks run
   std::vector<std::pair<Value, bool>> branches;  // the first conditions taken (the report)
   uint32_t resources = 0;          // the title's resources read (the any-hit body ran)
   std::set<Value> defaulted;       // values from before the walk it read and the world did not set

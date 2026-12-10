@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "shader/dxil/dxil.h"
 
@@ -52,6 +53,7 @@ struct WalkFit {
     FrontFace,  // 1 front, 0 back
     HitKind,    // 0xFE front, 0xFF back
     Pointer,    // the committed node's pointer (`c`), read only as hit or not
+    State,      // (body input) the body's own state variable `c` (body_state_vars)
   };
   struct Meaning {
     Src hit = Src::Unknown, miss = Src::Unknown;
@@ -59,6 +61,36 @@ struct WalkFit {
     Value miss_v = kNone;
   };
   std::map<Value, Meaning> meanings;
+  // The any-hit body: its blocks, entered at `body_entry`, left by one edge; `decision` (an i1 it
+  // makes) commits the candidate when it is `decision_commits`. `body_inputs`: the values it
+  // reads from the walk, or makes from the candidate's node fields, as candidate getters (or a
+  // constant: a node pointer's test against 0).
+  std::set<Block> body_blocks;
+  Block body_entry = kNone, body_exit_from = kNone, body_exit_to = kNone;
+  Value decision = kNone;
+  bool decision_commits = true;
+  // Or, where the body's paths decide differently, one decision for each edge into the exit
+  // block: `v` (an i1 of the block it leaves) commits when it is `commits`; without `v`, the edge
+  // always commits (`commits`) or never.
+  struct DecisionEdge {
+    Block from = kNone;
+    Value v = kNone;
+    bool commits = true;
+  };
+  std::vector<DecisionEdge> decision_edges;
+  struct Input {
+    Src s = Src::Unknown;
+    uint64_t c = 0;
+  };
+  std::map<Value, Input> body_inputs;
+  // The body's own state: a variable of the walk only the body changes (the nearest t of some
+  // rejected classes): its phis in the walk, its value on entry, and the body's new value at its
+  // exit (kNone: the body only reads it).
+  struct StateVar {
+    std::set<Value> phis;
+    Value entry = kNone, exit = kNone;
+  };
+  std::vector<StateVar> body_state_vars;
 };
 const char* src_name(WalkFit::Src s);
 

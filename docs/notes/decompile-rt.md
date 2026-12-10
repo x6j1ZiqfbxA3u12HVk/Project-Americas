@@ -252,3 +252,98 @@ conflates:
    `FORCE_OPAQUE` matches DXR's empty `Proceed` loop; where `dyn_pass & CULL_NON_OPAQUE` is used
    (f958d90a: `0x4 | (%3421 & 0xb3)`), `FORCE_OPAQUE` must not be added statically (it would
    override `CULL_NON_OPAQUE`), and `Proceed` commits non-opaque candidates instead.
+
+## The replacement (2026-12-10, evening)
+
+**Walks without a body (done; 3b6920fe, 641ecfc4 and 6247ee64 installed).**
+- Before the walk: AllocateRayQuery(constant flags), then TraceRayInline with:
+  - the structure's handle (the PC form's `am.rt.desc` carries it as a third operand; the
+    walk's structure is the one its values from before it come from, since the node tests'
+    own descriptor words are constants and the base travels in the pointers);
+  - the flags (`flags | (word & pass)`), mask, t min and the ray found by the fit.
+- Then a Proceed loop. It commits non-opaque triangles only where the flags may let them
+  through.
+- After the loop: each output's value after a commit and without one, found by probes. A select
+  on CommittedStatus picks between the two:
+  - committed getters (RayT, barycentrics, InstanceIndex / ID, GeometryIndex, PrimitiveIndex,
+    contribution, FrontFace or the hit kind);
+  - a node pointer read only as hit or not: a constant, or 0 without a hit; `& 4` compares
+    agree because a triangle's pointer has bit 2 clear;
+  - the iteration count: the probe's count, read only by the limit's compares;
+  - its value on entry, or an input.
+- The exit phis take the edge the walk leaves by on a hit and on a miss (both found by probes).
+- A root pointer read from the header (+48) before the walk and tested only against 0 sees a root:
+  - Console code skips the walk on an empty structure, as a miss.
+  - The RayQuery misses on an empty structure by itself.
+- Results agree with ref\larp-main's table for all three:
+  - IrradianceCache_ShadowTrace: near walk FORCE_OPAQUE | ACCEPT_FIRST, mask 0x40; far walk adds
+    CULL_FRONT on the second structure.
+  - LaserLightShadowRaytracing: CULL_BACK | FORCE_OPAQUE, mask 0xd5, closest hit.
+
+**Walks with an any-hit body (design; stateless bodies written, 2026-12-10 night).** 305 of the
+397 walks. The body moves into the Proceed loop, unchanged except for its inputs:
+1. *The body's blocks*:
+   - The entry is the block a run visits when the candidate goes to the body (a non-opaque
+     triangle, by the fit's rules) whose predecessor the same scene runs with the triangle
+     opaque.
+   - The body is every block reached from the entry before a block that opaque run visits too
+     (where the body rejoins the walk), including branches the probe did not take.
+   - Only taking the difference of the two runs' blocks is not enough: the runs also differ after
+     the body (a second instance's blocks, the join's other side). That gave "two entries" and
+     "two exits" on bd054a51 and 32d9d987.
+   - One entry block, one exit edge back into the walk.
+2. *Its inputs*: values it reads that the walk made, and its own `am.rt.load`s of the candidate's
+   instance and triangle fields. Each is classified by probes taken when the body is entered:
+   - candidate getters: CandidateTriangleRayT 199, CandidateTriangleBarycentrics 193,
+     CandidateInstanceIndex 201, InstanceID 202, GeometryIndex 203, PrimitiveIndex 204,
+     contribution 214, CandidateTriangleFrontFace 191;
+   - the committed t (CommittedRayT);
+   - values from before the walk;
+   - the body's own state.
+   Anything else stops the lift and names the value: Q2 / Q4 are answered by this, since a read
+   of a triangle's vertices or of other structure memory has no getter.
+3. *Its decision*: the value leaving the body that the walk's commit takes. It is found by forcing
+   each value leaving the body and seeing which one flips the commit.
+4. *Its state*: values leaving the body that the walk carries in its phis and the code after the
+   walk reads (the nearest rejected t of some classes). These become phis of the Proceed loop:
+   their value on entry, then the body's. After the loop the outputs read them.
+5. *Emission*:
+   - The body's blocks are moved (the walk is deleted) between the loop's candidate block
+     (CandidateType triangle, the getters) and a join.
+   - The join commits (CommitNonOpaqueTriangleHit) where the decision says so, then returns to
+     Proceed.
+   - The body's operands are rewritten in place: inputs become getters, state reads become the
+     loop's phis.
+   - Written (ray_query.cpp): Proceed → candidate (CandidateType == triangle) → `enter` (the
+     inputs' candidate getters) → the body's blocks in place → `decide` (the body's exit edge
+     retargeted) → CommitNonOpaqueTriangleHit or not → Proceed. Values from before the walk need
+     nothing. After the walk's blocks are dropped, no live body instruction may read a value of
+     the walk.
+   - FORCE_NON_OPAQUE walks have no opaque run: there the body is told apart from the same scene
+     with the triangle missed.
+   - Not written yet: bodies with state (4.).
+6. *What the probes need* (found on bd054a51, the distant-shadow alpha test):
+   - The probes run one triangle: in the two-triangle scene a value's last value is the second
+     triangle's (t + 1).
+   - Body blocks the probes do not reach (their branches read the title's own data, which the
+     probes leave 0) are reached by forcing the body's branches on a path to them.
+   - A node word holding a getter in its low 24 bits (instance +48 ID | mask << 24, +52
+     contribution | flags << 24) is that getter when the body reads it only below bit 24 (and with
+     a mask, shifts on).
+   - bd054a51's body: contribution + GeometryIndex index the title's material table (t340); flag
+     32 selects an alpha test: InstanceID's fields index two more tables, a planar UV from the hit
+     position (origin + RayT * direction), a texture sample, compared with the material's cutoff.
+
+**Node reads after the walk (Q4).** Code after a walk can read the committed hit's nodes through
+the pointers the walk leaves (bd054a51: contribution + geometry index into the material table, for
+the shadow's translucency).
+- Such a read is an `am.rt.load` at `((P >> 3) << 6) + base + offset`. P is a walk's pointer
+  output, or phis of such outputs and 0.
+- By the node's kind (the pointer's low bits on a hit) and the offset it is a committed getter:
+  - instance +48 InstanceID, +52 contribution (both read only below bit 24), +112 InstanceIndex;
+  - triangle +48 GeometryIndex << 8 (read only from bit 8 up), +52 (+56 for a pair's second)
+    PrimitiveIndex.
+- The getters are made after each walk's Proceed loop. P's phis are mirrored as phis of them: an
+  edge from a walk comes from its block after the loop, 0 gives 0.
+- The pointer arithmetic then dies. Any other read (a triangle's vertices, other structure memory)
+  stays an `am.rt.load` and stops the lift; that is the answer to Q2 / Q4 per program.
