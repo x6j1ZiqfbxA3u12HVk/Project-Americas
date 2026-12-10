@@ -52,13 +52,27 @@ struct RootParameter {
   uint32_t constants = 0;  // 32-bit values, for root constants
   uint32_t flags = 0;      // descriptors, from 1.1
   std::vector<RootRange> ranges;  // descriptor tables
+  // A root SRV of ours for a lifted program's hit-triangle positions (mark_structures; after the
+  // title's slots, never set by the title): kPositionsArena, or kPositionsTable, the instance table
+  // of the structure at register structure_register, space structure_space. Not serialized.
+  uint32_t positions = 0;
+  uint32_t structure_register = 0, structure_space = 0;
 };
+
+constexpr uint32_t kPositionsArena = 1;
+constexpr uint32_t kPositionsTable = 2;
+// The space a lifted program reads hit-triangle positions in (docs/notes/ray-tracing.md): t0 the
+// arena, t1, t2.. the instance tables of its structures in register order.
+constexpr uint32_t kPositionsSpace = 2;
 
 struct RootSignatureDesc {
   uint32_t version = 0;  // 1, 2 or 3
   uint32_t flags = 0;
   std::vector<RootParameter> parameters;
   std::vector<D3D12_STATIC_SAMPLER_DESC1> samplers;  // Flags is 0 before 1.2
+  // A lifted program's root SRVs for hit-triangle positions (mark_structures): merged after every
+  // slot (merge_lifted). Not serialized.
+  std::vector<RootParameter> positions;
 };
 
 // From a D3D12_VERSIONED_ROOT_SIGNATURE_DESC (any of 1.0, 1.1, 1.2).
@@ -67,7 +81,8 @@ std::vector<uint8_t> serialize_root_signature(const RootSignatureDesc& desc);
 // A serialized blob, or a shader container holding one in its RTS0 part.
 bool parse_root_signature(const void* data, size_t size, RootSignatureDesc& out);
 // A lifted program's root signature (`desc`, its .rs) marked by its DXIL's PSV0: each table
-// register it reads as a ray-tracing structure gets a range of its own with `structure` set.
+// register it reads as a ray-tracing structure gets a range of its own with `structure` set; each
+// raw SRV in kPositionsSpace no slot of `desc` holds is a root SRV of ours (desc.positions).
 // False (logged once) when the DXIL has no PSV0 to read; `desc` is then unmarked.
 bool mark_structures(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, const std::string& marker);
 

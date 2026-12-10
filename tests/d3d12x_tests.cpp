@@ -2582,16 +2582,14 @@ TEST_CASE(d3d12x_pool_tiles_across_chunks) {
   CHECK(wrong == 0);
 }
 
-// A lifted program's structure registers, from its PSV0 (kind 16), get ranges of their own marked
-// as structures; the rest of the table keeps its registers at their places.
-TEST_CASE(d3d12x_mark_structures_by_psv0) {
+// A shader container holding only a PSV0 part with `resources` (type, space, lo, hi, kind, flags).
+static std::vector<uint8_t> psv0_container(const std::vector<std::array<uint32_t, 6>>& resources) {
   std::vector<uint32_t> psv;
   psv.push_back(24);                        // runtime info size
   psv.insert(psv.end(), 6, 0);              // runtime info
-  psv.push_back(2);                         // resources
+  psv.push_back(static_cast<uint32_t>(resources.size()));
   psv.push_back(24);                        // entry size
-  for (uint32_t v : {4u, 1u, 5u, 5u, 16u, 0u}) psv.push_back(v);   // t5 space 1: a structure
-  for (uint32_t v : {3u, 1u, 3u, 3u, 10u, 0u}) psv.push_back(v);   // t3 space 1: a typed buffer
+  for (const auto& r : resources) psv.insert(psv.end(), r.begin(), r.end());
   std::vector<uint8_t> blob(36, 0);
   std::memcpy(blob.data(), "DXBC", 4);
   const uint32_t part_size = static_cast<uint32_t>(psv.size() * 4), total = 36 + 8 + part_size;
@@ -2602,7 +2600,14 @@ TEST_CASE(d3d12x_mark_structures_by_psv0) {
   blob.insert(blob.end(), {'P', 'S', 'V', '0'});
   blob.insert(blob.end(), reinterpret_cast<const uint8_t*>(&part_size), reinterpret_cast<const uint8_t*>(&part_size) + 4);
   blob.insert(blob.end(), reinterpret_cast<const uint8_t*>(psv.data()), reinterpret_cast<const uint8_t*>(psv.data()) + part_size);
+  return blob;
+}
 
+// A lifted program's structure registers, from its PSV0 (kind 16), get ranges of their own marked
+// as structures; the rest of the table keeps its registers at their places.
+TEST_CASE(d3d12x_mark_structures_by_psv0) {
+  const std::vector<uint8_t> blob = psv0_container({{4, 1, 5, 5, 16, 0},     // t5 space 1: a structure
+                                                    {3, 1, 3, 3, 10, 0}});   // t3 space 1: a typed buffer
   RootSignatureDesc d;
   RootParameter p;
   p.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -2617,4 +2622,52 @@ TEST_CASE(d3d12x_mark_structures_by_psv0) {
   CHECK(range_make_type(r[1]) == kRangeStructure);
   CHECK(r[2].base_register == 6 && r[2].count == 2 && r[2].table_offset == 3 && !r[2].structure);
   CHECK(r[3].type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && r[3].table_offset == 5);
+  CHECK(d.positions.empty());
+}
+
+// Hit-triangle positions: raw SRVs in space 2 no slot of the program's root signature holds are
+// root SRVs of ours, t0 the arena, t(1 + n) the instance table of the n-th structure register;
+// merged after every slot of the title's.
+TEST_CASE(d3d12x_mark_structures_positions) {
+  const std::vector<uint8_t> blob = psv0_container({{4, 0, 356, 356, 16, 0},  // t356: the second structure
+                                                    {4, 0, 355, 355, 16, 0},  // t355: the first
+                                                    {4, 2, 0, 2, 11, 0},      // t0-t2 space 2: positions
+                                                    {4, 2, 3, 3, 11, 0},      // t3 space 2: names no structure
+                                                    {4, 2, 9, 9, 11, 0}});    // t9 space 2: the title's own root view
+  RootSignatureDesc d;
+  RootParameter table;
+  table.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  table.ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 355, 0, 0, 0});
+  d.parameters.push_back(table);
+  RootParameter view;
+  view.type = D3D12_ROOT_PARAMETER_TYPE_SRV;
+  view.shader_register = 9;
+  view.space = kPositionsSpace;
+  d.parameters.push_back(view);
+  CHECK(mark_structures(d, blob, "test"));
+  CHECK(d.positions.size() == 3);
+  if (d.positions.size() != 3) return;
+  CHECK(d.positions[0].shader_register == 0 && d.positions[0].positions == kPositionsArena);
+  CHECK(d.positions[1].shader_register == 1 && d.positions[1].positions == kPositionsTable && d.positions[1].structure_register == 355);
+  CHECK(d.positions[2].shader_register == 2 && d.positions[2].positions == kPositionsTable && d.positions[2].structure_register == 356);
+  for (const RootParameter& q : d.positions) CHECK(q.type == D3D12_ROOT_PARAMETER_TYPE_SRV && q.space == kPositionsSpace);
+
+  // Merged over a title root signature with a slot more than the program's: after all of them.
+  RootSignatureDesc title = d;
+  title.positions.clear();
+  title.parameters[0].ranges[0].structure = false;
+  title.parameters[0].ranges.resize(1);
+  RootParameter constants;
+  constants.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  constants.constants = 4;
+  title.parameters.push_back(constants);
+  const LiftedRoot* lifted = lifted_root_signature_of(&title, {d});
+  CHECK(lifted != nullptr);
+  if (!lifted) return;
+  const std::vector<RootParameter>& m = lifted->desc.parameters;
+  CHECK(m.size() == 6);
+  if (m.size() != 6) return;
+  CHECK(m[2].type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && !m[2].positions);
+  CHECK(m[3].positions == kPositionsArena && m[4].structure_register == 355 && m[5].structure_register == 356);
+  CHECK(lifted->root != nullptr);
 }

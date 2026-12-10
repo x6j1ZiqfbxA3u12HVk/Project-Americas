@@ -1019,6 +1019,24 @@ struct MakeTimer {
   }
 };
 
+// The structure a title descriptor `w` names, as the console's walk reads it: the descriptor's base
+// address, 40 bits, down to 256 bytes (686180d5's code: s_and_b32 with 0xffffff00 and 0xff before
+// it loads the root pointer at +48). The title names a structure this way with buffer views of its
+// records as well as with views of a structure (run 122: 686180d5's t355 a 64-byte view at
+// 0x58f412840). 0: none.
+uint64_t structure_address(const Native& n, const uint32_t* w) {
+  uint64_t address = 0;
+  BufferView b;
+  if (w[0] == kRecordMagic && (w[1] & 0xFFFF) == kRecordStructure) {
+    address = w[2] | (uint64_t{w[3]} << 32);
+  } else if (w[4] == kNativeTag && buffer_at(n, w[5], &b) && b.generation == w[6]) {
+    address = b.address;
+  } else if (w[0] != kRecordMagic && (w[3] >> 30) == 0 && !(w[4] | w[5] | w[6] | w[7])) {
+    address = w[0] | (uint64_t{w[1] & 0xFFFFu} << 32);
+  }
+  return address & 0xFFFFFFFF00ull;
+}
+
 void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   Slot& s = h.slots[i];
   uint32_t w[8] = {};
@@ -1071,25 +1089,11 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     }
   } else if (type == kRangeStructure) {
     // A slot the lifted program reads as a ray-tracing structure (its PSV0: mark_structures): a
-    // view of the host's structure at the address the title's descriptor names, else of the
-    // empty one, never the descriptor's own view (D3D12 walks whatever the slot holds as a
-    // structure: a buffer view there faults). The address as the console's walk reads it: the
-    // descriptor's base address, 40 bits, down to 256 bytes (686180d5's code: s_and_b32 with
-    // 0xffffff00 and 0xff before it loads the root pointer at +48). The title names a structure
-    // this way with buffer views of its records as well as with views of a structure (run 122:
-    // 686180d5's t355 a 64-byte view at 0x58f412840).
+    // view of the host's structure at the address the title's descriptor names
+    // (structure_address), else of the empty one, never the descriptor's own view (D3D12 walks
+    // whatever the slot holds as a structure: a buffer view there faults).
     timer.kind = kMakeStructure;
-    uint64_t address = 0;
-    BufferView b;
-    if (w[0] == kRecordMagic && (w[1] & 0xFFFF) == kRecordStructure) {
-      address = w[2] | (uint64_t{w[3]} << 32);
-    } else if (w[4] == kNativeTag && buffer_at(n, w[5], &b) && b.generation == w[6]) {
-      address = b.address;
-    } else if (w[0] != kRecordMagic && (w[3] >> 30) == 0 && !(w[4] | w[5] | w[6] | w[7])) {
-      address = w[0] | (uint64_t{w[1] & 0xFFFFu} << 32);
-    }
-    address &= 0xFFFFFFFF00ull;
-    made = rt_structure_view(&h, i, address, h.cpu(i));
+    made = rt_structure_view(&h, i, structure_address(n, w), h.cpu(i));
     count(made ? kMadeStructure : kStructureLater);
   } else if (!(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
     timer.kind = kMakeNull;
@@ -2335,6 +2339,12 @@ uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* 
     out[count++] = it->second->heap.Get();
   }
   return count;
+}
+
+uint64_t native_structure_at(uint64_t table, uint32_t offset) {
+  uint32_t w[8] = {};  // a view descriptor's 32 bytes (native_heap_made: HostHeap::size)
+  if (!table || !read_title(table + uint64_t{offset} * sizeof w, w, sizeof w)) return 0;
+  return structure_address(native(), w);
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE native_gpu_handle(uint64_t title_handle) {

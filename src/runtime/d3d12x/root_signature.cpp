@@ -579,6 +579,22 @@ bool merge_lifted(const RootSignatureDesc* title, const std::vector<RootSignatur
       if (!q.constants) q.constants = 1;
     }
   }
+  // Hit-triangle positions' root SRVs, after every slot (the title's arguments never reach them).
+  for (const RootSignatureDesc& p : programs) {
+    for (const RootParameter& a : p.positions) {
+      bool have = false;
+      for (size_t k = n; k < out.parameters.size(); ++k) {
+        const RootParameter& m = out.parameters[k];
+        if (m.shader_register != a.shader_register) continue;
+        if (m.positions != a.positions || m.structure_register != a.structure_register || m.structure_space != a.structure_space) {
+          say_once("t" + std::to_string(a.shader_register) + " space " + std::to_string(kPositionsSpace) + ": two programs read two kinds of positions there");
+          return false;
+        }
+        have = true;
+      }
+      if (!have) out.parameters.push_back(a);
+    }
+  }
   // Static samplers: those the programs read (their states from the code's S# words).
   for (const RootSignatureDesc& p : programs) {
     for (const D3D12_STATIC_SAMPLER_DESC1& s : p.samplers) {
@@ -624,6 +640,9 @@ const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const
   std::vector<uint8_t> key = blob;
   for (const RootParameter& p : d.parameters) {
     for (const RootRange& r : p.ranges) key.push_back(r.structure ? 1 : 0);
+    if (p.positions) {
+      for (const uint32_t v : {p.positions, p.structure_register, p.structure_space}) key.insert(key.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 4);
+    }
   }
   std::lock_guard g(lock);
   std::unique_ptr<LiftedRoot>& e = made[key];
@@ -700,6 +719,53 @@ bool mark_structures(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, 
         }
       }
       if (!found) say_once("program " + marker + ": structure t" + std::to_string(reg) + " space " + std::to_string(res.space) + " is in no range of its root signature");
+    }
+  }
+  // Hit-triangle positions: raw SRVs in kPositionsSpace the title's slots do not hold. t0 the
+  // arena; t(1 + n) the instance table of the program's n-th structure register, in (space,
+  // register) order.
+  std::vector<std::pair<uint32_t, uint32_t>> structures;  // (space, register)
+  for (const shader::LiftResource& res : info.resources) {
+    if (res.kind != kStructureKind) continue;
+    for (uint32_t reg = res.lo; reg <= res.hi && reg != UINT32_MAX; ++reg) structures.emplace_back(res.space, reg);
+  }
+  std::sort(structures.begin(), structures.end());
+  constexpr uint32_t kSrvRaw = 4, kRawBuffer = 11;  // PSV0's resource type and dxil::ResourceKind
+  const auto held = [&](uint32_t reg) {
+    for (const RootParameter& p : desc.parameters) {
+      if (p.type == D3D12_ROOT_PARAMETER_TYPE_SRV && p.shader_register == reg && p.space == kPositionsSpace) return true;
+      if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+      for (const RootRange& r : p.ranges) {
+        if (r.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && r.space == kPositionsSpace && reg >= r.base_register &&
+            (r.count == UINT32_MAX || reg - r.base_register < r.count)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  desc.positions.clear();
+  for (const shader::LiftResource& res : info.resources) {
+    if (res.space != kPositionsSpace || res.type != kSrvRaw || res.kind != kRawBuffer) continue;
+    for (uint32_t reg = res.lo; reg <= res.hi && reg != UINT32_MAX; ++reg) {
+      if (held(reg)) continue;
+      RootParameter q;
+      q.type = D3D12_ROOT_PARAMETER_TYPE_SRV;
+      q.visibility = D3D12_SHADER_VISIBILITY_ALL;
+      q.shader_register = reg;
+      q.space = kPositionsSpace;
+      if (reg == 0) {
+        q.positions = kPositionsArena;
+      } else if (reg - 1 < structures.size()) {
+        q.positions = kPositionsTable;
+        q.structure_space = structures[reg - 1].first;
+        q.structure_register = structures[reg - 1].second;
+      } else {
+        say_once("program " + marker + ": t" + std::to_string(reg) + " space " + std::to_string(kPositionsSpace) + " names no structure (" +
+                 std::to_string(structures.size()) + " structures): not bound");
+        continue;
+      }
+      desc.positions.push_back(q);
     }
   }
   return true;

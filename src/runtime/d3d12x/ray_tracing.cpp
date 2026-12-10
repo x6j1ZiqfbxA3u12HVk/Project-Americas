@@ -308,6 +308,12 @@ struct Lease {
   D3D12_GPU_VIRTUAL_ADDRESS va = 0;
   uint32_t generation = 0;
   uint32_t size_slot = UINT32_MAX;  // its compacted size's slot (SizeSlots), once built to be compacted
+  // A top level's: the places of the bottom levels its last build could name (their leases and
+  // hit-triangle ranges), kept while it is: the title builds a top level once and traces it for
+  // thousands of frames while bottom levels below it move or end, and a top level naming a place
+  // given to something else hangs the GPU in its walk (run 128: 4 top builds, 611 bottom; 8e3480d5
+  // never finished). Under State::lock.
+  std::shared_ptr<void> pins;
   ~Lease();
 };
 
@@ -460,14 +466,192 @@ uint64_t compacted_size(const Lease& lease) {
   return s.sizes.mapped[lease.size_slot];
 }
 
-// --- The passes: packed indices, quantised positions, instances.
+// --- Hit-triangle positions (rt_positions_arena): one reserved buffer for the run, its offsets
+// uints, so 4 GiB of addresses (the lifted read's none, 0xFFFFFFF0, lies in its last tile, which
+// no range takes: an unmapped tile reads 0). Tiles behind the ranges, from heaps of
+// kArenaHeapBytes in video memory, are mapped on the host queue (the console's queues all submit
+// there) as the ranges reach them, before any list that writes them is submitted; they stay
+// mapped (a range let go is taken again). Ranges on 256 bytes.
+
+constexpr uint64_t kArenaBytes = uint64_t{1} << 32;
+constexpr uint64_t kArenaTile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;  // 64 KiB
+constexpr uint64_t kArenaHeapBytes = uint64_t{64} << 20;
+constexpr uint32_t kNoPositions = 0xFFFFFFFFu;
+
+struct Arena {
+  std::mutex lock;  // a leaf
+  uint32_t generation = UINT32_MAX;
+  bool refused = false;  // this device made no arena
+  ComPtr<ID3D12Resource> buffer;
+  std::vector<ComPtr<ID3D12Heap>> heaps;
+  ComPtr<ID3D12Resource> none;  // the empty top level's instance table: 64 KiB of 0xFF
+  uint64_t end = 0;     // the ranges lie below it
+  uint64_t mapped = 0;  // tiles are behind [0, mapped)
+  uint64_t used = 0, ranges = 0;
+  std::map<uint64_t, uint64_t> free;  // offset -> bytes, below `end`
+};
+Arena& arena() {
+  static Arena a;
+  return a;
+}
+
+struct Range {
+  uint64_t offset = 0, bytes = 0;
+  uint32_t generation = 0;
+  bool shared = false;  // a copy of the structure holds it too: neither writes it again (State::lock)
+  ~Range();
+};
+
+Range::~Range() {
+  Arena& a = arena();
+  std::lock_guard g(a.lock);
+  if (generation != a.generation || !bytes) return;  // an older device's
+  a.used -= bytes;
+  --a.ranges;
+  auto it = a.free.emplace(offset, bytes).first;
+  if (const auto next = std::next(it); next != a.free.end() && it->first + it->second == next->first) {
+    it->second += next->second;
+    a.free.erase(next);
+  }
+  if (it != a.free.begin()) {
+    const auto prev = std::prev(it);
+    if (prev->first + prev->second == it->first) {
+      prev->second += it->second;
+      a.free.erase(it);
+    }
+  }
+}
+
+// The arena on this device, made if need be: under its lock. False when the device refuses it.
+bool ensure_arena(Arena& a, ID3D12Device* d) {
+  const uint32_t generation = present::gpu_generation();
+  if (a.generation != generation) {  // a new device: the older one's abandoned with it
+    a.buffer.Detach();
+    for (ComPtr<ID3D12Heap>& h : a.heaps) h.Detach();
+    a.heaps.clear();
+    a.none.Detach();
+    a.free.clear();
+    a.end = a.mapped = a.used = a.ranges = 0;
+    a.refused = false;
+    a.generation = generation;
+  }
+  if (a.buffer) return true;
+  if (a.refused) return false;
+  const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kArenaBytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+  const D3D12_RESOURCE_DESC nd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kArenaTile, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                               D3D12_RESOURCE_FLAG_NONE};
+  ComPtr<ID3D12Resource> buffer, none;
+  void* m = nullptr;
+  if (FAILED(d->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer))) ||
+      FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&none))) ||
+      FAILED(none->Map(0, nullptr, &m))) {
+    a.refused = true;
+    logf("ray tracing: no reserved buffer of %s for hit-triangle positions: programs reading them are not bound", format_bytes(kArenaBytes).c_str());
+    return false;
+  }
+  std::memset(m, 0xFF, kArenaTile);
+  none->Unmap(0, nullptr);
+  buffer->SetName(L"ray tracing: hit-triangle positions");
+  none->SetName(L"ray tracing: the empty top level's instance table");
+  ledger_track(MemoryKind::Upload, none.Get(), 0, 0, "ray tracing: the empty top level's instance table");
+  a.buffer = std::move(buffer);
+  a.none = std::move(none);
+  return true;
+}
+
+// Tiles behind [a.mapped, to): under the arena's lock. False when the card has no room for them.
+bool map_arena(Arena& a, ID3D12Device* d, uint64_t to) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu) return false;
+  while (a.mapped < to) {
+    const uint64_t in_heap = a.mapped % kArenaHeapBytes;
+    if (!in_heap) {
+      D3D12_HEAP_DESC hd{};
+      hd.SizeInBytes = kArenaHeapBytes;
+      hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+      hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+      hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+      ComPtr<ID3D12Heap> h;
+      if (FAILED(d->CreateHeap(&hd, IID_PPV_ARGS(&h)))) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("ray tracing: no video memory for more hit-triangle positions (%s mapped)", format_bytes(a.mapped).c_str());
+        return false;
+      }
+      h->SetName(L"ray tracing: hit-triangle positions' tiles");
+      ledger_track(MemoryKind::Structure, h.Get(), 0, 0, "ray tracing: hit-triangle positions");
+      a.heaps.push_back(std::move(h));
+    }
+    // The rest of this heap's tiles that `to` reaches, in one call.
+    const uint64_t n = std::min(kArenaHeapBytes - in_heap, align_up(to - a.mapped, kArenaTile)) / kArenaTile;
+    const D3D12_TILED_RESOURCE_COORDINATE at{static_cast<UINT>(a.mapped / kArenaTile), 0, 0, 0};
+    const D3D12_TILE_REGION_SIZE size{static_cast<UINT>(n), FALSE, 0, 0, 0};
+    const UINT offset = static_cast<UINT>(in_heap / kArenaTile), count = static_cast<UINT>(n);
+    const D3D12_TILE_RANGE_FLAGS flags = D3D12_TILE_RANGE_FLAG_NONE;
+    gpu->queue->UpdateTileMappings(a.buffer.Get(), 1, &at, &size, a.heaps.back().Get(), 1, &flags, &offset, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+    a.mapped += n * kArenaTile;
+  }
+  return true;
+}
+
+// A range of `bytes` in the arena; null (said once) when there is no room for it.
+std::shared_ptr<Range> take_range(ID3D12Device* d, uint64_t bytes) {
+  bytes = align_up(std::max<uint64_t>(bytes, 4), kAlign);
+  Arena& a = arena();
+  std::lock_guard g(a.lock);
+  if (!ensure_arena(a, d)) return nullptr;
+  uint64_t offset = UINT64_MAX;
+  for (auto it = a.free.begin(); it != a.free.end(); ++it) {
+    if (it->second < bytes) continue;
+    offset = it->first;
+    if (it->second > bytes) a.free[offset + bytes] = it->second - bytes;
+    a.free.erase(it);
+    break;
+  }
+  if (offset == UINT64_MAX) {
+    if (a.end + bytes > kArenaBytes - kArenaTile || !map_arena(a, d, a.end + bytes)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+        logf("ray tracing: no room for %s of hit-triangle positions (%s in %llu ranges)", format_bytes(bytes).c_str(), format_bytes(a.used).c_str(),
+             static_cast<unsigned long long>(a.ranges));
+      }
+      return nullptr;
+    }
+    offset = a.end;
+    a.end += bytes;
+  }
+  a.used += bytes;
+  ++a.ranges;
+  auto r = std::make_shared<Range>();
+  r->offset = offset;
+  r->bytes = bytes;
+  r->generation = a.generation;
+  return r;
+}
+
+// `held`, if no copy of the structure shares it and it has room for `bytes`, else a new range
+// (null: none). (Top levels pinning it read it as it is rewritten in place, as they read their
+// bottom levels updated in place.)
+std::shared_ptr<Range> range_for(ID3D12Device* d, const std::shared_ptr<Range>& held, uint64_t bytes) {
+  if (held && !held->shared && held->bytes >= bytes && held->generation == present::gpu_generation()) return held;
+  return take_range(d, bytes);
+}
+
+// --- The passes: packed indices, quantised positions, instances, hit-triangle positions.
 
 constexpr const char* kPassesHlsl = R"(
-cbuffer C : register(b0) { uint count; uint stride; uint entries; uint flags; };
+cbuffer C : register(b0) {
+  uint count; uint stride; uint entries; uint flags;
+  uint format; uint src_at; uint table_at; uint dest_at;
+  float4 m0; float4 m1; float4 m2;
+};
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer dst : register(u0);
 RWByteAddressBuffer stats : register(u1);
+RWByteAddressBuffer arena : register(u2);
 
 // Format 53 at src: a 12-byte header (dword 0 bits 16:0 the 16-byte block records after it,
 // dword 1 the triangle dwords after those), the triangle dwords (corners in bits 6:0, 13:7,
@@ -519,9 +703,12 @@ void positions(uint3 id : SV_DispatchThreadID) {
 
 // The title's instance descriptions (64 bytes; dword 13 the hit-group contribution and the flags
 // byte, dwords 14-15 the bottom level's title address) with the host structure's address from
-// the table (entries of title, host address, sorted by title address; entry `entries` the empty
-// bottom level), the flags cut to D3D12's four. One naming no host structure gets mask 0
-// (counted in stats: dword 0 a missing structure, dword 1 an instance naming none).
+// the table (24-byte entries of title address, host address, the offset of its positions'
+// geometry table in the arena (0xFFFFFFFF: none) and a pad, sorted by title address; entry
+// `entries` the empty bottom level), the flags cut to D3D12's four. One naming no host structure
+// gets mask 0 (counted in stats: dword 0 a missing structure, dword 1 an instance naming none).
+// `dest_at` (0xFFFFFFFF: none): the top level's instance table in the arena, a uint per instance, its
+// bottom level's geometry-table offset.
 [numthreads(64, 1, 1)]
 void instances(uint3 id : SV_DispatchThreadID) {
   uint i = id.x;
@@ -531,13 +718,15 @@ void instances(uint3 id : SV_DispatchThreadID) {
   uint lo = 0u, hi = entries;
   while (lo < hi) {
     uint mid = (lo + hi) >> 1;
-    uint2 t = table.Load2(16u * mid);
+    uint2 t = table.Load2(24u * mid);
     if (t.y < d.w || (t.y == d.w && t.x < d.z)) lo = mid + 1u; else hi = mid;
   }
-  uint4 e = table.Load4(16u * lo);
+  uint4 e = table.Load4(24u * lo);
+  uint positions = table.Load(24u * lo + 16u);
   bool found = lo < entries && e.x == d.z && e.y == d.w;
   if (!found) {
-    e.zw = table.Load2(16u * entries + 8u);
+    e.zw = table.Load2(24u * entries + 8u);
+    positions = 0xFFFFFFFFu;
     d.x &= 0x00FFFFFFu;
     uint ignored;
     stats.InterlockedAdd((d.z | d.w) != 0u ? 0u : 4u, 1u, ignored);
@@ -547,6 +736,60 @@ void instances(uint3 id : SV_DispatchThreadID) {
   dst.Store4(at + 16u, src.Load4(at + 16u));
   dst.Store4(at + 32u, src.Load4(at + 32u));
   dst.Store4(at + 48u, uint4(d.xy, e.zw));
+  if (dest_at != 0xFFFFFFFFu) arena.Store(dest_at + 4u * i, positions);
+}
+
+// A bottom level geometry's triangles into its range of the arena: primitive p's v0 v1 v2 as
+// float3 at dest_at + 36p, after the transform (rows m0-m2). Indices (t0, from byte src_at): flags
+// bits 2:0 their size, 0 none (vertex 3p + k), 2 or 4. Vertices (t1, from byte table_at, `stride`
+// apart) in DXGI `format`, a format D3D12's builds take (two components: z 0). Thread 0 also
+// writes the geometry's entry of the range's geometry table (at byte `entries`).
+uint load_at(ByteAddressBuffer b, uint at) {
+  uint s = (at & 3u) * 8u;
+  if (s == 0u) return b.Load(at);
+  uint2 w = b.Load2(at & ~3u);
+  return (w.x >> s) | (w.y << (32u - s));
+}
+float to_snorm(uint v, uint bits) {
+  int i = int(v << (32u - bits)) >> (32 - int(bits));
+  return max(float(i) / float((1u << (bits - 1u)) - 1u), -1.0);
+}
+float to_unorm(uint v, uint bits) { return float(v) / float((1u << bits) - 1u); }
+float3 vertex_at(uint v) {
+  uint at = table_at + stride * v;
+  uint a = load_at(table, at);
+  switch (format) {
+    case 6: return asfloat(uint3(a, load_at(table, at + 4u), load_at(table, at + 8u)));   // R32G32B32_FLOAT
+    case 16: return float3(asfloat(a), asfloat(load_at(table, at + 4u)), 0.0);            // R32G32_FLOAT
+    case 10: return float3(f16tof32(a), f16tof32(a >> 16), f16tof32(load_at(table, at + 4u)));  // R16G16B16A16_FLOAT
+    case 11: return float3(to_unorm(a & 0xFFFFu, 16u), to_unorm(a >> 16, 16u), to_unorm(load_at(table, at + 4u) & 0xFFFFu, 16u));
+    case 13: return float3(to_snorm(a & 0xFFFFu, 16u), to_snorm(a >> 16, 16u), to_snorm(load_at(table, at + 4u) & 0xFFFFu, 16u));
+    case 34: return float3(f16tof32(a), f16tof32(a >> 16), 0.0);                           // R16G16_FLOAT
+    case 35: return float3(to_unorm(a & 0xFFFFu, 16u), to_unorm(a >> 16, 16u), 0.0);
+    case 37: return float3(to_snorm(a & 0xFFFFu, 16u), to_snorm(a >> 16, 16u), 0.0);
+    case 24: return float3(to_unorm(a & 0x3FFu, 10u), to_unorm((a >> 10) & 0x3FFu, 10u), to_unorm((a >> 20) & 0x3FFu, 10u));  // R10G10B10A2_UNORM
+    case 28: return float3(to_unorm(a & 0xFFu, 8u), to_unorm((a >> 8) & 0xFFu, 8u), to_unorm((a >> 16) & 0xFFu, 8u));
+    case 31: return float3(to_snorm(a & 0xFFu, 8u), to_snorm((a >> 8) & 0xFFu, 8u), to_snorm((a >> 16) & 0xFFu, 8u));
+    case 49: return float3(to_unorm(a & 0xFFu, 8u), to_unorm((a >> 8) & 0xFFu, 8u), 0.0);
+    case 51: return float3(to_snorm(a & 0xFFu, 8u), to_snorm((a >> 8) & 0xFFu, 8u), 0.0);
+    default: return float3(0.0, 0.0, 0.0);
+  }
+}
+uint index_of(uint n) {
+  uint size = flags & 7u;
+  if (size == 0u) return n;
+  uint w = load_at(src, src_at + size * n);
+  return size == 2u ? (w & 0xFFFFu) : w;
+}
+[numthreads(64, 1, 1)]
+void triangles(uint3 id : SV_DispatchThreadID) {
+  uint p = id.x;
+  if (p == 0u) arena.Store(entries, dest_at);
+  if (p >= count) return;
+  [unroll] for (uint k = 0u; k < 3u; ++k) {
+    float4 v = float4(vertex_at(index_of(3u * p + k)), 1.0);
+    arena.Store3(dest_at + 36u * p + 12u * k, asuint(float3(dot(m0, v), dot(m1, v), dot(m2, v))));
+  }
 }
 )";
 
@@ -555,7 +798,16 @@ struct Passes {
   ID3D12PipelineState* indices = nullptr;
   ID3D12PipelineState* positions = nullptr;
   ID3D12PipelineState* instances = nullptr;
+  ID3D12PipelineState* triangles = nullptr;
 };
+
+// The passes' root constants (cbuffer C).
+struct PassConstants {
+  uint32_t count = 0, stride = 0, entries = 0, flags = 0;
+  uint32_t format = 0, src_at = 0, table_at = 0, dest_at = kNoPositions;
+  std::array<float, 12> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+};
+static_assert(sizeof(PassConstants) == 80);
 
 Passes passes() {
   static present::OncePerDevice<Passes> once;
@@ -563,9 +815,9 @@ Passes passes() {
     Passes p;
     present::HostGpu* gpu = present::host_gpu();
     if (!gpu) return p;
-    D3D12_ROOT_PARAMETER1 params[5]{};
+    D3D12_ROOT_PARAMETER1 params[6]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = {0, 0, 4};
+    params[0].Constants = {0, 0, sizeof(PassConstants) / 4};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;  // t0: the title's bytes
     params[1].Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
     params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;  // t1: the table
@@ -574,9 +826,11 @@ Passes passes() {
     params[3].Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
     params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;  // u1: the counts
     params[4].Descriptor = {1, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;  // u2: the hit-triangle positions
+    params[5].Descriptor = {2, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rd{};
     rd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rd.Desc_1_1 = {5, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    rd.Desc_1_1 = {6, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> blob, errors;
     if (FAILED(D3D12SerializeVersionedRootSignature(&rd, &blob, &errors)) ||
         FAILED(gpu->device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&p.root)))) {
@@ -598,7 +852,8 @@ Passes passes() {
     p.indices = make("indices");
     p.positions = make("positions");
     p.instances = make("instances");
-    if (!p.indices || !p.positions || !p.instances) return Passes{};
+    p.triangles = make("triangles");
+    if (!p.indices || !p.positions || !p.instances || !p.triangles) return Passes{};
     return p;
   });
 }
@@ -620,7 +875,15 @@ struct Structure {
   // A rehydrated bottom level's inputs, built again after a reattach.
   Inputs inputs{};
   std::vector<Geometry> geometries;
+  // Its range of the hit-triangle positions (rt_positions_arena): a bottom level's geometry table
+  // and triangles, a top level's instance table. Null: none.
+  std::shared_ptr<Range> positions;
 };
+
+// A range no structure holds any more: back once no list begun until now is left.
+void let_go(std::shared_ptr<Range> r) {
+  if (r) bindings_release_after_lists(std::shared_ptr<void>(std::move(r)));
+}
 
 // The structures whose build ran on the GPU (a list's allocator let go of its ticket): ready.
 struct Ticket {
@@ -691,6 +954,7 @@ void end_structure(State& s, std::map<uint64_t, Structure>::iterator it) {
   const uint64_t at = it->first;
   const bool top = it->second.top;
   leave(s, at, top, std::move(it->second.lease));
+  let_go(std::move(it->second.positions));
   s.structures.erase(it);
   if (top) remake_views(s, at);
 }
@@ -753,6 +1017,7 @@ void forget_ray_tracing() {
   for (auto& [at, st] : s.structures) {
     if (st.top || st.geometries.empty()) continue;
     st.lease.reset();
+    st.positions.reset();
     s.rebuild.emplace_back(at, std::move(st));
   }
   s.structures.clear();
@@ -869,6 +1134,7 @@ struct Decode {
   D3D12_GPU_VIRTUAL_ADDRESS src = 0;
   uint64_t out = 0;  // in the call's inputs buffer
   uint32_t count = 0, stride = 0, flags = 0;
+  uint32_t positions = kNoPositions;  // instances: the top level's instance table in the arena
 };
 
 struct Job {
@@ -888,6 +1154,7 @@ struct Job {
   uint64_t title_size = 1;  // its title range from `dest` (Structure::title_size)
   bool sized = false;  // its compacted size is written to its lease's slot
   uint64_t scratch = 0;  // in the call's scratch buffer
+  std::shared_ptr<Range> positions;  // its range of the hit-triangle positions (Structure::positions)
 };
 
 // A bottom level's geometries from title memory (an array, or an array of pointers to them).
@@ -985,6 +1252,20 @@ uint64_t packed_bytes(uint64_t ib) {
   return 12 + 16 * uint64_t{blocks} + 4 * uint64_t{head[1]} + 2 * (furthest + 128) + 4;
 }
 
+// A geometry's primitives: its triangles, by index or by vertex.
+uint32_t primitives(const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t) {
+  return (t.IndexFormat == DXGI_FORMAT_UNKNOWN ? t.VertexCount : t.IndexCount) / 3;
+}
+
+// A bottom level's bytes of hit-triangle positions: its geometry table (on 16 bytes), then 36
+// bytes a primitive.
+uint64_t geometry_table_bytes(const Job& j) { return align_up(4 * uint64_t{j.host.size()}, 16); }
+uint64_t positions_bytes(const Job& j) {
+  uint64_t bytes = geometry_table_bytes(j);
+  for (const D3D12_RAYTRACING_GEOMETRY_DESC& g : j.host) bytes += 36 * uint64_t{primitives(g.Triangles)};
+  return bytes;
+}
+
 // A call's buffers, as offsets until they are taken.
 struct Call {
   uint64_t inputs = 0, scratch = 0, uploads = 0;  // bytes of each buffer
@@ -992,6 +1273,13 @@ struct Call {
   std::vector<std::pair<uint64_t*, uint64_t>> in_inputs, in_uploads;  // fields to set to a buffer's address + offset
   std::vector<std::pair<uint64_t, std::array<float, 12>>> transforms;  // (offset in uploads, matrix)
   bool instances = false;
+  // The triangles pass's dispatches: a bottom level geometry's positions (its buffers' addresses
+  // are the job's host description's once the call's buffers are taken).
+  struct Triangles {
+    size_t job = 0, geometry = 0;
+    PassConstants k;
+  };
+  std::vector<Triangles> triangles;
 };
 
 uint64_t take(uint64_t& bytes, uint64_t n) {
@@ -1002,7 +1290,7 @@ uint64_t take(uint64_t& bytes, uint64_t n) {
 
 // Lays out job `j`'s inputs in the call: decodes, transforms, instances, scratch, post-build
 // destinations. False, counted, where title memory is not shown or not readable.
-bool lay_out(Job& j, Call& c, D3D12_GPU_VIRTUAL_ADDRESS sizes) {
+bool lay_out(Job& j, size_t index, Call& c, D3D12_GPU_VIRTUAL_ADDRESS sizes) {
   D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in = j.desc.Inputs;
   const auto shown = [](uint64_t address, uint64_t bytes, uint32_t align) -> D3D12_GPU_VIRTUAL_ADDRESS {
     if (address % align) {
@@ -1019,15 +1307,17 @@ bool lay_out(Job& j, Call& c, D3D12_GPU_VIRTUAL_ADDRESS sizes) {
       const D3D12_GPU_VIRTUAL_ADDRESS src = shown(j.inputs.descs, bytes, D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT);
       if (!src) return false;
       const uint64_t out = take(c.inputs, bytes);
-      c.decodes.push_back({&Passes::instances, src, out, in.NumDescs, 0, 0});
+      c.decodes.push_back({&Passes::instances, src, out, in.NumDescs, 0, 0, j.positions ? static_cast<uint32_t>(j.positions->offset) : kNoPositions});
       c.in_inputs.emplace_back(&in.InstanceDescs, out);
       c.instances = true;
       g_counts.instances.fetch_add(in.NumDescs, std::memory_order_relaxed);
     }
   } else {
+    uint64_t positions_at = j.positions ? j.positions->offset + geometry_table_bytes(j) : 0;
     for (size_t k = 0; k < j.host.size(); ++k) {
       const Geometry& t = j.geometries[k];
       D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& tri = j.host[k].Triangles;
+      Call::Triangles positions{index, k};
       if (t.transform) {
         std::array<float, 12> m{};
         if (!read_gpu(t.transform, m.data(), sizeof m)) {
@@ -1037,6 +1327,17 @@ bool lay_out(Job& j, Call& c, D3D12_GPU_VIRTUAL_ADDRESS sizes) {
         const uint64_t at = take(c.uploads, sizeof m);
         c.transforms.emplace_back(at, m);
         c.in_uploads.emplace_back(&tri.Transform3x4, at);
+        positions.k.transform = m;
+      }
+      if (j.positions) {
+        positions.k.count = primitives(tri);
+        positions.k.stride = static_cast<uint32_t>(tri.VertexBuffer.StrideInBytes);
+        positions.k.entries = static_cast<uint32_t>(j.positions->offset + 4 * k);
+        positions.k.flags = tri.IndexFormat == DXGI_FORMAT_R16_UINT ? 2 : tri.IndexFormat == DXGI_FORMAT_R32_UINT ? 4 : 0;
+        positions.k.format = tri.VertexFormat;
+        positions.k.dest_at = static_cast<uint32_t>(positions_at);
+        positions_at += 36 * uint64_t{positions.k.count};
+        c.triangles.push_back(positions);
       }
       if (t.index_format == kPackedIndices) {
         const uint32_t triangles = t.index_count / 3;
@@ -1191,6 +1492,14 @@ void record(void* list, std::vector<Job>& jobs) {
       continue;
     }
     j.desc.DestAccelerationStructureData = j.lease->va;
+    // Its hit-triangle positions (a top level's instance table): in the range its place held, else
+    // a new one; none without room (its instances' entries, or its triangles, read 0xFFFFFFFF).
+    {
+      const auto held = s.structures.find(j.dest);
+      static const std::shared_ptr<Range> no_range;
+      j.positions = range_for(d, held != s.structures.end() && held->second.top == j.top ? held->second.positions : no_range,
+                              j.top ? 4 * uint64_t{in.NumDescs} : positions_bytes(j));
+    }
     if (in.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION) j.sized = lease_size_slot(d, *j.lease, sizes_gpu, sizes_readback);
   }
 
@@ -1198,31 +1507,43 @@ void record(void* list, std::vector<Job>& jobs) {
   // builds among them, and the empty bottom level after them.
   std::shared_ptr<Pooled> table;
   uint32_t entries = 0;
+  std::shared_ptr<void> pins;
   if (any_top) {
-    std::map<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS> bottoms;
+    const auto positions = [](const std::shared_ptr<Range>& r) -> uint64_t { return r ? r->offset : kNoPositions; };
+    std::map<uint64_t, std::array<uint64_t, 2>> bottoms;  // title address -> host address, positions
+    auto held = std::make_shared<std::vector<std::shared_ptr<void>>>();  // their places: the top levels' pins
     for (const auto& [at, st] : s.structures) {
-      if (!st.top && st.lease) bottoms[at] = st.lease->va;
+      if (st.top || !st.lease) continue;
+      bottoms[at] = {st.lease->va, positions(st.positions)};
+      held->push_back(st.lease);
+      if (st.positions) held->push_back(st.positions);
     }
     for (const Job& j : jobs) {
-      if (!j.refused && !j.top) bottoms[j.dest] = j.lease->va;
+      if (j.refused || j.top) continue;
+      bottoms[j.dest] = {j.lease->va, positions(j.positions)};
+      held->push_back(j.lease);
+      if (j.positions) held->push_back(j.positions);
     }
-    std::vector<std::array<uint64_t, 2>> rows;
+    pins = std::move(held);
+    std::vector<std::array<uint64_t, 3>> rows;  // 24 bytes: the instances pass's table
     rows.reserve(bottoms.size() + 1);
-    for (const auto& [at, va] : bottoms) rows.push_back({at, va});
-    rows.push_back({0, s.empty_bottom->va});
-    table = take_buffer(d, rows.size() * 16, true);
+    for (const auto& [at, b] : bottoms) rows.push_back({at, b[0], b[1]});
+    rows.push_back({0, s.empty_bottom->va, kNoPositions});
+    static_assert(sizeof(rows[0]) == 24);
+    table = take_buffer(d, rows.size() * 24, true);
     if (!table) {
       refuse(kNoMemory, jobs.size());
       return;
     }
-    std::memcpy(table->mapped, rows.data(), rows.size() * 16);
+    std::memcpy(table->mapped, rows.data(), rows.size() * 24);
     entries = static_cast<uint32_t>(rows.size() - 1);
   }
 
   // The call's buffers: decoded inputs and instances, scratch, uploads.
   Call c;
-  for (Job& j : jobs) {
-    if (!j.refused && !lay_out(j, c, sizes_gpu ? sizes_gpu->GetGPUVirtualAddress() : 0)) j.refused = true;
+  for (size_t k = 0; k < jobs.size(); ++k) {
+    Job& j = jobs[k];
+    if (!j.refused && !lay_out(j, k, c, sizes_gpu ? sizes_gpu->GetGPUVirtualAddress() : 0)) j.refused = true;
   }
   const size_t count = static_cast<size_t>(std::count_if(jobs.begin(), jobs.end(), [](const Job& j) { return !j.refused; }));
   if (!count) return;
@@ -1246,6 +1567,7 @@ void record(void* list, std::vector<Job>& jobs) {
   }
   const ComPtr<ID3D12Resource> stats = s.stats, stats_readback = s.stats_readback;
   const std::shared_ptr<Lease> empty_bottom = s.empty_bottom;
+  const D3D12_GPU_VIRTUAL_ADDRESS arena_va = c.triangles.empty() && !c.instances ? 0 : rt_positions_arena();
   g.unlock();
 
   const bool recorded = record_host_step(
@@ -1253,21 +1575,44 @@ void record(void* list, std::vector<Job>& jobs) {
         ComPtr<ID3D12GraphicsCommandList4> l4;
         if (FAILED(l->QueryInterface(IID_PPV_ARGS(&l4)))) return;
         barrier_uav(l);  // what wrote the inputs, and earlier builds, before these
+        if (!c.decodes.empty() || !c.triangles.empty()) l->SetComputeRootSignature(p.root);
         if (!c.decodes.empty()) {
-          l->SetComputeRootSignature(p.root);
           for (const Decode& dc : c.decodes) {
             const uint32_t threads = dc.pass == &Passes::indices ? (dc.count + 1) / 2 : dc.count;
             if (!threads) continue;
             l->SetPipelineState(p.*dc.pass);
-            const uint32_t k[4] = {dc.count, dc.stride, entries, dc.flags};
-            l->SetComputeRoot32BitConstants(0, 4, k, 0);
+            PassConstants k;
+            k.count = dc.count, k.stride = dc.stride, k.entries = entries, k.flags = dc.flags, k.dest_at = arena_va ? dc.positions : kNoPositions;
+            l->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
             l->SetComputeRootShaderResourceView(1, dc.src);
             l->SetComputeRootShaderResourceView(2, table ? table->va() : dc.src);
             l->SetComputeRootUnorderedAccessView(3, dc.out);
             l->SetComputeRootUnorderedAccessView(4, stats->GetGPUVirtualAddress());
+            l->SetComputeRootUnorderedAccessView(5, arena_va ? arena_va : dc.out);
             l->Dispatch((threads + 63) / 64, 1, 1);
           }
           transition(l, inputs->buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        // Each bottom level geometry's hit-triangle positions, from its buffers as the build reads
+        // them (the decoded ones written above), into its range of the arena.
+        if (arena_va && !c.triangles.empty()) {
+          l->SetPipelineState(p.triangles);
+          for (const Call::Triangles& t : c.triangles) {
+            if (jobs[t.job].refused) continue;
+            const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& tri = jobs[t.job].host[t.geometry].Triangles;
+            PassConstants k = t.k;
+            // Root views on 4 bytes, the rest of an address as an offset in the pass.
+            const D3D12_GPU_VIRTUAL_ADDRESS indices = tri.IndexBuffer ? tri.IndexBuffer : tri.VertexBuffer.StartAddress;
+            k.src_at = static_cast<uint32_t>(indices & 3);
+            k.table_at = static_cast<uint32_t>(tri.VertexBuffer.StartAddress & 3);
+            l->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
+            l->SetComputeRootShaderResourceView(1, indices & ~D3D12_GPU_VIRTUAL_ADDRESS{3});
+            l->SetComputeRootShaderResourceView(2, tri.VertexBuffer.StartAddress & ~D3D12_GPU_VIRTUAL_ADDRESS{3});
+            l->SetComputeRootUnorderedAccessView(3, arena_va);
+            l->SetComputeRootUnorderedAccessView(4, stats->GetGPUVirtualAddress());
+            l->SetComputeRootUnorderedAccessView(5, arena_va);
+            l->Dispatch(std::max<uint32_t>((k.count + 63) / 64, 1), 1, 1);  // (thread 0 writes the geometry's table entry)
+          }
         }
         // Bottom levels, then top levels (which read them).
         bool sized = false;
@@ -1326,6 +1671,16 @@ void record(void* list, std::vector<Job>& jobs) {
       leave(s, j.dest, st.top, std::move(st.lease));
       st.lease = j.lease;
       st.ready = false;
+    }
+    if (st.positions != j.positions) {
+      let_go(std::move(st.positions));
+      st.positions = j.positions;
+    }
+    if (j.top && pins && j.lease->pins != pins) {
+      // The places its new build names; those its last build named go once no list begun until
+      // now (one that may read that build) is left.
+      if (j.lease->pins) bindings_release_after_lists(std::move(j.lease->pins));
+      j.lease->pins = pins;
     }
     st.top = j.top;
     st.flags = j.desc.Inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
@@ -1491,6 +1846,12 @@ void rt_copy(void* list, uint64_t dest, uint64_t source, uint32_t mode) {
   if (st.lease != lease) leave(s, dest, st.top, std::move(st.lease));
   copied.lease = lease;
   copied.ready = false;
+  if (st.positions != copied.positions) let_go(std::move(st.positions));  // (a copy shares its source's)
+  if (copied.positions) copied.positions->shared = true;
+  if (copied.top && lease->pins != from->pins) {  // a top level's copy names what its source names
+    if (lease->pins) bindings_release_after_lists(std::move(lease->pins));
+    lease->pins = from->pins;
+  }
   st = std::move(copied);  // (a rehydrated bottom level's copy keeps its inputs: built again after a reattach)
   (compact ? g_counts.compacted : g_counts.cloned).fetch_add(1, std::memory_order_relaxed);
 }
@@ -1540,6 +1901,36 @@ bool rt_structure_view(const void* heap, uint32_t slot, uint64_t title, D3D12_CP
   v.RaytracingAccelerationStructure.Location = va;
   d->CreateShaderResourceView(nullptr, &v, at);
   return true;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS rt_positions_arena() {
+  ID3D12Device5* d = dxr_device();
+  if (!d) return 0;
+  Arena& a = arena();
+  std::lock_guard g(a.lock);
+  return ensure_arena(a, d) ? a.buffer->GetGPUVirtualAddress() : 0;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS rt_positions_table(uint64_t title) {
+  ID3D12Device5* d = dxr_device();
+  if (!d) return 0;
+  uint64_t offset = kNoPositions;
+  {
+    State& s = state();
+    std::lock_guard g(s.lock);
+    begin(s);
+    // As rt_structure_view chooses: a top level built there whose build has run, else the empty one.
+    const auto it = s.structures.find(title);
+    if (it != s.structures.end() && it->second.top && it->second.ready && it->second.lease && it->second.positions) offset = it->second.positions->offset;
+  }
+  static const bool empty_only = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("AMERICAS_RT_VIEWS", v, sizeof v) && std::strcmp(v, "empty") == 0;
+  }();
+  Arena& a = arena();
+  std::lock_guard g(a.lock);
+  if (!ensure_arena(a, d)) return 0;
+  return offset == kNoPositions || empty_only ? a.none->GetGPUVirtualAddress() : a.buffer->GetGPUVirtualAddress() + offset;
 }
 
 std::vector<std::pair<const void*, uint32_t>> rt_take_remade() {
@@ -1593,6 +1984,12 @@ std::string rt_counts() {
     std::lock_guard g(sl.lock);
     slab_count = sl.slabs.size(), slab_used = sl.used, own = sl.own, own_count = sl.own_count;
   }
+  uint64_t positions_used = 0, positions_ranges = 0, positions_mapped = 0;
+  {
+    Arena& a = arena();
+    std::lock_guard g(a.lock);
+    positions_used = a.used, positions_ranges = a.ranges, positions_mapped = a.mapped;
+  }
   std::string refused;
   for (int k = 0; k < kRefusals; ++k) {
     if (const uint64_t v = g_counts.refused[k].load(std::memory_order_relaxed)) refused += std::string(refused.empty() ? "" : ", ") + kRefusalNames[k] + " " + std::to_string(v);
@@ -1607,7 +2004,8 @@ std::string rt_counts() {
          "); ended: placed over " + n(g_counts.ended_over) + ", unmapped " + n(g_counts.ended_unmapped) + "; instances " + n(g_counts.instances) +
          ", naming no host structure " + std::to_string(missing) + ", naming none " + std::to_string(unnamed) + "; post-build sizes not shown " +
          n(g_counts.posts_unreached) + "; views: of host structures " + n(g_counts.views_host) + ", empty " + n(g_counts.views_empty) +
-         ", made again " + n(g_counts.remade) + "; CPU time in the calls: prebuild " + ms(0) + ", build " + ms(1) + ", rehydrate " + ms(2) +
+         ", made again " + n(g_counts.remade) + "; hit-triangle positions " + format_bytes(positions_used) + " in " + std::to_string(positions_ranges) +
+         " ranges (" + format_bytes(positions_mapped) + " mapped); CPU time in the calls: prebuild " + ms(0) + ", build " + ms(1) + ", rehydrate " + ms(2) +
          ", copy " + ms(3);
 }
 

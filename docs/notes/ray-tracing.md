@@ -218,3 +218,68 @@ programs are not lifted. The console form is unchanged.
   changes. Records of structures in plain SRV ranges are no longer made as structures.
 - **Still open.** Whether host top levels are built at 0x58f412800 / 0x58f412a00 (the log's "a
   view of X shows the empty top level" lines tell).
+
+## Hit-triangle positions (design, 2026-12-10 evening)
+
+aa1380d5 (CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar) reads the committed
+triangle's three object-space positions. The console walk reads them from its own leaf nodes;
+DXR 1.1 has no getter. The lift worker lifts the read to buffers of ours.
+
+- **Why not one buffer per top level** (the layout agreed at 16:20). Each top-level build would
+  have to copy the positions of every bottom level it names (hundreds, every frame). Positions
+  belong to bottom levels, which are built once and refitted in place.
+- **The layout.**
+  - t0 space 2: one ByteAddressBuffer for the run, the positions arena. Each bottom level
+    holds a range of it: its geometry table (a uint per geometry, the absolute byte offset of
+    that geometry's positions), then per geometry, per primitive, three float3 (36 bytes). The
+    vertices are the build input's v0, v1, v2 in index order, after the geometry's Transform3x4
+    (the space the bottom level is built in).
+  - t1 space 2, t2 space 2: one per structure register of the program, in register order (t355,
+    t356). A uint at InstanceIndex * 4 is the absolute offset of that instance's bottom level's
+    geometry table in t0; 0xFFFFFFFF means none (no positions: reads 0).
+  - The lifted read: `t0.Load3(t0.Load(tN.Load(InstanceIndex*4) + GeometryIndex*4) +
+    PrimitiveIndex*36 + 12*v)`.
+- **Writing it.**
+  - Bottom level (build, rehydrate, update): a pass after the decode passes de-indexes each
+    geometry (its decoded or title vertex and index buffers, the transform applied) into the
+    bottom level's range. An update writes the range again (refitted peds and vehicles move
+    their vertices).
+  - Top level: the instances pass, which already finds each instance's bottom level in the
+    sorted table, also writes the bottom level's geometry-table offset into the top level's
+    instance table (a buffer per top-level place, beside its lease).
+- **The arena.** Ranges on 256 bytes, let go with their bottom level (after the lists that may
+  read them). It grows by a new buffer with the old ranges copied; uint offsets bound it at
+  4 GiB, D3D12's limit for a raw view's addressing, not ours.
+- **Binding.** The program's PSV0 lists t0-t2 space 2 (kind 11, raw). mark_structures appends
+  root SRVs for them to the merged root signature. bind_lifted sets t0 to the arena and each tN
+  to the instance table of the top level that its structure register's slot shows (the slot's
+  words, read as make_slot reads them), or to a one-entry table of 0xFFFFFFFF.
+- **Measures.** The arena's bytes and ranges, the passes' GPU time, and aa1380d5 running (the
+  dispatches skipped for want of a root signature go to zero).
+
+### Built (2026-12-10 evening, run 128 first)
+
+- **The arena** (`ray_tracing.cpp`, Arena): one reserved buffer of 4 GiB (uint offsets), tiles
+  from 64 MiB video-memory heaps mapped on the host queue (every console queue submits there) as
+  ranges reach them, before the list that writes them is submitted. Mapped tiles stay mapped; a
+  range let go (after the lists begun until then: `let_go`) is taken again. The last tile is never
+  given out: the lifted read's none (offset 0xFFFFFFF0) lies in it and reads 0.
+- **Ranges**: a structure holds one (Structure::positions). A rebuild or update at its place keeps
+  it while it is big enough and no copy shares it (`range_for`); a clone or compaction shares its
+  source's.
+- **The triangles pass** (kPassesHlsl `triangles`): one dispatch per geometry after the decode
+  passes, from the buffers the build reads (decoded packed indices and quantised positions
+  included), every vertex format D3D12's builds take, the transform from root constants. Thread 0
+  writes the geometry's entry of the geometry table.
+- **Instance tables**: the instances pass looks up a 24-byte table (title address, host address,
+  geometry-table offset) and writes each instance's offset into the top level's range;
+  0xFFFFFFFF for an instance naming no host bottom level or one without positions.
+- **Binding**: mark_structures turns PSV0 raw SRVs in space 2 that the program's .rs does not hold
+  into `RootSignatureDesc::positions`. merge_lifted appends them after every slot. bind_lifted
+  sets t0 to the arena and tN to `rt_positions_table` of the structure that the program's
+  structure slot names (`native_structure_at`: the title descriptor read as make_slot reads it).
+  The empty top level's table is a 64 KiB upload buffer of 0xFF.
+- **States**: the arena stays in COMMON. Writes are root UAVs in host steps, followed by the
+  steps' null UAV barriers, as the title's own memory is used.
+- **Measures**: the frame summary's ray-tracing line gives the arena's bytes, ranges and mapped
+  bytes.

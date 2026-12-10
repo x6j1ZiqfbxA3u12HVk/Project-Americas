@@ -99,6 +99,10 @@ void native_shadows_stale(const ID3D12GraphicsCommandList* list);
 // would read.
 void native_make_written();
 
+// The ray-tracing structure the title's descriptor `offset` of the table at `table` (a table's
+// handle: title heap memory) names, as a structure slot made from it shows it (rt_structure_view's
+// address); 0: none.
+uint64_t native_structure_at(uint64_t table, uint32_t offset);
 // Diagnosis (AMERICAS_DESCRIBE_DRAWS, list.cpp): what a draw's or dispatch's tables hold, slot by
 // slot, into <logs>\describe\<tag>\tables.txt, with the title bytes of each buffer they view, the
 // host memory each is read from, and (`heaps`) every title heap's bytes and how each host slot was

@@ -1124,6 +1124,35 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
         break;
     }
   }
+  // Hit-triangle positions (mark_structures): root SRVs of ours after the title's slots. An
+  // instance table is the one of the top level the program's structure slot shows: the structure
+  // the title's descriptor in that slot names (native_structure_at), as its slot was made.
+  for (size_t k = title_rs.parameters.size(); k < rs.parameters.size(); ++k) {
+    const RootParameter& p = rs.parameters[k];
+    if (!p.positions) continue;
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    if (p.positions == kPositionsArena) {
+      va = rt_positions_arena();
+    } else {
+      uint64_t title = 0;
+      for (size_t q = 0; q < title_rs.parameters.size() && q < HostList::kParams && !title; ++q) {
+        if (rs.parameters[q].type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+        for (const RootRange& r : rs.parameters[q].ranges) {
+          if (r.structure && r.space == p.structure_space && r.base_register == p.structure_register) {
+            title = native_structure_at(args[q], r.table_offset);
+            break;
+          }
+        }
+      }
+      va = rt_positions_table(title);  // (no structure named: the empty top level's table)
+    }
+    if (!va) {
+      note_skip(compute ? "lifted dispatch: no hit-triangle positions on the host" : "lifted draw: no hit-triangle positions on the host");
+      return false;
+    }
+    if (compute) list->SetComputeRootShaderResourceView(static_cast<UINT>(k), va);
+    else list->SetGraphicsRootShaderResourceView(static_cast<UINT>(k), va);
+  }
   h.dred_roots = std::move(roots);
   cpu_timing_stop(kTimeBindRest, timed);
   return true;

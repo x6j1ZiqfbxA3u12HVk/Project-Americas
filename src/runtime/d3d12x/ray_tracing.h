@@ -41,6 +41,18 @@ bool rt_structure_view(const void* heap, uint32_t slot, uint64_t title, D3D12_CP
 // The caller checks that each still holds a view of a structure.
 std::vector<std::pair<const void*, uint32_t>> rt_take_remade();
 
+// Hit-triangle positions (docs/notes/ray-tracing.md, "Hit-triangle positions"): a lifted trace
+// program reads the committed triangle's three positions from buffers of ours, as the console's
+// walk reads them from its leaves. The arena (t0 space 2): each bottom level's range holds its
+// geometry table (a uint per geometry: the byte offset in the arena of its positions), then per
+// geometry and primitive v0 v1 v2 as float3, after the geometry's transform. A top level's instance
+// table (t1.. space 2): a uint per instance, the offset of its bottom level's geometry table, or
+// 0xFFFFFFFF. 0 when there is no arena (no host ray tracing, or the device refused its buffer).
+D3D12_GPU_VIRTUAL_ADDRESS rt_positions_arena();
+// The instance table of the top level a view of `title` shows now (rt_structure_view's choice);
+// for the empty top level, a table of 0xFFFFFFFF. 0 without host ray tracing.
+D3D12_GPU_VIRTUAL_ADDRESS rt_positions_table(uint64_t title);
+
 // The title unmapped GPU memory [address, address + bytes): host structures named in it end at
 // the next call above. Any thread, under any lock (it takes only its own).
 void rt_title_memory_gone(uint64_t address, uint64_t bytes);
