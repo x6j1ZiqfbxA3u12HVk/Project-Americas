@@ -369,6 +369,7 @@ WalkTrace WalkRun::run(const WalkWorld& world) const {
         if (name == "am.rt.desc") {
           const uint64_t k = arg(2);
           vals[r] = k < 8 ? world.descriptor[k] : 0;
+          out.descs.insert(r);
         } else if (name == "am.rt.load") {
           const uint32_t at = static_cast<uint32_t>(arg(1) + arg(3) + arg(4));
           const auto it = world.memory.find(at);

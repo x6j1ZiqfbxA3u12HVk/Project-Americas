@@ -78,6 +78,8 @@ struct WalkFit {
     bool commits = true;
   };
   std::vector<DecisionEdge> decision_edges;
+  // The structure descriptors the walk's runs read (its root and base come from them).
+  std::set<Value> descs;
   struct Input {
     Src s = Src::Unknown;
     uint64_t c = 0;

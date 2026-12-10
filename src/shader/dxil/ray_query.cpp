@@ -882,6 +882,28 @@ bool Module::ray_queries(std::string& error) {
         handles.insert(resolve(in.ops[3]));
       }
     }
+    // Else the ones its node tests' operands come from (below) that its runs read too: the
+    // operands' dataflow also reaches registers the walk only carries (its short stack's slots
+    // hold another site's structure on entry), and the runs also read views the walk reads
+    // besides its structure (its instances'); the walk reads its structure in both.
+    std::set<Value> run_handles;
+    const bool own = !handles.empty();
+    if (!own) {
+      for (const Value dv : f.descs) {
+        const int64_t d = def(dv);
+        if (d < 0) continue;
+        const Inst& in = insts_[static_cast<size_t>(d)];
+        if (in.ops.size() != 4) return failed("a structure descriptor without its handle");
+        run_handles.insert(resolve(in.ops[3]));
+        if (report) {
+          uint64_t di = 99, dk = 99;
+          constant_int(resolve(in.ops[1]), di);
+          constant_int(resolve(in.ops[2]), dk);
+          std::fprintf(stderr, "RT run structure %%%u (desc %%%u: index %llu word %llu, block %u)\n", resolve(in.ops[3]), dv, static_cast<unsigned long long>(di),
+                       static_cast<unsigned long long>(dk), where[static_cast<size_t>(d)]);
+        }
+      }
+    }
     if (handles.empty()) {
       std::set<Value> seen;
       std::vector<Value> work;
@@ -939,6 +961,13 @@ bool Module::ray_queries(std::string& error) {
           for (size_t k = 0; k < x.ops.size(); k += 2) push(x.ops[k], v);
         }
       }
+    }
+    if (!own && handles.size() > 1) {
+      std::set<Value> both;
+      for (const Value h : handles) {
+        if (run_handles.count(h)) both.insert(h);
+      }
+      handles = both;
     }
     if (handles.size() != 1) return failed("a walk over " + std::to_string(handles.size()) + " structures");
     // What TraceRayInline takes must be made before every walk.

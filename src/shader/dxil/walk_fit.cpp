@@ -1243,6 +1243,19 @@ WalkFit fit_walk(const Module& m, const std::set<Block>& walk, Block entry, Bloc
     else std::fprintf(stderr, "%g", bitsf(fit.tmin));
     std::fprintf(stderr, ", body %d accepts front %d back %d state %d\n", fit.body, fit.accepts_front, fit.accepts_back, fit.body_state);
   }
+  // (Not the body's: it reads the candidate's nodes by descriptors of its own.)
+  std::set<Value> in_body;
+  for (Block b : fit.body_blocks) {
+    for (uint32_t ii : m.block_info(b).insts) {
+      if (m.inst(ii).result != kNone) in_body.insert(m.inst(ii).result);
+    }
+  }
+  for (const Scene& s : battery) {
+    const WalkTrace t = runner.run(lay_out(base, s));
+    for (const Value d : t.descs) {
+      if (!in_body.count(d)) fit.descs.insert(d);
+    }
+  }
   fit.ok = true;
   return fit;
 }
