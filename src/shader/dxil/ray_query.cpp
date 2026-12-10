@@ -1322,7 +1322,12 @@ bool Module::ray_queries(std::string& error) {
       return failed("a walk entered by a switch");
     }
 
-    const Block r = block(), loop = block(), x = block();
+    // `done`: the Proceed loop's exit, where CommittedStatus is read; then the committed
+    // getters (any_hit, tri_hit), made only where D3D defines them (Raytracing.html, RayQuery intrinsics: with nothing
+    // committed only the ray's own values; the triangle's front face and barycentrics only for a
+    // triangle hit; other calls are undefined, and an instance read through no instance hangs
+    // the GPU); `x` merges them with 0.
+    const Block r = block(), loop = block(), done = block(), any_hit = block(), tri_hit = block(), x = block();
     std::map<Value, Value> state_values;  // the walk's phis of the body's state -> the loop's
     retarget(p.pred, p.entry, r);
     at(r);
@@ -1345,7 +1350,8 @@ bool Module::ray_queries(std::string& error) {
     if (f.body) {
       // The any-hit body: the title's own blocks run for each non-opaque triangle candidate, what
       // they read of the walk now the candidate's getters; their exit commits by the decision.
-      const Block candidate = block(), enter = block(), decide = block(), commit = block();
+      const Block candidate = block(), decide = block(), commit = block();
+      Block enter = block();
       // The body's own state: phis of the Proceed loop (its value on entry, then the body's).
       std::vector<uint32_t> state_phis;
       for (const WalkFit::StateVar& sv : f.body_state_vars) {
@@ -1360,7 +1366,7 @@ bool Module::ray_queries(std::string& error) {
         blocks_[loop].phis.push_back(state_phis.back());
         for (const Value v : sv.phis) state_values[v] = lv;
       }
-      cond_br(more, candidate, x);
+      cond_br(more, candidate, done);
       at(candidate);
       const Value type = dx_call(185, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});  // CandidateType
       cond_br(cmp(Pred::IEq, type, u32(0)), enter, loop);
@@ -1379,9 +1385,23 @@ bool Module::ray_queries(std::string& error) {
         } else if (in.s == Src::State) {
           g = as_type(insts_[state_phis.at(static_cast<size_t>(in.c))].result, t);
         } else if (in.s == Src::CommittedHitKind) {
+          // (The committed front face only where a triangle is committed: D3D defines it there.)
           const Value st = dx_call(184, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});
+          const Block face = block(), join = block();
+          cond_br(cmp(Pred::IEq, st, u32(1)), face, join);
+          at(face);
           const Value ff = dx_call(192, "rayQuery_StateScalar", i1_, i1_, {i32_}, Attr::ReadOnly, {q});
-          g = as_type(select(cmp(Pred::INe, st, u32(0)), select(ff, u32(0xFE), u32(0xFF)), u32(0)), t);
+          const Value kind = select(ff, u32(0xFE), u32(0xFF));
+          br(join);
+          at(join);
+          Inst phi;
+          phi.op = Op::Phi;
+          phi.type = i32_;
+          phi.result = add_value(ValueKind::Inst, i32_, insts_.size());
+          phi.ops = {kind, face, u32(0), enter};
+          g = as_type(phi.result, t);
+          blocks_[join].phis.push_back(add_inst(std::move(phi)));
+          enter = join;
         } else if (const auto it = ops.find(in.s); it != ops.end()) {
           const auto [op, form] = it->second;
           if (form >= 0) g = dx_call(op, "rayQuery_StateVector", f32_, f32_, {i32_, i8_}, Attr::ReadOnly, {q, u8(static_cast<uint8_t>(form))});
@@ -1475,7 +1495,7 @@ bool Module::ray_queries(std::string& error) {
       // only is a body).
       if (!(f.accepts_front && f.accepts_back)) return failed("a walk without a body that commits one facing");
       const Block candidate = block(), commit = block();
-      cond_br(more, candidate, x);
+      cond_br(more, candidate, done);
       at(candidate);
       const Value type = dx_call(185, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});  // CandidateType
       cond_br(cmp(Pred::IEq, type, u32(0)), commit, loop);
@@ -1483,11 +1503,35 @@ bool Module::ray_queries(std::string& error) {
       dx_call(182, "rayQuery_CommitNonOpaqueTriangleHit", kNone, void_, {i32_}, Attr::None, {q});
       br(loop);
     } else {
-      cond_br(more, loop, x);
+      cond_br(more, loop, done);
     }
-    at(x);
+    at(done);
     const Value status = dx_call(184, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});
     const Value hit = cmp(Pred::INe, status, u32(0));
+    cond_br(hit, any_hit, x);
+    at(any_hit);
+    cond_br(cmp(Pred::IEq, status, u32(1)), tri_hit, x);
+    at(tri_hit);
+    br(x);
+    at(x);
+    // A committed getter: made in `any` (or `tri`, triangle only), 0 in `x` where it is not.
+    const auto guarded = [&](bool triangle, auto make) -> Value {
+      const Block home = triangle ? tri_hit : any_hit;
+      const Block here = current();
+      const uint32_t end = open_end(home);
+      at(home);
+      const Value g = make();
+      close_end(home, end);
+      at(here);
+      Inst phi;
+      phi.op = Op::Phi;
+      phi.type = type_of(g);
+      phi.result = add_value(ValueKind::Inst, phi.type, insts_.size());
+      const Value zero_v = number(phi.type, 0);
+      phi.ops = triangle ? std::vector<uint32_t>{zero_v, done, zero_v, any_hit, g, tri_hit} : std::vector<uint32_t>{zero_v, done, g, any_hit, g, tri_hit};
+      blocks_[x].phis.push_back(add_inst(std::move(phi)));
+      return insts_[blocks_[x].phis.back()].result;
+    };
     std::map<uint32_t, Value> getters;
     const auto getter = [&](Src s) -> Value {
       static const std::map<Src, std::pair<uint32_t, int>> ops = {
@@ -1497,11 +1541,13 @@ bool Module::ray_queries(std::string& error) {
       const auto [op, form] = ops.at(s);
       const uint32_t key = op * 4 + (form >= 0 ? static_cast<uint32_t>(form) : 3);
       if (const auto it = getters.find(key); it != getters.end()) return it->second;
-      Value g;
-      if (form >= 0) g = dx_call(op, "rayQuery_StateVector", f32_, f32_, {i32_, i8_}, Attr::ReadOnly, {q, u8(static_cast<uint8_t>(form))});
-      else if (form == -1) g = dx_call(op, "rayQuery_StateScalar", f32_, f32_, {i32_}, Attr::ReadOnly, {q});
-      else if (form == -2) g = dx_call(op, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});
-      else g = dx_call(op, "rayQuery_StateScalar", i1_, i1_, {i32_}, Attr::ReadOnly, {q});
+      // (CommittedRayT is defined with nothing committed too: t max.)
+      if (op == 200) return getters[key] = dx_call(op, "rayQuery_StateScalar", f32_, f32_, {i32_}, Attr::ReadOnly, {q});
+      const Value g = guarded(op == 192 || op == 194, [&] {
+        if (form >= 0) return dx_call(op, "rayQuery_StateVector", f32_, f32_, {i32_, i8_}, Attr::ReadOnly, {q, u8(static_cast<uint8_t>(form))});
+        if (form == -2) return dx_call(op, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});
+        return dx_call(op, "rayQuery_StateScalar", i1_, i1_, {i32_}, Attr::ReadOnly, {q});
+      });
       return getters[key] = g;
     };
     // The node reads after the walk that read this walk's pointers.
@@ -1510,7 +1556,9 @@ bool Module::ray_queries(std::string& error) {
       for (const Value l : fr.leaves) {
         if (pointer_plan[l] != pi || field_getters.count({pi, fr.src, fr.shift})) continue;
         if (fr.src == Src::ObjectToWorld) {
-          const Value g = dx_call(188, "rayQuery_StateMatrix", f32_, f32_, {i32_, i32_, i8_}, Attr::ReadOnly, {q, u32(fr.shift / 4), u8(static_cast<uint8_t>(fr.shift % 4))});
+          const Value g = guarded(false, [&] {
+            return dx_call(188, "rayQuery_StateMatrix", f32_, f32_, {i32_, i32_, i8_}, Attr::ReadOnly, {q, u32(fr.shift / 4), u8(static_cast<uint8_t>(fr.shift % 4))});
+          });
           field_getters[{pi, fr.src, fr.shift}] = as_type(g, i32_);
           continue;
         }
