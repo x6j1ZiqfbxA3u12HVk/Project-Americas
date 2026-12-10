@@ -34,6 +34,20 @@
 
 namespace am::shader {
 
+// The null slots of the host's shader-visible heaps (the runtime's native heaps, native_views.cpp).
+// A lifted program clamps every heap index it does not know as a constant to these (umin): the
+// index comes from data (a material record whose view is 0xFFFFFFFF, "none"; a record of a mesh
+// long gone), and a read past a host heap's end is undefined: on AMD a wild address, a page fault
+// that removes the device (0cef80d5, runs 126, 163, 164: its material table's +56 is 0xFFFFFFFF
+// for 871 of 5,120 records). The runtime makes every host view heap kLiftViewHeapSlots slots and
+// every sampler heap kLiftSamplerHeapSlots (D3D12's limit), each at least the title's count, and
+// keeps the slots past the title's null; the last is the null slot. As
+// ref\lobomfz--victory-xmem's victory-shader emit/shader.rs VIEW_LIMIT does.
+inline constexpr uint32_t kLiftViewHeapSlots = 1u << 21;
+inline constexpr uint32_t kLiftViewNullSlot = kLiftViewHeapSlots - 1;
+inline constexpr uint32_t kLiftSamplerHeapSlots = 2048;
+inline constexpr uint32_t kLiftSamplerNullSlot = kLiftSamplerHeapSlots - 1;
+
 // What the container's PSV0 part (the PC's pipeline state validation data, which the game's
 // containers keep) says of the program: each resource it uses (DXIL's PSV resource type: 1
 // sampler, 2 CBV, 3 / 4 / 5 SRV typed / raw / structured, 6 / 7 / 8 / 9 UAV typed / raw /

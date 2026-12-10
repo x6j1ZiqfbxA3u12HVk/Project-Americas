@@ -1,4 +1,5 @@
 #include "shader/dxil/dxil.h"
+#include "shader/lift.h"
 
 #include <windows.h>
 
@@ -661,6 +662,11 @@ Value Module::heap_raw_buffer(Value index, bool uav, bool non_uniform) {
 
 Value Module::heap_handle(Value index, bool sampler_heap, bool non_uniform, uint32_t props0, uint32_t props1) {
   flags_ |= sampler_heap ? kFlagHeapSamplers : kFlagHeapResources;
+  // An index the program does not know as a constant: at most the heap's null slot (lift.h).
+  if (values_[index].kind != ValueKind::Int) {
+    index = dx_call(40, "binary", i32_, i32_, {i32_, i32_}, Attr::ReadNone,
+                    {index, u32(sampler_heap ? am::shader::kLiftSamplerNullSlot : am::shader::kLiftViewNullSlot)});  // UMin
+  }
   const Value h = dx_call(218, "createHandleFromHeap", kNone, handle_, {i32_, i1_, i1_}, Attr::ReadNone,
                           {index, boolean(sampler_heap), boolean(non_uniform)});
   const Value props = aggregate(res_props_, {u32(props0), u32(props1)});
