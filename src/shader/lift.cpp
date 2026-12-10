@@ -9112,6 +9112,7 @@ struct Lifter {
       // (A block that ends the program, a discard's exit, may sit between the jump and the tail:
       // only branches enter it, so the jump is the unconditional branch before it.)
       bool exit_block = false;
+      bool after_end = false;  // (the tail's first instruction follows s_endpgm: nothing falls into it)
       for (auto k = at; k != starts.begin();) {
         --k;
         size_t j = *k;
@@ -9120,10 +9121,25 @@ struct Lifter {
         if (bn == "s_nop") continue;
         if (!exit_block && bn == "s_endpgm") {
           exit_block = true;
+          after_end = true;
           continue;
         }
         if (exit_block && bn != "s_branch" && !bn.starts_with("s_cbranch") && bn != "s_endpgm" && !bn.starts_with("s_setpc")) continue;
         found = bn == "s_branch";
+        // (Code ending the program before the tail, reached by branches and its own fall-through,
+        // with no jump over it: the loop is entered by a branch from elsewhere, below.)
+        if (!found && after_end) {
+          const auto t = into.upper_bound(h);
+          if (t != into.end() && t->first <= latch) {
+            for (const size_t b : t->second) found = found || b < h || b > latch;
+            if (found) {
+              tails[h] = t->first;
+              loop_headers.erase(h);
+              loop_headers.insert(t->first);
+            }
+          }
+          break;
+        }
         if (found) {
           int64_t h2 = static_cast<int64_t>(*k + before.dwords) + static_cast<int16_t>(before.field(Field::SIMM16));
           found = h2 > static_cast<int64_t>(h) && h2 <= static_cast<int64_t>(latch) &&
