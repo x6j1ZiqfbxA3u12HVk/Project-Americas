@@ -43,32 +43,38 @@ void release(Watches& w, std::map<uint64_t, uint64_t>::iterator it) {
   w.ranges.erase(it);
 }
 
-// The title's first write to a watched range: let through.
+// The title's first write to a watched range: let through. And an access that met a page while
+// watch() had it read-only for a moment: watch() protects the pages asked for first and puts back
+// those that were not read-write, both under the lock, so with the lock had the page is as it was
+// and the access runs again. Run 80 crashed so: an execute violation at game+0x14c640, a page of
+// PAGE_EXECUTE_READ again by the time the crash filter looked (a watch asked over the title's code).
 LONG CALLBACK on_write(EXCEPTION_POINTERS* info) {
   const EXCEPTION_RECORD* e = info->ExceptionRecord;
-  if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2 || e->ExceptionInformation[0] != 1) {
-    return EXCEPTION_CONTINUE_SEARCH;
-  }
+  if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+  const ULONG_PTR kind = e->ExceptionInformation[0];  // 1 write, 8 execute
+  if (kind != 1 && kind != 8) return EXCEPTION_CONTINUE_SEARCH;
   Watches& w = watches();
   std::lock_guard g(w.lock);
-  auto it = range_at(w, e->ExceptionInformation[1]);
-  if (it == w.ranges.end()) {
-    // Two threads that write a watched page at once both fault; the first one's handler lets
-    // the range go (writable again), and the second finds no watch: its write is simply tried
-    // again. Before, it went on to the crash filter: the title's "access violation writing" at
-    // committed read-write pages of the lazy pool's views (run 1203-0815, writing 0x5ce60a7b0;
-    // runs 1202-2210, 2230, 1203-0334 and 0721 at 0x58...-0x59...).
-    MEMORY_BASIC_INFORMATION mbi{};
-    const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if (VirtualQuery(reinterpret_cast<const void*>(e->ExceptionInformation[1]), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
-        (mbi.Protect & writable) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
-      ++g_retried_writes;
+  if (kind == 1) {
+    if (auto it = range_at(w, e->ExceptionInformation[1]); it != w.ranges.end()) {
+      release(w, it);
       return EXCEPTION_CONTINUE_EXECUTION;
     }
-    return EXCEPTION_CONTINUE_SEARCH;
   }
-  release(w, it);
-  return EXCEPTION_CONTINUE_EXECUTION;
+  // Not watched (or no longer): two threads that write a watched page at once both fault; the
+  // first one's handler lets the range go (writable again), and the second finds no watch: its
+  // write is simply tried again. Before, it went on to the crash filter: the title's "access
+  // violation writing" at committed read-write pages of the lazy pool's views (run 1203-0815,
+  // writing 0x5ce60a7b0; runs 1202-2210, 2230, 1203-0334 and 0721 at 0x58...-0x59...).
+  MEMORY_BASIC_INFORMATION mbi{};
+  const DWORD allows = kind == 1 ? PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+                                 : PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+  if (VirtualQuery(reinterpret_cast<const void*>(e->ExceptionInformation[1]), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+      (mbi.Protect & allows) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+    if (kind == 1) ++g_retried_writes;
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
 }
 
 }  // namespace

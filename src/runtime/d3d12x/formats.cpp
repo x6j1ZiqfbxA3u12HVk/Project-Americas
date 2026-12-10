@@ -15,6 +15,20 @@ uint32_t host_format(uint32_t f) {
   }
 }
 
+uint32_t title_texture_format(uint32_t f) {
+  switch (f) {
+    case 118:
+    case 119: return DXGI_FORMAT_R16_UNORM;
+    case 120: return DXGI_FORMAT_R8_UINT;
+    default: return host_format(f);
+  }
+}
+
+int title_texture_plane(uint32_t resource_format, uint32_t view_format) {
+  if (resource_format < 118 || resource_format > 120) return -1;
+  return view_format == 120 || (!view_format && resource_format == 120) ? 1 : 0;
+}
+
 FormatSize format_size(uint32_t f) {
   // The console's own: their size in title memory (depth and stencil are separate planes there).
   switch (f) {

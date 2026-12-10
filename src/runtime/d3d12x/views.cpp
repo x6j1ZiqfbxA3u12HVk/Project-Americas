@@ -24,6 +24,7 @@
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/d3d12x/object.h"
+#include "runtime/descriptor_marks.h"
 #include "runtime/log.h"
 
 namespace am::rt::d3d12x {
@@ -85,20 +86,22 @@ void write_target_record(uint64_t dest, ViewKind kind, uint32_t format, uint64_t
   std::memcpy(reinterpret_cast<void*>(dest + sizeof(Record)), &s, sizeof s);
 }
 
-// A CBV is a buffer descriptor (V#) over its range: translated shaders read it with
-// s_buffer_load as the console GPU does.
+// A CBV is a buffer descriptor (V#) over its range, the slot's other 16 bytes zero: translated
+// shaders read it with s_buffer_load as the console GPU does, and native heaps make a CBV from
+// the V#'s address and size (all a CBV is; no buffer-view entry). The title's inlined
+// CreateConstantBufferView comes here too (device.cpp, byte +0x18): whole, a slot keeps nothing
+// of the view before it.
 void WINAPI create_cbv(Object* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, uint64_t dest) {
+  const DescriptorsWritten written{dest, 32};  // (a shader-visible heap's slots marked: descriptor_marks.h)
   trace(self, 17, "CreateConstantBufferView", reinterpret_cast<uint64_t>(desc), dest, 0);
   if (!dest) return;
   uint32_t v[8] = {};
-  if (desc) {
-    encode_buffer_descriptor(v, desc->BufferLocation, desc->SizeInBytes, 0);
-    native_note_buffer(v, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, desc->BufferLocation, desc->SizeInBytes, 0, 0, false);
-  }
+  if (desc) encode_buffer_descriptor(v, desc->BufferLocation, desc->SizeInBytes, 0);
   std::memcpy(reinterpret_cast<void*>(dest), v, sizeof v);
 }
 
 void WINAPI create_srv(Object* self, Object* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, uint64_t dest) {
+  const DescriptorsWritten written{dest, 32};
   trace(self, 18, "CreateShaderResourceView", reinterpret_cast<uint64_t>(resource), reinterpret_cast<uint64_t>(desc), dest);
   // What translated shaders read: a V# for buffers, a T# for textures (the GPU's own texture for
   // render and depth targets, which the GPU draws into).
@@ -131,6 +134,7 @@ void WINAPI create_srv(Object* self, Object* resource, const D3D12_SHADER_RESOUR
 
 void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                        uint64_t dest) {
+  const DescriptorsWritten written{dest, 32};
   trace(self, 19, "CreateUnorderedAccessView", reinterpret_cast<uint64_t>(resource), reinterpret_cast<uint64_t>(counter), dest);
   // What translated shaders read and write through: a V# for buffers, a T# for textures (the
   // GPU's own texture, which the table gives a writable view).
@@ -270,6 +274,7 @@ void WINAPI create_dsv(Object* self, Object* resource, const D3D12_DEPTH_STENCIL
 }
 
 void WINAPI create_sampler(Object* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
+  const DescriptorsWritten written{dest, 16};
   trace(self, 22, "CreateSampler", reinterpret_cast<uint64_t>(desc), dest, 0);
   write_record(dest, ViewKind::Sampler, desc ? static_cast<uint32_t>(desc->Filter) : 0, desc ? native_note_sampler(*desc) : 0);
 }
@@ -279,6 +284,7 @@ void WINAPI create_sampler(Object* self, const D3D12_SAMPLER_DESC* desc, uint64_
 // build their samplers' words themselves (bindings.cpp); the record keeps the filter, as
 // CreateSampler's does: linear magnification, minification and mips as D3D12 numbers them.
 void WINAPI create_sampler_x(Object* self, const uint32_t* desc, uint64_t dest) {
+  const DescriptorsWritten written{dest, 16};
   trace(self, 61, "CreateSamplerX", reinterpret_cast<uint64_t>(desc), dest, 0);
   uint32_t filter = 0;
   if (desc) filter = (desc[3] == 2 ? 0x1u : 0u) | (desc[1] == 1 ? 0x4u : 0u) | (desc[2] == 1 ? 0x10u : 0u);
@@ -297,6 +303,7 @@ void WINAPI copy_descriptors(Object*, UINT dest_count, const uint64_t* dest_star
     const UINT n = std::min(d_len - d_off, s_len - s_off);
     std::memmove(reinterpret_cast<void*>(dest_starts[di] + uint64_t{d_off} * size),
                  reinterpret_cast<const void*>(src_starts[si] + uint64_t{s_off} * size), uint64_t{n} * size);
+    descriptors_written(dest_starts[di] + uint64_t{d_off} * size, uint64_t{n} * size);
     d_off += n;
     s_off += n;
     if (d_off == d_len) {
@@ -314,6 +321,7 @@ void WINAPI copy_descriptors(Object*, UINT dest_count, const uint64_t* dest_star
 void WINAPI copy_descriptors_simple(Object*, UINT count, uint64_t dest, uint64_t src, UINT type) {
   if (!dest || !src || !count) return;
   std::memmove(reinterpret_cast<void*>(dest), reinterpret_cast<const void*>(src), uint64_t{count} * descriptor_size(type));
+  descriptors_written(dest, uint64_t{count} * descriptor_size(type));
 }
 
 // Slot 25: GetResourceAllocationInfo(visible mask, count, descriptions): struct return.

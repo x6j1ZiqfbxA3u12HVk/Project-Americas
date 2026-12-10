@@ -51,6 +51,7 @@
 #include "runtime/d3d12x/pipeline_cache.h"
 #include "runtime/hle/xmem.h"
 #include "runtime/d3d12x/root_signature.h"
+#include "runtime/d3d12x/swizzle.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/log.h"
 #include "runtime/memory/title_memory.h"
@@ -807,6 +808,11 @@ std::atomic<uint64_t> g_draws_run{0}, g_draws_skipped{0}, g_dispatches_run{0}, g
 
 }  // namespace
 
+// AMERICAS_CPU_TIMING's phases (defined below; parts as cpu_timing_report names them).
+uint64_t cpu_timing_start();
+void cpu_timing_stop(size_t part, uint64_t started);
+enum : size_t { kTimeLookups = 17, kTimeTables = 18, kTimeBindRest = 20, kTimeIndirectSetup = 21, kTimeIndirectCopy = 22 };
+
 // Work not done, by reason (note_skip): logged with each frame summary, so a run says what it
 // skipped and how often (what to fix next).
 std::mutex g_skips_lock;
@@ -867,7 +873,10 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
   }
   const uint64_t* args = compute ? h.compute_args : h.args;
   const std::vector<uint32_t>* constants = compute ? h.compute_constants : h.constants;
+  uint64_t timed = cpu_timing_start();
   native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), list, &h.allocators[h.current].keep);
+  cpu_timing_stop(kTimeTables, timed);
+  timed = cpu_timing_start();
   ID3D12DescriptorHeap* heaps[2] = {};
   const uint32_t count = native_heaps_for(h.heap_address, heaps);
   // Tables and directly indexed heaps need the host heaps behind the title's set on the list
@@ -965,6 +974,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
     }
   }
   h.dred_roots = std::move(roots);
+  cpu_timing_stop(kTimeBindRest, timed);
   return true;
 }
 
@@ -1899,8 +1909,11 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     return GetEnvironmentVariableA("AMERICAS_PIPELINE_WAIT_MS", text, sizeof text) ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10))
                                                                                      : 5000u;
   }();
+  const uint64_t looked = cpu_timing_start();
   ID3D12PipelineState* pso = host_compute_pipeline_waiting(h.pipeline, &rs_object, wait_ms);
   const RootSignatureDesc* rs = root_signature_desc(h.compute_root_signature ? h.compute_root_signature : rs_object);
+  const bool lifted = pso && rs && compute_pipeline_lifted(h.pipeline);
+  cpu_timing_stop(kTimeLookups, looked);
   if (!pso || !rs) {
     ++g_dispatches_skipped;
     if (builder) builder_rests(!pso ? "a stage without its host pipeline" : "a stage without a root signature");
@@ -1912,7 +1925,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     }
     return;
   }
-  if (compute_pipeline_lifted(h.pipeline)) {
+  if (lifted) {
     lifted_dispatch(h, list, c, pso, *rs, h.compute_root_signature ? h.compute_root_signature : rs_object, indirect);
     return;
   }
@@ -3223,9 +3236,11 @@ ID3D12PipelineState* copy_texels_pipeline() {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_split_root_signature();
     if (!gpu || !root) return nullptr;
-    const std::string hlsl = shader::runtime_prelude() + R"(
+    const std::string hlsl = shader::runtime_prelude() + swizzle_patterns_hlsl() + R"(
 // am_user[0]: destination (lo, hi), row pitch, slice pitch; am_user[1]: width, rows, depth (in
-// elements), bytes an element (1, 2, 4, 8 or 16); am_user[2]: the source corner (x, y), its
+// elements), bytes an element (1, 2, 4, 8 or 16) | the destination's swizzle pattern + 1 << 8 (0:
+// rows; else its pitch in elements | the corner's x << 16 in place of the row pitch, the corner's
+// y | the slice the pattern takes as z << 16 in place of the slice pitch); am_user[2]: the source corner (x, y), its
 // view's heap index, how its view reads (texel_view_kind: 0 raw bits; else the texture's own
 // typed format, the values put back into its bits: 1 32-bit floats, 2 16-bit floats, 3 RGBA8
 // unorm, 4 BGRA8 unorm, 5 RGB10A2 unorm; a depth texture's planes through a shader view: 6 a
@@ -3259,9 +3274,16 @@ void am_copy_texels(uint3 id : SV_DispatchThreadID) {
       v = uint4(u.x | (u.y << 8) | (u.z << 16) | (u.w << 24), 0u, 0u, 0u);
     }
   }
-  const uint bytes = am_user[1].w, dwords = bytes / 4u;
-  const uint64_t at = am_u64(am_user[0].x, am_user[0].y) + uint64_t(id.z) * am_user[0].w + uint64_t(id.y) * am_user[0].z +
-                      uint64_t(id.x) * bytes;
+  const uint bytes = am_user[1].w & 0xFFu, pattern = am_user[1].w >> 8, dwords = bytes / 4u;
+  uint64_t at = am_u64(am_user[0].x, am_user[0].y);
+  if (pattern != 0u) {
+    const uint p = pattern - 1u, pitch = am_user[0].z & 0xFFFFu;
+    const uint x = (am_user[0].z >> 16) + id.x, y = (am_user[0].w & 0xFFFFu) + id.y, z = am_user[0].w >> 16;
+    const uint blk = am_pattern_block_log2(p), n = blk - firstbitlow(bytes), bw = 1u << ((n + 1u) >> 1), bh = 1u << (n >> 1);
+    at += ((uint64_t(y / bh) * ((pitch + bw - 1u) / bw) + x / bw) << blk) + am_pattern_offset(p, x, y, z);
+  } else {
+    at += uint64_t(id.z) * am_user[0].w + uint64_t(id.y) * am_user[0].z + uint64_t(id.x) * bytes;
+  }
   if (bytes < 4u) {  // a byte or two of a dword its neighbours write too
     const uint shift = uint(at & 3u) * 8u, mask = (bytes == 1u ? 0xFFu : 0xFFFFu) << shift;
     am_store_masked(at & ~uint64_t(3), (v.x << shift) & mask, mask);
@@ -3398,7 +3420,9 @@ uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint3
 bool texel_copy_ok(const TexelCopy& t, uint64_t* bytes) {
   if (t.element_bytes != 1 && t.element_bytes != 2 && t.element_bytes != 4 && t.element_bytes != 8 && t.element_bytes != 16) return false;
   if (!t.source || !t.width || !t.rows || !t.depth || t.row_pitch > UINT32_MAX || t.slice_pitch > UINT32_MAX) return false;
-  *bytes = (uint64_t{t.depth} - 1) * t.slice_pitch + (uint64_t{t.rows} - 1) * t.row_pitch + uint64_t{t.width} * t.element_bytes;
+  if (t.pattern && (t.depth != 1 || t.pitch > 0xFFFF || t.corner_x > 0xFFFF || t.corner_y > 0xFFFF || t.pattern_z > 0xFFFF)) return false;
+  *bytes = t.pattern ? t.notify_at + t.notify_bytes - std::min(t.to, t.notify_at + t.notify_bytes)  // the subresource from `to` on
+                     : (uint64_t{t.depth} - 1) * t.slice_pitch + (uint64_t{t.rows} - 1) * t.row_pitch + uint64_t{t.width} * t.element_bytes;
   // Into pages the GPU does not see (a tiled texture's unmapped tiles), the copy's writes are
   // dropped, as the console drops writes to unmapped tiles; the CPU cannot do it instead (its
   // source is a texture the GPU writes). Before, the whole copy was left undone.
@@ -3426,8 +3450,10 @@ bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRES
   list->SetComputeRootSignature(translated_split_root_signature());
   list->SetComputeRootUnorderedAccessView(1, table);
   list->SetComputeRootUnorderedAccessView(2, table);  // unused (u3)
-  const uint32_t user[12] = {static_cast<uint32_t>(t.to), static_cast<uint32_t>(t.to >> 32), static_cast<uint32_t>(t.row_pitch),
-                             static_cast<uint32_t>(t.slice_pitch), t.width, t.rows, t.depth, t.element_bytes, t.x, t.y, view, kind};
+  const uint32_t row = t.pattern ? t.pitch | (t.corner_x << 16) : static_cast<uint32_t>(t.row_pitch);
+  const uint32_t slice = t.pattern ? t.corner_y | (t.pattern_z << 16) : static_cast<uint32_t>(t.slice_pitch);
+  const uint32_t user[12] = {static_cast<uint32_t>(t.to), static_cast<uint32_t>(t.to >> 32), row, slice, t.width, t.rows, t.depth,
+                             t.element_bytes | (t.pattern << 8), t.x, t.y, view, kind};
   list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy_texels_pipeline());
   note_helper_dispatch(list, "texel copy to 0x%llx, %ux%ux%u", static_cast<unsigned long long>(t.to), t.width, t.rows, t.depth);
@@ -4058,6 +4084,7 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 16) logf("gpu: an ExecuteIndirect not run: %s", why);
   };
+  uint64_t timed = cpu_timing_start();
   uint32_t stride = 0, type = 0, arguments = 0;
   if (!command_signature_shape(reinterpret_cast<const void*>(c.a[0]), &stride, &type, &arguments)) return skip("not a command signature of ours");
   D3D12_INDIRECT_ARGUMENT_TYPE host_type;
@@ -4126,10 +4153,13 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? 2u
                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH      ? 3u
                                                                                   : 4u;
+  cpu_timing_stop(kTimeIndirectSetup, timed);
+  timed = cpu_timing_start();
   if (!copy_indirect_arguments(list, table, a.indirect.Get(), at, source, static_cast<uint32_t>(records / 4), count_source, max, stride,
                                kind)) {
     return skip("no copy program");
   }
+  cpu_timing_stop(kTimeIndirectCopy, timed);
   const char* kind_tag = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH        ? "C "
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? "I "
@@ -4489,7 +4519,7 @@ struct CpuTiming {
   // After the commands' slots: host list closes, then (the lab's replays) list resets, list
   // closes as a whole, submissions; in each submission: the title's copies and value writes on
   // the host, the upkeep, the host queue's ExecuteCommandLists.
-  static constexpr size_t kExtra = 24;  // and the upkeep's page table, live hashes, end_upkeep (and its phases), the scans
+  static constexpr size_t kExtra = 30;  // and the upkeep's page table, live hashes, end_upkeep (and its phases), the scans; draws' and dispatches' phases
   std::atomic<uint64_t> ticks[kMaxSlots + kExtra] = {}, calls[kMaxSlots + kExtra] = {};
   std::atomic<uint64_t> since{0};
 };
@@ -6315,8 +6345,42 @@ void trace_frame_event(const char* format, ...) {
        GetCurrentThreadId(), text);
 }
 
+// Frame pacing, every 5 s of presents: how many, per second, the longest frame (from one present
+// to the next) and how many took over 66.7 ms (under 15 a second). The runs' measure of playable.
+static void log_frame_pacing() {
+  static const int64_t frequency = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart;
+  }();
+  static std::mutex lock;
+  static int64_t last = 0, window = 0;
+  static uint64_t frames = 0, slow = 0;
+  static double longest = 0;
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  std::lock_guard g(lock);
+  if (last) {
+    const double ms = 1000.0 * static_cast<double>(now.QuadPart - last) / static_cast<double>(frequency);
+    longest = std::max(longest, ms);
+    slow += ms > 1000.0 / 15.0;
+    ++frames;
+  } else {
+    window = now.QuadPart;
+  }
+  last = now.QuadPart;
+  const double span = static_cast<double>(now.QuadPart - window) / static_cast<double>(frequency);
+  if (span < 5.0) return;
+  logf("frames: %llu in %.1f s (%.1f a second), the longest %.0f ms, %llu over 66.7 ms (under 15 a second)", static_cast<unsigned long long>(frames),
+       span, static_cast<double>(frames) / span, longest, static_cast<unsigned long long>(slow));
+  frames = slow = 0;
+  longest = 0;
+  window = now.QuadPart;
+}
+
 void frame_present() {
   g_frames_presented.fetch_add(1, std::memory_order_relaxed);
+  log_frame_pacing();
   debug_buffer_ready();  // AMERICAS_DEBUG_BUFFER: made at the first present
   report_indirect();
   report_watch_writes();  // AMERICAS_WATCH_WRITES
@@ -6638,7 +6702,7 @@ void cpu_timing_report(bool now) {
   if (top.empty()) return;
   std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
   std::string line;
-  for (size_t k = 0; k < top.size() && k < 20; ++k) {
+  for (size_t k = 0; k < top.size() && k < 28; ++k) {
     const size_t slot = top[k].second;
     static const char* const extra[CpuTiming::kExtra] = {"(host list closes)", "(lab: list resets)", "(lab: list closes)", "(lab: submissions)",
                                                             "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)",
@@ -6647,7 +6711,9 @@ void cpu_timing_report(bool now) {
                                                             "(end_upkeep: live check)", "(end_upkeep: uploads)", "(end_upkeep: table)",
                                                             "(submit: scans)", "(upkeep: shadows)", "(uploads: choose)", "(uploads: CPU reads)",
                                                             "(uploads: GPU commands)", "(uploads: levels grown)", "(uploads: write watches)",
-                                                            "(uploads: lazy-pool copies)"};
+                                                            "(uploads: lazy-pool copies)", "(dispatch: pipeline lookups)", "(bind: native tables)",
+                                                            "(native tables: lock wait)", "(bind: heaps, roots)", "(indirect: setup)",
+                                                            "(indirect: argument copy)"};
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];
     std::snprintf(part, sizeof part, "%s%s %.1f ms / %llu (%.1f us)", line.empty() ? "" : "; ", name ? name : "?", top[k].first,

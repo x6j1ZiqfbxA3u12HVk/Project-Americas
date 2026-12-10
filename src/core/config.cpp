@@ -8,6 +8,20 @@
 #include "core/text.h"
 
 namespace am {
+namespace {
+
+// AMERICAS_CONSOLE (auto, series_s or series_x) over the ini's console: one run as another
+// console without editing the ini (run-game.ps1 -Set 'AMERICAS_CONSOLE=series_x').
+void console_from_environment(Config& config, std::vector<std::string>& warnings) {
+  char text[16] = {};
+  const DWORD n = GetEnvironmentVariableA("AMERICAS_CONSOLE", text, sizeof text);
+  if (!n) return;
+  const std::string v = n < sizeof text ? to_lower_ascii(std::string_view(text, n)) : std::string();
+  if (v == "auto" || v == "series_s" || v == "series_x") config.console = v;
+  else warnings.push_back("AMERICAS_CONSOLE must be auto, series_s or series_x");
+}
+
+}  // namespace
 
 Config load_config(std::vector<std::string>& warnings) {
   Config config;
@@ -17,7 +31,10 @@ Config load_config(std::vector<std::string>& warnings) {
   config.ini_path = config.root / L"americas.ini";
 
   std::ifstream in(config.ini_path, std::ios::binary);
-  if (!in) return config;
+  if (!in) {
+    console_from_environment(config, warnings);
+    return config;
+  }
   config.ini_found = true;
   std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);  // UTF-8 BOM
@@ -64,6 +81,7 @@ Config load_config(std::vector<std::string>& warnings) {
       warnings.push_back(where + ":" + std::to_string(line_no) + ": unknown key '" + key + "'");
     }
   }
+  console_from_environment(config, warnings);
   return config;
 }
 

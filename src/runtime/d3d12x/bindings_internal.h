@@ -188,6 +188,11 @@ size_t drop_least_used(Bindings* b, uint64_t bytes);
 // when none is. One-plane, one-layer layouts (others: 0).
 bool title_committed(uint64_t at, uint64_t size);
 uint32_t first_held_level(uint64_t address, const TextureLayout& layout, uint64_t next_start);
+// Whether the title still holds any of what `t`'s copy has (docs/notes/video-memory.md): for a 2D
+// texture of several levels, a level from its first_level on (the larger ones are the title's to
+// stream), by the page table, or the smallest of them committed; otherwise its whole memory,
+// mapped or committed.
+bool copy_held(const Texture& t);
 // Textures whose title memory holds only their smaller levels are made as reserved textures with
 // memory from the first held level on (default; AMERICAS_LEVELS_ON_DEMAND=0: off).
 bool levels_on_demand();
@@ -197,16 +202,39 @@ bool levels_on_demand();
 // nothing is mapped).
 bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t from, uint32_t first_now, uint64_t address, uint64_t& bytes);
 // The texture tile pool (texture_pool.cpp): title textures' video memory in shared heaps of 64 KiB
-// tiles. `tiles` tiles of one heap (`*heap`), in one run (`contiguous`: a placed texture) or in
-// runs (a reserved texture's mapping); the holder returned gives them back when released (set it
-// as the resource's private data). Null when the device refuses a heap.
+// tiles. `tiles` tiles in one run of one heap (`contiguous`: a placed texture) or in runs of any
+// of its heaps (a reserved texture's mapping, one UpdateTileMappings per heap); the holder
+// returned gives them back when released (set it as the resource's private data). The pool grows
+// (`grow`) only within the room texture_room gives (kUrgent: its urgent room). Null when it has not
+// the tiles and may not grow, or the device refuses a heap.
+enum class PoolGrow { kNo, kYes, kUrgent };
 struct PoolRun {
+  ID3D12Heap* heap;       // held by the holder
   uint32_t first, count;  // tiles of the heap
 };
-Microsoft::WRL::ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous, ID3D12Heap** heap, std::vector<PoolRun>& runs);
+Microsoft::WRL::ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous, PoolGrow grow, std::vector<PoolRun>& runs);
 // Tiles free in the pool's heaps: video memory DXGI counts as used that new textures take first.
 uint64_t pool_free_bytes();
 std::string pool_line();  // for the memory line
+// The textures' limit (texture_make.cpp, docs/notes/video-memory.md): 19/20 of the least of DXGI's
+// budget, the commit room and the card's room (our usage plus its local segments' size less what
+// every process holds resident: present::card_memory); the 1/20 ahead is for what is made without
+// this check (targets, rings, lazy copies, the driver's own). TextureRoom::used is DXGI's usage
+// (the pool's free tiles in it); 0 limit when the device does not say.
+struct TextureRoom {
+  uint64_t used = 0, limit = 0;
+  uint64_t budget = 0, card = 0, commit = 0;  // the three bounds (UINT64_MAX: none)
+  uint64_t card_size = 0, card_resident = 0;  // the card's local segments, every process's resident bytes
+  uint64_t left() const { return limit > used ? limit - used : 0; }
+  // A texture dropped lately and asked for again (in use) may take the 1/20 ahead too: drops are
+  // on their way and give it back.
+  uint64_t urgent_left() const {
+    const uint64_t whole = limit / 19 * 20;
+    return whole > used ? whole - used : 0;
+  }
+};
+TextureRoom texture_room();
+std::string texture_room_line();  // for the memory line
 // A title texture's view `v` (before the first level's clamp) of `resource`, from level
 // `first_level` on, written into view slot `index` at `slot` and its twin.
 void write_title_view(ID3D12Device* device, ID3D12Resource* resource, D3D12_SHADER_RESOURCE_VIEW_DESC v, uint32_t first_level, uint32_t index,
@@ -317,26 +345,36 @@ struct Bindings {
   ImageList images;
   std::vector<shader::SamplerBinding> sampler_bindings;
   std::vector<Texture> textures;
-  // `textures` by title address (several may start at one) and by view slot, as indices, and the
-  // largest one's size (how far before an address a texture over it can start). Kept by
-  // push_texture and erase_texture: an erase moves the last texture into the gap, so no erase
-  // shifts the rest and each index mends one entry. add_texture's checks (the textures a new one
-  // overlaps, the next one's start, a T# named again), check_live and apply_title_writes walked
-  // every texture for each texture made or range written: run 53, 0.83 ms a texture made among
-  // 50,000, under this lock, which the title's threads making views wait for.
+  // `textures` by title address (several may start at one), by view slot, and by 64 KiB block of
+  // title memory (each block's textures: those with a byte in it, with their range, so a lookup
+  // reads no Texture), as indices. Kept by push_texture and erase_texture: an erase moves the last
+  // texture into the gap, so no erase shifts the rest and each index mends one texture's entries.
+  // add_texture's checks (the textures a new one overlaps, the next one's start, a T# named again),
+  // check_live and apply_title_writes walked every texture for each texture made or range written:
+  // run 53, 0.83 ms a texture made among 50,000, under this lock, which the title's threads making
+  // views wait for. Then a walk by address from the largest texture's size before the range (a
+  // size that only grew): run 82, 20-42 ms a submission applying the title's writes.
   std::multimap<uint64_t, uint32_t> by_address;
   std::unordered_map<uint32_t, uint32_t> by_view;
-  uint64_t largest_texture = 0;
+  struct BlockEntry {
+    uint64_t address, end;
+    uint32_t index;
+  };
+  static constexpr uint32_t kBlockShift = 16;
+  std::map<uint64_t, std::vector<BlockEntry>> by_block;
   void push_texture(Texture&& t);
   void erase_texture(size_t k);  // the last texture moves to k
   void clear_textures();
-  // f(index) for every texture over [lo, hi); f neither adds nor erases textures.
+  // f(index) for every texture over [lo, hi), once each (from the block where it and the range
+  // first meet); f neither adds nor erases textures.
   template <class F>
   void each_texture_over(uint64_t lo, uint64_t hi, F&& f) {
     if (lo >= hi) return;
-    for (auto it = by_address.lower_bound(lo > largest_texture ? lo - largest_texture : 0); it != by_address.end() && it->first < hi; ++it) {
-      const Texture& t = textures[it->second];
-      if (lo < t.address + t.size) f(static_cast<size_t>(it->second));
+    const uint64_t last = (hi - 1) >> kBlockShift;
+    for (auto it = by_block.lower_bound(lo >> kBlockShift); it != by_block.end() && it->first <= last; ++it) {
+      for (const BlockEntry& e : it->second) {
+        if (e.address < hi && lo < e.end && (std::max(lo, e.address) >> kBlockShift) == it->first) f(static_cast<size_t>(e.index));
+      }
     }
   }
   // The start of the first texture after `address` (UINT64_MAX: none).
@@ -525,7 +563,7 @@ struct Bindings {
   // The cause by address of the textures dropped lately (counted when made again, then forgotten).
   enum DropCause : uint8_t { kDropOverlap, kDropLevels, kDropBudget, kDropUnmapped, kDropConsole, kDropTargetCopy, kDropCauses };
   static constexpr const char* kDropNames[kDropCauses] = {"memory reused", "a larger level held", "the budget",
-                                                         "the budget, memory no longer mapped", "console resource gone", "target copies"};
+                                                         "the budget, copy no longer held", "console resource gone", "target copies"};
   uint64_t drops_by[kDropCauses] = {}, refaults_by[kDropCauses] = {};
   struct Gone {
     uint64_t tick = 0;

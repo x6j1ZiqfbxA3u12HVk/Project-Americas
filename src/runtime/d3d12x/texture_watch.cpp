@@ -227,6 +227,20 @@ void Bindings::apply_title_writes() {
   std::erase_if(writes, [](const TitleWrite& w) { return w.live; });
   writes.insert(writes.end(), held_gpu_writes.begin(), held_gpu_writes.end());
   held_gpu_writes.swap(later);
+  // Sorted and merged where they touch, of a kind (the storage threads write the same pages many
+  // times between upkeeps): each texture's marked range is the same, looked up once.
+  std::sort(writes.begin(), writes.end(), [](const TitleWrite& a, const TitleWrite& b) {
+    return a.live != b.live ? a.live < b.live : a.address < b.address;
+  });
+  size_t merged = 0;
+  for (const TitleWrite& w : writes) {
+    if (merged && writes[merged - 1].live == w.live && w.address <= writes[merged - 1].end) {
+      writes[merged - 1].end = std::max(writes[merged - 1].end, w.end);
+    } else {
+      writes[merged++] = w;
+    }
+  }
+  writes.resize(merged);
   for (const TitleWrite& w : writes) {
     each_texture_over(w.address, w.end, [&](size_t k) {
       Texture& t = textures[k];

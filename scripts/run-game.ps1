@@ -71,6 +71,9 @@ if ($Start) {
   $lines += "set AMERICAS_SCRIPT=@$script"
 }
 if (-not $NoDred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
+# Lifted mode unless -Set names AMERICAS_PROGRAMS (the runtime runs lifted programs only, user
+# 2026-12-08): runs 69 to 72 left it out and ran translated programs (2026-12-09).
+if (-not ($Set -join ',' -match 'AMERICAS_PROGRAMS=')) { $lines += 'set AMERICAS_PROGRAMS=lifted' }
 foreach ($item in $Set) {
   foreach ($s in ($item -split ',(?=\s*AMERICAS_)')) {  # a value's own commas stay (AMERICAS_SKIP_DRAWS=a,b)
     $s = $s.Trim()

@@ -7,6 +7,7 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -27,10 +28,12 @@
 #include <cstdio>
 #include "runtime/present/host_gpu.h"
 #include "runtime/present/presenter.h"
+#include "runtime/d3d12x/bindings_internal.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/d3d12x/root_signature.h"
+#include "runtime/d3d12x/swizzle.h"
 #include "shader/image_bindings.h"
 #include "test.h"
 
@@ -121,6 +124,19 @@ TEST_CASE(d3d12x_descriptor_sizes_and_heap_over_title_memory) {
   CHECK(magic == 0x56444D41);
   slot<void(WINAPI*)(void*, UINT, uint64_t, uint64_t, UINT)>(device, 24)(device, 1, start + 5 * 32, start + 32, 0);
   CHECK(std::memcmp(memory.data() + 5 * 32, memory.data() + 32, 32) == 0);
+
+  // The title's inlined CreateConstantBufferView and CopyDescriptorsSimple test the device's byte
+  // +0x18 and call slots 17 and 24 when it is set (docs/notes/descriptor-writes.md).
+  CHECK(static_cast<const uint8_t*>(device)[0x18] != 0);
+  // A CBV writes its whole slot: the V# over its range, and zeros where an earlier view's words
+  // were (the native maker would read them as that view).
+  std::memset(memory.data() + 7 * 32, 0xEE, 32);
+  const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{0x123456700, 512};
+  slot<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, uint64_t)>(device, 17)(device, &cbv, start + 7 * 32);
+  uint32_t v[8] = {};
+  std::memcpy(v, memory.data() + 7 * 32, 32);
+  CHECK(v[0] == 0x23456700 && (v[1] & 0xFFFF) == 0x1 && v[2] == 512);
+  CHECK(!(v[4] | v[5] | v[6] | v[7]));
 }
 
 TEST_CASE(d3d12x_resource_allocation_info) {
@@ -173,6 +189,52 @@ TEST_CASE(d3d12x_view_format_codes_distinct) {
   CHECK(view_format_code(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) >= 256 && view_format_code(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) < 512);
   CHECK(view_format_code(DXGI_FORMAT_R32_FLOAT) == image_format(DXGI_FORMAT_R32_FLOAT));
   CHECK(view_format_code(DXGI_FORMAT_BC7_UNORM) == 181);
+}
+
+TEST_CASE(d3d12x_channel_selects) {
+  // A T#'s channel selects as a view's component mapping, and the title's mapping as selects.
+  constexpr uint32_t X = 4, Y = 5, Z = 6, W = 7, kZero = 0, kOne = 1;
+  const auto selects = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return a | b << 3 | c << 6 | d << 9; };
+  const auto tsharp = [](uint32_t format_code, uint32_t sel) {
+    std::array<uint32_t, 8> w{};
+    w[1] = format_code << 20;
+    w[3] = sel | 9u << 28;
+    return w;
+  };
+  const uint32_t kDefault = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  // The default mapping writes the words it always did: XYZW, and ZYXW for B8G8R8A8 (the binding
+  // table's keys stay the same).
+  CHECK(tsharp_selects(DXGI_FORMAT_R8G8B8A8_UNORM, kDefault) == selects(X, Y, Z, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_B8G8R8A8_UNORM, kDefault) == selects(Z, Y, X, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, kDefault) == selects(Z, Y, X, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_BC7_UNORM, kDefault) == selects(X, Y, Z, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_X24_TYPELESS_G8_UINT, kDefault) == selects(X, Y, Z, W));  // our own code: its components
+  CHECK(tsharp_selects(DXGI_FORMAT_R16G16_FLOAT, 0) == selects(X, Y, Z, W));  // a zeroed description: the default
+  // And back to the default through views of the same order.
+  CHECK(tsharp_mapping(tsharp(56, selects(X, Y, Z, W)).data(), DXGI_FORMAT_R8G8B8A8_UNORM) == kDefault);
+  CHECK(tsharp_mapping(tsharp(56, selects(Z, Y, X, W)).data(), DXGI_FORMAT_B8G8R8A8_UNORM) == kDefault);
+  CHECK(tsharp_mapping(tsharp(256 + DXGI_FORMAT_X24_TYPELESS_G8_UINT, selects(X, Y, Z, W)).data(), DXGI_FORMAT_X24_TYPELESS_G8_UINT) ==
+        kDefault);
+  // A one-channel texture read as grey (BC4: X X X 1), and as alpha (8: 0 0 0 X).
+  CHECK(tsharp_mapping(tsharp(175, selects(X, X, X, kOne)).data(), DXGI_FORMAT_BC4_UNORM) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1));
+  CHECK(tsharp_mapping(tsharp(1, selects(kZero, kZero, kZero, X)).data(), DXGI_FORMAT_R8_UNORM) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(4, 4, 4, 0));
+  // 8_8_8_8 with its channels swapped but alpha one, on a view the console format's order (R8G8B8A8).
+  CHECK(tsharp_mapping(tsharp(56, selects(Z, Y, X, kOne)).data(), DXGI_FORMAT_R8G8B8A8_UNORM) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 5));
+  // The title viewing B8G8R8A8 memory in order (X Y Z W) through a B8G8R8A8 view: bytes 0-3 in
+  // order, which are its components 2 1 0 3.
+  CHECK(tsharp_mapping(tsharp(56, selects(X, Y, Z, W)).data(), DXGI_FORMAT_B8G8R8A8_UNORM) == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3));
+  // The console's 8-bit stencil (channel X) read through a stencil view: its component 1.
+  CHECK(tsharp_mapping(tsharp(5, selects(kZero, X, kZero, kOne)).data(), DXGI_FORMAT_X24_TYPELESS_G8_UINT) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(4, 1, 4, 5));
+  // The title's mapping through a B8G8R8A8 view: written in the console's channels, read back as given.
+  const uint32_t splat = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, 3);
+  CHECK(tsharp_selects(DXGI_FORMAT_B8G8R8A8_UNORM, splat) == selects(Z, Z, Z, W));
+  CHECK(tsharp_mapping(tsharp(56, selects(Z, Z, Z, W)).data(), DXGI_FORMAT_B8G8R8A8_UNORM) == splat);
+  const uint32_t forced = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 4, 5, 2);
+  CHECK(tsharp_mapping(tsharp(56, tsharp_selects(DXGI_FORMAT_R8G8B8A8_UNORM, forced)).data(), DXGI_FORMAT_R8G8B8A8_UNORM) == forced);
 }
 
 TEST_CASE(d3d12x_texture_layouts) {
@@ -293,13 +355,275 @@ TEST_CASE(d3d12x_texture_layouts) {
   small_tex.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(layout);
   void* computer = nullptr;
   CHECK(xg_create_texture_computer(&small_tex, &computer) == S_OK && computer);
-  std::vector<uint8_t> linear(3 * 160), memory(4096, 0xEE);
+  std::vector<uint8_t> linear(3 * 160), memory(8192, 0xEE);
   for (size_t i = 0; i < linear.size(); ++i) linear[i] = static_cast<uint8_t>(i);
   using CopyFn = HRESULT(WINAPI*)(void*, void*, UINT, UINT, const void*, UINT, UINT);
   CHECK(slot<CopyFn>(computer, 8)(computer, memory.data(), 0, 0, linear.data(), 160, 480) == S_OK);
-  // 4 KiB blocks of 32 x 32 texels: the pitch is 64 texels (256 bytes).
-  CHECK(memory[0] == 0 && memory[159] == 159 && memory[160] == 0xEE && memory[256] == 160 && memory[512 + 159] == 0xDF);
+  // 4 KiB blocks of 32 x 32 texels, two across: each texel where the mode's pattern puts it, the
+  // rest of the blocks untouched.
+  TextureLayout sl;
+  CHECK(texture_layout(small_tex, sl) && sl.size == 8192);
+  int misplaced = 0;
+  size_t untouched = 0;
+  std::vector<bool> written(memory.size());
+  for (uint32_t y = 0; y < 3; ++y) {
+    for (uint32_t x = 0; x < 40; ++x) {
+      const uint64_t at = texture_element_offset(sl, 0, x, y, 0);
+      for (uint32_t c = 0; c < 4; ++c) {
+        misplaced += at + c >= memory.size() || memory[at + c] != linear[y * 160 + x * 4 + c];
+        if (at + c < memory.size()) written[at + c] = true;
+      }
+    }
+  }
+  for (size_t i = 0; i < memory.size(); ++i) untouched += !written[i] && memory[i] == 0xEE;
+  CHECK(misplaced == 0 && untouched == memory.size() - 480);
   CHECK(slot<ULONG(WINAPI*)(void*)>(computer, 1)(computer) == 0);
+}
+
+namespace {
+// The block of a pattern, in elements: thin 2D blocks, or addrlib's thick 3D ones (layout.cpp).
+void pattern_block(const am::rt::d3d12x::SwizzlePattern& p, uint32_t lg, bool thick, uint32_t& bw, uint32_t& bh, uint32_t& bd) {
+  static constexpr uint32_t kMicro[5][3] = {{16, 8, 8}, {8, 8, 8}, {8, 8, 4}, {8, 4, 4}, {4, 4, 4}};
+  const uint32_t n = p.block_log2 - lg;
+  if (!thick) {
+    bw = 1u << ((n + 1) / 2), bh = 1u << (n / 2), bd = 1;
+    return;
+  }
+  const uint32_t kib = p.block_log2 - 10, even = kib / 3, rest = kib % 3;
+  bw = kMicro[lg][0] << even, bh = kMicro[lg][1] << (even + rest / 2), bd = kMicro[lg][2] << (even + (rest ? 1 : 0));
+}
+
+// Each element of a texture's subresources at its own bytes, inside the texture.
+int overlapping_elements(const am::rt::d3d12x::TextureLayout& l) {
+  using namespace am::rt::d3d12x;
+  std::vector<uint8_t> used(l.size, 0);
+  int bad = 0;
+  for (uint32_t k = 0; k < l.subresources.size(); ++k) {
+    const SubresourceLayout& s = l.subresources[k];
+    const uint32_t eb = s.element_bytes ? s.element_bytes : l.element_bytes;
+    for (uint32_t z = 0; z < s.depth; ++z) {
+      for (uint32_t y = 0; y < s.rows; ++y) {
+        for (uint32_t x = 0; x < s.width_elements; ++x) {
+          const uint64_t at = texture_element_offset(l, k, x, y, z);
+          if (at % eb || at + eb > l.size || used[at]) {
+            ++bad;
+            continue;
+          }
+          used[at] = 1;
+        }
+      }
+    }
+  }
+  return bad;
+}
+}  // namespace
+
+TEST_CASE(d3d12x_swizzle_patterns) {
+  using namespace am::rt;
+  using namespace am::rt::d3d12x;
+  // Every pattern puts a block's elements at distinct places inside it, element-aligned, on both
+  // consoles, the XOR modes with coordinate bits above the block set (the block at 3, 5 and 1).
+  int patterns = 0, bad = 0;
+  for (const Console console : {Console::SeriesS, Console::SeriesX}) {
+    for (uint32_t mode = 0; mode < 32; ++mode) {
+      for (const bool three_d : {false, true}) {
+        for (uint32_t lg = 0; lg < 5; ++lg) {
+          const SwizzlePattern* p = swizzle_pattern(mode, lg, three_d, console);
+          if (!p) continue;
+          ++patterns;
+          const bool thick = three_d && swizzle_is_thick(mode);
+          uint32_t bw = 0, bh = 0, bd = 0;
+          pattern_block(*p, lg, thick, bw, bh, bd);
+          std::vector<uint8_t> seen(size_t{1} << (p->block_log2 - lg), 0);
+          for (uint32_t z = 0; z < bd; ++z) {
+            for (uint32_t y = 0; y < bh; ++y) {
+              for (uint32_t x = 0; x < bw; ++x) {
+                const uint32_t o = p->offset(3 * bw + x, 5 * bh + y, bd + z);
+                if ((o & ((1u << lg) - 1)) || (o >> p->block_log2) || seen[o >> lg]++) ++bad;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  CHECK(patterns == 2 * (14 + 8) * 5 && bad == 0);
+  // The 4 KiB standard patterns (2D and thick 3D), as the hand-written tables before had them
+  // ('-': a byte inside the element).
+  static const char* k4kS[5] = {"x0x1x2x3y0y1y2y3y4x4y5x5", "--x0x1x2y0y1y2x3y3x4y4x5", "----x0x1y0y1y2x2y3x3y4x4",
+                                "------x0y0y1x1x2y2x3y3x4", "--------y0y1x0x1y2x2y3x3"};
+  static const char* k4kS3[5] = {"x0x1z0y0z1y1x2z2y2x3z3y3", "--x0z0y0z1y1x1z2y2x2z3y3", "----x0y0z0y1x1z1y2x2z2y3",
+                                 "------x0z0y0x1z1y1x2z2y2", "--------z0y0x0z1y1x1z2y2"};
+  int differ = 0;
+  for (const bool thick : {false, true}) {
+    for (uint32_t lg = 0; lg < 5; ++lg) {
+      const char* want = (thick ? k4kS3 : k4kS)[lg];
+      SwizzlePattern w;
+      for (uint32_t b = 0; b < 12; ++b) {
+        const char axis = want[2 * b];
+        const uint32_t n = static_cast<uint32_t>(want[2 * b + 1] - '0');
+        if (axis == 'x') w.x[n] |= 1u << b;
+        if (axis == 'y') w.y[n] |= 1u << b;
+        if (axis == 'z') w.z[n] |= 1u << b;
+      }
+      const SwizzlePattern* p = swizzle_pattern(5, lg, thick, Console::SeriesS);
+      differ += !p || p->block_log2 != 12 || std::memcmp(p->x, w.x, sizeof w.x) || std::memcmp(p->y, w.y, sizeof w.y) || std::memcmp(p->z, w.z, sizeof w.z);
+    }
+  }
+  CHECK(differ == 0);
+  // addrlib's 64KB_R_X on a Series X for 4-byte elements (its RB+ row for 32 pipes and 8 packers,
+  // as the reference's hand check lists it): address bits 8-15 are y4^x7^y7, z2^x4^y4, z1^y5^x6,
+  // z0^x5^y6, x6^x8^y8, x3, y3, y6^x7.
+  const SwizzlePattern* r = swizzle_pattern(27, 2, false, Console::SeriesX);
+  CHECK(r && r->offset(1, 0, 0) == 4 && r->offset(0, 16, 0) == ((1u << 8) | (1u << 9)));
+  CHECK(r && r->offset(128, 0, 0) == ((1u << 8) | (1u << 15)) && r->offset(0, 128, 0) == (1u << 8) && r->offset(0, 0, 1) == (1u << 11));
+  // The console changes the XOR modes' patterns only.
+  const SwizzlePattern *xs = swizzle_pattern(27, 2, false, Console::SeriesS), *ds = swizzle_pattern(10, 2, false, Console::SeriesS),
+                       *dx = swizzle_pattern(10, 2, false, Console::SeriesX);
+  int moved = 0;
+  for (uint32_t y = 0; y < 256; ++y) {
+    for (uint32_t x = 0; x < 256; ++x) moved += xs->offset(x, y, 0) != r->offset(x, y, 0);
+  }
+  CHECK(moved > 256 * 256 / 2);
+  CHECK(std::memcmp(ds, dx, sizeof *ds) == 0);
+  // Whole textures: each element at its own place inside, mips, tails and array slices included.
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d.Width = 300;
+  d.Height = 200;
+  d.DepthOrArraySize = 2;
+  d.MipLevels = 9;
+  d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  d.SampleDesc.Count = 1;
+  for (const uint32_t mode : {2u, 5u, 6u, 10u, 21u, 24u, 25u, 26u, 27u}) {
+    d.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | mode);
+    TextureLayout l;
+    CHECK(texture_layout(d, l));
+    const int overlaps = overlapping_elements(l);
+    if (overlaps) std::printf("  mode %u: %d elements overlap\n", mode, overlaps);
+    CHECK(overlaps == 0);
+  }
+  d.Format = DXGI_FORMAT_BC7_UNORM;
+  d.Width = d.Height = 1024;
+  d.DepthOrArraySize = 1;
+  d.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | 10);
+  TextureLayout bc;
+  CHECK(texture_layout(d, bc) && overlapping_elements(bc) == 0);
+  // Thick 3D: 64 KiB S_X blocks of 2-byte elements (32 x 32 x 32), and the world's 4 KiB S volumes.
+  D3D12_RESOURCE_DESC v{};
+  v.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  v.Width = 40;
+  v.Height = 36;
+  v.DepthOrArraySize = 40;
+  v.MipLevels = 1;
+  v.Format = DXGI_FORMAT_R16_UNORM;
+  v.SampleDesc.Count = 1;
+  v.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | 25);
+  TextureLayout vl;
+  CHECK(texture_layout(v, vl) && vl.thick && vl.block_width == 32 && vl.block_height == 32 && vl.block_depth == 32);
+  CHECK(overlapping_elements(vl) == 0);
+  v.Width = v.Height = v.DepthOrArraySize = 17;
+  v.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  v.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | 5);
+  CHECK(texture_layout(v, vl) && vl.thick && overlapping_elements(vl) == 0);
+}
+
+// The upload program detiles as texture_element_offset does: a texture's bytes (a value per byte)
+// as the raw copy of a staged upload, each subresource read by the program into rows, compared.
+TEST_CASE(d3d12x_upload_program_detiles_as_the_cpu) {
+  using namespace am;
+  using namespace am::rt::d3d12x;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu || !binding::upload_staged_pipeline()) return;
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d.Width = 300;
+  d.Height = 200;
+  d.DepthOrArraySize = 2;
+  d.MipLevels = 9;
+  d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  d.SampleDesc.Count = 1;
+  int wrong = 0, checked = 0;
+  for (const uint32_t mode : {2u, 5u, 10u, 21u, 25u, 27u}) {
+    d.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | mode);
+    TextureLayout l;
+    if (!texture_layout(d, l)) {
+      ++wrong;
+      continue;
+    }
+    const uint64_t out_pitch = 2048, out_size = out_pitch * 256;
+    D3D12_HEAP_PROPERTIES up_heap{}, gpu_heap{}, back_heap{};
+    up_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    gpu_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    back_heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = l.size;
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Microsoft::WRL::ComPtr<ID3D12Resource> raw, out, back;
+    CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&up_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                         IID_PPV_ARGS(&raw))));
+    bd.Width = out_size;
+    bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&gpu_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                         IID_PPV_ARGS(&out))));
+    bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&back_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&back))));
+    if (!raw || !out || !back) return;
+    uint8_t* bytes = nullptr;
+    CHECK(SUCCEEDED(raw->Map(0, nullptr, reinterpret_cast<void**>(&bytes))));
+    for (uint64_t i = 0; i < l.size; ++i) bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13);
+    // Layer 1's mip 1 (an array slice the XOR modes' patterns take as z) and its mip 7 (in the tail).
+    for (const uint32_t k : {1u + l.mips, 7u + l.mips}) {
+      if (k >= l.subresources.size()) continue;
+      const SubresourceLayout& s = l.subresources[k];
+      const uint32_t eb = l.element_bytes, lg = 2, layer = (k / l.mips) % l.layers;
+      const uint32_t pattern = subresource_tiled(l, k) ? swizzle_pattern_index(mode, lg) : UINT32_MAX;
+      const uint32_t mode_arg = pattern != UINT32_MAX ? 2 + pattern : 1;
+      const uint32_t pitch = s.in_tail ? l.block_width : s.row_pitch / eb;
+      const uint32_t corner = s.in_tail ? ((s.tail_x & 0xFF) | ((s.tail_y & 0xFF) << 8) | (layer << 16)) : (layer << 16);
+      const uint32_t width = s.width_elements, rows = s.rows, row_dwords = width;  // 4-byte elements
+      const uint32_t user[12] = {static_cast<uint32_t>(s.offset), 0, 0, static_cast<uint32_t>(out_pitch), width, rows,
+                                 eb | (lg << 8) | (mode_arg << 16), pitch, corner, 0, 0, row_dwords};
+      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+      gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+      gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+      list->SetComputeRootSignature(binding::upload_staged_root());
+      list->SetComputeRootShaderResourceView(1, raw->GetGPUVirtualAddress());
+      list->SetComputeRootUnorderedAccessView(2, out->GetGPUVirtualAddress());
+      list->SetPipelineState(binding::upload_staged_pipeline());
+      list->SetComputeRoot32BitConstants(0, 12, user, 0);
+      list->Dispatch((row_dwords + 63) / 64, rows, 1);
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition = {out.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+      list->ResourceBarrier(1, &b);
+      list->CopyResource(back.Get(), out.Get());
+      list->Close();
+      ID3D12CommandList* lists[] = {list.Get()};
+      gpu->wait(gpu->submit(1, lists));
+      const uint8_t* got = nullptr;
+      CHECK(SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&got)))));
+      int here = 0;
+      for (uint32_t y = 0; got && y < rows; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+          const uint64_t at = texture_element_offset(l, k, x, y, 0);
+          here += std::memcmp(got + y * out_pitch + x * 4, bytes + at, 4) != 0;
+          ++checked;
+        }
+      }
+      if (here) std::printf("  mode %u subresource %u: %d of %ux%u elements differ\n", mode, k, here, width, rows);
+      wrong += here;
+      back->Unmap(0, nullptr);
+    }
+    raw->Unmap(0, nullptr);
+  }
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  CHECK(checked > 0 && wrong == 0);
 }
 
 TEST_CASE(d3d12x_queue_signals_fence_at_once) {
@@ -548,15 +872,20 @@ TEST_CASE(d3d12x_copies_in_title_memory) {
   CHECK(ok && bytes_b[99] == 0 && bytes_b[150] == 0);
   TextureLayout l;
   CHECK(texture_layout(td, l));
-  const SubresourceLayout& s0 = l.subresources[0];
-  const auto* texels = reinterpret_cast<const uint8_t*>(pt) + s0.offset;
+  // The texture is in a swizzled mode (our suggestion for it: 4KB_S_X): each texel where the
+  // mode's pattern puts it, its neighbours outside the region untouched.
+  CHECK(subresource_tiled(l, 0));
+  const auto* texels = reinterpret_cast<const uint8_t*>(pt);
   ok = true;
   for (uint32_t y = 0; y < 8; ++y) {
-    for (uint32_t x = 0; x < 64; ++x) {
-      ok = ok && texels[(2 + y) * s0.row_pitch + (4 * 4) + x] == bytes_a[512 + y * 256 + x];
+    for (uint32_t x = 0; x < 16; ++x) {
+      ok = ok && std::memcmp(texels + texture_element_offset(l, 0, 4 + x, 2 + y, 0), bytes_a + 512 + y * 256 + x * 4, 4) == 0;
     }
   }
-  CHECK(ok && texels[(2 + 8) * s0.row_pitch + 16] == 0 && texels[2 * s0.row_pitch + 15] == 0);
+  const uint32_t zero = 0;
+  CHECK(ok && std::memcmp(texels + texture_element_offset(l, 0, 4, 10, 0), &zero, 4) == 0 &&
+        std::memcmp(texels + texture_element_offset(l, 0, 3, 2, 0), &zero, 4) == 0 &&
+        std::memcmp(texels + texture_element_offset(l, 0, 20, 2, 0), &zero, 4) == 0);
 
   // A whole buffer.
   Recording whole;
@@ -1680,6 +2009,34 @@ TEST_CASE(d3d12x_deserialized_pipeline_takes_its_stages) {
   CHECK(text.find(" 1111000122220001 1111000222220002") != std::string::npos);
 }
 
+// A title's pipeline stream numbers its mesh program 24 (the console's: PC's 25) and its
+// amplification program 23: a stream of a root signature, a mesh and a pixel program is a mesh
+// pipeline of those two stages.
+TEST_CASE(d3d12x_stream_takes_the_consoles_mesh_numbering) {
+  using namespace am;
+  const uint32_t code[4] = {1, 2, 3, 4};
+  struct alignas(void*) Part {
+    uint32_t type;
+    D3D12_SHADER_BYTECODE value;
+  };
+  struct alignas(void*) Root {
+    uint32_t type = 0;
+    void* value = nullptr;
+  };
+  struct Stream {
+    Root root;
+    Part ms{24, {code, sizeof code}};
+    Part ps{2, {code, sizeof code}};
+  } s{};
+  const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof s, &s};
+  void* out = nullptr;
+  CHECK(SUCCEEDED(rt::d3d12x::create_pipeline_from_stream(&desc, nullptr, &out)));
+  const std::string text = rt::d3d12x::describe_pipeline(out);
+  std::printf("    %s\n", text.c_str());
+  CHECK(rt::d3d12x::pipeline_is_mesh(out));
+  CHECK(text.find(" MS") != std::string::npos && text.find(" PS") != std::string::npos && text.find(" AS") == std::string::npos);
+}
+
 // Not a test: AM_PIPELINE_MS=<ms.dxil> AM_PIPELINE_PS=<ps.dxil> (programs a game run's log names
 // for a mesh pipeline it could not make) makes the mesh pipeline as the runtime does, with one
 // R8G8B8A8 target; with AMERICAS_D3D12_DEBUG=1 the debug layer says why D3D12 refuses it.
@@ -1821,13 +2178,21 @@ TEST_CASE(d3d12x_depth_texture_views_take_their_planes) {
   am::rt::present::HostGpu* gpu = am::rt::present::host_gpu();
   if (!gpu) return;
   ID3D12Device* device = gpu->device.Get();
+  // Our own T# of the view (bind_texture_view's: the format's code, the default mapping's selects).
+  uint32_t words[8] = {};
   const auto view = [&](uint32_t resource, uint32_t format) {
     v = {};
     v.Format = static_cast<DXGI_FORMAT>(format);
-    return host_view_desc(device, static_cast<DXGI_FORMAT>(resource), v, 1, flags);
+    words[1] = view_format_code(format) << 20;
+    words[3] = tsharp_selects(format, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    return host_view_desc(device, static_cast<DXGI_FORMAT>(resource), words, v, 1, flags);
   };
   CHECK(view(118, DXGI_FORMAT_R8_UINT) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT && v.Texture2D.PlaneSlice == 1 &&
         flags == shader::kImageUint);
+  // The console's 8-bit stencil T# (channel X in .y) through the stencil view: its component 1.
+  words[3] = 0 | 4u << 3 | 0 << 6 | 1u << 9;
+  CHECK(host_view_desc(device, static_cast<DXGI_FORMAT>(118), words, v, 1, flags) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT &&
+        v.Shader4ComponentMapping == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(4, 1, 4, 5));
   CHECK(view(118, 120) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT && v.Texture2D.PlaneSlice == 1);
   CHECK(view(118, 119) && v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS && v.Texture2D.PlaneSlice == 0 && flags == shader::kImageFloat);
   CHECK(view(118, DXGI_FORMAT_R16_UNORM) && v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
@@ -2098,4 +2463,121 @@ TEST_CASE(d3d12x_reattach_after_a_lost_device) {
     }
   }
   rt::present::set_gpu_reattach(was_on);
+}
+
+// What a texture's copy holds (docs/notes/video-memory.md): a 2D texture of three levels over
+// reserved memory, only its smallest level committed. Held when made from level 1 (levels on
+// demand: the larger ones are the title's to stream) and when whole; held no longer once that
+// level goes too. (No page table in the tests: the commit answers.)
+TEST_CASE(d3d12x_copy_held_by_its_levels) {
+  constexpr uint64_t kLevel = 65536;
+  auto* memory = static_cast<uint8_t*>(VirtualAlloc(nullptr, 3 * kLevel, MEM_RESERVE, PAGE_READWRITE));
+  CHECK(memory != nullptr);
+  if (!memory) return;
+  binding::Texture t;
+  t.address = reinterpret_cast<uint64_t>(memory);
+  t.size = 3 * kLevel;
+  t.layout.mips = 3;
+  t.layout.size = t.size;
+  t.layout.subresources.resize(3);
+  for (uint32_t m = 0; m < 3; ++m) {
+    t.layout.subresources[m].offset = m * kLevel;
+    t.layout.subresources[m].size = kLevel;
+  }
+  CHECK(!binding::copy_held(t));
+  CHECK(VirtualAlloc(memory + 2 * kLevel, kLevel, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+  t.first_level = 1;
+  CHECK(binding::copy_held(t));
+  t.first_level = 0;
+  CHECK(binding::copy_held(t));
+  VirtualFree(memory + 2 * kLevel, kLevel, MEM_DECOMMIT);
+  CHECK(!binding::copy_held(t));
+  VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+// The tile pool hands out tiles from several of its chunks, and a reserved texture mapped from them
+// (map_more_levels: one UpdateTileMappings per heap) reads back what was copied into it: every tile
+// mapped where the copy put it. The textures' limit counts the card's room (docs/notes/video-memory.md).
+TEST_CASE(d3d12x_pool_tiles_across_chunks) {
+  using namespace am;
+  rt::present::HostGpu* gpu = rt::present::host_gpu();
+  if (!gpu) return;
+  uint64_t size = 0, resident = 0;
+  CHECK(rt::present::card_memory(size, resident));
+  CHECK(size > 0 && resident > 0 && resident <= size);
+  const binding::TextureRoom room = binding::texture_room();
+  CHECK(room.limit > 0 && room.limit <= room.budget / 20 * 19);
+  CHECK(room.card <= room.used + size);
+  // Fewer free tiles than the level's 16 (512x512 of 4 bytes: 4x4 tiles of 128x128), but some:
+  // its mapping takes them and the rest from a chunk made for it.
+  constexpr uint64_t kTile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+  const uint32_t free_tiles = static_cast<uint32_t>(binding::pool_free_bytes() / kTile);
+  std::vector<binding::PoolRun> runs;
+  Microsoft::WRL::ComPtr<IUnknown> filler;
+  if (free_tiles >= 16) filler = binding::pool_take(gpu->device.Get(), free_tiles - 8, false, binding::PoolGrow::kYes, runs);
+  if (free_tiles == 0) filler = binding::pool_take(gpu->device.Get(), 1020, false, binding::PoolGrow::kYes, runs);
+  CHECK(free_tiles < 16 || filler);
+  const uint32_t left = static_cast<uint32_t>(binding::pool_free_bytes() / kTile);
+  CHECK(left > 0 && left < 16);
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d.Width = d.Height = 512;
+  d.DepthOrArraySize = 1;
+  d.MipLevels = 2;
+  d.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+  d.SampleDesc.Count = 1;
+  d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+  Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+  CHECK(SUCCEEDED(gpu->device->CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture))));
+  if (!texture) return;
+  uint64_t bytes = 0;
+  CHECK(binding::map_more_levels(gpu->device.Get(), texture.Get(), 0, 1, 0, bytes));
+  CHECK(bytes == 16 * kTile);
+  CHECK(binding::pool_free_bytes() / kTile != left);  // it took the free tiles there were
+  // A value per texel through an upload buffer, copied back through a readback buffer.
+  constexpr uint32_t kPitch = 512 * 4;
+  D3D12_RESOURCE_DESC bd{};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = uint64_t{kPitch} * 512;
+  bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  D3D12_HEAP_PROPERTIES up_heap{}, back_heap{};
+  up_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  back_heap.Type = D3D12_HEAP_TYPE_READBACK;
+  Microsoft::WRL::ComPtr<ID3D12Resource> upload, readback;
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&up_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                       IID_PPV_ARGS(&upload))));
+  CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&back_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&readback))));
+  if (!upload || !readback) return;
+  uint32_t* up = nullptr;
+  CHECK(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&up))));
+  for (uint32_t i = 0; i < 512 * 512; ++i) up[i] = i * 2654435761u;
+  upload->Unmap(0, nullptr);
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+  gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+  D3D12_TEXTURE_COPY_LOCATION tex{texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  D3D12_TEXTURE_COPY_LOCATION from{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  from.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UINT, 512, 512, 1, kPitch};
+  list->CopyTextureRegion(&tex, 0, 0, 0, &from, nullptr);  // (COMMON promotes to COPY_DEST)
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition = {texture.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+  list->ResourceBarrier(1, &barrier);
+  D3D12_TEXTURE_COPY_LOCATION to{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  to.PlacedFootprint = from.PlacedFootprint;
+  list->CopyTextureRegion(&to, 0, 0, 0, &tex, nullptr);
+  list->Close();
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
+  uint32_t* back = nullptr;
+  CHECK(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(&back))));
+  int wrong = 0;
+  for (uint32_t i = 0; i < 512 * 512; ++i) wrong += back[i] != i * 2654435761u;
+  readback->Unmap(0, nullptr);
+  CHECK(wrong == 0);
 }

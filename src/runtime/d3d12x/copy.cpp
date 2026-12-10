@@ -1,9 +1,10 @@
 // The command lists' copies (CopyBufferRegion, CopyTextureRegion, CopyResource and the
 // console's CopyTextureRegionX / CopyResourceX), done in title memory when the list is
 // submitted, in list order: on the console a copy writes the destination's memory, which the
-// title's later work and our texture uploads read. Textures keep their elements linear in each
-// subresource (layout.h), so a region copy is a copy of rows; mip-tail subresources sit at their
-// slot in the tail block. Copies from memory the GPU writes (render targets, storage textures)
+// title's later work and our texture uploads read. A texture's elements lie by its mode's swizzle
+// pattern (texture_element_offset, swizzle.h), as the console's copies place them and our uploads
+// read them; linear textures and modes without a pattern keep rows (mip-tail subresources at their
+// slot in the tail block), so a region copy between those is a copy of rows. Copies from memory the GPU writes (render targets, storage textures)
 // cannot be done here and are skipped, counted and logged. Copies between memory the GPU sees
 // (buffers, CopyMemoryToMemoryX, FillMemoryWith32BitValueX) run on the host GPU instead, in the
 // list's order as on the console (list.cpp); those left here are the others.
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -23,6 +25,7 @@
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/layout.h"
+#include "runtime/d3d12x/swizzle.h"
 #include "runtime/log.h"
 
 namespace am::rt::d3d12x {
@@ -43,20 +46,22 @@ bool guarded_move(void* to, const void* from, size_t size) {
 // (queue slot 31: where the game maps streamed pages into its tiled heaps the CPU's view of the
 // address shows other pages, or none). Without such mappings the addresses themselves.
 uint64_t g_last_failed_to = 0, g_last_failed_from = 0;
-bool move_bytes(uint64_t to, uint64_t from, uint64_t size) {
-  if (!size) return true;
-  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+bool read_bytes(uint64_t from, uint8_t* to, uint64_t size) {
   for (uint64_t at = 0; at < size;) {
     uint64_t run = 0;
     const void* source = gpu_bytes_at(from + at, &run);
     const uint64_t n = std::min(size - at, std::max<uint64_t>(run, 1));
-    if (!source || !guarded_move(bytes.data() + at, source, static_cast<size_t>(n))) {
+    if (!source || !guarded_move(to + at, source, static_cast<size_t>(n))) {
       g_last_failed_from = from + at;
       g_last_failed_to = 0;
       return false;
     }
     at += n;
   }
+  return true;
+}
+
+bool write_bytes(uint64_t to, const uint8_t* from, uint64_t size) {
   std::vector<std::pair<uint64_t, uint64_t>> ranges;
   if (!gpu_write_ranges(to, size, ranges)) {
     g_last_failed_to = to;
@@ -65,7 +70,7 @@ bool move_bytes(uint64_t to, uint64_t from, uint64_t size) {
   }
   uint64_t done = 0;
   for (const auto& [first, end] : ranges) {
-    if (done + (end - first) > size || !guarded_move(reinterpret_cast<void*>(first), bytes.data() + done, static_cast<size_t>(end - first))) {
+    if (done + (end - first) > size || !guarded_move(reinterpret_cast<void*>(first), from + done, static_cast<size_t>(end - first))) {
       g_last_failed_to = first;
       g_last_failed_from = 0;
       return false;
@@ -73,6 +78,12 @@ bool move_bytes(uint64_t to, uint64_t from, uint64_t size) {
     done += end - first;
   }
   return done == size;
+}
+
+bool move_bytes(uint64_t to, uint64_t from, uint64_t size) {
+  if (!size) return true;
+  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+  return read_bytes(from, bytes.data(), size) && write_bytes(to, bytes.data(), size);
 }
 
 void skipped(const char* why, const char* kind = nullptr) {
@@ -99,7 +110,13 @@ struct Surface {
   uint64_t notify_bytes = 0;    // what a write to it changes, from base
   uint32_t element_bytes = 0;   // a texture subresource's own (planes differ: depth, stencil)
   uint32_t plane = 0;
+  // A texture subresource whose elements lie by a swizzle pattern: its texture's layout (the
+  // caller's, alive while the surface is used), the subresource and the texture's start.
+  const TextureLayout* tiled = nullptr;
+  uint32_t subresource = 0;
+  uint64_t texture = 0;
   uint64_t at(uint32_t x, uint32_t y, uint32_t z, uint32_t bytes) const {
+    if (tiled) return texture + texture_element_offset(*tiled, subresource, x, y, z);
     return base + z * slice_pitch + y * row_pitch + uint64_t{x} * bytes;
   }
 };
@@ -128,6 +145,13 @@ bool texture_surface(const void* resource, uint32_t subresource, Surface& s, Tex
     s.base = address + sub.offset;
     s.notify_bytes = s.slice_pitch * sub.depth;
   }
+  if (subresource_tiled(l, subresource)) {
+    s.tiled = &l;
+    s.subresource = subresource;
+    s.texture = address;
+    s.base = address + sub.offset;
+    s.notify_bytes = sub.in_tail ? block_bytes : sub.size;
+  }
   return true;
 }
 
@@ -145,6 +169,25 @@ bool footprint_surface(const D3D12_TEXTURE_COPY_LOCATION& loc, uint32_t element_
   s.slice_pitch = uint64_t{f.RowPitch} * s.rows;
   s.notify_bytes = s.slice_pitch * s.depth;
   (void)element_bytes;
+  return true;
+}
+
+// A texel copy into a swizzled texture subresource: the program places each element by the
+// pattern (TexelCopy::pattern). False for thick layouts (3D blocks), which the program does not place.
+bool aim_at_pattern(const TextureLayout& l, const Surface& s, uint32_t dx, uint32_t dy, uint32_t dz, TexelCopy& t) {
+  if (l.thick) return false;
+  const SubresourceLayout& sub = l.subresources[s.subresource];
+  const uint32_t eb = s.element_bytes;
+  const uint32_t index = swizzle_pattern_index(l.swizzle_mode, static_cast<uint32_t>(std::countr_zero(eb)));
+  if (index == UINT32_MAX) return false;
+  const uint32_t layer = l.layers > 1 ? (s.subresource / l.mips) % l.layers : 0;
+  t.pattern = index + 1;
+  t.to = s.base + uint64_t{dz} * sub.row_pitch * sub.padded_rows;  // a thin 3D texture's slice
+  t.pitch = sub.in_tail ? (sub.block_width ? sub.block_width : l.block_width) : sub.row_pitch / eb;
+  t.corner_x = dx + (sub.in_tail ? sub.tail_x : 0);
+  t.corner_y = dy + (sub.in_tail ? sub.tail_y : 0);
+  t.pattern_z = layer + dz;
+  t.row_pitch = t.slice_pitch = 0;
   return true;
 }
 
@@ -250,11 +293,23 @@ void copy_texture_region(const Command& c, const Recording& r) {
     return skipped(what, !dst_texture ? "copy: texture the GPU writes to a footprint, on the CPU"
                                       : "copy: texture the GPU writes to a texture, on the CPU");
   }
+  // A row at a time: read whole from rows, element by element from a swizzled side; written
+  // the same way.
+  std::vector<uint8_t> row(uint64_t{w} * eb);
   for (uint32_t z = 0; z < d; ++z) {
     for (uint32_t y = 0; y < h; ++y) {
-      if (!move_bytes(sd.at(dx, dy + y, dz + z, eb), ss.at(x0, y0 + y, z0 + z, eb), uint64_t{w} * eb)) {
-        return skipped("CopyTextureRegion outside readable memory");
+      bool ok = true;
+      if (!ss.tiled) {
+        ok = read_bytes(ss.at(x0, y0 + y, z0 + z, eb), row.data(), row.size());
+      } else {
+        for (uint32_t x = 0; ok && x < w; ++x) ok = read_bytes(ss.at(x0 + x, y0 + y, z0 + z, eb), row.data() + uint64_t{x} * eb, eb);
       }
+      if (ok && !sd.tiled) {
+        ok = write_bytes(sd.at(dx, dy + y, dz + z, eb), row.data(), row.size());
+      } else {
+        for (uint32_t x = 0; ok && x < w; ++x) ok = write_bytes(sd.at(dx + x, dy + y, dz + z, eb), row.data() + uint64_t{x} * eb, eb);
+      }
+      if (!ok) return skipped("CopyTextureRegion outside readable memory");
     }
   }
   notify_title_write(sd.base, sd.notify_bytes);
@@ -360,6 +415,7 @@ bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out) {
   out.slice_pitch = sd.slice_pitch;
   out.notify_at = sd.base;
   out.notify_bytes = sd.notify_bytes;
+  if (sd.tiled && !aim_at_pattern(*sd.tiled, sd, dx, dy, dz, out)) return no("into a texture in 3D blocks");
   return true;
 }
 
@@ -450,6 +506,7 @@ bool plan_resource_copy(const Command& c, std::vector<TexelCopy>& out, ID3D12Res
     t.slice_pitch = ds.slice_pitch;
     t.notify_at = ds.base;
     t.notify_bytes = ds.notify_bytes;
+    if (ds.tiled && !aim_at_pattern(*ds.tiled, ds, 0, 0, 0, t)) return no("into a texture in 3D blocks");
     out.push_back(t);
   }
   return !out.empty();

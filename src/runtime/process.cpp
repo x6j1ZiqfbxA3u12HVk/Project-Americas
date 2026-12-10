@@ -20,6 +20,7 @@
 #include "core/text.h"
 #include "runtime/console.h"
 #include "runtime/constant_ring.h"
+#include "runtime/descriptor_marks.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/gdk/runtime.h"
@@ -600,6 +601,7 @@ bool TitleProcess::bind(MappedImage& m, std::string& error) {
         error = "cannot bind " + im.dll + "!" + (f.by_ordinal ? "#" + std::to_string(f.ordinal) : f.name);
         return false;
       }
+      address = descriptor_marks_import(im.dll, f.name, address);  // the runtime's memcpy and the like mark (descriptor_marks.h)
       iat[k] = reinterpret_cast<uint64_t>(address);
     }
     if (im.delay_load && im.module_handle_rva) {
@@ -624,6 +626,7 @@ bool TitleProcess::prepare(MappedImage& m, bool is_executable, std::string& erro
     install_watchdog_patience(m.base, m.size);
     install_title_settings(m.base, m.size);  // ray tracing off (title_settings.h)
     install_constant_alignment(m.base, m.size);  // constant buffers on 256 bytes (constant_ring.h)
+    install_descriptor_marks(m.base, m.size);    // the table fillers' stores mark their slots (descriptor_marks.h)
   }
   return true;
 }

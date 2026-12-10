@@ -26,7 +26,11 @@ Programs& programs() {
 struct Slots {
   std::mutex lock;
   std::condition_variable freed;
-  int size = 2, used = 0;
+  // A slot a hardware thread, game runs too: two left the world's first compute pipelines (10 to
+  // 20 KiB of DXIL) queued 75 to 260 s behind graphics compiles, their dispatches skipped, and
+  // the game stood at its loading (2026-12-09). The commit one compile adds, measured over 251
+  // slow ones: mostly under 1 GiB, at most 3.7 GiB; programs over 1 MiB compile alone.
+  int size = std::max(2, static_cast<int>(std::thread::hardware_concurrency())), used = 0;
   std::multiset<int64_t> waiting;  // the request order of each thread waiting for a slot
 };
 

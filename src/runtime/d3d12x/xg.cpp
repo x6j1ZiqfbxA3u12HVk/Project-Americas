@@ -155,8 +155,24 @@ HRESULT WINAPI copy_into_subresource(TextureComputer* self, void* memory, UINT p
   const uint64_t slice_bytes = uint64_t{s.row_pitch} * s.padded_rows;
   auto* to = static_cast<uint8_t*>(memory) + s.offset;
   const auto* from = static_cast<const uint8_t*>(linear);
+  if (subresource_tiled(self->layout, subresource)) {
+    // Each element to its place by the mode's swizzle pattern, as uploads read it back.
+    const uint32_t eb = self->layout.element_bytes;
+    const uint64_t row = row_pitch ? row_pitch : row_bytes, slice = slice_pitch ? slice_pitch : row * s.rows;
+    auto* base = static_cast<uint8_t*>(memory);
+    for (uint32_t z = 0; z < s.depth; ++z) {
+      for (uint32_t y = 0; y < s.rows; ++y) {
+        for (uint32_t x = 0; x < s.width_elements; ++x) {
+          std::memcpy(base + texture_element_offset(self->layout, subresource, x, y, z), from + z * slice + y * row + uint64_t{x} * eb, eb);
+        }
+      }
+    }
+    notify_title_write(reinterpret_cast<uint64_t>(to), s.in_tail ? self->layout.block_bytes : s.size);
+    return S_OK;
+  }
   if (s.in_tail) {
-    // In the mip tail: row by row from (tail_x, tail_y) of the tail block, as the upload reads it.
+    // In the mip tail of a mode without a pattern: row by row from (tail_x, tail_y) of the tail
+    // block, as the upload reads it.
     const uint32_t eb = self->layout.element_bytes, pitch = self->layout.block_width;
     for (uint32_t y = 0; y < s.rows; ++y) {
       const uint64_t at = (uint64_t{s.tail_y + y} * pitch + s.tail_x) * eb;
@@ -188,9 +204,7 @@ uint64_t WINAPI element_offset(TextureComputer* self, UINT plane, UINT mip, uint
   if (sub >= l.subresources.size()) return 0;
   const SubresourceLayout& s = l.subresources[sub];
   if (x >= s.width_elements || y >= s.rows) return 0;
-  uint64_t at = texture_element_offset(l, sub, static_cast<uint32_t>(x), y);
-  if (three_d) at += uint64_t{z} * s.row_pitch * s.padded_rows;
-  return at;
+  return texture_element_offset(l, sub, static_cast<uint32_t>(x), y, three_d ? z : 0);
 }
 
 // Slot 9: CopyFromSubresource(linear data, row pitch, slice pitch, texture memory, plane,
@@ -204,11 +218,10 @@ HRESULT WINAPI copy_from_subresource(TextureComputer* self, void* linear, UINT r
   const uint32_t eb = l.element_bytes;
   const auto* from = static_cast<const uint8_t*>(memory);
   auto* to = static_cast<uint8_t*>(linear);
-  const uint64_t slice_bytes = uint64_t{s.row_pitch} * s.padded_rows;
   for (uint32_t z = 0; z < s.depth; ++z) {
     for (uint32_t y = 0; y < s.rows; ++y) {
       for (uint32_t x = 0; x < s.width_elements; ++x) {
-        const uint64_t at = texture_element_offset(l, subresource, x, y) + z * slice_bytes;
+        const uint64_t at = texture_element_offset(l, subresource, x, y, z);
         std::memcpy(to + uint64_t{z} * slice_pitch + uint64_t{y} * row_pitch + uint64_t{x} * eb, from + at, eb);
       }
     }

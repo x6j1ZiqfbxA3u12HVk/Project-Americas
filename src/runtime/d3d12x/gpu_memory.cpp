@@ -99,12 +99,18 @@ struct GpuMemory {
       name_pool_page(entries[k], page, true);
       entry = entries[k];
       if (!va_wanted.empty() && va_wanted.count(page)) va_changes.push_back(page);  // the mirror shows its new page
-      // A root view's run grows as the title maps pages right after it (in the same segment), with
-      // the pages already mapped after those.
-      if (entry && !va_root.empty() && page % kVaSegmentPages && va_root.count(page - 1) && va_root.insert(page).second) {
-        want_va(page);
-        const uint64_t end = mapped_run_end(page, (page / kVaSegmentPages + 1) * kVaSegmentPages);
-        for (uint64_t q = page + 1; q <= end && va_root.insert(q).second; ++q) want_va(q);
+      // A root view's run grows as the title maps pages right after it (in its segment), with the
+      // pages already mapped after those.
+      if (entry && !va_root.empty()) {
+        const uint64_t s0 = va_segment_of(page);
+        for (const uint64_t seg : {s0, s0 - 1}) {
+          if (seg > s0 || page == seg * kVaStridePages || !va_root.count(va_key(page - 1, seg)) || !va_root.insert(va_key(page, seg)).second) {
+            continue;
+          }
+          want_va(page);
+          const uint64_t end = mapped_run_end(page, va_segment_end(seg));
+          for (uint64_t q = page + 1; q <= end && va_root.insert(va_key(q, seg)).second; ++q) want_va(q);
+        }
       }
     }
     pending.emplace_back(first, std::move(entries));
@@ -126,14 +132,29 @@ struct GpuMemory {
   // when a view first lands in it: one buffer over all of it (1 TiB, the device's limit being 47
   // bits a resource) was made, and the device was removed at once (run 13: DXGI_ERROR_INVALID_CALL,
   // no work in flight). 4 GiB segments lost it the same way (run 15, DXGI_ERROR_INVALID_CALL with
-  // no work in flight, 4 made); 1 GiB ones did not (run 14, 9 made). Root views' runs are short
-  // (run 15: 14-59 pages in all), so a range across a segment's end is rare; it is not mirrored.
+  // no work in flight, 4 made); 1 GiB ones did not (run 14, 9 made).
+  // The segments overlap by half: segment s covers [s * kVaStride, s * kVaStride + kVaSegment), and
+  // a view takes the one that starts last at or below it, so at least kVaStride of the title's
+  // addresses after its start are in its buffer. A root view reads on past its address as far as
+  // its buffer goes, which nothing says, and the console's memory goes on there; with segments end
+  // to end, a mesh program's root view in 0x700000000-0x740000000 read on past its segment's end
+  // into the device's unmapped addresses (run 96: a page fault at the segment's buffer's end, the
+  // title's 0x740000000 being another buffer elsewhere). A page is shown in each segment views have
+  // landed in that covers it (va_used): two at most.
   static constexpr uint64_t kVaSegment = uint64_t{1} << 30;
+  static constexpr uint64_t kVaStride = kVaSegment / 2;
   static constexpr uint64_t kVaSegmentPages = kVaSegment / kPage;
+  static constexpr uint64_t kVaStridePages = kVaStride / kPage;
+  // The segment a view starting on `page` takes; the page after segment `seg`'s end; a mirror
+  // page's key in va_tile and va_root (a page is in segments s and s - 1, told apart by parity).
+  static uint64_t va_segment_of(uint64_t page) { return page / kVaStridePages; }
+  static uint64_t va_segment_end(uint64_t seg) { return seg * kVaStridePages + kVaSegmentPages; }
+  static uint64_t va_key(uint64_t page, uint64_t seg) { return page << 1 | (seg & 1); }
   std::unordered_map<uint64_t, ComPtr<ID3D12Resource>> va_segments;  // by segment number (lock)
+  std::unordered_set<uint64_t> va_used;  // the segments views have landed in (pending_lock); kept over a reattach
   bool va_refused = false;  // the device makes no reserved buffer of a segment's size
   std::unordered_set<uint64_t> va_wanted;          // GPU pages views read through the mirror (pending_lock)
-  std::unordered_set<uint64_t> va_root;            // of them, those of root views' runs (pending_lock)
+  std::unordered_set<uint64_t> va_root;            // of them, those of root views' runs, by va_key (pending_lock)
   std::vector<uint64_t> va_changes;                // of them, those whose entry or tile changed since (pending_lock)
   // The last page p in [page, stop) with every page of [page, p] mapped (page itself is). Under
   // pending_lock.
@@ -151,11 +172,11 @@ struct GpuMemory {
     }
     return p;
   }
-  std::unordered_map<uint64_t, int32_t> va_tile;   // the tile each mirror page shows now (lock)
+  std::unordered_map<uint64_t, int32_t> va_tile;   // the tile each mirror page shows now, by va_key (lock)
   // Segment `seg`'s buffer, made if need be; null when it cannot be. Under lock.
   ID3D12Resource* va_segment(uint64_t seg) {
     if (const auto it = va_segments.find(seg); it != va_segments.end()) return it->second.Get();
-    if (va_refused || lost || !device || ((seg + 1) * kVaSegment) > (uint64_t{1} << kAddressBits)) return nullptr;
+    if (va_refused || lost || !device || seg * kVaStride + kVaSegment > (uint64_t{1} << kAddressBits)) return nullptr;
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kVaSegment, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     ComPtr<ID3D12Resource> b;
@@ -165,11 +186,11 @@ struct GpuMemory {
            "by pool page", format_bytes(kVaSegment).c_str());
       return nullptr;
     }
-    b->SetName(widen("title GPU addresses 0x" + hex(seg * kVaSegment) + " (mirror of lazy-pool pages)").c_str());
+    b->SetName(widen("title GPU addresses 0x" + hex(seg * kVaStride) + " (mirror of lazy-pool pages)").c_str());
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
-      logf("gpu memory: the title's GPU addresses 0x%s-0x%s mirrored in a reserved buffer, at GPU 0x%s (%zu segments)", hex(seg * kVaSegment).c_str(),
-           hex((seg + 1) * kVaSegment).c_str(), hex(b->GetGPUVirtualAddress()).c_str(), va_segments.size() + 1);
+      logf("gpu memory: the title's GPU addresses 0x%s-0x%s mirrored in a reserved buffer, at GPU 0x%s (%zu segments)", hex(seg * kVaStride).c_str(),
+           hex(seg * kVaStride + kVaSegment).c_str(), hex(b->GetGPUVirtualAddress()).c_str(), va_segments.size() + 1);
     }
     return va_segments.emplace(seg, std::move(b)).first->second.Get();
   }
@@ -197,8 +218,6 @@ struct GpuMemory {
     {
       std::lock_guard p(pending_lock);
       for (const uint64_t page : pages) {
-        const uint64_t seg = page / kVaSegmentPages;
-        if (!va_segment(seg)) continue;
         int32_t t = -1;
         const uint32_t e = known_entry(page);
         if (const auto w = e ? lazy_by_window.find(e >> 16) : lazy_by_window.end(); w != lazy_by_window.end()) {
@@ -206,21 +225,27 @@ struct GpuMemory {
           if (c != lazy_chunks.end() && c->second.vram && (e & 0xFFFF) < c->second.pages) t = c->second.tile[e & 0xFFFF];
           if (t >= 0 && !tile_heaps[t / kTilesPerHeap].heap) t = -1;
         }
-        const auto now = va_tile.find(page);
-        if ((now == va_tile.end() ? -1 : now->second) == t) continue;
-        const D3D12_TILED_RESOURCE_COORDINATE at{static_cast<UINT>(page % kVaSegmentPages), 0, 0, 0};
-        if (t < 0) {
-          nulls[seg].at.push_back(at);
-          if (now != va_tile.end()) {
-            va_tile.erase(now);
-            --va_mapped;
+        // In each segment views landed in that covers the page (s0, and s0 - 1 unless s0 is 0).
+        const uint64_t s0 = va_segment_of(page);
+        for (const uint64_t seg : {s0, s0 - 1}) {
+          if (seg > s0 || !va_used.count(seg) || !va_segment(seg)) continue;
+          const uint64_t key = va_key(page, seg);
+          const auto now = va_tile.find(key);
+          if ((now == va_tile.end() ? -1 : now->second) == t) continue;
+          const D3D12_TILED_RESOURCE_COORDINATE at{static_cast<UINT>(page - seg * kVaStridePages), 0, 0, 0};
+          if (t < 0) {
+            nulls[seg].at.push_back(at);
+            if (now != va_tile.end()) {
+              va_tile.erase(now);
+              --va_mapped;
+            }
+          } else {
+            Group& g = maps[{seg, t / static_cast<int32_t>(kTilesPerHeap)}];
+            g.at.push_back(at);
+            g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
+            if (now == va_tile.end()) ++va_mapped;
+            va_tile[key] = t;
           }
-        } else {
-          Group& g = maps[{seg, t / static_cast<int32_t>(kTilesPerHeap)}];
-          g.at.push_back(at);
-          g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
-          if (now == va_tile.end()) ++va_mapped;
-          va_tile[page] = t;
         }
       }
     }
@@ -316,6 +341,16 @@ struct GpuMemory {
   UINT step = 0;
   uint32_t next_view = shader::kFeedbackView;  // the lowest index handed out to a texture view so far (the feedback and null views above)
   std::vector<uint32_t> free_views;  // given back (release_view_slot), handed out first
+  // Lifted mode's texture views: numbered from kViewSlots up, in CPU-only heaps of kViewSlots
+  // slots made as they fill (as many as the title's textures need); the native heaps copy them
+  // (native_views.cpp) and no program reads the translated heap's. Its 65536 slots (a layout the
+  // translated programs keep) are the windows' then: run 73 (2026-12-09) had 60,924 textures alive,
+  // their views took every slot, no window opened after (11,613 refused, 220,151 buffer views
+  // made null) and the GPU hung in a draw.
+  std::vector<ComPtr<ID3D12DescriptorHeap>> lifted_heaps;
+  std::vector<uint32_t> lifted_live;  // a bit a lifted view handed out (a reattach forgets them)
+  uint32_t next_lifted = kViewSlots;
+  std::vector<uint32_t> free_lifted;
   std::vector<uint32_t> live = std::vector<uint32_t>(kHeapSize / 32, 0u);  // slots in use (view_slot_bits)
   uint64_t live_generation = 0;
   void set_live(uint32_t n, bool on) {
@@ -941,6 +976,10 @@ struct GpuMemory {
     ++live_generation;
     next_view = shader::kFeedbackView;
     free_views.clear();
+    lifted_heaps.clear();
+    lifted_live.clear();
+    next_lifted = kViewSlots;
+    free_lifted.clear();
     if (!make_device_objects()) return false;
     for (TileHeap& t : tile_heaps) {
       D3D12_HEAP_DESC hd{};
@@ -1385,25 +1424,32 @@ struct GpuMemory {
     // 566,878 buffer views were null in run 10 for want of this. Through the mirror of the title's
     // GPU addresses (va_segment): every page of the range at its own GPU address. A root view
     // (`reach`) reads on past its address, as far as the title maps pages in a row.
-    const uint64_t seg = page / kVaSegmentPages;
+    const uint64_t seg = va_segment_of(page);
     if (const uint32_t e = known_entry(page);
-        e && lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) && last / kVaSegmentPages == seg) {
+        e && lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) && last < va_segment_end(seg)) {
       if (ID3D12Resource* mirror = va_segment(seg)) {
+        if (va_used.insert(seg).second) {
+          // A segment new to views: the pages views read through the one it overlaps are shown in
+          // it too (remap_va, at the next flush).
+          for (const uint64_t q : va_wanted) {
+            if (q >= seg * kVaStridePages && q < va_segment_end(seg)) va_changes.push_back(q);
+          }
+        }
         if (!reach) {
           for (uint64_t q = page; q <= last; ++q) want_va(q);
-        } else if (!va_root.count(page)) {
+        } else if (!va_root.count(va_key(page, seg))) {
           // A root view reads on to its buffer's end, which nothing says (the reference's copies:
           // to the copy's end): every page the title maps from it on in a row, to the segment's
           // end; and the pages it maps after them later (add_pending). With 64 MiB of them, run 14's
           // mesh programs read zeros from their geometry heaps and the GPU hung.
-          const uint64_t end = mapped_run_end(page, (seg + 1) * kVaSegmentPages);
+          const uint64_t end = mapped_run_end(page, va_segment_end(seg));
           for (uint64_t q = page; q <= end; ++q) {
-            va_root.insert(q);
+            va_root.insert(va_key(q, seg));
             want_va(q);
           }
         }
         *resource = mirror;
-        *offset = address - seg * kVaSegment;
+        *offset = address - seg * kVaStride;
         return true;
       }
     }
@@ -1505,8 +1551,48 @@ struct GpuMemory {
     return why;
   }
 
-  // A heap index for a texture view, from the top down; 0 when the heap is full.
+  // Lifted view `n`'s slot ({} for one not in a heap made on this device).
+  D3D12_CPU_DESCRIPTOR_HANDLE lifted_handle(uint32_t n) const {
+    if (n < kViewSlots) return {};
+    const uint32_t k = n - kViewSlots;
+    if (k / kViewSlots >= lifted_heaps.size()) return {};
+    D3D12_CPU_DESCRIPTOR_HANDLE h = lifted_heaps[k / kViewSlots]->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += SIZE_T{k % kViewSlots} * step;
+    return h;
+  }
+  bool lifted_handed_out(uint32_t n) const {
+    const uint32_t k = n - kViewSlots;
+    return n >= kViewSlots && k / 32 < lifted_live.size() && (lifted_live[k / 32] & (1u << (k % 32)));
+  }
+
+  // A lifted mode texture view's number (lifted_heaps); 0 only when D3D12 makes no more heaps.
+  uint32_t allocate_lifted_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
+    uint32_t n = 0;
+    if (!free_lifted.empty()) {
+      n = free_lifted.back();
+      free_lifted.pop_back();
+    } else {
+      if (next_lifted == UINT32_MAX) return 0;
+      if ((next_lifted - kViewSlots) / kViewSlots >= lifted_heaps.size()) {
+        D3D12_DESCRIPTOR_HEAP_DESC d{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViewSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        ComPtr<ID3D12DescriptorHeap> h;
+        if (FAILED(device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&h)))) return fail("no heap for more texture views"), 0;
+        lifted_heaps.push_back(std::move(h));
+        lifted_live.resize(lifted_heaps.size() * (kViewSlots / 32), 0u);
+        logf("gpu memory: texture views: heap %zu made (%zu views)", lifted_heaps.size(), lifted_heaps.size() * size_t{kViewSlots});
+      }
+      n = next_lifted++;
+    }
+    const uint32_t k = n - kViewSlots;
+    lifted_live[k / 32] |= 1u << (k % 32);
+    if (handle) *handle = lifted_handle(n);
+    return n;
+  }
+
+  // A heap index for a texture view, from the top down; 0 when the heap is full. Lifted mode:
+  // allocate_lifted_view.
   uint32_t allocate_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
+    if (lifted_mode()) return allocate_lifted_view(handle);
     uint32_t n = 0;
     if (!free_views.empty()) {
       n = free_views.back();
@@ -1526,6 +1612,20 @@ struct GpuMemory {
   // A slot given back: a null view in it until it is handed out again (no submitted work reads
   // it by then; one that still did would read zeros, not the memory of the texture it viewed).
   void release_view(uint32_t n) {
+    if (n >= kViewSlots) {
+      if (!lifted_handed_out(n)) return;  // (a reattach forgot it)
+      D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+      v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      v.Texture2D.MipLevels = 1;
+      device->CreateShaderResourceView(nullptr, &v, lifted_handle(n));  // copied from it later: a null view
+      present::check_removed(device, "CreateShaderResourceView", [&] { return present::describe_srv(nullptr, &v); });
+      const uint32_t k = n - kViewSlots;
+      lifted_live[k / 32] &= ~(1u << (k % 32));
+      free_lifted.push_back(n);
+      return;
+    }
     if (!n || n >= kHeapSize || n >= shader::kFeedbackView || n < windows.size()) return;
     if (!(live[n >> 5] & (1u << (n & 31)))) return;  // not handed out (on this device: a reattach freed every view)
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
@@ -1779,7 +1879,7 @@ std::string host_memory_fault_owner(uint64_t va) {
     against("window " + std::to_string(n) + (n == m.pool_window ? " (the physical page pool)" : " over 0x" + hex(w.base)), w.buffer->GetGPUVirtualAddress(), size);
   }
   for (const auto& [seg, r] : m.va_segments) {
-    if (r) against("the mirror's segment " + std::to_string(seg) + " (title 0x" + hex(seg * GpuMemory::kVaSegment) + ")", r->GetGPUVirtualAddress(), GpuMemory::kVaSegment);
+    if (r) against("the mirror's segment " + std::to_string(seg) + " (title 0x" + hex(seg * GpuMemory::kVaStride) + ")", r->GetGPUVirtualAddress(), GpuMemory::kVaSegment);
   }
   if (m.heap) against("the translated heap", m.heap->GetGPUDescriptorHandleForHeapStart().ptr, uint64_t{kHeapSize} * m.step);
   if (m.table) against("the page table", m.table->GetGPUVirtualAddress(), m.table->GetDesc().Width);
@@ -1800,22 +1900,22 @@ std::string host_root_reach(uint64_t address) {
   if (!g.owns_lock()) return "(the memory's lock was held)";
   std::unique_lock p(m.pending_lock, std::try_to_lock);
   if (!p.owns_lock()) return "(the page table's lock was held)";
-  const uint64_t page = address / kPage, seg = page / GpuMemory::kVaSegmentPages;
+  const uint64_t page = address / kPage, seg = GpuMemory::va_segment_of(page);
   const uint32_t first = m.known_entry(page);
   if (!first) return "its page is not mapped";
   const bool lazy = m.lazy_ids[(first >> 16) & 0xFFFF].load(std::memory_order_relaxed);
-  const uint64_t end = m.mapped_run_end(page, (seg + 1) * GpuMemory::kVaSegmentPages);
+  const uint64_t end = m.mapped_run_end(page, GpuMemory::va_segment_end(seg));
   uint64_t shown = 0, committed = 0, untiled = 0, asked = 0, root = 0;
   for (uint64_t q = page; q <= end; ++q) {
     asked += m.va_wanted.count(q);
-    root += m.va_root.count(q);
+    root += m.va_root.count(GpuMemory::va_key(q, seg));
     const uint32_t e = m.known_entry(q);
     if (!m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) ++committed;
-    else if (const auto t = m.va_tile.find(q); t != m.va_tile.end() && t->second >= 0) ++shown;
+    else if (const auto t = m.va_tile.find(GpuMemory::va_key(q, seg)); t != m.va_tile.end() && t->second >= 0) ++shown;
     else ++untiled;
   }
   return std::string(lazy ? "lazy-pool page" : "committed-pool page") + "; mapped on for " + std::to_string(end - page + 1) + " pages (" +
-         format_bytes((end - page + 1) * kPage) + ", to the segment's end " + std::to_string((seg + 1) * GpuMemory::kVaSegmentPages - page) +
+         format_bytes((end - page + 1) * kPage) + ", to the segment's end " + std::to_string(GpuMemory::va_segment_end(seg) - page) +
          "): asked of the mirror " + std::to_string(asked) + " (of root runs " + std::to_string(root) + "), shown " + std::to_string(shown) +
          ", the committed pool's " + std::to_string(committed) + ", lazy without a tile " + std::to_string(untiled) +
          (m.va_tile.empty() ? " (the mirror's tiles already forgotten)" : "");
@@ -1830,6 +1930,7 @@ D3D12_GPU_VIRTUAL_ADDRESS host_root_address(uint64_t address) {
 D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
+  if (m && index >= kViewSlots) return m->lifted_handle(index);  // a lifted view's slot is its only one
   if (!m || !m->twins || !index || index >= kHeapSize) return {};
   D3D12_CPU_DESCRIPTOR_HANDLE h = m->twins->GetCPUDescriptorHandleForHeapStart();
   h.ptr += SIZE_T{index} * m->step;
@@ -1837,7 +1938,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
 }
 
 void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view) {
-  if (!native_heaps_on()) return;
+  if (!native_heaps_on() || index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
@@ -1848,7 +1949,7 @@ void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOU
 }
 
 void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view) {
-  if (!native_heaps_on()) return;
+  if (!native_heaps_on() || index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
@@ -2433,7 +2534,12 @@ std::string gpu_memory_counts() {
     va_asked = m.va_wanted.size();
     va_root = m.va_root.size();
     for (const uint64_t page : m.va_wanted) {
-      if (const auto t = m.va_tile.find(page); t != m.va_tile.end() && t->second >= 0) continue;
+      const uint64_t s0 = GpuMemory::va_segment_of(page);
+      const auto shown = [&](uint64_t seg) {
+        const auto t = seg <= s0 ? m.va_tile.find(GpuMemory::va_key(page, seg)) : m.va_tile.end();
+        return t != m.va_tile.end() && t->second >= 0;
+      };
+      if (shown(s0) || shown(s0 - 1)) continue;
       const uint32_t e = m.known_entry(page);
       ++not_shown[!e ? 2 : m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) ? 1 : 0];
     }

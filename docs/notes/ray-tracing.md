@@ -1,0 +1,124 @@
+# Ray tracing on the host's DXR (design, 2026-12-10)
+
+The interior is dark because the title's indirect light is ray traced and nothing on the PC traces
+it (series-s-picture.md, run 97): 12 trace programs and the 52 programs of the console's structure
+builder are not lifted. ref\larp-main's FAQ says the same of its build without host ray tracing:
+"dark indirect lighting". The title's settings turn its ray-traced effects off; this lighting is
+not one of them.
+
+## Sources
+
+- GDK `rt-standalone.md`: the title's ray queries are the XDXRStandaloneTraverse headers, whose
+  `XboxRayQuery` "mirrors the RayQuery object from DXR 1.1", "nearly 1:1"; the walk of the
+  console's own structure format is inlined into each program (`image_bvh*_intersect_ray` and
+  loads of nodes by address).
+- GDK `rt-xdxr.md`, `rt-bvhbuilders.md`: structures come from the builder: offline-built bottom
+  levels loaded dehydrated and rehydrated on the GPU, top levels built at run time, batched.
+- GDK reference: `D3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2` (D3D12's
+  48-byte build description, then the post-build count at +48 and pointer at +56, the XDXR stream
+  description at +64: 80 bytes), `RehydrateRaytracingAccelerationStructureBatchedX` (D3D12's
+  48-byte descriptions; "each description must match the original inputs used when building
+  the acceleration structure offline"; no scratch; in place).
+- The title imports from `XboxBvhBuilder.dll` (game_scarlett_master.exe's import table, read
+  2026-12-10): the constructor `XboxBvhBuilder(ID3D12Device11*, bool)`, the destructor,
+  `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`,
+  `CopyRaytracingAccelerationStructure(list, dest, source, mode)`,
+  `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream, info)`,
+  `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs, const UINT64*)`,
+  `Set64BitMortonCodes(bool)`. The DLL's other five exports are not imported.
+- ref\larp-main (`crates\larp-gpu\src\bvh.rs`, `rt.rs`, `crates\larp-shader\src\emit\sites.rs`):
+  the same approach on its translator: the DLL's calls hooked at the title's imports and answered
+  with host DXR structures; each inlined walk replaced by a host ray query. Its findings used here,
+  each to be checked on our runs: the console's packed index format 53 and quantised vertex
+  format 16 (decoded to R16_UINT and R32G32B32_FLOAT by passes of its own); the stride's bit 15
+  swapping corners 0 and 2 of a packed triangle; a geometry's transform written by the title
+  only where it makes the record (read at the call); instance flags' byte holding 0xC0, which is
+  no D3D12 flag; the title's compacted-size readback a CopyBufferRegion of 8 bytes; the stream
+  description null at every prebuild.
+- Run 99 (census): the title makes 5 views of structures in all, each once, with
+  CreateShaderResourceView (Location = a title address: 0xa18808800, 0x9dc579200, 0x9dc866200,
+  0x9dca06600, 0x9dca17a00). Its top levels are rebuilt in place at fixed addresses.
+- This PC: RX 9060 XT (RDNA4), DXR tier 1.1 and up: traversal on its ray-tracing hardware.
+
+## Why the host's DXR and not the console's structures
+
+The other way (my message to the lift worker of 2026-12-09) ran the 52 builder programs lifted
+and walked the console's nodes in the lifted programs: every program reading title memory by
+address through 512 MiB windows over the mirror, every page they read given a tile, and the node
+test done in shader arithmetic. With the host's DXR, none of that exists: no builder programs, no
+console node format, no reads by address, no windows; the builds are the driver's and the
+traversal the card's. The console's walk is the XboxRayQuery API compiled for its hardware; its
+PC form is RayQuery.
+
+## The two halves
+
+**Lift (the lift worker, message 2026-12-10).** In the 64 trace programs' PC form, the kind-16
+resource is a `RaytracingAccelerationStructure` at the register and space its console record
+gives, and each walk is a RayQuery: TraceRayInline at the walk's entry with the ray, flags, mask
+and t min the walk reads; the values the code after it reads given by the query's getters
+(committed status, t, barycentrics, hit kind, instance id, index and contribution, geometry and
+primitive index); a walk with an any-hit body a Proceed loop around the body. The 52 builder
+programs are not lifted. The console form is unchanged.
+
+**Runtime (mine).**
+
+1. **The builder's imports served** (`src/runtime/hle/bvh_builder.cpp`, beside fidelityfx.cpp).
+   The constructor keeps the device; the destructor and `Set64BitMortonCodes` do nothing the host
+   needs (no Morton codes in a host build).
+2. **Prebuild.** The 24-byte D3D12 inputs and the 56-byte geometry descriptions in host form:
+   formats 53 and 16 as what their decodes give, other formats as given; the host device's sizes
+   are the answer, so every size the title holds for a structure and its scratch is the host's.
+   Inputs the host does not build (procedural, a format it does not take, an array of pointers)
+   are answered 0, the title's own word for no structure. A scratch of 0 for a structure with a
+   result is answered 256 (the title takes 0 as no structure too).
+3. **Structures in host buffers, named by the title's address.** A build, rehydrate or copy
+   names its destination by a title address; the host structure for it lies in our buffers
+   (D3D12 wants a structure in a buffer made in the acceleration-structure state, which no title
+   memory is). Ranges on 256 bytes in slabs, a large one in a buffer of its own; an update or a
+   build that fits is in place. Its title range is [dest, dest + the size the title was told);
+   the title's live ranges do not meet (it allocates by those sizes), so a structure placed over
+   another's start ends that one, as does the title unmapping the memory at its name
+   (gpu_memory's page table) and a reattach. Bytes alive go in the memory line: whether
+   structures outlive their title memory is measured, not assumed.
+4. **Build inputs.** Vertex, index and instance buffers are title memory: their host GPU
+   addresses come from gpu_memory (host_buffer_at: a window, the committed pool, the mirror),
+   and their bytes are current on the GPU as for any view. Formats 53 and 16 are decoded by two
+   passes of ours into a buffer of the call. Transforms are read at the call into the list's
+   upload memory.
+5. **Instances.** A top level's instance descriptions name bottom levels by title address, and
+   the title may write them on the GPU. A pass of ours rewrites each into a buffer of the call:
+   the bottom level's host address from a table of (title, host) pairs sorted by title address
+   (binary search), the flags byte cut to D3D12's four, an instance naming no host structure
+   given mask 0 (it keeps its place, so instance indices do not move), counted.
+6. **Compacted sizes.** A build whose post-build descriptions ask for the compacted size writes
+   it (EmitRaytracingAccelerationStructurePostbuildInfo, at the build) to the title's destination
+   through its host address, so the title's own copy of it reads the host's size. A compacting
+   copy compacts the host structure; a clone clones it.
+7. **Views.** A view of a structure (CreateShaderResourceView, dimension 11) at a title address
+   is a host view of the host top level named there, or of an empty top level of ours until the
+   first build there has run on the GPU (D3D12 traces only a built structure). The slots that
+   show each address are kept; the first build there, or a move to another buffer, makes them
+   again once its submission has run. Root views of a structure (if the lifted programs have
+   them) bind the same address.
+8. **What goes.** With the builder's calls served, its programs are never dispatched: the
+   builder detection and its all-or-none gate (pipeline.cpp `builder_pipeline`, list.cpp
+   `builder_runs`, `AMERICAS_BVH_BUILDER`) and the census of its root arguments go.
+9. **Reattach.** Structures are GPU memory and go with a lost device. Top levels are built every
+   frame; bottom levels are rehydrated once, at stream-in: each rehydrate's inputs are kept with
+   its structure and built again after a reattach.
+
+## Open (asked of the lift worker, 2026-12-10)
+
+- Which header variants the walks are (ShortStack, HT; inline any-hit or not).
+- Whether any program reads a hit triangle's positions (`XDXR_Get*HitTriangleVertexPositions`):
+  DXR has no getter for them, and the runtime would keep a copy of each bottom level's
+  positions (ref\larp-main keeps one).
+- Each program's register and space of its structure, and whether it is in a table or a root
+  view.
+
+## Measures
+
+- Picture: the interior's light against run 97's dark frames (frame 2000, same place).
+- Counts each 5 s: builds, rehydrates, copies, refusals by reason, instances with no host
+  structure, structures alive and their bytes, views shown host or empty.
+- Cost: GPU time of the builds (AMERICAS_GPU_TIMING), against the frame.

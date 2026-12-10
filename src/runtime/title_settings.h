@@ -6,11 +6,12 @@
 // flag)` (+0x1d70c40 in build 1.0.2.1) copies over the current one and applies: the boot preset,
 // the pending and the restart-pending blocks all pass through it (ref\larp-main,
 // crates\larp-game\src\hooks.rs `SettingsManager`, settings.rs for the fields). At its entry our
-// values go into the block. For now the title's own temporal upscaler on the Series S as well, not
-// AMD's FidelityFX, whose programs are not lifted yet (title_settings.cpp kPickRva).
+// values go into the block. The title's own temporal upscaler on the Series S as well (the user,
+// 2026-12-09), not AMD's FidelityFX (title_settings.cpp kPickRva).
 //
 // AMERICAS_TITLE_SETTINGS: `title` keeps the title's own values and upscaler; `upscaler=fidelityfx`
-// the title's upscaler pick (FidelityFX on a Series S); `name=value,...` sets those
+// the title's upscaler pick (FidelityFX on a Series S, on AMD's PC build when that is there);
+// `name=value,...` sets those
 // fields over ours (names below, title_settings.cpp `kFields`).
 
 #include <cstddef>

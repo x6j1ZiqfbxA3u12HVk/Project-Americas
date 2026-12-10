@@ -121,6 +121,18 @@ now; keep shrinking it). Meanwhile a lifted program on `prebuild-skip.txt` is no
 runs (its dispatches skipped, logged) until it is lifted anew (the entry then no longer stands,
 `skip_list`), so it no longer takes the process's commit.
 
+**Mesh pipelines from streams (2026-12-10).** The console numbers a pipeline stream's
+amplification and mesh shader subobjects 23 and 24 (PC: 24 and 25). Its own types start at 25,
+with sizes unknown; the reference says so (lobomfz--victory-xmem, victory-gpu pipeline.rs
+`subobject`). We read type 24 as an amplification shader and refused the pipeline.
+- Measured: every program the title passed as type 24 is a mesh program (DXIL kind 13 in its
+  container: 9f84c7e0, e096cd09, 3efee9fe). In runs 95 and 96, 36 stream pipelines had one, and
+  run 95 skipped 583 of their draws.
+- Now `host_subobject` renumbers the title's types; a type past 24 ends the stream's reading.
+- A stream with a mesh program is a lifted mesh pipeline (`make_host_mesh_pipeline`, the title's
+  root signature), and `pipeline_is_mesh` knows it.
+- `program_marker` finds a mesh program's console code by its stage (HwStage::Ms).
+
 **Device losses at the world's first frames (2026-12-09).** Two kinds, both around frame 1350-1500
 (runs 33-46): DXGI_ERROR_INVALID_CALL (runs 36, 38, 39, 43, 45) and DXGI_ERROR_DEVICE_HUNG with a
 page fault (runs 33, 34, 42, 44, 46). D3D12Core's text for the first is "Removing device due to
@@ -299,7 +311,7 @@ asked for as a Series X too (run 58). As a Series S the title upscales with AMD'
 the caps' 0x40 always set): it makes its resources with device slot 76, CreateCommittedResourceX
 (run 61 crashed on it), sizes its uploads with slot 38, GetCopyableFootprints (run 63: its HRESULT
 check threw), and asks pipeline slot 11 for a blob it may go without. Its 20 programs are in its
-DLL, not the game's archives (kept in cache\shadersuntime as .cpipe): until they are lifted
+DLL, not the game's archives (kept in cache\shaders\runtime as .cpipe): until they are lifted
 its passes are skipped and the 3D picture is black (run 66, after loading). For now the title
 upscales with its own temporal upscaler on the Series S too (the user, 2026-12-09): the pick's
 mode 7 (FidelityFX) is patched to 6 at +0x7e9414 (title_settings.cpp; `upscaler=fidelityfx` in
@@ -316,6 +328,123 @@ Memory as a Series S (run 62, 16.5 GiB of commit): video memory 9.7 GiB (ours 9.
 RAM 1.6 (uploads 1.0), the game's allocations 3.0 and images 0.18, heaps 1.9 (ours 0.5); the
 game's pages 5.0 GiB touched: the game holds 8.1 GiB (the console gives 7.8), our textures' copies
 in video memory are the rest.
+
+The defrag hang (runs 62, 65, 67): CS_DefragHeap_ProcessFreeRequests reads its request count
+from a CBV off D3D12's 256-byte alignment, so on an aligned copy (a shadow, native_views.cpp). A
+shadow nothing bound for a moment was given back at once, its slots made null, while lists not
+yet run by the GPU still named them: the CBV read zeros, the count less one (s_ff1 of 0, -1) made
+a loop of ~4 billion steps. Now a shadow is given back only when no slot is made on it (and after
+the fence of the lists that used it); one with slots, unbound for a while, is looked at again
+each 2 s and copied when the title's bytes changed. Each GPU snapshot now carries the shadow's
+bytes as well as the title's (`<name>-shadow`). Not done the same way yet: texture views the
+title releases (take_released) also null their slots at once.
+
+Compile slots (core/compile_state.cpp): DXC and driver compiles share one slot per hardware thread
+(two before: run 69 left the world's first compute pipelines, 10 to 20 KiB of DXIL, queued 75 to
+260 s behind graphics compiles, and the title's watchdog wrote address 0 at game+0x23cf683 when
+frames stalled). Programs over 1 MiB of DXIL still compile alone.
+
+Run 73 (lifted, Series S, the title's own upscaler): past the world load for the first time, the
+intro cinematic in 3D (its geometry and lights, the "NINE MONTHS AGO" card, lens flares), to
+172k storage and frame 2100. Texture views took the translated heap's 65536 slots (60,924
+textures alive), windows could not open (11,613 refused) and 220,151 buffer views were null.
+Lifted mode's texture views are numbered from 65536 up now, in CPU-only heaps made as they fill
+(gpu_memory.cpp, allocate_lifted_view; the native heaps copy them); the translated heap's slots
+are the windows'. Run 74: no window refused. Runs 74 and 76 lost the device (0x887a0001) at 120k
+on a 1280x720 texture of the console's format 119 (16-bit depth plane view) made from title
+memory as R24_UNORM_X8_TYPELESS: such textures are R16_UNORM now (119, 118) and R8_UINT (120,
+the stencil plane): their bytes in title memory, as ref\lobomfz--victory-xmem makes the depth
+plane (resource.rs: R16 typeless), title_texture_format.
+
+Hangs (0x887a0006) in the deferred lights' light-list draws: runs 57, 73, 75 and 79, each a cube
+or cone (36 or 42 indices) of pixel program 7fa880d52437ff03 (container
+5c6210acd4224aa0139c9c10baaafa1c_0, ps_light_proxy_conservative) after earlier draws of it in the
+same list finished. Its lift is not the game's program: lift-ps/semantics.tsv "differs: loop" (the
+game's 8 loops branch back on SCC, a scalar counter; ours on EXEC). The lifted DXIL has a path
+that never leaves its loop (block 1891, latch 1914): when the pixel is outside an entry's bounds
+the index is not advanced and the loop goes on, reading the same entry for ever; on the console
+the scalar counter moves on for every lane. Bit-identity, so the lift worker's (2026-12-09, sent
+with this evidence); 6,445 lifted pixel and 888 vertex programs differ in their loops, any of that
+shape can hang. Its UAVs were R32_UINT already (format 42; the views of run 79's snapshot), not
+R32_FLOAT as first read; R32_FLOAT UAVs are made R32_UINT anyway (buffers always, textures that
+cast to it): D3D12 runs atomics on R32_UINT and R32_SINT only, and the console's ignore the view's
+format (ref\larp-main emit/lower.rs).
+
+Run 78 (D3D12 debug layer) found three faults of ours, all gone in run 79 (passed run 78's mesh
+ExecuteIndirect hang at 164k, lost the device in 7fa8 at frame 1800+):
+- id 527: the shadow chunks' legacy barriers (COMMON to COPY_DEST) after a shader had read the
+  chunk in the same list (implicitly promoted). Enhanced buffer barriers now (shadow_barrier,
+  native_views.cpp): read accesses to COPY_DEST and back, no state to track.
+- ids 739/850 and 1296: textures of the console's 16-bit depth (118-120) made from title memory
+  have one plane (R16_UNORM, R8_UINT) but their layout had two: uploads copied the stencil plane
+  to subresource 1 of 1, and its footprint (all ones) gave the texel upload's Dispatch
+  5 x 720 x 4294967295 groups. Their layout keeps the plane the view reads now (layout_plane,
+  title_texture_plane).
+Open from run 79: id 666, mesh program 858580d514f5ff03 does not write TEXCOORD11/12 that pixel
+program 0e0980d5581bfe03 reads (r15, r16 free in the mesh program): D3D12 refuses the pipeline;
+the console gives such inputs the record's default value (PsInput.def). A lift option for the
+pixel program's unwritten inputs (their default) would make it. id 1088: windows asked over the
+read-only allocation at 0x100000000 (refused, retried every kRefusedRetryMs). At the loss video
+memory was full (14.4 of 14.4 GiB local).
+
+Run 80 crashed in the title's code: an execute violation at game+0x14c640, a function's first
+instruction, on a page of PAGE_EXECUTE_READ by the time the crash filter looked. The texture write
+watch (memory/write_watch.cpp) protects the pages asked for read-only first and puts back those
+that were not read-write: a watch asked over the title's code left it unexecutable for a moment.
+Both protects run under the watch lock; the fault handler now takes that lock for execute faults
+as for writes, and an access the page allows again runs again. Run 81 lost the device with
+DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887a0020; no GPU work unfinished, the fence moved 47 ms
+before) at 130k, video memory 14.4 of 14.5 GiB as at run 79's loss: textures 9.4 GiB (the tile
+pool), render targets 2.2 GiB (1,374), lazy tiles 960 MiB, the upkeep rings 1 GiB. Textures fill
+DXGI's whole budget (texture_budget) and nothing is left for what is made after them. The memory
+line now breaks the textures down (texture memory: by format, title memory described by more than
+one texture) and a "frames:" line gives frames a second, the longest frame and those over 66.7 ms
+every 5 s; DRED (on by default in runs) adds work per command, so speed is measured with -NoDred.
+
+Run 82 (-NoDred, CPU and GPU timing, the light-list draws skipped) measured the frame rate: 0.2
+to 0.7 frames a second while the world loaded, 2.7 to 3.3 in it; the GPU busy ~15%. While it
+loaded, applying the title's writes to textures (apply_title_writes) took 20-42 ms a submission:
+each write walked the textures by address from "the largest texture's size" before it, a size that
+only grew. Now each texture is also indexed by the 64 KiB blocks it touches (by_block) and the
+writes are sorted and merged first. In the world, five title threads record ~15,000
+ExecuteIndirect and ~10,000 Dispatch a second at 90-120 us each: their stacks (scripts\stacks.py,
+25 snapshots) waited on the native views' one lock in 35 of 55 samples (native_make_tables, at
+every bind), and the scan before each submission held that lock for its whole 4-6 ms, ~66 times a
+second (41% of the time; 17 of its 26.5 s comparing). The lock is now shared: a bind whose table
+slots are all made as it reads them only looks and refreshes its shadows (under it shared), the
+scan compares under it shared and makes what it found under it alone (a heap serial checks the
+heap is the one it compared). The scans make ~227,000 slots a second in the world (the title
+rewrites its descriptors each frame). CPU timing now also names a dispatch's pipeline lookups,
+the tables (and the wait for their lock), the rest of a bind, and ExecuteIndirect's setup and
+argument copy. Texture memory at 164k: 7.5 GiB on the card for 8.1 GiB of title memory, 7.1 GiB of
+it described again by 43,442 textures (views of other textures' memory, each its own copy):
+the largest share of video memory, and of the 4-7 GiB uploaded every 5 s.
+
+Runs 83 to 89 (2026-12-09) took the scan off the binds' lock and replaced most of its compare
+with marks. Run 83 (the lock shared) still queued every bind behind one that had to make a slot.
+It reached 192k and ended at the 900 s limit. The scan now compares lock-free snapshots of the
+heaps (HeapView) and takes the lock alone only to make what it found. Run 86, the heap compared
+that way with no marks, ran to 141k without a loss. The marks (descriptor_marks.h; the
+reference's descriptor_sites.rs and port_descriptors.rs) let the scan take only the slots
+written since the last scan. Runs 84 and 85 (the table fillers' stores and the frame allocator's
+copies) lost the device at 106k (0x887a0006), and run 87 (the CRT imports added) at 118k
+(0x887a0007). Each time, slots written without a mark had been made from what they held before.
+AMERICAS_DESCRIPTOR_WRITERS=1 traps the first write to a page of such slots. In run 87 it named
++0x4fd2b89, one of four two-store descriptor copies. Run 88 crashed at 8k: the stubs for those
+copies (137-139 bytes) ran into each other at a 128-byte stride. Run 89 (256-byte room for each)
+passed 106k and lost the device at 166k with DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887a0020) and
+video memory full, as run 81 did. Its writers of slots without a mark were the frame allocator's
+data in heap memory, our own view calls between write and mark, and +0x555ebb9 and +0x6de45.
+Those last two are d3d12_x.h's inlined CopyDescriptorsSimple and CreateConstantBufferView.
+docs/notes/descriptor-writes.md has the whole design from the GDK, the reference and the title:
+the device now sends the 11 inlined calls to its slots 17 and 24 (byte +0x18, as the reference's
+device does), and the four copy patches and the two memcpy call patches are gone. Run 90 (that
+change) reached 165k with no loss, and none of the 11 sites was among the writers of slots
+without a mark.
+
+Runs 69 to 72 and fidelityfx-pc-1/2 (2026-12-09) ran without `AMERICAS_PROGRAMS=lifted`: they ran
+translated programs, their pictures (white, magenta) and faults (CS_Gather_Classified_2) say nothing
+of lifted mode. scripts\run-game.ps1 now sets it unless `-Set` names AMERICAS_PROGRAMS.
 
 Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
 `AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);

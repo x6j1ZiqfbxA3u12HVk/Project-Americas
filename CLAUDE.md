@@ -4,7 +4,22 @@ Before doing anything else, read [docs/HANDOFF.md](docs/HANDOFF.md) in full (it 
 section 1, the ground rules, binds every agent and overrides your own habits; section 2 is the only
 way to build, test, run the game, run the shader service and prebuild; section 4 is the current state.
 
+The four principles (user, 2026-12-09), for every change, always:
+1. **The best part is no part.** Question why each component, conversion and step exists; remove
+   what is not needed instead of optimizing it.
+2. **Build the final product.** Production quality from the start: no temporary fixes, placeholders
+   or code already known to need rewriting.
+3. **Measure, don't assume.** Prove a change with numbers and against reference outputs; reject
+   what has no measured or justified benefit.
+4. **Sources of truth, in order: the GDK docs, then the reference, then research, then our own
+   work.** Read the GDKX page first (`C:\Project Americas\tools\gdkx-docs`; it could be wrong, but
+   rarely is), then how the reference in `ref\` does it (it may be wrong), then search for it; only
+   when none answers, work it out ourselves. Judge every finding: if it does not make sense, look
+   for what is wrong. Read the whole feature in each source (every file, every site in the title's
+   code) before writing any code, and write the design down first.
+
 The essentials, so they are never missed:
+- Ask the user before every game run (user, 2026-12-09).
 - Use the procedures in HANDOFF section 2 (scripts in `scripts\`); do not invent new ways or new
   one-off run scripts.
 - When a cause is unclear, a fix did not work, or before modelling a console feature: read the

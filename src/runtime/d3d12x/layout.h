@@ -58,10 +58,11 @@ struct TextureLayout {
   uint64_t size = 0;
   uint64_t alignment = 0;
   uint32_t planes = 1;  // 2: a depth plane, then a stencil plane (the fields above are the depth plane's)
-  // A 3D texture in 3D blocks over several depth slices (addrlib's "thick" layouts: SW_4KB_S on a
-  // 3D texture uses the SW_4K_S3 pattern): blocks of block_width x block_height x block_depth
-  // elements, ordered x, then y, then z. Only the mips above the mip tail are in `subresources`
-  // (and `mips`): the tail's places inside its block are not modelled for thick layouts yet.
+  // A 3D texture in 3D blocks over several depth slices (addrlib's "thick" layouts: the S and D modes
+  // of 4 KiB and 64 KiB blocks on a 3D texture, layout.cpp texture_layout_thick): blocks of
+  // block_width x block_height x block_depth elements, ordered x, then y, then z. Only the mips above
+  // the mip tail are in `subresources` (and `mips`): the tail's places inside its block are not
+  // modelled for thick layouts yet.
   bool thick = false;
   uint32_t block_depth = 1;
   std::vector<SubresourceLayout> subresources;  // D3D12's order: mip + mips * (layer + layers * plane)
@@ -76,5 +77,10 @@ uint32_t swizzle_mode_of(const D3D12_RESOURCE_DESC& d);
 uint32_t suggest_swizzle_mode(const D3D12_RESOURCE_DESC& d);
 // False for buffers and descriptions we cannot size.
 bool texture_layout(const D3D12_RESOURCE_DESC& d, TextureLayout& out);
+
+// One plane of a two-plane layout (depth with stencil) as a layout of its own: that plane's
+// subresources (offsets still from the texture's start, `size` still the whole texture's) and its
+// element and block sizes. A one-plane layout comes back as it is.
+TextureLayout layout_plane(const TextureLayout& l, uint32_t plane);
 
 }  // namespace am::rt::d3d12x

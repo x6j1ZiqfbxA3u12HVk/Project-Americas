@@ -37,9 +37,10 @@ DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format);
 // formats the device reads in shaders. False when there is none: an invalid view removes the
 // device. `image_flags`: how shaders read it (shader::kImage*). `texture`: the host texture, when
 // it may have been made castable (host_texture_castable): a view in a format of another family it
-// casts to is then made as asked.
-bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
-                    uint32_t& image_flags, ID3D12Resource* texture = nullptr);
+// casts to is then made as asked. `tsharp`: the T# the view is of; its channel selects become the
+// view's component mapping (tsharp_mapping).
+bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, const uint32_t tsharp[8], D3D12_SHADER_RESOURCE_VIEW_DESC& v,
+                    UINT mips, uint32_t& image_flags, ID3D12Resource* texture = nullptr);
 // (diagnosis, the memory line) The title memory the live host targets stand for: their sizes
 // summed, and the memory they cover (the title places transient targets over each other).
 std::string host_target_cover();
@@ -79,6 +80,11 @@ struct TexelCopy {
   uint32_t element_bytes = 0;
   uint64_t to = 0, row_pitch = 0, slice_pitch = 0;  // the destination's first element, its pitches
   uint64_t notify_at = 0, notify_bytes = 0;  // what the copy changes there
+  // Into a texture whose elements lie by a swizzle pattern: the upload program's pattern number + 1
+  // (swizzle_pattern_index), else 0. Then `to` is the subresource's first byte (its tail block's for
+  // a mip in the tail), `pitch` its pitch in elements, (corner_x, corner_y) the region's corner in it
+  // (moved by the mip's place in its tail) and `pattern_z` the slice the pattern takes as z.
+  uint32_t pattern = 0, pitch = 0, corner_x = 0, corner_y = 0, pattern_z = 0;
 };
 bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out);
 // CopyTextureRegion between two textures the GPU writes (their host textures), recorded by

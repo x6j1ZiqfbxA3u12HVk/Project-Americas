@@ -113,6 +113,13 @@ class OncePerDevice {
   T value_{};
 };
 
+// The card's own memory as the system counts it (D3DKMTQueryStatistics: the figures Task Manager
+// shows): the size of its local segments and what every process holds resident in them. DXGI's
+// budget is not that room: it does not subtract what other processes hold (2026-12-09, idle
+// desktop: segment 15.87 GiB, 1.20 GiB resident for others, a new process's budget 15.09 GiB).
+// False when there is no device or the system does not say.
+bool card_memory(uint64_t& size, uint64_t& resident);
+
 // AMERICAS_D3D12_DRED: D3D12's device-removed data (breadcrumbs, page faults) is kept, and
 // written to the log when the device is lost.
 bool dred_enabled();

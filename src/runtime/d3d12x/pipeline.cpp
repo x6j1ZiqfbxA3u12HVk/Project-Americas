@@ -30,6 +30,7 @@
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,7 +70,7 @@ constexpr uint64_t kMissingRetryMs = 2000;
 std::vector<uint8_t> geometry_shader(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps, bool rect_list, bool& failed);
 
 struct Shader {
-  uint32_t stage = 0;  // the stream's subobject type: 1 VS, 2 PS, 3 DS, 4 HS, 5 GS, 6 CS, 24 AS, 25 MS
+  uint32_t stage = 0;  // its subobject type as D3D12's (host_subobject): 1 VS, 2 PS, 3 DS, 4 HS, 5 GS, 6 CS, 24 AS, 25 MS
   std::vector<uint8_t> bytecode;
 };
 
@@ -348,6 +349,19 @@ size_t subobject_size(uint32_t type) {
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: return entry<D3D12_VIEW_INSTANCING_DESC>();
     default: return 0;
   }
+}
+
+// A title stream's subobject type as D3D12's on the host: the console numbers the amplification
+// and mesh shaders 23 and 24 (PC: 24 and 25) and its own types from 25 on, whose sizes we do not
+// know (ref lobomfz--victory-xmem, victory-gpu pipeline.rs `subobject`). Measured: the 36 stream
+// pipelines of runs 95 and 96 with a type 24 hold mesh programs there (DXIL kind 13); read as an
+// amplification shader they were refused, and their draws skipped (583 in run 95).
+uint32_t host_subobject(uint32_t console_type) {
+  constexpr uint32_t kConsoleAs = 23, kConsoleMs = 24;
+  if (console_type == kConsoleAs) return D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS;
+  if (console_type == kConsoleMs) return D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+  if (console_type > kConsoleMs) return UINT32_MAX;  // the console's own (subobject_size: none)
+  return console_type;
 }
 
 bool is_shader(uint32_t type) {
@@ -770,6 +784,9 @@ bool pipeline_is_mesh(const void* object) {
   Object* o = object_of_kind(object, pipeline_kind());
   if (!o) return false;
   const auto* p = static_cast<const PipelineState*>(o);
+  if (p->stream) {  // a stream with a mesh program (its shaders are fixed once made)
+    return std::any_of(p->shaders.begin(), p->shaders.end(), [](const Shader& s) { return s.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS; });
+  }
   if (!p->console) return false;
   std::lock_guard g(p->console->lock);
   return p->console->mesh;
@@ -935,23 +952,31 @@ void make_stream_host(PipelineState* p) {
   bool all = !p->shaders.empty(), missing = false;
   GraphicsRecipe recipe;
   // Lifted mode: its lifted programs (installed before the run: one missing is not made, never
-  // the translated one).
+  // the translated one). A mesh program (lifted mode only) makes it a mesh pipeline.
   const bool lifted = lifted_graphics();
+  std::vector<uint8_t> ms;
+  bool mesh = false;
   for (const Shader& sh : p->shaders) {
-    if (sh.stage != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS && sh.stage != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
+    const bool vs = sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, pixel = sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+    mesh = mesh || sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+    if (!vs && !pixel && !(lifted && sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)) {
       all = false;
       break;
     }
     const std::string marker = program_marker(sh.bytecode, sh.stage);
-    (sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ? recipe.vs : recipe.ps) = marker;
+    (vs ? recipe.vs : pixel ? recipe.ps : recipe.ms) = marker;
     std::vector<uint8_t> code;
     if (lifted ? !load_lifted(marker, code) : !load_precompiled(marker, code)) {
       if (!lifted) note_wanted(marker);  // every missing one, so the service compiles them together
       missing = true;
       continue;
     }
+    if (!vs && !pixel) {
+      ms = std::move(code);
+      continue;
+    }
     dxil.push_back(std::move(code));
-    (sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ? host.VS : host.PS) = {dxil.back().data(), dxil.back().size()};
+    (vs ? host.VS : host.PS) = {dxil.back().data(), dxil.back().size()};
   }
   if (all && missing && lifted) all = false;  // not made (load_lifted logged it)
   if (all && missing) {
@@ -960,6 +985,19 @@ void make_stream_host(PipelineState* p) {
   }
   s.done = true;
   if (!all) return;
+  if (mesh) {
+    // A mesh pipeline: the mesh and pixel programs with the title's root signature, as a console
+    // pipeline's (make_host_mesh_pipeline); none with a vertex program beside them.
+    if (ms.empty() || host.VS.pShaderBytecode) return;
+    const auto* q = static_cast<const uint8_t*>(host.PS.pShaderBytecode);
+    const std::vector<uint8_t> ps = q ? std::vector<uint8_t>(q, q + host.PS.BytecodeLength) : std::vector<uint8_t>{};
+    std::vector<std::string> markers = {recipe.ms};
+    if (!recipe.ps.empty()) markers.push_back(recipe.ps);
+    HRESULT hr = E_FAIL;
+    p->host.Attach(make_host_mesh_pipeline(ms, ps, host, &hr, p->root_signature, markers));
+    if (p->host) note_lifted_made(markers, "mesh");
+    return;
+  }
   std::vector<uint8_t> gs;
   if (host.VS.pShaderBytecode) {
     // A rect list, or stages that do not link, get a geometry shader (geometry_shader).
@@ -1233,10 +1271,11 @@ HRESULT create_pipeline_from_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc
   names.reserve(32);
   const auto read = [&](auto& value) { std::memcpy(&value, stream + at + data_offset<std::remove_reference_t<decltype(value)>>(), sizeof value); };
   while (at + sizeof(UINT) <= desc->SizeInBytes) {
-    uint32_t type = 0;
-    std::memcpy(&type, stream + at, sizeof type);
+    uint32_t console_type = 0;
+    std::memcpy(&console_type, stream + at, sizeof console_type);
+    const uint32_t type = host_subobject(console_type);
     const size_t size = subobject_size(type);
-    types += (types.empty() ? "" : " ") + std::to_string(type);
+    types += (types.empty() ? "" : " ") + std::to_string(console_type);
     if (!size || at + size > desc->SizeInBytes) {
       if (!size) types += "?";  // a type we do not know: the rest of the stream is not read
       break;
@@ -1572,6 +1611,29 @@ D3D12_DEPTH_STENCIL_DESC console_depth_stencil(uint32_t dc, uint32_t sc, uint32_
   d.FrontFace = {stencil_op(sc), stencil_op(sc >> 8), stencil_op(sc >> 4), compare_of(dc >> 8)};
   d.BackFace = (dc >> 7) & 1 ? D3D12_DEPTH_STENCILOP_DESC{stencil_op(sc >> 12), stencil_op(sc >> 20), stencil_op(sc >> 16), compare_of(dc >> 20)}
                              : d.FrontFace;
+  // (census) Stencil writes D3D12 has no operation for: the console's ONES (2), REPLACE_OP (4) and
+  // the bitwise operations with the operation value (10-15: the GDK's D3D12XBOX_STENCIL_OP_AND to
+  // _XNOR), or increments by an operation value other than 1 (DB_STENCILREFMASK bits 24-31; ref
+  // lobomfz--victory-xmem refuses both). Each register set said once.
+  if (d.StencilEnable) {
+    const uint32_t faces = (dc >> 7) & 1 ? 6u : 3u;
+    bool other = false, step = false;
+    for (uint32_t k = 0; k < faces; ++k) {
+      const uint32_t op = (sc >> (4 * k)) & 15;
+      other = other || op == 2 || op == 4 || op >= 10;
+      step = step || ((op == 5 || op == 6 || op == 8 || op == 9) && (stencil_masks >> 24) != 1);
+    }
+    if (other || step) {
+      static std::mutex lock;
+      static std::set<std::tuple<uint32_t, uint32_t, uint32_t>> seen;
+      std::lock_guard g(lock);
+      if (seen.size() < 32 && seen.insert({dc, sc, stencil_masks}).second) {
+        logf("gpu: a console pipeline's stencil writes %s: DB_DEPTH_CONTROL 0x%08x, DB_STENCIL_CONTROL 0x%08x, DB_STENCILREFMASK 0x%08x",
+             other ? "with an operation D3D12 has none of (read as keep or replace)" : "step by an operation value other than 1", dc, sc,
+             stencil_masks);
+      }
+    }
+  }
   return d;
 }
 
@@ -2634,6 +2696,19 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
     if (type == 0) {
       D3D12_DEPTH_STENCIL_DESC d{};
       if (!read_guarded(e + 4, &d, sizeof d)) continue;
+      // (census) The console's own stencil operations (the GDK's D3D12XBOX_STENCIL_OP_ONE to _XNOR,
+      // 9-16), which D3D12 on the host refuses: each description said once.
+      const auto xbox_op = [](const D3D12_DEPTH_STENCILOP_DESC& f) {
+        return f.StencilFailOp > D3D12_STENCIL_OP_DECR || f.StencilDepthFailOp > D3D12_STENCIL_OP_DECR || f.StencilPassOp > D3D12_STENCIL_OP_DECR;
+      };
+      if (d.StencilEnable && (xbox_op(d.FrontFace) || xbox_op(d.BackFace))) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+          logf("gpu: a derived pipeline's stencil writes with the console's own operations: front %u %u %u, back %u %u %u, masks 0x%02x 0x%02x",
+               d.FrontFace.StencilFailOp, d.FrontFace.StencilDepthFailOp, d.FrontFace.StencilPassOp, d.BackFace.StencilFailOp,
+               d.BackFace.StencilDepthFailOp, d.BackFace.StencilPassOp, d.StencilReadMask, d.StencilWriteMask);
+        }
+      }
       if (p->console) {
         p->console->has_depth_desc = true;
         p->console->depth_desc = d;
