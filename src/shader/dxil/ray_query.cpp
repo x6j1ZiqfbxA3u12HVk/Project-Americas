@@ -1157,10 +1157,15 @@ bool Module::ray_queries(std::string& error) {
   };
   std::set<Block> bodies;  // the any-hit bodies' blocks, kept in the Proceed loops
   std::vector<Block> x_of(plans.size(), kNone);  // each walk's block after its Proceed loop
-  // The vertex positions of a structure's top level (the runtime fills them at its build): a
-  // ByteAddressBuffer at t<k> space 2 for the program's k-th structure register.
-  std::map<uint32_t, uint32_t> positions_resource;  // k -> declared resource
-  const auto positions = [&](Value structure) -> Value {
+  // The hit triangles' vertex positions (docs/notes/ray-tracing.md, "Hit-triangle positions"):
+  // the run's positions arena, a ByteAddressBuffer at t0 space 2 (absolute offsets), and per
+  // structure register k (in register order) its top level's instance table at t<k + 1> space 2.
+  std::map<uint32_t, uint32_t> positions_resource;  // register in space 2 -> declared resource
+  const auto space2 = [&](uint32_t reg) {
+    if (!positions_resource.count(reg)) positions_resource[reg] = declare_resource({ResourceClass::Srv, ResourceKind::RawBuffer, 2, reg});
+    return annotate(resource_handle(positions_resource[reg]), positions_resource[reg]);
+  };
+  const auto positions = [&](Value structure) -> Value {  // the structure's instance table
     const int64_t an = def(structure);
     if (an < 0 || insts_[static_cast<size_t>(an)].ops.size() < 3) return kNone;
     const int64_t cr = def(insts_[static_cast<size_t>(an)].ops[2]);
@@ -1178,8 +1183,7 @@ bool Module::ray_queries(std::string& error) {
     std::sort(regs.begin(), regs.end());
     uint32_t k = 0;
     while (regs[k].second != reg) ++k;
-    if (!positions_resource.count(k)) positions_resource[k] = declare_resource({ResourceClass::Srv, ResourceKind::RawBuffer, 2, k});
-    return annotate(resource_handle(positions_resource[k]), positions_resource[k]);
+    return space2(k + 1);
   };
   std::map<std::tuple<size_t, Src, uint32_t>, Value> field_getters;  // (plan, getter, shift) -> value in its x
   for (Plan& p : plans) {
@@ -1511,17 +1515,18 @@ bool Module::ray_queries(std::string& error) {
           continue;
         }
         if (fr.src == Src::Position) {
-          const Value pos = positions(struct_handle);
-          if (pos == kNone) return failed("vertex positions of a structure not bound by register");
-          // Per top level (the runtime's, at its build): the dword at InstanceIndex * 4 is the
-          // instance's geometry table (all ones: none); its dword GeometryIndex is the
-          // geometry's positions, 36 bytes a primitive, three float3 in the input's order.
-          const auto word = [&](Value at) { return extract(raw_load(i32_, pos, at, 1, 4), 0); };
-          const Value table = word(shl(getter(Src::InstanceIndex), u32(2)));
-          const Value geometry = word(add(table, shl(getter(Src::GeometryIndex), u32(2))));
+          const Value instances = positions(struct_handle);
+          if (instances == kNone) return failed("vertex positions of a structure not bound by register");
+          const Value arena = space2(0);
+          // The instance table's dword InstanceIndex: the instance's geometry table in the arena
+          // (all ones: none); its dword GeometryIndex: the geometry's positions, 36 bytes a
+          // primitive, three float3 in the input's order.
+          const auto word = [&](Value buffer, Value at) { return extract(raw_load(i32_, buffer, at, 1, 4), 0); };
+          const Value table = word(instances, shl(getter(Src::InstanceIndex), u32(2)));
+          const Value geometry = word(arena, add(table, shl(getter(Src::GeometryIndex), u32(2))));
           const Value at = add(add(geometry, mul(getter(Src::PrimitiveIndex), u32(36))), u32(fr.shift));
           // (No positions: an offset past every buffer, which reads 0.)
-          field_getters[{pi, fr.src, fr.shift}] = word(select(cmp(Pred::IEq, table, u32(0xFFFFFFFFu)), u32(0xFFFFFFF0u), at));
+          field_getters[{pi, fr.src, fr.shift}] = word(arena, select(cmp(Pred::IEq, table, u32(0xFFFFFFFFu)), u32(0xFFFFFFF0u), at));
           continue;
         }
         const Value g = getter(fr.src);
