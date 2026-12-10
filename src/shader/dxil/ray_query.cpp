@@ -697,6 +697,19 @@ bool Module::ray_queries(std::string& error) {
   };
   std::vector<FieldRead> field_reads;
   std::set<uint32_t> field_loads;
+  // Every node load's pointer and offset (a vertex's index read from the triangle's +60), and the
+  // triangle vertex reads whose vertex is known once all are seen.
+  std::map<Value, std::pair<Value, uint64_t>> node_at;
+  struct VertexRead {
+    FieldRead fr;
+    Value index;   // the node vertex's number (times 12 in the address)
+    uint64_t off;  // its axis' byte
+  };
+  std::vector<VertexRead> vertex_reads;
+  // Reads of a bottom level's header word +60 (its base the instance's +60 word << 8): the scale
+  // of its nodes' vertex positions (above 0xFFFFFF: three exponent bytes, the title multiplies
+  // the positions back). The host's positions are the input's, unscaled: 0 there.
+  std::vector<uint32_t> scale_loads;
   std::map<Value, size_t> pointer_plan;  // a walk's node pointer output -> its plan
   for (size_t pi = 0; pi < plans.size(); ++pi) {
     for (const auto& [o, mn] : plans[pi].fit.meanings) {
@@ -786,7 +799,7 @@ bool Module::ray_queries(std::string& error) {
       // offset by the pointer's kind (select(kind < 2, 52 + 4 * kind, 52): its primitive index),
       // and the base (descriptor words, the bottom structure's base: not read here).
       uint64_t off = imm;
-      Value ptr = kNone;
+      Value ptr = kNone, vtx = kNone, bottom = kNone;
       bool pair = false, other_ptr = false;
       std::function<void(Value)> term = [&](Value v) {
         v = resolve(v);
@@ -813,6 +826,17 @@ bool Module::ray_queries(std::string& error) {
           }
           return;
         }
+        // A bottom level's base: an instance's +60 word << 8.
+        if (uint64_t s8 = 0; bin_const(d, Bin::Shl, s8) && s8 == 8) {
+          if (const auto it = node_at.find(resolve(x.ops[0])); it != node_at.end() && it->second.second == 60) bottom = it->second.first;
+          return;
+        }
+        // A triangle's vertex: its number in the node (0-4) times 12.
+        if (uint64_t m12 = 0; bin_const(d, Bin::Mul, m12) && m12 == 12) {
+          if (vtx != kNone) other_ptr = true;
+          vtx = resolve(x.ops[0]);
+          return;
+        }
         if (x.op == Op::Select) {
           // select(kind < 2, ((P & 7) << 2) + 52, 52)
           uint64_t c52 = 0, s2 = 0, a52 = 0, m7 = 0;
@@ -830,7 +854,14 @@ bool Module::ray_queries(std::string& error) {
       };
       term(in.ops[1]);
       if (other_ptr) continue;
+      if (ptr == kNone && bottom != kNone && vtx == kNone && !pair && off == 60) {
+        if (report) std::fprintf(stderr, "RT node read %%%u (bottom level of %%%u, +60): its positions' scale, none\n", in.result, bottom);
+        scale_loads.push_back(ii);
+        field_loads.insert(ii);
+        continue;
+      }
       if (ptr == kNone) continue;
+      if (vtx == kNone && !pair) node_at[in.result] = {ptr, off};
       FieldRead fr;
       fr.load = ii;
       fr.ptr = ptr;
@@ -860,6 +891,14 @@ bool Module::ray_queries(std::string& error) {
       else if (kind == 6 && off == 112) fr.src = Src::InstanceIndex;
       else if (kind < 2 && off == 48) fr.src = Src::GeometryIndex, fr.shift = 8, mask = ~0xFFu;
       else if (kind < 2 && off == 52 + 4 * kind) fr.src = Src::PrimitiveIndex;
+      // The instance's object-to-world 3x4 (rows at +0, +16, +32; world-to-object at +64).
+      else if (kind == 6 && vtx == kNone && off < 48 && off % 16 != 12) fr.src = Src::ObjectToWorld, fr.shift = static_cast<uint32_t>(off / 16 * 4 + off % 16 / 4);
+      else if (kind < 4 && vtx != kNone && off < 12 && off % 4 == 0) {
+        // A vertex's axis: which vertex once every node load is known (below).
+        if (report) std::fprintf(stderr, "RT node read %%%u (pointer %%%u, vertex %%%u, +%llu): Position\n", in.result, ptr, vtx, static_cast<unsigned long long>(off));
+        vertex_reads.push_back({std::move(fr), vtx, off});
+        continue;
+      }
       else {
         skip(kind == 6 ? "an instance field no getter gives" : "a triangle field no getter gives");
         continue;
@@ -874,9 +913,113 @@ bool Module::ray_queries(std::string& error) {
       field_reads.push_back(std::move(fr));
     }
   }
+  // Which of the triangle's vertices a vertex read reads, as the build's input names them: its
+  // number in the node, evaluated for each triangle of the node (k, the pointer's kind) and each
+  // vertex order the +60 byte can give, is the node's vertex TRIANGLE_VERTICES[k][p]; bits 1:0 of
+  // the byte name the p barycentric I weighs (the input's second vertex), bits 3:2 J's (its
+  // third), the other p is its first (ref\larp-main bvh.rs). One input vertex for all, or none.
+  {
+    static const uint32_t tri[4][3] = {{0, 1, 2}, {1, 3, 2}, {2, 3, 4}, {2, 4, 0}};
+    std::function<bool(Value, Value, uint64_t, uint64_t, uint64_t&, int)> eval = [&](Value v, Value ptr, uint64_t pv, uint64_t word, uint64_t& out, int depth) -> bool {
+      v = resolve(v);
+      if (depth > 64) return false;
+      if (constant_int(v, out)) return true;
+      if (v == ptr) return out = pv, true;
+      if (const auto it = node_at.find(v); it != node_at.end()) {
+        if (it->second.first != ptr || it->second.second != 60) return false;
+        return out = word, true;
+      }
+      const int64_t d = def(v);
+      if (d < 0) return false;
+      const Inst& x = insts_[static_cast<size_t>(d)];
+      const auto bits = [&](uint64_t z) { const uint32_t n = types_[type_of(v)].n; return n >= 64 ? z : z & ((uint64_t{1} << n) - 1); };
+      uint64_t a = 0, b = 0, c = 0;
+      switch (x.op) {
+        case Op::Cast:
+          if (!eval(x.ops[0], ptr, pv, word, a, depth + 1)) return false;
+          return out = bits(a), true;
+        case Op::Bin:
+          if (!eval(x.ops[0], ptr, pv, word, a, depth + 1) || !eval(x.ops[1], ptr, pv, word, b, depth + 1)) return false;
+          switch (static_cast<Bin>(x.code)) {
+            case Bin::Add: c = a + b; break;
+            case Bin::Sub: c = a - b; break;
+            case Bin::Mul: c = a * b; break;
+            case Bin::Shl: c = a << (b & 31); break;
+            case Bin::LShr: c = (a & 0xFFFFFFFFu) >> (b & 31); break;
+            case Bin::And: c = a & b; break;
+            case Bin::Or: c = a | b; break;
+            case Bin::Xor: c = a ^ b; break;
+            default: return false;
+          }
+          return out = bits(c), true;
+        case Op::Cmp: {
+          if (!eval(x.ops[0], ptr, pv, word, a, depth + 1) || !eval(x.ops[1], ptr, pv, word, b, depth + 1)) return false;
+          const int64_t sa = static_cast<int32_t>(a), sb = static_cast<int32_t>(b);
+          switch (static_cast<Pred>(x.code)) {
+            case Pred::IEq: c = a == b; break;
+            case Pred::INe: c = a != b; break;
+            case Pred::IUgt: c = a > b; break;
+            case Pred::IUge: c = a >= b; break;
+            case Pred::IUlt: c = a < b; break;
+            case Pred::IUle: c = a <= b; break;
+            case Pred::ISgt: c = sa > sb; break;
+            case Pred::ISge: c = sa >= sb; break;
+            case Pred::ISlt: c = sa < sb; break;
+            case Pred::ISle: c = sa <= sb; break;
+            default: return false;
+          }
+          return out = c, true;
+        }
+        case Op::Select:
+          if (!eval(x.ops[0], ptr, pv, word, a, depth + 1)) return false;
+          return eval((a & 1) ? x.ops[1] : x.ops[2], ptr, pv, word, out, depth + 1);
+        default: return false;
+      }
+    };
+    const auto input_vertex = [&](Value index, Value ptr, uint32_t kinds) -> int {
+      int found = -1;
+      for (uint32_t k = 0; k < kinds; ++k) {
+        for (uint32_t i = 0; i < 3; ++i) {
+          for (uint32_t j = 0; j < 3; ++j) {
+            if (i == j) continue;
+            // (The other triangles' bytes another order: the read must take its own.)
+            uint64_t word = 0;
+            for (uint32_t t = 0; t < 4; ++t) word |= static_cast<uint64_t>(t == k ? (i | j << 2) : (j | i << 2)) << (8 * t);
+            uint64_t n = 0;
+            if (!eval(index, ptr, k, word, n, 0)) return -1;
+            int p = -1;
+            for (int q = 0; q < 3; ++q) {
+              if (tri[k][q] == n) p = q;
+            }
+            if (p < 0) return -1;
+            const int v = p == static_cast<int>(i) ? 1 : p == static_cast<int>(j) ? 2 : 0;
+            if (found >= 0 && found != v) return -1;
+            found = v;
+          }
+        }
+      }
+      return found;
+    };
+    for (VertexRead& vr : vertex_reads) {
+      const Value r = insts_[vr.fr.load].result;
+      // (All four triangles of a node; else the two of a pair, as the builder may keep.)
+      int v = input_vertex(vr.index, vr.fr.ptr, 4);
+      if (v < 0) v = input_vertex(vr.index, vr.fr.ptr, 2);
+      if (v < 0) {
+        if (report) std::fprintf(stderr, "RT node read %%%u (pointer %%%u): a vertex whose number is not one of the triangle's\n", r, vr.fr.ptr);
+        continue;
+      }
+      vr.fr.src = Src::Position;
+      vr.fr.shift = static_cast<uint32_t>(v * 12 + vr.off);
+      if (report) std::fprintf(stderr, "RT node read %%%u (pointer %%%u): vertex %d, +%llu\n", r, vr.fr.ptr, v, static_cast<unsigned long long>(vr.off));
+      field_loads.insert(vr.fr.load);
+      field_reads.push_back(std::move(vr.fr));
+    }
+  }
   // A node pointer's address arithmetic: read on only into node loads (the field reads, and the
   // loads of the bottom structure's base that only address them).
   std::map<Value, bool> addressing_memo;
+  std::vector<std::pair<uint32_t, Value>> stale_merges;  // (phi, the address it merges): 0 there after the walks
   std::function<bool(Value)> addressing = [&](Value v) -> bool {
     if (const auto it = addressing_memo.find(v); it != addressing_memo.end()) return it->second;
     addressing_memo[v] = true;
@@ -885,8 +1028,26 @@ bool Module::ray_queries(std::string& error) {
       if (in_walks.count(where[ii]) || field_loads.count(ii)) continue;
       const std::string* n = callee(in);
       const bool node_load = n && *n == "am.rt.load";
-      if (!node_load && in.op != Op::Bin && in.op != Op::Cast && in.op != Op::Cmp && in.op != Op::Select && in.op != Op::Phi) return addressing_memo[v] = false;
-      if (!addressing(in.result)) return addressing_memo[v] = false;
+      if (!node_load && in.op != Op::Bin && in.op != Op::Cast && in.op != Op::Cmp && in.op != Op::Select && in.op != Op::Phi) {
+        if (report) std::fprintf(stderr, "RT addressing %%%u read by %%%u (op %d%s%s)\n", v, in.result, static_cast<int>(in.op), n ? " " : "", n ? n->c_str() : "");
+        return addressing_memo[v] = false;
+      }
+      // A phi merging the address with other values: a register the console compiler reuses
+      // (the address on paths that do not read it as data). Cut there, at the first merge: 0 in
+      // its place after the walks (where the phi is only an address, nothing reads it then).
+      if (in.op == Op::Phi) {
+        std::set<Value> incoming;
+        for (size_t k = 0; k < in.ops.size(); k += 2) incoming.insert(resolve(in.ops[k]));
+        if (incoming.size() > 1) {
+          if (report) std::fprintf(stderr, "RT addressing %%%u merged with other values in %%%u (a reused register)\n", v, in.result);
+          stale_merges.push_back({ii, v});
+          continue;
+        }
+      }
+      if (!addressing(in.result)) {
+        if (report) std::fprintf(stderr, "RT addressing chain %%%u -> %%%u (op %d%s)\n", v, in.result, static_cast<int>(in.op), node_load ? " load" : "");
+        return addressing_memo[v] = false;
+      }
     }
     return true;
   };
@@ -918,7 +1079,35 @@ bool Module::ray_queries(std::string& error) {
         // A node's address, read on only into node loads that become getters.
         if (in.op == Op::Bin && static_cast<Bin>(in.code) == Bin::LShr && constant_int(resolve(in.ops[1]), c) && c == 3 && addressing(in.result)) continue;
         // Its kind (P & 7), read on only into node loads: a pair's offset (its primitive index).
-        if (in.op == Op::Bin && static_cast<Bin>(in.code) == Bin::And && constant_int(resolve(in.ops[1]), c) && c == 7 && addressing(in.result)) continue;
+        // Or compared with a constant (a triangle's kind < 4): the same for every hit's pointer.
+        if (in.op == Op::Bin && static_cast<Bin>(in.code) == Bin::And && constant_int(resolve(in.ops[1]), c) && c == 7) {
+          bool ok = true;
+          for (uint32_t jj : readers[in.result]) {
+            const Inst& r = insts_[jj];
+            if (in_walks.count(where[jj])) continue;
+            // (One answer for all four triangle kinds.)
+            bool compare = false;
+            if (uint64_t k = 0; r.op == Op::Cmp && (constant_int(resolve(r.ops[1]), k) || constant_int(resolve(r.ops[0]), k))) {
+              const bool kind_first = resolve(r.ops[0]) == in.result;
+              std::set<bool> answers;
+              for (uint64_t t = 0; t < 4; ++t) {
+                const uint64_t a = kind_first ? t : k, b = kind_first ? k : t;
+                switch (static_cast<Pred>(r.code)) {
+                  case Pred::IEq: answers.insert(a == b); break;
+                  case Pred::INe: answers.insert(a != b); break;
+                  case Pred::IUgt: case Pred::ISgt: answers.insert(a > b); break;
+                  case Pred::IUge: case Pred::ISge: answers.insert(a >= b); break;
+                  case Pred::IUlt: case Pred::ISlt: answers.insert(a < b); break;
+                  case Pred::IUle: case Pred::ISle: answers.insert(a <= b); break;
+                  default: answers = {false, true};
+                }
+              }
+              compare = answers.size() == 1;
+            }
+            ok = ok && (compare || (r.result != kNone && addressing(r.result)));
+          }
+          if (ok) continue;
+        }
         // The procedural bit (kind 6/7): 0 for every triangle's pointer, as for the stand-in, so any
         // compare of it with a constant agrees.
         const auto is_compare = [&](const Inst& r) { return r.op == Op::Cmp && (is_constant(resolve(r.ops[0])) || is_constant(resolve(r.ops[1]))); };
@@ -968,6 +1157,30 @@ bool Module::ray_queries(std::string& error) {
   };
   std::set<Block> bodies;  // the any-hit bodies' blocks, kept in the Proceed loops
   std::vector<Block> x_of(plans.size(), kNone);  // each walk's block after its Proceed loop
+  // The vertex positions of a structure's top level (the runtime fills them at its build): a
+  // ByteAddressBuffer at t<k> space 2 for the program's k-th structure register.
+  std::map<uint32_t, uint32_t> positions_resource;  // k -> declared resource
+  const auto positions = [&](Value structure) -> Value {
+    const int64_t an = def(structure);
+    if (an < 0 || insts_[static_cast<size_t>(an)].ops.size() < 3) return kNone;
+    const int64_t cr = def(insts_[static_cast<size_t>(an)].ops[2]);
+    const std::string* cn = cr >= 0 ? callee(insts_[static_cast<size_t>(cr)]) : nullptr;
+    uint64_t reg = 0;
+    if (!cn || !cn->starts_with("dx.op.createHandleFromBinding") || !constant_int(resolve(insts_[static_cast<size_t>(cr)].ops[3]), reg)) return kNone;
+    std::vector<std::pair<uint32_t, uint32_t>> regs;  // (space, register) of each structure
+    bool found = false;
+    for (const Resource& r : resources_) {
+      if (r.kind != ResourceKind::RTAccelerationStructure) continue;
+      regs.push_back({r.space, r.reg});
+      found = found || r.reg == reg;
+    }
+    if (!found) return kNone;
+    std::sort(regs.begin(), regs.end());
+    uint32_t k = 0;
+    while (regs[k].second != reg) ++k;
+    if (!positions_resource.count(k)) positions_resource[k] = declare_resource({ResourceClass::Srv, ResourceKind::RawBuffer, 2, k});
+    return annotate(resource_handle(positions_resource[k]), positions_resource[k]);
+  };
   std::map<std::tuple<size_t, Src, uint32_t>, Value> field_getters;  // (plan, getter, shift) -> value in its x
   for (Plan& p : plans) {
     const size_t pi = static_cast<size_t>(&p - plans.data());
@@ -1292,6 +1505,25 @@ bool Module::ray_queries(std::string& error) {
     for (const FieldRead& fr : field_reads) {
       for (const Value l : fr.leaves) {
         if (pointer_plan[l] != pi || field_getters.count({pi, fr.src, fr.shift})) continue;
+        if (fr.src == Src::ObjectToWorld) {
+          const Value g = dx_call(188, "rayQuery_StateMatrix", f32_, f32_, {i32_, i32_, i8_}, Attr::ReadOnly, {q, u32(fr.shift / 4), u8(static_cast<uint8_t>(fr.shift % 4))});
+          field_getters[{pi, fr.src, fr.shift}] = as_type(g, i32_);
+          continue;
+        }
+        if (fr.src == Src::Position) {
+          const Value pos = positions(struct_handle);
+          if (pos == kNone) return failed("vertex positions of a structure not bound by register");
+          // Per top level (the runtime's, at its build): the dword at InstanceIndex * 4 is the
+          // instance's geometry table (all ones: none); its dword GeometryIndex is the
+          // geometry's positions, 36 bytes a primitive, three float3 in the input's order.
+          const auto word = [&](Value at) { return extract(raw_load(i32_, pos, at, 1, 4), 0); };
+          const Value table = word(shl(getter(Src::InstanceIndex), u32(2)));
+          const Value geometry = word(add(table, shl(getter(Src::GeometryIndex), u32(2))));
+          const Value at = add(add(geometry, mul(getter(Src::PrimitiveIndex), u32(36))), u32(fr.shift));
+          // (No positions: an offset past every buffer, which reads 0.)
+          field_getters[{pi, fr.src, fr.shift}] = word(select(cmp(Pred::IEq, table, u32(0xFFFFFFFFu)), u32(0xFFFFFFF0u), at));
+          continue;
+        }
         const Value g = getter(fr.src);
         field_getters[{pi, fr.src, fr.shift}] = fr.shift ? shl(g, u32(fr.shift)) : g;
       }
@@ -1462,6 +1694,16 @@ bool Module::ray_queries(std::string& error) {
     insts_[at_inst].ops = ops;
     return r;
   };
+  for (const auto& [ii, v] : stale_merges) {
+    Inst& phi = insts_[ii];
+    for (size_t k = 0; k < phi.ops.size(); k += 2) {
+      if (resolve(phi.ops[k]) == v) phi.ops[k] = number(type_of(v), 0);
+    }
+  }
+  for (const uint32_t ii : scale_loads) {
+    forward_.resize(values_.size(), kNone);
+    forward_[insts_[ii].result] = u32(0);
+  }
   for (const FieldRead& fr : field_reads) {
     forward_.resize(values_.size(), kNone);
     const Value v = field(fr.ptr, fr);
@@ -1600,13 +1842,13 @@ bool Module::ray_queries(std::string& error) {
                   for (size_t k = u.op == Op::Call ? 1 : 0; k < end; k += u.op == Op::Phi ? 2 : 1) reads = reads || resolve(u.ops[k]) == v;
                   if (!reads) continue;
                   const std::string* un = callee(u);
-                  std::fprintf(stderr, "  RT left: %*s%%%u op %d %s\n", 2 * (6 - depth), "", u.result, static_cast<int>(u.op), un ? un->c_str() : "");
+                  std::fprintf(stderr, "  RT left: %*s%%%u op %d %s\n", 2 * (14 - depth), "", u.result, static_cast<int>(u.op), un ? un->c_str() : "");
                   if (depth > 0 && u.result != kNone) show(u.result, depth - 1);
                 }
               }
             }
           };
-          show(insts_[ii].result, 6);
+          show(insts_[ii].result, 14);
         }
         return false;
       }

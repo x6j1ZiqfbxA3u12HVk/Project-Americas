@@ -55,6 +55,9 @@ struct WalkFit {
     CommittedHitKind,  // (body input) 0xFE / 0xFF after an earlier commit, 0 before any
     Pointer,           // the committed node's pointer (`c`), read only as hit or not
     State,             // (body input) the body's own state variable `c` (body_state_vars)
+    // (Node reads after the walk, ray_query.cpp: a field read's `shift` says which.)
+    Position,          // the committed triangle's vertex positions: byte shift (vertex * 12 + 4 * axis)
+    ObjectToWorld,     // the committed instance's object-to-world 3x4: shift row * 4 + column
   };
   struct Meaning {
     Src hit = Src::Unknown, miss = Src::Unknown;

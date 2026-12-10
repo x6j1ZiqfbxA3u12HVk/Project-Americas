@@ -1349,7 +1349,8 @@ const char* src_name(WalkFit::Src s) {
   static const char* const names[] = {"unknown",        "same",         "const",         "input",            "entry",
                                       "count",          "RayT",         "BaryX",         "BaryY",            "InstanceIndex",
                                       "InstanceID",     "Contribution", "GeometryIndex", "PrimitiveIndex",   "FrontFace",
-                                      "HitKind",        "CommittedHitKind", "pointer",   "state"};
+                                      "HitKind",        "CommittedHitKind", "pointer",   "state",            "Position",
+                                      "ObjectToWorld"};
   return names[static_cast<size_t>(s)];
 }
 
