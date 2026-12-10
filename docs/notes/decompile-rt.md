@@ -347,3 +347,71 @@ the shadow's translucency).
   edge from a walk comes from its block after the loop, 0 gives 0.
 - The pointer arithmetic then dies. Any other read (a triangle's vertices, other structure memory)
   stays an `am.rt.load` and stops the lift; that is the answer to Q2 / Q4 per program.
+
+## Completing the 57 programs reaching `ray_queries()` (2026-12-10, pass 11)
+
+Running all 64 trace programs with replacement and DXIL validation enabled (`work\rt\pass11`) lifts
+and validates 20 programs immediately (0002a729, 0b8e55dc, 232aa0c0, 3b375136, 3b6920fe, 6247ee64,
+62d2c63d, 641ecfc4, 65f82768, 76647d72, 8aae05e2, 8d02ef34, a3605ad6, a902033a, bd054a51, c42f2303,
+dbe233b5, e2d03525, f3985403, fe0caf5e), leaves 7 stopped earlier in `lift.cpp`, and separates the
+other 37 into Q2/Q4 and six concrete gaps:
+
+- **Q2 and Q4 (6 programs: 0683b22a, 10186a17, 32d9d987, 36eb6522, 3dda80c2, 8ddb0dca).** After the
+  walks, all six read the committed triangle node at `+0, +4, +8` and `+60` (compressed quad vertex
+  positions and control word, `XDXR_GetCommittedHitTriangleVertexPositions`) and the committed
+  instance node at `+0..+40` (`ObjectToWorld3x4`). No other program of the 57 reads triangle
+  vertices or unmapped structure fields. These six are held until the runtime's vertex-position
+  buffer binding is ready.
+- **Dynamic instance masks non-zero at `outside = 0` (the 24 `not D3D's ray flag 1` warnings on
+  those 6 programs).** Their mask is `select(cbuf == 2, 0xC5, 0xD5)`, which evaluates to `0xD5` when
+  `cbuf` defaults to 0, so the first probe hit triangles and recorded a static mask `0xD5`. Checking
+  candidates at `c = 0` with `acts_as_mask(c)` even when the default run hits triangles finds
+  `dyn_mask` cleanly.
+- **Scratch VGPRs dead after the walks (1c15e181 and 6 programs failing "whose value on entry has
+  no one source": 02ff7cf0, 22c58c77, 8dcd4849, a6a7c372, c2ba1d88, fe0ce5ea).** Clobbered
+  traversal registers (box-sort words, raw `am.rt.test32` components, instance transform loads) can
+  sit in phis between consecutive walks and only be read inside a later walk that is also replaced.
+  Filtering outputs that only reach walks (`dead_after`) before `fit_walk` keeps them from flipping
+  `o.differ` on culled triangles in 1c15e181, and forwarding them to `undef` on replacement cuts
+  dangling edges from reachable phis into deleted walk blocks (which also kept pre-walk `am.rt.desc`
+  instructions alive in 89333ec5, be09f61c and d11e7656).
+- **Outputs read by phis below the walk's exit block (14 programs, including 46e83e55 and
+  715c944b).** When a walk's single exit block has only the walk as predecessor, SSA places phis for
+  its outputs (`BaryX`, `BaryY`, etc.) at a later join block rather than in `exits`. Forwarding every
+  output still referenced after exit-phi rewriting (including by phis on non-walk incoming edges)
+  rewrites those downstream phis and lets `remove_dead()` drop the old walk and dead body values.
+- **Stateful any-hit bodies (`body_state_vars` in 46e83e55, 715c944b, etc.).** Body-carried state
+  outputs whose update branch is not taken when probe buffer loads return 0 (such as 46e83e55's
+  `InstanceID & 0x3FF` in block 51 and 715c944b's packed material state `%8428`) appear unchanged in
+  the 6 output probes (`hit == Same`), and pure state updates at `body_exit_from` are not reached
+  from `decision` alone. Discovering `StateVar`s (`sv.exit != kNone`) from `outputs` with
+  `hit == Same || hit == Unknown` before slicing, and seeding every `sv.exit` into `work`, wires all
+  state phis into the `Proceed` loop and rewrites their candidate inputs (forced-path probes reach
+  untaken body branches).
+- **`CommittedTriangleFrontFace()` inside an any-hit body (0accbcc7, 7dca0804, 8b86707e,
+  e5e0cff7).** Their inline any-hit body tests `m_CommittedHitKind != 0xFE` (`XboxRayQuery`'s
+  `!CommittedTriangleFrontFace()`), which is `0` before any commit, `0xFE` after a front-face
+  commit, and `0xFF` after a back-face commit. Adding two two-triangle body probes in which a
+  farther opaque front or back triangle (`kInstCullDisable`) commits before the nearer non-opaque
+  candidate enters the body measures `{0, 0xFE, 0xFF}` directly and maps it to
+  `select(CommittedStatus != 0, select(CommittedTriangleFrontFace, 0xFE, 0xFF), 0)`.
+- **Boolean miss-continuation outputs (7a0f51cb, f958d90a) and duplicate structure handles
+  (5f37ad2e).** An `i1` output that is constant across all hit probes and the two-triangle probe
+  (`0` on hit, `1` on miss: the lane's active bit for the next cascade's ballot) has `hit = Const`.
+  Structure selection keys `am.rt.desc` by its descriptor index operand rather than `annotateHandle`
+  SSA value so two handle annotations of one structure (`5f37ad2e`, index 4) count as one.
+- **The structure, by data flow in the runs (715c944b).** `WalkTrace::descs` used to be every
+  `am.rt.desc` the runner evaluated. That includes a previous walk's structure, carried in the short
+  stack's registers on entry (index 7 next to the real index 5). The runner now tracks, per value,
+  the descriptor reads it is made from (through arithmetic, the selected operand, phis' taken edges
+  and local slots; not through node memory). Only those reaching an executed node test's operands
+  count.
+- **Node kind reads (46e83e55).** `P & 7` that only addresses a pair's primitive-index word (which
+  becomes the getter) is addressing, like `P >> 3`. The procedural bit `P & 4` may reach its
+  compares through phis.
+- **The hit record the body leaves at its exit (715c944b).** The body computes the record it
+  commits: barycentrics from the raw node-test words, facing from the denominator's sign, the
+  node. Code after the walk reads it. The exit-edge values now also seed the slice, as soft roots:
+  mapped where they are a getter or state, otherwise left to die with the walk (the committed
+  getters stand for them after it). The replacement's final check still refuses any body read of
+  the walk that stays live.

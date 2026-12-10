@@ -50,10 +50,11 @@ struct WalkFit {
     Entry,     // (miss) its value on entry, carried from before the walk
     Count,     // the iteration count (`c` in one probe), read only by the iteration limit's compares
     RayT, BaryX, BaryY, InstanceIndex, InstanceID, Contribution, GeometryIndex, PrimitiveIndex,
-    FrontFace,  // 1 front, 0 back
-    HitKind,    // 0xFE front, 0xFF back
-    Pointer,    // the committed node's pointer (`c`), read only as hit or not
-    State,      // (body input) the body's own state variable `c` (body_state_vars)
+    FrontFace,         // 1 front, 0 back
+    HitKind,           // 0xFE front, 0xFF back
+    CommittedHitKind,  // (body input) 0xFE / 0xFF after an earlier commit, 0 before any
+    Pointer,           // the committed node's pointer (`c`), read only as hit or not
+    State,             // (body input) the body's own state variable `c` (body_state_vars)
   };
   struct Meaning {
     Src hit = Src::Unknown, miss = Src::Unknown;

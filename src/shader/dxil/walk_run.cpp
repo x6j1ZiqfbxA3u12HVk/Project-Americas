@@ -73,6 +73,15 @@ WalkTrace WalkRun::run(const WalkWorld& world) const {
   std::map<Value, std::vector<uint64_t>> aggs;   // aggregate values
   std::map<uint64_t, uint64_t> local;            // LDS and local arrays: (base value << 32 | index)
   std::map<Value, uint64_t> outer;               // values outside the walk it read
+  // Which descriptor reads each value is made from (its data, not its branches or memory): the
+  // ones that reach a node test are the walk's structure. Registers the walk only carries (a
+  // short stack's slots holding another walk's structure on entry) reach none.
+  std::map<Value, std::set<Value>> from_desc;
+  std::map<uint64_t, std::set<Value>> local_from;  // the same for local arrays' slots
+  const auto flow = [&](Value to, Value v) {
+    const auto it = from_desc.find(m.resolve(v));
+    if (it != from_desc.end() && to != kNone) from_desc[to].insert(it->second.begin(), it->second.end());
+  };
   std::string error;
   std::function<void(uint32_t, std::map<Value, uint64_t>&)>* exec = nullptr;
   const auto pure = [&](const Inst& in) { return pure_inst(in); };
@@ -369,7 +378,6 @@ WalkTrace WalkRun::run(const WalkWorld& world) const {
         if (name == "am.rt.desc") {
           const uint64_t k = arg(2);
           vals[r] = k < 8 ? world.descriptor[k] : 0;
-          out.descs.insert(r);
         } else if (name == "am.rt.load") {
           const uint32_t at = static_cast<uint32_t>(arg(1) + arg(3) + arg(4));
           const auto it = world.memory.find(at);
@@ -476,6 +484,49 @@ WalkTrace WalkRun::run(const WalkWorld& world) const {
       case Op::Write: break;
       default: fail("an instruction the run does not know (op " + std::to_string(static_cast<int>(in.op)) + ")");
     }
+    // The descriptor reads the result is made from.
+    if (r != kNone) from_desc.erase(r);
+    switch (in.op) {
+      case Op::Bin:
+      case Op::Cmp:
+        flow(r, in.ops[0]);
+        flow(r, in.ops[1]);
+        break;
+      case Op::Cast:
+      case Op::Extract: flow(r, in.ops[0]); break;
+      case Op::Insert:
+        flow(r, in.ops[0]);
+        flow(r, in.ops[1]);
+        break;
+      case Op::Select: flow(r, (get(in.ops[0]) & 1) ? in.ops[1] : in.ops[2]); break;
+      case Op::Gep:
+        for (const Value o : in.ops) flow(r, o);
+        break;
+      case Op::Load:
+        if (const auto it = local_from.find(get(in.ops[0])); it != local_from.end()) from_desc[r] = it->second;
+        break;
+      case Op::Store: {
+        const auto it = from_desc.find(m.resolve(in.ops[1]));
+        if (it != from_desc.end()) local_from[get(in.ops[0])] = it->second;
+        else local_from.erase(get(in.ops[0]));
+        break;
+      }
+      case Op::Call: {
+        const std::string& name = m.functions_[m.values_[in.ops[0]].bits].name;
+        if (name == "am.rt.desc") {
+          from_desc[r] = {r};
+        } else if (name == "am.rt.test32" || name == "am.rt.test64") {
+          for (size_t k = 1; k < in.ops.size(); ++k) {
+            if (const auto it = from_desc.find(m.resolve(in.ops[k])); it != from_desc.end()) out.descs.insert(it->second.begin(), it->second.end());
+          }
+        } else if (name.starts_with("dx.op.")) {
+          for (size_t k = 2; k < in.ops.size(); ++k) flow(r, in.ops[k]);
+        }
+        // (A node's memory carries no descriptor: what a walk reads from its nodes is not a base.)
+        break;
+      }
+      default: break;
+    }
   };
   exec = &exec_one;
 
@@ -503,6 +554,8 @@ WalkTrace WalkRun::run(const WalkWorld& world) const {
         if (in.ops[k + 1] == from) {
           phis.push_back({in.result, get(in.ops[k])});
           if (const auto it = aggs.find(m.resolve(in.ops[k])); it != aggs.end()) aggs[in.result] = it->second;
+          from_desc.erase(in.result);
+          flow(in.result, in.ops[k]);
           found = true;
           break;
         }

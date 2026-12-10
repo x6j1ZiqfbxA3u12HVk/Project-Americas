@@ -45,7 +45,7 @@ struct WalkTrace {
   std::vector<std::pair<Value, bool>> branches;  // the first conditions taken (the report)
   uint32_t resources = 0;          // the title's resources read (the any-hit body ran)
   std::set<Value> defaulted;       // values from before the walk it read and the world did not set
-  std::set<Value> descs;           // the structure descriptors (am.rt.desc) it evaluated, in or before the walk
+  std::set<Value> descs;           // the descriptor reads (am.rt.desc) its node tests' operands are made from
 };
 
 class WalkRun {
