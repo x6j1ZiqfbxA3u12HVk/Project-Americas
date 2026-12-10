@@ -57,6 +57,7 @@ shader::HwStage hw_stage(uint32_t subobject) {
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: return shader::HwStage::Vs;
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: return shader::HwStage::Ps;
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: return shader::HwStage::Cs;
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: return shader::HwStage::Ms;
     default: return shader::HwStage::Ls;  // none we precompile
   }
 }

@@ -3,6 +3,7 @@
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/memory/title_memory.h"
 
+#include <tuple>
 #include <unordered_set>
 
 namespace am::rt::d3d12x {
@@ -40,6 +41,11 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
   const bool volume = type == 10;
   const bool layered = type == 11 || type == 13;
   if ((type != 9 && !volume && !layered) || base_level || (type == 9 && depth)) return false;
+  // Image format 0 is GFX10's IMG_FORMAT_INVALID: the console's fetch reads nothing, and so does a
+  // T# we make no texture of. The search below took it for the first DXGI format without a console
+  // code (R32G32B32A32_UINT) and made textures of whatever memory such words named (run 96's
+  // census: 4005x1, 101x1, 1277x720).
+  if (image == 0) return false;
   // A layered T#'s slices: up to its last (its first may be past 0: a view of later slices).
   const uint32_t layers = layered ? (w[4] & 0xFFFF) + 1 : 1;
   if (layered && (layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || (type == 11 && layers % 6))) return false;
@@ -573,7 +579,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
   if (!index) return {};
   D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
   if (v.Format) v.Format = static_cast<DXGI_FORMAT>(title_texture_format(v.Format));  // as the texture's (title_texture_format)
-  if (!host_view_desc(device, hd.Format, v, mips, m.image_flags)) {
+  if (!host_view_desc(device, hd.Format, words, v, mips, m.image_flags)) {
     release_unused_view_slot(index);
     return {};
   }
@@ -710,7 +716,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     if (!index) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
     uint32_t image_flags = 0;
-    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, v, view_mips, image_flags, host)) {
+    if (!host_view_desc(b->device.Get(), host->GetDesc().Format, words, v, view_mips, image_flags, host)) {
       release_view_slot(index);  // a view the host takes none of: the slot is free again
       return;
     }
@@ -897,7 +903,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       if (!index) return;
       D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
       uint32_t image_flags = 0;
-      if (!host_view_desc(b->device.Get(), resource.Format, v, 1, image_flags)) {
+      if (!host_view_desc(b->device.Get(), resource.Format, words, v, 1, image_flags)) {
         release_view_slot(index);
         return;
       }
@@ -1189,7 +1195,7 @@ void read_depth_itself(Bindings* b, shader::ImageBinding& ib, const void* consol
   if (!index) return;
   D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
   uint32_t image_flags = 0;
-  if (!host_view_desc(b->device.Get(), dd.Format, v, 1, image_flags)) {
+  if (!host_view_desc(b->device.Get(), dd.Format, ib.words, v, 1, image_flags)) {
     release_view_slot(index);
     return;
   }
@@ -1301,6 +1307,27 @@ bool Bindings::add_from_descriptor(const uint32_t words[8], std::unique_lock<std
 
 using namespace binding;
 
+namespace {
+
+// (census) The title's texture views with a component mapping of their own: each kind (mapping,
+// format, dimension) said once, with the count of such views so far.
+void note_title_mapping(const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint32_t format) {
+  const uint32_t mapping = view.Shader4ComponentMapping;
+  if (!(mapping & D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES) || mapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) return;
+  static std::atomic<uint64_t> views{0};
+  const uint64_t n = views.fetch_add(1, std::memory_order_relaxed) + 1;
+  static std::mutex lock;
+  static std::set<std::tuple<uint32_t, uint32_t, uint32_t>> seen;
+  std::lock_guard g(lock);
+  if (seen.size() >= 64 || !seen.insert({mapping, format, static_cast<uint32_t>(view.ViewDimension)}).second) return;
+  static constexpr char kFrom[] = "RGBA01??";
+  logf("d3d12x: a texture view with the mapping %c%c%c%c (0x%x), format %u, dimension %u (%llu such views so far)", kFrom[mapping & 7],
+       kFrom[(mapping >> 3) & 7], kFrom[(mapping >> 6) & 7], kFrom[(mapping >> 9) & 7], mapping, format, view.ViewDimension,
+       static_cast<unsigned long long>(n));
+}
+
+}  // namespace
+
 void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
                        uint32_t words[8], ID3D12Resource* host) {
   std::memset(words, 0, 32);
@@ -1309,7 +1336,7 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   const uint32_t width = static_cast<uint32_t>(resource.Width), height = resource.Height;
   TextureLayout layout;
   if (!texture_layout(resource, layout)) return;
-  // The T#: address >> 8, format, size, channel order (B8G8R8A8 reads its channels swapped), the
+  // The T#: address >> 8, format, size, channel selects (the view's mapping), the
   // whole mip chain, the swizzle mode, the view's type as the console's: a cube view 11, a 3D
   // texture 10, a 2D array view 13 (its slices in dword 4, tsharp_slices), else 2D (9). Lifted
   // programs declare each kind's own resource (lift.cpp: dim 2 Texture3D, dim 3 TextureCube, dim 5
@@ -1322,7 +1349,6 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   const bool volume = view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D || resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
   const bool array_view = !cube_view && !volume && view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
   const uint32_t type = cube_view ? 11u : volume ? 10u : array_view ? 13u : 9u;
-  const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   words[0] = static_cast<uint32_t>(address >> 8);
   words[1] = static_cast<uint32_t>(address >> 40) & 0xFF;
   words[1] |= (view_format_code(format) & 0x1FF) << 20;
@@ -1330,7 +1356,12 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   words[2] = ((width - 1) >> 2) & 0x3FFF;
   words[2] |= ((height - 1) & 0xFFFF) << 14;
   words[2] |= 1u << 31;  // resource level
-  const uint32_t sel = bgra ? (6u | (5u << 3) | (4u << 6) | (7u << 9)) : (4u | (5u << 3) | (6u << 6) | (7u << 9));
+  // The channel selects: the view's component mapping (the GDK's D3D12_SHADER_COMPONENT_MAPPING,
+  // which the console writes into the T#), in the console format's channels (B8G8R8A8's are Z Y X
+  // W); host_view_desc turns them back into the mapping of the view it makes. Until 2026-12-10
+  // every view's mapping was dropped (XYZW, or ZYXW for B8G8R8A8).
+  const uint32_t sel = tsharp_selects(format, view.Shader4ComponentMapping);
+  note_title_mapping(view, format);
   // The levels the view names, as the console's T# has them (BASE_LEVEL, LAST_LEVEL), for a
   // texture the GPU writes: a view of one level (the bloom's chain: a UAV of each level, then an
   // SRV of it) is a T# of its own, so views of its own (add_texture). Every texture kind's SRV

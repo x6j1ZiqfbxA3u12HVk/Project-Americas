@@ -69,6 +69,17 @@ Lifted programs read memory only through views the host makes (`host_buffer_at`,
   DXGI_ERROR_INVALID_CALL); 1 GiB segments hold the geometry heaps once a root view reads the whole
   run the title maps (run 14 read only 64 MiB of it). A root view's run is every page mapped from it
   on in a row, to the segment's end, and grows as the title maps more (`va_root`).
+  - **Segments overlap by half (2026-12-10, run 96).** End to end, a root view near a segment's end
+    had no room. Run 96 hung there: a page fault at 0x78ca50000, which is "0 B past the mirror's
+    segment 28" (title 0x700000000-0x740000000). It came from a lifted mesh program's ExecuteIndirect:
+    its root view read on across the title's 0x740000000, which lies in another buffer elsewhere in
+    the host's address space. On the console that memory simply goes on.
+  - Segments are still 1 GiB (the size the device takes), but one now starts every 512 MiB.
+  - A view takes the segment that starts last at or below its address, so at least 512 MiB of the
+    title's addresses after it are in one buffer.
+  - A page is shown in each segment views have landed in that covers it (two at most: `va_used`;
+    `va_tile` and `va_root` are kept by page and segment parity). A segment new to views gets the
+    pages already asked through the other one.
 - **Idle pool buffers go after 1 s** (`kPoolIdleMs`), besides the pressure rules.
 
 | | run 9/10 (translated binding) | run 12 (110k) | run 14 (~113k) |

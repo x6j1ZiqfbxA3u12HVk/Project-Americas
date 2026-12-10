@@ -7,6 +7,7 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -188,6 +189,52 @@ TEST_CASE(d3d12x_view_format_codes_distinct) {
   CHECK(view_format_code(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) >= 256 && view_format_code(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) < 512);
   CHECK(view_format_code(DXGI_FORMAT_R32_FLOAT) == image_format(DXGI_FORMAT_R32_FLOAT));
   CHECK(view_format_code(DXGI_FORMAT_BC7_UNORM) == 181);
+}
+
+TEST_CASE(d3d12x_channel_selects) {
+  // A T#'s channel selects as a view's component mapping, and the title's mapping as selects.
+  constexpr uint32_t X = 4, Y = 5, Z = 6, W = 7, kZero = 0, kOne = 1;
+  const auto selects = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return a | b << 3 | c << 6 | d << 9; };
+  const auto tsharp = [](uint32_t format_code, uint32_t sel) {
+    std::array<uint32_t, 8> w{};
+    w[1] = format_code << 20;
+    w[3] = sel | 9u << 28;
+    return w;
+  };
+  const uint32_t kDefault = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  // The default mapping writes the words it always did: XYZW, and ZYXW for B8G8R8A8 (the binding
+  // table's keys stay the same).
+  CHECK(tsharp_selects(DXGI_FORMAT_R8G8B8A8_UNORM, kDefault) == selects(X, Y, Z, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_B8G8R8A8_UNORM, kDefault) == selects(Z, Y, X, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, kDefault) == selects(Z, Y, X, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_BC7_UNORM, kDefault) == selects(X, Y, Z, W));
+  CHECK(tsharp_selects(DXGI_FORMAT_X24_TYPELESS_G8_UINT, kDefault) == selects(X, Y, Z, W));  // our own code: its components
+  CHECK(tsharp_selects(DXGI_FORMAT_R16G16_FLOAT, 0) == selects(X, Y, Z, W));  // a zeroed description: the default
+  // And back to the default through views of the same order.
+  CHECK(tsharp_mapping(tsharp(56, selects(X, Y, Z, W)).data(), DXGI_FORMAT_R8G8B8A8_UNORM) == kDefault);
+  CHECK(tsharp_mapping(tsharp(56, selects(Z, Y, X, W)).data(), DXGI_FORMAT_B8G8R8A8_UNORM) == kDefault);
+  CHECK(tsharp_mapping(tsharp(256 + DXGI_FORMAT_X24_TYPELESS_G8_UINT, selects(X, Y, Z, W)).data(), DXGI_FORMAT_X24_TYPELESS_G8_UINT) ==
+        kDefault);
+  // A one-channel texture read as grey (BC4: X X X 1), and as alpha (8: 0 0 0 X).
+  CHECK(tsharp_mapping(tsharp(175, selects(X, X, X, kOne)).data(), DXGI_FORMAT_BC4_UNORM) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1));
+  CHECK(tsharp_mapping(tsharp(1, selects(kZero, kZero, kZero, X)).data(), DXGI_FORMAT_R8_UNORM) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(4, 4, 4, 0));
+  // 8_8_8_8 with its channels swapped but alpha one, on a view the console format's order (R8G8B8A8).
+  CHECK(tsharp_mapping(tsharp(56, selects(Z, Y, X, kOne)).data(), DXGI_FORMAT_R8G8B8A8_UNORM) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 5));
+  // The title viewing B8G8R8A8 memory in order (X Y Z W) through a B8G8R8A8 view: bytes 0-3 in
+  // order, which are its components 2 1 0 3.
+  CHECK(tsharp_mapping(tsharp(56, selects(X, Y, Z, W)).data(), DXGI_FORMAT_B8G8R8A8_UNORM) == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3));
+  // The console's 8-bit stencil (channel X) read through a stencil view: its component 1.
+  CHECK(tsharp_mapping(tsharp(5, selects(kZero, X, kZero, kOne)).data(), DXGI_FORMAT_X24_TYPELESS_G8_UINT) ==
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(4, 1, 4, 5));
+  // The title's mapping through a B8G8R8A8 view: written in the console's channels, read back as given.
+  const uint32_t splat = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, 3);
+  CHECK(tsharp_selects(DXGI_FORMAT_B8G8R8A8_UNORM, splat) == selects(Z, Z, Z, W));
+  CHECK(tsharp_mapping(tsharp(56, selects(Z, Z, Z, W)).data(), DXGI_FORMAT_B8G8R8A8_UNORM) == splat);
+  const uint32_t forced = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 4, 5, 2);
+  CHECK(tsharp_mapping(tsharp(56, tsharp_selects(DXGI_FORMAT_R8G8B8A8_UNORM, forced)).data(), DXGI_FORMAT_R8G8B8A8_UNORM) == forced);
 }
 
 TEST_CASE(d3d12x_texture_layouts) {
@@ -1962,6 +2009,34 @@ TEST_CASE(d3d12x_deserialized_pipeline_takes_its_stages) {
   CHECK(text.find(" 1111000122220001 1111000222220002") != std::string::npos);
 }
 
+// A title's pipeline stream numbers its mesh program 24 (the console's: PC's 25) and its
+// amplification program 23: a stream of a root signature, a mesh and a pixel program is a mesh
+// pipeline of those two stages.
+TEST_CASE(d3d12x_stream_takes_the_consoles_mesh_numbering) {
+  using namespace am;
+  const uint32_t code[4] = {1, 2, 3, 4};
+  struct alignas(void*) Part {
+    uint32_t type;
+    D3D12_SHADER_BYTECODE value;
+  };
+  struct alignas(void*) Root {
+    uint32_t type = 0;
+    void* value = nullptr;
+  };
+  struct Stream {
+    Root root;
+    Part ms{24, {code, sizeof code}};
+    Part ps{2, {code, sizeof code}};
+  } s{};
+  const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof s, &s};
+  void* out = nullptr;
+  CHECK(SUCCEEDED(rt::d3d12x::create_pipeline_from_stream(&desc, nullptr, &out)));
+  const std::string text = rt::d3d12x::describe_pipeline(out);
+  std::printf("    %s\n", text.c_str());
+  CHECK(rt::d3d12x::pipeline_is_mesh(out));
+  CHECK(text.find(" MS") != std::string::npos && text.find(" PS") != std::string::npos && text.find(" AS") == std::string::npos);
+}
+
 // Not a test: AM_PIPELINE_MS=<ms.dxil> AM_PIPELINE_PS=<ps.dxil> (programs a game run's log names
 // for a mesh pipeline it could not make) makes the mesh pipeline as the runtime does, with one
 // R8G8B8A8 target; with AMERICAS_D3D12_DEBUG=1 the debug layer says why D3D12 refuses it.
@@ -2103,13 +2178,21 @@ TEST_CASE(d3d12x_depth_texture_views_take_their_planes) {
   am::rt::present::HostGpu* gpu = am::rt::present::host_gpu();
   if (!gpu) return;
   ID3D12Device* device = gpu->device.Get();
+  // Our own T# of the view (bind_texture_view's: the format's code, the default mapping's selects).
+  uint32_t words[8] = {};
   const auto view = [&](uint32_t resource, uint32_t format) {
     v = {};
     v.Format = static_cast<DXGI_FORMAT>(format);
-    return host_view_desc(device, static_cast<DXGI_FORMAT>(resource), v, 1, flags);
+    words[1] = view_format_code(format) << 20;
+    words[3] = tsharp_selects(format, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    return host_view_desc(device, static_cast<DXGI_FORMAT>(resource), words, v, 1, flags);
   };
   CHECK(view(118, DXGI_FORMAT_R8_UINT) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT && v.Texture2D.PlaneSlice == 1 &&
         flags == shader::kImageUint);
+  // The console's 8-bit stencil T# (channel X in .y) through the stencil view: its component 1.
+  words[3] = 0 | 4u << 3 | 0 << 6 | 1u << 9;
+  CHECK(host_view_desc(device, static_cast<DXGI_FORMAT>(118), words, v, 1, flags) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT &&
+        v.Shader4ComponentMapping == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(4, 1, 4, 5));
   CHECK(view(118, 120) && v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT && v.Texture2D.PlaneSlice == 1);
   CHECK(view(118, 119) && v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS && v.Texture2D.PlaneSlice == 0 && flags == shader::kImageFloat);
   CHECK(view(118, DXGI_FORMAT_R16_UNORM) && v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS);

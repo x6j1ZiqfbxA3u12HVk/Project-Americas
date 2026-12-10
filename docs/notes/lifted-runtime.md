@@ -121,6 +121,18 @@ now; keep shrinking it). Meanwhile a lifted program on `prebuild-skip.txt` is no
 runs (its dispatches skipped, logged) until it is lifted anew (the entry then no longer stands,
 `skip_list`), so it no longer takes the process's commit.
 
+**Mesh pipelines from streams (2026-12-10).** The console numbers a pipeline stream's
+amplification and mesh shader subobjects 23 and 24 (PC: 24 and 25). Its own types start at 25,
+with sizes unknown; the reference says so (lobomfz--victory-xmem, victory-gpu pipeline.rs
+`subobject`). We read type 24 as an amplification shader and refused the pipeline.
+- Measured: every program the title passed as type 24 is a mesh program (DXIL kind 13 in its
+  container: 9f84c7e0, e096cd09, 3efee9fe). In runs 95 and 96, 36 stream pipelines had one, and
+  run 95 skipped 583 of their draws.
+- Now `host_subobject` renumbers the title's types; a type past 24 ends the stream's reading.
+- A stream with a mesh program is a lifted mesh pipeline (`make_host_mesh_pipeline`, the title's
+  root signature), and `pipeline_is_mesh` knows it.
+- `program_marker` finds a mesh program's console code by its stage (HwStage::Ms).
+
 **Device losses at the world's first frames (2026-12-09).** Two kinds, both around frame 1350-1500
 (runs 33-46): DXGI_ERROR_INVALID_CALL (runs 36, 38, 39, 43, 45) and DXGI_ERROR_DEVICE_HUNG with a
 page fault (runs 33, 34, 42, 44, 46). D3D12Core's text for the first is "Removing device due to

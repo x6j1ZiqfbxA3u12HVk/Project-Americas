@@ -37,9 +37,10 @@ DXGI_FORMAT host_dsv_format(ID3D12Resource* texture, uint32_t format);
 // formats the device reads in shaders. False when there is none: an invalid view removes the
 // device. `image_flags`: how shaders read it (shader::kImage*). `texture`: the host texture, when
 // it may have been made castable (host_texture_castable): a view in a format of another family it
-// casts to is then made as asked.
-bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, D3D12_SHADER_RESOURCE_VIEW_DESC& v, UINT mips,
-                    uint32_t& image_flags, ID3D12Resource* texture = nullptr);
+// casts to is then made as asked. `tsharp`: the T# the view is of; its channel selects become the
+// view's component mapping (tsharp_mapping).
+bool host_view_desc(ID3D12Device* device, DXGI_FORMAT resource_format, const uint32_t tsharp[8], D3D12_SHADER_RESOURCE_VIEW_DESC& v,
+                    UINT mips, uint32_t& image_flags, ID3D12Resource* texture = nullptr);
 // (diagnosis, the memory line) The title memory the live host targets stand for: their sizes
 // summed, and the memory they cover (the title places transient targets over each other).
 std::string host_target_cover();

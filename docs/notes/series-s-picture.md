@@ -113,3 +113,90 @@ address formula, and they give the hand-checked values the tests use.
     no overlapping elements;
   - the GPU upload program detiles every element exactly as the C++ does (modes 2, 5, 10, 21, 25,
     27; array slice 1; a tail mip).
+
+## Run 95 (2026-12-10 03:13, the detiler)
+
+- Frames 1700, 2000 and 2300: no checkerboards and no noise; the papers' drawings are readable.
+- Still wrong: the room is near black, while the papers and a poster above them are bright
+  magenta. The exterior through the window is right. Magenta light on correctly decoded paper
+  points at something the lighting reads, not at the papers' texture.
+- No device loss in 12 minutes (DRED on).
+
+## Channel selects (design, 2026-12-10)
+
+- **The console.** Each T# names, for each of the four components a fetch returns, which of the
+  format's channels it takes, or 0 or 1 (DST_SEL_X-W, dword 3 bits 0-11: 0 zero, 1 one, 4-7 X-W).
+  D3D12X writes an SRV's Shader4ComponentMapping there. The GDK's d3d12xbox_shader_resource_view_desc_xs
+  page says the mapping "routes memory for the return components in a shader after a memory
+  fetch" (D3D12_SHADER_COMPONENT_MAPPING, Series consoles included).
+- **The reference.** victory-xmem's srv_desc (descriptor/host.rs) gives the host the title's own
+  view description for textures, mapping included; only buffer views are reset to the default
+  ("the console has no component mapping").
+- **Ours, before.**
+  - Every view the bindings made had the default mapping (host_view_desc).
+  - bind_texture_view wrote XYZW (ZYXW for B8G8R8A8) whatever the title's mapping was. The title's
+    views reach it from CreateShaderResourceView, the console's slot 70 (create_view_x, the views
+    of placed textures) and the UAV path.
+  - texture_from_descriptor read ZYXW as B8G8R8A8 and ignored every other select.
+  - So a T# with other selects read differently than on the console. For example, a one-channel
+    texture the console expands to grey (X X X 1) read as red here, and an alpha-only one
+    (0 0 0 X) read in red.
+- **Design.**
+  - One translation, tsharp_mapping. A select of channel X-W takes the component of the view's
+    format that holds that channel:
+    - B8G8R8A8 and B8G8R8X8 hold Z Y X W;
+    - the stencil views (X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT) hold the console's 8-bit
+      stencil, X, in component 1 and nothing else;
+    - every other format holds X Y Z W;
+    - our own T#s of formats without a console code (256 + DXGI) name the view format's components.
+  - host_view_desc takes the T# and sets the view's mapping. It makes every SRV the bindings make
+    from a T#: title-memory textures, the GPU's own, target copies, a depth read itself. UAVs have
+    no mapping in D3D12.
+  - bind_texture_view writes the title's mapping into the selects with the inverse (tsharp_selects).
+    The title's API views and its own T#s then go through the one translation.
+  - The default mapping writes the same words as before (XYZW, ZYXW for B8G8R8A8), so the binding
+    table's keys do not change. A description without the always-set bit (a zeroed one, the UAV
+    path's) counts as the default.
+  - Census (run 96): each distinct non-identity select kind (selects, T# format, view format) is
+    said once, and so is each distinct non-default mapping the title passes for a texture view,
+    each with the count so far. If no kind turns up, the translation changes nothing and comes out
+    again.
+- **Tests:** d3d12x_channel_selects (the default's words, grey, alpha, swapped with alpha one, the
+  B8G8R8A8 round trip, the console stencil) and the depth-view test (the console's stencil T#
+  through the stencil view: component 1 in .y).
+
+## Run 96 (2026-12-10 03:46, channel selects)
+
+- **Census.** By the run's end, 6 views had selects other than their format's own order, and the
+  title passed no non-default mapping through CreateShaderResourceView, slot 70 or the UAVs:
+  - the title's 1280x720 stencil T# (format 5, 8-bit UINT, XYZW) through the stencil view
+    X24_TYPELESS_G8_UINT, now (stencil, 0, 0, 1). Before, `.x` read the view's typeless depth part.
+  - 5 T#s of image format 0 (IMG_FORMAT_INVALID: 4005x1, 101x1, 1277x720). texture_from_descriptor
+    took format 0 for R32G32B32A32_UINT and made textures of whatever memory they named. It now
+    refuses it, so they read zeros, as on the console.
+- **Pictures.** The room is no longer black and the magenta papers are gone. The interior is now
+  lit, but washed out, nearly white and blurred, in frames 1700, 2000 and 2300 alike. The lighting
+  reads each pixel's material class and its "inside a room" bit from the stencil; through `.x`
+  it read zeros before.
+- **The device hung** after frame 2400 (0x887a0006): a mesh program's root view read past the
+  mirror's segment (memory-plan.md, "Segments overlap by half").
+
+## Run 97 (2026-12-10 04:02, the mirror's overlap, stream mesh pipelines, format-0 T#s refused)
+
+- **Pictures.** Frames 1700, 2000 and 2300 are run 95's again: the room near black, the papers
+  and the photos above them magenta, the exterior through the door right.
+- **Run 96's light was garbage.** Its lit, washed-out room came from the 5 T#s of image format 0
+  (one of them 1277x720 with selects ZYXW): made as R32G32B32A32_UINT over whatever memory they
+  named and sampled as floats. Refused now (zeros, as the console's texture unit returns for
+  IMG_FORMAT_INVALID), the room is dark again, so that was not the room's light.
+- **The room's light is ray traced.** The 12 programs that never lift (`no lifted program`, all
+  `image_bvh*_intersect_ray`) are the title's indirect light and its traced shadows
+  (xdump summary.tsv): CS_ScreenProbes_TraceRays_*, CS_IrradianceCache_GatherVBuffer_*,
+  CS_IrradianceCache_ShadowTrace_*, CS_RaytraceVBuffer_*, CS_Primary_GatherVBuffer_*,
+  CS_GatherAlphaVBuffer_*, CS_RaytraceShadows_Mixed, CS_LaserLightShadowRaytracing and four
+  CS_RTDistantShadowTrace*. The structures they trace are built by XboxBvhBuilder.dll's 52
+  programs, none of them lifted either (`lift-install\runtime\lift.tsv`: all 52 refused at
+  "s1 read as data", the console's spilled user data). With neither, screen probes and the
+  irradiance cache gather no light indoors; the sky's light reaches only what sees the sky.
+  title_settings.cpp already says these trace whatever the ray-tracing settings are.
+- No device loss in 12 minutes; 6.1-6.7 frames a second.

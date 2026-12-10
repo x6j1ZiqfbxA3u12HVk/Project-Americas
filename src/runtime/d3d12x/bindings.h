@@ -101,6 +101,13 @@ uint32_t image_format(uint32_t dxgi_format);
 // The format field of the T#s we write for views: image_format, or 256 + the DXGI format when
 // there is none (distinct T#s for every view format: the binding table keys images by T#).
 uint32_t view_format_code(uint32_t dxgi_format);
+// A T#'s channel selects (DST_SEL_X-W, dword 3 bits 0-11: 0 zero, 1 one, 4-7 the format's
+// channels X-W) as the D3D12 component mapping of a view of format `view`, and back: the
+// selects of a view of DXGI format `format` with the title's `mapping` (no always-set bit: the
+// default), as bind_texture_view writes them. The default mapping's are XYZW, and ZYXW for
+// B8G8R8A8 (the console's 8_8_8_8 with its channels swapped).
+uint32_t tsharp_mapping(const uint32_t words[8], DXGI_FORMAT view);
+uint32_t tsharp_selects(uint32_t format, uint32_t mapping);
 
 // The views of the texture a T# names (native heaps, native_views.h): its image's srv, alt (a
 // cube's 2D array) and uav slots in the shader heap (0: none), made from title memory first if the
