@@ -208,6 +208,11 @@ std::string skip_counts();
 void begin_part_batch();
 void flush_part_batch();
 void end_part_batch();
+// Whether this thread gathers parts now (begin_part_batch to end_part_batch).
+bool part_batch_open();
+// Runs `f` once the parts gathered so far are submitted (at the next flush_part_batch, in order):
+// a queue's signal after them, without cutting the batch.
+void after_part_batch(void (*f)(void* object, uint64_t value), void* object, uint64_t value);
 bool list_work_done(const ListWork& w);
 void let_go_list_work_wait(ListWork& w);
 // For the log: the list, its next part and what that part waits for.

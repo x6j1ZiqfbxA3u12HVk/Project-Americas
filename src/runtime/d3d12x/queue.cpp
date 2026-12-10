@@ -262,18 +262,46 @@ bool run_held_lists(QueueOp& op, uint64_t now) {
   return true;
 }
 
+// A signal: the fence issued and reached once the host GPU has run the work submitted before it.
+void issue_signal(void* fence, uint64_t value) {
+  Fence* f = static_cast<Fence*>(fence);
+  f->issue(value);
+  after_submitted_work(&fence_reach, f, value);
+}
+
+// Signals gathered into this thread's part batch, issued when it is submitted: a fence wait of a
+// later part of the batch is met by one (the host queue runs the batch in order).
+thread_local std::vector<std::pair<const Fence*, uint64_t>> t_batch_signals;
+
+void issue_batch_signal(void* fence, uint64_t value) {
+  std::erase(t_batch_signals, std::pair<const Fence*, uint64_t>(static_cast<const Fence*>(fence), value));
+  issue_signal(fence, value);
+}
+
+bool batch_signal_meets(const Fence* fence, uint64_t value) {
+  for (const auto& [f, v] : t_batch_signals) {
+    if (f == fence && v >= value) return true;
+  }
+  return false;
+}
+
 // Runs `op` as far as it can (the queue's lock held); false while it waits.
 bool run_op(QueueOp& op) {
   const uint64_t now = GetTickCount64();
   switch (op.kind) {
     case QueueOp::kSignal:
-      flush_part_batch();  // after the work gathered before it
-      op.fence->issue(op.value);
       add_ref(op.fence);  // until it reaches the value
-      after_submitted_work(&fence_reach, op.fence, op.value);
+      if (part_batch_open()) {
+        // After the work gathered before it, without cutting the batch: a submission (and its
+        // upkeep) a signal made each hop between queues cost (run 163: ~20 a frame).
+        t_batch_signals.emplace_back(op.fence, op.value);
+        after_part_batch(&issue_batch_signal, op.fence, op.value);
+        return true;
+      }
+      issue_signal(op.fence, op.value);
       return true;
     case QueueOp::kWait: {
-      if (op.fence->issued.load() >= op.value || op.forced) return true;  // the host queue's order does the rest
+      if (op.fence->issued.load() >= op.value || op.forced || batch_signal_meets(op.fence, op.value)) return true;  // the host queue's order does the rest
       if (!op.held_since) op.held_since = now;
       if (now - op.held_since < 10000) return false;
       static std::atomic<int> told{0};
@@ -356,23 +384,41 @@ void run_held_queues() {
       g_held_changed = false;
       queues.assign(g_held.begin(), g_held.end());
     }
-    for (Queue* q : queues) {
-      bool empty = false;
-      {
-        std::lock_guard g(q->lock);
-        t_locked_queue = q;
-        intake_into_held(q);
-        begin_part_batch();
-        while (!q->held.empty() && run_op(q->held.front())) {
-          release_op(q->held.front(), true);
-          q->held.pop_front();
+    // Every held queue in one batch, passed over until none moves: a part met by another queue's
+    // gathered writes or signals goes in the same submission (the host queue runs it after them).
+    // A batch a queue made a submission, with its whole upkeep, each hop between queues (run 163:
+    // ~20 hops a frame, 556 ms from present to present). Their locks in one order (no other thread
+    // holds two), until the batch is submitted: each queue's later work comes after it.
+    std::sort(queues.begin(), queues.end());
+    std::vector<bool> emptied(queues.size());
+    {
+      std::vector<std::unique_lock<std::mutex>> locks;
+      locks.reserve(queues.size());
+      for (Queue* q : queues) locks.emplace_back(q->lock);
+      begin_part_batch();
+      for (bool moved = true; moved;) {
+        moved = false;
+        for (Queue* q : queues) {
+          t_locked_queue = q;
+          intake_into_held(q);
+          while (!q->held.empty() && run_op(q->held.front())) {
+            release_op(q->held.front(), true);
+            q->held.pop_front();
+            moved = true;
+          }
         }
-        end_part_batch();  // before the lock goes: the queue's later work comes after it
-        intake_into_held(q);  // what came meanwhile: run at the next pass
-        t_locked_queue = nullptr;
-        empty = q->held.empty();
       }
-      if (empty) {
+      end_part_batch();
+      for (size_t k = 0; k < queues.size(); ++k) {
+        t_locked_queue = queues[k];
+        intake_into_held(queues[k]);  // what came meanwhile: run at the next pass
+        emptied[k] = queues[k]->held.empty();
+      }
+      t_locked_queue = nullptr;
+    }
+    for (size_t k = 0; k < queues.size(); ++k) {
+      Queue* q = queues[k];
+      if (emptied[k]) {
         // Not while its intake holds ops that came after the pass (they would wait for nobody).
         std::lock_guard g(g_held_lock);
         bool intake_empty;

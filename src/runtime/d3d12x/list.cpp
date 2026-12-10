@@ -5884,12 +5884,33 @@ std::shared_ptr<ListWork> take_list_work(void* list) {
 
 bool list_work_closed(const ListWork& w) { return w.closed.load(std::memory_order_acquire); }
 
+struct AfterBatch {
+  void (*f)(void* object, uint64_t value);
+  void* object;
+  uint64_t value;
+};
+thread_local std::vector<AfterBatch> t_after_batch;
+
 void begin_part_batch() {
   static thread_local std::vector<BatchedPart> batch;
   t_part_batch = &batch;
 }
 
+bool part_batch_open() { return t_part_batch != nullptr; }
+
+void after_part_batch(void (*f)(void* object, uint64_t value), void* object, uint64_t value) {
+  t_after_batch.push_back({f, object, value});
+}
+
 void flush_part_batch() {
+  // What waits for the gathered parts (queues' signals) right after they are submitted.
+  struct After {
+    ~After() {
+      std::vector<AfterBatch> todo;
+      todo.swap(t_after_batch);
+      for (const AfterBatch& a : todo) a.f(a.object, a.value);
+    }
+  } after;
   if (!t_part_batch || t_part_batch->empty()) return;
   std::vector<Piece> pieces;
   pieces.reserve(t_part_batch->size());

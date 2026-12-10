@@ -284,3 +284,16 @@ ref\lobomfz--victory-xmem's VIEW_LIMIT). 0cef80d5 re-lifted so: run 167 ran past
 and 164 lost the device near 1500). 18,080 other lifted programs have such indices; their re-lift
 waits for the user. Run 166 crashed on the title's CPU at game+0x540abf5 reading 0x2a24c during the
 world's load: the same place as run 40 (12-08, before these changes), not seen in 167.
+
+### Runs 168-169: one batch for every held queue; signals in the batch
+
+The held-queue thread now gathers the ready parts of every held queue into one batch, passing over
+them until none moves (their locks in one order: no other thread holds two), and a queue's signal
+in a batch no longer cuts it: the fence is issued right after the batch is submitted (never before
+its work), and a fence wait later in the batch counts it as met (the host queue runs the batch in
+order). Run 168: 17 submissions in a 4.5 s trace in the world (run 163: 44 in 4.0 s), about 6 a
+frame instead of 22. Each upkeep grew (90-190 ms: the texture uploads, ~70 MiB each, 2,000 waiting;
+CPU reads 88 ms, lazy-pool copies 62 ms a submission): while the world streams, its frame is bound
+by the uploads' work, not the hops. A/B with the same switches (runs 167 and 169, the same replay):
+the storage's 100,000th request ~20 s sooner, the 160,000th ~10 s sooner. Next: the uploads' CPU
+reads and lazy-pool copies (why ~1 GB/s on every core: the lazy pages' first touch faults).
