@@ -1,4 +1,5 @@
 #include "runtime/d3d12x/bindings_internal.h"
+#include "runtime/d3d12x/swizzle.h"
 
 namespace am::rt::d3d12x {
 
@@ -38,80 +39,11 @@ bool read_gpu(uint64_t address, void* to, uint64_t size) {
   return ok;
 }
 
-// GFX10's SW_4KB_S ("standard") tiling, the mode nearly every texture of the game uses: 4 KiB
-// tiles, row by row across the surface; inside a tile the address bits interleave the element's
-// x and y bits by element size (from AMD's address library patterns; 'z' is a byte within the
-// element). 1 to 16-byte elements; BC formats count 4x4 blocks as elements.
-//
-// The patterns below derive from AMD's address library (addrlib, gfx10SwizzlePattern.h),
-// Copyright (c) 2007-2024 Advanced Micro Devices, Inc. All Rights Reserved. Used under the MIT
-// licence: permission is granted free of charge to use, copy, modify, merge, publish and
-// distribute, provided this notice is included; the software is provided "as is", without
-// warranty of any kind.
-constexpr uint32_t kSw4kS = 5;
-constexpr const char* kPattern4kS[5] = {
-    "x0x1x2x3y0y1y2y3y4x4y5x5",  // 1 byte
-    "z0x0x1x2y0y1y2x3y3x4y4x5",  // 2 bytes
-    "z0z1x0x1y0y1y2x2y3x3y4x4",  // 4 bytes
-    "z0z1z2x0y0y1x1x2y2x3y3x4",  // 8 bytes
-    "z0z1z2z3y0y1x0x1y2x2y3x3",  // 16 bytes
-};
-
-// SW_4KB_S on a 3D texture: the thick SW_4K_S3 patterns (gfx10SwizzlePattern.h NIBBLE01 29-33,
-// NIBBLE2 131-135; the same with and without RB+), by element size; '-' bits are the byte within
-// the element. Blocks of 16x16x16 (1 byte) to 4x8x8 (16 bytes) elements (layout.cpp).
-constexpr const char* kPattern4kS3[5] = {
-    "x0x1z0y0z1y1x2z2y2x3z3y3",  // 1 byte
-    "--x0z0y0z1y1x1z2y2x2z3y3",  // 2 bytes
-    "----x0y0z0y1x1z1y2x2z2y3",  // 4 bytes
-    "------x0z0y0x1z1y1x2z2y2",  // 8 bytes
-    "--------z0y0x0z1y1x1z2y2",  // 16 bytes
-};
-
-// The byte offset of element (x, y, z) in a thick 3D mip `pitch` elements wide and `rows` high
-// (both whole blocks): blocks in x, then y, then z order.
-uint64_t offset_4k_s3(int log2_bytes, uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t rows) {
-  const char* pat = kPattern4kS3[log2_bytes];
-  uint32_t in_block = 0, xbits = 0, ybits = 0, zbits = 0;
-  for (int bit = 0; bit < 12; ++bit) {
-    const char axis = pat[2 * bit];
-    if (axis == '-') continue;
-    const uint32_t n = static_cast<uint32_t>(pat[2 * bit + 1] - '0');
-    const uint32_t v = axis == 'x' ? x : axis == 'y' ? y : z;
-    in_block |= ((v >> n) & 1u) << bit;
-    uint32_t& bits = axis == 'x' ? xbits : axis == 'y' ? ybits : zbits;
-    bits = std::max(bits, n + 1);
-  }
-  const uint32_t bw = 1u << xbits, bh = 1u << ybits, bd = 1u << zbits;
-  const uint64_t across = (pitch + bw - 1) / bw, down = (rows + bh - 1) / bh;
-  return (((uint64_t{z / bd} * down + y / bh) * across + x / bw) << 12) + in_block;
-}
-
 int element_log2(uint32_t bytes) {
   for (int k = 0; k < 5; ++k) {
     if (bytes == (1u << k)) return k;
   }
   return -1;
-}
-
-// The byte offset of element (x, y) in a surface `pitch` elements wide.
-uint64_t offset_4k_s(int log2_bytes, uint32_t x, uint32_t y, uint32_t pitch) {
-  const char* pat = kPattern4kS[log2_bytes];
-  uint32_t in_tile = 0, xbits = 0, ybits = 0;
-  for (int bit = 0; bit < 12; ++bit) {
-    const char axis = pat[2 * bit];
-    const int n = pat[2 * bit + 1] - '0';
-    if (axis == 'x') {
-      in_tile |= ((x >> n) & 1u) << bit;
-      xbits = std::max<uint32_t>(xbits, n + 1);
-    } else if (axis == 'y') {
-      in_tile |= ((y >> n) & 1u) << bit;
-      ybits = std::max<uint32_t>(ybits, n + 1);
-    }
-  }
-  const uint32_t tile_w = 1u << xbits, tile_h = 1u << ybits;
-  const uint64_t tiles_per_row = (pitch + tile_w - 1) / tile_w;
-  return ((uint64_t{y / tile_h} * tiles_per_row + x / tile_w) << 12) + in_tile;
 }
 
 // Texture uploads on the GPU: a compute program reads a subresource from title memory (through
@@ -120,29 +52,14 @@ uint64_t offset_4k_s(int log2_bytes, uint32_t x, uint32_t y, uint32_t pitch) {
 // the GPU reads them when the upload runs, after the work submitted before it.
 // am_user[0]: source (lo, hi), destination offset, destination row pitch; am_user[1]: width,
 // rows, element bytes | log2 of them << 8 | mode << 16, source pitch; am_user[2]: the corner in
-// the source (x | y << 16), source slice pitch, destination slice pitch, dwords a row. Modes: 0
-// rows of bytes (width and pitch in bytes; slices by z), 1 SW_4KB_S (pitch in elements), 2 rows
-// of elements (pitch in elements: a mip tail kept linear).
+// the source (x | y << 8, a mip's place in its tail block) | the first slice << 16 (a 2D array's
+// slice, which the XOR modes' patterns take as z), source slice pitch, destination slice pitch,
+// dwords a row. Modes: 0 rows of bytes (width and pitch in bytes; slices by z), 1 rows of elements
+// (pitch in elements: a mip tail in a mode without a pattern), 2 and up tiled by the console's
+// swizzle pattern mode - 2 (swizzle.h: swizzle_pattern_index; pitch in elements; slices by z).
 // `staged`: the source is an offset into a raw copy of the bytes (am_src, the upkeep's upload
 // buffer: Upload::staged), not title memory.
 std::string upload_texels_hlsl(bool staged) {
-  std::string pat = "static const uint am_pat[60] = {", tw = "static const uint am_tw[5] = {", th = "static const uint am_th[5] = {";
-  for (int lg = 0; lg < 5; ++lg) {
-    uint32_t xbits = 0, ybits = 0;
-    for (int bit = 0; bit < 12; ++bit) {
-      const char axis = kPattern4kS[lg][2 * bit];
-      const uint32_t n = static_cast<uint32_t>(kPattern4kS[lg][2 * bit + 1] - '0');
-      const uint32_t code = axis == 'x' ? (16u | n) : axis == 'y' ? (32u | n) : 0u;
-      if (axis == 'x') xbits = std::max(xbits, n + 1);
-      if (axis == 'y') ybits = std::max(ybits, n + 1);
-      pat += std::to_string(code) + "u,";
-    }
-    tw += std::to_string(1u << xbits) + "u,";
-    th += std::to_string(1u << ybits) + "u,";
-  }
-  pat.back() = '}';
-  tw.back() = '}';
-  th.back() = '}';
   const std::string head = staged ? std::string(R"(
 cbuffer am_args : register(b0) { uint4 am_user[3]; };
 ByteAddressBuffer am_src : register(t0);
@@ -151,43 +68,35 @@ uint64_t am_u64(uint lo, uint hi) { return (uint64_t(hi) << 32) | uint64_t(lo); 
 uint am_load(uint64_t a) { return am_src.Load(uint(a) & ~3u); }
 )")
                                   : shader::runtime_prelude() + "RWByteAddressBuffer am_dst : register(u3);\n";
-  return head + pat + ";\n" + tw + ";\n" + th + ";\n" + R"(
-uint64_t am_tiled(uint lg, uint x, uint y, uint pitch) {
-  uint in_tile = 0u;
-  for (uint b = 0u; b < 12u; ++b) {
-    const uint c = am_pat[lg * 12u + b];
-    const uint v = (c & 16u) != 0u ? x : y;
-    if ((c & 48u) != 0u) in_tile |= ((v >> (c & 15u)) & 1u) << b;
-  }
-  const uint tw = am_tw[lg], th = am_th[lg];
-  return ((uint64_t(y / th) * ((pitch + tw - 1u) / tw) + x / tw) << 12) + in_tile;
-}
-uint64_t am_texel_at(uint mode, uint lg, uint x, uint y, uint pitch, uint eb) {
+  return head + swizzle_patterns_hlsl() + R"(
+uint64_t am_texel_at(uint mode, uint lg, uint x, uint y, uint z, uint pitch, uint eb) {
   if (mode == 0u) return uint64_t(y) * pitch + x;
-  if (mode == 1u) return am_tiled(lg, x, y, pitch);
-  return (uint64_t(y) * pitch + x) * eb;
+  if (mode == 1u) return (uint64_t(y) * pitch + x) * eb;
+  const uint p = mode - 2u, blk = am_pattern_block_log2(p), n = blk - lg;
+  const uint bw = 1u << ((n + 1u) >> 1), bh = 1u << (n >> 1);
+  return ((uint64_t(y / bh) * ((pitch + bw - 1u) / bw) + x / bw) << blk) + am_pattern_offset(p, x, y, z);
 }
 [numthreads(64, 1, 1)]
 void am_upload_texels(uint3 id : SV_DispatchThreadID) {
   const uint width = am_user[1].x, rows = am_user[1].y, f = am_user[1].z, pitch = am_user[1].w;
   if (id.x >= am_user[2].w || id.y >= rows) return;
   const uint eb = f & 0xFFu, lg = (f >> 8) & 0xFFu, mode = f >> 16;
-  const uint tx = am_user[2].x & 0xFFFFu, ty = am_user[2].x >> 16;
+  const uint tx = am_user[2].x & 0xFFu, ty = (am_user[2].x >> 8) & 0xFFu, tz = (am_user[2].x >> 16) + id.z;
   const uint64_t src = am_u64(am_user[0].x, am_user[0].y) + uint64_t(id.z) * am_user[2].y;
   const uint bx = id.x * 4u;
   uint v = 0u;
   if (eb >= 4u) {
     const uint x = bx / eb;
-    v = am_load(src + am_texel_at(mode, lg, x + tx, id.y + ty, pitch, eb) + (bx - x * eb));
+    v = am_load(src + am_texel_at(mode, lg, x + tx, id.y + ty, tz, pitch, eb) + (bx - x * eb));
   } else {
-    const uint64_t first = src + am_texel_at(mode, lg, bx + tx, id.y + ty, pitch, eb);
+    const uint64_t first = src + am_texel_at(mode, lg, bx + tx, id.y + ty, tz, pitch, eb);
     if (mode == 0u && bx + 4u <= width && (first & 3u) == 0u) {
       v = am_load(first);
     } else {
       for (uint b = 0u; b < 4u; ++b) {
         const uint x = (bx + b) / eb;
         if (x >= width) break;
-        const uint64_t at = src + am_texel_at(mode, lg, x + tx, id.y + ty, pitch, eb) + ((bx + b) - x * eb);
+        const uint64_t at = src + am_texel_at(mode, lg, x + tx, id.y + ty, tz, pitch, eb) + ((bx + b) - x * eb);
         v |= ((am_load(at & ~uint64_t(3)) >> (uint(at & 3u) * 8u)) & 0xFFu) << (b * 8u);
       }
     }
@@ -659,57 +568,40 @@ void Bindings::fill_upload(Upload& u) {
   const auto& fp = u.fp;
   const auto& rows = u.rows;
   const auto& row_bytes = u.row_bytes;
-  const int log2_bytes = element_log2(t.layout.element_bytes);
-  const bool detile = t.layout.swizzle_mode == kSw4kS && log2_bytes >= 0;
   std::vector<uint8_t> tiled;
   for (UINT k = t.first_level; k < u.subs; ++k) {  // levels on demand: none before the first with memory
     const SubresourceLayout& s = t.layout.subresources[k];
     const uint64_t bytes = std::min<uint64_t>(row_bytes[k], s.row_pitch);
-    if (t.layout.thick && log2_bytes >= 0) {
-      // A thick 3D mip: its blocks, then each element from its place in its 3D block.
-      const uint64_t size = s.size;
-      tiled.resize(size);
-      read_gpu(t.address + s.offset, tiled.data(), size);
-      const uint32_t eb = t.layout.element_bytes, pitch = s.row_pitch / eb;
+    const uint32_t eb = s.element_bytes ? s.element_bytes : t.layout.element_bytes;
+    const uint64_t tail_block = s.block_bytes ? s.block_bytes : t.layout.block_bytes;
+    if (subresource_tiled(t.layout, k)) {
+      // The bytes its elements lie in (the tail's block for a mip in the tail), then each element
+      // from its place (texture_element_offset: the console's swizzle pattern).
+      const uint64_t span = s.in_tail ? tail_block : s.size;
+      tiled.resize(span);
+      read_gpu(t.address + s.offset, tiled.data(), span);
       for (UINT z = 0; z < fp[k].Footprint.Depth && z < s.depth; ++z) {
         for (UINT y = 0; y < rows[k] && y < s.rows; ++y) {
           uint8_t* row = p + fp[k].Offset + (uint64_t{z} * rows[k] + y) * fp[k].Footprint.RowPitch;
           for (uint32_t x = 0; x < s.width_elements && (x + 1) * eb <= row_bytes[k]; ++x) {
-            const uint64_t at = offset_4k_s3(log2_bytes, x, y, z, pitch, s.padded_rows);
-            if (at + eb <= size) std::memcpy(row + uint64_t{x} * eb, tiled.data() + at, eb);
+            const uint64_t at = texture_element_offset(t.layout, k, x, y, z) - s.offset;
+            if (at + eb <= span) std::memcpy(row + uint64_t{x} * eb, tiled.data() + at, eb);
           }
         }
       }
       continue;
     }
     if (s.in_tail && fp[k].Footprint.Depth == 1) {
-      // In the mip tail: the tail block, the mip from (tail_x, tail_y) of it (in the 4 KiB
-      // standard order, or row by row in the block for the modes we keep linear).
-      const uint64_t size = t.layout.block_bytes;
-      tiled.resize(size);
-      read_gpu(t.address + s.offset, tiled.data(), size);
-      const uint32_t eb = t.layout.element_bytes, pitch = t.layout.block_width;
+      // In the mip tail of a mode without a pattern: the tail block, the mip from (tail_x, tail_y)
+      // of it, row by row in the block.
+      tiled.resize(tail_block);
+      read_gpu(t.address + s.offset, tiled.data(), tail_block);
+      const uint32_t pitch = s.block_width ? s.block_width : t.layout.block_width;
       for (UINT y = 0; y < rows[k] && y < s.rows; ++y) {
         uint8_t* row = p + fp[k].Offset + uint64_t{y} * fp[k].Footprint.RowPitch;
         for (uint32_t x = 0; x < s.width_elements && (x + 1) * eb <= row_bytes[k]; ++x) {
-          const uint32_t ex = s.tail_x + x, ey = s.tail_y + y;
-          const uint64_t at = detile ? offset_4k_s(log2_bytes, ex, ey, pitch) : (uint64_t{ey} * pitch + ex) * eb;
-          if (at + eb <= size) std::memcpy(row + uint64_t{x} * eb, tiled.data() + at, eb);
-        }
-      }
-      continue;
-    }
-    if (detile && fp[k].Footprint.Depth == 1) {
-      // The subresource's tiles, then each element from its place in its 4 KiB tile.
-      const uint64_t size = uint64_t{s.row_pitch} * s.padded_rows;
-      tiled.resize(size);
-      read_gpu(t.address + s.offset, tiled.data(), size);
-      const uint32_t eb = t.layout.element_bytes, pitch = s.row_pitch / eb;
-      for (UINT y = 0; y < rows[k] && y < s.rows; ++y) {
-        uint8_t* row = p + fp[k].Offset + uint64_t{y} * fp[k].Footprint.RowPitch;
-        for (uint32_t x = 0; x < s.width_elements && (x + 1) * eb <= row_bytes[k]; ++x) {
-          const uint64_t at = offset_4k_s(log2_bytes, x, y, pitch);
-          if (at + eb <= size) std::memcpy(row + uint64_t{x} * eb, tiled.data() + at, eb);
+          const uint64_t at = (uint64_t{s.tail_y + y} * pitch + s.tail_x + x) * eb;
+          if (at + eb <= tail_block) std::memcpy(row + uint64_t{x} * eb, tiled.data() + at, eb);
         }
       }
       continue;
@@ -816,26 +708,30 @@ void Bindings::record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<U
       if (!u.gpu || u.which.empty() || u.staged != staged) continue;
       const Texture& t = *u.t;
       probe_r32(t);
-      const int lg = element_log2(t.layout.element_bytes);
-      const bool detile = t.layout.swizzle_mode == kSw4kS && lg >= 0;
       for (const UINT k : u.which) {
         const SubresourceLayout& s = t.layout.subresources[k];
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = u.fp[k];
-        const uint32_t eb = t.layout.element_bytes;
+        const uint32_t eb = s.element_bytes ? s.element_bytes : t.layout.element_bytes;
+        const int lg = element_log2(eb);
+        // Thick layouts are read on the CPU (`sees`), so a tiled one here is in a 2D pattern.
+        const uint32_t pattern = subresource_tiled(t.layout, k) ? swizzle_pattern_index(t.layout.swizzle_mode, lg) : UINT32_MAX;
+        const uint32_t layer = t.layout.layers > 1 ? (k / t.layout.mips) % t.layout.layers : 0;
         uint32_t mode = 0, width = 0, pitch = 0, corner = 0, depth = 1;
         const uint32_t rows = std::min<uint32_t>(u.rows[k], s.rows);
         uint32_t element = 1;
         if (s.in_tail && fp.Footprint.Depth == 1) {
-          mode = detile ? 1 : 2;
+          mode = pattern != UINT32_MAX ? 2 + pattern : 1;
           element = eb;
           width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
-          pitch = t.layout.block_width;
-          corner = (s.tail_x & 0xFFFF) | (s.tail_y << 16);
-        } else if (detile && fp.Footprint.Depth == 1) {
-          mode = 1;
+          pitch = s.block_width ? s.block_width : t.layout.block_width;
+          corner = (s.tail_x & 0xFF) | ((s.tail_y & 0xFF) << 8) | (layer << 16);
+        } else if (pattern != UINT32_MAX) {
+          mode = 2 + pattern;
           element = eb;
           width = static_cast<uint32_t>(std::min<uint64_t>(s.width_elements, u.row_bytes[k] / std::max(eb, 1u)));
           pitch = s.row_pitch / eb;
+          corner = layer << 16;
+          depth = std::min<uint32_t>(fp.Footprint.Depth, s.depth);
         } else {
           width = static_cast<uint32_t>(std::min<uint64_t>(u.row_bytes[k], s.row_pitch));
           pitch = s.row_pitch;
@@ -889,17 +785,38 @@ void Bindings::fill_uploads(std::vector<Upload>& uploads) {
 
 using namespace binding;
 
-uint64_t texture_element_offset(const TextureLayout& l, uint32_t subresource, uint32_t x, uint32_t y) {
+uint64_t texture_element_offset(const TextureLayout& l, uint32_t subresource, uint32_t x, uint32_t y, uint32_t z) {
   if (subresource >= l.subresources.size()) return 0;
   const SubresourceLayout& s = l.subresources[subresource];
-  const int log2_bytes = element_log2(l.element_bytes);
-  const bool swizzled = l.swizzle_mode == kSw4kS && log2_bytes >= 0;
-  if (s.in_tail) {
-    const uint32_t ex = s.tail_x + x, ey = s.tail_y + y;
-    return s.offset + (swizzled ? offset_4k_s(log2_bytes, ex, ey, l.block_width) : (uint64_t{ey} * l.block_width + ex) * l.element_bytes);
+  const uint32_t eb = s.element_bytes ? s.element_bytes : l.element_bytes;
+  const int lg = element_log2(eb);
+  const SwizzlePattern* p = lg >= 0 ? swizzle_pattern(l.swizzle_mode, static_cast<uint32_t>(lg), l.thick) : nullptr;
+  if (!p) {  // linear, or a mode without a pattern: row by row (a mip in the tail, row by row in its block)
+    if (s.in_tail) {
+      const uint32_t pitch = s.block_width ? s.block_width : l.block_width;
+      return s.offset + (uint64_t{s.tail_y + y} * pitch + s.tail_x + x) * eb;
+    }
+    return s.offset + (uint64_t{z} * s.padded_rows + y) * s.row_pitch + uint64_t{x} * eb;
   }
-  if (swizzled) return s.offset + offset_4k_s(log2_bytes, x, y, s.row_pitch / l.element_bytes);
-  return s.offset + uint64_t{y} * s.row_pitch + uint64_t{x} * l.element_bytes;
+  // A 2D array's slice is the pattern's z (addrlib passes the slice for 2D and 3D alike).
+  const uint32_t slice = (l.layers > 1 ? (subresource / l.mips) % l.layers : 0) + z;
+  if (s.in_tail) return s.offset + p->offset(s.tail_x + x, s.tail_y + y, slice);
+  const uint32_t pitch = s.row_pitch / eb;
+  if (l.thick) {
+    const uint32_t bw = l.block_width, bh = l.block_height, bd = l.block_depth;
+    const uint64_t block = (uint64_t{z / bd} * (s.padded_rows / bh) + y / bh) * (pitch / bw) + x / bw;
+    return s.offset + (block << p->block_log2) + p->offset(x, y, z);
+  }
+  const uint32_t n = p->block_log2 - static_cast<uint32_t>(lg), bw = 1u << ((n + 1) / 2), bh = 1u << (n / 2);
+  const uint64_t block = uint64_t{y / bh} * (pitch / bw) + x / bw;
+  return s.offset + uint64_t{z} * s.row_pitch * s.padded_rows + (block << p->block_log2) + p->offset(x, y, slice);
+}
+
+bool subresource_tiled(const TextureLayout& l, uint32_t subresource) {
+  if (subresource >= l.subresources.size()) return false;
+  const SubresourceLayout& s = l.subresources[subresource];
+  const int lg = element_log2(s.element_bytes ? s.element_bytes : l.element_bytes);
+  return lg >= 0 && swizzle_pattern(l.swizzle_mode, static_cast<uint32_t>(lg), l.thick) != nullptr;
 }
 
 void start_upload_workers() { upload_workers().start(); }

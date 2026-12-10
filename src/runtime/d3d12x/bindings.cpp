@@ -2,6 +2,8 @@
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/present/removal_watch.h"
 
+#include <chrono>
+
 namespace am::rt::d3d12x {
 
 uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING
@@ -1235,6 +1237,10 @@ std::string levels_line(const std::vector<Texture>& textures) {
 // memory made again as another texture: other T#s of it, or the title's later use of it).
 std::string texture_memory_line(const std::vector<Texture>& textures) {
   std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> by_format;
+  // By the console's swizzle mode (layout.h): the uploads detile only SW_4KB_S (5) and keep the
+  // others linear, and the XOR modes' addresses (16 on) depend on the console's pipes
+  // (docs/notes/series-s-picture.md).
+  std::map<uint32_t, std::pair<uint64_t, uint32_t>> by_mode;
   std::vector<const Texture*> order;
   order.reserve(textures.size());
   uint64_t host = 0;
@@ -1243,19 +1249,39 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
     auto& f = by_format[static_cast<uint32_t>(t.desc.Format)];
     f.first += t.host_bytes;
     ++f.second;
+    auto& m = by_mode[t.layout.swizzle_mode];
+    m.first += t.host_bytes;
+    ++m.second;
     if (t.size) order.push_back(&t);
   }
   std::sort(order.begin(), order.end(), [](const Texture* a, const Texture* b) { return a->address < b->address; });
+  // Each texture's state (docs/notes/video-memory.md): the title holds nothing of its copy any more
+  // (copy_held), it holds it but names the texture in no descriptor heap (native_view_refs: the
+  // game's own record of what it binds), or names it.
+  enum { kNotHeld, kNotNamed, kNamed, kStates };
+  static constexpr const char* kStateNames[kStates] = {"the title holds nothing of their copy", "held, named in no title heap", "named"};
+  uint64_t state_host[kStates] = {}, state_count[kStates] = {};
+  const auto census_start = std::chrono::steady_clock::now();
+  std::vector<uint8_t> state(order.size());  // by place in `order`
+  for (size_t k = 0; k < order.size(); ++k) {
+    const Texture* t = order[k];
+    state[k] = static_cast<uint8_t>(!copy_held(*t) ? kNotHeld : native_view_refs(t->view) == 0 ? kNotNamed : kNamed);
+    state_host[state[k]] += t->host_bytes;
+    ++state_count[state[k]];
+  }
   uint64_t covered = 0, described = 0, shared_host = 0, reach = 0;
   size_t shared = 0;
   // Those over another's memory, by how they lie against the texture reaching furthest before
   // them: its very range in its format, its range in another format, inside it, partly over it.
+  // Of each kind: how many are named, and how many lie over one that is.
   enum { kSameFormat, kOtherFormat, kInside, kPartly, kHow };
   static constexpr const char* kHowNames[kHow] = {"the same range and format", "the same range in another format", "inside a larger one",
                                                   "partly over one"};
-  uint64_t how_host[kHow] = {}, how_count[kHow] = {};
+  uint64_t how_host[kHow] = {}, how_count[kHow] = {}, how_named[kHow] = {}, how_over_named[kHow] = {};
   const Texture* owner = nullptr;
-  for (const Texture* t : order) {
+  size_t owner_at = 0;
+  for (size_t k = 0; k < order.size(); ++k) {
+    const Texture* t = order[k];
     const uint64_t end = t->address + t->size;
     described += t->size;
     if (t->address < reach && owner) {
@@ -1266,11 +1292,14 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
                                                                               : kPartly;
       how_host[how] += t->host_bytes;
       ++how_count[how];
+      how_named[how] += state[k] == kNamed;
+      how_over_named[how] += state[owner_at] == kNamed;
     }
     if (end > reach) {
       covered += end - std::max(t->address, reach);
       reach = end;
       owner = t;
+      owner_at = k;
     }
   }
   std::vector<std::pair<uint32_t, std::pair<uint64_t, uint32_t>>> top(by_format.begin(), by_format.end());
@@ -1279,12 +1308,21 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
                      format_bytes(described - covered) + " of it described again by " + std::to_string(shared) + " textures, " +
                      format_bytes(shared_host) + " on the card:";
   for (int k = 0; k < kHow; ++k) {
-    text += std::string(k ? "," : "") + " " + kHowNames[k] + " " + std::to_string(how_count[k]) + " (" + format_bytes(how_host[k]) + ")";
+    text += std::string(k ? "," : "") + " " + kHowNames[k] + " " + std::to_string(how_count[k]) + " (" + format_bytes(how_host[k]) + "; named " +
+            std::to_string(how_named[k]) + ", over a named one " + std::to_string(how_over_named[k]) + ")";
   }
-  text += "); by format:";
+  text += "); by state:";
+  for (int k = 0; k < kStates; ++k) {
+    text += std::string(k ? "," : "") + " " + kStateNames[k] + " " + std::to_string(state_count[k]) + " (" + format_bytes(state_host[k]) + ")";
+  }
+  text += " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - census_start).count()) +
+          " ms, under the bindings' lock)";
+  text += "; by format:";
   for (size_t k = 0; k < top.size() && k < 5; ++k) {
     text += " " + std::to_string(top[k].first) + " " + format_bytes(top[k].second.first) + " (" + std::to_string(top[k].second.second) + ")";
   }
+  text += "; by swizzle mode:";
+  for (const auto& [mode, m] : by_mode) text += " " + std::to_string(mode) + " " + format_bytes(m.first) + " (" + std::to_string(m.second) + ")";
   return text;
 }
 
@@ -1301,7 +1339,7 @@ std::string host_memory_counts() {
            std::to_string(bindings().budget_drops_named) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
            " (by cause: " + bindings().drop_line() + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
-           " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + ", buffers waiting for the release thread " +
+           " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + ", " + texture_room_line() + ", buffers waiting for the release thread " +
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
            ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +
            std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +

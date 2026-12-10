@@ -1,6 +1,8 @@
 #include "runtime/present/host_gpu.h"
 
 #include <d3d12sdklayers.h>
+#include <winternl.h>  // NTSTATUS, for d3dkmthk.h
+#include <d3dkmthk.h>
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +21,46 @@
 namespace am::rt::present {
 
 using Microsoft::WRL::ComPtr;
+
+bool card_memory(uint64_t& size, uint64_t& resident) {
+  size = resident = 0;
+  // The adapter's LUID and its local (non-aperture) segments, found once: the adapter stays the
+  // same across a reattach.
+  struct Card {
+    LUID luid{};
+    std::vector<UINT> segments;
+  };
+  static const Card card = [] {
+    Card c;
+    HostGpu* gpu = host_gpu();
+    DXGI_ADAPTER_DESC1 d{};
+    if (!gpu || !gpu->adapter || FAILED(gpu->adapter->GetDesc1(&d))) return c;
+    c.luid = d.AdapterLuid;
+    D3DKMT_QUERYSTATISTICS q{};
+    q.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    q.AdapterLuid = c.luid;
+    if (D3DKMTQueryStatistics(&q) < 0) return c;
+    for (UINT i = 0; i < q.QueryResult.AdapterInformation.NbSegments; ++i) {
+      D3DKMT_QUERYSTATISTICS s{};
+      s.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+      s.AdapterLuid = c.luid;
+      s.QuerySegment.SegmentId = i;
+      if (D3DKMTQueryStatistics(&s) >= 0 && !s.QueryResult.SegmentInformation.Aperture) c.segments.push_back(i);
+    }
+    logf("gpu: the card's local memory: %zu segment(s) (D3DKMTQueryStatistics)", c.segments.size());
+    return c;
+  }();
+  for (const UINT i : card.segments) {
+    D3DKMT_QUERYSTATISTICS s{};
+    s.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+    s.AdapterLuid = card.luid;
+    s.QuerySegment.SegmentId = i;
+    if (D3DKMTQueryStatistics(&s) < 0) return false;
+    size += s.QueryResult.SegmentInformation.CommitLimit;
+    resident += s.QueryResult.SegmentInformation.BytesResident;
+  }
+  return size != 0;
+}
 
 uint64_t HostGpu::signal() {
   std::lock_guard g(submit_lock);

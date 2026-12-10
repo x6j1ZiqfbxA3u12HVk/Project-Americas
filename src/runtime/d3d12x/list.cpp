@@ -51,6 +51,7 @@
 #include "runtime/d3d12x/pipeline_cache.h"
 #include "runtime/hle/xmem.h"
 #include "runtime/d3d12x/root_signature.h"
+#include "runtime/d3d12x/swizzle.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/log.h"
 #include "runtime/memory/title_memory.h"
@@ -3235,9 +3236,11 @@ ID3D12PipelineState* copy_texels_pipeline() {
     present::HostGpu* gpu = present::host_gpu();
     ID3D12RootSignature* root = translated_split_root_signature();
     if (!gpu || !root) return nullptr;
-    const std::string hlsl = shader::runtime_prelude() + R"(
+    const std::string hlsl = shader::runtime_prelude() + swizzle_patterns_hlsl() + R"(
 // am_user[0]: destination (lo, hi), row pitch, slice pitch; am_user[1]: width, rows, depth (in
-// elements), bytes an element (1, 2, 4, 8 or 16); am_user[2]: the source corner (x, y), its
+// elements), bytes an element (1, 2, 4, 8 or 16) | the destination's swizzle pattern + 1 << 8 (0:
+// rows; else its pitch in elements | the corner's x << 16 in place of the row pitch, the corner's
+// y | the slice the pattern takes as z << 16 in place of the slice pitch); am_user[2]: the source corner (x, y), its
 // view's heap index, how its view reads (texel_view_kind: 0 raw bits; else the texture's own
 // typed format, the values put back into its bits: 1 32-bit floats, 2 16-bit floats, 3 RGBA8
 // unorm, 4 BGRA8 unorm, 5 RGB10A2 unorm; a depth texture's planes through a shader view: 6 a
@@ -3271,9 +3274,16 @@ void am_copy_texels(uint3 id : SV_DispatchThreadID) {
       v = uint4(u.x | (u.y << 8) | (u.z << 16) | (u.w << 24), 0u, 0u, 0u);
     }
   }
-  const uint bytes = am_user[1].w, dwords = bytes / 4u;
-  const uint64_t at = am_u64(am_user[0].x, am_user[0].y) + uint64_t(id.z) * am_user[0].w + uint64_t(id.y) * am_user[0].z +
-                      uint64_t(id.x) * bytes;
+  const uint bytes = am_user[1].w & 0xFFu, pattern = am_user[1].w >> 8, dwords = bytes / 4u;
+  uint64_t at = am_u64(am_user[0].x, am_user[0].y);
+  if (pattern != 0u) {
+    const uint p = pattern - 1u, pitch = am_user[0].z & 0xFFFFu;
+    const uint x = (am_user[0].z >> 16) + id.x, y = (am_user[0].w & 0xFFFFu) + id.y, z = am_user[0].w >> 16;
+    const uint blk = am_pattern_block_log2(p), n = blk - firstbitlow(bytes), bw = 1u << ((n + 1u) >> 1), bh = 1u << (n >> 1);
+    at += ((uint64_t(y / bh) * ((pitch + bw - 1u) / bw) + x / bw) << blk) + am_pattern_offset(p, x, y, z);
+  } else {
+    at += uint64_t(id.z) * am_user[0].w + uint64_t(id.y) * am_user[0].z + uint64_t(id.x) * bytes;
+  }
   if (bytes < 4u) {  // a byte or two of a dword its neighbours write too
     const uint shift = uint(at & 3u) * 8u, mask = (bytes == 1u ? 0xFFu : 0xFFFFu) << shift;
     am_store_masked(at & ~uint64_t(3), (v.x << shift) & mask, mask);
@@ -3410,7 +3420,9 @@ uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint3
 bool texel_copy_ok(const TexelCopy& t, uint64_t* bytes) {
   if (t.element_bytes != 1 && t.element_bytes != 2 && t.element_bytes != 4 && t.element_bytes != 8 && t.element_bytes != 16) return false;
   if (!t.source || !t.width || !t.rows || !t.depth || t.row_pitch > UINT32_MAX || t.slice_pitch > UINT32_MAX) return false;
-  *bytes = (uint64_t{t.depth} - 1) * t.slice_pitch + (uint64_t{t.rows} - 1) * t.row_pitch + uint64_t{t.width} * t.element_bytes;
+  if (t.pattern && (t.depth != 1 || t.pitch > 0xFFFF || t.corner_x > 0xFFFF || t.corner_y > 0xFFFF || t.pattern_z > 0xFFFF)) return false;
+  *bytes = t.pattern ? t.notify_at + t.notify_bytes - std::min(t.to, t.notify_at + t.notify_bytes)  // the subresource from `to` on
+                     : (uint64_t{t.depth} - 1) * t.slice_pitch + (uint64_t{t.rows} - 1) * t.row_pitch + uint64_t{t.width} * t.element_bytes;
   // Into pages the GPU does not see (a tiled texture's unmapped tiles), the copy's writes are
   // dropped, as the console drops writes to unmapped tiles; the CPU cannot do it instead (its
   // source is a texture the GPU writes). Before, the whole copy was left undone.
@@ -3438,8 +3450,10 @@ bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRES
   list->SetComputeRootSignature(translated_split_root_signature());
   list->SetComputeRootUnorderedAccessView(1, table);
   list->SetComputeRootUnorderedAccessView(2, table);  // unused (u3)
-  const uint32_t user[12] = {static_cast<uint32_t>(t.to), static_cast<uint32_t>(t.to >> 32), static_cast<uint32_t>(t.row_pitch),
-                             static_cast<uint32_t>(t.slice_pitch), t.width, t.rows, t.depth, t.element_bytes, t.x, t.y, view, kind};
+  const uint32_t row = t.pattern ? t.pitch | (t.corner_x << 16) : static_cast<uint32_t>(t.row_pitch);
+  const uint32_t slice = t.pattern ? t.corner_y | (t.pattern_z << 16) : static_cast<uint32_t>(t.slice_pitch);
+  const uint32_t user[12] = {static_cast<uint32_t>(t.to), static_cast<uint32_t>(t.to >> 32), row, slice, t.width, t.rows, t.depth,
+                             t.element_bytes | (t.pattern << 8), t.x, t.y, view, kind};
   list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy_texels_pipeline());
   note_helper_dispatch(list, "texel copy to 0x%llx, %ux%ux%u", static_cast<unsigned long long>(t.to), t.width, t.rows, t.depth);

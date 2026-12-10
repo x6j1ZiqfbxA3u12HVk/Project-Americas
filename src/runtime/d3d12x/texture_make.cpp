@@ -137,8 +137,9 @@ void layered_view(const uint32_t words[8], uint32_t slices, UINT mips, D3D12_SHA
 
 // Under the bindings' lock.
 // Drops textures until `bytes` are freed, never one named in the last kIdleFrames frames or
-// protected after coming back from a drop. First those whose title memory the GPU's page table no
-// longer maps (the title streamed them out or reused the pages: no correct shader samples them),
+// protected after coming back from a drop. First those of whose copy the title holds nothing any
+// more (copy_held: the title streamed them out or reused the pages: no correct shader samples them;
+// a texture made from a held level is judged by the levels its copy has, not its whole chain),
 // then those no slot of the title's descriptor heaps names (native_view_refs: the game's own record
 // of what it binds; it let them go by overwriting those slots), and only then those it still names;
 // the least recently used first in each (Texture::last_use; the oldest made first among equals).
@@ -171,7 +172,7 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
   const uint64_t now = GetTickCount64();
   struct Candidate {
     size_t index;
-    int rank;  // 0: no longer mapped, 1: named in no title heap, 2: named
+    int rank;  // 0: its copy no longer held (copy_held), 1: named in no title heap, 2: named
     uint64_t last_use;
   };
   std::vector<Candidate> order;
@@ -180,7 +181,7 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
   for (size_t k = 0; k < b->textures.size(); ++k) {
     const Texture& t = b->textures[k];
     if (!droppable(b, t, now)) continue;
-    const int rank = !gpu_maps(t.address, t.size) ? 0 : native_view_refs(t.view) == 0 ? 1 : 2;
+    const int rank = !copy_held(t) ? 0 : native_view_refs(t.view) == 0 ? 1 : 2;
     ++ranked[rank];
     order.push_back({k, rank, t.last_use});
   }
@@ -189,7 +190,7 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
   });
   static std::atomic<int> told{0};
   if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-    logf("bindings: %s to free: %zu of %zu textures idle %llu frames or more: %zu no longer mapped by the GPU's page table, %zu named in "
+    logf("bindings: %s to free: %zu of %zu textures idle %llu frames or more: %zu whose copy the title holds nothing of, %zu named in "
          "no title heap, %zu still named",
          format_bytes(bytes).c_str(), order.size(), b->textures.size(), static_cast<unsigned long long>(kIdleFrames), ranked[0], ranked[1],
          ranked[2]);
@@ -227,34 +228,39 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
   return drop;
 }
 
-namespace {
-
-// The budget textures live in: the smaller of DXGI's budget for the card's memory and what the
-// memory limit's commit allows (title_memory().commit_room). On AMD's driver a byte of video
-// memory costs a byte of the process's commit like RAM (memory_owners.cpp), and every physical
-// page the game holds must still find commit when it is touched: in run 59 our textures took the
-// commit that was left, the game's next page was refused (its 7.0 GiB of pages touched, the
-// card's memory at 12.2 of 13.8 GiB) and it crashed. `local`'s usage is less the tile pool's free
-// tiles (room for textures without new commit), as the checks below take it.
-uint64_t texture_budget(const DXGI_QUERY_VIDEO_MEMORY_INFO& local) {
-  const int64_t room = mem::title_memory().commit_room();
-  if (room == INT64_MAX) return local.Budget;
-  const int64_t by_commit = static_cast<int64_t>(local.CurrentUsage + pool_free_bytes()) + room;
-  if (by_commit < static_cast<int64_t>(local.Budget)) {
-    static std::atomic<uint64_t> told_at{0};
-    const uint64_t now = GetTickCount64();
-    uint64_t last = told_at.load(std::memory_order_relaxed);
-    if (now - last >= 10000 && told_at.compare_exchange_strong(last, now)) {
-      logf("bindings: the memory limit's commit bounds textures, not the card: budget %s (the card's %s; commit left %s%s with the "
-           "game's pages in use counted whole)",
-           format_bytes(static_cast<uint64_t>(std::max<int64_t>(by_commit, 0))).c_str(), format_bytes(local.Budget).c_str(),
-           room < 0 ? "-" : "", format_bytes(static_cast<uint64_t>(room < 0 ? -room : room)).c_str());
-    }
+// The textures' limit (bindings_internal.h, docs/notes/video-memory.md). The commit room: on AMD's
+// driver a byte of video memory costs a byte of the process's commit like RAM (memory_owners.cpp),
+// and every physical page the game holds must still find commit when it is touched (run 59: our
+// textures took the commit that was left, the game's next page was refused and it crashed). The
+// card's room: DXGI's budget does not subtract what other processes hold, and runs 81, 89 and 91
+// lost the device with the card at 96-100% of the budget.
+TextureRoom texture_room() {
+  TextureRoom r;
+  present::HostGpu* gpu = present::host_gpu();
+  Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+  DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+  if (!gpu || !gpu->adapter || FAILED(gpu->adapter.As(&a3)) || FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+      !local.Budget) {
+    return r;
   }
-  return static_cast<uint64_t>(std::clamp<int64_t>(by_commit, 0, static_cast<int64_t>(local.Budget)));
+  r.used = local.CurrentUsage;
+  r.budget = local.Budget;
+  const int64_t room = mem::title_memory().commit_room();
+  r.commit = room == INT64_MAX ? UINT64_MAX : static_cast<uint64_t>(std::max<int64_t>(static_cast<int64_t>(r.used) + room, 0));
+  r.card = UINT64_MAX;
+  if (present::card_memory(r.card_size, r.card_resident)) r.card = r.used + (r.card_size > r.card_resident ? r.card_size - r.card_resident : 0);
+  r.limit = std::min({r.budget, r.commit, r.card}) / 20 * 19;
+  return r;
 }
 
-}  // namespace
+std::string texture_room_line() {
+  const TextureRoom r = texture_room();
+  if (!r.limit) return "the textures' limit not known";
+  const auto bound = [](uint64_t v) { return v == UINT64_MAX ? std::string("none") : format_bytes(v); };
+  return "the textures' limit " + format_bytes(r.limit) + " (19/20 of the least of: DXGI's budget " + bound(r.budget) + ", the card's room " +
+         bound(r.card) + ", the commit room " + bound(r.commit) + "), our usage " + format_bytes(r.used) + "; the card " +
+         format_bytes(r.card_resident) + " resident of " + format_bytes(r.card_size) + " for every process";
+}
 
 bool title_committed(uint64_t at, uint64_t size) {
   for (const uint64_t end = at + size; at < end;) {
@@ -273,6 +279,26 @@ uint32_t first_held_level(uint64_t address, const TextureLayout& l, uint64_t nex
     if (at + size <= next_start && (gpu_maps(at, size) || title_committed(at, size))) return m;
   }
   return l.mips;
+}
+
+bool copy_held(const Texture& t) {
+  const TextureLayout& l = t.layout;
+  if (l.planes != 1 || l.layers != 1 || l.mips < 2 || l.subresources.size() < l.mips) {
+    return gpu_maps(t.address, t.size) || title_committed(t.address, t.size);
+  }
+  // Smallest first: the level a texture keeps longest. The page table for each, then the smallest's
+  // commit (one query a texture: the memory line asks this of every texture).
+  const auto range = [&](uint32_t m) {
+    const SubresourceLayout& s = l.subresources[m];
+    return std::pair<uint64_t, uint64_t>{t.address + s.offset, s.in_tail ? l.block_bytes : s.size};
+  };
+  const uint32_t first = std::min(t.first_level, l.mips - 1);
+  for (uint32_t m = l.mips; m-- > first;) {
+    const auto [at, size] = range(m);
+    if (gpu_maps(at, size)) return true;
+  }
+  const auto [at, size] = range(l.mips - 1);
+  return title_committed(at, size);
 }
 
 // The video memory a texture's copy takes as add_texture makes it: from its first held level on
@@ -321,26 +347,85 @@ GUID more_levels_guid(uint32_t from) {
   return g;
 }
 
-// Maps the regions `at`/`size` of reserved texture `r` (`tiles` in all) onto tiles of the pool
-// (pool_take: runs of one heap), on the host queue now, and keeps them with the texture under
-// `guid`. False when the pool has no room.
-bool map_pool_tiles(ID3D12Device* device, present::HostGpu* gpu, ID3D12Resource* r, const std::vector<D3D12_TILED_RESOURCE_COORDINATE>& at,
-                    const std::vector<D3D12_TILE_REGION_SIZE>& size, UINT tiles, const GUID& guid, const char* what) {
-  ID3D12Heap* heap = nullptr;
-  std::vector<PoolRun> runs;
-  const ComPtr<IUnknown> holder = pool_take(device, tiles, false, &heap, runs);
-  if (!holder) return false;
-  std::vector<UINT> starts, counts;
-  for (const PoolRun& run : runs) {
-    starts.push_back(run.first);
-    counts.push_back(run.count);
+// Tiles of a reserved texture to map: a whole standard level (`width` x `height` tiles a slice of
+// it), or its packed levels (`width` the packed tiles, `height` 1: their coordinate is the tile's
+// index).
+struct TileRegion {
+  UINT subresource, tiles, width, height;
+};
+
+// The regions of reserved texture `r` from level `from` up to `to` (standard levels; the packed
+// levels too when `packed`), by GetResourceTiling.
+std::vector<TileRegion> tile_regions(ID3D12Device* device, ID3D12Resource* r, uint32_t from, uint32_t to, bool packed, UINT& tiles) {
+  const D3D12_RESOURCE_DESC d = r->GetDesc();
+  UINT total = 0, count = d.MipLevels;
+  D3D12_PACKED_MIP_INFO info{};
+  D3D12_TILE_SHAPE shape{};
+  std::vector<D3D12_SUBRESOURCE_TILING> tilings(count);
+  device->GetResourceTiling(r, &total, &info, &shape, &count, 0, tilings.data());
+  std::vector<TileRegion> regions;
+  tiles = 0;
+  for (UINT m = from; m < to && m < info.NumStandardMips && m < count; ++m) {
+    const D3D12_SUBRESOURCE_TILING& t = tilings[m];
+    const UINT n = t.WidthInTiles * t.HeightInTiles * t.DepthInTiles;
+    if (!n) continue;
+    regions.push_back({m, n, t.WidthInTiles, t.HeightInTiles});
+    tiles += n;
   }
-  gpu->queue->UpdateTileMappings(r, static_cast<UINT>(at.size()), at.data(), size.data(), heap, static_cast<UINT>(starts.size()), nullptr,
-                                 starts.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
-  present::check_queue_removed(gpu->queue.Get(), what, [&] {
-    return present::describe_tiles(r, static_cast<UINT>(at.size()), at.data(), size.data(), heap, static_cast<UINT>(starts.size()), nullptr,
-                                   starts.data(), counts.data());
-  });
+  if (packed && info.NumPackedMips && info.NumTilesForPackedMips) {  // the smallest levels share tiles
+    regions.push_back({info.NumStandardMips, info.NumTilesForPackedMips, info.NumTilesForPackedMips, 1});
+    tiles += info.NumTilesForPackedMips;
+  }
+  return regions;
+}
+
+// Maps `regions` of reserved texture `r` (`tiles` in all) onto tiles of the pool (pool_take: runs
+// of any of its heaps), one UpdateTileMappings per heap on the host queue now, and keeps them with
+// the texture under `guid`. False when the pool has no room.
+bool map_pool_tiles(ID3D12Device* device, present::HostGpu* gpu, ID3D12Resource* r, const std::vector<TileRegion>& regions, UINT tiles,
+                    bool urgent, const GUID& guid, const char* what) {
+  std::vector<PoolRun> runs;
+  const ComPtr<IUnknown> holder = pool_take(device, tiles, false, urgent ? PoolGrow::kUrgent : PoolGrow::kYes, runs);
+  if (!holder) return false;
+  // The regions' tiles in order, cut where a run of the pool ends: each piece a region (from its
+  // tile's coordinate, linear) and a range of the same length.
+  struct Mapping {
+    ID3D12Heap* heap;
+    std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
+    std::vector<D3D12_TILE_REGION_SIZE> size;
+    std::vector<UINT> starts, counts;
+  };
+  std::vector<Mapping> mappings;
+  size_t region = 0;
+  UINT into = 0;  // tiles of `region` already placed
+  for (const PoolRun& run : runs) {
+    auto it = std::find_if(mappings.begin(), mappings.end(), [&](const Mapping& m) { return m.heap == run.heap; });
+    if (it == mappings.end()) it = mappings.insert(mappings.end(), Mapping{run.heap, {}, {}, {}, {}});
+    UINT first = run.first, left = run.count;
+    while (left && region < regions.size()) {
+      const TileRegion& g = regions[region];
+      const UINT n = std::min(left, g.tiles - into);
+      it->at.push_back({into % g.width, (into / g.width) % g.height, into / (g.width * g.height), g.subresource});
+      it->size.push_back({n, FALSE, 0, 0, 0});
+      it->starts.push_back(first);
+      it->counts.push_back(n);
+      first += n;
+      left -= n;
+      into += n;
+      if (into == g.tiles) {
+        ++region;
+        into = 0;
+      }
+    }
+  }
+  for (const Mapping& m : mappings) {
+    const UINT n = static_cast<UINT>(m.at.size());
+    gpu->queue->UpdateTileMappings(r, n, m.at.data(), m.size.data(), m.heap, n, nullptr, m.starts.data(), m.counts.data(),
+                                   D3D12_TILE_MAPPING_FLAG_NONE);
+    present::check_queue_removed(gpu->queue.Get(), what, [&] {
+      return present::describe_tiles(r, n, m.at.data(), m.size.data(), m.heap, n, nullptr, m.starts.data(), m.counts.data());
+    });
+  }
   r->SetPrivateDataInterface(guid, holder.Get());
   return true;
 }
@@ -350,8 +435,9 @@ bool map_pool_tiles(ID3D12Device* device, present::HostGpu* gpu, ID3D12Resource*
 // it before any upload of the texture, which is recorded later (one direct queue runs all our
 // work). Levels before `first` have no memory: reads give zeros, writes are dropped (tiled
 // resources tier 2 and up), and the view clamps to `first`. The heap goes with the texture.
-// Null when the format cannot be tiled or the device refuses.
-ComPtr<ID3D12Resource> make_from_level(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, uint32_t first, uint64_t& bytes) {
+// One slice (a 2D texture or a volume: GetResourceTiling's levels are the first slice's).
+// Null when the format cannot be tiled, the pool has no room or the device refuses.
+ComPtr<ID3D12Resource> make_from_level(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, uint32_t first, bool urgent, uint64_t& bytes) {
   present::HostGpu* gpu = present::host_gpu();
   D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{desc.Format, {}, {}};
   if (!gpu || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) || !(fs.Support2 & D3D12_FORMAT_SUPPORT2_TILED)) {
@@ -362,26 +448,12 @@ ComPtr<ID3D12Resource> make_from_level(ID3D12Device* device, const D3D12_RESOURC
   d.Alignment = 0;
   ComPtr<ID3D12Resource> r;
   if (FAILED(device->CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)))) return nullptr;
-  UINT total = 0, count = d.MipLevels;
-  D3D12_PACKED_MIP_INFO packed{};
-  D3D12_TILE_SHAPE shape{};
-  std::vector<D3D12_SUBRESOURCE_TILING> tilings(count);
-  device->GetResourceTiling(r.Get(), &total, &packed, &shape, &count, 0, tilings.data());
-  std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
-  std::vector<D3D12_TILE_REGION_SIZE> size;
   UINT tiles = 0;
-  const auto region = [&](UINT subresource, UINT n) {
-    if (!n) return;
-    at.push_back({0, 0, 0, subresource});
-    size.push_back({n, FALSE, 0, 0, 0});
-    tiles += n;
-  };
-  for (UINT m = first; m < packed.NumStandardMips && m < count; ++m) {
-    region(m, tilings[m].WidthInTiles * tilings[m].HeightInTiles * tilings[m].DepthInTiles);
-  }
-  if (packed.NumPackedMips) region(packed.NumStandardMips, packed.NumTilesForPackedMips);  // the smallest levels share tiles
+  const std::vector<TileRegion> regions = tile_regions(device, r.Get(), first, d.MipLevels, true, tiles);
   if (!tiles) return nullptr;
-  if (!map_pool_tiles(device, gpu, r.Get(), at, size, tiles, kLevelsHeapGuid, "UpdateTileMappings (a texture's held levels)")) return nullptr;
+  if (!map_pool_tiles(device, gpu, r.Get(), regions, tiles, urgent, kLevelsHeapGuid, "UpdateTileMappings (a texture's held levels)")) {
+    return nullptr;
+  }
   bytes = uint64_t{tiles} * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
   return r;
 }
@@ -392,26 +464,12 @@ bool map_more_levels(ID3D12Device* device, ID3D12Resource* r, uint32_t from, uin
   bytes = 0;
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || !device || !r || from >= first_now) return false;
-  const D3D12_RESOURCE_DESC d = r->GetDesc();
-  UINT total = 0, count = d.MipLevels;
-  D3D12_PACKED_MIP_INFO packed{};
-  D3D12_TILE_SHAPE shape{};
-  std::vector<D3D12_SUBRESOURCE_TILING> tilings(count);
-  device->GetResourceTiling(r, &total, &packed, &shape, &count, 0, tilings.data());
   // The standard levels among them (the packed ones, the smallest, were mapped with the first).
-  std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
-  std::vector<D3D12_TILE_REGION_SIZE> size;
   UINT tiles = 0;
-  for (UINT m = from; m < first_now && m < packed.NumStandardMips && m < count; ++m) {
-    const UINT n = tilings[m].WidthInTiles * tilings[m].HeightInTiles * tilings[m].DepthInTiles;
-    if (!n) continue;
-    at.push_back({0, 0, 0, m});
-    size.push_back({n, FALSE, 0, 0, 0});
-    tiles += n;
-  }
+  const std::vector<TileRegion> regions = tile_regions(device, r, from, first_now, false, tiles);
   if (!tiles) return true;  // packed levels only: there already
   (void)address;
-  if (!map_pool_tiles(device, gpu, r, at, size, tiles, more_levels_guid(from), "UpdateTileMappings (a texture's larger levels)")) return false;
+  if (!map_pool_tiles(device, gpu, r, regions, tiles, false, more_levels_guid(from), "UpdateTileMappings (a texture's larger levels)")) return false;
   bytes = uint64_t{tiles} * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
   return true;
 }
@@ -439,9 +497,10 @@ struct MadeTexture {
 
 // A texture from title memory and its view slot: D3D12's calls and the levels' memory queries
 // only, no state of the bindings (add_texture makes it with their lock let go). `next`: where the
-// next texture starts (levels on demand). No resource when it cannot be made.
+// next texture starts (levels on demand). `urgent`: dropped lately and asked for again (it may take
+// the textures' urgent room). No resource when it cannot be made.
 MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view,
-                               uint64_t address, const uint32_t words[8], const TextureLayout& layout, uint64_t next) {
+                               uint64_t address, const uint32_t words[8], const TextureLayout& layout, uint64_t next, bool urgent) {
   MadeTexture m;
   if (!device) return m;
   const uint32_t format = view.Format ? view.Format : resource.Format;
@@ -467,30 +526,38 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
   if (levels_on_demand() && !volume && !layered && mips > 1) {  // (held levels are one slice's)
     const uint32_t first = std::min(first_held_level(address, layout, next), mips - 1);
     uint64_t bytes = 0;
-    if (first && (m.resource = make_from_level(device, hd, first, bytes))) {
+    if (first && (m.resource = make_from_level(device, hd, first, urgent, bytes))) {
       m.first_level = first;
       m.host_bytes = bytes;
     }
   }
-  if (!m.resource) {
-    // A tile or more (64 KiB placement): placed in the pool, where it takes its size (committed,
-    // the driver gave it 256 KiB at least, texture_pool.cpp). Smaller ones stay committed: the
-    // driver packs those (a 16 KiB texture took 16 KiB).
-    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &hd);
-    if (info.SizeInBytes != UINT64_MAX && info.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT && info.SizeInBytes >= info.Alignment) {
-      ID3D12Heap* heap = nullptr;
-      std::vector<PoolRun> runs;
-      const uint32_t tiles = static_cast<uint32_t>((info.SizeInBytes + info.Alignment - 1) / info.Alignment);
-      if (const ComPtr<IUnknown> holder = pool_take(device, tiles, true, &heap, runs); holder && runs.size() == 1) {
-        if (SUCCEEDED(device->CreatePlacedResource(heap, uint64_t{runs[0].first} * info.Alignment, &hd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                   IID_PPV_ARGS(&m.resource)))) {
-          m.resource->SetPrivateDataInterface(kLevelsHeapGuid, holder.Get());
-          m.host_bytes = uint64_t{tiles} * info.Alignment;
-        }
+  const PoolGrow grow = urgent ? PoolGrow::kUrgent : PoolGrow::kYes;
+  const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &hd);
+  const bool tile_or_more =
+      info.SizeInBytes != UINT64_MAX && info.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT && info.SizeInBytes >= info.Alignment;
+  if (!m.resource && tile_or_more) {
+    // A tile or more (64 KiB placement): in the pool, where it takes its size (committed, the
+    // driver gave it 256 KiB at least, texture_pool.cpp). Placed in one run of the pool's chunks;
+    // a one-slice texture when no chunk has such a run is a reserved texture from level 0 instead,
+    // its tiles anywhere in the pool (which grows only by what it lacks). A layered one may grow
+    // the pool for its run.
+    std::vector<PoolRun> runs;
+    const uint32_t tiles = static_cast<uint32_t>((info.SizeInBytes + info.Alignment - 1) / info.Alignment);
+    if (const ComPtr<IUnknown> holder = pool_take(device, tiles, true, layered ? grow : PoolGrow::kNo, runs); holder && runs.size() == 1) {
+      if (SUCCEEDED(device->CreatePlacedResource(runs[0].heap, uint64_t{runs[0].first} * info.Alignment, &hd, D3D12_RESOURCE_STATE_COMMON,
+                                                 nullptr, IID_PPV_ARGS(&m.resource)))) {
+        m.resource->SetPrivateDataInterface(kLevelsHeapGuid, holder.Get());
+        m.host_bytes = uint64_t{tiles} * info.Alignment;
       }
     }
+    uint64_t bytes = 0;
+    if (!m.resource && !layered && (m.resource = make_from_level(device, hd, 0, urgent, bytes))) m.host_bytes = bytes;
   }
   if (!m.resource) {
+    // Smaller than a tile (the driver packs those: a 16 KiB texture took 16 KiB), a layered one
+    // the pool has no room for, or a format that cannot be tiled: committed, within the textures'
+    // limit too.
+    if (const TextureRoom room = texture_room(); room.limit && m.full_bytes > (urgent ? room.urgent_left() : room.left())) return {};
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &hd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&m.resource)))) {
@@ -886,24 +953,22 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     }();
     if (!skip.empty() && skip == std::to_string(width) + "x" + std::to_string(height) + "f" + std::to_string(resource.Format)) return;
   }
-  // The card's memory as DXGI reports it, before every texture: one that does not fit in the
-  // budget is not made now (a shader that uses it asks again), and the oldest textures go to make
-  // room (their memory is freed once the GPU is past them; what is already on its way out counts).
-  // Checked only every 32 textures and once a second, bursts at the world's start went 1 GiB over
-  // the budget within a frame, and the device was lost there in every run that went over it.
+  // The textures' limit (texture_room), before every texture: one that does not fit is not made
+  // now (a shader that uses it asks again), and the oldest textures go to make room (their memory
+  // is freed once the GPU is past them; what is already on its way out counts). Checked only every
+  // 32 textures and once a second, bursts at the world's start went 1 GiB over the budget within a
+  // frame, and the device was lost there in every run that went over it. `used`: the card's usage
+  // less the pool's free tiles, which a texture takes first.
+  bool urgent = false;
   {
-    present::HostGpu* gpu = present::host_gpu();
-    Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
-    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
-    uint64_t budget = 0;
-    const bool over_budget = gpu && gpu->adapter && SUCCEEDED(gpu->adapter.As(&a3)) &&
-                             SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
-                             (local.CurrentUsage -= std::min(local.CurrentUsage, pool_free_bytes()), true) &&  // the pool's free tiles: room
-                             (budget = texture_budget(local), true) && local.CurrentUsage + layout.size > budget;
+    const TextureRoom room = texture_room();
+    const uint64_t used = room.used - std::min(room.used, pool_free_bytes());
+    const uint64_t budget = room.limit;
+    const bool over_budget = budget && used + layout.size > budget;
     // What its copy takes: from its first held level on with levels on demand (what is made
     // below), not the whole texture.
     const uint64_t need = over_budget ? copy_bytes(b, resource, address, layout, mips) : layout.size;
-    if (over_budget && local.CurrentUsage + need > budget) {
+    if (over_budget && used + need > budget) {
       uint64_t leaving = 0;
       // What is on its way out, by why (1-2: reached only through the table; else named by lists)
       // and by what it waits for: the table version, the frames/held lists, or its fence.
@@ -914,7 +979,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         (e.why == 1 || e.why == 2 ? by_table : by_lists) += e.bytes;
         (e.fence ? wait_fence : b->version_done < e.version ? wait_version : wait_named) += e.bytes;
       }
-      const uint64_t over = local.CurrentUsage + need - budget;
+      const uint64_t over = used + need - budget;
       // One that cannot fit even with every idle texture dropped drops none (run 35: for a 16.0
       // GiB texture in a budget of 15.1 GiB, 19,099 of 20,679 textures were dropped, 10,500 of them
       // asked for again within 8 s and made again, and it was not made all the same).
@@ -922,18 +987,19 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       const bool cannot_fit = leaving + idle < over;
       const size_t drop = !cannot_fit && leaving < over ? drop_least_used(b, over - leaving) : 0;
       // One the budget dropped within kProtectMs and a shader asks for again is in use (read
-      // through the table every frame, so its last_use looked old): made now anyway, the room
-      // taken from others, and kept (protect_until). Refused, the probe programs read zeros
+      // through the table every frame, so its last_use looked old): made now anyway, from the
+      // textures' urgent room (the 1/20 ahead: the drops give it back), and kept (protect_until). Refused, the probe programs read zeros
       // for good and their data-driven loops ran for seconds: the device timed out or page
       // faulted (runs 1202-1624 to 2109; with drops off, run 2038, 868f80d5 took 0.26 s a call
       // instead of 4.4-5 s).
       const auto dropped = b->dropped_at.find(address);
       const bool in_use = dropped != b->dropped_at.end() && GetTickCount64() - dropped->second < kProtectMs;
       if (in_use) {
+        urgent = true;
         const uint64_t n = ++b->remade_over_budget;
         if (n <= 4 || n % 500 == 0) {
           logf("bindings: video memory %s of %s: a %s texture dropped lately and asked for again is made anyway (%llu so far)",
-               format_bytes(local.CurrentUsage).c_str(), format_bytes(budget).c_str(), format_bytes(need).c_str(),
+               format_bytes(used).c_str(), format_bytes(budget).c_str(), format_bytes(need).c_str(),
                static_cast<unsigned long long>(n));
         }
       } else {
@@ -943,7 +1009,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
           if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
             logf("bindings: video memory %s of %s: a %s texture cannot fit (%s idle, %s on its way out): not made, none dropped; "
                  "%llux%u x%u, %u mips, format %u, type %u, mode %u, at 0x%llx; T# %08x %08x %08x %08x %08x %08x %08x %08x",
-                 format_bytes(local.CurrentUsage).c_str(), format_bytes(budget).c_str(), format_bytes(need).c_str(),
+                 format_bytes(used).c_str(), format_bytes(budget).c_str(), format_bytes(need).c_str(),
                  format_bytes(idle).c_str(), format_bytes(leaving).c_str(), static_cast<unsigned long long>(width), height,
                  resource.DepthOrArraySize, mips, static_cast<uint32_t>(resource.Format), words[3] >> 28, layout.swizzle_mode,
                  static_cast<unsigned long long>(address), words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
@@ -952,7 +1018,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
         }
         if (n <= 8 || n % 1000 == 0) {
           logf("bindings: video memory %s of %s: a %s texture not made now (%llu so far), %zu least recently used dropped, %s on its way out",
-               format_bytes(local.CurrentUsage).c_str(), format_bytes(budget).c_str(), format_bytes(need).c_str(),
+               format_bytes(used).c_str(), format_bytes(budget).c_str(), format_bytes(need).c_str(),
                static_cast<unsigned long long>(n), drop, format_bytes(leaving).c_str());
           logf("bindings: on its way out: %s through the table, %s named by lists; waiting for the table version %s, frames or held lists %s, "
                "the fence %s (table version %llu done of %llu, frame %llu, oldest held list epoch %llu)",
@@ -965,19 +1031,16 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       }
     }
   }
-  // Room ahead of the budget (texture_budget: the card's or the commit's): with the GPU's local
-  // memory past 95 % of it (other allocations, the targets and the lazy copies, come without this
-  // check), at most once a second, the least recently used textures go until it is back under
-  // (drop_least_used).
+  // Room ahead: with the card's usage less the pool's free tiles past the textures' limit
+  // (texture_room: 19/20 of the least of the budget, the card's room and the commit's; other
+  // allocations, the targets and the lazy copies, come without this check), at most once a second,
+  // the least recently used textures go until it is back under (drop_least_used).
   // AMERICAS_TEXTURE_BUDGET_MB (a setting, none by default): our textures' bytes kept under it.
   // (Before 2026-12-02: a quarter of the budget for textures by default, and the oldest tenth of
   // them dropped each time: 7,152 drops of textures in use by run 1202-1010's world, each made
   // and uploaded again; research\vram-and-amd-features.md item 3, HANDOFF rule 4.)
   if (++b->made_since_check >= 32) {
     b->made_since_check = 0;
-    present::HostGpu* gpu = present::host_gpu();
-    Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
-    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
     static const uint64_t asked = [] {
       char text[16] = {};
       return GetEnvironmentVariableA("AMERICAS_TEXTURE_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) << 20 : 0ull;
@@ -990,15 +1053,15 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       for (const Texture& t : b->textures) texture_bytes += t.size;
       if (texture_bytes > asked) need = texture_bytes - asked;
     }
-    uint64_t budget = 0;
-    if (gpu && SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
-        (local.CurrentUsage -= std::min(local.CurrentUsage, pool_free_bytes()), true) &&  // the pool's free tiles: room
-        (budget = texture_budget(local), true) && local.CurrentUsage > budget / 20 * 19 && now - last_drop >= 1000) {
+    const TextureRoom room = texture_room();
+    const uint64_t used = room.used - std::min(room.used, pool_free_bytes());
+    const uint64_t budget = room.limit;
+    if (budget && used > budget && now - last_drop >= 1000) {
       uint64_t leaving = 0;
       for (const auto& e : b->evicted) {
         if (e.resource) leaving += e.bytes;
       }
-      const uint64_t over = local.CurrentUsage - budget / 20 * 19;
+      const uint64_t over = used - budget;
       if (over > leaving) need = std::max(need, over - leaving);
       last_drop = now;
     }
@@ -1006,7 +1069,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       const size_t drop = drop_least_used(b, need);
       static std::atomic<int> told{0};
       if (drop && told.fetch_add(1, std::memory_order_relaxed) < 8) {
-        logf("bindings: video memory %s of %s: %zu least recently used textures dropped (%s needed)", format_bytes(local.CurrentUsage).c_str(),
+        logf("bindings: video memory %s of %s: %zu least recently used textures dropped (%s needed)", format_bytes(used).c_str(),
              format_bytes(budget).c_str(), drop, format_bytes(need).c_str());
       }
     }
@@ -1019,7 +1082,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   const uint64_t generation = b->generation;
   const ComPtr<ID3D12Device> device = b->device;
   if (held) held->unlock();
-  MadeTexture m = make_title_texture(device.Get(), resource, view, address, words, layout, next);
+  MadeTexture m = make_title_texture(device.Get(), resource, view, address, words, layout, next, urgent);
   if (held) held->lock();
   if (!m.resource) return;
   // A forget meanwhile (a reattach: another device), or the same T# made by another thread

@@ -79,6 +79,11 @@ struct TexelCopy {
   uint32_t element_bytes = 0;
   uint64_t to = 0, row_pitch = 0, slice_pitch = 0;  // the destination's first element, its pitches
   uint64_t notify_at = 0, notify_bytes = 0;  // what the copy changes there
+  // Into a texture whose elements lie by a swizzle pattern: the upload program's pattern number + 1
+  // (swizzle_pattern_index), else 0. Then `to` is the subresource's first byte (its tail block's for
+  // a mip in the tail), `pitch` its pitch in elements, (corner_x, corner_y) the region's corner in it
+  // (moved by the mip's place in its tail) and `pattern_z` the slice the pattern takes as z.
+  uint32_t pattern = 0, pitch = 0, corner_x = 0, corner_y = 0, pattern_z = 0;
 };
 bool plan_texel_copy(const Command& c, const Recording& r, TexelCopy& out);
 // CopyTextureRegion between two textures the GPU writes (their host textures), recorded by

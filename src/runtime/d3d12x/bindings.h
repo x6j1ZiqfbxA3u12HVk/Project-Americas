@@ -58,10 +58,14 @@ uint64_t oldest_held_list_epoch();  // list.cpp; UINT64_MAX when none is held
 // the GPU is past what was submitted by then, as dropped textures are. Any thread, under no lock
 // of ours (it takes only its own).
 void bindings_release_after_lists(std::shared_ptr<void> keep);
-// Where element (x, y) of a subresource lies in a texture's memory, as uploads read it (the 4 KiB
-// standard swizzle for that mode, row by row in our layout for the others, mip tails placed).
+// Where element (x, y, z) of a subresource lies in a texture's memory, as uploads read it and XG's
+// ElementOffset tells the title: by the console's swizzle pattern for its mode (swizzle.h; a 2D
+// array's slice taken from the subresource), mip tails placed; row by row for linear textures and
+// modes without a pattern. z is the depth slice of a 3D texture (0 for 2D).
 struct TextureLayout;
-uint64_t texture_element_offset(const TextureLayout& layout, uint32_t subresource, uint32_t x, uint32_t y);
+uint64_t texture_element_offset(const TextureLayout& layout, uint32_t subresource, uint32_t x, uint32_t y, uint32_t z);
+// Whether a subresource's elements lie by a swizzle pattern (else row by row).
+bool subresource_tiled(const TextureLayout& layout, uint32_t subresource);
 // Records the table's upkeep into `list` (the table when it changed, else the misses' readback).
 // The runtime does it in each submission's upkeep (upkeep_for_submission); tests on their lists.
 void flush_bindings(ID3D12GraphicsCommandList* list);
