@@ -121,6 +121,8 @@ bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil);
 // (am-shaders lift --install); false when it has none (said once per program: its pipeline is
 // not made, there is no translated stand-in).
 bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil);
+// A lifted program made for one pairing (<mesh marker>.<pixel marker>), if there is one; nothing logged when not.
+bool load_lifted_pair(const std::string& name, std::vector<uint8_t>& dxil);
 // Lifted programs whose host pipeline the driver made (compiled, or from the pipeline library):
 // each once a run in <cache>\shaders\lifted\compiled.tsv (marker, kind), which
 // scripts\shaders-dashboard.py counts.

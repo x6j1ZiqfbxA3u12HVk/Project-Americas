@@ -2421,6 +2421,18 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
       c.failed = true;
       return nullptr;
     }
+    // Lifted: a mesh program whose outputs pass D3D12's 32 KiB with every one its pixel programs
+    // read is lifted once a pixel program it is drawn with, keeping that one's inputs
+    // (<mesh marker>.<pixel marker>; the console links any of them to the one program). Its
+    // shared lift otherwise.
+    if (lifted && !ps.empty()) {
+      const std::string pair = recipe.ms + "." + recipe.ps;
+      std::vector<uint8_t> code;
+      if (load_lifted_pair(pair, code)) {
+        ms = std::move(code);
+        recipe.ms = pair;
+      }
+    }
     // After packed mesh outputs, the pixel program laid out as the mesh program writes them
     // (shader::link_to_mesh; D3D12 links nothing else), which the shader service makes as
     // <pixel marker>~<mesh marker>.

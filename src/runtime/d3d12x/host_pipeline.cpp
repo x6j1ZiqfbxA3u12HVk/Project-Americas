@@ -172,6 +172,16 @@ bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
   return !dxil.empty();
 }
 
+bool load_lifted_pair(const std::string& name, std::vector<uint8_t>& dxil) {
+  TitleProcess* p = process();
+  if (name.empty() || !p || p->cache_dir().empty()) return false;
+  std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (name + ".dxil"), std::ios::binary);
+  if (!in) return false;
+  dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  feedback_note_program(name);
+  return !dxil.empty();
+}
+
 std::string lifted_pipeline_counts() {
   return "graphics " + std::to_string(g_lifted_graphics_made.load()) + " made, " + std::to_string(g_lifted_graphics_refused.load()) +
          " refused; programs not lifted " + std::to_string(g_lifted_missing.load());
