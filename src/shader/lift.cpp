@@ -166,6 +166,9 @@ struct Lifter {
   // A typed UAV a 64-bit atomic met (InterlockedMax on an RWTexture2D<uint64_t>): its elements
   // are u64 (learned, by its PSV0 resource; the program lifted again).
   static constexpr uint32_t kU64Hint = 0x70000;
+  // A typed UAV a 32-bit atomic met (InterlockedAdd on an RWBuffer<uint>): D3D allows typed atomics on
+  // R32_UINT/SINT only, so its elements are u32 x 1 (learned, by its PSV0 resource; lifted again).
+  static constexpr uint32_t kU32Hint = 0xA0000;
   // A target a uniform jump reaches inside a region opened after the jump (by its offset): the
   // back end's tail merge of a straight stretch up to an EXEC restore. The jumping path lifts its
   // own copy of the stretch (tail_copy).
@@ -2389,6 +2392,10 @@ struct Lifter {
         if (hints && hints->count({0, kHalfHint + static_cast<uint32_t>(&r - info.resources.data())})) d.comp_type = 8;
         // A texture of 64-bit atomics: the PC form's uint64_t elements (SM 6.6); the console form's
         // uint2, which the Xbox extension XB_AtomicOp64b takes (dxc-xbox-extensions.md).
+        if (hints && hints->count({0, kU32Hint + static_cast<uint32_t>(&r - info.resources.data())})) {
+          d.comp_type = 5;
+          d.comps = 1;
+        }
         if (hints && hints->count({0, kU64Hint + static_cast<uint32_t>(&r - info.resources.data())})) {
           d.comp_type = form == LiftForm::Console ? 5 : 7;
           d.comps = form == LiftForm::Console ? 2 : 1;
@@ -6868,6 +6875,7 @@ struct Lifter {
         if (offen || imm != 0 || !so_zero) return fail(std::string(name) + " on a typed buffer at an offset");
         c0 = m.u32(0);  // (no index: element 0)
         if (idxen && !vreg(vaddr, c0)) return false;
+        if (!atomic_u32(index, name)) return false;
       } else if (kind == static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
         // (No index: element 0, as the back end addresses `o[0]`.)
         Value at = kNone;
@@ -7184,6 +7192,20 @@ struct Lifter {
     return fail("a comparison sampler (learned; lifted again)");
   }
 
+  // A 32-bit atomic on typed UAV `index`: its elements must be u32 x 1 (kU32Hint).
+  bool atomic_u32(uint32_t index, std::string_view name) {
+    if (is_heap(index)) return fail(std::string(name) + " of a heap typed resource (its format is the descriptor's)");
+    const LiftResource* r = psv_of(index);
+    if (!r) return false;
+    const uint32_t k = static_cast<uint32_t>(r - info.resources.data());
+    if (m.resource(decl[k]).comp_type == 5 && m.resource(decl[k]).comps == 1) return true;
+    if (hints) {
+      (*hints)[{0, kU32Hint + k}] = 'a';
+      retry = true;
+    }
+    return fail(std::string(name) + " on a typed UAV (u32 elements learned; lifted again)");
+  }
+
   // InterlockedAdd / And / Or / Xor / Min / Max / Exchange / CompareExchange on an RWTexture:
   // atomicBinOp (78) / atomicCompareExchange (79) at the texel's coordinates (as the buffer
   // atomics); GLC returns the value before.
@@ -7227,6 +7249,7 @@ struct Lifter {
         return fail("a 64-bit texture atomic (u64 elements learned; lifted again)");
       }
     }
+    if (!wide && !atomic_u32(index, nm)) return false;
     const Value h = use(index, kKinds[dim]);
     if (h == kNone) return false;
     if (wide) {
