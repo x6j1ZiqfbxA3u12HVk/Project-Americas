@@ -183,3 +183,67 @@ they found the memory, with the wait for the memory's lock apart.
   mapped by nothing (2.1 M views).
 - **Next.** Lookups that only read the GPU memory's maps should share the lock instead of taking
   it whole. The lock's wait is 1.6 times the lookups' own work.
+
+## Runs 162-163 (2026-12-10 evening): the world at 1-5 frames a second
+
+Run 162 (lab at storage 163000, the seven hanging programs skipped, `AMERICAS_SAMPLE=10`,
+`AMERICAS_CPU_TIMING=1`, `AMERICAS_GPU_TIMING=1`): menus at 28-30 frames a second, the world's
+streaming at 0.8-2, after it 4.8-5.4. Nothing is saturated: the recording threads run 17% (60% of
+their time the title's own wait), the submission thread 17%, the GPU's calls add up to 1.98 s in
+5.2 s (38%).
+
+Run 163's frame trace (`AMERICAS_TRACE_FRAMES=fps:4`, frames 1527-1528, world streaming): 556 ms
+from present to present, 44 submissions in 4 s with **2.73 s of upkeep** (62 ms each). The direct
+and compute queues wait for each other's value writes, so every hop of a frame passes a submission
+and its upkeep. Of the upkeep: the uploads' write watches 1.20 s (three submissions 561, 383 and
+177 ms), live hashes 0.58 s, the page table 0.30 s, live checks 0.30 s.
+
+The samples (run 163) say where the watches wait: `begin_upload < watch < TitleMemory::in_physical_view`,
+on the title memory's lock (`mutex_`). That lock, all threads:
+
+| waits for it | samples |
+|---|---|
+| the page-fault handler (`on_access_violation`, 8 threads) | 1960 |
+| `write_pages` (DirectStorage's writes, twice per call) | 2480 |
+| `gpu_pages_at` | 1144 |
+| `in_physical_view` (the watches) | 425 |
+| `commit_on_fault` | 141 |
+
+| holds it in a system call | samples |
+|---|---|
+| `unmap` (UnmapViewOfFile2, the title's XMemMapPhysicalPages) | 789 |
+| `map_view` (MapViewOfFile3) | 564 |
+
+and `write_pages` outside it: MapViewOfFile 702, UnmapViewOfFile 156 (a view of the section for
+every write, which takes the process's address-space lock the others need).
+
+### Design (the title memory's lock)
+
+1. `mutex_` becomes a reader-writer lock (`std::shared_mutex`, an SRW lock). Changes of the maps
+   (allocate, free, map and unmap, page allocation and freeing, the listener) take it alone;
+   questions (`in_physical_view`, `gpu_pages_at`, `views_of_pages`, `xmem_flags`, `stats`, ...)
+   and page commits take it shared.
+2. Page commits under the shared lock: the `committed_` and `fresh_` bitmaps change by atomic bit
+   operations (`std::atomic_ref`). A commit claims its page's bit first (fetch_or); the claimer
+   commits (VirtualAlloc) and sets the protection, and clears the bit again if the commit fails.
+   Another thread that finds the bit claimed waits until the page shows committed (or the claim
+   is given back). Under the lock taken alone no one else touches the bits, so plain access stays
+   there.
+3. The fault handler's list of instances (`g_instances_mutex`, held by every fault while it
+   waited for `mutex_`) becomes a reader-writer lock, shared in the handler.
+4. `write_pages` writes through one view of each section of our own, mapped once with the pool
+   (`ensure_pool`), not a view per write: pages new to commit are committed through it (VirtualAlloc
+   on our view commits the section's page for every view, as the per-write view did).
+
+Not changed: XMemMapPhysicalPages still maps under the lock alone (the views and the GPU's
+listener must change together); the measure after this says whether that is next.
+
+### Run 164 (the lock as designed; nothing skipped)
+
+Samples waiting on the title memory's lock, per 10 s of sampling (run 163 → 164): the fault handler
+178 → 35, DirectStorage's writes (write_pages, allocation_ranges) 225 → 77, gpu_pages_at 104 → 103;
+write_pages' MapViewOfFile/UnmapViewOfFile (86 per 10 s) gone. What still holds the lock alone is
+XMemMapPhysicalPages' MapViewOfFile3/UnmapViewOfFile2 (map_view 72, unmap 53 per 10 s), so
+gpu_pages_at did not move. The frame rate did not move either (world 1-10 a second, as run 162):
+the lock was not what bounds it. The run lost the device at 21:08:30 in 0cef80d5 (a page fault at
+0x1dc4af000; run 163's was at 0xfc543ecc0000, the same program).

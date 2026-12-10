@@ -3,9 +3,12 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 #include "core/text.h"
@@ -19,9 +22,18 @@ constexpr uint64_t kFramesPerPage = kPage / kPage4K;
 // Page numbers shifted right by 4 must fit in 21 bits (the game stores them so).
 constexpr uint64_t kMaxPages = (uint64_t{1} << 21) - 2;
 
-bool test_bit(const std::vector<uint64_t>& bits, uint64_t i) { return (bits[i >> 6] >> (i & 63)) & 1; }
-void set_bit(std::vector<uint64_t>& bits, uint64_t i) { bits[i >> 6] |= uint64_t{1} << (i & 63); }
-void clear_bit(std::vector<uint64_t>& bits, uint64_t i) { bits[i >> 6] &= ~(uint64_t{1} << (i & 63)); }
+// The pool's bitmaps change under the shared lock too (page commits): every access is atomic.
+std::atomic_ref<uint64_t> bit_word(const std::vector<uint64_t>& bits, uint64_t i) {
+  return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(bits[i >> 6]));
+}
+bool test_bit(const std::vector<uint64_t>& bits, uint64_t i) { return (bit_word(bits, i).load() >> (i & 63)) & 1; }
+void set_bit(std::vector<uint64_t>& bits, uint64_t i) { bit_word(bits, i).fetch_or(uint64_t{1} << (i & 63)); }
+void clear_bit(std::vector<uint64_t>& bits, uint64_t i) { bit_word(bits, i).fetch_and(~(uint64_t{1} << (i & 63))); }
+// Sets the bit; whether it was clear (this caller claimed it).
+bool claim_bit(std::vector<uint64_t>& bits, uint64_t i) {
+  const uint64_t mask = uint64_t{1} << (i & 63);
+  return !(bit_word(bits, i).fetch_or(mask) & mask);
+}
 
 void* ptr(uint64_t address) { return reinterpret_cast<void*>(address); }
 
@@ -84,13 +96,13 @@ void log_commit_failure(uint64_t bytes, DWORD error) {
 }
 
 // Every live TitleMemory, for the fault handler (tests make several).
-std::mutex g_instances_mutex;
+std::shared_mutex g_instances_mutex;  // shared in the fault handler
 std::vector<TitleMemory*> g_instances;
 
 LONG CALLBACK on_access_violation(EXCEPTION_POINTERS* info) {
   const EXCEPTION_RECORD* e = info->ExceptionRecord;
   if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-  std::lock_guard<std::mutex> lock(g_instances_mutex);
+  std::shared_lock lock(g_instances_mutex);
   for (TitleMemory* m : g_instances) {
     if (m->commit_on_fault(e->ExceptionInformation[1], e->ExceptionInformation[0])) return EXCEPTION_CONTINUE_EXECUTION;
   }
@@ -126,22 +138,24 @@ void* allocate_title_range(uint64_t size, uint32_t type, uint32_t protect) {
 TitleMemory::TitleMemory(MemoryOptions options) : options_(options) {
   static std::once_flag once;
   std::call_once(once, [] { AddVectoredExceptionHandler(1, &on_access_violation); });
-  std::lock_guard<std::mutex> lock(g_instances_mutex);
+  std::unique_lock lock(g_instances_mutex);
   g_instances.push_back(this);
 }
 
 TitleMemory::~TitleMemory() {
   {
-    std::lock_guard<std::mutex> lock(g_instances_mutex);
+    std::unique_lock lock(g_instances_mutex);
     std::erase(g_instances, this);
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   const auto regions = regions_;
   for (const auto& [base, r] : regions) {
     if (r.physical) release_physical(base, r.size);
     else VirtualFree(ptr(base), 0, MEM_RELEASE);
   }
   for (const auto& [at, v] : views_) placeholders().unmap_view(GetCurrentProcess(), ptr(at), 0);
+  if (lazy_view_) UnmapViewOfFile(lazy_view_);
+  if (gpu_view_) UnmapViewOfFile(gpu_view_);
   if (section_) CloseHandle(section_);
   if (gpu_section_) CloseHandle(gpu_section_);
 }
@@ -186,7 +200,7 @@ void TitleMemory::add_region(uint64_t base, const Region& region) {
 
 void* TitleMemory::allocate(const ConsoleRequest& request) {
   const HostRequest h = translate(request);
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (h.action == Action::Refuse) {
     ++refused_;
     SetLastError(ERROR_INVALID_PARAMETER);
@@ -252,7 +266,7 @@ void* TitleMemory::allocate(const ConsoleRequest& request) {
 
 bool TitleMemory::free(void* address, uint64_t size, uint32_t type) {
   const uint64_t a = reinterpret_cast<uint64_t>(address);
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (!(type & MEM_RELEASE) || (type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS))) {
     return VirtualFree(address, size, type) != 0;
   }
@@ -307,7 +321,7 @@ bool TitleMemory::protect(void* address, uint64_t size, uint32_t new_protect, ui
 uint64_t TitleMemory::xmem_flags(const void* address) const {
   const uint64_t a = reinterpret_cast<uint64_t>(address);
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock lock(mutex_);
     uint64_t base = 0;
     if (const Region* r = region_at(a, &base)) return r->xmem_flags;
   }
@@ -317,7 +331,7 @@ uint64_t TitleMemory::xmem_flags(const void* address) const {
 }
 
 bool TitleMemory::is_allocation(const void* address) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   return regions_.count(reinterpret_cast<uint64_t>(address)) != 0;
 }
 
@@ -361,6 +375,21 @@ bool TitleMemory::ensure_pool() {
   } else {
     capacity_ = lazy_pages_;
   }
+  // Our own views of the sections (write_pages): address space only, the pages commit as written.
+  lazy_view_ = static_cast<uint8_t*>(MapViewOfFile(section_, FILE_MAP_WRITE, 0, 0, bytes));
+  gpu_view_ = capacity_ > lazy_pages_ ? static_cast<uint8_t*>(MapViewOfFile(gpu_section_, FILE_MAP_WRITE, 0, 0, (capacity_ - lazy_pages_) * kPage))
+                                      : nullptr;
+  if (!lazy_view_ || (capacity_ > lazy_pages_ && !gpu_view_)) {
+    logf("memory: cannot map our view of the physical page pool (error %lu)", GetLastError());
+    if (lazy_view_) UnmapViewOfFile(lazy_view_);
+    if (gpu_view_) UnmapViewOfFile(gpu_view_);
+    lazy_view_ = gpu_view_ = nullptr;
+    if (gpu_section_) CloseHandle(gpu_section_);
+    CloseHandle(section_);
+    section_ = gpu_section_ = nullptr;
+    capacity_ = lazy_pages_ = 0;
+    return false;
+  }
   allocated_.assign((capacity_ + 63) / 64, 0);
   committed_.assign((slot_end() + 63) / 64, 0);
   fresh_.assign((capacity_ + 63) / 64, 0);
@@ -397,7 +426,7 @@ HANDLE TitleMemory::section_of(uint64_t slot, uint64_t* offset) const {
 }
 
 HANDLE TitleMemory::gpu_pool_section() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   return capacity_ > lazy_pages_ ? gpu_section_ : nullptr;
 }
 
@@ -411,18 +440,18 @@ int64_t TitleMemory::pool_page_code(uint64_t index) const {
 }
 
 HANDLE TitleMemory::lazy_pool_section(uint64_t* pages) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   if (pages) *pages = capacity_;  // its own pages, then the mirrored ones'
   return section_;
 }
 
 uint64_t TitleMemory::gpu_pool_pages() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   return capacity_ - lazy_pages_;
 }
 
 void TitleMemory::set_view_listener(ViewListener listener) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   listener_ = listener;
   if (!listener) return;
   for (const auto& [at, v] : views_) {
@@ -439,7 +468,7 @@ bool TitleMemory::page_index(uint64_t number, uint64_t* index) const {
 }
 
 bool TitleMemory::is_allocated_page(uint64_t number) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   uint64_t i = 0;
   return page_index(number, &i);
 }
@@ -449,7 +478,7 @@ bool TitleMemory::allocate_pages(uint64_t flags, uint64_t count, uint64_t* pages
     SetLastError(ERROR_INVALID_PARAMETER);
     return false;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (!ensure_pool()) return false;
   if (count > capacity_ - allocated_count_) {
     logf("memory: %llu physical pages asked for, %llu free", static_cast<unsigned long long>(count),
@@ -550,7 +579,7 @@ bool TitleMemory::free_pages(uint64_t count, const uint64_t* pages) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return false;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   bool ok = true;
   for (uint64_t k = 0; k < count; ++k) {
     uint64_t i = 0;
@@ -663,7 +692,11 @@ bool TitleMemory::commit_allowed(uint64_t first, uint64_t pages) {
   if (!options_.commit_cap) return true;
   uint64_t fresh = 0;
   for (uint64_t i = first; i < first + pages; ++i) fresh += !test_bit(committed_, i);
-  if (!fresh) return true;
+  return commit_room_for(fresh);
+}
+
+bool TitleMemory::commit_room_for(uint64_t fresh) {
+  if (!options_.commit_cap || !fresh) return true;
   const uint64_t total = private_commit() + (committed_count_ + fresh) * kPage;
   if (total <= options_.commit_cap) return true;
   logf("memory: committing %s more would pass the memory limit of %s", format_bytes(fresh * kPage).c_str(),
@@ -731,19 +764,38 @@ const TitleMemory::View* TitleMemory::view_at(uint64_t address, uint64_t* at) co
   return &it->second;
 }
 
+// Under the shared lock (or alone): the page is claimed in committed_ before it is committed, so
+// two threads never commit one page; a thread that finds it claimed waits for the claimer's commit
+// (or its claim given back). True once the page is committed.
 bool TitleMemory::commit_page(uint64_t at, const View& view, uint64_t page) {
   const uint64_t index = view.first + page;
-  if (test_bit(committed_, index)) return true;
-  if (!commit_allowed(index, 1)) return false;
   void* p = ptr(at + page * kPage);
-  if (!VirtualAlloc(p, kPage, MEM_COMMIT, PAGE_READWRITE)) {
+  ++commits_in_flight_;
+  for (;;) {
+    if (claim_bit(committed_, index)) break;
+    if (commits_in_flight_.load() == 1 && test_bit(committed_, index)) {
+      // No commit but ours under way, the bit still set: its claimer committed the page.
+      --commits_in_flight_;
+      return true;
+    }
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT) {
+      --commits_in_flight_;
+      return true;
+    }
+    if (!test_bit(committed_, index)) continue;  // its claim was given back: try ours
+    SwitchToThread();
+  }
+  if (!commit_room_for(1) || !VirtualAlloc(p, kPage, MEM_COMMIT, PAGE_READWRITE)) {
     const DWORD error = GetLastError();
-    log_commit_failure(kPage, error);
+    clear_bit(committed_, index);
+    --commits_in_flight_;
+    if (error != ERROR_COMMITMENT_LIMIT) log_commit_failure(kPage, error);
     SetLastError(error);
     return false;
   }
-  set_bit(committed_, index);
   ++committed_count_;
+  --commits_in_flight_;
   const uint32_t protection = view_protection(at);
   if (protection != PAGE_READWRITE) {
     DWORD old = 0;
@@ -756,15 +808,17 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind) {
   if (address < views_low_.load(std::memory_order_relaxed) || address >= views_high_.load(std::memory_order_relaxed)) {
     return false;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   uint64_t at = 0;
   const View* v = view_at(address, &at);
   if (!v) return false;
   const uint64_t page = (address - at) / kPage;
   if (test_bit(committed_, v->first + page)) {
-    // Committed already: another thread got here first (the access can run again), or the
-    // page's protection refuses this access (a real fault).
+    // Claimed already: committed by another thread (the access can run again) or being committed
+    // by one now (commit_page waits for it), or the page's protection refuses this access (a
+    // real fault).
     MEMORY_BASIC_INFORMATION mbi;
+    if (!commit_page(at, *v, page)) return false;
     return VirtualQuery(ptr(address), &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT &&
            access_allowed(mbi.Protect, kind);
   }
@@ -774,7 +828,7 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind) {
 void TitleMemory::views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const {
   out.clear();
   if (indices.empty()) return;
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   // The lazy section's pages as slots: its own are theirs, those after them mirrored slots (the
   // order stays sorted).
   std::vector<uint64_t> slots(indices);
@@ -801,7 +855,7 @@ bool TitleMemory::commit_range(const void* address, uint64_t size) {
       a >= views_high_.load(std::memory_order_relaxed)) {
     return true;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   const uint64_t end = a + size;
   auto it = views_.upper_bound(a);
   if (it != views_.begin() && std::prev(it)->first + std::prev(it)->second.size > a) --it;
@@ -819,7 +873,7 @@ bool TitleMemory::commit_range(const void* address, uint64_t size) {
 bool TitleMemory::in_physical_view(const void* address, uint32_t* protection) const {
   const uint64_t a = reinterpret_cast<uint64_t>(address);
   if (a < views_low_.load(std::memory_order_relaxed) || a >= views_high_.load(std::memory_order_relaxed)) return false;
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   uint64_t at = 0;
   if (!view_at(a, &at)) return false;
   if (protection) *protection = view_protection(at);
@@ -850,7 +904,7 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
     return nullptr;
   }
   if (!count) return address;
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   ++map_calls_;
   if (GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0)) {
     logf("memory: map %s %llu pages at 0x%s", pages ? "in" : "out", static_cast<unsigned long long>(count), hex(a).c_str());
@@ -905,7 +959,7 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
 }
 
 void TitleMemory::gpu_pages_at(uint64_t address, uint64_t count, int64_t* out) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   for (uint64_t k = 0; k < count; ++k) {
     uint64_t at = 0;
     const uint64_t a = address + k * kPage;
@@ -936,65 +990,61 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
   }
   const uint64_t first = offset / kPage, last = (offset + size - 1) / kPage;
   std::vector<uint64_t> index(last - first + 1);
+  std::vector<int64_t> codes;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock lock(mutex_);
     for (uint64_t k = first; k <= last; ++k) {
       if (!page_index(pages[k], &index[k - first])) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
       }
+      // Written: no longer fresh, so its slot stays (place_fresh moves fresh pages only) and the
+      // copy below may run outside the lock.
       if (index[k - first] >= lazy_pages_) clear_bit(fresh_, index[k - first]);
       index[k - first] = slot(index[k - first]);  // (slots from here on)
     }
     uint64_t fresh = 0;
     for (uint64_t i : index) fresh += !test_bit(committed_, i);
-    if (fresh && options_.commit_cap && private_commit() + (committed_count_ + fresh) * kPage > options_.commit_cap) {
-      logf("memory: writing physical pages would pass the memory limit of %s", format_bytes(options_.commit_cap).c_str());
-      SetEvent(memory_limit_event());
-      SetLastError(ERROR_COMMITMENT_LIMIT);
-      return false;
-    }
+    if (!commit_room_for(fresh)) return false;
+    // Pages new to commit, committed through our view (the section's page, for every view).
+    // A page another thread claimed may still be under way: committed through ours too then (a
+    // commit of a committed page changes nothing).
+    ++commits_in_flight_;
     for (uint64_t i : index) {
-      if (!test_bit(committed_, i)) {
-        set_bit(committed_, i);
-        ++committed_count_;
+      const bool claimed = claim_bit(committed_, i);
+      if (!claimed && (slot_kind(i) == 1 || commits_in_flight_.load() == 1)) continue;
+      if (!VirtualAlloc(host_view_of(i), kPage, MEM_COMMIT, PAGE_READWRITE)) {
+        const DWORD error = GetLastError();
+        if (claimed) clear_bit(committed_, i);
+        --commits_in_flight_;
+        log_commit_failure(kPage, error);
+        SetLastError(error);
+        return false;
       }
+      if (claimed) ++committed_count_;
     }
-  }
-  // One view of our own per run of consecutive pages, outside the lock: the copies are large.
-  uint64_t done = 0, within = offset % kPage;
-  for (size_t k = 0; k < index.size();) {
-    size_t run = 1;
-    while (k + run < index.size() && index[k + run] == index[k] + run && slot_kind(index[k]) == slot_kind(index[k + run])) {
-      ++run;
-    }
-    const uint64_t len = run * kPage;
-    uint64_t at = 0;
-    HANDLE section = section_of(index[k], &at);
-    void* view = MapViewOfFile(section, FILE_MAP_WRITE, static_cast<DWORD>(at >> 32), static_cast<DWORD>(at), len);
-    if (!view || !VirtualAlloc(view, len, MEM_COMMIT, PAGE_READWRITE)) {
-      const DWORD error = GetLastError();
-      if (view) UnmapViewOfFile(view);
-      log_commit_failure(len, error);
-      SetLastError(error);
-      return false;
-    }
-    const uint64_t n = std::min(len - within, size - done);
-    std::memcpy(static_cast<uint8_t*>(view) + within, data + done, n);
-    UnmapViewOfFile(view);
-    done += n;
-    within = 0;
-    k += run;
-  }
-  if (pages_written_) {
-    std::vector<int64_t> codes(index.size());
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
+    --commits_in_flight_;
+    if (pages_written_) {
+      codes.resize(index.size());
       for (size_t k = 0; k < index.size(); ++k) codes[k] = pool_page_code(index[k]);
     }
-    pages_written_(codes.data(), codes.size());
   }
+  // The copies outside the lock (they are large), page by page through our views.
+  uint64_t done = 0, within = offset % kPage;
+  for (const uint64_t i : index) {
+    const uint64_t n = std::min(kPage - within, size - done);
+    std::memcpy(host_view_of(i) + within, data + done, n);
+    done += n;
+    within = 0;
+  }
+  if (pages_written_) pages_written_(codes.data(), codes.size());
   return true;
+}
+
+uint8_t* TitleMemory::host_view_of(uint64_t slot) const {
+  uint64_t offset = 0;
+  const HANDLE section = section_of(slot, &offset);
+  return (section == gpu_section_ ? gpu_view_ : lazy_view_) + offset;
 }
 
 int64_t TitleMemory::commit_room() const {
@@ -1004,14 +1054,14 @@ int64_t TitleMemory::commit_room() const {
 }
 
 void TitleMemory::allocation_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   out.clear();
   out.reserve(regions_.size());
   for (const auto& [base, r] : regions_) out.emplace_back(base, base + r.size);
 }
 
 uint64_t TitleMemory::committed_bytes() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   uint64_t bytes = 0;
   for (const auto& [base, r] : regions_) {
     if (r.physical) continue;
@@ -1027,7 +1077,7 @@ uint64_t TitleMemory::committed_bytes() const {
 }
 
 MemoryStats TitleMemory::stats() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock lock(mutex_);
   MemoryStats s;
   s.physical_capacity = (capacity_ ? capacity_ : std::min(options_.physical_bytes / kPage, kMaxPages)) * kPage;
   s.physical_allocated = allocated_count_ * kPage;

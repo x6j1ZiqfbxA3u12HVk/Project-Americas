@@ -21,6 +21,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 #include "runtime/memory/console_flags.h"
@@ -168,6 +169,9 @@ class TitleMemory {
   void unmap(uint64_t base, uint64_t size);
   bool release_physical(uint64_t base, uint64_t size);
   bool commit_allowed(uint64_t first, uint64_t pages);
+  bool commit_room_for(uint64_t fresh);  // `fresh` more pages stay within the memory limit
+  // Our own view of the section a slot lies in, at the slot's page (write_pages writes there).
+  uint8_t* host_view_of(uint64_t slot) const;
   // A page's slot in its section: the lazy pool's pages are their own slots; the committed
   // pool's are permuted, so that an allocation the title maps out of its order (its 185 MiB
   // descriptor heap and indirect buffer) still lies in one run of the pool, where the GPU
@@ -184,12 +188,21 @@ class TitleMemory {
   void place_fresh(uint64_t address, const std::vector<uint64_t>& index);
 
   MemoryOptions options_;
-  mutable std::mutex mutex_;
+  // Taken alone to change the maps (allocations, views, pages given out, slots); shared to ask
+  // them and to commit pages (committed_ and fresh_ change by atomic bit operations then).
+  mutable std::shared_mutex mutex_;
   std::map<uint64_t, Region> regions_;  // by base; never overlapping
   std::map<uint64_t, View> views_;      // by address; never overlapping
 
   HANDLE section_ = nullptr;      // the lazy pool: pages [0, lazy_pages_)
   HANDLE gpu_section_ = nullptr;  // the committed pool: pages [lazy_pages_, capacity_)
+  // One view of each section of our own, mapped with the pool: write_pages copies through them
+  // (a view a write took the process's address-space lock twice, beside the title's mappings).
+  uint8_t* lazy_view_ = nullptr;
+  uint8_t* gpu_view_ = nullptr;
+  // Page commits under way (claimed in committed_, not yet committed): while none are, a page
+  // whose bit is set is committed.
+  std::atomic<uint64_t> commits_in_flight_{0};
   uint64_t lazy_pages_ = 0;
   uint64_t hint_gpu_ = 0;
   ViewListener listener_ = nullptr;
@@ -197,7 +210,9 @@ class TitleMemory {
   // The section holding pool page `index`, and its offset there.
   HANDLE section_of(uint64_t index, uint64_t* offset) const;
   uint64_t capacity_ = 0;  // pages
-  std::vector<uint64_t> allocated_, committed_;  // bitmaps over the pool (committed_ by slot: slot_end())
+  // Bitmaps over the pool (committed_ by slot: slot_end()), read and changed by atomic bit
+  // operations (std::atomic_ref): committed_ and fresh_ change under the shared lock too.
+  std::vector<uint64_t> allocated_, committed_;
   std::vector<uint64_t> fresh_;                  // allocated, never mapped or written
   // Committed-pool pages shown to the GPU through the mirror (picture-audit.md 2, the rule): an
   // allocation first mapped into a reservation larger than itself, where the title places
