@@ -283,3 +283,32 @@ DXR 1.1 has no getter. The lift worker lifts the read to buffers of ours.
   steps' null UAV barriers, as the title's own memory is used.
 - **Measures**: the frame summary's ray-tracing line gives the arena's bytes, ranges and mapped
   bytes.
+
+## The 8e3480d5 GPU hang (runs 140-161, 2026-12-10 evening)
+
+Lab at storage 163000, the hang an ExecuteIndirect (type 2) of program 8e3480d5 (container
+fb8e97e04c1641582b2bd1daf1c5bdf1, nine ray walks). Bisected with `AM_CUT` variants of the lift
+(a lab switch in Module::finish, kept as `C:\Project Americas\build\am_cut.patch` over the
+worker's lifter at c5208cb, built in `build\cut`; `prefix:<k>` returns from RPO block k on, `zero:<reg>` makes a register's raw loads read 0,
+`heap:<n>` / `heap0` points every heap handle at slot n, `drop:<op>`), each run fresh:
+
+- Blocks up to 327 clean, 333 hangs: 327-332 are the ninth walk's any-hit body.
+- RGA (gfx1200) of the hanging variants: no loops left (p333 with heap0 and no traces), so a load
+  that never returns, not a loop. The driver drops block 1896 (dead in the cut): what is left over
+  p327 is four bounds-checked loads, t340+4, t341+48, t347+20, t347+48.
+- Ruled out by runs: GBV (silent), the data (GPU copy equals the CPU's), overlapping window parts
+  (`AMERICAS_WINDOW_PARTS=0`), t347's placed buffer (a shadow instead), texture slots read as
+  buffers (every heap handle on a buffer slot), t358/t7/t64.
+- `zero:341` alone runs clean (1000 frames past the capture). t341's index is
+  `CommittedInstanceIndex & 32767`.
+
+Cause (a lift defect, sent to the lift worker): the PC form calls the Committed* hit getters
+(instance, geometry and primitive index, contribution, barycentrics, front face) as soon as
+Proceed returns false and selects on CommittedStatus afterwards. The DXR spec (Raytracing.html,
+"RayQuery intrinsics", second table): with COMMITTED_NOTHING only RayFlags, WorldRayOrigin,
+WorldRayDirection, RayTMin and CommittedRayT are valid; "Calling unsupported methods is invalid
+and produces undefined results." AMD's CommittedInstanceIndex reads the instance node through the
+no-hit pointer: the load never returns (DEVICE_HUNG, no DRED page fault). Wanted: the hit getters
+only where CommittedStatus says a hit (triangle-only ones under COMMITTED_TRIANGLE_HIT), the no-hit
+values on the other path; Candidate* likewise. Likely the same in 686180d5 and 70c880d5 (runs
+146-147).
