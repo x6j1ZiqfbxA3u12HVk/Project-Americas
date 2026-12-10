@@ -112,15 +112,17 @@ struct TKeyHash {
 };
 
 // How a host heap's slot was made (the title words it was made from: HostHeap::shadow).
+// Atomic: binds make slots with the native lock shared (native_make_tables), each slot under its
+// stripe lock, while other binds look at them.
 struct Slot {
-  uint32_t made;    // 0: not made (or made null since); else the range type it was made as + 1
-  uint32_t source;  // the texture view it was copied from (allocate_view_slot's number); 0: none
-  uint32_t shadow;  // the shadow (Native::shadows) its buffer view was made on + 1; 0: none
+  std::atomic<uint32_t> made;    // 0: not made (or made null since); else the range type it was made as + 1
+  std::atomic<uint32_t> source;  // the texture view it was copied from (allocate_view_slot's number); 0: none
+  std::atomic<uint32_t> shadow;  // the shadow (Native::shadows) its buffer view was made on + 1; 0: none
   // The null view the host slot holds: its range type + 1 (a sampler heap's: the sampler type +
   // 1); 0: a view. A slot made null again as the same null is not written again (make_null): the
   // title rewrites constants among its descriptors every frame (run 54: 60% of the slots scans
   // made were such words, made null each time).
-  uint32_t null;
+  std::atomic<uint32_t> null;
 };
 
 struct HostHeap {
@@ -184,9 +186,22 @@ constexpr const char* kCountNames[kCounts] = {
     "null kept (the slot held that null view already: not written again)"};
 
 struct Native {
-  // Shared by the binds that find every slot their tables read made (native_make_tables) and by a
-  // scan's compare; alone where slots, heaps or shadows are made or let go.
+  // Shared by binds (native_make_tables) and by a scan's compare; alone where heaps are made or
+  // let go, released views taken, shadows given back, and by the scans' making. A bind that finds
+  // slots made as another range type than its tables read, or never made, makes them with it
+  // shared: each slot under its stripe lock (stripe_of), the caches below (images, no_image,
+  // image_keys, copies, the shadows) under cache_lock. Under the lock alone, the title's recording
+  // threads waited there 40 us a bind (run 99: 9.6 s of their 13.2 s in binds in each 5 s), for
+  // 8.2 million of the 8.3 million binds that made slots were of slots its descriptor rings had
+  // handed to another kind of view (run 100).
   std::shared_mutex lock;
+  static constexpr uint32_t kStripes = 512;
+  std::mutex stripes[kStripes];
+  std::mutex& stripe_of(const HostHeap& h, uint32_t slot) {
+    const uint64_t k = (reinterpret_cast<uintptr_t>(&h) >> 4) ^ (uint64_t{slot} * 0x9E3779B1u);
+    return stripes[(k ^ (k >> 17)) % kStripes];
+  }
+  std::mutex cache_lock;
   std::mutex scan_lock;  // one scan at a time (a heap's `found` is the scan's between its compare and its making)
   uint64_t next_heap_serial = 1;
   // The buffer views the title made (native_note_buffer), under their own lock: the title's
@@ -312,7 +327,13 @@ struct Native {
   std::atomic<uint64_t> image_us{0}, image_found_us{0}, image_none_us{0}, image_found{0}, image_none{0};
   // Binds (native_make_tables) that only looked (every slot made as read, the lock shared) and
   // those that made slots or counted something (the lock alone).
-  std::atomic<uint64_t> binds_looked{0}, binds_made{0};
+  std::atomic<uint64_t> binds_looked{0}, binds_made{0}, binds_shared{0};
+  std::atomic<uint64_t> retyped_same{0}, retyped_new{0};  // (census) make_slot
+  // (census, run 100) Why a bind took the lock alone: the first thing tables_made found (a
+  // MadeCause), and of the slots it found made as another range type than the table reads, the
+  // type made by the type read (SRV, UAV, CBV, sampler).
+  std::atomic<uint64_t> bind_causes[8] = {};
+  mutable std::atomic<uint64_t> bind_retyped[4][4] = {};
   // The marked heap's slots the scans took from the marks, and those the checks (a compare once a
   // second) found written without a mark.
   std::atomic<uint64_t> scan_marked{0}, scan_unmarked{0}, scan_checks{0};
@@ -556,6 +577,12 @@ void add_user(std::vector<std::pair<HostHeap*, uint32_t>>& users, HostHeap* h, u
   users.emplace_back(h, i);
 }
 
+// A bind making slots with the native lock shared (native_make_tables): what needs the lock alone
+// (a shadow of an earlier device to give back, whose slots are other slots) is left to it, the slot
+// left unmade (t_need_alone).
+thread_local bool t_shared_make = false;
+thread_local bool t_need_alone = false;
+
 // --- Shadows (Native::Shadow): aligned copies of the buffer views D3D12 cannot place.
 
 // The barrier before (`to_copy`) or after copies into a shadow's buffer, in a title's list between
@@ -686,9 +713,14 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   const BufferKey key{b.address, view_bytes, type, b.raw ? 0u : b.format, b.raw ? 0u : b.stride, b.raw ? 1u : 0u};
   const uint32_t generation = present::gpu_generation();
   uint32_t index = 0;
+  std::lock_guard cache(n.cache_lock);
   if (const auto it = n.shadow_index.find(key); it != n.shadow_index.end() && n.shadows[it->second]->generation == generation) {
     index = it->second;
   } else {
+    if (it != n.shadow_index.end() && t_shared_make) {  // a lost device's, whose slots are others': the lock alone
+      t_need_alone = true;
+      return false;
+    }
     if (it != n.shadow_index.end()) shadow_free(n, it->second, 0);  // a lost device's
     auto sh = std::make_unique<Native::Shadow>();
     sh->key = key;
@@ -918,7 +950,7 @@ const Native::Image* image_of(Native& n, const TKey& key) {
 // lifted programs' root signatures index the heap directly (17,096 of the programs do: SFI0's
 // resource heap indexing), so any slot may be read (2026-12-08; making them only once a table
 // bound them was tried and fell back at once).
-void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
+void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   Slot& s = h.slots[i];
   uint32_t w[8] = {};
   if (!read_title(h.address + uint64_t{i} * h.size, w, h.size)) {
@@ -926,16 +958,26 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     return;
   }
   if (s.made == type + 1 && std::memcmp(h.words(i), w, h.size) == 0) {
-    if (s.shadow && s.shadow <= n.shadows.size() && n.shadows[s.shadow - 1]) {  // bound again: copied again if its bytes changed
-      Native::Shadow& sh = *n.shadows[s.shadow - 1];
-      sh.used = true;
-      sh.last_use = GetTickCount64();
+    if (const uint32_t k = s.shadow) {  // bound again: copied again if its bytes changed
+      std::lock_guard cache(n.cache_lock);
+      if (k <= n.shadows.size() && n.shadows[k - 1]) {
+        Native::Shadow& sh = *n.shadows[k - 1];
+        sh.used = true;
+        sh.last_use = GetTickCount64();
+      }
     }
     count(kUnchanged);
     return;
   }
+  // (census) A slot made as another range type: the same words (one console descriptor read as
+  // two range types, which one host slot cannot hold) or new ones (a ring's slot reused).
+  if (const uint32_t was = s.made; was && was != type + 1) {
+    (std::memcmp(h.words(i), w, h.size) == 0 ? n.retyped_same : n.retyped_new).fetch_add(1, std::memory_order_relaxed);
+  }
   std::memcpy(h.words(i), w, h.size);
-  s.made = type + 1;
+  // Made (s.made) once its view is written: a bind with the lock shared that finds it made takes
+  // the view as written (one finding it unmade waits for this make at its stripe lock).
+  s.made = 0;
   const uint32_t old_source = s.source, old_shadow = s.shadow;  // kept if the slot is left for later (defer)
   set_source(s, 0);
   s.shadow = 0;
@@ -1005,7 +1047,8 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
   } else {
     TKey key;
     std::copy(w, w + 8, key.begin());
-    if (n.defer && image_unknown(n, key)) {
+    std::unique_lock cache(n.cache_lock);
+    if (defer && image_unknown(n, key)) {
       // Asked of the bindings apart from the lock (Native::defer): the slot keeps its view until
       // then, and what released views take back (its source, its aligned copy); its words zeroed,
       // it is found changed by the scan before the submission and made then.
@@ -1013,7 +1056,8 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
       if (h.marked) descriptors_written(h.address + uint64_t{i} * h.size, h.size);
       set_source(s, old_source);
       s.shadow = old_shadow;
-      if (n.defer == 2) n.pending.push_back({&h, h.address, i, type, key});
+      s.made = type + 1;
+      if (defer == 2) n.pending.push_back({&h, h.address, i, type, key});
       return;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1021,23 +1065,32 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
     n.image_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
                          std::memory_order_relaxed);
     const uint32_t view = !image ? 0 : type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? image->views[2] : image->views[0];
+    if (!view) cache.unlock();
     const D3D12_CPU_DESCRIPTOR_HANDLE from = view ? view_slot_twin(view) : D3D12_CPU_DESCRIPTOR_HANDLE{};
     if (from.ptr) {
       d->CopyDescriptorsSimple(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
       present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(1, h.cpu(i), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); });
       set_source(s, view);
       add_user(n.copies[view], &h, i, [view](const Slot& slot) { return slot.source == view; });
+      cache.unlock();
       count(type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? kMadeTextureUav : kMadeTextureSrv);
       made = true;
     } else {
       count(kTextureMissing, [&] { return "T# " + hex_bytes(w, 32); });
     }
   }
+  if (t_need_alone) {  // left for the native lock alone (make_shadowed): unmade
+    std::memset(h.words(i), 0, h.size);
+    set_source(s, old_source);
+    s.shadow = old_shadow;
+    return;
+  }
   if (made) {
     s.null = 0;
   } else {
     count(make_null(h, i, type) ? kMadeNull : kNullKept);
   }
+  s.made = type + 1;
 }
 
 // Translated slots given back since the last call: host slots copied from them made null (and
@@ -1174,7 +1227,7 @@ uint64_t make_found(Native& n, HostHeap& h, const uint32_t* indices, const std::
       const uint32_t i = indices[c * kChunk + k];
       uint32_t w[8] = {};
       read_title(h.address + uint64_t{i} * h.size, w, h.size);
-      make_slot(n, h, i, scan_type(n, h, i, w));
+      make_slot(n, h, i, scan_type(n, h, i, w), n.defer);
       ++made;
     }
   }
@@ -1359,6 +1412,7 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
   if (stale.empty()) return;
   const uint32_t generation = present::gpu_generation();
   std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
+  std::lock_guard cache(n.cache_lock);  // (binds with the lock shared make shadows)
   {
     std::lock_guard f(n.fresh_lock);
     std::unordered_set<uint64_t>& fresh = n.fresh[list];
@@ -1392,8 +1446,72 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
 // host heap made on this device, with the shadows those slots are made on in `shadows`; false at
 // the first that is not, or at a table unset, outside the heaps, past its host heap or unbounded
 // (the full pass makes and counts those). Under the native lock shared.
-static bool tables_made(const Native& n, const RootSignatureDesc& rs, const uint64_t* args, size_t params, std::vector<uint32_t>& shadows) {
+enum MadeCause { kAllMade, kCauseUnset, kCauseOutside, kCauseHeap, kCauseUnbounded, kCausePast, kCauseNever, kCauseRetyped };
+constexpr const char* kCauseNames[8] = {"all made", "a table not set", "a table outside the heaps", "its host heap not made on this device",
+                                        "an unbounded range", "a slot past the host heap", "a slot never made",
+                                        "a slot made as another range type"};
+
+static MadeCause tables_made(const Native& n, const RootSignatureDesc& rs, const uint64_t* args, size_t params, std::vector<uint32_t>& shadows) {
   const uint32_t generation = present::gpu_generation();
+  for (size_t k = 0; k < params; ++k) {
+    const RootParameter& p = rs.parameters[k];
+    if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || p.ranges.empty()) continue;
+    const uint64_t handle = args[k];
+    if (!handle) return kCauseUnset;
+    const auto it = n.heaps.upper_bound(handle);
+    if (it == n.heaps.begin()) return kCauseOutside;
+    const HostHeap& h = *std::prev(it)->second;
+    if (handle - h.address >= uint64_t{h.count} * h.size) return kCauseOutside;
+    if (!h.heap || h.generation != generation) return kCauseHeap;
+    const uint32_t first = static_cast<uint32_t>((handle - h.address) / h.size);
+    uint32_t at = 0;
+    for (const RootRange& r : p.ranges) {
+      const uint32_t start = r.table_offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? at : r.table_offset;
+      if (r.count == UINT32_MAX) return kCauseUnbounded;
+      for (uint32_t j = 0; j < r.count; ++j) {
+        const uint64_t slot = uint64_t{first} + start + j;
+        if (slot >= h.count) break;
+        if (slot >= h.host_count) return kCausePast;
+        const Slot& s = h.slots[slot];
+        if (s.made != r.type + 1) {
+          if (!s.made) return kCauseNever;
+          if (s.made <= 4 && r.type < 4) n.bind_retyped[s.made - 1][r.type].fetch_add(1, std::memory_order_relaxed);
+          return kCauseRetyped;
+        }
+        if (s.shadow) shadows.push_back(s.shadow - 1);
+      }
+      at = start + r.count;
+    }
+  }
+  return kAllMade;
+}
+
+// Shadows `stale` bound with no list: marked bound, so native_record_shadows keeps them.
+static void mark_bound(Native& n, const std::vector<uint32_t>& stale) {
+  if (stale.empty()) return;
+  const uint64_t now = GetTickCount64();
+  std::lock_guard cache(n.cache_lock);
+  for (const uint32_t k : stale) {
+    if (k < n.shadows.size() && n.shadows[k]) n.shadows[k]->used = true, n.shadows[k]->last_use = now;
+  }
+}
+
+// A bind's slots made with the native lock shared (Native::lock): its tables' slots made as
+// another range type than read, or never made, each under its stripe lock, texture slots of T#s
+// not known yet left for the scan (as a bind with the lock alone leaves them). False, nothing
+// made, where a table needs the lock alone: unset, outside the heaps, its host heap not made on
+// this device, an unbounded range or a slot past the host heap (counted there); false too after
+// a slot that needs it (t_need_alone), the slots made before it kept. `shadows`: the shadows of
+// the tables' slots.
+static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uint64_t* args, size_t params, std::vector<uint32_t>& shadows) {
+  const uint32_t generation = present::gpu_generation();
+  struct Table {
+    HostHeap* heap;
+    uint32_t first;
+    const RootParameter* p;
+  };
+  thread_local std::vector<Table> tables;
+  tables.clear();
   for (size_t k = 0; k < params; ++k) {
     const RootParameter& p = rs.parameters[k];
     if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || p.ranges.empty()) continue;
@@ -1401,20 +1519,39 @@ static bool tables_made(const Native& n, const RootSignatureDesc& rs, const uint
     if (!handle) return false;
     const auto it = n.heaps.upper_bound(handle);
     if (it == n.heaps.begin()) return false;
-    const HostHeap& h = *std::prev(it)->second;
+    HostHeap& h = *std::prev(it)->second;
     if (handle - h.address >= uint64_t{h.count} * h.size || !h.heap || h.generation != generation) return false;
     const uint32_t first = static_cast<uint32_t>((handle - h.address) / h.size);
     uint32_t at = 0;
     for (const RootRange& r : p.ranges) {
       const uint32_t start = r.table_offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? at : r.table_offset;
       if (r.count == UINT32_MAX) return false;
+      const uint64_t last = uint64_t{first} + start + r.count;
+      if (std::min<uint64_t>(last, h.count) > h.host_count) return false;
+      at = start + r.count;
+    }
+    tables.push_back({&h, first, &p});
+  }
+  t_shared_make = true;
+  t_need_alone = false;
+  struct Done {
+    ~Done() { t_shared_make = false; }
+  } done;
+  for (const Table& t : tables) {
+    HostHeap& h = *t.heap;
+    uint32_t at = 0;
+    for (const RootRange& r : t.p->ranges) {
+      const uint32_t start = r.table_offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? at : r.table_offset;
       for (uint32_t j = 0; j < r.count; ++j) {
-        const uint64_t slot = uint64_t{first} + start + j;
+        const uint64_t slot = uint64_t{t.first} + start + j;
         if (slot >= h.count) break;
-        if (slot >= h.host_count) return false;
-        const Slot& s = h.slots[slot];
-        if (s.made != r.type + 1) return false;
-        if (s.shadow) shadows.push_back(s.shadow - 1);
+        const uint32_t i = static_cast<uint32_t>(slot);
+        if (h.slots[i].made != r.type + 1) {
+          std::lock_guard one(n.stripe_of(h, i));
+          if (h.slots[i].made != r.type + 1) make_slot(n, h, i, r.type, 1);
+          if (t_need_alone) return false;
+        }
+        if (const uint32_t sh = h.slots[i].shadow) shadows.push_back(sh - 1);
       }
       at = start + r.count;
     }
@@ -1436,17 +1573,22 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
     const uint64_t waited = cpu_timing_start();
     std::shared_lock r(n.lock);
     cpu_timing_stop(19, waited);  // AMERICAS_CPU_TIMING: "(native tables: lock wait)"
-    if (tables_made(n, rs, args, params, stale)) {
-      if (list) {
-        refresh_shadows(n, stale, list, keep);
-      } else {
-        const uint64_t now = GetTickCount64();
-        for (const uint32_t k : stale) {
-          if (k < n.shadows.size() && n.shadows[k]) n.shadows[k]->used = true, n.shadows[k]->last_use = now;
-        }
-      }
+    const MadeCause cause = tables_made(n, rs, args, params, stale);
+    n.bind_causes[cause].fetch_add(1, std::memory_order_relaxed);
+    if (cause == kAllMade) {
+      if (list) refresh_shadows(n, stale, list, keep);
+      else mark_bound(n, stale);
       n.binds_looked.fetch_add(1, std::memory_order_relaxed);
       return;
+    }
+    if (cause == kCauseRetyped || cause == kCauseNever) {
+      stale.clear();
+      if (make_tables_shared(n, rs, args, params, stale)) {
+        if (list) refresh_shadows(n, stale, list, keep);
+        else mark_bound(n, stale);
+        n.binds_shared.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
     }
   }
   stale.clear();
@@ -1510,7 +1652,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
         // changed); a table says how its slots are read: one made as another range type, or
         // never, is made here. Reading and comparing every bound slot at every draw (run 54:
         // 2.4 million unchanged in 5 frames, under this lock) told nothing the scan did not.
-        if (h.slots[slot].made != r.type + 1) make_slot(n, h, static_cast<uint32_t>(slot), r.type);
+        if (h.slots[slot].made != r.type + 1) make_slot(n, h, static_cast<uint32_t>(slot), r.type, n.defer);
         note_shadow(h, static_cast<uint32_t>(slot));
       }
       at = start + r.count;
@@ -1622,7 +1764,7 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
         const uint32_t slot = first + start + j;
         uint32_t w[8] = {};
         read_title(h.address + uint64_t{slot} * h.size, w, h.size);
-        const uint32_t made = slot < h.host_count && h.slots ? h.slots[slot].made : 0;
+        const uint32_t made = slot < h.host_count && h.slots ? h.slots[slot].made.load() : 0u;
         std::string what = hex_bytes(w, h.size);
         uint64_t address = 0, bytes = 0;
         uint32_t stride = 0;
@@ -1648,7 +1790,7 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
           dump(std::string(name) + ".bin", address, bytes);
           if (views) views->push_back({name, address, bytes, false, host});
           // On a shadow: what the program reads (the copy made before it), its bytes too.
-          const uint32_t shadow = slot < h.host_count && h.slots ? h.slots[slot].shadow : 0;
+          const uint32_t shadow = slot < h.host_count && h.slots ? h.slots[slot].shadow.load() : 0u;
           if (shadow && shadow <= n.shadows.size() && n.shadows[shadow - 1]) {
             const Native::Shadow& sh = *n.shadows[shadow - 1];
             index += "    on shadow " + std::to_string(shadow - 1) + " (" + std::to_string(sh.bytes) + " bytes copied, " +
@@ -1971,7 +2113,7 @@ void native_make_written() {
     for (const Native::Pending& p : pending) {
       const auto it = n.heaps.find(p.address);
       if (it == n.heaps.end() || it->second.get() != p.heap || !p.heap->heap || p.heap->generation != generation) continue;  // gone meanwhile
-      make_slot(n, *p.heap, p.slot, p.type);
+      make_slot(n, *p.heap, p.slot, p.type, n.defer);
       count(kTextureDeferred);
     }
   }
@@ -2186,12 +2328,30 @@ std::string native_counts() {
                   n.scan_unreadable.load(std::memory_order_relaxed) ? (", chunks unreadable " + std::to_string(n.scan_unreadable.load())).c_str() : "");
     scans = line;
   }
+  std::string causes;
+  for (int c = 1; c < 8; ++c) {
+    if (const uint64_t v = n.bind_causes[c].load(std::memory_order_relaxed)) causes += std::string(causes.empty() ? "" : ", ") + kCauseNames[c] + " " + std::to_string(v);
+  }
+  static constexpr const char* kTypes[4] = {"SRV", "UAV", "CBV", "sampler"};
+  std::string retyped;
+  for (int a = 0; a < 4; ++a) {
+    for (int b = 0; b < 4; ++b) {
+      if (const uint64_t v = n.bind_retyped[a][b].load(std::memory_order_relaxed)) {
+        retyped += std::string(retyped.empty() ? "" : ", ") + kTypes[a] + " read as " + kTypes[b] + " " + std::to_string(v);
+      }
+    }
+  }
+  if (!causes.empty()) scans += "; binds that made slots, by the first thing found: " + causes;
+  if (!retyped.empty()) scans += "; slots made as one type and read as another: " + retyped;
+  scans += "; slots made again as another range type, their words the same " + std::to_string(n.retyped_same.load(std::memory_order_relaxed)) +
+           ", new " + std::to_string(n.retyped_new.load(std::memory_order_relaxed));
   return "slots made: " + (text.empty() ? std::string("none") : text) + "; views known: " + std::to_string(buffers) + " buffers, " +
          std::to_string(samplers) + " samplers; title heaps " + std::to_string(heaps) + "; aligned copies of views: " + std::to_string(shadows) +
          " alive in " + format_bytes(shadow_bytes) + ", " + std::to_string(shadows_freed) + " given back, copied " + std::to_string(shadow_copies) +
          " times before submissions and " + std::to_string(list_copies) + " in lists before their draws and dispatches" +
          " (" + format_bytes(shadow_copied) + "); buffers placed for structured views " + std::to_string(host_aligned_buffers()) +
-         "; binds that only looked " + std::to_string(n.binds_looked.load(std::memory_order_relaxed)) + ", that made slots " +
+         "; binds that only looked " + std::to_string(n.binds_looked.load(std::memory_order_relaxed)) + ", that made slots with the lock shared " +
+         std::to_string(n.binds_shared.load(std::memory_order_relaxed)) + ", with it alone " +
          std::to_string(n.binds_made.load(std::memory_order_relaxed)) + "; marked slots taken " +
          std::to_string(n.scan_marked.load(std::memory_order_relaxed)) + ", written without a mark " +
          std::to_string(n.scan_unmarked.load(std::memory_order_relaxed)) + " in " + std::to_string(n.scan_checks.load(std::memory_order_relaxed)) +
