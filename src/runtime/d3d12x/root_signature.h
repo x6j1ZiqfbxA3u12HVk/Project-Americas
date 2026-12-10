@@ -32,7 +32,17 @@ struct RootRange {
   uint32_t space = 0;
   uint32_t flags = 0;  // from 1.1
   uint32_t table_offset = 0;
+  // An SRV the lifted program reads as a ray-tracing structure (its PSV0 resource of kind 16,
+  // RTAccelerationStructure; mark_structures): not serialized (D3D12's ranges do not say it); its
+  // slots are made as views of structures (native_views.cpp), never as the buffer the title's
+  // descriptor names.
+  bool structure = false;
 };
+
+// The type a range's slots are made as (native_views.cpp): its D3D12 range type, or
+// kRangeStructure for a structure's.
+constexpr uint32_t kRangeStructure = 4;
+inline uint32_t range_make_type(const RootRange& r) { return r.structure ? kRangeStructure : r.type; }
 
 struct RootParameter {
   uint32_t type = 0;  // D3D12_ROOT_PARAMETER_TYPE
@@ -56,6 +66,10 @@ bool read_root_signature_desc(const void* versioned, RootSignatureDesc& out, std
 std::vector<uint8_t> serialize_root_signature(const RootSignatureDesc& desc);
 // A serialized blob, or a shader container holding one in its RTS0 part.
 bool parse_root_signature(const void* data, size_t size, RootSignatureDesc& out);
+// A lifted program's root signature (`desc`, its .rs) marked by its DXIL's PSV0: each table
+// register it reads as a ray-tracing structure gets a range of its own with `structure` set.
+// False (logged once) when the DXIL has no PSV0 to read; `desc` is then unmarked.
+bool mark_structures(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, const std::string& marker);
 
 // d3d12_xs!D3D12SerializeVersionedRootSignature(description, blob, error blob).
 HRESULT WINAPI serialize_versioned_root_signature(const void* desc, void** blob, void** error_blob);

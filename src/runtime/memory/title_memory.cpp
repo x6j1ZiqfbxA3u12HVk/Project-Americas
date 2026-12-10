@@ -3,8 +3,10 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <vector>
 
 #include "core/text.h"
 #include "runtime/log.h"
@@ -337,7 +339,9 @@ bool TitleMemory::ensure_pool() {
   if (capacity_ + gpu_pages > kMaxPages) gpu_pages = kMaxPages - capacity_;
   lazy_pages_ = capacity_;
   capacity_ += gpu_pages;
-  const uint64_t bytes = lazy_pages_ * kPage;
+  // Reserved only (pages commit as they are touched): its pages past lazy_pages_ back mirrored
+  // committed-pool pages (mirrored_), so the whole pool's length.
+  const uint64_t bytes = capacity_ * kPage;
   section_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                 static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
   if (!section_) {
@@ -358,8 +362,9 @@ bool TitleMemory::ensure_pool() {
     capacity_ = lazy_pages_;
   }
   allocated_.assign((capacity_ + 63) / 64, 0);
-  committed_.assign((capacity_ + 63) / 64, 0);
+  committed_.assign((slot_end() + 63) / 64, 0);
   fresh_.assign((capacity_ + 63) / 64, 0);
+  mirrored_.assign((capacity_ + 63) / 64, 0);
   slot_of_.resize(capacity_ - lazy_pages_);
   owner_of_.resize(capacity_ - lazy_pages_);
   for (uint64_t k = 0; k < capacity_ - lazy_pages_; ++k) slot_of_[k] = owner_of_[k] = static_cast<uint32_t>(k);
@@ -371,13 +376,24 @@ bool TitleMemory::ensure_pool() {
   return true;
 }
 
-HANDLE TitleMemory::section_of(uint64_t index, uint64_t* offset) const {
-  if (index < lazy_pages_) {
-    *offset = index * kPage;
-    return section_;
+uint64_t TitleMemory::slot(uint64_t index) const {
+  if (index < lazy_pages_) return index;
+  if (test_bit(mirrored_, index)) return capacity_ + (index - lazy_pages_);
+  return lazy_pages_ + slot_of_[index - lazy_pages_];
+}
+
+HANDLE TitleMemory::section_of(uint64_t slot, uint64_t* offset) const {
+  switch (slot_kind(slot)) {
+    case 0:
+      *offset = slot * kPage;
+      return section_;
+    case 1:
+      *offset = (slot - lazy_pages_) * kPage;
+      return gpu_section_;
+    default:
+      *offset = (slot - capacity_ + lazy_pages_) * kPage;
+      return section_;
   }
-  *offset = (index - lazy_pages_) * kPage;
-  return gpu_section_;
 }
 
 HANDLE TitleMemory::gpu_pool_section() const {
@@ -386,12 +402,17 @@ HANDLE TitleMemory::gpu_pool_section() const {
 }
 
 int64_t TitleMemory::pool_page_code(uint64_t index) const {
-  return index >= lazy_pages_ ? static_cast<int64_t>(index - lazy_pages_) : -2 - static_cast<int64_t>(index);
+  // (`index` is a slot.) Mirrored slots are the lazy section's pages after its own.
+  switch (slot_kind(index)) {
+    case 0: return -2 - static_cast<int64_t>(index);
+    case 1: return static_cast<int64_t>(index - lazy_pages_);
+    default: return -2 - static_cast<int64_t>(index - capacity_ + lazy_pages_);
+  }
 }
 
 HANDLE TitleMemory::lazy_pool_section(uint64_t* pages) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (pages) *pages = lazy_pages_;
+  if (pages) *pages = capacity_;  // its own pages, then the mirrored ones'
   return section_;
 }
 
@@ -405,7 +426,7 @@ void TitleMemory::set_view_listener(ViewListener listener) {
   listener_ = listener;
   if (!listener) return;
   for (const auto& [at, v] : views_) {
-    listener(at, v.size / kPage, pool_page_code(v.first));
+    listener(at, v.size / kPage, pool_page_code(v.first), slot_kind(v.first) == 2);
   }
 }
 
@@ -438,7 +459,8 @@ bool TitleMemory::allocate_pages(uint64_t flags, uint64_t count, uint64_t* pages
     return false;
   }
   // Pages without flag 0x100 (the game's small batches: descriptors, per-frame data) come from
-  // the committed pool while it has room; the rest (the streaming heap) from the lazy pool.
+  // the committed pool while it has room; the rest (the streaming heap) from the lazy pool. An
+  // allocation of the committed pool may still be mirrored at its first mapping (place_fresh).
   uint64_t lo = 0, hi = lazy_pages_;
   uint64_t free_gpu = 0;
   if (!(flags & 0x100) && capacity_ > lazy_pages_) {
@@ -539,6 +561,7 @@ bool TitleMemory::free_pages(uint64_t count, const uint64_t* pages) {
     // Views still showing the page keep showing it until unmapped, as on the console.
     clear_bit(allocated_, i);
     clear_bit(fresh_, i);
+    clear_bit(mirrored_, i);  // (its views keep their slots until unmapped)
     --allocated_count_;
   }
   if (!ok) SetLastError(ERROR_INVALID_PARAMETER);
@@ -581,7 +604,25 @@ void TitleMemory::place_fresh(uint64_t address, const std::vector<uint64_t>& ind
   uint64_t base = 0, region = 0, piece = 0, flags = 0;
   uint32_t cpu = 0, gpu = 0;
   if (const Region* r = region_at(address, &piece)) base = r->origin, region = r->origin_size, flags = r->xmem_flags, cpu = r->cpu_protect, gpu = r->gpu_access;
+  if (test_bit(mirrored_, start)) return;
   if (g->second.anchor == UINT64_MAX && test_bit(fresh_, index[0])) {
+    // The first mapping, every page fresh: an allocation mapped into a reservation larger than
+    // itself is one the title places resources in by mapping its pages anywhere (its 297 MiB GPU
+    // page heap, a page a call into 1.8 GiB); no slot order follows it, so the GPU sees it
+    // through the mirror (mirrored_). One mapped into a reservation of its own size (the 185 MiB
+    // view heap, whose GPU-written descriptors the native scan reads on the CPU) stays in the
+    // committed pool, in its slots.
+    if (region > n * kPage) {
+      bool fresh = true;
+      for (uint64_t i = start; i < start + n && fresh; ++i) fresh = test_bit(fresh_, i);
+      if (fresh) {
+        for (uint64_t i = start; i < start + n; ++i) set_bit(mirrored_, i);
+        mirrored_count_ += n;
+        logf("memory: %s of physical pages first mapped at 0x%s, in a reservation of %s (0x%s): shown to the GPU through the mirror",
+             format_bytes(n * kPage).c_str(), hex(address).c_str(), format_bytes(region).c_str(), hex(base).c_str());
+        return;
+      }
+    }
     g->second.anchor = region && address >= base && (address - base) / kPage + count <= n ? base : address;
   }
   const uint64_t anchor = g->second.anchor, moved = moved_;
@@ -647,7 +688,7 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first) {
     return false;
   }
   views_[at] = View{len, first};
-  if (listener_) listener_(at, pages, pool_page_code(first));
+  if (listener_) listener_(at, pages, pool_page_code(first), slot_kind(first) == 2);
   uint64_t low = views_low_.load(), high = views_high_.load();
   while (at < low && !views_low_.compare_exchange_weak(low, at)) {
   }
@@ -734,10 +775,16 @@ void TitleMemory::views_of_pages(const std::vector<uint64_t>& indices, std::vect
   out.clear();
   if (indices.empty()) return;
   std::lock_guard<std::mutex> lock(mutex_);
+  // The lazy section's pages as slots: its own are theirs, those after them mirrored slots (the
+  // order stays sorted).
+  std::vector<uint64_t> slots(indices);
+  for (uint64_t& p : slots) {
+    if (p >= lazy_pages_) p += capacity_ - lazy_pages_;
+  }
   for (const auto& [at, v] : views_) {
     const uint64_t pages = v.size / kPage;
-    auto it = std::lower_bound(indices.begin(), indices.end(), v.first);
-    for (; it != indices.end() && *it < v.first + pages; ++it) {
+    auto it = std::lower_bound(slots.begin(), slots.end(), v.first);
+    for (; it != slots.end() && *it < v.first + pages; ++it) {
       const uint64_t from = at + (*it - v.first) * kPage;
       if (!out.empty() && out.back().second == from) {
         out.back().second += kPage;
@@ -788,7 +835,7 @@ void TitleMemory::unmap(uint64_t base, uint64_t size) {
   for (; it != views_.end() && it->first < end; ++it) hit.push_back(*it);
   for (const auto& [at, v] : hit) {
     views_.erase(at);
-    if (listener_) listener_(at, v.size / kPage, -1);
+    if (listener_) listener_(at, v.size / kPage, -1, false);
     placeholders().unmap_view(GetCurrentProcess(), ptr(at), MEM_PRESERVE_PLACEHOLDER);
     // The parts of the view outside the range stay mapped.
     if (at < base) map_view(at, (base - at) / kPage, v.first);
@@ -831,7 +878,7 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
   uint64_t runs = 0;
   for (uint64_t k = 0; k < count;) {
     uint64_t run = 1;
-    while (k + run < count && at[k + run] == at[k] + run && (at[k] < lazy_pages_) == (at[k + run] < lazy_pages_)) ++run;
+    while (k + run < count && at[k + run] == at[k] + run && slot_kind(at[k]) == slot_kind(at[k + run])) ++run;
     if (!map_view(a + k * kPage, run, at[k])) {
       unmap(a, k * kPage);
       ++refused_;
@@ -843,7 +890,7 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
   // Large mappings in parts of the committed pool: the GPU reaches such a range through the pool
   // window only up to the first break.
   static std::atomic<int> told{0};
-  if (runs > 1 && count >= 64 && at[0] >= lazy_pages_ && told.fetch_add(1, std::memory_order_relaxed) < 16) {
+  if (runs > 1 && count >= 64 && slot_kind(at[0]) == 1 && told.fetch_add(1, std::memory_order_relaxed) < 16) {
     std::string parts;
     for (uint64_t k = 0, shown = 0; k < count && shown < 6; ++shown) {
       uint64_t run = 1;
@@ -918,7 +965,7 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
   uint64_t done = 0, within = offset % kPage;
   for (size_t k = 0; k < index.size();) {
     size_t run = 1;
-    while (k + run < index.size() && index[k + run] == index[k] + run && (index[k] < lazy_pages_) == (index[k + run] < lazy_pages_)) {
+    while (k + run < index.size() && index[k + run] == index[k] + run && slot_kind(index[k]) == slot_kind(index[k + run])) {
       ++run;
     }
     const uint64_t len = run * kPage;

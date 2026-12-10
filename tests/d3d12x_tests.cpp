@@ -2581,3 +2581,40 @@ TEST_CASE(d3d12x_pool_tiles_across_chunks) {
   readback->Unmap(0, nullptr);
   CHECK(wrong == 0);
 }
+
+// A lifted program's structure registers, from its PSV0 (kind 16), get ranges of their own marked
+// as structures; the rest of the table keeps its registers at their places.
+TEST_CASE(d3d12x_mark_structures_by_psv0) {
+  std::vector<uint32_t> psv;
+  psv.push_back(24);                        // runtime info size
+  psv.insert(psv.end(), 6, 0);              // runtime info
+  psv.push_back(2);                         // resources
+  psv.push_back(24);                        // entry size
+  for (uint32_t v : {4u, 1u, 5u, 5u, 16u, 0u}) psv.push_back(v);   // t5 space 1: a structure
+  for (uint32_t v : {3u, 1u, 3u, 3u, 10u, 0u}) psv.push_back(v);   // t3 space 1: a typed buffer
+  std::vector<uint8_t> blob(36, 0);
+  std::memcpy(blob.data(), "DXBC", 4);
+  const uint32_t part_size = static_cast<uint32_t>(psv.size() * 4), total = 36 + 8 + part_size;
+  std::memcpy(blob.data() + 24, &total, 4);
+  const uint32_t one = 1, offset = 36;
+  std::memcpy(blob.data() + 28, &one, 4);
+  std::memcpy(blob.data() + 32, &offset, 4);
+  blob.insert(blob.end(), {'P', 'S', 'V', '0'});
+  blob.insert(blob.end(), reinterpret_cast<const uint8_t*>(&part_size), reinterpret_cast<const uint8_t*>(&part_size) + 4);
+  blob.insert(blob.end(), reinterpret_cast<const uint8_t*>(psv.data()), reinterpret_cast<const uint8_t*>(psv.data()) + part_size);
+
+  RootSignatureDesc d;
+  RootParameter p;
+  p.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  p.ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 3, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND});  // t3-t7 at 0
+  p.ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND});  // u0 at 5
+  d.parameters.push_back(p);
+  CHECK(mark_structures(d, blob, "test"));
+  const std::vector<RootRange>& r = d.parameters[0].ranges;
+  CHECK(r.size() == 4);
+  CHECK(r[0].base_register == 3 && r[0].count == 2 && r[0].table_offset == 0 && !r[0].structure);
+  CHECK(r[1].base_register == 5 && r[1].count == 1 && r[1].table_offset == 2 && r[1].structure);
+  CHECK(range_make_type(r[1]) == kRangeStructure);
+  CHECK(r[2].base_register == 6 && r[2].count == 2 && r[2].table_offset == 3 && !r[2].structure);
+  CHECK(r[3].type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && r[3].table_offset == 5);
+}

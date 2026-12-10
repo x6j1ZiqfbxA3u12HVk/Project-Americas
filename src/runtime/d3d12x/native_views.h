@@ -76,18 +76,21 @@ std::string native_fault_owner(uint64_t va);
 // A draw or dispatch is recorded with `rs` and these root arguments (`args[k]`: a table's GPU
 // handle, the title heap address of its first descriptor): each table's slots are made where the
 // title's slots changed since. With `list` (lifted draws and dispatches), the shadows those slots
-// are made on that `list` has not refreshed since it began or last wrote title memory on the GPU
-// are copied from the title's bytes in it now, before the draw or dispatch (the bytes as the GPU
-// has them when it gets there; native_record_shadows copies only before each submission).
+// are made on that `list` has not copied since it began or since its last barrier or memory copy
+// (native_shadows_stale) are copied from the title's bytes in it now, before the draw or dispatch
+// (the bytes as the GPU has them when it gets there; native_record_shadows copies only before each
+// submission).
 // `keep` (the list's allocator's) takes a hold on each shadow the list uses, so its place is not
 // given to another shadow, nor its buffer let go, before the GPU is past the list.
 void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count, ID3D12GraphicsCommandList* list = nullptr,
                         std::vector<std::shared_ptr<void>>* keep = nullptr);
 // A host list begins recording: none of the shadows is refreshed in it yet.
 void native_list_begun(const ID3D12GraphicsCommandList* list);
-// `list` wrote title memory [address, address + bytes) on the GPU (a copy or fill of the title's):
-// the shadows it reads after this are refreshed again first.
-void native_title_written(const ID3D12GraphicsCommandList* list, uint64_t address, uint64_t bytes);
+// From here on in `list`, the title's memory may hold what the GPU wrote: at a title barrier or
+// pipeline sync (the console's reads after one see every earlier write: a dispatch's or a draw's
+// UAV stores, by any view, bound or indexed in the heap) and after the list's own memory copy or
+// fill. The shadows it reads after this are copied again first.
+void native_shadows_stale(const ID3D12GraphicsCommandList* list);
 
 // Before each submission (lifted mode): every slot of the host heaps whose title slot holds
 // something else than it was made from is made again. The title's root signatures index the
@@ -118,6 +121,9 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
 // GPU reached (a hung draw's among them) are written to <logs>\describe\<text>-gpu-<n>-at-loss.
 void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& text, int instance, const std::vector<DescribedView>& views,
                            const std::string& constants, std::vector<std::shared_ptr<void>>* keep = nullptr);
+// The frame lab's "snapshots" (the GPU idle): every kept snapshot the GPU reached, written as at a
+// loss (<text>-gpu-<n>-lab); how many.
+size_t native_write_snapshots();
 
 // Lifted mode's stages: every stage, or those AMERICAS_LIFTED_STAGES lists ("cs,ps": a frame-lab
 // switch that keeps the other stages translated, to compare pictures; never for game runs).

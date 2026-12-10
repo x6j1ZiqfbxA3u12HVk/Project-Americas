@@ -114,15 +114,17 @@ class TitleMemory {
 
   // The GPU's view of physical pages: the committed pool's section (null until pages exist),
   // its size in pages, and every mapping change of views: `pool_page` is the first page's index
-  // in the committed pool, or -1 when the pages are unmapped or in the lazy pool. The listener
-  // runs under the title memory's lock and must not call back into it.
-  using ViewListener = void (*)(uint64_t address, uint64_t pages, int64_t pool_page);
+  // in the committed pool, or -1 when the pages are unmapped or in the lazy pool. `gpu_view`: lazy
+  // pages the GPU sees at this address too (an allocation shown through the mirror: mirrored_).
+  // The listener runs under the title memory's lock and must not call back into it.
+  using ViewListener = void (*)(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view);
   HANDLE gpu_pool_section() const;
   // The lazy pool's section and its pages. Pool pages are reported to the GPU side (the view
   // listener, gpu_pages_at) as codes: N >= 0 the committed pool's page N, -1 none, and -2 - N
   // the lazy pool's page N (the GPU side opens windows over the lazy pool where pages there are
   // mapped for it: the game streams its meshes and textures into its 6.1 GiB allocation, which
-  // lies in the lazy pool).
+  // lies in the lazy pool). The lazy section is the whole pool long: its pages [lazy_pages_,
+  // capacity_) back the committed pool's pages of the same number when they are mirrored.
   HANDLE lazy_pool_section(uint64_t* pages) const;
   int64_t pool_page_code(uint64_t index) const;  // under the lock
   uint64_t gpu_pool_pages() const;
@@ -170,7 +172,13 @@ class TitleMemory {
   // pool's are permuted, so that an allocation the title maps out of its order (its 185 MiB
   // descriptor heap and indirect buffer) still lies in one run of the pool, where the GPU
   // reaches it through the pool window. Only pages never mapped or written move.
-  uint64_t slot(uint64_t index) const { return index < lazy_pages_ ? index : lazy_pages_ + slot_of_[index - lazy_pages_]; }
+  // Slots [capacity_, slot_end()): mirrored committed-pool pages, on the lazy section.
+  uint64_t slot(uint64_t index) const;
+  uint64_t slot_end() const { return 2 * capacity_ - lazy_pages_; }
+  // The section a slot lies in and where: 0 the lazy pool's pages, 1 the committed pool's, 2
+  // mirrored pages (the lazy section's, after its own). Runs of slots are mapped in one view only
+  // within one kind.
+  int slot_kind(uint64_t slot) const { return slot < lazy_pages_ ? 0 : slot < capacity_ ? 1 : 2; }
   void swap_slots(uint64_t i, uint64_t j);  // two committed-pool pages' slots
   void normalize_group(uint64_t start, uint64_t count);
   void place_fresh(uint64_t address, const std::vector<uint64_t>& index);
@@ -189,11 +197,20 @@ class TitleMemory {
   // The section holding pool page `index`, and its offset there.
   HANDLE section_of(uint64_t index, uint64_t* offset) const;
   uint64_t capacity_ = 0;  // pages
-  std::vector<uint64_t> allocated_, committed_;  // bitmaps over the pool (committed_ by slot)
+  std::vector<uint64_t> allocated_, committed_;  // bitmaps over the pool (committed_ by slot: slot_end())
   std::vector<uint64_t> fresh_;                  // allocated, never mapped or written
+  // Committed-pool pages shown to the GPU through the mirror (picture-audit.md 2, the rule): an
+  // allocation first mapped into a reservation larger than itself, where the title places
+  // resources by mapping its pages anywhere (its 297 MiB GPU page heap in 1.8 GiB), so no slot
+  // order follows it. Such a page lives on the lazy section's page of its own number (slot
+  // capacity_ + its committed index) and the GPU sees it wherever the title maps it. Its
+  // committed-section page stays untouched (commit charge, no RAM). Other lazy pages reach the
+  // GPU only where the title maps them for it (map_gpu_pages).
+  std::vector<uint64_t> mirrored_;
   std::vector<uint32_t> slot_of_, owner_of_;     // the committed pool's page <-> slot, from lazy_pages_
   std::map<uint64_t, Group> groups_;             // by first page
   uint64_t moved_ = 0;                           // pages given another slot
+  uint64_t mirrored_count_ = 0;                  // pages mirrored (mirrored_), in all
   // Pages allocated and committed: atomic, commit_room reads them without the lock.
   std::atomic<uint64_t> allocated_count_{0}, committed_count_{0};
   uint64_t peak_ = 0, hint_ = 0;

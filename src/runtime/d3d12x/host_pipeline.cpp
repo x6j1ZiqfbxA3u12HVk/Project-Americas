@@ -569,6 +569,7 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
       ++failed;
       return;
     }
+    mark_structures(own, code, m);  // as load_lifted_root marks them: the same host root signature
     for (const auto& [hash, title] : titles) {
       const LiftedRoot* r = lifted_root_signature_of(&title, {own});
       if (!r || !r->root) {  // its registers do not fit this title root signature: never made with it
@@ -900,7 +901,11 @@ bool load_lifted_root(const std::string& marker, RootSignatureDesc& out) {
   std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (marker + ".rs"), std::ios::binary);
   if (!in) return false;
   const std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  return parse_root_signature(b.data(), b.size(), out);
+  if (!parse_root_signature(b.data(), b.size(), out)) return false;
+  // Its structures marked by its own DXIL (no DXIL: no pipeline is made of it anyway).
+  std::ifstream code(p->cache_dir() / "shaders" / "lifted" / (marker + ".dxil"), std::ios::binary);
+  if (code) mark_structures(out, std::vector<uint8_t>((std::istreambuf_iterator<char>(code)), std::istreambuf_iterator<char>()), marker);
+  return true;
 }
 
 ID3D12RootSignature* lifted_pipeline_root(const void* title_root, const std::vector<std::string>& markers, std::vector<uint8_t>& blob,

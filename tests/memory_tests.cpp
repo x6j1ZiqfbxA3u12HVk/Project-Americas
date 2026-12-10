@@ -261,17 +261,19 @@ TEST_CASE(console_profile_choice) {
 namespace {
 uint64_t g_heard_address = 0, g_heard_pages = 0;
 int64_t g_heard_pool_page = -2;
-void hear(uint64_t address, uint64_t pages, int64_t pool_page) {
+bool g_heard_gpu_view = false;
+void hear(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view) {
   g_heard_address = address;
   g_heard_pages = pages;
   g_heard_pool_page = pool_page;
+  g_heard_gpu_view = gpu_view;
 }
 }  // namespace
 
 TEST_CASE(memory_gpu_pool_pages_are_committed_and_reported) {
   TitleMemory memory({16 * kPage64K, 0});
   memory.set_view_listener(&hear);
-  void* a = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
+  void* a = memory.allocate(request(0, 2 * kPage64K, 0x20402000, 0x21, PAGE_READWRITE));  // its own size
   uint64_t pages[2] = {};
   CHECK(a && memory.allocate_pages(0x280, 2, pages));
   CHECK(memory.gpu_pool_section() != nullptr && memory.gpu_pool_pages() == 8);
@@ -288,6 +290,33 @@ TEST_CASE(memory_gpu_pool_pages_are_committed_and_reported) {
   // Reported as a lazy pool page (-2 - its index): the GPU side opens a window over its chunk.
   CHECK(state(a) == MEM_RESERVE && g_heard_pool_page <= -2);
   memory.set_view_listener(nullptr);
+  CHECK(memory.free(a, 0, MEM_RELEASE));
+}
+
+// An allocation of the committed pool first mapped into a reservation larger than itself (the
+// game's 297 MiB GPU page heap in 1.8 GiB, mapped a page a call anywhere) is shown to the GPU
+// through the mirror: lazy-pool codes with GPU entries wherever it is mapped, committed on touch,
+// the same bytes at every address that maps a page.
+TEST_CASE(memory_gpu_pool_pages_in_a_larger_reservation_are_mirrored) {
+  TitleMemory memory({16 * kPage64K, 0});
+  memory.set_view_listener(&hear);
+  void* a = memory.allocate(request(0, 8 * kPage64K, 0x20402000, 0x23, PAGE_READWRITE));
+  uint64_t pages[2] = {};
+  CHECK(a && memory.allocate_pages(0x280, 2, pages));
+  CHECK(memory.map_pages(at(a, 5 * kPage64K), 1, pages + 1) == at(a, 5 * kPage64K));
+  CHECK(g_heard_pool_page <= -2 && g_heard_gpu_view && g_heard_pages == 1);
+  CHECK(state(at(a, 5 * kPage64K)) == MEM_RESERVE);  // committed on touch, as the lazy pool's
+  *at(a, 5 * kPage64K + 9) = 0x3c;
+  CHECK(memory.map_pages(a, 1, pages) == a);
+  CHECK(g_heard_pool_page <= -2 && g_heard_gpu_view);
+  int64_t codes[6] = {};
+  memory.gpu_pages_at(addr(a), 6, codes);
+  CHECK(codes[0] <= -2 && codes[5] <= -2 && codes[0] != codes[5] && codes[1] == -1);
+  // The same page mapped again elsewhere shows the same bytes and the same code.
+  void* b = memory.allocate(request(0, kPage64K, 0x20402000, 0x21, PAGE_READWRITE));
+  CHECK(b && memory.map_pages(b, 1, pages + 1) == b && *at(b, 9) == 0x3c && g_heard_pool_page == codes[5]);
+  memory.set_view_listener(nullptr);
+  CHECK(memory.free(b, 0, MEM_RELEASE));
   CHECK(memory.free(a, 0, MEM_RELEASE));
 }
 

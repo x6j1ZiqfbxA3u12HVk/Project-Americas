@@ -190,3 +190,31 @@ programs are not lifted. The console form is unchanged.
   slot. It is made again when its top level turns ready (the build's ticket comes back), but
   only one slot was made again. Run 105 logs, for the first 8 empty views, what lies at the
   view's address: nothing, a bottom level, or a top level whose build has not run.
+
+## Runs 118-122 (2026-12-10 afternoon): structure slots holding buffer views
+
+- **The loss.** With the 7 trace programs lifted (13:28), runs 118 and 120-122 lost the device in
+  them (686180d5 CS_IrradianceCache_ShadowTrace_WithFar, e8f580d5 CS_RTDistantShadowTrace32_Tiled):
+  page faults at addresses that come from nothing the runtime gave out.
+- **Cause (run 122's describe).** 686180d5's table at slot 825134 holds t355 and t356 at entries 4
+  and 3. The lifted program declares them as RaytracingAccelerationStructure (PSV0 kind 16). The
+  title wrote buffer views there: 0x58f412840 (64 bytes) and 0x58f412ac0 (128 bytes), stride 64,
+  each record a 3x4 matrix and four words. The host made them as buffer SRVs, and the driver
+  walked a buffer SRV as a BVH.
+- **What the console does with them** (the console ISA, xdump 3b6920fe...). It loads the entry's
+  V#, takes `base & 0xFFFFFF00` and the high byte (40 bits, 256-aligned), and reads the root
+  pointer at +48. So the console treats any descriptor's base address, rounded down to
+  256 bytes, as the structure. Here that is 0x58f412800 and 0x58f412a00.
+- **Fix (run 123).** The runtime reads each lifted program's PSV0 (`mark_structures`,
+  root_signature.cpp). A table register of kind 16 gets a range of its own, marked `structure`.
+  Native heaps make its slots as views of a structure (range type `kRangeStructure`) whatever the
+  title wrote there:
+  - a structure record's address, a buffer view's address, or a title V#'s base, rounded down
+    as the console does;
+  - the host top level built at that address, else the empty one;
+  - with no host ray tracing, D3D12's null structure (Location 0).
+
+  The scan keeps such a slot a structure, and rt_take_remade makes it again when its place
+  changes. Records of structures in plain SRV ranges are no longer made as structures.
+- **Still open.** Whether host top levels are built at 0x58f412800 / 0x58f412a00 (the log's "a
+  view of X shows the empty top level" lines tell).

@@ -67,6 +67,7 @@
 
 #include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/d3d12x.h"
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/process.h"
@@ -247,7 +248,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, resume [n], quit",
+       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, resume [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -354,6 +355,9 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         words >> text;
         watch_pixel_program(text);
         logf("lab: the next replay's first 4 draws of pipelines with \"%s\" are watched (AMERICAS_WATCH_PIXEL)", text.c_str());
+      } else if (what == "snapshots") {
+        if (gpu) gpu->wait_idle();
+        logf("lab: %zu GPU snapshots of described draws written (AMERICAS_DESCRIBE_DRAWS at the start makes them)", native_write_snapshots());
       } else if (what == "debug") {
         report_debug_buffer_now();
         logf("lab: debug buffer reported (AMERICAS_DEBUG_BUFFER=1 at the start makes it)");

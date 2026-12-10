@@ -96,6 +96,53 @@ its design.
     GPU before it remaps, as the console's page tables need.
   - **Cost to measure.** Bytes copied each way a submission, and the copies' video memory (bounded
     by the heap's 297 MiB of pages).
+- **Runs 118-121: the streamed pool's mirror is the copy, and the design above is not needed.**
+  - The streamed (lazy) pool already keeps copies of the title's pages in video memory. Its mirror
+    shows each page at the title's address in any order, and the write watch keeps the CPU's
+    writes in them. The GPU's writes stay in the copies, as in the reference (victory-xmem
+    shadow.rs, `gpu_writes`): no write-back. Gathered copies would build a second copy system
+    beside it.
+  - The page heap's GPU writes: the ped vertex pools t276 and t277 (section 8) are written by the
+    GPU. In run 118 (committed pool) t276's first 64 KiB held data on the CPU; in run 119 (lazy,
+    no GPU entries, every view null) the same bytes were zero on the CPU.
+  - Run 119 (`AMERICAS_LAZY_PAGES_MIB=297`, diagnosis) sent the allocation to the streamed pool,
+    but its views became "a page mapped by nothing". The streamed pool gives GPU page-table
+    entries only where the title maps pages for the GPU (map_gpu_pages, the queue's mapping),
+    and the title maps the page heap with XMemMapPhysicalPagesScatter, on the CPU.
+  - Run 120 adds that (title_memory `gpu_views_`, gpu_memory `on_view`): lazy pages of such an
+    allocation get entries wherever the title maps them. Its loss was the ray-tracing program
+    (section 4), not this.
+- **The rule (to build once run 121 shows the shards gone).** What tells the page heap from the
+  view heap, both 0x280:
+  - The view heap (185 MiB) is mapped at once, in order, into a reservation of exactly its size
+    (0x26ce0000, XMem flags 0x27: below 4 GiB). The slots follow its order, so the pool window
+    shows it whole. The native scan reads the GPU's descriptors there on the CPU, so it must stay
+    in the committed pool.
+  - The page heap (297 MiB) is allocated at boot and first mapped during the world load, a page a
+    call, into a reservation six times its size (0xb11300000, 1.8 GiB). A reservation larger than
+    the allocation is where the title places resources by mapping its pages anywhere: no slot
+    order can follow it.
+  - So the choice is made at an allocation's first mapping, when every page is still fresh (no
+    view, no contents): mapped into a reservation larger than itself, the allocation is shown to
+    the GPU through the mirror. No flag of the GDK says this (XMem bit 2 is only "below 4 GiB",
+    console_flags.h); it is the allocation's own layout.
+  - How: the lazy pool's section (reserved, committed per page as it is touched) gets a page for
+    every committed-pool page too. An allocation chosen so is backed by those pages instead of
+    the committed section's: same page numbers for the title, the lazy pool's codes for the GPU
+    (`gpu_view` entries). Its committed slots stay unused. They cost commit charge only, never
+    RAM, being untouched pages of a section.
+- **Measured and built (runs 122-124, 2026-12-10).**
+  - With the 297 MiB allocation in the streamed pool (the diagnosis switch, run 123), the user saw
+    the peds whole: no shards.
+  - Built as the rule above: title_memory `mirrored_`, decided in `place_fresh` at the first
+    mapping. A mirrored committed page `i` is the lazy section's page `i` (the lazy section is now
+    the whole pool long, reserved), its slot `capacity_ + i - lazy_pages_`, slot kind 2. The
+    switch and `gpu_views_` are gone. Test: `memory_gpu_pool_pages_in_a_larger_reservation_are_mirrored`.
+  - The title makes only four physical-page allocations (run 123's log): 220 MiB 0x180, 297 MiB
+    0x280, 185 MiB 0x280 and 3.9 GiB 0x380. The rule mirrors only the 297 MiB one; the 185 MiB
+    view heap's reservation is its own size.
+  - The smear and white haze that remain are section 4's (the GI programs still unlifted), not
+    this. Run 124, without the switch, shows them the same.
 
 ## 3. Video memory is full, and much of it holds textures twice
 
@@ -253,6 +300,86 @@ foreground at the left.
 - Depth: reads go to the depth texture, writes to its twin; copies run on the host GPU in the
   list's order.
 - Barriers: the title's become a global UAV barrier, and textures are transitioned at use.
+
+## 8. Shards: characters and close objects drawn as huge triangles (run 115's lab)
+
+Run 114's pictures showed Lu at the window as orange shards. The frame lab (run 115,
+storage 163,000, frame 2567: a cutscene close-up, 204 lists, 3,887 draws and dispatches) found:
+
+- **The G-buffer is full of them.** Albedo (1280x720 f29) is skin-coloured triangles across the
+  screen; the motion vectors (f34) read means of -744 pixels, peaks 4,960.
+- **The draws that make them** (lab `count`, every console pipeline's draw, 1,002, counted in 16
+  groups by the last digit of the pipeline's blocks hash, since a count logs 400 lines):
+  - the ped draws, PS_DeferredPedTexturedNC / MS_VS_PedTransformPreSkinD (blocks
+    45c273241431b3f1): 272 triangles in, 10 rasterized, 114,981 pixels: 11,500 pixels a
+    triangle;
+  - MS_VS_Transform_eb34a03f with PS_AlphaPrepass and PS_Textured_Eight (blocks
+    c255d92bf2627ec6, 2a988a387a8bca1b): 504 in, 64 rasterized, 330,623 pixels.
+  Garbage vertex positions: most triangles leave the screen or face away, the rest span it.
+- **What they read.** The lifted ped mesh program (c4f080d5) reads its vertices through bound
+  tables: raw buffers t276 and t277, structured buffers of strides 68 and 48. It reads one typed
+  buffer from the heap, in a branch. A raw view off 16 bytes, or a structured one off its stride,
+  is made on a shadow (native_views.cpp `Native::Shadow`: an aligned copy).
+- **Shadows went stale inside a list.** A shadow was copied in a list at its first bind, and copied
+  again only after the list's own memory copies (`native_title_written`). A dispatch writing the
+  same bytes later in the list (skinning, the GPU-driven passes' instance data) was not seen: the
+  draws after it read the bytes from before. Run 114 copied shadows 56,651 times in lists.
+
+The fix (run 116): the GDK's barrier contract. A title barrier (Barrier, ResourceBarrier) or
+pipeline sync makes every earlier write seen by later reads; at each, the list's shadows go stale
+(`native_shadows_stale`: an epoch per list), and each is copied again at its next bind. This
+covers every writer the runtime cannot see: dispatches and draws, UAVs bound or taken from the
+heap (one of 400 sampled lifted programs, PS_TexturedDeferred_62941270, writes a heap UAV). The
+census adds "N of them again after a barrier in the same list".
+
+Still open, both measured by sampling the lifted programs:
+- **Shadows read through the heap.** 98 of 400 lifted programs read buffers from the heap
+  (SM 6.6 indexing), not by a table: no bind names their slots, so their shadows are copied only
+  before submissions, when the title's bytes' checksum changed. The CPU's checksum does not
+  follow the GPU's writes, nor their order.
+- **Typed reads of the title's own V#s.** The lifter reads `buffer_load_format` (indexed) as a
+  TypedBuffer by element (lift.cpp `mubuf`). A V# the title wrote itself is made by its stride
+  (structured) or as raw, its format field not read (native_views.cpp `make_slot`): a typed load
+  through a structured descriptor.
+
+Run 115 ended at 13 minutes in the lab: the title wrote through a null pointer at
+game+0x23cf683 while its render thread stood still.
+
+Runs 116-118 (the barrier fix in; the user: "only civilians are wrong"):
+- **Still shards, and they differ per replay.** Run 117's lab (frame 1846, Lu at the window)
+  replayed the same frame twice: 31% of the final pixels differ, the albedo 13.7%, the other
+  G-buffer layers about 12.7%. Lu's spikes change shape each time.
+- **Not a race inside a list.** With `AMERICAS_DISPATCH_BARRIERS=1` (a barrier after every
+  dispatch) the shards and the differences stay.
+- **The ped draws vary, the others do not.** `count c4f080d5618dff03` twice: draws 2-8 are equal
+  each time; draw 0 (Lu, 272 triangles) rasterized 163 triangles and 260,442 pixels once, 44 and
+  219,410 the other time. The positions change, not the meshlet count.
+- **Skipping the other programs.** Skipping MS_VS_Transform_eb34a03f removes the window's outdoor
+  view, not the shards. Skipping c4f080d5 removes some of them; other ped programs draw the rest.
+- **The ped vertex pool is a null view.** Run 118's `AMERICAS_DESCRIBE_DRAWS=c4f080d5618dff03`
+  and lab `snapshots`:
+  - t277, the raw pool at 0xb15040000 (52,428,800 bytes), is "host: none (a null view)". It is
+    section 2's 50 MiB buffer, out of the committed pool's order.
+  - t276 (0xb18240000, 26 MiB, starting where t277 ends) is reachable.
+  - In every ped instance snapshotted (8, 9, 10), the t8 word at byte 84 selects t277
+    (0x41041342, 0x4100662c, 0x41016be9: bits 24-25 = 1, bit 30 set).
+  - b500 word 0 is 0x0, so bit 28 is clear: the heap typed-meshlet branch is unused, and the
+    typed-read item above is not the cause here.
+- **Not explained yet.** A null pool reads zeros, which would collapse a ped to a point rather
+  than spike it. So the shards also read something reachable that varies: likely data the GPU
+  writes into the same page heap (skinning output, secondary motion), whose UAV writes are lost
+  when their views are null too.
+
+Run 119 measures section 2's question directly: `AMERICAS_LAZY_PAGES_MIB=297` (diagnosis,
+title_memory.cpp) sends the 297 MiB page heap to the streamed pool, whose mirror shows every page
+at its own address. If the shards go and the frame replays the same, the null page-heap views are
+the cause; the CPU-coherence cost (the GPU's writes stay in the copies) is measured in the same
+run.
+
+Run 118 lost the device 3 minutes in (frame about 2583): a page fault at 0x3f800000 (1.0f as an
+address) in an ExecuteIndirect of CS_IrradianceCache_ShadowTrace_WithFar (686180d54d11ff03).
+Before it: "a heap of lazy-pool tiles in video memory not made" and 16 ExecuteIndirects with no
+argument buffer. Not yet looked at.
 
 ## Not yet looked at
 

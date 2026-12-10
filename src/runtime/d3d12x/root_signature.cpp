@@ -16,6 +16,8 @@
 #include "runtime/d3d12x/object.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
+#include "shader/container.h"
+#include "shader/lift.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -537,7 +539,7 @@ bool merge_lifted(const RootSignatureDesc* title, const std::vector<RootSignatur
         for (const RootRange& r : a.ranges) {
           if (r.space >= kUnusedSpace) continue;
           bool have = false;
-          for (const RootRange& m : q.ranges) {
+          for (RootRange& m : q.ranges) {
             if (m.type != r.type || m.base_register != r.base_register || m.space != r.space) continue;
             if (m.table_offset != r.table_offset || m.count != r.count) {
               say_once("slot " + std::to_string(k) + ": register " + std::to_string(r.base_register) + " space " + std::to_string(r.space) +
@@ -545,6 +547,7 @@ bool merge_lifted(const RootSignatureDesc* title, const std::vector<RootSignatur
               return false;
             }
             have = true;
+            m.structure = m.structure || r.structure;
           }
           if (!have) q.ranges.push_back(r);
         }
@@ -616,8 +619,14 @@ const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const
   }
   static std::mutex lock;
   static std::map<std::vector<uint8_t>, std::unique_ptr<LiftedRoot>> made;  // never freed: pipelines keep pointers
+  // Keyed by the blob and the structure marks (which the blob does not hold): one host root
+  // signature per blob would bind a structure's slots as another program's buffers.
+  std::vector<uint8_t> key = blob;
+  for (const RootParameter& p : d.parameters) {
+    for (const RootRange& r : p.ranges) key.push_back(r.structure ? 1 : 0);
+  }
   std::lock_guard g(lock);
-  std::unique_ptr<LiftedRoot>& e = made[blob];
+  std::unique_ptr<LiftedRoot>& e = made[key];
   const uint32_t generation = present::gpu_generation();
   if (e && e->generation == generation) return e->root ? e.get() : nullptr;
   if (!e) e = std::make_unique<LiftedRoot>();
@@ -633,6 +642,67 @@ const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const
     return nullptr;
   }
   return e.get();
+}
+
+bool mark_structures(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, const std::string& marker) {
+  std::string error;
+  const auto c = shader::parse_container(dxil, error);
+  const shader::Part* psv0 = c ? c->find("PSV0") : nullptr;
+  shader::LiftInfo info;
+  if (!psv0 || !shader::read_psv0(psv0->data, info, error)) {
+    say_once("program " + marker + ": its PSV0 could not be read (" + error + "): its structures, if any, are not marked");
+    return false;
+  }
+  constexpr uint32_t kStructureKind = 16;  // dxil::ResourceKind RTAccelerationStructure
+  for (const shader::LiftResource& res : info.resources) {
+    if (res.kind != kStructureKind) continue;
+    for (uint32_t reg = res.lo; reg <= res.hi && reg != UINT32_MAX; ++reg) {
+      bool found = false;
+      for (RootParameter& p : desc.parameters) {
+        if (p.type == D3D12_ROOT_PARAMETER_TYPE_SRV && p.shader_register == reg && p.space == res.space) {
+          say_once("program " + marker + ": structure t" + std::to_string(reg) + " space " + std::to_string(res.space) +
+                   " is a root view: bound as the title's address, not a structure");
+          found = true;
+          continue;
+        }
+        if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+        // Ranges with explicit offsets (an appended range's is where the one before it ended),
+        // so a range can be split around the structure's register.
+        uint32_t at = 0;
+        for (RootRange& r : p.ranges) {
+          if (r.table_offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND) r.table_offset = at;
+          at = r.count == UINT32_MAX ? at : r.table_offset + r.count;
+        }
+        for (size_t k = 0; k < p.ranges.size(); ++k) {
+          RootRange r = p.ranges[k];
+          if (r.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || r.space != res.space || reg < r.base_register ||
+              (r.count != UINT32_MAX && reg - r.base_register >= r.count)) {
+            continue;
+          }
+          found = true;
+          if (r.structure) break;
+          if (r.count == 1) {
+            p.ranges[k].structure = true;
+            break;
+          }
+          if (r.count == UINT32_MAX) {
+            say_once("program " + marker + ": structure t" + std::to_string(reg) + " in an unbounded range: not marked");
+            break;
+          }
+          const uint32_t j = reg - r.base_register;
+          std::vector<RootRange> parts;
+          if (j) parts.push_back({r.type, j, r.base_register, r.space, r.flags, r.table_offset});
+          parts.push_back({r.type, 1, reg, r.space, r.flags, r.table_offset + j, true});
+          if (j + 1 < r.count) parts.push_back({r.type, r.count - j - 1, reg + 1, r.space, r.flags, r.table_offset + j + 1});
+          p.ranges.erase(p.ranges.begin() + static_cast<std::ptrdiff_t>(k));
+          p.ranges.insert(p.ranges.begin() + static_cast<std::ptrdiff_t>(k), parts.begin(), parts.end());
+          break;
+        }
+      }
+      if (!found) say_once("program " + marker + ": structure t" + std::to_string(reg) + " space " + std::to_string(res.space) + " is in no range of its root signature");
+    }
+  }
+  return true;
 }
 
 ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t>* blob_out) {

@@ -3028,7 +3028,7 @@ bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRE
   list->Dispatch(groups, 1, 1);
   list->ResourceBarrier(1, &uav);  // before the work after it
   notify_title_write(to, bytes, true);  // textures over it: checked again once it has run
-  native_title_written(list, to, bytes);  // shadows read after it: refreshed again first
+  native_shadows_stale(list);  // shadows read after it: copied again first
   ++g_gpu_copies;
   return true;
 }
@@ -4735,6 +4735,7 @@ void forward_command(CommandList* l, Command& c) {
       // The console's pipeline syncs (flushes, idles, cache writebacks and invalidations, by
       // their flags): on the host, all earlier work's memory writes seen by what follows.
       if (!c.a[0]) return;
+      native_shadows_stale(list);  // the shadows read after it: copied again, with those writes
       D3D12_RESOURCE_BARRIER b{};
       b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
       list->ResourceBarrier(1, &b);
@@ -4746,7 +4747,9 @@ void forward_command(CommandList* l, Command& c) {
       // by their count: one barrier on every shader write. Host textures move to the states
       // their uses need on their own (transitions at each use), so only the order is taken,
       // as jaxe does (`barrier_groups`). With a barrier after each dispatch they add nothing.
-      if (!c.a[0] || barrier_after_each_dispatch()) return;
+      if (!c.a[0]) return;
+      native_shadows_stale(list);  // the shadows read after it: copied again, with the writes before it
+      if (barrier_after_each_dispatch()) return;
       D3D12_RESOURCE_BARRIER b{};
       b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
       list->ResourceBarrier(1, &b);

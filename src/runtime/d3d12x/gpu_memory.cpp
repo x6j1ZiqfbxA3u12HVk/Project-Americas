@@ -1728,20 +1728,22 @@ void forget_memory() {
 }
 
 // The title memory's listener: views of physical pages mapped or unmapped.
-void on_view(uint64_t address, uint64_t pages, int64_t pool_page) {
+void on_view(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view) {
   // Ray-tracing structures named in pages unmapped or mapped again end (queued: the listener runs
   // under the title memory's lock).
   rt_title_memory_gone(address, pages * kPage);
   GpuMemory& m = memory();
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits)) return;
   std::vector<uint32_t> entries(pages, 0u);
-  if (pool_page >= 0) {
-    // The committed pool's views only: the title maps views of its whole 6.1 GiB allocation (the
-    // lazy pool) at its start, and windows over all of it (96 chunks) filled the GPU's shared
-    // memory budget and paged the run to a crawl. Lazy pages get windows where the title maps
-    // them for the GPU itself (map_gpu_pages).
+  if (pool_page >= 0 || (gpu_view && pool_page <= -2)) {
+    // The committed pool's views, and the lazy pool's the GPU sees where the CPU does (the title's
+    // GPU page heap: gpu_view). Not every lazy view: the title maps views of its whole 6.1 GiB
+    // allocation (the lazy pool) at its start, and windows over all of it (96 chunks) filled the
+    // GPU's shared memory budget and paged the run to a crawl. Those lazy pages get windows where
+    // the title maps them for the GPU itself (map_gpu_pages). A lazy page's code counts down.
     std::lock_guard g(m.lock);
-    for (uint64_t k = 0; k < pages; ++k) entries[k] = m.pool_entry(pool_page + static_cast<int64_t>(k));
+    const int64_t step = pool_page >= 0 ? 1 : -1;
+    for (uint64_t k = 0; k < pages; ++k) entries[k] = m.pool_entry(pool_page + step * static_cast<int64_t>(k));
   }
   std::lock_guard p(m.pending_lock);
   const uint64_t first = address / kPage;
