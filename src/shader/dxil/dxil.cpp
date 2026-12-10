@@ -877,6 +877,8 @@ bool Module::finish(std::string& error) {
   // AM_DXIL_NO_OPT=1: the module as made (to compare what the optimizer does).
   if (!GetEnvironmentVariableA("AM_DXIL_NO_OPT", nullptr, 0)) optimize();
   if (!size_heap_handles(error)) return false;
+  // The walks of the console's ray-tracing structures (the PC form; the console form keeps them).
+  if (ray_queries_ && !ray_queries(error)) return false;
   if (dxc_layout_) {
     mesh_outputs();
     index_arrays();

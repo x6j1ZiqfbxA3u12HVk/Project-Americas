@@ -108,6 +108,8 @@ struct SigElement {
   int8_t col = 0;
 };
 
+class WalkRun;  // walk_run.h
+
 class Module {
  public:
   Module();
@@ -372,6 +374,7 @@ class Module {
   // given, so the decompile's round trip needs it (docs/notes/decompile.md); the translator's
   // output is unchanged.
   void set_dxc_layout() { dxc_layout_ = true; }
+  void set_ray_queries() { ray_queries_ = true; }  // the PC form: walks to RayQuery (ray_query.cpp)
   // Every forward conditional branch as HLSL's `[branch] if` (DXC's `!dx.controlflow.hints`
   // {1}): the console compiler keeps it a branch, where it would make small arms selects. A
   // branch in console code is one the source kept, so the decompile marks them all (lab:
@@ -381,7 +384,9 @@ class Module {
   Md branch_hint() const { return branch_hint_; }
 
  private:
+  friend class WalkRun;
   bool dxc_layout_ = false;
+  bool ray_queries_ = false;
   bool branch_hints_ = false;
   Md branch_hint_ = kNone;
   // dxc_layout_: flags kept in a VGPR as 0 / -1 (the back end's form of an i1 phi): i32 phis of 0,
@@ -396,6 +401,7 @@ class Module {
   void sink_to_uses();   // dxc_layout_: values just before their first use
   void mesh_outputs();   // dxc_layout_: a mesh program's output stores in the ifs that compute them
   void remove_dead();    // what nothing with an effect reads, forwarded to undef
+  bool ray_queries(std::string& error);  // ray_query.cpp: the walks of the console's structures to RayQuery (the PC form)
   bool size_heap_handles(std::string& error);  // kSizeFromUses
   std::string producer_ = "Project Americas DXIL writer";
   std::string triple_ = "dxil-ms-dx";
