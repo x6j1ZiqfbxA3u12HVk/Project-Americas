@@ -15,6 +15,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "shader/dxil/walk_run.h"
@@ -515,45 +516,128 @@ WalkFit fit_walk(const Module& m, const std::set<Block>& walk, Block entry, Bloc
     }
   }
   // What each output holds: its values in a committing scene and in that scene varied one
-  // getter at a time (t, barycentrics, facing, the instance's and triangle's fields), and in a
-  // miss.
-  if (report) {
-    const auto commits = [&](const Scene& s) { return commits_scene(s); };
+  // getter at a time (t, barycentrics, facing, the instance's and triangle's fields), in a miss,
+  // and in a miss whose inputs all differ (what the miss value comes from).
+  {
     const Scene* pick = nullptr;
     for (const Scene& s : battery) {
       Scene b = s;
       b.back = !s.back;
-      if (commits(s) && commits(b) && !s.back) {
-        pick = &s;
-        break;
-      }
+      if (!pick && commits_scene(s) && commits_scene(b) && !s.back) pick = &s;
     }
     for (const Scene& s : battery) {
-      if (!pick && commits(s)) pick = &s;
+      if (!pick && commits_scene(s)) pick = &s;
     }
-    if (pick) {
-      Scene single = *pick;
-      single.two = false;
-      std::vector<Scene> probes(6, single);
-      probes[1].t = 3.0f;
-      probes[2].i = 0.375f;
-      probes[2].j = 0.0625f;
-      probes[3].back = !pick->back;
-      probes[4].other = true;
-      probes[5].hit = false;
-      std::vector<WalkTrace> traces;
-      for (const Scene& s : probes) traces.push_back(runner.run(lay_out(base, s)));
-      std::fprintf(stderr, "RT getters probe: inst flags %x %s %s%s\n", pick->inst_flags, pick->opaque ? "opaque" : "non-opaque", pick->back ? "back" : "front",
-                   commits(probes[3]) ? "" : " (the other facing is culled)");
-      for (const Value v : outputs) {
-        std::fprintf(stderr, "  RT out %%%u:", v);
-        for (const WalkTrace& t : traces) {
-          const auto it = t.values.find(v);
-          if (it == t.values.end()) std::fprintf(stderr, " -");
-          else std::fprintf(stderr, " %llx", static_cast<unsigned long long>(it->second));
-        }
-        std::fprintf(stderr, "\n");
+    if (!pick) return fail("a walk that commits in no probe");
+    Scene single = *pick;
+    single.two = false;
+    std::vector<Scene> probes(6, single);
+    probes[1].t = 3.0f;
+    probes[2].i = 0.375f;
+    probes[2].j = 0.0625f;
+    probes[3].back = !pick->back;
+    probes[4].other = true;
+    probes[5].hit = false;
+    const bool facing = commits_scene(probes[3]);
+    std::vector<WalkTrace> traces;
+    for (const Scene& s : probes) {
+      traces.push_back(runner.run(lay_out(base, s)));
+      if (!traces.back().ok) return fail("a getters probe stopped");
+    }
+    // The miss again with every input changed, and the hit over two triangles (what changes
+    // there and with no getter is the walk's own count).
+    WalkWorld moved = base;
+    for (auto& [v, x] : moved.inputs) x ^= 0x00A5A500;
+    moved.outside = 0x5A5A5A5A;
+    const WalkTrace miss2 = runner.run(lay_out(moved, probes[5]));
+    Scene two = single;
+    two.two = true;
+    const WalkTrace twice = runner.run(lay_out(base, two));
+    // The edges: the same in every hit, and in every miss.
+    for (size_t k = 0; k < traces.size(); ++k) {
+      if (k == 3 && !facing) continue;
+      Block& from = k == 5 ? fit.miss_from : fit.hit_from;
+      Block& to = k == 5 ? fit.miss_to : fit.hit_to;
+      if (from == kNone) {
+        from = traces[k].from;
+        to = traces[k].to;
+      } else if (from != traces[k].from || to != traces[k].to) {
+        return fail("a walk that leaves by different edges for the same outcome");
       }
+    }
+    const auto at = [&](const WalkTrace& t, Value v) -> std::optional<uint64_t> {
+      const auto it = t.values.find(v);
+      if (it == t.values.end()) return std::nullopt;
+      return it->second;
+    };
+    for (const Value v : outputs) {
+      WalkFit::Meaning mn;
+      std::array<std::optional<uint64_t>, 6> h;
+      for (size_t k = 0; k < 6; ++k) h[k] = at(traces[k], v);
+      // Without a commit.
+      const auto m2 = at(miss2, v);
+      if (!h[5]) {
+        mn.miss = WalkFit::Src::Unknown;
+      } else if (miss2.ok && m2 && *m2 == *h[5]) {
+        mn.miss = WalkFit::Src::Const;
+        mn.miss_c = *h[5];
+      } else {
+        mn.miss = WalkFit::Src::Entry;
+        for (const auto& [x, val] : base.inputs) {
+          if (val == *h[5] && miss2.ok && m2 && moved.inputs.at(x) == *m2) {
+            mn.miss = WalkFit::Src::Input;
+            mn.miss_v = x;
+          }
+        }
+      }
+      // After a commit.
+      bool all = true;
+      for (size_t k = 0; k < 5; ++k) all = all && h[k];
+      if (!all) {
+        mn.hit = WalkFit::Src::Unknown;
+      } else {
+        const auto is = [&](uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) {
+          return *h[0] == a && *h[1] == b && *h[2] == c && (!facing || *h[3] == d) && *h[4] == e;
+        };
+        const uint64_t f2 = fbits(2.0f), f3 = fbits(3.0f);
+        const auto fi = [&](float x) { return static_cast<uint64_t>(fbits(x)); };
+        const bool front = !single.back;
+        const auto tw = at(twice, v);
+        if (is(f2, f3, f2, f2, f2)) mn.hit = WalkFit::Src::RayT;
+        else if (is(fi(0.25f), fi(0.25f), fi(0.375f), fi(0.25f), fi(0.25f))) mn.hit = WalkFit::Src::BaryX;
+        else if (is(fi(0.125f), fi(0.125f), fi(0.0625f), fi(0.125f), fi(0.125f))) mn.hit = WalkFit::Src::BaryY;
+        else if (is(5, 5, 5, 5, 8)) mn.hit = WalkFit::Src::InstanceIndex;
+        else if (is(7, 7, 7, 7, 9)) mn.hit = WalkFit::Src::InstanceID;
+        else if (is(3, 3, 3, 3, 6)) mn.hit = WalkFit::Src::Contribution;
+        else if (is(2, 2, 2, 2, 4)) mn.hit = WalkFit::Src::GeometryIndex;
+        else if (is(11, 11, 11, 11, 13)) mn.hit = WalkFit::Src::PrimitiveIndex;
+        else if (facing && is(front ? 1 : 0, front ? 1 : 0, front ? 1 : 0, front ? 0 : 1, front ? 1 : 0)) mn.hit = WalkFit::Src::FrontFace;
+        else if (facing && is(front ? 0xFE : 0xFF, front ? 0xFE : 0xFF, front ? 0xFE : 0xFF, front ? 0xFF : 0xFE, front ? 0xFE : 0xFF)) mn.hit = WalkFit::Src::HitKind;
+        else if (is(*h[0], *h[0], *h[0], *h[0], *h[0]) && *h[0] != 0 && h[5] && *h[5] == 0) {
+          mn.hit = WalkFit::Src::Pointer;  // a node's pointer after a commit, 0 without
+          mn.hit_c = *h[0];
+        } else if (is(*h[0], *h[0], *h[0], *h[0], *h[0]) && tw && *tw != *h[0]) {
+          mn.hit = WalkFit::Src::Count;  // the same in every probe but not over two triangles
+          mn.hit_c = *h[0];
+        } else if (is(*h[0], *h[0], *h[0], *h[0], *h[0]) && h[5] && *h[0] == *h[5]) {
+          mn.hit = WalkFit::Src::Same;
+        }
+      }
+      if (mn.hit == WalkFit::Src::Count && mn.miss == WalkFit::Src::Const) mn.miss = WalkFit::Src::Count;
+      if (mn.hit == WalkFit::Src::Pointer && mn.miss == WalkFit::Src::Const) mn.miss_c = 0;
+      fit.meanings[v] = mn;
+      if (report) {
+        std::fprintf(stderr, "  RT out %%%u:", v);
+        for (const auto& x : h) {
+          if (x) std::fprintf(stderr, " %llx", static_cast<unsigned long long>(*x));
+          else std::fprintf(stderr, " -");
+        }
+        std::fprintf(stderr, " | hit %s, miss %s\n", src_name(mn.hit), src_name(mn.miss));
+      }
+    }
+    if (report) {
+      std::fprintf(stderr, "RT edges: hit %u->%u, miss %u->%u%s\n", fit.hit_from, fit.hit_to, fit.miss_from, fit.miss_to,
+                   facing ? "" : " (the other facing is culled)");
     }
   }
   if (report) {
@@ -569,6 +653,12 @@ WalkFit fit_walk(const Module& m, const std::set<Block>& walk, Block entry, Bloc
   }
   fit.ok = true;
   return fit;
+}
+
+const char* src_name(WalkFit::Src s) {
+  static const char* const names[] = {"unknown", "same", "const", "input", "entry", "count", "RayT", "BaryX", "BaryY", "InstanceIndex",
+                                      "InstanceID", "Contribution", "GeometryIndex", "PrimitiveIndex", "FrontFace", "HitKind", "pointer"};
+  return names[static_cast<size_t>(s)];
 }
 
 }  // namespace am::shader::dxil

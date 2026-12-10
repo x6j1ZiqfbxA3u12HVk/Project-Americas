@@ -386,7 +386,15 @@ struct Lifter {
       kind = r->kind;
     }
     if (kind == static_cast<uint32_t>(dxil::ResourceKind::RTAccelerationStructure) && k < 8) {
-      out = mark(rt_call("am.rt.desc", m.i32(), {m.u32(index), m.u32(k)}), true);
+      // The PC form also carries the structure's handle: the RayQuery that replaces the walk
+      // traces it (dxil/ray_query.cpp).
+      std::vector<Value> args{m.u32(index), m.u32(k)};
+      if (form == LiftForm::Pc) {
+        const Value h = use(index, dxil::ResourceKind::RTAccelerationStructure);
+        if (h == kNone) return false;
+        args.push_back(h);
+      }
+      out = mark(rt_call("am.rt.desc", m.i32(), args), true);
       return true;
     }
     if (is_buffer(kind) && k == 2) {

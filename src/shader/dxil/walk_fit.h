@@ -37,7 +37,30 @@ struct WalkFit {
   bool body = false;
   bool accepts_front = false, accepts_back = false;
   bool body_state = false;
+  // The edge the walk leaves by after a commit and without one.
+  Block hit_from = kNone, hit_to = kNone, miss_from = kNone, miss_to = kNone;
+  // What an output holds after a commit (`hit`) and without one (`miss`), found by running the
+  // walk on probes that change one getter at a time.
+  enum class Src : uint8_t {
+    Unknown,
+    Same,      // (hit) as without a commit
+    Const,     // the constant `c`
+    Input,     // (miss) the value `v` from before the walk
+    Entry,     // (miss) its value on entry, carried from before the walk
+    Count,     // the iteration count (`c` in one probe), read only by the iteration limit's compares
+    RayT, BaryX, BaryY, InstanceIndex, InstanceID, Contribution, GeometryIndex, PrimitiveIndex,
+    FrontFace,  // 1 front, 0 back
+    HitKind,    // 0xFE front, 0xFF back
+    Pointer,    // the committed node's pointer (`c`), read only as hit or not
+  };
+  struct Meaning {
+    Src hit = Src::Unknown, miss = Src::Unknown;
+    uint64_t hit_c = 0, miss_c = 0;
+    Value miss_v = kNone;
+  };
+  std::map<Value, Meaning> meanings;
 };
+const char* src_name(WalkFit::Src s);
 
 class WalkRun;
 

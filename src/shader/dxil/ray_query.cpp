@@ -203,6 +203,19 @@ bool Module::ray_queries(std::string& error) {
       while (*p == ',') ++p;
     }
   }
+  // Each walk's replacement, made once every walk is understood (the probes run the code as it
+  // is).
+  struct Plan {
+    std::set<Block> walk;
+    Block entry = kNone, pred = kNone;
+    std::array<Value, 7> ray{};
+    WalkFit fit;
+    std::set<Value> outputs;
+    std::map<Value, Value> entry_values;  // an output's value on entry (Src::Entry), kNone if none
+    Value handle = kNone;                 // the structure the walk's node tests read
+  };
+  std::vector<Plan> plans;
+  std::string first_error;
   uint32_t walks = 0;
   for (const std::vector<Block>& part : parts) {
     const std::set<Block> walk(part.begin(), part.end());
@@ -465,6 +478,19 @@ bool Module::ray_queries(std::string& error) {
         error = fit.error;
         return false;
       }
+      if (first_error.empty()) first_error = fit.error;
+    } else {
+      Plan plan;
+      plan.walk = walk;
+      plan.entry = entry;
+      plan.pred = pred;
+      plan.ray = ray;
+      plan.fit = fit;
+      plan.outputs = outputs;
+      for (const auto& [o, mn] : fit.meanings) {
+        if (mn.miss == WalkFit::Src::Entry) plan.entry_values[o] = on_entry(o);
+      }
+      plans.push_back(std::move(plan));
     }
     if (report) {
       std::fprintf(stderr, "RT walk %u: %zu blocks, %u tests, %zu entries, %zu exits, %zu outputs\n", walks, part.size(), tests, entries.size(), exits.size(),
@@ -525,8 +551,408 @@ bool Module::ray_queries(std::string& error) {
       }
     }
   }
-  error = "ray queries: " + std::to_string(walks) + " walks found, their replacement by RayQuery not made yet";
-  return false;
+  if (!first_error.empty()) {
+    error = first_error;
+    return false;
+  }
+
+  // ---- The replacement: each walk becomes a RayQuery ----
+  //
+  // Before the walk: AllocateRayQuery and TraceRayInline with the walk's ray and what the fit
+  // found; then Proceed until it is done; after it, the values the code after the walk reads,
+  // from the query's committed getters (a hit) or what the walk leaves without one (a miss).
+  std::set<Block> in_walks;
+  for (const Plan& p : plans) in_walks.insert(p.walk.begin(), p.walk.end());
+  const auto live = [&](const Inst& in) {
+    return in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result);
+  };
+  // Each value's readers in reachable blocks.
+  std::map<Value, std::vector<uint32_t>> readers;
+  std::vector<Block> where(insts_.size(), kNone);
+  for (Block b : order_) {
+    for (const auto* list : {&blocks_[b].phis, &blocks_[b].insts}) {
+      for (uint32_t ii : *list) {
+        where[ii] = b;
+        const Inst& in = insts_[ii];
+        if (!live(in)) continue;
+        const size_t first = in.op == Op::Call ? 1 : 0;
+        const size_t end = in.op == Op::Br ? 0
+                           : in.op == Op::CondBr || in.op == Op::Switch || in.op == Op::Extract ? 1
+                           : in.op == Op::Insert                                             ? 2
+                                                                                             : in.ops.size();
+        for (size_t k = first; k < end; k += in.op == Op::Phi ? 2 : 1) {
+          const Value v = resolve(in.ops[k]);
+          if (values_[v].kind == ValueKind::Inst) readers[v].push_back(ii);
+        }
+      }
+    }
+  }
+  const auto in_walk_def = [&](Value v) {
+    v = resolve(v);
+    return values_[v].kind == ValueKind::Inst && values_[v].bits < where.size() && in_walks.count(where[values_[v].bits]) != 0;
+  };
+  // Read only inside walks (through phis after them): dies with the walks.
+  const auto dead_after = [&](Value o) {
+    std::set<Value> seen;
+    std::vector<Value> work{o};
+    while (!work.empty()) {
+      const Value v = work.back();
+      work.pop_back();
+      if (!seen.insert(v).second) continue;
+      for (uint32_t ii : readers[v]) {
+        if (in_walks.count(where[ii])) continue;
+        if (insts_[ii].op != Op::Phi) return false;
+        work.push_back(insts_[ii].result);
+      }
+    }
+    return true;
+  };
+  // A node pointer read only as "hit or not" (== 0, != 0, and with the kind bits then == 0).
+  uint32_t status_reader = UINT32_MAX;  // (the reader that is not, for the error)
+  const auto status_only = [&](Value o) {
+    const auto zero = [&](Value v) {
+      uint64_t c = 1;
+      return constant_int(resolve(v), c) && c == 0;
+    };
+    const auto is_test = [&](const Inst& in) {
+      const Pred p = static_cast<Pred>(in.code);
+      return in.op == Op::Cmp && (p == Pred::IEq || p == Pred::INe) && (zero(in.ops[0]) || zero(in.ops[1]));
+    };
+    std::set<Value> seen;
+    std::vector<Value> work{o};
+    while (!work.empty()) {
+      const Value v = work.back();
+      work.pop_back();
+      if (!seen.insert(v).second) continue;
+      for (uint32_t ii : readers[v]) {
+        const Inst& in = insts_[ii];
+        if (in_walks.count(where[ii]) || is_test(in)) continue;
+        if (in.op == Op::Phi) {
+          work.push_back(in.result);
+          continue;
+        }
+        uint64_t c = 0;
+        // The procedural bit (kind 6/7): 0 for every triangle's pointer, as for the stand-in, so any
+        // compare of it with a constant agrees.
+        const auto is_compare = [&](const Inst& r) { return r.op == Op::Cmp && (is_constant(resolve(r.ops[0])) || is_constant(resolve(r.ops[1]))); };
+        if (in.op == Op::Bin && static_cast<Bin>(in.code) == Bin::And &&
+            (constant_int(resolve(in.ops[1]), c) || constant_int(resolve(in.ops[0]), c)) && c == 4) {
+          for (uint32_t jj : readers[in.result]) {
+            if (!in_walks.count(where[jj]) && !is_compare(insts_[jj])) {
+              status_reader = jj;
+              return false;
+            }
+          }
+          continue;
+        }
+        status_reader = ii;
+        return false;
+      }
+    }
+    return true;
+  };
+  // `v` as type `t`: itself, its bits as the other number type, or an i1 widened.
+  const auto as_type = [&](Value v, Type t) -> Value {
+    if (v == kNone || type_of(v) == t) return v;
+    const TypeKind a = types_[type_of(v)].kind, b = types_[t].kind;
+    if ((a == TypeKind::Int || a == TypeKind::Float) && (b == TypeKind::Int || b == TypeKind::Float) && types_[type_of(v)].n == types_[t].n) {
+      return bitcast(v, t);
+    }
+    if (type_of(v) == i1_ && b == TypeKind::Int) return cast(Cast::ZExt, v, t);
+    if (type_of(v) == i32_ && t == f32_) return bitcast(v, t);
+    if (type_of(v) == f32_ && t == i32_) return bitcast(v, t);
+    return kNone;
+  };
+  const auto number = [&](Type t, uint64_t bits) -> Value {
+    if (types_[t].kind == TypeKind::Float) return const_float(t, bits);
+    if (types_[t].kind == TypeKind::Int) return const_int(t, types_[t].n >= 64 ? bits : bits & ((uint64_t{1} << types_[t].n) - 1));
+    return kNone;
+  };
+  using Src = WalkFit::Src;
+  for (Plan& p : plans) {
+    const WalkFit& f = p.fit;
+    const auto failed = [&](const std::string& why) {
+      error = "ray queries: " + why;
+      return false;
+    };
+    if (f.body) return failed("a walk with an any-hit body (its Proceed loop is not made yet)");
+    // The structure: the descriptor the walk's values from before it come from (its root pointer
+    // and base; the node tests' own descriptor words carry no base, the pointers do), back
+    // through what is made outside every walk to the am.rt.desc calls.
+    std::set<Value> handles;
+    {
+      std::set<Value> seen;
+      std::vector<Value> work;
+      for (Block b : p.walk) {
+        for (const auto* list : {&blocks_[b].phis, &blocks_[b].insts}) {
+          for (uint32_t ii : *list) {
+            const Inst& in = insts_[ii];
+            if (!live(in)) continue;
+            const size_t first = in.op == Op::Call ? 1 : 0;
+            const size_t end = in.op == Op::Br ? 0
+                               : in.op == Op::CondBr || in.op == Op::Switch || in.op == Op::Extract ? 1
+                               : in.op == Op::Insert                                             ? 2
+                                                                                                 : in.ops.size();
+            for (size_t k = first; k < end; k += in.op == Op::Phi ? 2 : 1) work.push_back(in.ops[k]);
+          }
+        }
+      }
+      while (!work.empty()) {
+        const Value v = resolve(work.back());
+        work.pop_back();
+        if (!seen.insert(v).second) continue;
+        const int64_t d = def(v);
+        if (d < 0 || static_cast<size_t>(d) >= where.size() || in_walks.count(where[static_cast<size_t>(d)])) continue;
+        const Inst& x = insts_[static_cast<size_t>(d)];
+        const std::string* xn = callee(x);
+        if (xn && *xn == "am.rt.desc") {
+          if (x.ops.size() != 4) return failed("a structure descriptor without its handle");
+          handles.insert(resolve(x.ops[3]));
+        } else if (xn && *xn == "am.rt.load") {
+          work.insert(work.end(), x.ops.begin() + 1, x.ops.end());
+        } else if (x.op == Op::Bin || x.op == Op::Cast || x.op == Op::Select || x.op == Op::Cmp) {
+          work.insert(work.end(), x.ops.begin(), x.ops.end());
+        } else if (x.op == Op::Phi) {
+          for (size_t k = 0; k < x.ops.size(); k += 2) work.push_back(x.ops[k]);
+        }
+      }
+    }
+    if (handles.size() != 1) return failed("a walk over " + std::to_string(handles.size()) + " structures");
+    // What TraceRayInline takes must be made before every walk.
+    for (const Value v : {p.ray[0], p.ray[1], p.ray[2], p.ray[3], p.ray[4], p.ray[5], p.ray[6], f.dyn_flags, f.dyn_mask, f.dyn_tmin}) {
+      if (v != kNone && in_walk_def(v)) return failed("a ray made by another walk");
+    }
+    if (blocks_[p.pred].insts.empty() || (insts_[blocks_[p.pred].insts.back()].op != Op::Br && insts_[blocks_[p.pred].insts.back()].op != Op::CondBr)) {
+      return failed("a walk entered by a switch");
+    }
+
+    const Block r = block(), loop = block(), x = block();
+    retarget(p.pred, p.entry, r);
+    at(r);
+    const Value q = dx_call(178, "allocateRayQuery", kNone, i32_, {i32_}, Attr::None, {u32(f.flags)});
+    Value flags = u32(f.flags);
+    if (f.dyn_flags != kNone) flags = or_(and_(as_type(f.dyn_flags, i32_), u32(f.dyn_pass)), flags);
+    const Value mask = f.dyn_mask != kNone ? and_(as_type(f.dyn_mask, i32_), u32(0xFF)) : u32(f.mask);
+    const Value tmin = f.dyn_tmin != kNone ? as_type(f.dyn_tmin, f32_) : const_float(f32_, f.tmin);
+    std::array<Value, 7> ray;
+    for (size_t k = 0; k < 7; ++k) {
+      ray[k] = as_type(p.ray[k], f32_);
+      if (ray[k] == kNone) return failed("a ray value that is not a float");
+    }
+    if (tmin == kNone || mask == kNone) return failed("a t min or mask of another type");
+    dx_call(179, "rayQuery_TraceRayInline", kNone, void_, {i32_, handle_, i32_, i32_, f32_, f32_, f32_, f32_, f32_, f32_, f32_, f32_}, Attr::None,
+            {q, *handles.begin(), flags, mask, ray[1], ray[2], ray[3], tmin, ray[4], ray[5], ray[6], ray[0]});
+    br(loop);
+    at(loop);
+    const Value more = dx_call(180, "rayQuery_Proceed", i1_, i1_, {i32_}, Attr::None, {q});
+    cond_br(more, loop, x);
+    at(x);
+    const Value status = dx_call(184, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});
+    const Value hit = cmp(Pred::INe, status, u32(0));
+    std::map<uint32_t, Value> getters;
+    const auto getter = [&](Src s) -> Value {
+      static const std::map<Src, std::pair<uint32_t, int>> ops = {
+          {Src::RayT, {200, -1}}, {Src::BaryX, {194, 0}}, {Src::BaryY, {194, 1}}, {Src::InstanceIndex, {207, -2}}, {Src::InstanceID, {208, -2}},
+          {Src::GeometryIndex, {209, -2}}, {Src::PrimitiveIndex, {210, -2}}, {Src::Contribution, {215, -2}}, {Src::FrontFace, {192, -3}},
+      };
+      const auto [op, form] = ops.at(s);
+      const uint32_t key = op * 4 + (form >= 0 ? static_cast<uint32_t>(form) : 3);
+      if (const auto it = getters.find(key); it != getters.end()) return it->second;
+      Value g;
+      if (form >= 0) g = dx_call(op, "rayQuery_StateVector", f32_, f32_, {i32_, i8_}, Attr::ReadOnly, {q, u8(static_cast<uint8_t>(form))});
+      else if (form == -1) g = dx_call(op, "rayQuery_StateScalar", f32_, f32_, {i32_}, Attr::ReadOnly, {q});
+      else if (form == -2) g = dx_call(op, "rayQuery_StateScalar", i32_, i32_, {i32_}, Attr::ReadOnly, {q});
+      else g = dx_call(op, "rayQuery_StateScalar", i1_, i1_, {i32_}, Attr::ReadOnly, {q});
+      return getters[key] = g;
+    };
+    // An output's value after a commit (`committed`) or without one; kNone with `why` set if it
+    // has none.
+    std::string why;
+    const auto value_for = [&](Value o, bool committed) -> Value {
+      o = resolve(o);
+      if (!in_walk_def(o) || !p.walk.count(where[values_[o].bits])) return o;
+      const Type t = type_of(o);
+      const auto it = f.meanings.find(o);
+      Src s = it == f.meanings.end() ? Src::Unknown : committed ? it->second.hit : it->second.miss;
+      if (committed && s == Src::Same) {
+        committed = false;
+        s = it->second.miss;
+      }
+      if (s == Src::Unknown) {
+        if (dead_after(o)) return undef(t);
+        why = "an output (%" + std::to_string(o) + ") of unknown meaning " + (committed ? "after a commit" : "without one");
+        return kNone;
+      }
+      const WalkFit::Meaning& mn = it->second;
+      switch (s) {
+        case Src::Const: return number(t, committed ? mn.hit_c : mn.miss_c);
+        case Src::Count: return number(t, mn.hit_c);
+        case Src::Input: return as_type(mn.miss_v, t);
+        case Src::Entry: {
+          const auto e = p.entry_values.find(o);
+          if (e == p.entry_values.end() || e->second == kNone) {
+            why = "an output (%" + std::to_string(o) + ") whose value on entry has no one source";
+            return kNone;
+          }
+          return as_type(e->second, t);
+        }
+        case Src::Pointer:
+          if (!status_only(o)) {
+            why = "a node pointer (%" + std::to_string(o) + ") read as more than hit or not (by %" +
+                  std::to_string(status_reader < insts_.size() ? insts_[status_reader].result : kNone) + ", op " +
+                  std::to_string(status_reader < insts_.size() ? static_cast<int>(insts_[status_reader].op) : -1) + ")";
+            return kNone;
+          }
+          return number(t, mn.hit_c);
+        case Src::HitKind: return as_type(select(getter(Src::FrontFace), u32(0xFE), u32(0xFF)), t);
+        default: return as_type(getter(s), t);
+      }
+    };
+    const auto both = [&](Value o) -> Value {
+      const Value h = value_for(o, true), m = value_for(o, false);
+      if (h == kNone || m == kNone) return kNone;
+      return h == m ? h : select(hit, h, m);
+    };
+    // The exits' phis: their values from the walk's blocks become values from `x`.
+    std::set<Block> exits;
+    for (Block b : p.walk) {
+      for (Block s : succs(b)) {
+        if (!p.walk.count(s)) exits.insert(s);
+      }
+    }
+    for (Block e : exits) {
+      for (uint32_t ii : blocks_[e].phis) {
+        Inst& phi = insts_[ii];
+        if (!live(phi)) continue;
+        Value hv = kNone, mv = kNone;
+        std::vector<uint32_t> kept;
+        for (size_t k = 0; k + 1 < phi.ops.size(); k += 2) {
+          const Block from = phi.ops[k + 1];
+          if (!p.walk.count(from)) {
+            kept.push_back(phi.ops[k]);
+            kept.push_back(from);
+            continue;
+          }
+          if (from == f.hit_from && e == f.hit_to) hv = phi.ops[k];
+          if (from == f.miss_from && e == f.miss_to) mv = phi.ops[k];
+        }
+        if (e == f.hit_to || e == f.miss_to) {
+          Value nv;
+          if (e == f.hit_to && e == f.miss_to) {
+            const Value h = value_for(hv, true), m = value_for(mv, false);
+            nv = h == kNone || m == kNone ? kNone : h == m ? h : select(hit, h, m);
+          } else {
+            nv = e == f.hit_to ? value_for(hv, true) : value_for(mv, false);
+          }
+          if (nv == kNone) return failed(why);
+          kept.push_back(nv);
+          kept.push_back(x);
+        }
+        insts_[ii].ops = kept;
+      }
+    }
+    // Other readers after the walk.
+    std::map<Value, Value> forward;
+    for (const Value o : p.outputs) {
+      bool read = false;
+      for (uint32_t ii : readers[o]) read = read || (!p.walk.count(where[ii]) && insts_[ii].op != Op::Phi);
+      if (!read) continue;
+      const Value v = both(o);
+      if (v == kNone) return failed(why);
+      forward[o] = v;
+    }
+    if (f.hit_to == f.miss_to) br(f.hit_to);
+    else cond_br(hit, f.hit_to, f.miss_to);
+    forward_.resize(values_.size(), kNone);
+    for (const auto& [o, v] : forward) forward_[o] = v;
+  }
+  // The walks' blocks are left unreachable; what only they read goes with them.
+  if (!compute_order(error)) return false;
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].phis) {
+      Inst& phi = insts_[ii];
+      std::vector<uint32_t> kept;
+      for (size_t k = 0; k + 1 < phi.ops.size(); k += 2) {
+        if (in_walks.count(phi.ops[k + 1])) continue;
+        kept.push_back(phi.ops[k]);
+        kept.push_back(phi.ops[k + 1]);
+      }
+      phi.ops = kept;
+    }
+  }
+  // A structure's root pointer read before its walk (the header's +48), tested only against 0:
+  // a root not above 0 (an empty structure) skips the walk as a miss. The RayQuery misses on an
+  // empty structure itself, so the test sees a root and the query runs.
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      const std::string* n = callee(in);
+      uint64_t imm = 0;
+      if (!live(in) || !n || *n != "am.rt.load" || in.ops.size() != 5 || !constant_int(resolve(in.ops[4]), imm)) continue;
+      // +48: in the immediate, or put into the address (base | 48, base + 48; the base is 256-byte
+      // aligned).
+      if (imm != 48) {
+        int64_t d = def(in.ops[1]);
+        while (d >= 0 && insts_[static_cast<size_t>(d)].op == Op::Cast) d = def(insts_[static_cast<size_t>(d)].ops[0]);
+        uint64_t c = 0;
+        const Inst* a = d >= 0 ? &insts_[static_cast<size_t>(d)] : nullptr;
+        if (imm != 0 || !a || a->op != Op::Bin || (static_cast<Bin>(a->code) != Bin::Or && static_cast<Bin>(a->code) != Bin::Add) ||
+            !constant_int(resolve(a->ops[1]), c) || c != 48) {
+          continue;
+        }
+      }
+      bool tested = true;
+      for (Block c : order_) {
+        for (const auto* list : {&blocks_[c].phis, &blocks_[c].insts}) {
+          for (uint32_t jj : *list) {
+            const Inst& u = insts_[jj];
+            if (!live(u) || jj == ii) continue;
+            bool reads = false;
+            for (size_t k = u.op == Op::Call ? 1 : 0; k < u.ops.size(); ++k) reads = reads || resolve(u.ops[k]) == in.result;
+            if (!reads) continue;
+            uint64_t z = 1;
+            const bool zero = u.op == Op::Cmp && ((constant_int(resolve(u.ops[0]), z) && z == 0) || (constant_int(resolve(u.ops[1]), z) && z == 0));
+            tested = tested && zero;
+          }
+        }
+      }
+      if (!tested) continue;
+      forward_.resize(values_.size(), kNone);
+      forward_[in.result] = u32(1);
+    }
+  }
+  remove_dead();
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].insts) {
+      const std::string* n = callee(insts_[ii]);
+      if (live(insts_[ii]) && n && n->starts_with("am.rt.")) {
+        error = "ray queries: " + *n + " left after the walks (a structure read outside a walk: %" + std::to_string(insts_[ii].result) + ")";
+        if (report) {
+          // (Report: what reads it, three steps on.)
+          std::function<void(Value, int)> show = [&](Value v, int depth) {
+            for (Block c : order_) {
+              for (const auto* list : {&blocks_[c].phis, &blocks_[c].insts}) {
+                for (uint32_t jj : *list) {
+                  const Inst& u = insts_[jj];
+                  if (!live(u) || u.op == Op::Br || u.op == Op::Switch) continue;
+                  const size_t end = u.op == Op::CondBr ? 1 : u.ops.size();
+                  bool reads = false;
+                  for (size_t k = u.op == Op::Call ? 1 : 0; k < end; k += u.op == Op::Phi ? 2 : 1) reads = reads || resolve(u.ops[k]) == v;
+                  if (!reads) continue;
+                  const std::string* un = callee(u);
+                  std::fprintf(stderr, "  RT left: %*s%%%u op %d %s\n", 2 * (6 - depth), "", u.result, static_cast<int>(u.op), un ? un->c_str() : "");
+                  if (depth > 0 && u.result != kNone) show(u.result, depth - 1);
+                }
+              }
+            }
+          };
+          show(insts_[ii].result, 6);
+        }
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 }  // namespace am::shader::dxil
