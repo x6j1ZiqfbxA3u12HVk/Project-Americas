@@ -60,6 +60,12 @@ const void* host_depth_covering(uint64_t address, uint64_t* base);
 // A depth texture's colour twin (R16 or R32, unordered access): shaders' writes to its depth
 // plane go there; list.cpp's plane pass draws it into the depth plane. nullptr without one.
 ID3D12Resource* host_depth_twin(const void* console_resource, bool create = true);
+// list.cpp: the plane pass's shader view of `twin`, taken out of its cache as the twin goes; its
+// heap slot (0: none) is given back with the twin (bindings_forget_host).
+uint32_t plane_pass_forget(ID3D12Resource* twin);
+// list.cpp: the texel copies' views of `texture`, taken out of their cache as it goes; their heap
+// slots are added to `slots`, to be given back with it (bindings_forget_host).
+void texel_views_forget(ID3D12Resource* texture, std::vector<uint32_t>& slots);
 
 // copy.cpp: a submitted list's copies (buffer and texture regions, whole resources), done in
 // title memory in list order; how many were done and skipped so far.
@@ -255,12 +261,6 @@ struct HostSplit {
   mutable std::atomic<uint32_t> rounds{256};  // the rounds its dispatches record (list.cpp: from the rounds they used)
 };
 const HostSplit* host_compute_split(const void* console_pipeline);
-// The console's ray-tracing structure builder (XboxBvhBuilder.dll): whether a compute pipeline is
-// one of its stages (its program spills user data past dword 16), and whether every stage the
-// title has created has its host pipeline (those not made yet are queued at the front; `missing`
-// names them). Its stages run all or none (list.cpp, builder_runs).
-bool builder_pipeline(const void* console_pipeline);
-bool builder_pipelines_made(size_t* count, std::string* missing);
 // Where a console compute pipeline's root parameters arrive, from its program's metadata: per
 // root parameter the user-data dword it starts at (s<user> for compute), its root type (0
 // constants, 1 root descriptor, 3 table, 5 / 6 heap addresses) and descriptor dwords. nullptr

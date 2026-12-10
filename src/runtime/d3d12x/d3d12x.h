@@ -6,6 +6,7 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -120,6 +121,15 @@ HRESULT create_descriptor_heap(const void* desc, const GUID* riid, void** out);
 // A descriptor heap of ours: its type (0 CBV/SRV/UAV, 1 sampler, ...) and the GPU address of its
 // first descriptor (title memory); false for anything else.
 bool descriptor_heap_address(const void* heap, uint32_t* type, uint64_t* address);
+
+// device.cpp: an occlusion query heap's answers (heap types 0 OCCLUSION and 9, the Xbox's
+// OCCLUSION_NO_SYNC: d3d12_xs.h): each query's count of samples that passed depth and stencil,
+// kept by list.cpp's query steps on the value writer's thread, in the GPU's order. Null for
+// other heaps and other objects.
+struct QueryAnswers {
+  std::vector<uint64_t> counts;
+};
+std::shared_ptr<QueryAnswers> query_answers(const void* heap);
 
 // list.cpp
 HRESULT create_allocator(uint32_t type, const GUID* riid, void** out);

@@ -122,3 +122,71 @@ programs are not lifted. The console form is unchanged.
 - Counts each 5 s: builds, rehydrates, copies, refusals by reason, instances with no host
   structure, structures alive and their bytes, views shown host or empty.
 - Cost: GPU time of the builds (AMERICAS_GPU_TIMING), against the frame.
+
+## Built (2026-12-10)
+
+- **The builder's imports.** `hle/bvh_builder.cpp` serves the seven, mangled names checked
+  against the title's import table. The DLL is never loaded, so its 52 programs are never made.
+- **The functions** are in `d3d12x/ray_tracing.cpp`.
+- **Locks.** The runtime's lock is never held while recording into a title list or waiting on
+  the GPU:
+  - record_host_step can bind the list's tables under the native heaps' locks, and those call
+    rt_structure_view under theirs;
+  - the empty structures are built under a lock of their own.
+- **Places.** Leases on 256 bytes in 32 MiB slabs; a structure over 8 MiB gets its own buffer.
+- **Compacted sizes.** A lease owns its 8-byte compacted-size slot until the lease goes, after
+  every list that may write the slot. The slot is zeroed when taken and at each build; 0 means
+  the copy takes the full size.
+- **Views.** Through a Structure record (views.cpp, kind 7). Native heaps make them
+  (make_slot), and the scan before each submission makes again the slots rt_take_remade names.
+- **What went.** The builder gate, its census and `AMERICAS_BVH_BUILDER` (HANDOFF section 2), and
+  the ambient stand-in. The stand-in sat on the translated dispatch path, which the lifted runtime
+  never reaches (no "ambient" line in run 101's log).
+
+## Run 103 (2026-12-10 06:42, the first host builds)
+
+- **Counts by frame 1934.**
+  - Calls: prebuild 7,723, build 2,036, rehydrate 177, copy 490.
+  - Built: 2,400 bottom levels and 1,884 top levels; 1,654 updates, but 17,150 updates built
+    whole.
+  - Refused: 22,295 descriptions not readable.
+  - Instances: 489,160 of 1,070,339 named no host structure.
+  - Views: 13,194 of host structures.
+- **Speed.** 0.5-1.3 frames a second in the world (run 101: about 7).
+- **Device hang** after frame 1934 (0x887a0006), DRED off.
+- **The picture is unchanged.** The 12 trace programs are not lifted yet (`no lifted program`),
+  so nothing traces the structures.
+- **Updates of compacted structures.** The title updates its compacted structures in place.
+  D3D12 gives an update's output the input's memory, so an update needs its source's bytes, not
+  the prebuild's full size (ref\larp-main rt.rs `built` says the same). We asked for the full
+  size: each update was built whole at a new place, and its range taken as the full size ended
+  the neighbours the title packs after a compacted structure. Fixed for run 104: in place at the
+  source's size, the range kept.
+- **Descriptions naming no structure** (destination 0) are skipped, as the reference skips them,
+  and counted. They are no longer refusals.
+- **Refusals** now say what was not readable and where (run 104).
+
+## Run 104 (2026-12-10 06:59, updates in place, refusals with detail)
+
+- **No loss by frame 1800 with DRED on.** Run 103's hang did not come back.
+- **Counts by frame 1616.**
+  - Built: 856 bottom levels and 592 top levels, 432 updates, 1,494 updates built whole.
+  - Refused: 5,881 descriptions not readable, 215 copies of no host structure.
+  - Instances: 52,136 of 228,090 named no host structure.
+  - Views: 0 of host structures, 321 empty, 1 made again.
+- **Why descriptions were not readable.** Every refusal named the packed indices of a streamed
+  mesh (0x7482ff400, 0x6e781d200, ...). The title maps streamed pages for its GPU only
+  (map_gpu_pages, queue slot 31). The CPU has no memory at those addresses: the bytes are on the
+  pages the GPU's mapping placed. packed_bytes read the header and block records at the address
+  itself. ref\larp-main does the same as us here, in its own terms: bvh.rs `packed_indices`
+  reads a piece's system copy (`crate::pieces::readable`). The GPU side was already right:
+  host_gpu_address shows those pages through the mirror.
+- **Fixed for run 105.** The packed indices' header and records, and the transforms, are read as
+  the GPU sees them (`read_gpu`, through gpu_bytes_at, as copies and texture uploads read).
+  The title's descriptions, which are CPU memory, are still read at their addresses.
+- **Follow-on counts.** "Updates built whole: no structure there" and "a copy of no host
+  structure" both follow from refused first builds.
+- **Views never showed a host structure.** A view is made once, when the scan first makes its
+  slot. It is made again when its top level turns ready (the build's ticket comes back), but
+  only one slot was made again. Run 105 logs, for the first 8 empty views, what lies at the
+  view's address: nothing, a bottom level, or a top level whose build has not run.

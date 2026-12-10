@@ -578,8 +578,9 @@ void TitleMemory::place_fresh(uint64_t address, const std::vector<uint64_t>& ind
   const uint64_t start = g->first, n = g->second.count;
   if (index[0] >= start + n) return;
   // The whole reservation the title cut this piece from (it maps one allocation across pieces).
-  uint64_t base = 0, region = 0, piece = 0;
-  if (const Region* r = region_at(address, &piece)) base = r->origin, region = r->origin_size;
+  uint64_t base = 0, region = 0, piece = 0, flags = 0;
+  uint32_t cpu = 0, gpu = 0;
+  if (const Region* r = region_at(address, &piece)) base = r->origin, region = r->origin_size, flags = r->xmem_flags, cpu = r->cpu_protect, gpu = r->gpu_access;
   if (g->second.anchor == UINT64_MAX && test_bit(fresh_, index[0])) {
     g->second.anchor = region && address >= base && (address - base) / kPage + count <= n ? base : address;
   }
@@ -608,12 +609,12 @@ void TitleMemory::place_fresh(uint64_t address, const std::vector<uint64_t>& ind
   // The large allocations' mappings, the first ones (how the title maps them).
   static std::atomic<int> told{0};
   if (n >= 1024 && told.fetch_add(1, std::memory_order_relaxed) < 48) {
-    logf("memory: %llu pages mapped at 0x%s: from page %llu of an allocation of %llu (anchor 0x%s; reservation 0x%s of %s); moved %llu, "
-         "not fresh %llu, outside %llu, slot taken %llu",
+    logf("memory: %llu pages mapped at 0x%s: from page %llu of an allocation of %llu (anchor 0x%s; reservation 0x%s of %s, XMem flags 0x%s, "
+         "CPU protection 0x%x, GPU access 0x%x); moved %llu, not fresh %llu, outside %llu, slot taken %llu",
          static_cast<unsigned long long>(count), hex(address).c_str(), static_cast<unsigned long long>(index[0] - start),
          static_cast<unsigned long long>(n), anchor == UINT64_MAX ? "none" : hex(anchor).c_str(), hex(base).c_str(),
-         format_bytes(region).c_str(), static_cast<unsigned long long>(moved_ - moved), static_cast<unsigned long long>(stale),
-         static_cast<unsigned long long>(outside), static_cast<unsigned long long>(busy));
+         format_bytes(region).c_str(), hex(flags).c_str(), cpu, gpu, static_cast<unsigned long long>(moved_ - moved),
+         static_cast<unsigned long long>(stale), static_cast<unsigned long long>(outside), static_cast<unsigned long long>(busy));
   }
 }
 

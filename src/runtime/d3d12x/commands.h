@@ -113,10 +113,16 @@ struct Command {
   bool on_gpu = false;  // a copy the host GPU runs in the list's order (copy.cpp leaves it)
 };
 
+// list.cpp's occlusion query steps (QueryStep).
+struct QueryStep;
+
 // The commands a list holds since its last Reset, for a back end; nullptr if `list` is not one.
 struct Recording {
   std::vector<Command> commands;
   std::vector<uint8_t> data;
+  // The occlusion query steps, each after the command it follows (by index), in order: they go
+  // with the value writes of the part holding that command.
+  std::vector<std::pair<uint32_t, std::shared_ptr<QueryStep>>> queries;
   bool closed = false;
 };
 const Recording* recording_of(const void* list);
@@ -125,10 +131,13 @@ const Recording* recording_of(const void* list);
 // place of the console build's): at this point of the list's host recording, each console
 // resource's host texture moved into its state, then `run` with the host list and those textures
 // (nullptr where a resource has none). The list's root signatures and heaps are set again after
-// it. Kept in the recording as a command of its own (kHostStep), which replays leave out. False
-// when `list` is not a title list or has no host list now (the step did not run).
-bool record_host_step(void* list, const std::vector<std::pair<const void*, D3D12_RESOURCE_STATES>>& resources,
-                      const std::function<void(ID3D12GraphicsCommandList*, const std::vector<ID3D12Resource*>&)>& run);
+// it. `run` adds what the GPU reads or writes in the step to `keep`, which holds it until the GPU
+// is past the list (d3d12x/ray_tracing.cpp's buffers). Kept in the recording as a command of its
+// own (kHostStep), which replays leave out. False when `list` is not a title list or has no host
+// list now (the step did not run). `what` names the step in the GPU timing (AMERICAS_GPU_TIMING).
+bool record_host_step(
+    void* list, const char* what, const std::vector<std::pair<const void*, D3D12_RESOURCE_STATES>>& resources,
+    const std::function<void(ID3D12GraphicsCommandList*, const std::vector<ID3D12Resource*>&, std::vector<std::shared_ptr<void>>& keep)>& run);
 
 // queue.cpp's ExecuteCommandLists2X: submits the lists' host command lists, in order (their
 // memory-value waits already met, or let go).

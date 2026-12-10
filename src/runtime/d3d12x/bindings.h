@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <vector>
 #include <functional>
 #include <memory>
 #include <string>
@@ -50,8 +51,9 @@ uint64_t bindings_drop_epoch();
 // A host texture whose console resource is gone (host_resources.cpp): the images viewing it leave
 // the table, and it and their views are released as dropped textures are (once no work recorded
 // before can read them). Before, a new resource at the same place with the same descriptor found
-// the old entry and read the freed texture.
-void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host);
+// the old entry and read the freed texture. `own_views`: heap slots of ours viewing it outside the
+// table (the plane pass's view of a depth twin, the texel copies' views), given back with it.
+void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host, std::vector<uint32_t> own_views = {});
 uint64_t oldest_held_list_epoch();  // list.cpp; UINT64_MAX when none is held
 // An object host lists may still name whose owner let it go (a pipeline's host pipelines, a
 // title descriptor heap's host heap): kept until no held queue keeps a list begun before now and

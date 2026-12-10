@@ -33,6 +33,7 @@ enum class MemoryKind {
   LazyTiles,   // a heap of tiles under the lazy pool's reserved buffers (gpu_memory)
   Window,      // title memory opened as a GPU heap: no new memory, but its pages are locked in RAM
   Scratch,     // the lists' own GPU buffers (scratch, arguments, page table)
+  Structure,   // the title's ray-tracing structures, built by the host (ray_tracing.cpp)
   Diagnostic,  // queries, traces and dumps (only with diagnostic switches)
   Count
 };

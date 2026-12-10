@@ -108,7 +108,8 @@ tool call is a fresh shell: enter the developer shell in the same command.
 menu script to the world (`scripts-run\to-world.txt`), DRED on, a commit cap of what Windows has free to commit at start (the PC's
 commit limit is 44.9 GiB: 24 GB RAM and a 21 GiB page file, measured 2026-12-09; other programs hold
 ~15-18 GiB of it), the console the game believes it runs on (Series S unless `-Set 'AMERICAS_CONSOLE=...'`
-or `console =` in americas.ini says otherwise), the switches you pass. When it ends, the
+or `console =` in americas.ini says otherwise), the switches you pass, and the shader dashboard in a
+window of its own unless it is open already (user, 2026-12-10: open beside every run). When it ends, the
 log is kept as `logs\run-<MMdd-HHmm>-<name>.txt`; `logs\run.log` is the current run's. Captures:
 `logs\script-N.bmp` (3840x2160; shrink before looking). `logs\hang.txt` holds every thread's stack
 when the timeout ends a run. A frozen game whose log stops: `scripts\stacks.py` (no debugger
@@ -124,9 +125,10 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_FIND_REMOVAL=1` | the removed reason read after every view, sampler, descriptor copy, tile mapping and submission: the first call that finds the device gone is logged with its arguments (`found removed`); DXGI_ERROR_INVALID_CALL there is AMD's driver refusing that call (0.7 us a call) |
 | `AMERICAS_GPU_TIMING=1` | GPU time by program every 5 s (`gpu timing:`), any call over 250 ms |
 | `AMERICAS_SAMPLE=10` | every thread sampled every 4 ms; top places every 10 s (`sample:`) |
-| `AMERICAS_TRACE_FRAMES=auto` | a millisecond timeline of 3 frames (`trace:`) |
+| `AMERICAS_TRACE_FRAMES=auto` | a millisecond timeline of 3 frames (`trace:`); `world+N`: N frames after the world's; `fps:N`: from the first 5-second window in the world at N frames a second or more |
 | `AMERICAS_PIPELINE_STATS=1` | per host list of the world frame: mesh/vertex primitives, clipper in/out, pixels (`stats:`) |
 | `AMERICAS_DUMP_TARGETS=1` | the world frame's render targets as `logs\target-*.bmp` |
+| `AMERICAS_RT_VIEWS=empty` | every view of a ray-tracing structure shows the empty top level (an A/B of what the traces add) |
 | `AMERICAS_INDIRECT_TRACE=1` | each ExecuteIndirect's record as the GPU ran it; summaries every 5 s |
 | `AMERICAS_WATCH_PROGRAM=<marker prefix>` | a compute program's user data and the memory it points at |
 | `AMERICAS_WATCH_MESH=<blocks prefix>` | a mesh pipeline's root arguments and SGPRs |
@@ -134,7 +136,6 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_SLOT_CHECK=1` | reports table entries naming freed view slots |
 | `AMERICAS_SKIP_DRAWS=<text>,...` | mesh draws of pipelines whose description holds a text are skipped |
 | `AMERICAS_LAZY_COPY_MB=<MiB>` | a ceiling for the lazy-pool copies in video memory (default: none) |
-| `AMERICAS_BVH_BUILDER=1` | runs the console's ray-tracing structure builder (off: it hangs the GPU) |
 | `AMERICAS_LIST_WAIT_MS`, `AMERICAS_WAIT_FORCE=0` | list-wait let-go time; the present's forced run of held work off |
 | `AMERICAS_OUTPUT_SIZE=WxH` | the window's swap chain size (default 1280x720; the game still renders 4K) |
 | `AMERICAS_TRACE_WAITS=<ms>` | the title's kernel waits over that long, who released them and what that thread waited for before (`wait:`) |

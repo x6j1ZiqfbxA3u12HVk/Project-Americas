@@ -86,6 +86,19 @@ D3D12_GPU_VIRTUAL_ADDRESS host_root_address(uint64_t address);
 std::string host_root_reach(uint64_t address);
 // Why no host buffer reaches [address, address + size) (a view made null): for the log.
 std::string host_unreachable_why(uint64_t address, uint64_t size);
+// The same as a cause (census): what the page table maps at the range's first and last pages.
+enum UnreachableCause {
+  kUnreachableOutside,     // past the title's 40-bit addresses (words no buffer has)
+  kUnreachableUnmapped,    // its first or last page mapped for the GPU by nothing
+  kUnreachablePool,        // both in the committed pool: its pages out of the pool's order
+  kUnreachableLazy,        // in the lazy pool (the mirror refused)
+  kUnreachableOther,       // a title window's memory, or across kinds
+  kUnreachableCauses
+};
+UnreachableCause host_unreachable_cause(uint64_t address, uint64_t size);
+// (AMERICAS_CPU_TIMING) host_buffer_at's time: the wait for the memory's lock, and the lookups by
+// where they found the memory; "" when nothing was timed.
+std::string host_lookup_report();
 // Where a page fault's GPU address lies against the windows, the mirror's segments, the translated
 // heap and the page table (in one, or just past one); for the loss report.
 std::string host_memory_fault_owner(uint64_t va);

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -20,6 +21,7 @@
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/memory_ledger.h"
+#include "runtime/d3d12x/ray_tracing.h"
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/log.h"
 #include "shader/feedback.h"
@@ -30,9 +32,22 @@
 #include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
+uint64_t cpu_timing_start();  // list.cpp: AMERICAS_CPU_TIMING (0: off)
 namespace {
 
 std::atomic<uint64_t> g_storage_pages_reported{0};  // pages storage_pages_written reported to the textures
+
+// (AMERICAS_CPU_TIMING) Where buffer_at found the memory, for host_buffer_at's timing by path.
+enum FoundBy { kFoundNone, kFoundTitleWindow, kFoundOpened, kFoundPool, kFoundMirror, kFoundTable, kFoundKinds };
+constexpr const char* kFoundNames[kFoundKinds] = {"none", "a title window open", "a title window opened now", "the pool's window",
+                                                  "the mirror", "the page table"};
+thread_local FoundBy t_found_by = kFoundNone;
+std::atomic<uint64_t> g_lookup_wait{0}, g_lookup_ticks[kFoundKinds] = {}, g_lookup_count[kFoundKinds] = {};
+uint64_t lookup_ticks() {
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return static_cast<uint64_t>(t.QuadPart);
+}
 
 using Microsoft::WRL::ComPtr;
 
@@ -1391,9 +1406,11 @@ struct GpuMemory {
     // for the address space (the write watch's protection changes) one query took most of the
     // native lock's time (run 52: allocation < open < buffer_at the top stack while the title's
     // recording threads waited 54% of their time on that lock).
-    if (const uint32_t n = title_window_over(address, size ? size : 1, reach)) return from_window(n);
+    t_found_by = kFoundNone;
+    if (const uint32_t n = title_window_over(address, size ? size : 1, reach)) return t_found_by = kFoundTitleWindow, from_window(n);
     if (!pool_window || pool_window == UINT32_MAX) {
       const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach);
+      if (n) t_found_by = kFoundOpened;
       return n && from_window(n);
     }
     std::unique_lock p(pending_lock);
@@ -1416,6 +1433,7 @@ struct GpuMemory {
         if (last - first < count) {
           *resource = windows[pool_window].buffer.Get();
           *offset = (pool + (page - first)) * kPage + address % kPage;
+          t_found_by = kFoundPool;
           return true;
         }
       }
@@ -1425,7 +1443,13 @@ struct GpuMemory {
     // GPU addresses (va_segment): every page of the range at its own GPU address. A root view
     // (`reach`) reads on past its address, as far as the title maps pages in a row.
     const uint64_t seg = va_segment_of(page);
-    if (const uint32_t e = known_entry(page);
+    const uint32_t first_entry = known_entry(page);
+    // Committed-pool pages the pool's window does not show in a row (above): views of the pool's
+    // section, which `open` never opens and the page table shows no other way. Answered here:
+    // asking on held the GPU memory's lock 6.8 us a lookup (run 109: 7.9 million failed lookups,
+    // 53 s, beside 172 s of other threads waiting for that lock).
+    if (first_entry && (first_entry >> 16) == pool_window) return false;
+    if (const uint32_t e = first_entry;
         e && lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) && last < va_segment_end(seg)) {
       if (ID3D12Resource* mirror = va_segment(seg)) {
         if (va_used.insert(seg).second) {
@@ -1450,15 +1474,17 @@ struct GpuMemory {
         }
         *resource = mirror;
         *offset = address - seg * kVaStride;
+        t_found_by = kFoundMirror;
         return true;
       }
     }
     p.unlock();  // (open as before, outside it)
-    if (const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach)) return from_window(n);
+    if (const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach)) return t_found_by = kFoundOpened, from_window(n);
     p.lock();
     uint32_t n = 0;
     if (!window_by_table(address, size, reach, &n, offset)) return false;
     *resource = windows[n].buffer.Get();
+    t_found_by = kFoundTable;
     return true;
   }
 
@@ -1703,6 +1729,9 @@ void forget_memory() {
 
 // The title memory's listener: views of physical pages mapped or unmapped.
 void on_view(uint64_t address, uint64_t pages, int64_t pool_page) {
+  // Ray-tracing structures named in pages unmapped or mapped again end (queued: the listener runs
+  // under the title memory's lock).
+  rt_title_memory_gone(address, pages * kPage);
   GpuMemory& m = memory();
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits)) return;
   std::vector<uint32_t> entries(pages, 0u);
@@ -1830,9 +1859,43 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
   *offset = 0;
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   open_pool_if_ready();
+  const uint64_t t0 = cpu_timing_start();
   std::lock_guard g(memory().lock);
+  const uint64_t t1 = t0 ? lookup_ticks() : 0;
   GpuMemory* m = ready();
-  return m && m->buffer_at(address, size, false, resource, offset);
+  t_found_by = kFoundNone;
+  const bool found = m && m->buffer_at(address, size, false, resource, offset);
+  if (t0) {
+    const FoundBy by = found ? t_found_by : kFoundNone;
+    g_lookup_wait.fetch_add(t1 - t0, std::memory_order_relaxed);
+    g_lookup_ticks[by].fetch_add(lookup_ticks() - t1, std::memory_order_relaxed);
+    g_lookup_count[by].fetch_add(1, std::memory_order_relaxed);
+  }
+  return found;
+}
+
+std::string host_lookup_report() {
+  uint64_t calls = 0;
+  for (const auto& c : g_lookup_count) calls += c.load(std::memory_order_relaxed);
+  if (!calls) return {};
+  static const double ticks_per_ms = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return static_cast<double>(f.QuadPart) / 1000.0;
+  }();
+  char part[160];
+  std::snprintf(part, sizeof part, "host buffer lookups %llu: the memory's lock waited for %.1f ms; by where found:",
+                static_cast<unsigned long long>(calls), static_cast<double>(g_lookup_wait.load(std::memory_order_relaxed)) / ticks_per_ms);
+  std::string text = part;
+  for (int k = 0; k < kFoundKinds; ++k) {
+    const uint64_t c = g_lookup_count[k].load(std::memory_order_relaxed);
+    if (!c) continue;
+    std::snprintf(part, sizeof part, " %s %llu in %.1f ms;", kFoundNames[k], static_cast<unsigned long long>(c),
+                  static_cast<double>(g_lookup_ticks[k].load(std::memory_order_relaxed)) / ticks_per_ms);
+    text += part;
+  }
+  text.pop_back();
+  return text;
 }
 
 bool host_aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset) {
@@ -1890,6 +1953,19 @@ std::string host_unreachable_why(uint64_t address, uint64_t size) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
   return m ? m->unreachable_why(address, size) : "no GPU memory";
+}
+
+UnreachableCause host_unreachable_cause(uint64_t address, uint64_t size) {
+  if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return kUnreachableOutside;
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);          // (pool_window)
+  std::lock_guard p(m.pending_lock);  // (the page table as the CPU knows it)
+  const uint32_t first = m.known_entry(address / kPage), last = m.known_entry((address + size - 1) / kPage);
+  if (!first || !last) return kUnreachableUnmapped;
+  const auto kind = [&](uint32_t e) { return (e >> 16) == m.pool_window ? 1 : m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) ? 2 : 3; };
+  const int a = kind(first), b = kind(last);
+  if (a != b) return kUnreachableOther;
+  return a == 1 ? kUnreachablePool : a == 2 ? kUnreachableLazy : kUnreachableOther;
 }
 
 std::string host_root_reach(uint64_t address) {

@@ -89,8 +89,15 @@ struct ConsolePipeline {
   bool has_depth_regs = false;
   uint32_t depth_control = 0, stencil_control = 0, stencil_masks = 0, stencil_masks_bf = 0;
   uint32_t target_mask = 0xFFFFFFFFu;
+  uint32_t color_control = 0x10;  // CB_COLOR_CONTROL (ahead of the group): MODE normal unless read
   bool has_depth_desc = false;  // a derived pipeline's depth-stencil state, in place of the registers
   D3D12_DEPTH_STENCIL_DESC depth_desc{};
+  // The rasterizer registers ahead of the group: PA_CL_CLIP_CNTL, PA_SU_SC_MODE_CNTL and
+  // PA_SU_POLY_OFFSET_CLAMP, _SCALE and _OFFSET (floats).
+  uint32_t clip_control = 0, mode_control = 0;
+  float offset_clamp = 0.0f, offset_scale = 0.0f, offset_units = 0.0f;
+  bool has_raster_desc = false;  // a derived pipeline's rasterizer state, in place of the registers
+  D3D12_RASTERIZER_DESC raster_desc{};
   std::mutex lock;
   bool failed = false;  // a stage or layout we cannot make: not tried again
   bool mesh = false;    // a mesh program and a pixel shader: drawn with DispatchMesh
@@ -133,7 +140,6 @@ struct PipelineState : Object {
   std::atomic<ID3D12PipelineState*> host_compute{nullptr};  // made on a worker thread, owned by `host`
   std::string compute_marker;           // its program's
   std::vector<UserSlot> compute_layout;  // where its root parameters go (user-data dwords)
-  bool builder = false;                  // a stage of the ray-tracing structure builder (builder_pipeline)
   std::atomic<bool> compute_tried{false};  // a job has run (made or refused)
   std::atomic<bool> lifted{false};         // its host pipeline is its lifted program (lifted mode)
   std::atomic<bool> compute_done{false};   // that job has finished: made, refused or not precompiled
@@ -145,6 +151,11 @@ struct PipelineState : Object {
   uint32_t console_programs = 0;  // slot 57: GPU programs given by address
   std::string console_name;       // slot 57: the saved blocks' file, and the programs' markers
   std::unique_ptr<ConsolePipeline> console;
+  // Its description (describe_pipeline), made at its first use: what it says is set when it is
+  // made. Made at each call, its stages' bytecode hashed whole, it took a third of each indirect
+  // call's 64 us with DRED on (run 105: 2,097 a frame, docs/notes/frame-time.md).
+  std::once_flag described_once;
+  std::string described;
 
   ~PipelineState() {
     // Its host pipelines stay until no list that may have set them can still run: the title lets
@@ -727,32 +738,10 @@ void queue_host_compute(PipelineState* p, bool front) {
 // when the title creates it: the title creates thousands at boot, and the driver's compiler
 // kept ~15 GB of commit after making them all, which starved the run of memory past Confirm.
 // AMERICAS_EAGER_COMPUTE=1 makes them all at creation again.
-// The console's ray-tracing structure builder (XboxBvhBuilder.dll): its compute programs are the
-// ones whose layout places a root parameter at user-data dword 16 or above (a spilled table, list.cpp).
-// Kept alive (referenced) for the run: builder_pipelines_made looks at all of them.
-std::mutex g_builder_lock;
-std::vector<PipelineState*> g_builder;
-
 void start_host_compute(PipelineState* p, const std::string& marker) {
   p->compute = true;
   p->compute_marker = marker;
-  for (const UserSlot& u : p->compute_layout) p->builder = p->builder || (u.user >= 16 && (u.root == 0 || u.root == 1 || u.root == 3));
   static const bool eager = GetEnvironmentVariableA("AMERICAS_EAGER_COMPUTE", nullptr, 0) != 0;
-  static const bool builder_on = GetEnvironmentVariableA("AMERICAS_BVH_BUILDER", nullptr, 0) != 0;
-  if (p->builder) {
-    add_ref(p);
-    size_t n = 0;
-    {
-      std::lock_guard g(g_builder_lock);
-      g_builder.push_back(p);
-      n = g_builder.size();
-    }
-    if (n <= 64) logf("gpu: the structure builder's pipeline %zu: %s", n, marker.c_str());
-    // Its stages run all or none (list.cpp, builder_runs): all of them are made now, not at
-    // their first dispatches over the next frames.
-    if (builder_on) note_dispatched(marker);  // for the next prebuild (used.txt): made here, not at a dispatch
-    if (builder_on && !eager) queue_host_compute(p, false);
-  }
   if (eager) queue_host_compute(p, false);
 }
 
@@ -894,10 +883,8 @@ size_t set_lab_depth_always(const std::string& text) {
   return n;
 }
 
-std::string describe_pipeline(const void* object) {
-  Object* o = object_of_kind(object, pipeline_kind());
-  if (!o) return object ? "(not a pipeline of ours)" : "(none)";
-  const auto* p = static_cast<const PipelineState*>(o);
+namespace {
+std::string make_description(const PipelineState* p) {
   std::string text = p->made_by;
   static const char* const kStages[] = {"", "VS", "PS", "DS", "HS", "GS", "CS"};
   for (const Shader& s : p->shaders) {
@@ -910,6 +897,15 @@ std::string describe_pipeline(const void* object) {
     for (const std::string& m : p->console->markers) text += " " + m.substr(0, 16);
   }
   return text;
+}
+}  // namespace
+
+std::string describe_pipeline(const void* object) {
+  Object* o = object_of_kind(object, pipeline_kind());
+  if (!o) return object ? "(not a pipeline of ours)" : "(none)";
+  auto* p = static_cast<PipelineState*>(o);
+  std::call_once(p->described_once, [p] { p->described = make_description(p); });
+  return p->described;
 }
 
 // The depth-stencil state a console pipeline draws with (its registers or a derived pipeline's
@@ -933,8 +929,8 @@ std::string describe_depth_state(const void* object) {
                 d.BackFace.StencilFunc, c.has_depth_desc ? " (derived description)" : "", c.depth_control, c.stencil_control,
                 c.stencil_masks);
   char more[160];
-  std::snprintf(more, sizeof more, "; CB_TARGET_MASK 0x%08x, CB_BLEND0 0x%08x, CB_BLEND1 0x%08x%s", c.target_mask, c.blend[0], c.blend[1],
-                c.has_blend_desc ? " (derived blend)" : "");
+  std::snprintf(more, sizeof more, "; CB_COLOR_CONTROL 0x%08x, CB_TARGET_MASK 0x%08x, CB_BLEND0 0x%08x, CB_BLEND1 0x%08x%s", c.color_control,
+                c.target_mask, c.blend[0], c.blend[1], c.has_blend_desc ? " (derived blend)" : "");
   return std::string(text) + more;
 }
 
@@ -1142,27 +1138,6 @@ ID3D12PipelineState* host_compute_pipeline(const void* object, const void** root
     }
   }
   return host;
-}
-
-bool builder_pipeline(const void* object) {
-  Object* o = object_of_kind(object, pipeline_kind());
-  return o && static_cast<const PipelineState*>(o)->builder;
-}
-
-bool builder_pipelines_made(size_t* count, std::string* missing) {
-  std::lock_guard g(g_builder_lock);
-  if (count) *count = g_builder.size();
-  bool all = !g_builder.empty();
-  for (PipelineState* p : g_builder) {
-    if (p->host_compute.load(std::memory_order_acquire)) continue;
-    all = false;
-    host_compute_pipeline(p, nullptr);  // queues it (at the front) when no job has run yet
-    if (missing && missing->size() < 400) {
-      *missing += (missing->empty() ? "" : ", ") + p->compute_marker.substr(0, 16) +
-                  (p->compute_done.load() ? " (not precompiled or refused)" : " (being made)");
-    }
-  }
-  return all;
 }
 
 const HostSplit* host_compute_split(const void* object) {
@@ -1528,7 +1503,11 @@ D3D12_RENDER_TARGET_BLEND_DESC blend_of(uint32_t v) {
 // stencil control, the two stencil reference/mask words, a word, the target mask, then
 // CB_BLEND0..7_CONTROL. It starts at +0xB8, or at +0x10C in the longer packets (more registers
 // ahead of it: the pipelines that write depth). Both stencil words carry the same op value byte,
-// which tells the group is there.
+// which tells the group is there. Ahead of it, at the same distance in both (ref
+// lobomfz--victory-xmem, victory-shader native.rs `header`): PA_CL_CLIP_CNTL (-0x1C),
+// PA_SU_SC_MODE_CNTL (-0x18) and the polygon offset's clamp, scale and units (-0xC, -8, -4).
+// Over 36,320 of the title's packets (run 110's cache): back faces culled in 45%, a polygon
+// offset in 5% (the shadows': clamp 0.003, scale 29.0), depth clipping off in 3.5%.
 void read_render_state(const std::vector<uint8_t>& packet, ConsolePipeline& c) {
   const size_t base = packet.size() >= 448 ? 0x10C : 0xB8;
   uint32_t r[14] = {};
@@ -1545,7 +1524,61 @@ void read_render_state(const std::vector<uint8_t>& packet, ConsolePipeline& c) {
   c.stencil_masks_bf = r[3];
   c.target_mask = r[5];
   std::memcpy(c.blend, r + 6, sizeof c.blend);
+  std::memcpy(&c.color_control, packet.data() + base - 0x3C, 4);
+  std::memcpy(&c.clip_control, packet.data() + base - 0x1C, 4);
+  std::memcpy(&c.mode_control, packet.data() + base - 0x18, 4);
+  std::memcpy(&c.offset_clamp, packet.data() + base - 0xC, 4);
+  std::memcpy(&c.offset_scale, packet.data() + base - 8, 4);
+  std::memcpy(&c.offset_units, packet.data() + base - 4, 4);
   c.has_depth_regs = true;
+}
+
+// A console pipeline's rasterizer state for a draw with `depth` bound: a derived pipeline's
+// D3D12 state, or its registers (AMD's field layouts; the polygon offset as AMD's drivers
+// program it from D3D12's, ref GPUOpen PAL: scale = SlopeScaledDepthBias x 16, the hardware's
+// 1/16 on the depth slopes; offset = DepthBias in the depth format's units; the title's packets
+// agree: scale 16.0 with offset 1.0, D3D12's bias 1 and slope 1). Without the registers: none
+// culled, as before them.
+D3D12_RASTERIZER_DESC rasterizer_of(const ConsolePipeline& c, DXGI_FORMAT depth) {
+  D3D12_RASTERIZER_DESC r{D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
+                          D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+  if (c.has_raster_desc) {
+    r = c.raster_desc;
+    r.MultisampleEnable = FALSE;  // the host's targets are single-sampled (host_texture)
+    r.ForcedSampleCount = 0;
+  } else if (c.has_depth_regs) {
+    const uint32_t m = c.mode_control;
+    // CULL_FRONT and CULL_BACK (both: no triangle drawn, which D3D12 cannot say; never seen in
+    // the title's packets), FACE (0: counter-clockwise is the front, as D3D12's flag says it).
+    r.CullMode = (m & 3) == 1 ? D3D12_CULL_MODE_FRONT : (m & 3) == 2 ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
+    r.FrontCounterClockwise = ((m >> 2) & 1) == 0;
+    // POLY_OFFSET_FRONT_ENABLE and _BACK_ENABLE (set together in every packet of the title's).
+    if ((m >> 11) & 3) {
+      r.DepthBias = static_cast<INT>(std::lround(c.offset_units));
+      r.SlopeScaledDepthBias = c.offset_scale / 16.0f;
+      r.DepthBiasClamp = c.offset_clamp;
+    }
+    // ZCLIP_NEAR_DISABLE and ZCLIP_FAR_DISABLE (bits 26, 27; set together in every packet).
+    r.DepthClipEnable = ((c.clip_control >> 26) & 3) == 0;
+    // Also POLY_MODE (bits 3-4: other than solid; never seen in the title's packets).
+    if ((m & 3) == 3 || ((m >> 3) & 3) || (((m >> 11) & 3) && ((m >> 11) & 3) != 3) || (((c.clip_control >> 26) & 3) % 3)) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        logf("gpu: a console pipeline's rasterizer registers D3D12 has no state for: PA_SU_SC_MODE_CNTL 0x%08x, PA_CL_CLIP_CNTL 0x%08x", m,
+             c.clip_control);
+      }
+    }
+  }
+  if (depth == DXGI_FORMAT_UNKNOWN) {
+    // No depth bound: the bias does nothing (and one host pipeline serves the state either way).
+    r.DepthBias = 0;
+    r.SlopeScaledDepthBias = r.DepthBiasClamp = 0.0f;
+  } else if (depth == DXGI_FORMAT_D24_UNORM_S8_UINT) {
+    // The console's 16-bit depth with stencil (118), 24-bit here: its bias units (2^-16) are 256 of
+    // ours (2^-24).
+    r.DepthBias = static_cast<INT>(std::clamp<int64_t>(int64_t{r.DepthBias} * 256, INT32_MIN, INT32_MAX));
+  }
+  return r;
 }
 
 // DB_STENCIL_CONTROL's 4-bit ops: keep, zero, ones, replace (test value, op value), add and
@@ -1640,10 +1673,14 @@ D3D12_DEPTH_STENCIL_DESC console_depth_stencil(uint32_t dc, uint32_t sc, uint32_
 namespace {
 
 // Each target's write mask from CB_TARGET_MASK (4 bits a target), unless a derived pipeline's
-// blend state gave its own.
+// blend state gave its own. CB_COLOR_CONTROL's MODE (bits 4-6) 0 is CB_DISABLE: the color block
+// is off and no target is written, whatever the mask says. In a census of 40,000 of the title's
+// pipelines, 1,802 have it, 1,333 of them with the mask 0xffffffff: depth-only passes, which drew
+// into the bound targets here before. ref lobomfz--victory-xmem refuses every mode but normal.
 void apply_target_mask(const ConsolePipeline& c, D3D12_BLEND_DESC& b) {
   if (!c.has_depth_regs || c.has_blend_desc) return;
-  for (int k = 0; k < 8; ++k) b.RenderTarget[k].RenderTargetWriteMask = static_cast<UINT8>((c.target_mask >> (4 * k)) & 0xF);
+  const uint32_t mask = ((c.color_control >> 4) & 7) == 0 ? 0 : c.target_mask;
+  for (int k = 0; k < 8; ++k) b.RenderTarget[k].RenderTargetWriteMask = static_cast<UINT8>((mask >> (4 * k)) & 0xF);
 }
 
 // The shader kind in a DXIL container's program header (0 pixel, 1 vertex, ...); -1 without one.
@@ -2257,8 +2294,7 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
   if (c.has_blend_desc) s.BlendState = c.blend_desc;
   apply_target_mask(c, s.BlendState);
   s.SampleMask = UINT_MAX;
-  s.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
-                       D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+  s.RasterizerState = rasterizer_of(c, depth);
   s.DepthStencilState = depth_stencil_of(c, depth);
   lab_depth_override(owner, s.DepthStencilState);
   s.NumRenderTargets = static_cast<UINT>(key.size() - 2);
@@ -2435,8 +2471,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   if (!ps.empty()) d.PS = {ps.data(), ps.size()};
   d.SampleMask = UINT_MAX;
   d.SampleDesc.Count = 1;
-  d.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
-                       D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+  d.RasterizerState = rasterizer_of(c, depth);
   d.BlendState.IndependentBlendEnable = TRUE;
   for (int k = 0; k < 8; ++k) d.BlendState.RenderTarget[k] = blend_of(c.blend[k]);
   if (c.has_blend_desc) d.BlendState = c.blend_desc;
@@ -2678,14 +2713,23 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
     p->console->stencil_masks = b->console->stencil_masks;
     p->console->stencil_masks_bf = b->console->stencil_masks_bf;
     p->console->target_mask = b->console->target_mask;
+    p->console->color_control = b->console->color_control;
     p->console->has_depth_desc = b->console->has_depth_desc;
     p->console->depth_desc = b->console->depth_desc;
+    p->console->clip_control = b->console->clip_control;
+    p->console->mode_control = b->console->mode_control;
+    p->console->offset_clamp = b->console->offset_clamp;
+    p->console->offset_scale = b->console->offset_scale;
+    p->console->offset_units = b->console->offset_units;
+    p->console->has_raster_desc = b->console->has_raster_desc;
+    p->console->raster_desc = b->console->raster_desc;
   }
   // The replaced states: `count` entries of 332 bytes, a type (0 depth-stencil, 1 rasterizer,
   // 2 blend, 3 sample mask, 4 pixel shader options, 5 depth-stencil options, 6 shader limits,
   // 7 tessellation parameters) and the state. A stream pipeline (the title's full description)
-  // takes the D3D12 ones in place; a console pipeline takes blend and depth-stencil (in place of
-  // its registers). The others are hints for the console's hardware.
+  // takes the D3D12 ones in place; a console pipeline takes blend, depth-stencil and rasterizer (in
+  // place of its registers; GDK graphics-pso-overview.md derives one with another DepthBias). The
+  // others are hints for the console's hardware.
   constexpr size_t kEntry = 4 + sizeof(D3D12_BLEND_DESC);
   std::string types;
   for (UINT k = 0; k < count && k < 16; ++k) {
@@ -2716,7 +2760,12 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
       if (p->stream) p->stream->desc.DepthStencilState = d;
     } else if (type == 1) {
       D3D12_RASTERIZER_DESC r{};
-      if (p->stream && read_guarded(e + 4, &r, sizeof r)) p->stream->desc.RasterizerState = r;
+      if (!read_guarded(e + 4, &r, sizeof r)) continue;
+      if (p->console) {
+        p->console->has_raster_desc = true;
+        p->console->raster_desc = r;
+      }
+      if (p->stream) p->stream->desc.RasterizerState = r;
     } else if (type == 2) {
       D3D12_BLEND_DESC blend{};
       if (!read_guarded(e + 4, &blend, sizeof blend)) continue;

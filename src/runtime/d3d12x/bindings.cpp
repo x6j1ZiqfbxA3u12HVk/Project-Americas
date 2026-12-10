@@ -7,7 +7,7 @@
 namespace am::rt::d3d12x {
 
 uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING
-void cpu_timing_stop(size_t part, uint64_t started);  // part 0 page table, 1 live hashes, 2 end_upkeep, 10 shadows
+void cpu_timing_stop(size_t part, uint64_t started);  // part 0 page table, 1 live hashes (23 its walk), 2 end_upkeep, 10 shadows
 void cpu_timing_span(size_t part, uint64_t ticks);    // 3-8: end_upkeep's reclaim ... table; 11-16 the uploads' phases
 
 namespace binding {
@@ -616,6 +616,16 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   // (run 54). Before the uploads, which keep pointers into `textures`.
   LARGE_INTEGER g0{}, g1{};
   if (timed) QueryPerformanceCounter(&g0);
+  // The textures to upload, found in one walk for the levels' growth and the uploads below (each
+  // walked all ~64,000 world textures, 3-4 walks a submission with the live pick's; run 106).
+  std::vector<uint32_t> dirty;
+  const auto find_dirty = [&] {
+    dirty.clear();
+    for (size_t k = 0; k < textures.size(); ++k) {
+      if (textures[k].dirty && textures[k].resource) dirty.push_back(static_cast<uint32_t>(k));
+    }
+  };
+  find_dirty();
   if (levels_on_demand()) {
     struct Grow {
       size_t k;
@@ -629,9 +639,9 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       bool ok;
     };
     std::vector<Grow> grows;
-    for (size_t k = 0; k < textures.size(); ++k) {
+    for (const uint32_t k : dirty) {
       const Texture& tex = textures[k];
-      if (!tex.dirty || !tex.first_level || !tex.resource) continue;
+      if (!tex.first_level) continue;
       const uint32_t held = first_held_level(tex.address, tex.layout, next_texture_after(tex.address));
       if (held < tex.first_level) grows.push_back({k, held, tex.resource.Get(), tex.address, tex.first_level, tex.view_desc, 0, 0, false});
     }
@@ -695,6 +705,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       table_dirty = true;
     }
     levels_remade += remade;
+    if (remade) find_dirty();  // (erase_texture moves the last texture to the erased one's index)
     static int told = 0;
     if ((grown || remade) && told++ < 16) {
       logf("bindings: levels on demand: %zu textures hold larger levels now: %zu given them in place, %zu made again (%llu and %llu so far)",
@@ -721,7 +732,8 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   // Memory the GPU does not see as the CPU does: copied as it lies by the CPU (into the upkeep's
   // upload buffer), detiled on the GPU (Upload::staged). Thick 3D textures are detiled on the CPU.
   const bool staging_ok = on_gpu && upload_staged_pipeline() != nullptr;
-  for (Texture& tex : textures) {
+  for (const uint32_t k : dirty) {
+    Texture& tex = textures[k];
     if (!tex.dirty || !tex.resource) continue;
     // A first upload is not left for later: this submission's draws read the texture, and until
     // its upload its tiles hold what the pool's last texture there left (before the pool, zeros:
@@ -1084,7 +1096,9 @@ ID3D12CommandList* upkeep_for_submission() {
   {
     std::lock_guard g(bindings().lock);
     Bindings* b = ready();
+    const uint64_t w0 = cpu_timing_start();
     if (b) b->pick_live(picks);
+    cpu_timing_stop(23, w0);  // (inside the live hashes': the walk, the rest is the hashing)
   }
   // On every hardware thread (the upload workers): each texture's checksum is its own.
   run_on_upload_workers(picks.size(), [](size_t i) { picks[i].now = checksum_of(picks[i].address, picks[i].size); });
@@ -1169,7 +1183,7 @@ ID3D12DescriptorHeap* sampler_heap() {
 
 uint64_t bindings_drop_epoch() { return g_drop_epoch.load(); }
 
-void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
+void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host, std::vector<uint32_t> own_views) {
   if (!host) return;
   std::lock_guard g(bindings().lock);
   Bindings& b = bindings();
@@ -1206,6 +1220,7 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host) {
   b.note_gone(0, Bindings::kDropConsole);
   b.evicted.push_back({b.frames, 0, epoch, std::move(host), slots.empty() ? 0u : slots[0], version, 0, 3});
   for (size_t k = 1; k < slots.size(); ++k) b.evicted.push_back({b.frames, 0, epoch, nullptr, slots[k], version, 0, 3});
+  for (const uint32_t v : own_views) b.evicted.push_back({b.frames, 0, epoch, nullptr, v, 0, 0, 3});  // in no table
   ++g_drop_epoch;
   if (!slots.empty()) b.table_dirty = true;
 }
@@ -1278,6 +1293,14 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
   static constexpr const char* kHowNames[kHow] = {"the same range and format", "the same range in another format", "inside a larger one",
                                                   "partly over one"};
   uint64_t how_host[kHow] = {}, how_count[kHow] = {}, how_named[kHow] = {}, how_over_named[kHow] = {};
+  // Of those inside a larger one, where (picture-audit.md, 3): at the start of one of its levels or
+  // array slices with that subresource's size, texel bytes and swizzle mode (a view of the larger
+  // one would show the same bytes); at such a start, unlike it; or elsewhere.
+  enum { kAtLike, kAtUnlike, kElsewhere, kWheres };
+  static constexpr const char* kWhereNames[kWheres] = {"at a level or slice of it, like it", "at one, unlike it", "elsewhere"};
+  uint64_t where_host[kWheres] = {}, where_count[kWheres] = {};
+  // The larger ones the most is inside of, by their place in `order`: how many, their copies' bytes.
+  std::unordered_map<size_t, std::pair<uint64_t, uint64_t>> inside_of;
   const Texture* owner = nullptr;
   size_t owner_at = 0;
   for (size_t k = 0; k < order.size(); ++k) {
@@ -1292,6 +1315,27 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
                                                                               : kPartly;
       how_host[how] += t->host_bytes;
       ++how_count[how];
+      if (how == kInside) {
+        const uint64_t at = t->address - owner->address;
+        int where = kElsewhere;
+        const uint32_t mips = std::max<uint32_t>(owner->layout.mips, 1);
+        for (size_t sub = 0; sub < owner->layout.subresources.size(); ++sub) {
+          const SubresourceLayout& sl = owner->layout.subresources[sub];
+          if (sl.in_tail || sl.offset != at) continue;
+          const uint32_t mip = static_cast<uint32_t>(sub % mips);
+          const bool like = t->desc.Width == std::max<uint64_t>(owner->desc.Width >> mip, 1) &&
+                            t->desc.Height == std::max<uint32_t>(owner->desc.Height >> mip, 1) &&
+                            format_size(t->desc.Format).bytes == format_size(owner->desc.Format).bytes &&
+                            t->layout.swizzle_mode == owner->layout.swizzle_mode;
+          where = like ? kAtLike : kAtUnlike;
+          break;
+        }
+        where_host[where] += t->host_bytes;
+        ++where_count[where];
+        auto& o = inside_of[owner_at];
+        ++o.first;
+        o.second += t->host_bytes;
+      }
       how_named[how] += state[k] == kNamed;
       how_over_named[how] += state[owner_at] == kNamed;
     }
@@ -1310,6 +1354,24 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
   for (int k = 0; k < kHow; ++k) {
     text += std::string(k ? "," : "") + " " + kHowNames[k] + " " + std::to_string(how_count[k]) + " (" + format_bytes(how_host[k]) + "; named " +
             std::to_string(how_named[k]) + ", over a named one " + std::to_string(how_over_named[k]) + ")";
+  }
+  text += "; inside a larger one, where:";
+  for (int k = 0; k < kWheres; ++k) {
+    text += std::string(k ? "," : "") + " " + kWhereNames[k] + " " + std::to_string(where_count[k]) + " (" + format_bytes(where_host[k]) + ")";
+  }
+  {
+    // The four larger ones with the most inside them: what they are.
+    std::vector<std::pair<size_t, std::pair<uint64_t, uint64_t>>> most(inside_of.begin(), inside_of.end());
+    std::sort(most.begin(), most.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+    text += "; holding the most inside them:";
+    for (size_t k = 0; k < std::min<size_t>(most.size(), 4); ++k) {
+      const Texture* o = order[most[k].first];
+      text += std::string(k ? ";" : "") + " " + std::to_string(o->desc.Width) + "x" + std::to_string(o->desc.Height) + "x" +
+              std::to_string(o->desc.DepthOrArraySize) + " format " + std::to_string(o->desc.Format) + " levels " + std::to_string(o->layout.mips) +
+              " mode " + std::to_string(o->layout.swizzle_mode) + " at 0x" + hex(o->address) + " (" + format_bytes(o->size) + " of title memory, " +
+              format_bytes(o->host_bytes) + " copy, " + kStateNames[state[most[k].first]] + "): " + std::to_string(most[k].second.first) + " inside (" +
+              format_bytes(most[k].second.second) + ")";
+    }
   }
   text += "); by state:";
   for (int k = 0; k < kStates; ++k) {

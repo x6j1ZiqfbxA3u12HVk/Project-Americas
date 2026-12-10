@@ -940,11 +940,24 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
                                  std::to_string(gd.Format) + " +" + std::to_string(address - base);
         std::lock_guard g(told_lock);
         if (told.size() < 96 && told.insert(kind).second) {
+          // And what the castable view above was refused for: the T#'s depth and levels, the host
+          // texture at its address (host_texture_at: the first there, maybe another than this one)
+          // and whether it casts to the T#'s format.
+          std::string at_host = "none";
+          if (target_desc.Width) {
+            ID3D12Resource* t = host_texture_at(address, nullptr);
+            const D3D12_RESOURCE_DESC hd = t ? t->GetDesc() : D3D12_RESOURCE_DESC{};
+            at_host = std::to_string(hd.Width) + "x" + std::to_string(hd.Height) + "x" + std::to_string(hd.DepthOrArraySize) + " format " +
+                      std::to_string(hd.Format) + " dimension " + std::to_string(hd.Dimension) + " levels " + std::to_string(hd.MipLevels) +
+                      ", casts to " + std::to_string(host_format(resource.Format)) + ": " +
+                      (t && host_texture_castable(t, host_format(resource.Format)) ? "yes" : "no");
+          }
           logf("gpu: a texture from title memory over GPU texture #%04llx: %ux%u format %u (T# type %u) at 0x%llx, inside %llux%u x%u format %u "
-               "flags 0x%x at +0x%llx; host texture there: %s",
+               "flags 0x%x at +0x%llx; host texture there: %s; the T#'s depth %u, levels %u, dimension %u; the host texture at its address: %s",
                static_cast<unsigned long long>((reinterpret_cast<uint64_t>(gpu) >> 4) & 0xFFFF), width, height, format, words[3] >> 28,
                static_cast<unsigned long long>(address), static_cast<unsigned long long>(gd.Width), gd.Height, gd.DepthOrArraySize, gd.Format,
-               gd.Flags, static_cast<unsigned long long>(address - base), host_texture(gpu, false) ? "yes" : "no");
+               gd.Flags, static_cast<unsigned long long>(address - base), host_texture(gpu, false) ? "yes" : "no", resource.DepthOrArraySize,
+               resource.MipLevels, resource.Dimension, at_host.c_str());
         }
       }
     }

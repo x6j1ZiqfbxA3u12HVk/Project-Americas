@@ -99,6 +99,18 @@ Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
 # A classic console window (conhost), not a Windows Terminal tab: two runs' tabs stopped reading the
 # game's output and hung (the game's logging no longer waits for the console, but the tab was dead).
 Start-Process -FilePath conhost.exe -ArgumentList "cmd.exe /c `"$cmd`"" -WorkingDirectory $root
+# The shader dashboard open beside every run (user, 2026-12-10): opened here unless it is already
+# (a python running scripts\shaders-dashboard.py without --once, its one-picture form).
+$boards = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*shaders-dashboard.py*' -and $_.CommandLine -notlike '*--once*' })
+if (-not $boards.Count) {
+  # In a conhost window, as the run's: started as a bare powershell.exe from a run started by an
+  # agent's shell, it was gone at once (run 106).
+  Start-Process -FilePath conhost.exe -ArgumentList "powershell.exe -NoExit -ExecutionPolicy Bypass -File `"$PSScriptRoot\shaders-dashboard.ps1`"" -WorkingDirectory (Split-Path $PSScriptRoot)
+  'shader dashboard opened'
+} else {
+  "shader dashboard already open (pid $($boards[0].ProcessId))"
+}
 # Runs end as soon as they have answered (HANDOFF rule 6): at -StopWhen's lines, or at
 # -StopAtStorage storage requests (the user, 2026-12-02: ~130,000 is well into the world).
 if ($StopWhen -or $StopAtStorage -gt 0) {

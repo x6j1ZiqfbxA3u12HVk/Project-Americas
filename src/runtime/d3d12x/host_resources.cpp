@@ -658,10 +658,19 @@ void forget_host_texture(const void* console_resource) {
     h.twins.erase(tw);
   }
   }
-  if (twin && present::host_gpu()) bindings_forget_host(std::move(twin));
+  if (twin && present::host_gpu()) {
+    std::vector<uint32_t> own;
+    if (const uint32_t plane_view = plane_pass_forget(twin.Get())) own.push_back(plane_view);
+    texel_views_forget(twin.Get(), own);
+    bindings_forget_host(std::move(twin), std::move(own));
+  }
   // Work recorded so far may still use it, held queues' lists submitted later too: the bindings
   // release it (and drop the images viewing it) once none can (outside our lock: theirs first).
-  if (present::host_gpu()) bindings_forget_host(std::move(gone));
+  if (present::host_gpu()) {
+    std::vector<uint32_t> own;
+    texel_views_forget(gone.Get(), own);
+    bindings_forget_host(std::move(gone), std::move(own));
+  }
 }
 
 }  // namespace am::rt::d3d12x

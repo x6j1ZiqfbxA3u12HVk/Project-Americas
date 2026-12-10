@@ -158,24 +158,36 @@ void Bindings::check_live() {
 
 void Bindings::pick_live(std::vector<Watched>& picks) {
   picks.clear();
+  // One walk over the textures, from where the last submission's turn ended: the new ones (quiet
+  // under kHotChecks) while kHotBytes lasts, the live ones in turn while kLiveBytes lasts, and no
+  // further once both are spent (until run 105 two walks of all of them, the new ones from the
+  // first; run 106: one walk of all ~64,000, 1.3 ms a submission, both spent most of the time).
   const size_t n = textures.size();
-  uint64_t hot_budget = kHotBytes;
-  for (size_t i = 0; i < n; ++i) {
+  uint64_t hot_budget = kHotBytes, budget = kLiveBytes;
+  bool hot_full = false;
+  size_t next = live_next;
+  // (i steps on and wraps: no division at each texture)
+  for (size_t visited = 0, i = n ? live_next % n : 0; visited < n && !(hot_full && !budget); ++visited, i = i + 1 == n ? 0 : i + 1) {
     const Texture& t = textures[i];
-    if (t.dirty || t.watched || !t.resource || t.quiet >= kHotChecks || t.size > hot_budget) continue;
-    hot_budget -= t.size;
+    if (t.dirty || t.watched || !t.resource) continue;
+    if (t.quiet < kHotChecks) {
+      if (hot_full) continue;
+      if (t.size > hot_budget) {
+        // The new ones after it are taken at a later turn (one over all of kHotBytes, never taken
+        // as a new one, ends nothing).
+        hot_full = hot_full || t.size <= kHotBytes;
+        continue;
+      }
+      hot_budget -= t.size;
+    } else if (budget && t.quiet <= kLiveRounds) {
+      budget -= std::min(t.size, budget);
+      if (!budget) next = (i + 1) % n;  // the next turn starts after it
+    } else {
+      continue;
+    }
     picks.push_back({i, t.address, t.size, t.checksum, 0});
   }
-  uint64_t budget = kLiveBytes;
-  size_t visited = 0;
-  for (; visited < n && budget; ++visited) {
-    const size_t i = (live_next + visited) % n;
-    const Texture& t = textures[i];
-    if (t.dirty || t.watched || !t.resource || t.quiet > kLiveRounds || t.quiet < kHotChecks) continue;
-    budget -= std::min(t.size, budget);
-    picks.push_back({i, t.address, t.size, t.checksum, 0});
-  }
-  live_next = n ? (live_next + visited) % n : 0;
+  live_next = n ? next % n : 0;
 }
 
 void Bindings::log_upload_reasons() {

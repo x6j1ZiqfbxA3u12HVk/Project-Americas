@@ -437,7 +437,7 @@ uint32_t record(Context& c, D d, size_t resources, std::initializer_list<size_t>
                         out ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
   uint32_t code = kOk;
-  const bool recorded = d3d12x::record_host_step(console_list, wanted, [&](ID3D12GraphicsCommandList* list, const std::vector<ID3D12Resource*>& host) {
+  const bool recorded = d3d12x::record_host_step(console_list, "FidelityFX upscaling", wanted, [&](ID3D12GraphicsCommandList* list, const std::vector<ID3D12Resource*>& host, std::vector<std::shared_ptr<void>>&) {
     for (const size_t k : required) {
       if (!host[k]) {
         static std::atomic<int> told{0};

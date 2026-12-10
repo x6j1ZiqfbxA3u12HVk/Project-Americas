@@ -200,3 +200,22 @@ address formula, and they give the hand-checked values the tests use.
   irradiance cache gather no light indoors; the sky's light reaches only what sees the sky.
   title_settings.cpp already says these trace whatever the ray-tracing settings are.
 - No device loss in 12 minutes; 6.1-6.7 frames a second.
+
+## Run 102 (2026-12-10 06:09, the same build as run 101 on a Series X profile)
+
+- **The question.** Do the artifacts come from the Series S profile? The user saw them start right
+  after the switch from X to S, and they behaved differently with each upscaler.
+- **What the user saw.** On a Series X profile the world is readable: "a few screen artifacts",
+  no interior light either, "WAY better" than on Series S.
+- **Speed.** 0.4 frames a second in the world, against about 7 on Series S. Every view and slot
+  count runs far higher; X stays the reference picture, not the setting to play on.
+- **Pictures.** The world loaded after frame 4000 (later than on S), so frames 1700-2600 show
+  only the loading screen.
+- **Render sizes from the targets the title made.** Both consoles upscale by 1.5:
+  - Series S: 1280x720 to 1920x1080 (and 80x45, a sixteenth of the render size);
+  - Series X: 2560x1440 to 3840x2160 (and 160x90).
+- **Reading (the user's too).** The interior is dark on both, and the artifacts are the indirect
+  light: the screen probes and irradiance cache trace rays, which nothing traces yet (run 97).
+  Each probe covers a block of pixels, so at a quarter of X's pixels S shows the missing or stale
+  probe light as larger blocks. Each upscaler then smears those blocks differently.
+- **Next.** Ray tracing (ray-tracing.md) for both, then the pictures compared again.

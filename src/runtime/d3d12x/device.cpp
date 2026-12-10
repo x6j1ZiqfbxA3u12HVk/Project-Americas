@@ -255,10 +255,13 @@ void WINAPI create_uav_x(Device*, const D3D12_RESOURCE_DESC* resource, const uin
   write_shader_view(dest, resource, v, address);
 }
 
-// Slot 39: CreateQueryHeap(description, riid, out). Queries are answered when resolved
-// (ResolveQueryData writes plausible results); the heap is an object the title holds.
+// Slot 39: CreateQueryHeap(description, riid, out): an object the title holds. An occlusion heap
+// (types 0 and 9) keeps an answer for each query, which list.cpp counts on the host GPU and its
+// ResolveQueryData stores; the other heaps' queries are answered when resolved (list.cpp,
+// collect_writes).
 struct QueryHeap : Object {
   D3D12_QUERY_HEAP_DESC desc{};
+  std::shared_ptr<QueryAnswers> answers;  // occlusion heaps
 };
 const Kind& query_heap_kind() {
   static const Kind k("query heap", 16, {});
@@ -267,7 +270,13 @@ const Kind& query_heap_kind() {
 HRESULT WINAPI create_query_heap(Device*, const D3D12_QUERY_HEAP_DESC* desc, const GUID* /*riid*/, void** out) {
   if (!out) return E_POINTER;
   auto* h = make_object<QueryHeap>(query_heap_kind());
-  if (desc) h->desc = *desc;
+  if (desc) {
+    h->desc = *desc;
+    if (desc->Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION || static_cast<uint32_t>(desc->Type) == 9) {
+      h->answers = std::make_shared<QueryAnswers>();
+      h->answers->counts.assign(desc->Count, 0);
+    }
+  }
   *out = h;
   return S_OK;
 }
@@ -292,6 +301,11 @@ bool command_signature_shape(const void* object, uint32_t* stride, uint32_t* fir
   *count = static_cast<uint32_t>(s->arguments.size());
   *first_type = s->arguments.empty() ? 0xFFFFFFFFu : static_cast<uint32_t>(s->arguments[0].Type);
   return true;
+}
+
+std::shared_ptr<QueryAnswers> query_answers(const void* heap) {
+  Object* o = object_of_kind(heap, query_heap_kind());
+  return o ? static_cast<const QueryHeap*>(o)->answers : nullptr;
 }
 
 namespace {

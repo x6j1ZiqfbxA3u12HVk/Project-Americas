@@ -32,7 +32,9 @@ namespace {
 
 constexpr uint32_t kRecordMagic = 0x56444D41;  // "AMDV"
 
-enum class ViewKind : uint16_t { Null = 0, Cbv, Srv, Uav, Rtv, Dsv, Sampler };
+// Structure: a view of a ray-tracing structure, `resource` the title's address of it (the host's
+// view of it is made where the slot is: native_views.cpp, ray_tracing.cpp rt_structure_view).
+enum class ViewKind : uint16_t { Null = 0, Cbv, Srv, Uav, Rtv, Dsv, Sampler, Structure };
 
 // The first 16 bytes of every descriptor slot we write (sampler slots are only 16 bytes).
 struct Record {
@@ -103,6 +105,10 @@ void WINAPI create_cbv(Object* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc
 void WINAPI create_srv(Object* self, Object* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, uint64_t dest) {
   const DescriptorsWritten written{dest, 32};
   trace(self, 18, "CreateShaderResourceView", reinterpret_cast<uint64_t>(resource), reinterpret_cast<uint64_t>(desc), dest);
+  if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {  // no resource: the structure's address
+    write_record(dest, ViewKind::Structure, 0, desc->RaytracingAccelerationStructure.Location);
+    return;
+  }
   // What translated shaders read: a V# for buffers, a T# for textures (the GPU's own texture for
   // render and depth targets, which the GPU draws into).
   D3D12_RESOURCE_DESC d{};
@@ -401,6 +407,10 @@ void encode_buffer_descriptor(uint32_t out[4], uint64_t base, uint64_t bytes, ui
 void write_shader_view(uint64_t dest, const D3D12_RESOURCE_DESC* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view,
                        uint64_t address) {
   if (!dest) return;
+  if (view.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+    write_record(dest, ViewKind::Structure, 0, view.RaytracingAccelerationStructure.Location);
+    return;
+  }
   if (view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
     const uint32_t stride = view.Buffer.StructureByteStride;
     const bool raw = (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;

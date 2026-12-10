@@ -18,7 +18,8 @@ namespace {
 
 constexpr int kKinds = static_cast<int>(MemoryKind::Count);
 constexpr const char* kNames[kKinds] = {"textures", "targets",     "target copies", "buffers", "uploads",
-                                        "readback", "lazy tiles",  "windows",       "scratch", "diagnostic"};
+                                        "readback", "lazy tiles",  "windows",       "scratch", "ray-tracing structures",
+                                        "diagnostic"};
 
 // Per kind and per memory (0 video memory, 1 the PC's RAM).
 struct Totals {

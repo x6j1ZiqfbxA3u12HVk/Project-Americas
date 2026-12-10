@@ -32,6 +32,7 @@ add_library(am_runtime STATIC
   hle/audio_streams.cpp
   hle/d3d12x.cpp
   hle/fidelityfx.cpp
+  hle/bvh_builder.cpp
   d3d12x/bindings.cpp
   d3d12x/native_views.cpp
   d3d12x/feedback.cpp
@@ -60,6 +61,7 @@ add_library(am_runtime STATIC
   d3d12x/pipeline_cache.cpp
   d3d12x/present.cpp
   d3d12x/queue.cpp
+  d3d12x/ray_tracing.cpp
   d3d12x/resource.cpp
   d3d12x/root_signature.cpp
   d3d12x/view_formats.cpp

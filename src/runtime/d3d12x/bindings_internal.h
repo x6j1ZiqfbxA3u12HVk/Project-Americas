@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <set>
@@ -95,25 +96,32 @@ constexpr uint32_t kLiveRounds = 600, kNewRounds = 200;
 enum : uint8_t { kWhyMade, kWhyCopy, kWhyGpuWrite, kWhyWatched, kWhyLive, kWhyWatcher, kWhyCount };
 constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load", "GPU write/map", "watched write", "live check", "watcher"};
 
-struct Texture {
+// The fields the upkeep's walks over every texture test (pick_live, the levels and uploads walks
+// of end_upkeep; ~64,000 textures in the world, walked 3-4 times a submission) come first, in the
+// first cache line of each, which they start (alignas): the rest after them.
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padded to the cache line: what the alignas asks
+struct alignas(64) Texture {
   uint64_t address = 0, size = 0;
-  uint64_t host_bytes = 0;  // our copy's video memory
-  // Levels on demand (AMERICAS_LEVELS_ON_DEMAND=1): the first level our copy has memory for (a
-  // reserved texture with tiles from that level on), 0 for a whole copy; and what a whole copy
-  // would take.
-  uint32_t first_level = 0;
-  uint64_t full_bytes = 0;
-  // Its view as made before the first level's clamp (levels on demand: the view made again when
-  // larger levels arrive, grow_levels).
-  D3D12_SHADER_RESOURCE_VIEW_DESC view_desc{};
-  D3D12_RESOURCE_DESC desc{};
-  TextureLayout layout;
+  uint64_t checksum = 0;  // of its bytes in title memory when last uploaded
   ComPtr<ID3D12Resource> resource;
+  // Rounds in a row that found it unchanged since it last changed; kLiveRounds and under: live,
+  // checked every round.
+  uint32_t quiet = kLiveRounds - kNewRounds;
+  // Levels on demand (AMERICAS_LEVELS_ON_DEMAND=1): the first level our copy has memory for (a
+  // reserved texture with tiles from that level on), 0 for a whole copy.
+  uint32_t first_level = 0;
   bool dirty = true;
   // An upload of its memory (all of it that has memory) is recorded. Until then its tiles hold
   // what the pool's last texture there left (texture_pool.cpp), which the draws would read: its
   // first upload is never left for a later upkeep (end_upkeep). False again when it grows levels.
   bool uploaded = false;
+  // Its memory is watched for writes (mem::watch_writes) since its last upload: neither hashed
+  // nor checked; a write marks it at the next submission. Watched where the title's CPU writes
+  // its bytes (gpu_write_ranges), when all of that is private read-write memory; textures in
+  // physical pages (the GPU's own mappings place those) are hashed instead.
+  bool watched = false;
+  uint8_t why = 0;  // what last marked it dirty (kWhy*): the upload statistics
   // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
   // writes mark their range; everything else marks the whole. Only the subresources there are
   // uploaded again (on the GPU path).
@@ -134,17 +142,14 @@ struct Texture {
     }
     dirty = true;
   }
-  uint8_t why = 0;               // what last marked it dirty (kWhy*): the upload statistics
-  uint32_t uploads_lately = 0;   // uploads since the last statistics line
-  uint64_t checksum = 0;  // of its bytes in title memory when last uploaded
-  // Rounds in a row that found it unchanged since it last changed; kLiveRounds and under: live,
-  // checked every round.
-  uint32_t quiet = kLiveRounds - kNewRounds;
-  // Its memory is watched for writes (mem::watch_writes) since its last upload: neither hashed
-  // nor checked; a write marks it at the next submission. Watched where the title's CPU writes
-  // its bytes (gpu_write_ranges), when all of that is private read-write memory; textures in
-  // physical pages (the GPU's own mappings place those) are hashed instead.
-  bool watched = false;
+  uint64_t host_bytes = 0;  // our copy's video memory
+  uint64_t full_bytes = 0;  // (levels on demand) what a whole copy would take
+  // Its view as made before the first level's clamp (levels on demand: the view made again when
+  // larger levels arrive, grow_levels).
+  D3D12_SHADER_RESOURCE_VIEW_DESC view_desc{};
+  D3D12_RESOURCE_DESC desc{};
+  TextureLayout layout;
+  uint32_t uploads_lately = 0;  // uploads since the last statistics line
   std::vector<std::pair<uint64_t, uint64_t>> watch_ranges;
   uint32_t view = 0;  // its view slot (the table's srv index)
   uint32_t words[8] = {};  // the T# it was made for (its entry in `images`)
@@ -157,6 +162,8 @@ struct Texture {
   // `slot_evict` (ref\Xiaohu-Victory-Nvidia-v1.9.14, resource.rs PROTECT_MS).
   uint64_t protect_until = 0;
 };
+#pragma warning(pop)
+static_assert(offsetof(Texture, dirty_hi) + sizeof(uint64_t) <= 64, "the walked fields in one cache line");
 constexpr uint64_t kProtectMs = 60000;
 
 struct Bindings;
