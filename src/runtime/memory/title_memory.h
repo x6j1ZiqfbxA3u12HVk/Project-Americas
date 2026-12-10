@@ -21,6 +21,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <memory>
 #include <shared_mutex>
 #include <vector>
 
@@ -232,6 +233,18 @@ class TitleMemory {
   uint64_t map_calls_ = 0, refused_ = 0;
   // Every address a view ever covered lies in [views_low_, views_high_): a cheap test first.
   std::atomic<uint64_t> views_low_{UINT64_MAX}, views_high_{0};
+  // The views as a flat table over the title's 40-bit address range, a 64 KiB page an entry: the
+  // slot + 1 under it (0: no view). Changed with views_ (under the lock alone), read without the
+  // lock (view_slot_at: in_physical_view, gpu_pages_at), so the title's mappings, which hold the
+  // lock through their system calls, no longer stall the threads that only ask (run 164: the
+  // uploads' write watches and the storage's notifications waited for them). Reserved whole,
+  // committed a host page at a time as views reach it; a bit per host page says it is.
+  static constexpr uint64_t kTableEntries = uint64_t{1} << 24;
+  static constexpr uint64_t kTablePageEntries = 4096 / sizeof(uint64_t);
+  std::atomic<uint64_t>* view_slots_ = nullptr;
+  std::unique_ptr<std::atomic<uint64_t>[]> view_slots_made_;  // kTableEntries / kTablePageEntries bits
+  uint64_t view_slot_at(uint64_t address) const;
+  void note_view_slots(uint64_t at, uint64_t pages, uint64_t first, bool mapped);
 };
 
 // VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2: Windows 10 1803 and later.

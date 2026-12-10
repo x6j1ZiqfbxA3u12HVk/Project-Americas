@@ -138,8 +138,44 @@ void* allocate_title_range(uint64_t size, uint32_t type, uint32_t protect) {
 TitleMemory::TitleMemory(MemoryOptions options) : options_(options) {
   static std::once_flag once;
   std::call_once(once, [] { AddVectoredExceptionHandler(1, &on_access_violation); });
+  view_slots_ = static_cast<std::atomic<uint64_t>*>(VirtualAlloc(nullptr, kTableEntries * sizeof(uint64_t), MEM_RESERVE, PAGE_READWRITE));
+  if (!view_slots_) logf("memory: no room for the views' table (error %lu): views are asked under the lock", GetLastError());
+  view_slots_made_.reset(new std::atomic<uint64_t>[kTableEntries / kTablePageEntries / 64]());
   std::unique_lock lock(g_instances_mutex);
   g_instances.push_back(this);
+}
+
+// Without the lock: the slot + 1 of the view over `address` (0: none, or the table is not there:
+// then the callers ask views_ under the lock).
+uint64_t TitleMemory::view_slot_at(uint64_t address) const {
+  const uint64_t entry = address / kPage;
+  if (!view_slots_ || entry >= kTableEntries) return 0;
+  const uint64_t page = entry / kTablePageEntries;
+  if (!((view_slots_made_[page / 64].load(std::memory_order_acquire) >> (page % 64)) & 1)) return 0;
+  return view_slots_[entry].load(std::memory_order_acquire);
+}
+
+// Under the lock alone: the table's entries for a view mapped (its slots from `first`) or
+// unmapped.
+void TitleMemory::note_view_slots(uint64_t at, uint64_t pages, uint64_t first, bool mapped) {
+  if (!view_slots_ || !pages) return;
+  const uint64_t from = at / kPage, to = std::min(from + pages, kTableEntries);
+  for (uint64_t page = from / kTablePageEntries; page * kTablePageEntries < to; ++page) {
+    std::atomic<uint64_t>& bits = view_slots_made_[page / 64];
+    const uint64_t bit = uint64_t{1} << (page % 64);
+    if (bits.load(std::memory_order_relaxed) & bit) continue;
+    if (!mapped) continue;  // never made: nothing to clear
+    if (!VirtualAlloc(view_slots_ + page * kTablePageEntries, 4096, MEM_COMMIT, PAGE_READWRITE)) {
+      logf("memory: the views' table cannot grow (error %lu)", GetLastError());
+      return;
+    }
+    bits.fetch_or(bit, std::memory_order_release);
+  }
+  for (uint64_t e = from; e < to; ++e) {
+    const uint64_t page = e / kTablePageEntries;
+    if (!((view_slots_made_[page / 64].load(std::memory_order_relaxed) >> (page % 64)) & 1)) continue;
+    view_slots_[e].store(mapped ? first + (e - from) + 1 : 0, std::memory_order_release);
+  }
 }
 
 TitleMemory::~TitleMemory() {
@@ -158,6 +194,7 @@ TitleMemory::~TitleMemory() {
   if (gpu_view_) UnmapViewOfFile(gpu_view_);
   if (section_) CloseHandle(section_);
   if (gpu_section_) CloseHandle(gpu_section_);
+  if (view_slots_) VirtualFree(view_slots_, 0, MEM_RELEASE);
 }
 
 // ---- allocations ----
@@ -721,6 +758,7 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first) {
     return false;
   }
   views_[at] = View{len, first};
+  note_view_slots(at, pages, first, true);
   if (listener_) listener_(at, pages, pool_page_code(first), slot_kind(first) == 2);
   uint64_t low = views_low_.load(), high = views_high_.load();
   while (at < low && !views_low_.compare_exchange_weak(low, at)) {
@@ -873,6 +911,7 @@ bool TitleMemory::commit_range(const void* address, uint64_t size) {
 bool TitleMemory::in_physical_view(const void* address, uint32_t* protection) const {
   const uint64_t a = reinterpret_cast<uint64_t>(address);
   if (a < views_low_.load(std::memory_order_relaxed) || a >= views_high_.load(std::memory_order_relaxed)) return false;
+  if (!protection && view_slots_ && a / kPage < kTableEntries) return view_slot_at(a) != 0;
   std::shared_lock lock(mutex_);
   uint64_t at = 0;
   if (!view_at(a, &at)) return false;
@@ -889,6 +928,7 @@ void TitleMemory::unmap(uint64_t base, uint64_t size) {
   for (; it != views_.end() && it->first < end; ++it) hit.push_back(*it);
   for (const auto& [at, v] : hit) {
     views_.erase(at);
+    note_view_slots(at, v.size / kPage, v.first, false);
     if (listener_) listener_(at, v.size / kPage, -1, false);
     placeholders().unmap_view(GetCurrentProcess(), ptr(at), MEM_PRESERVE_PLACEHOLDER);
     // The parts of the view outside the range stay mapped.
@@ -959,6 +999,13 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
 }
 
 void TitleMemory::gpu_pages_at(uint64_t address, uint64_t count, int64_t* out) const {
+  if (view_slots_ && (address + count * kPage) / kPage <= kTableEntries) {
+    for (uint64_t k = 0; k < count; ++k) {
+      const uint64_t slot = view_slot_at(address + k * kPage);
+      out[k] = slot ? pool_page_code(slot - 1) : -1;
+    }
+    return;
+  }
   std::shared_lock lock(mutex_);
   for (uint64_t k = 0; k < count; ++k) {
     uint64_t at = 0;

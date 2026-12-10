@@ -247,3 +247,40 @@ XMemMapPhysicalPages' MapViewOfFile3/UnmapViewOfFile2 (map_view 72, unmap 53 per
 gpu_pages_at did not move. The frame rate did not move either (world 1-10 a second, as run 162):
 the lock was not what bounds it. The run lost the device at 21:08:30 in 0cef80d5 (a page fault at
 0x1dc4af000; run 163's was at 0xfc543ecc0000, the same program).
+
+### What bounds the world's frame (runs 163-164)
+
+Not the GPU (38% busy) and not the title memory's lock (run 164 cut its waits 4x, the frame rate
+did not move). The direct and compute queues hand values back and forth through memory waits many
+times a frame (run 163: about 20 hops in the 556 ms from one present to the next); each hop is a
+submission, and every submission pays the whole upkeep on the submitting thread before its lists
+go: run 164 in the world, 40-260 ms a submission, of it choosing uploads 18 ms (write watches 8.8,
+lazy-pool copies 4.4, CPU reads 4.2, levels grown 3.8), the page table 7.7, live hashes 6.6, the
+live check 2.1 (per submission, means over 79). On the console a hop costs the GPU microseconds.
+So the frame is (hops x upkeep): what must shrink is the upkeep a submission pays before its lists
+can go, not any one lock.
+
+How ref\lobomfz--victory-xmem finds the title's writes (victory-gpu watch.rs): title GPU memory is
+reserved with MEM_WRITE_WATCH (the kernel's dirty bit per 4 KiB page, read and reset in batches),
+physical-page views by a read-only 64 KiB block and the first write's fault; no checksums. Ours
+protects each texture as it is uploaded (a VirtualProtect a texture, 8.8 ms a submission) and
+hashes the ones it cannot watch (live hashes). Design to write before code: the upkeep's parts by
+what the next lists need (uploads of the textures they name) and what can run beside the
+submissions (the hashing, the page table's flush of pages no list of this submission names).
+
+### Runs 166-167: the views as a flat table; heap indices clamped
+
+The title memory keeps its views also as a flat table (slot + 1 per 64 KiB of the 40-bit title
+address range, committed a host page at a time), read without the lock by in_physical_view
+(without the protection) and gpu_pages_at. Run 167: neither waits any more (run 164: gpu_pages_at
+928 samples, the write watches' in_physical_view 454). The frame rate did not move (world 1-2 a
+second while it streams, 15 while it does not), as the section above says it would not.
+
+0cef80d5's page faults (runs 126, 163, 164): its material records give a view index of 0xFFFFFFFF
+("none") that it puts through the heap unchecked; past the host heap's end, on AMD, a wild address.
+Host view heaps are now 2^21 slots and sampler heaps 2048, every slot past the title's null, and
+the lifter clamps every heap index that is not a constant to the last (shader/lift.h; as
+ref\lobomfz--victory-xmem's VIEW_LIMIT). 0cef80d5 re-lifted so: run 167 ran past frame 1792 (163
+and 164 lost the device near 1500). 18,080 other lifted programs have such indices; their re-lift
+waits for the user. Run 166 crashed on the title's CPU at game+0x540abf5 reading 0x2a24c during the
+world's load: the same place as run 40 (12-08, before these changes), not seen in 167.
