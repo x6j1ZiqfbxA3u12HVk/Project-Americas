@@ -100,30 +100,6 @@ constexpr XboxOp kGatherLevel[] = {{"xbox.GatherLevelRed.float", 256},
                                    {"xbox.GatherLevelBlue.float", 258},
                                    {"xbox.GatherLevelAlpha.float", 259}};
 
-// PSV0's resource types by the console's classes (0 SRV, 1 sampler, 2 CBV, 3 UAV).
-bool same_class(uint32_t psv_type, uint8_t console_kind) {
-  switch (console_kind) {
-    case 0: return psv_type >= 3 && psv_type <= 5;
-    case 1: return psv_type == 1;
-    case 2: return psv_type == 2;
-    case 3: return psv_type >= 6 && psv_type <= 9;
-    default: return false;
-  }
-}
-
-// The PSV0 resource a used resource is (same class, its register in the range); nullptr if none
-// or several (registers of one class in two spaces).
-const LiftResource* psv_for(const LiftInfo& info, uint8_t console_kind, uint32_t reg) {
-  const LiftResource* found = nullptr;
-  for (const LiftResource& r : info.resources) {
-    if (same_class(r.type, console_kind) && reg >= r.lo && reg <= r.hi) {
-      if (found) return nullptr;
-      found = &r;
-    }
-  }
-  return found;
-}
-
 uint32_t bit_reverse(uint32_t x) {
   uint32_t r = 0;
   for (int k = 0; k < 32; ++k) r |= ((x >> k) & 1u) << (31 - k);
@@ -271,6 +247,18 @@ struct Lifter {
 
   Value f32(Value i) { return m.bitcast(i, m.f32()); }
   Value i32(Value f) { return m.bitcast(f, m.i32()); }
+  // ---- Ray tracing (docs/notes/decompile-rt.md) ----
+  // A walk of the console's structures is lifted as the console code has it, with three internal
+  // operations that only the walk recognition reads (dxil.cpp ray_queries), never emitted:
+  // `am.rt.desc` (dword k of a structure's descriptor), `am.rt.load` (a dword of memory by
+  // address: the address's halves, a 32-bit offset, the immediate) and `am.rt.test32` /
+  // `am.rt.test64` (the node test: the node pointer, the ray's extent, origin, direction and
+  // inverse direction, the T#'s four dwords; its four result dwords).
+  Value rt_call(const char* name, dxil::Type ret, const std::vector<Value>& args) {
+    std::vector<dxil::Type> params;
+    for (const Value a : args) params.push_back(m.type_of(a));
+    return m.call(m.declare(name, m.function(ret, params), dxil::Attr::ReadOnly), args);
+  }
   bool uniform(Value x) const { return m.is_constant(x) || uniform_values.count(x) != 0; }
   Value mark(Value x, bool is_uniform) {
     if (is_uniform) uniform_values.insert(x);
@@ -396,6 +384,10 @@ struct Lifter {
       kind = d.kind;
     } else if (const LiftResource* r = psv_for(info, p.used[index].kind, p.used[index].reg)) {
       kind = r->kind;
+    }
+    if (kind == static_cast<uint32_t>(dxil::ResourceKind::RTAccelerationStructure) && k < 8) {
+      out = mark(rt_call("am.rt.desc", m.i32(), {m.u32(index), m.u32(k)}), true);
+      return true;
     }
     if (is_buffer(kind) && k == 2) {
       const Value d = dims_call(index, static_cast<dxil::ResourceKind>(kind));
@@ -671,6 +663,9 @@ struct Lifter {
       out = s[f].v;
       return true;
     }
+    // VCC or EXEC holding a lane mask, read as data (the coherent walk's lane counts,
+    // decompile-rt.md): the running lanes' bits, as for any SGPR (scalar: WaveActiveBallot).
+    if ((f == kVcc || f == kVcc + 1 || f == kExecLo || f == kExecHi) && (s[f].kind == SKind::Mask || s[f].kind == SKind::MaskHi)) return scalar(f, out);
     if (f == kVcc || f == kExecLo) return fail(std::string(f == kVcc ? "VCC" : "EXEC") + " read as data");
     return fail("source operand " + std::to_string(f));
   }
@@ -695,6 +690,15 @@ struct Lifter {
         out = m.boolean(c != 0);
         return true;
       }
+    }
+    // A word of data used as a lane mask (the coherent walk's masks made with scalar logic,
+    // decompile-rt.md): each lane's bit of it (wave64: of the pair, the lane's half).
+    if (f < kVcc && s[f].kind == SKind::Value && s[f].v != kNone && (!wave64 || (f + 1 < kVcc && s[f + 1].kind == SKind::Value && s[f + 1].v != kNone))) {
+      const Value lane = m.dx_call(111, "waveGetLaneIndex", kNone, m.i32(), {}, dxil::Attr::ReadOnly, {});
+      Value word = i32(s[f].v);
+      if (wave64) word = m.select(m.cmp(dxil::Pred::IUlt, lane, m.u32(32)), word, i32(s[f + 1].v));
+      out = m.cmp(dxil::Pred::INe, m.and_(m.lshr(word, m.and_(lane, m.u32(31))), m.u32(1)), m.u32(0));
+      return true;
     }
     return fail("s" + std::to_string(f) + " used as a lane mask");
   }
@@ -2367,6 +2371,8 @@ struct Lifter {
             if (same_class(r.type, u.kind) && u.reg >= r.lo && u.reg <= r.hi) d.bytes = u.stride;
           }
           if (d.bytes == 0) return fail("a structured buffer's stride");
+        } else if (r.kind == static_cast<uint32_t>(dxil::ResourceKind::RTAccelerationStructure) && r.type <= 5) {
+          // A ray-tracing structure (decompile-rt.md): the PC form's RayQuery traces it.
         } else if (r.kind == 0 || r.kind > static_cast<uint32_t>(dxil::ResourceKind::StructuredBuffer)) {
           return fail("PSV0 resource kind " + std::to_string(r.kind));
         }
@@ -2597,8 +2603,19 @@ struct Lifter {
     if (name == "v_readlane_b32" && lane_f < kVcc && s[lane_f].kind == SKind::Value && s[lane_f].v != kNone) {
       const uint32_t src = x.field(Field::SRC0), sd = x.field(Field::VDST);
       if (src < 256) return fail("v_readlane_b32 of a scalar operand");
-      if (spills_of(src - 256)) return fail("v_readlane_b32 of a spill register at a lane a register chooses");
-      const Value a = v[src - 256];
+      Value a = v[src - 256];
+      if (spills_of(src - 256)) {
+        // A register that is both a value and the store of scalars in some lanes (the coherent
+        // walk's per-wave values, decompile-rt.md): each lane's word, the spilled lanes theirs.
+        const Value lane_index = m.dx_call(111, "waveGetLaneIndex", kNone, m.i32(), {}, dxil::Attr::ReadOnly, {});
+        Value per = a == kNone ? m.undef(m.i32()) : i32(a);
+        for (const auto& [k, val] : spills) {
+          if (k / 64 != src - 256) continue;
+          if (val.kind != SKind::Value || val.v == kNone) return fail("v_readlane_b32 at a lane a register chooses of a spilled non-value");
+          per = m.select(m.cmp(dxil::Pred::IEq, lane_index, m.u32(k % 64)), i32(val.v), per);
+        }
+        a = per;
+      }
       if (a == kNone) return fail("v" + std::to_string(src - 256) + " read before written");
       if (sd >= kVcc) return fail("v_readlane_b32 to s" + std::to_string(sd));
       const Value r = m.dx_call(117, "waveReadLaneAt", m.i32(), m.i32(), {m.i32(), m.i32()}, dxil::Attr::None, {i32(a), i32(s[lane_f].v)});
@@ -3870,6 +3887,26 @@ struct Lifter {
       scc = kNone;
       return true;
     }
+    if (name == "s_lshr_b64" && s0 + 1 < kVcc) {
+      // A 64-bit uniform shifted right by a constant (a structure's base address >> 3, the 64-bit
+      // node test's node pointers; decompile-rt.md): the halves' shifts, the bits that cross.
+      Value k, lo, hi;
+      uint32_t sh = 0;
+      if (!source(s1, x, k) || !constant(k, sh) || sh > 63) return fail(std::string(name) + " by a variable");
+      if (!scalar(s0, lo) || !scalar(s0 + 1, hi)) return false;
+      const bool u = uniform(lo) && uniform(hi);
+      Value rl, rh;
+      if (sh == 0) rl = lo, rh = hi;
+      else if (sh >= 32) rl = shift(dxil::Bin::LShr, hi, m.u32(sh - 32)), rh = m.u32(0);
+      else {
+        rl = m.or_(shift(dxil::Bin::LShr, lo, m.u32(sh)), shift(dxil::Bin::Shl, hi, m.u32(32 - sh)));
+        rh = shift(dxil::Bin::LShr, hi, m.u32(sh));
+      }
+      s[dst] = {SKind::Value, mark(rl, u)};
+      s[dst + 1] = {SKind::Value, mark(rh, u)};
+      scc = mark(m.cmp(dxil::Pred::INe, m.or_(rl, rh), m.u32(0)), u);
+      return true;
+    }
     if (name == "s_lshl_b64" && s0 + 1 < kVcc && (s[s0].kind == SKind::Value || s[s0].kind == SKind::RootConst) &&
         (s[s0 + 1].kind == SKind::Value || s[s0 + 1].kind == SKind::RootConst)) {
       // A 64-bit uniform shifted by a constant: the low half the low half's shift; the high half
@@ -3983,6 +4020,15 @@ struct Lifter {
     }
     Value a, b;
     if (!source(s0, x, a) || !source(s1, x, b)) return false;
+    // A 64-bit add's halves (an address by value, decompile-rt.md): s_add_u32's carry out in SCC,
+    // s_addc_u32 adds it.
+    if (name == "s_addc_u32") {
+      if (scc == kNone) return fail("s_addc_u32 on a carry the lifter does not know");
+      const Value c = m.cast(dxil::Cast::ZExt, scc, m.i32());
+      const Value r = m.add(m.add(a, b), c);
+      scc = kNone;
+      return set_scalar(dst, r);
+    }
     Value r = kNone;
     bool logic = false;  // SCC: the result is not 0
     if (name == "s_add_u32" || name == "s_add_i32") r = m.add(a, b);
@@ -4038,6 +4084,7 @@ struct Lifter {
     }
     if (r == kNone) return fail(std::string(name));
     if (name != "s_mul_i32") scc = logic ? m.cmp(dxil::Pred::INe, r, m.u32(0)) : kNone;
+    if (name == "s_add_u32") scc = m.cmp(dxil::Pred::IUlt, r, a);  // the carry out
     return set_scalar(dst, r);
   }
 
@@ -4314,6 +4361,14 @@ struct Lifter {
       }
       if (soff != kNull) return fail(std::string(name) + " with a register offset");
       const bool hi_ok = (hi.kind == SKind::TableHi && hi.a == lo.a) || (hi.kind == SKind::Value && constant(hi.v, c) && c == 0);
+      if (lo.kind == SKind::Value && hi.kind == SKind::Value && !hi_ok) {
+        // A 64-bit address held as a value (a structure's header; decompile-rt.md): rt_call loads.
+        for (uint32_t k = 0; k < count; ++k) {
+          s[dst + k] = {SKind::Value, mark(rt_call("am.rt.load", m.i32(), {i32(lo.v), i32(hi.v), m.u32(0), m.u32(static_cast<uint32_t>(imm) + 4 * k)}),
+                                            uniform(lo.v) && uniform(hi.v))};
+        }
+        return true;
+      }
       if (lo.kind != SKind::TableLo || !hi_ok) {
         return fail(std::string(name) + " from s[" + std::to_string(base) + ":" + std::to_string(base + 1) + "] (not a root table)");
       }
@@ -6211,14 +6266,30 @@ struct Lifter {
       return true;
     }
     if (it == std::end(kLoads)) return fail(std::string(name));
-    if (x.field(Field::SADDR) != kNull) return fail(std::string(name) + " at a scalar address");
     uint32_t addr = 0;
     Value off = kNone;
-    if (!table_of(v[x.field(Field::ADDR)], addr, off)) return fail(std::string(name) + " not of a static const table");
+    if (x.field(Field::SADDR) != kNull || !table_of(v[x.field(Field::ADDR)], addr, off)) return rt_load(x, it->second);
     const int32_t imm = static_cast<int32_t>(x.field(Field::OFFSET) << 20) >> 20;
     Value out[4];
     if (!table_read(name, addr + static_cast<uint32_t>(imm), off, it->second, out)) return false;
     for (uint32_t j = 0; j < it->second; ++j) v[x.field(Field::VDST) + j] = mark(out[j], uniform(v[x.field(Field::ADDR)]));
+    return true;
+  }
+  // A load by address that is not of a static table: a walk's node or structure read (rt_call).
+  bool rt_load(const rd::Instruction& x, uint32_t n) {
+    const uint32_t a = x.field(Field::ADDR), sa = x.field(Field::SADDR);
+    Value lo = kNone, hi = kNone, voff = m.u32(0);
+    if (sa == kNull) {
+      lo = v[a], hi = v[a + 1];
+    } else {
+      if (!scalar(sa, lo) || !scalar(sa + 1, hi)) return false;
+      voff = v[a];
+    }
+    if (lo == kNone || hi == kNone || voff == kNone) return fail("a load by address read before written");
+    const int32_t imm = static_cast<int32_t>(x.field(Field::OFFSET) << 20) >> 20;
+    for (uint32_t j = 0; j < n; ++j) {
+      v[x.field(Field::VDST) + j] = mark(rt_call("am.rt.load", m.i32(), {i32(lo), i32(hi), i32(voff), m.u32(static_cast<uint32_t>(imm) + 4 * j)}), false);
+    }
     return true;
   }
   // `n` dwords of the table holding code byte `at` + the byte offset `off`.
@@ -7222,8 +7293,35 @@ struct Lifter {
     return true;
   }
 
+  // The node test (rt_call): its addresses in order (VADDR, or the NSA list), its T#, four results.
+  bool node_test(const rd::Instruction& x, std::string_view name) {
+    const bool wide = name == "image_bvh64_intersect_ray";
+    if (x.field(Field::A16)) return fail(std::string(name) + " with 16-bit addresses (not lifted yet)");
+    const bool nsa = x.has_field(Field::NSA) && x.field(Field::NSA) != 0;
+    static const Field kNsa[] = {Field::VADDRA, Field::VADDRB, Field::VADDRC, Field::VADDRD, Field::VADDRE, Field::VADDRF,
+                                 Field::VADDRG, Field::VADDRH, Field::VADDRI, Field::VADDRJ, Field::VADDRK, Field::VADDRL};
+    std::vector<Value> args;
+    for (uint32_t j = 0; j < (wide ? 12u : 11u); ++j) {
+      const uint32_t r = nsa && j > 0 ? x.field(kNsa[j - 1]) : x.field(Field::VADDR) + j;
+      if (v[r] == kNone) return fail("v" + std::to_string(r) + " read before written");
+      args.push_back(i32(v[r]));
+    }
+    const uint32_t t = x.field(Field::SRSRC) * 4;
+    for (uint32_t k = 0; k < 4; ++k) {
+      Value w = kNone;
+      if (!scalar(t + k, w)) return false;
+      args.push_back(i32(w));
+    }
+    const dxil::Type i = m.i32();
+    const Value res = rt_call(wide ? "am.rt.test64" : "am.rt.test32", m.named_struct("am.rt.result", {i, i, i, i}), args);
+    for (uint32_t k = 0; k < 4; ++k) v[x.field(Field::VDATA) + k] = mark(m.extract(res, k), false);
+    return true;
+  }
+
   bool mimg(const rd::Instruction& x, std::string_view name) {
     const std::string nm(name);
+    // (The node test has R128 set, as the ISA asks of it.)
+    if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") return node_test(x, name);
     if (x.field(Field::TFE) || x.field(Field::LWE) || x.field(Field::R128)) return fail(nm + " (tfe, lwe or r128)");
     const bool a16 = x.field(Field::A16) != 0;
     const bool d16 = x.field(Field::D16) != 0;
@@ -7233,6 +7331,7 @@ struct Lifter {
     }
     if (name.starts_with("image_atomic_")) return image_atomic(x, name);
     if (name == "image_get_resinfo") return resinfo(x, name);
+    if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") return node_test(x, name);
     enum class K { Load, LoadMip, Store, Sample, SampleLz, SampleL, GatherLz, GatherL, SampleCLz, SampleB, SampleD, SampleC, GetLod } k;
     if (name == "image_load") k = K::Load;
     else if (name == "image_load_mip") k = K::LoadMip;
@@ -9366,233 +9465,7 @@ struct Lifter {
   }
 };
 
-uint32_t rd32(std::span<const uint8_t> d, size_t at) {
-  uint32_t v = 0;
-  if (at + 4 <= d.size()) std::memcpy(&v, d.data() + at, 4);
-  return v;
-}
-
-void put32(std::vector<uint8_t>& b, uint32_t v) {
-  for (int k = 0; k < 4; ++k) b.push_back(static_cast<uint8_t>(v >> (8 * k)));
-}
-
-void set32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
-  for (int k = 0; k < 4; ++k) b[at + k] = static_cast<uint8_t>(v >> (8 * k));
-}
-
 }  // namespace
-
-// PSV0 (DxilPipelineStateValidation.h): u32 runtime info size, the info (PSVRuntimeInfo0..3:
-// stage data, wave lanes, then the stage, signature counts, thread group, the entry's name),
-// u32 resource count, u32 entry size, the entries (type, space, lower, upper; then kind and
-// flags from version 2), then the string table (u32 size, the strings).
-bool read_psv0(std::span<const uint8_t> d, LiftInfo& out, std::string& error) {
-  out = {};
-  const uint32_t info_size = rd32(d, 0);
-  size_t at = 4 + static_cast<size_t>(info_size);
-  if (info_size < 24 || at + 4 > d.size()) {
-    error = "PSV0 too short";
-    return false;
-  }
-  if (info_size >= 48) {
-    for (int k = 0; k < 3; ++k) out.threads[k] = rd32(d, 4 + 36 + 4 * k);
-  }
-  const uint32_t count = rd32(d, at);
-  at += 4;
-  if (count) {
-    const uint32_t size = rd32(d, at);
-    at += 4;
-    if (size < 16 || at + static_cast<size_t>(size) * count > d.size()) {
-      error = "PSV0 resources past the part";
-      return false;
-    }
-    for (uint32_t k = 0; k < count; ++k, at += size) {
-      LiftResource r;
-      r.type = rd32(d, at);
-      r.space = rd32(d, at + 4);
-      r.lo = rd32(d, at + 8);
-      r.hi = rd32(d, at + 12);
-      r.kind = size >= 24 ? rd32(d, at + 16) : 0;
-      out.resources.push_back(r);
-    }
-  }
-  if (info_size >= 52 && at + 4 <= d.size()) {
-    const uint32_t strings = rd32(d, at);
-    const size_t base = at + 4;
-    const uint32_t name = rd32(d, 4 + 48);
-    if (base + strings <= d.size() && name < strings) {
-      const char* p = reinterpret_cast<const char*>(d.data() + base + name);
-      out.entry.assign(p, strnlen(p, strings - name));
-    }
-  }
-  return true;
-}
-
-bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error) {
-  out = {};
-  // A VS may have an input layout (the flag does not change its code: lab, decompile-vs.md).
-  out.input_layout = program.stage == HwStage::Vs;
-  // D3D12's range types from the console's classes (0 SRV, 1 sampler, 2 CBV, 3 UAV).
-  static const uint8_t range_type[] = {0, 3, 2, 1};
-  uint32_t slots = 0, spare_space = 1000;
-  for (const RootArrival& r : program.root_layout) {
-    if (r.root == 5) out.resource_heap = true;
-    if (r.root == 6) out.sampler_heap = true;
-    if (r.root == 4) {
-      LiftSampler sm{r.base_register, spare_space++};
-      for (const UsedResource& u : program.used) {
-        const LiftResource* p = u.root == 4 && u.reg == r.base_register ? psv_for(info, 1, u.reg) : nullptr;
-        if (p) sm.space = p->space;
-      }
-      out.static_samplers.push_back(sm);
-      continue;
-    }
-    if (r.root == 2 || r.root > 6) {
-      error = "root type " + std::to_string(r.root);
-      return false;
-    }
-    if (r.root <= 3) slots = std::max<uint32_t>(slots, r.slot + 1u);
-  }
-  out.parameters.resize(slots);
-  std::vector<bool> seen(slots, false);
-  for (const RootArrival& r : program.root_layout) {
-    if (r.root > 3) continue;
-    LiftParameter& prm = out.parameters[r.slot];
-    // The used resource at this place, and what PSV0 says of it.
-    const UsedResource* used = nullptr;
-    for (const UsedResource& u : program.used) {
-      if (u.slot == r.slot && u.root == r.root && (r.root != 3 || u.table_offset == r.table_offset) && u.kind < 4) used = &u;
-    }
-    const LiftResource* psv = used ? psv_for(info, used->kind, used->reg) : nullptr;
-    if (used && !psv) {
-      error = "root parameter " + std::to_string(r.slot) + ": its used resource is not one PSV0 resource";
-      return false;
-    }
-    if (r.root == 3) {
-      prm.type = 0;
-      LiftRange range;
-      range.reg = r.base_register;
-      range.type = used ? range_type[used->kind] : 0;
-      range.space = psv ? psv->space : spare_space++;
-      // Console descriptors: 32 bytes a resource, 16 a sampler.
-      range.offset = range.type == 3 ? r.table_offset / 4 : r.table_offset / 8;
-      prm.ranges.push_back(range);
-    } else if (r.root == 0) {
-      prm.type = 1;
-      prm.reg = r.base_register;
-      prm.space = psv ? psv->space : spare_space++;
-      prm.count = r.sgprs;
-    } else {
-      prm.type = used ? (used->kind == 2 ? 2 : used->kind == 3 ? 4 : 3) : 3;
-      prm.reg = r.base_register;
-      prm.space = psv ? psv->space : spare_space++;
-    }
-    seen[r.slot] = true;
-  }
-  for (uint32_t k = 0; k < slots; ++k) {
-    if (!seen[k]) {
-      error = "root parameter " + std::to_string(k) + " has no layout entry";
-      return false;
-    }
-  }
-  return true;
-}
-
-// RTS0, version 1.1: u32 version (2), parameter count and offset, static sampler count and
-// offset, flags; the parameters (type, visibility, payload offset); their payloads (a table:
-// range count and offset, ranges of type, count, register, space, flags, offset; constants:
-// register, space, count; a descriptor: register, space, flags); the static samplers (13 u32).
-std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs) {
-  std::vector<uint8_t> p;
-  const uint32_t n = static_cast<uint32_t>(rs.parameters.size());
-  put32(p, 2);
-  put32(p, n);
-  put32(p, 24);
-  put32(p, static_cast<uint32_t>(rs.static_samplers.size()));
-  put32(p, 0);  // set below
-  uint32_t flags = 0;
-  if (rs.resource_heap) flags |= 0x400;  // D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-  if (rs.sampler_heap) flags |= 0x800;   // D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
-  if (rs.input_layout) flags |= 0x1;     // D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-  put32(p, flags);
-  const size_t headers = p.size();
-  for (uint32_t k = 0; k < n; ++k) {
-    put32(p, rs.parameters[k].type);
-    put32(p, 0);  // D3D12_SHADER_VISIBILITY_ALL
-    put32(p, 0);  // set below
-  }
-  for (uint32_t k = 0; k < n; ++k) {
-    const LiftParameter& prm = rs.parameters[k];
-    set32(p, headers + 12 * k + 8, static_cast<uint32_t>(p.size()));
-    if (prm.type == 0) {
-      put32(p, static_cast<uint32_t>(prm.ranges.size()));
-      put32(p, static_cast<uint32_t>(p.size() + 4));
-      for (const LiftRange& r : prm.ranges) {
-        put32(p, r.type);
-        put32(p, 1);
-        put32(p, r.reg);
-        put32(p, r.space);
-        put32(p, r.type == 3 ? 0u : 1u);  // DESCRIPTORS_VOLATILE (samplers: none)
-        put32(p, r.offset);
-      }
-    } else if (prm.type == 1) {
-      put32(p, prm.reg);
-      put32(p, prm.space);
-      put32(p, prm.count);
-    } else {
-      put32(p, prm.reg);
-      put32(p, prm.space);
-      put32(p, 0);
-    }
-  }
-  set32(p, 16, static_cast<uint32_t>(p.size()));
-  for (const LiftSampler& sm : rs.static_samplers) {
-    const float max_lod = 3.402823466e+38f;
-    const auto fbits = [](float f) {
-      uint32_t b = 0;
-      std::memcpy(&b, &f, 4);
-      return b;
-    };
-    uint32_t desc[13] = {0x15 /* linear */, 1, 1, 1, 0, 16, 4 /* LESS_EQUAL */, 2 /* opaque white */, 0, fbits(max_lod),
-                         sm.reg, sm.space, 0};
-    if (sm.known) {
-      // The S# words back to D3D12_STATIC_SAMPLER_DESC (calibrated with the GDK's compiler:
-      // docs/notes/decompile.md, Images).
-      const uint32_t w0 = sm.words[0], w1 = sm.words[1], w2 = sm.words[2], w3 = sm.words[3];
-      static const uint32_t address[8] = {1 /* wrap */, 2 /* mirror */, 3 /* clamp */, 5 /* mirror once */, 3, 3, 4 /* border */, 3};
-      const uint32_t mag = (w2 >> 20) & 3, min = (w2 >> 22) & 3, mip = ((w2 >> 26) & 3) == 2 ? 1u : 0u;
-      const uint32_t reduction = (w0 >> 29) & 3;  // 1 minimum, 2 maximum: D3D12's 2, 3
-      // A comparison sampler's filter is a COMPARISON one (reduction 1; the S# only has the
-      // compare function, the instruction says it compares).
-      const uint32_t red = reduction ? reduction + 1 : sm.cmp ? 1 : 0;
-      desc[0] = (mag == 3 || min == 3) ? (0x55u | red << 7) : ((min & 1) << 4 | (mag & 1) << 2 | mip | red << 7);
-      desc[1] = address[w0 & 7];
-      desc[2] = address[(w0 >> 3) & 7];
-      desc[3] = address[(w0 >> 6) & 7];
-      desc[4] = fbits(static_cast<float>(static_cast<int32_t>((w2 & 0x3fff) << 18) >> 18) / 256.0f);
-      desc[5] = 1u << ((w0 >> 9) & 7);
-      desc[6] = ((w0 >> 12) & 7) + 1;
-      desc[7] = (w3 >> 30) & 3;
-      desc[8] = fbits(static_cast<float>(w1 & 0xfff) / 256.0f);
-      desc[9] = (w1 >> 12 & 0xfff) == 0xfff ? fbits(max_lod) : fbits(static_cast<float>(w1 >> 12 & 0xfff) / 256.0f);
-    }
-    for (const uint32_t w : desc) put32(p, w);
-  }
-  // The DXBC container: magic, hash (zero), version 1, size, one part.
-  std::vector<uint8_t> c;
-  c.insert(c.end(), {'D', 'X', 'B', 'C'});
-  c.resize(20, 0);
-  put32(c, 1);
-  put32(c, 0);  // set below
-  put32(c, 1);
-  put32(c, 36);
-  c.insert(c.end(), {'R', 'T', 'S', '0'});
-  put32(c, static_cast<uint32_t>(p.size()));
-  c.insert(c.end(), p.begin(), p.end());
-  set32(c, 24, static_cast<uint32_t>(c.size()));
-  return c;
-}
-
 // An if's true side the back end laid out after the false side's start (LLVM's block placement):
 // `P: s_branch B` over the else's EXEC flip H (right after P), the true side [B, J) ending
 // `J: s_branch T`, and T, a block past the program's end, `s_branch H` back. The walk goes

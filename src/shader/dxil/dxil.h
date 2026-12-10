@@ -90,7 +90,7 @@ struct BlockInfo {
 // Resource kinds and classes as DXIL numbers them.
 enum class ResourceKind : uint8_t {
   Texture1D = 1, Texture2D, Texture2DMS, Texture3D, TextureCube, Texture1DArray, Texture2DArray, Texture2DMSArray,
-  TextureCubeArray, TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, Sampler,
+  TextureCubeArray, TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, Sampler, TBuffer, RTAccelerationStructure,
 };
 enum class ResourceClass : uint8_t { Srv, Uav, CBuffer, Sampler };
 

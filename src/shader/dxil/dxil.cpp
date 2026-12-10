@@ -585,6 +585,10 @@ uint32_t Module::declare_resource(const Resource& r) {
                         {array(i8_, r.bytes)});
       ext = md_node({md_u32(1), md_u32(r.bytes)});  // tag 1: the stride
       flags_ |= kFlagRawBuffers;
+    } else if (r.kind == ResourceKind::RTAccelerationStructure) {
+      // DXC's declaration of a RaytracingAccelerationStructure: element type tag i32 (4).
+      st = named_struct("struct.RaytracingAccelerationStructure", {i32_});
+      ext = md_node({md_u32(0), md_u32(4)});
     } else {
       need(r.comps >= 1 && r.comps <= 4, "a typed resource of more than four components");
       const Type elem = r.comp_type == 9 ? f32_ : r.comp_type == 8 ? f16_ : r.comp_type == 6 || r.comp_type == 7 ? i64_ : i32_;
@@ -630,7 +634,7 @@ Value Module::annotate(Value handle, uint32_t resource) {
     p0 = static_cast<uint32_t>(ResourceKind::Sampler) | (r.cmp ? kPropsSamplerCmp : 0u);
   } else if (r.kind == ResourceKind::StructuredBuffer) {
     p1 = r.bytes;
-  } else if (r.kind != ResourceKind::RawBuffer) {
+  } else if (r.kind != ResourceKind::RawBuffer && r.kind != ResourceKind::RTAccelerationStructure) {
     p1 = r.comp_type | (uint32_t{r.comps} << 8);
   }
   const Value props = aggregate(res_props_, {u32(p0), u32(p1)});
