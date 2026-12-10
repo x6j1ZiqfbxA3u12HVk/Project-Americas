@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -83,10 +84,13 @@ const std::map<std::string, std::string> learned_moves = [] {
 }();
 // A mesh program's output registers no pixel program it can pair with reads (scripts/ms-unread.py,
 // C:\Project Americas\cache\shaders\lift-ms-unread.tsv: name, tab, registers by commas): the PC
-// form leaves them out where its outputs pass D3D12's 32 KiB (lift.cpp).
+// form leaves them out where its outputs pass D3D12's 32 KiB (lift.cpp). AMERICAS_LIFT_MS_UNREAD
+// names another table: one pixel program's (scripts/ms-pair.py, a mesh program's pair lift).
 const std::map<std::string, std::vector<uint32_t>> ms_unread = [] {
   std::map<std::string, std::vector<uint32_t>> out;
-  std::ifstream f(AM_LIFT_MS_UNREAD_FILE);
+#pragma warning(suppress : 4996)
+  const char* other = std::getenv("AMERICAS_LIFT_MS_UNREAD");
+  std::ifstream f(other ? other : AM_LIFT_MS_UNREAD_FILE);
   for (std::string line; std::getline(f, line);) {
     const size_t tab = line.find('	');
     if (line.empty() || line[0] == '#' || tab == std::string::npos) continue;

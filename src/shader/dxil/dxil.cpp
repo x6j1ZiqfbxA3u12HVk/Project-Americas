@@ -876,6 +876,54 @@ bool Module::compute_order(std::string& error) {
   return true;
 }
 
+// A pixel program's arbitrary inputs no loadInput or attributeAtVertex reads: out of its signature,
+// the others' ids renumbered in their reads.
+void Module::drop_unread_inputs() {
+  std::vector<uint8_t> read(inputs_.size(), 0);
+  std::vector<Inst*> reads;
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].insts) {
+      Inst& in = insts_[ii];
+      if (in.op != Op::Call || (in.result != kNone && resolve(in.result) != in.result)) continue;
+      const std::string& n = functions_[values_[in.ops[0]].bits].name;
+      if (n.rfind("dx.op.loadInput.", 0) != 0 && n.rfind("dx.op.attributeAtVertex.", 0) != 0) continue;
+      uint64_t id = 0;
+      if (!constant_int(in.ops[2], id) || id >= inputs_.size()) return;  // (an id not known: all kept)
+      read[id] = 1;
+      reads.push_back(&in);
+    }
+  }
+  std::vector<uint32_t> now(inputs_.size(), kNone);
+  std::vector<SigElement> kept;
+  std::vector<uint8_t> masks;
+  for (size_t k = 0; k < inputs_.size(); ++k) {
+    if (!read[k] && inputs_[k].kind == 0) continue;
+    now[k] = static_cast<uint32_t>(kept.size());
+    kept.push_back(inputs_[k]);
+    masks.push_back(input_masks_[k]);
+  }
+  if (kept.size() == inputs_.size()) return;
+  for (Inst* in : reads) {
+    uint64_t id = 0;
+    constant_int(in->ops[2], id);
+    in->ops[2] = u32(now[id]);
+  }
+  inputs_ = std::move(kept);
+  input_masks_ = std::move(masks);
+  // dx.viewIdState ({input scalars, output scalars, then a mask a scalar}): as many input scalars as
+  // the kept rows reach (the dropped ones had no output depending on them).
+  if (view_id_state_.size() >= 2) {
+    uint32_t n = 0;
+    for (const SigElement& e : inputs_) {
+      if (e.row >= 0) n = std::max<uint32_t>(n, (static_cast<uint32_t>(e.row) + e.rows - 1) * 4 + e.col + e.cols);
+    }
+    if (n < view_id_state_[0]) {
+      view_id_state_[0] = n;
+      view_id_state_.resize(2 + size_t{n});
+    }
+  }
+}
+
 bool Module::finish(std::string& error) {
   if (finished_) return true;
   if (!compute_order(error)) return false;
@@ -1072,6 +1120,7 @@ bool Module::finish(std::string& error) {
     }
   }
   if (stage_ != Stage::Compute && stage_ != Stage::Pixel && !uavs_.empty()) flags_ |= kFlagUavsEveryStage;
+  if (drop_unread_inputs_ && stage_ == Stage::Pixel) drop_unread_inputs();
   entry_metadata();
   finished_ = true;
   return true;

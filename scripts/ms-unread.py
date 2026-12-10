@@ -30,22 +30,27 @@ def semantics(name):
         with gzip.open(XDUMP + name.split("_")[0] + ".txt.gz", "rt", errors="replace") as f:
             text = f.read()
     except OSError:
-        return name, None, None
+        return name, (None, None), None
     sets = {"input": set(), "output": set()}
+    packed = set()  # a pixel program's packed inputs (their first ids)
     for kind, body in BLOCK.findall(text):
         if not re.search(r"usage: GENERIC\b", body):
             continue
         idx = int(re.search(r"usage_idx: (\d+)", body).group(1))
         half = bool(re.search(r"fp16_mode: 1", body))
         sets[kind].add((idx, half))
-        # A packed parameter (fp16_pack2) carries two link ids: a pixel program's usage_idx2; a mesh
-        # program's dump repeats usage_idx there, its second register being the next one (the
-        # lifter pairs it the same way: vs_declare). Both are counted (a pairing kept, not lost).
+        # A packed parameter (fp16_pack2) carries both halves in one parameter, linked by its first
+        # id: a pixel program's usage_idx2 names its second half, which a mesh program's dump does
+        # not (it repeats usage_idx); its second register is the next one (the lifter pairs it the
+        # same way: vs_declare). So a pixel program pairs by the first id alone (0edbe308, link 13
+        # with usage_idx2 19, pairs with 183d967e's packed 13), and reading it reads both
+        # registers.
         if re.search(r"fp16_pack2: 1", body):
-            sets[kind].add((int(re.search(r"usage_idx2: (\d+)", body).group(1)), half))
             if kind == "output":
                 sets[kind].add((idx + 1, half))
-    return name, frozenset(sets["input"]), frozenset(sets["output"])
+            else:
+                packed.add(idx)
+    return name, (frozenset(sets["input"]), frozenset(packed)), frozenset(sets["output"])
 
 
 def names(tsv):
@@ -60,15 +65,15 @@ def main():
     with ProcessPoolExecutor(os.cpu_count()) as pool:
         pixel = list(pool.map(semantics, ps, chunksize=64))
         mesh = list(pool.map(semantics, ms, chunksize=64))
-    inputs = {i for _, i, _ in pixel if i is not None}  # distinct input sets
+    inputs = {i for _, i, _ in pixel if i[0] is not None}  # distinct (input, packed) sets
     lines = []
     for name, _, out in mesh:
         if not out:
             continue
         read = set()
-        for i in inputs:
+        for i, packed in inputs:
             if i <= out:
-                read |= {k for k, _ in i}
+                read |= {k for k, _ in i} | {k + 1 for k in packed}
         unread = sorted({k for k, _ in out} - read)
         if unread:
             lines.append(name + "\t" + ",".join(map(str, unread)) + "\n")

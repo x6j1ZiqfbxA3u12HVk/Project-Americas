@@ -316,6 +316,7 @@ class Module {
 
   // Makes variables SSA and checks every block ends. False with `error` if not.
   bool finish(std::string& error);
+  void drop_unread_inputs();  // (finish, set_drop_unread_inputs)
   // Lab (scripts\orders.py): moves finish() applies, as AM_MOVE=<block>:<from>:<to>[;...] does.
   void set_moves(std::string moves) { moves_ = std::move(moves); }
   bool finished() const { return finished_; }
@@ -375,6 +376,9 @@ class Module {
   // output is unchanged.
   void set_dxc_layout() { dxc_layout_ = true; }
   void set_ray_queries() { ray_queries_ = true; }  // the PC form: walks to RayQuery (ray_query.cpp)
+  // The PC form: a pixel program's arbitrary inputs it never reads are left out of its signature
+  // (a mesh or vertex program then need not write them to link; ms-pair.py).
+  void set_drop_unread_inputs() { drop_unread_inputs_ = true; }
   // Every forward conditional branch as HLSL's `[branch] if` (DXC's `!dx.controlflow.hints`
   // {1}): the console compiler keeps it a branch, where it would make small arms selects. A
   // branch in console code is one the source kept, so the decompile marks them all (lab:
@@ -387,6 +391,7 @@ class Module {
   friend class WalkRun;
   bool dxc_layout_ = false;
   bool ray_queries_ = false;
+  bool drop_unread_inputs_ = false;
   bool branch_hints_ = false;
   Md branch_hint_ = kNone;
   // dxc_layout_: flags kept in a VGPR as 0 / -1 (the back end's form of an i1 phi): i32 phis of 0,
