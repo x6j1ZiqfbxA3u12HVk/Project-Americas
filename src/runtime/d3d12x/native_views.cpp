@@ -33,6 +33,7 @@
 #include "runtime/present/host_gpu.h"
 #include "runtime/present/removal_watch.h"
 #include "runtime/process.h"
+#include "shader/lift.h"
 
 namespace am::rt::d3d12x {
 
@@ -542,15 +543,19 @@ bool ready(HostHeap& h) {
   if (!d) return false;
   D3D12_DESCRIPTOR_HEAP_DESC hd{};
   hd.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(h.type);
-  hd.NumDescriptors = h.count;
+  // At least the lifted programs' heap size (shader/lift.h): they clamp heap indices from data to
+  // its last slot, null like every slot past the title's.
+  const bool sampler = h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+  hd.NumDescriptors = std::max(h.count, sampler ? shader::kLiftSamplerHeapSlots : shader::kLiftViewHeapSlots);
   hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
   HRESULT made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
   // The driver's refusal is what it reports of its largest heap (the SDK here has no query for
   // it): once more at D3D12's documented size (the reference falls back the same way).
-  const uint32_t documented = h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 1000000u;
-  if (FAILED(made) && h.count > documented) {
-    logf("native: the driver refused a host heap of %u %s descriptors (0x%08lx): made with %u, slots past it counted", h.count,
-         h.type ? "sampler" : "view", static_cast<unsigned long>(made), documented);
+  const uint32_t documented = sampler ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 1000000u;
+  if (FAILED(made) && hd.NumDescriptors > documented) {
+    logf("native: the driver refused a host heap of %u %s descriptors (0x%08lx): made with %u, slots past it counted; lifted "
+         "programs' clamped heap indices now read past it",
+         hd.NumDescriptors, h.type ? "sampler" : "view", static_cast<unsigned long>(made), documented);
     hd.NumDescriptors = documented;
     made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
   }
