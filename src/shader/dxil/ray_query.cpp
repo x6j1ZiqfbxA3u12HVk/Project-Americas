@@ -402,8 +402,11 @@ bool Module::ray_queries(std::string& error) {
           }
           for (size_t k = 0; k < in.ops.size(); k += 2) work.push_back(in.ops[k]);
         } else if (in.op == Op::Select) {
-          work.push_back(in.ops[1]);
-          work.push_back(in.ops[2]);
+          // (A constant arm beside one that is not: the console's legacy multiply, 0 where an
+          // operand is, the product otherwise; the product is what the ray is made of.)
+          const bool c1 = is_constant(resolve(in.ops[1])), c2 = is_constant(resolve(in.ops[2]));
+          if (!c1 || c2) work.push_back(in.ops[1]);
+          if (!c2 || c1) work.push_back(in.ops[2]);
         } else if (in.op == Op::Cast && in.code == static_cast<uint8_t>(Cast::Bitcast)) {
           work.push_back(in.ops[0]);
         } else {
