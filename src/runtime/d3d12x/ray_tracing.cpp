@@ -136,7 +136,7 @@ constexpr const char* kRefusalNames[kRefusals] = {
 
 struct Counts {
   std::atomic<uint64_t> prebuilds{0}, builds{0}, rehydrates{0}, copies{0};  // the title's calls
-  std::atomic<uint64_t> bottoms{0}, tops{0}, updates{0}, update_as_build{0}, moved{0};
+  std::atomic<uint64_t> bottoms{0}, tops{0}, updates{0}, update_as_build{0}, update_other_shape{0}, moved{0};
   std::atomic<uint64_t> compacted{0}, compacted_full{0}, cloned{0}, other_copies{0};
   std::atomic<uint64_t> ended_over{0}, ended_unmapped{0};
   std::atomic<uint64_t> refused[kRefusals]{};
@@ -308,6 +308,10 @@ struct Lease {
   D3D12_GPU_VIRTUAL_ADDRESS va = 0;
   uint32_t generation = 0;
   uint32_t size_slot = UINT32_MAX;  // its compacted size's slot (SizeSlots), once built to be compacted
+  // Its builds recorded to write the slot whose lists have not finished: while any is, the slot may
+  // still hold an earlier build's size (that build's copy to the readback lands after the slot was
+  // zeroed for the next), and a compaction sized by it writes past its place into the next.
+  std::atomic<uint32_t> sizes_pending{0};
   // A top level's: the places of the bottom levels its last build could name (their leases and
   // hit-triangle ranges), kept while it is: the title builds a top level once and traces it for
   // thousands of frames while bottom levels below it move or end, and a top level naming a place
@@ -460,6 +464,7 @@ bool lease_size_slot(ID3D12Device* d, Lease& lease, ComPtr<ID3D12Resource>& gpu,
 
 // The compacted size of the structure at `lease`, as its last build that ran wrote it; 0 if not known.
 uint64_t compacted_size(const Lease& lease) {
+  if (lease.sizes_pending.load(std::memory_order_acquire)) return 0;
   Slabs& s = slabs();
   std::lock_guard g(s.lock);
   if (lease.generation != s.generation || lease.size_slot >= s.sizes.capacity || !s.sizes.mapped) return 0;
@@ -871,6 +876,7 @@ struct Structure {
   bool top = false;
   uint32_t flags = 0;       // the host build flags it was built with
   uint64_t title_size = 1;  // its range from its name: the size the title was told (1: not known)
+  uint64_t shape = 0;       // what an update of it must keep (shape_of)
   bool ready = false;       // its build at this place has run on the GPU
   // A rehydrated bottom level's inputs, built again after a reattach.
   Inputs inputs{};
@@ -888,6 +894,7 @@ void let_go(std::shared_ptr<Range> r) {
 // The structures whose build ran on the GPU (a list's allocator let go of its ticket): ready.
 struct Ticket {
   std::vector<std::pair<uint64_t, std::weak_ptr<Lease>>> built;
+  std::vector<std::shared_ptr<Lease>> sized;  // builds that write their lease's compacted size (Lease::sizes_pending)
   ~Ticket();
 };
 
@@ -918,6 +925,7 @@ State& state() {
 }
 
 Ticket::~Ticket() {
+  for (const std::shared_ptr<Lease>& lease : sized) lease->sizes_pending.fetch_sub(1, std::memory_order_release);
   State& s = state();
   std::lock_guard q(s.queue_lock);
   for (auto& b : built) s.built.push_back(std::move(b));
@@ -1155,6 +1163,7 @@ struct Job {
   bool sized = false;  // its compacted size is written to its lease's slot
   uint64_t scratch = 0;  // in the call's scratch buffer
   std::shared_ptr<Range> positions;  // its range of the hit-triangle positions (Structure::positions)
+  uint64_t shape = 0;                // shape_of its host inputs
 };
 
 // A bottom level's geometries from title memory (an array, or an array of pointers to them).
@@ -1233,6 +1242,34 @@ bool host_inputs(Job& j) {
   }
   in.pGeometryDescs = j.host.data();
   return true;
+}
+
+// What an update must keep of the build it updates (D3D12's PERFORM_UPDATE: the same type and
+// build flags, the same number of instances or geometries, and each geometry's type, flags,
+// formats, counts and whether it has a transform; only positions, transforms and instances' fields
+// change), as one FNV-1a hash of the host inputs. An update of another shape is built whole.
+uint64_t shape_of(const Job& j) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  const auto mix = [&h](uint64_t v) {
+    for (int b = 0; b < 8; ++b) {
+      h ^= (v >> (8 * b)) & 0xFF;
+      h *= 0x100000001b3ull;
+    }
+  };
+  const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in = j.desc.Inputs;
+  mix(in.Type);
+  mix(in.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
+  mix(in.NumDescs);
+  if (!j.top) {
+    for (size_t k = 0; k < j.host.size(); ++k) {
+      const D3D12_RAYTRACING_GEOMETRY_DESC& g = j.host[k];
+      const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t = g.Triangles;
+      mix(g.Type), mix(g.Flags);
+      mix(t.IndexFormat), mix(t.IndexCount), mix(t.VertexFormat), mix(t.VertexCount);
+      mix(j.geometries[k].transform != 0);
+    }
+  }
+  return h;
 }
 
 // The bytes a packed index buffer at `ib` spans, from its header and block records (title
@@ -1449,6 +1486,7 @@ void record(void* list, std::vector<Job>& jobs) {
       continue;
     }
     any_top = any_top || j.top;
+    j.shape = shape_of(j);
     d->GetRaytracingAccelerationStructurePrebuildInfo(&in, &j.sizes);
     if (in.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) {
       const auto src = s.structures.find(j.source ? j.source : j.dest);
@@ -1456,7 +1494,7 @@ void record(void* list, std::vector<Job>& jobs) {
       // input's), a compacted one too: the title updates its compacted structures in place,
       // in the range it allocated at the compacted size.
       if (src != s.structures.end() && src->second.lease && src->second.top == j.top &&
-          (src->second.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)) {
+          (src->second.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) && src->second.shape == j.shape) {
         j.update = true;
         j.from = src->second.lease;
         j.title_size = src->second.title_size;
@@ -1464,12 +1502,16 @@ void record(void* list, std::vector<Job>& jobs) {
         if (src->first == j.dest) j.lease = j.from;  // in place
       } else {
         in.Flags &= ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;  // no host structure to update: built
+        const bool other_shape = src != s.structures.end() && src->second.lease && src->second.top == j.top &&
+                                 (src->second.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE);
         g_counts.update_as_build.fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<int> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        if (other_shape) g_counts.update_other_shape.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> told{0}, told_shape{0};
+        if ((other_shape ? told_shape : told).fetch_add(1, std::memory_order_relaxed) < 8) {
           const char* why = src == s.structures.end() ? "no structure there"
                             : !src->second.lease    ? "no place"
                             : src->second.top != j.top ? "another level"
+                            : other_shape              ? "another shape (flags, counts or formats)"
                                                        : "built without ALLOW_UPDATE";
           logf("ray tracing: an update built whole (%s level at 0x%s from 0x%s, flags 0x%x): %s", j.top ? "top" : "bottom", hex(j.dest).c_str(),
                hex(j.source).c_str(), j.inputs.flags, why);
@@ -1563,7 +1605,12 @@ void record(void* list, std::vector<Job>& jobs) {
   }
   auto ticket = std::make_shared<Ticket>();
   for (const Job& j : jobs) {
-    if (!j.refused) ticket->built.emplace_back(j.dest, j.lease);
+    if (j.refused) continue;
+    ticket->built.emplace_back(j.dest, j.lease);
+    if (j.sized) {
+      j.lease->sizes_pending.fetch_add(1, std::memory_order_relaxed);
+      ticket->sized.push_back(j.lease);
+    }
   }
   const ComPtr<ID3D12Resource> stats = s.stats, stats_readback = s.stats_readback;
   const std::shared_ptr<Lease> empty_bottom = s.empty_bottom;
@@ -1685,6 +1732,7 @@ void record(void* list, std::vector<Job>& jobs) {
     st.top = j.top;
     st.flags = j.desc.Inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
     st.title_size = j.title_size;
+    st.shape = j.shape;
     if (j.rehydrate) {
       st.inputs = j.inputs;
       st.geometries = std::move(j.geometries);
@@ -1996,7 +2044,7 @@ std::string rt_counts() {
   }
   return "calls: prebuild " + n(g_counts.prebuilds) + ", build " + n(g_counts.builds) + ", rehydrate " + n(g_counts.rehydrates) + ", copy " +
          n(g_counts.copies) + " (descriptions naming no structure " + n(g_counts.unnamed) + "); built: bottom " + n(g_counts.bottoms) + ", top " + n(g_counts.tops) + " (updates " + n(g_counts.updates) +
-         ", updates built whole " + n(g_counts.update_as_build) + ", moved " + n(g_counts.moved) + "), compacted " + n(g_counts.compacted) +
+         ", updates built whole " + n(g_counts.update_as_build) + " (of another shape " + n(g_counts.update_other_shape) + "), moved " + n(g_counts.moved) + "), compacted " + n(g_counts.compacted) +
          " (at full size " + n(g_counts.compacted_full) + "), cloned " + n(g_counts.cloned) + ", other copies " + n(g_counts.other_copies) +
          "; refused: " + (refused.empty() ? std::string("none") : refused) + "; alive: " + std::to_string(bottoms) + " bottom, " +
          std::to_string(tops) + " top in " + format_bytes(bytes) + " (slabs " + std::to_string(slab_count) + " of " + format_bytes(kSlabBytes) +
