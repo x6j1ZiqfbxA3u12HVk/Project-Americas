@@ -498,12 +498,33 @@ int container_program_kind(const std::filesystem::path& f) {
 
 }  // namespace
 
-void note_compute_title_root(const void* title_root) {
+void note_compute_title_root(const void* title_root, const std::string& marker) {
   const RootSignatureDesc* d = root_signature_desc(title_root);
   TitleProcess* p = process();
   if (!d || !p || p->cache_dir().empty()) return;
   const std::vector<uint8_t> blob = serialize_root_signature(*d);
   const std::string hash = fnv_hex(blob);
+  if (!marker.empty()) {
+    // The pairs the title dispatches (pairs.txt, each once over all runs): a prebuild makes a
+    // program with these, not with every title root signature its registers fit (24ea80d5:
+    // 4-6 minutes of the driver's for each of 25).
+    static std::mutex pair_lock;
+    static std::set<std::string> pairs;
+    static bool pairs_read = false;
+    const std::filesystem::path file = p->cache_dir() / "d3d12" / "title-roots" / "pairs.txt";
+    std::lock_guard g(pair_lock);
+    if (!pairs_read) {
+      pairs_read = true;
+      std::ifstream in(file);
+      for (std::string l; std::getline(in, l);) pairs.insert(l);
+    }
+    const std::string pair = marker + " " + hash;
+    if (pairs.insert(pair).second) {
+      std::error_code ec;
+      std::filesystem::create_directories(file.parent_path(), ec);
+      std::ofstream(file, std::ios::app) << pair << '\n';
+    }
+  }
   static std::mutex lock;
   static std::set<std::string> listed;
   static bool read = false;
@@ -572,7 +593,15 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
   for (const std::string& s : skip_list(cache)) {
     if (s.rfind("lifted ", 0) == 0) skip.insert(s.substr(7));
   }
-  logf("prebuild: lifted: %zu compute programs, %zu title root signatures, %zu on the skip list", list.size(), titles.size(), skip.size());
+  // The title root signatures each program was dispatched with (pairs.txt); a program with none
+  // recorded (never dispatched yet) is made with every one its registers fit.
+  std::map<std::string, std::set<std::string>> paired;
+  {
+    std::ifstream in(roots / "pairs.txt");
+    for (std::string m, h; in >> m >> h;) paired[m].insert(h);
+  }
+  logf("prebuild: lifted: %zu compute programs, %zu title root signatures, %zu programs with the ones they were dispatched with, %zu on the skip list",
+       list.size(), titles.size(), paired.size(), skip.size());
   core::Progress& progress = core::Progress::get();
   progress.set_total(core::Progress::kCompute, list.size() * titles.size());
   std::atomic<int> failed{0};
@@ -592,7 +621,12 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
       return;
     }
     mark_structures(own, code, m);  // as load_lifted_root marks them: the same host root signature
+    const auto pairs = paired.find(m);
     for (const auto& [hash, title] : titles) {
+      if (pairs != paired.end() && !pairs->second.count(hash)) {  // never dispatched with it
+        progress.drop(core::Progress::kCompute);
+        continue;
+      }
       const LiftedRoot* r = lifted_root_signature_of(&title, {own});
       if (!r || !r->root) {  // its registers do not fit this title root signature: never made with it
         progress.drop(core::Progress::kCompute);

@@ -644,7 +644,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     p->lifted = true;
     p->host_compute.store(p->host.Get(), std::memory_order_release);
     note_lifted_made({marker}, "CS");
-    note_compute_title_root(p->root_signature);  // for prebuilds of the lifted compute programs not run yet
+    note_compute_title_root(p->root_signature, marker);  // for prebuilds: the pair, and the lifted programs not run yet
   }
   p->compute_done = true;
   release(p);
@@ -1125,6 +1125,7 @@ ID3D12PipelineState* host_compute_pipeline(const void* object, const void** root
   ID3D12PipelineState* host = p->host_compute.load(std::memory_order_acquire);
   if (!host && !p->compute_tried.load() && !p->compute_urgent.exchange(true)) {
     note_dispatched(p->compute_marker);  // for the next prebuild
+    note_compute_title_root(p->root_signature, p->compute_marker);  // with the root signature it is dispatched with
     queue_host_compute(p, true);  // a dispatch waits
   }
   if (!host && p->compute_tried.load()) {
