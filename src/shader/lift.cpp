@@ -9659,6 +9659,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
     m.set_dxc_layout();
     m.set_branch_hints();
     if (form == LiftForm::Pc) m.set_ray_queries();
+    if (form == LiftForm::Pc) m.set_flatten();
     if (form == LiftForm::Pc && program.stage == HwStage::Ps) m.set_drop_unread_inputs();
     Lifter l(program, code, info, form, m, error);
     l.hints = &hints;

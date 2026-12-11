@@ -376,6 +376,10 @@ class Module {
   // output is unchanged.
   void set_dxc_layout() { dxc_layout_ = true; }
   void set_ray_queries() { ray_queries_ = true; }  // the PC form: walks to RayQuery (ray_query.cpp)
+  // The PC form: levels of the control flow joined at kJoinsToFlatten edges or more as one if per
+  // block (flatten.cpp).
+  void set_flatten() { flatten_ = true; }
+  static constexpr uint32_t kJoinsToFlatten = 33;  // measured: docs/notes/flatten.md
   // The PC form: a pixel program's arbitrary inputs it never reads are left out of its signature
   // (a mesh or vertex program then need not write them to link; ms-pair.py).
   void set_drop_unread_inputs() { drop_unread_inputs_ = true; }
@@ -408,6 +412,8 @@ class Module {
   void remove_dead();    // what nothing with an effect reads, forwarded to undef
   bool ray_queries(std::string& error);  // ray_query.cpp: the walks of the console's structures to RayQuery (the PC form)
   bool size_heap_handles(std::string& error);  // kSizeFromUses
+  bool flatten_unstructured(std::string& error);  // flatten.cpp (set_flatten)
+  bool flatten_ = false;
   std::string producer_ = "Project Americas DXIL writer";
   std::string triple_ = "dxil-ms-dx";
   std::vector<uint32_t> view_id_state_;

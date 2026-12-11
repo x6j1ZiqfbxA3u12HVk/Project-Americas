@@ -941,6 +941,7 @@ bool Module::finish(std::string& error) {
     hoist_common();
     sink_to_uses();
   }
+  if (flatten_ && !flatten_unstructured(error)) return false;
   // Blocks in the order the maker gave (where it gave one; the entry first; dominators must come
   // before what they dominate, as a forward-only program's code order has it).
   if (!layout_.empty() && !order_.empty()) {
