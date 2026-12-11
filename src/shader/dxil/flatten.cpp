@@ -161,11 +161,11 @@ bool Module::flatten_unstructured(std::string& error) {
 
   // Blocks whose phis and crossing values go through variables: every flattened level's, and the
   // blocks its loops exit to.
-  std::vector<uint8_t> in_flat(blocks_.size(), 0), phi_block(blocks_.size(), 0);
+  std::vector<uint8_t> phi_block(blocks_.size(), 0);
   for (int level : flat) {
     for (Block b : order_) {
       if (!in_level(level, b)) continue;
-      in_flat[b] = phi_block[b] = 1;
+      phi_block[b] = 1;
       if (level >= 0) {
         for (Block t : succs(b)) {
           if (!in_level(level, t)) phi_block[t] = 1;
@@ -248,101 +248,6 @@ bool Module::flatten_unstructured(std::string& error) {
   }
   splice();
 
-  // ---- 2. Values made in those blocks and used in others ----
-  std::vector<Block> def_block(insts_.size(), kNone);
-  for (Block b : order_) {
-    for (uint32_t ii : blocks_[b].phis) def_block[ii] = b;
-    for (uint32_t ii : blocks_[b].insts) def_block[ii] = b;
-  }
-  const auto defined_in = [&](Value v) -> Block {
-    if (v >= values_.size() || values_[v].kind != ValueKind::Inst) return kNone;
-    const uint64_t ii = values_[v].bits;
-    return ii < def_block.size() ? def_block[ii] : kNone;
-  };
-  std::unordered_map<Value, Value> var_of;  // value -> its variable
-  std::unordered_map<uint64_t, Value> here;  // (block, value) -> the value in that block
-  bool failed = false;
-  // The value `v` (made in a flattened block) as block `u` reads it.
-  std::function<Value(Value, Block)> in_block = [&](Value v, Block u) -> Value {
-    const Block d = defined_in(v);
-    if (d == kNone || d == u || !in_flat[d]) return v;
-    const uint64_t key = (uint64_t{u} << 32) | v;
-    if (const auto it = here.find(key); it != here.end()) return it->second;
-    const Type t = values_[v].type;
-    Value r = kNone;
-    if (storable(t)) {
-      auto [it, fresh] = var_of.try_emplace(v, kNone);
-      if (fresh) {
-        it->second = slot(t);
-        cur_ = scratch;
-        put(it->second, v);
-        made_at(tail, d);
-      }
-      cur_ = scratch;
-      r = get(it->second, t);
-      made_at(head, u);
-    } else {
-      // Made again in u: only what reads no memory (handles).
-      const Inst& def = insts_[values_[v].bits];
-      const bool pure = def.op == Op::Call ? functions_[values_[def.ops[0]].bits].attr == Attr::ReadNone
-                                           : def.op == Op::Extract || def.op == Op::Insert || def.op == Op::Cast;
-      if (!pure) {
-        failed = true;
-        return v;
-      }
-      Inst copy = def;
-      for (size_t k = def.op == Op::Call ? 1 : 0; k < copy.ops.size(); ++k) {
-        if ((def.op == Op::Extract && k > 0) || (def.op == Op::Insert && k > 1)) break;
-        copy.ops[k] = in_block(resolve(copy.ops[k]), u);
-      }
-      const uint32_t ci = add_inst(copy);
-      r = add_value(ValueKind::Inst, t, ci);
-      insts_[ci].result = r;
-      if (head.size() <= u) head.resize(u + 1);
-      head[u].push_back(ci);
-    }
-    here[key] = r;
-    return r;
-  };
-  for (Block u : order_) {
-    for (const auto* list : {&blocks_[u].phis, &blocks_[u].insts}) {
-      for (uint32_t ii : *list) {
-        // (in_block adds instructions: insts_ is indexed again after each.)
-        const Op op = insts_[ii].op;
-        if (op == Op::Read || op == Op::Write || !live(insts_[ii])) continue;
-        if (op == Op::Phi) {
-          for (size_t k = 0; k + 1 < insts_[ii].ops.size(); k += 2) {
-            const Value v = resolve(insts_[ii].ops[k]);
-            const Block d = defined_in(v), from = insts_[ii].ops[k + 1];
-            if (d != kNone && in_flat[d] && d != from) {
-              // Loaded in the predecessor (before its end).
-              const Value r = in_block(v, from);
-              insts_[ii].ops[k] = r;
-            }
-          }
-          continue;
-        }
-        size_t n = insts_[ii].ops.size();
-        if (op == Op::Br) n = 0;
-        if (op == Op::CondBr || op == Op::Switch) n = 1;
-        if (op == Op::Extract) n = 1;
-        if (op == Op::Insert) n = 2;
-        for (size_t k = op == Op::Call ? 1 : 0; k < n; ++k) {
-          const Value v = resolve(insts_[ii].ops[k]);
-          const Block d = defined_in(v);
-          if (d == kNone || d == u || !in_flat[d]) continue;
-          const Value r = in_block(v, u);
-          insts_[ii].ops[k] = r;
-        }
-      }
-    }
-  }
-  if (failed) {
-    error = "flatten: a value crossing blocks that no variable holds and that reads memory";
-    return false;
-  }
-  splice();
-
   // ---- 3. Each level as one if per node, innermost first ----
   std::stable_sort(flat.begin(), flat.end(), [&](int a, int b) { return (a < 0 ? 0 : loops[a].depth) > (b < 0 ? 0 : loops[b].depth); });
   std::vector<double> key(blocks_.size(), 1e300);
@@ -408,14 +313,73 @@ bool Module::flatten_unstructured(std::string& error) {
       return target(ret_block);
     };
     const Value next = slot(i32_);
-    std::vector<Block> guard(k + 1, kNone);
-    for (uint32_t i = 1; i < k; ++i) guard[i] = add_block(level);
+    // Each node inside the region of the node that dominates it (the level's dominator tree), its
+    // children in node order: `n; if (next == c1) { c1 ... }; if (next == c2) { ... }`. A lane tests
+    // only the children of the nodes it runs and of their dominators, and a value reaches its uses
+    // as in the program (its uses are in nodes it dominates: inside its node's region), so only the
+    // joins' phis go through variables. (A flat chain of one test per node made every lane pass
+    // all ~5,400 tests and every value live at once: 24ea80d5, 1.2 s a dispatch.)
+    std::vector<std::vector<uint32_t>> node_preds(k);
+    {
+      for (uint32_t i = 0; i < k; ++i) {
+        std::vector<Block> from;
+        if (nodes[i] >= 0) {
+          from.push_back(static_cast<Block>(nodes[i]));
+        } else {
+          from = loops[-2 - nodes[i]].blocks;
+        }
+        const std::unordered_set<Block> mine(from.begin(), from.end());
+        std::unordered_set<uint32_t> to;
+        for (Block x : from) {
+          if (!terminated(x)) continue;
+          for (Block t : succs(x)) {
+            if (nodes[i] < 0 && mine.count(t)) continue;
+            const uint32_t r = target(t);
+            if (r < k && r != i) to.insert(r);
+          }
+        }
+        for (uint32_t r : to) node_preds[r].push_back(i);
+      }
+    }
+    std::vector<uint32_t> parent(k, UINT32_MAX);
+    parent[0] = 0;
+    for (uint32_t i = 1; i < k; ++i) {
+      uint32_t d = UINT32_MAX;
+      for (uint32_t p : node_preds[i]) {
+        if (p >= i || parent[p] == UINT32_MAX) continue;  // (edges go forward in node order)
+        if (d == UINT32_MAX) {
+          d = p;
+          continue;
+        }
+        uint32_t x = p, y = d;
+        while (x != y) {
+          while (x > y) x = parent[x];
+          while (y > x) y = parent[y];
+        }
+        d = x;
+      }
+      parent[i] = d == UINT32_MAX ? 0 : d;
+    }
+    std::vector<std::vector<uint32_t>> children(k);
+    for (uint32_t i = 1; i < k; ++i) children[parent[i]].push_back(i);
     const Block last = add_block(level);
-    guard[k] = last;
+    std::vector<Block> test(k, kNone), cont(k, kNone), after(k, kNone);
+    for (uint32_t i = 1; i < k; ++i) test[i] = add_block(level);
+    cont[0] = last;
+    for (uint32_t i = 0; i < k; ++i) {
+      const auto& ch = children[i];
+      for (size_t j = 0; j < ch.size(); ++j) cont[ch[j]] = j + 1 < ch.size() ? test[ch[j + 1]] : cont[i];
+      after[i] = ch.empty() ? cont[i] : test[ch[0]];
+    }
+    const auto entry_of = [&](uint32_t i) { return nodes[i] >= 0 ? static_cast<Block>(nodes[i]) : loops[-2 - nodes[i]].header; };
+    for (uint32_t i = 1; i < k; ++i) {
+      cur_ = test[i];
+      cond_br(cmp(Pred::IEq, load(i32_, next, 4), u32(i)), entry_of(i), cont[i]);
+    }
     bool bad = false;
     for (uint32_t i = 0; i < k; ++i) {
       const int n = nodes[i];
-      const Block after = guard[i + 1];
+      const Block to_after = after[i];
       if (n >= 0) {
         const Block b = static_cast<Block>(n);
         const Inst t = insts_[blocks_[b].insts.back()];
@@ -438,14 +402,14 @@ bool Module::flatten_unstructured(std::string& error) {
           default: to = u32(end_target()); break;  // ret, unreachable
         }
         store(next, to, 4);
-        br(after);
+        br(to_after);
       } else {
         // An inner loop: its edges out go through one block that sets `next`.
         const int l = -2 - n;
         const std::unordered_set<Block> mine(loops[l].blocks.begin(), loops[l].blocks.end());
         const Block out = add_block(level);
         cur_ = out;
-        br(after);
+        br(to_after);
         const std::vector<Block> members = loops[l].blocks;
         for (Block s : members) {
           if (!terminated(s)) continue;
@@ -478,13 +442,6 @@ bool Module::flatten_unstructured(std::string& error) {
           }
         }
       }
-      if (i + 1 < k) {
-        const Block g = guard[i + 1];
-        const int nn = nodes[i + 1];
-        const Block in = nn >= 0 ? static_cast<Block>(nn) : loops[-2 - nn].header;
-        cur_ = g;
-        cond_br(cmp(Pred::IEq, load(i32_, next, 4), u32(i + 1)), in, i + 2 < k ? guard[i + 2] : last);
-      }
     }
     if (bad) {
       error = "flatten: an edge into the middle of an inner loop";
@@ -507,6 +464,125 @@ bool Module::flatten_unstructured(std::string& error) {
     }
     std::fprintf(stderr, "flatten: level %d (%zu blocks) as %u nodes\n", level, level >= 0 ? loops[level].blocks.size() : order_.size(), k);
   }
+  // ---- 4. Values whose uses the new form no longer lets them reach (not dominated) ----
+  if (!compute_order(error)) return false;
+  const std::vector<Block> idom2 = idoms();
+  std::vector<uint32_t> pre(blocks_.size(), 0), post(blocks_.size(), 0);
+  {
+    std::vector<std::vector<Block>> kids(blocks_.size());
+    for (Block b : order_) {
+      if (b != order_[0] && idom2[b] != kNone) kids[idom2[b]].push_back(b);
+    }
+    uint32_t clock = 0;
+    std::vector<std::pair<Block, size_t>> st{{order_[0], 0}};
+    pre[order_[0]] = ++clock;
+    while (!st.empty()) {
+      auto& [b, n] = st.back();
+      if (n < kids[b].size()) {
+        const Block c = kids[b][n++];
+        pre[c] = ++clock;
+        st.push_back({c, 0});
+      } else {
+        post[b] = ++clock;
+        st.pop_back();
+      }
+    }
+  }
+  const auto reaches = [&](Block d, Block u) { return pre[d] && pre[u] && pre[d] <= pre[u] && post[u] <= post[d]; };
+  std::vector<Block> def_block(insts_.size(), kNone);  // (blocks the rewrite made: their instructions too)
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].phis) def_block[ii] = b;
+    for (uint32_t ii : blocks_[b].insts) def_block[ii] = b;
+  }
+  const auto defined_in = [&](Value v) -> Block {
+    if (v >= values_.size() || values_[v].kind != ValueKind::Inst) return kNone;
+    const uint64_t ii = values_[v].bits;
+    return ii < def_block.size() ? def_block[ii] : kNone;
+  };
+  std::unordered_map<Value, Value> var_of;  // value -> its variable
+  std::unordered_map<uint64_t, Value> here;  // (block, value) -> the value in that block
+  bool failed = false;
+  // The value `v` (made in a flattened block) as block `u` reads it.
+  std::function<Value(Value, Block)> in_block = [&](Value v, Block u) -> Value {
+    const Block d = defined_in(v);
+    if (d == kNone || d == u || reaches(d, u)) return v;
+    const uint64_t key = (uint64_t{u} << 32) | v;
+    if (const auto it = here.find(key); it != here.end()) return it->second;
+    const Type t = values_[v].type;
+    Value r = kNone;
+    if (storable(t)) {
+      auto [it, fresh] = var_of.try_emplace(v, kNone);
+      if (fresh) {
+        it->second = slot(t);
+        cur_ = scratch;
+        put(it->second, v);
+        made_at(tail, d);
+      }
+      cur_ = scratch;
+      r = get(it->second, t);
+      made_at(head, u);
+    } else {
+      // Made again in u: only what reads no memory (handles).
+      const Inst& def = insts_[values_[v].bits];
+      const bool pure = def.op == Op::Call ? functions_[values_[def.ops[0]].bits].attr == Attr::ReadNone
+                                           : def.op == Op::Extract || def.op == Op::Insert || def.op == Op::Cast;
+      if (!pure) {
+        failed = true;
+        return v;
+      }
+      Inst copy = def;
+      for (size_t k = def.op == Op::Call ? 1 : 0; k < copy.ops.size(); ++k) {
+        if ((def.op == Op::Extract && k > 0) || (def.op == Op::Insert && k > 1)) break;
+        copy.ops[k] = in_block(resolve(copy.ops[k]), u);
+      }
+      const uint32_t ci = add_inst(copy);
+      r = add_value(ValueKind::Inst, t, ci);
+      insts_[ci].result = r;
+      if (head.size() <= u) head.resize(u + 1);
+      head[u].push_back(ci);
+    }
+    here[key] = r;
+    return r;
+  };
+  for (Block u : order_) {
+    for (const auto* list : {&blocks_[u].phis, &blocks_[u].insts}) {
+      for (uint32_t ii : *list) {
+        // (in_block adds instructions: insts_ is indexed again after each.)
+        const Op op = insts_[ii].op;
+        if (op == Op::Read || op == Op::Write || !live(insts_[ii])) continue;
+        if (op == Op::Phi) {
+          for (size_t k = 0; k + 1 < insts_[ii].ops.size(); k += 2) {
+            const Value v = resolve(insts_[ii].ops[k]);
+            const Block d = defined_in(v), from = insts_[ii].ops[k + 1];
+            if (d != kNone && d != from && !reaches(d, from)) {
+              // Loaded in the predecessor (before its end).
+              const Value r = in_block(v, from);
+              insts_[ii].ops[k] = r;
+            }
+          }
+          continue;
+        }
+        size_t n = insts_[ii].ops.size();
+        if (op == Op::Br) n = 0;
+        if (op == Op::CondBr || op == Op::Switch) n = 1;
+        if (op == Op::Extract) n = 1;
+        if (op == Op::Insert) n = 2;
+        for (size_t k = op == Op::Call ? 1 : 0; k < n; ++k) {
+          const Value v = resolve(insts_[ii].ops[k]);
+          const Block d = defined_in(v);
+          if (d == kNone || d == u || reaches(d, u)) continue;
+          const Value r = in_block(v, u);
+          insts_[ii].ops[k] = r;
+        }
+      }
+    }
+  }
+  if (failed) {
+    error = "flatten: a value crossing blocks that no variable holds and that reads memory";
+    return false;
+  }
+  splice();
+
   cur_ = scratch;
   unreachable();  // the scratch block, unreachable: compute_order leaves it out
   if (!compute_order(error)) return false;

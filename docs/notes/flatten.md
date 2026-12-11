@@ -32,8 +32,8 @@ compiler cannot structurize.
 
 A level is a loop's body with its inner loops as single nodes, or the program outside every loop.
 A level whose most joined node has at least `kJoinsToFlatten` incoming edges becomes one `if` per
-node. The nodes are taken in reverse postorder, so every edge goes forward. One variable `next`
-says which node a lane goes to:
+node, nested by the level's dominator tree. The nodes are taken in reverse postorder, so every edge
+goes forward. One variable `next` says which node a lane goes to:
 
     n0 (the header / the entry); next = where n0 went
     if (next == 1) { n1; next = ... }
@@ -62,3 +62,21 @@ lift.
 
 Both loops rewritten: 5,328 and 5,532 nodes. The lift is 1,155,608 bytes and 21,790 blocks.
 `CreateComputePipelineState` S_OK in 508.7 s. GPU time per dispatch: from a run.
+
+## Second form (2026-12-11 afternoon): nested by dominators
+
+The first form had a flat chain, one `if` per node. In the world (run 196) it cost 52-58 ms a
+dispatch, about 40% of all GPU time. Every lane passed all ~5,400 tests, and every value crossing
+nodes (7,484 variables) was live at once. Now each node's `if` sits inside the region of the node
+that dominates it, with its children in node order:
+
+    n; if (next == c1) { c1 ...; if (next == g) {...} }; if (next == c2) { ... }
+
+A lane tests only the children of the nodes it runs. A value reaches its uses as in the program,
+because its uses are inside its node's region. Only the joins' phis, and the uses the new form no
+longer dominates (found on the new dominator tree), go through variables: 2,238. Copying shared
+subgraphs into a tree instead is no option: about 4e23 blocks for the outer loop and 6e11 for the
+inner one.
+
+Result: 855,236 bytes, 21,790 blocks; CreateComputePipelineState S_OK in 588.0 s, peak memory
+10,305 MiB. Installed 14:49:19; GPU time from the next run.
