@@ -4965,6 +4965,26 @@ struct Lifter {
     return true;
   }
 
+  // The console's legacy multiply (v_mul_legacy_f32, the product in v_fma_legacy_f32: DX9's rule,
+  // RDNA2 ISA): an operand of zero (exponent bits 0: denormals too) gives 0 whatever the other is,
+  // infinities and NaNs included, where IEEE gives NaN. The GDK's compiler makes every fast
+  // multiply one, so the title's programs rely on it: normalize(0) is 0 * rsq(0), pow(0, 0) is
+  // exp(0 * log(0)). As in the translator (translate.cpp) and the reference (victory emit/lower.rs
+  // legacy_mul). An operand that is a finite non-zero constant gives the plain product; a zero
+  // constant gives 0.
+  Value legacy_product(Value p0, Value p1, Value raw0, Value raw1) {
+    uint32_t c = 0;
+    for (const Value raw : {raw0, raw1}) {
+      if (!constant(raw, c)) continue;
+      if ((c & 0x7F800000u) == 0) return m.f32c(0.0f);
+      if ((c & 0x7F800000u) != 0x7F800000u) return m.bin(dxil::Bin::Mul, p0, p1, dxil::kFastMath);
+    }
+    const auto zero = [&](Value f) { return m.cmp(dxil::Pred::IEq, m.and_(i32(f), m.u32(0x7F800000u)), m.u32(0)); };
+    // No NaN / infinity assumptions on the product: the select keeps what IEEE makes of them out.
+    const Value product = m.bin(dxil::Bin::Mul, p0, p1, 0x18);  // NoSignedZeros | AllowReciprocal
+    return m.select(m.or_(zero(p0), zero(p1)), m.f32c(0.0f), product);
+  }
+
   // v_fma_legacy_f32 (the GDK's v_mad_legacy_f32): what the back end makes of 1 - saturate(a * b)
   // (a / b is a * rcp(b)): -a, b, 1.0 clamp, the product's first operand in src0 unless it is a
   // constant (the constant goes first and the negation to the other); 1 - saturate(-(a * b)) is
@@ -4977,8 +4997,9 @@ struct Lifter {
       return (abs >> k) & 1 ? dx_f32(6, {f}) : f;  // FAbs
     };
     Value p0 = operand(0), p1 = operand(1);
-    if (m.is_constant(peel(p0)) && !m.is_constant(peel(p1))) std::swap(p0, p1);
-    const Value product = m.bin(dxil::Bin::Mul, p0, p1, dxil::kFastMath);
+    Value r0 = a[0], r1 = a[1];
+    if (m.is_constant(peel(p0)) && !m.is_constant(peel(p1))) std::swap(p0, p1), std::swap(r0, r1);
+    const Value product = legacy_product(p0, p1, r0, r1);
     const bool negated = ((neg ^ (neg >> 1)) & 1) != 0;
     uint32_t c = 0;
     if (x.field(Field::CLAMP) && !x.field(Field::OMOD) && !((neg | abs) & 4) && constant(a[2], c) && c == 0x3f800000u) {
@@ -5721,8 +5742,12 @@ struct Lifter {
         {"v_sub_f32", dxil::Bin::Sub, false, dxil::kFastMath},
         {"v_subrev_f32", dxil::Bin::Sub, true, dxil::kFastMath},
         {"v_mul_f32", dxil::Bin::Mul, false, 0},
-        {"v_mul_legacy_f32", dxil::Bin::Mul, false, dxil::kFastMath},
     };
+    if (name == "v_mul_legacy_f32") {
+      if (!vop_sources(x, a, 2)) return false;
+      const Value p0 = fmod(x, 0, f32(a[0])), p1 = fmod(x, 1, f32(a[1]));
+      return write_v(x, legacy_product(p0, p1, a[0], a[1]), true);
+    }
     for (const F2& o : f2) {
       if (name == o.name) {
         if (!vop_sources(x, a, 2)) return false;
