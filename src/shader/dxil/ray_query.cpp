@@ -1574,10 +1574,12 @@ bool Module::ray_queries(std::string& error) {
           // primitive, three float3 in the input's order.
           const auto word = [&](Value buffer, Value at) { return extract(raw_load(i32_, buffer, at, 1, 4), 0); };
           const Value table = word(instances, shl(getter(Src::InstanceIndex), u32(2)));
-          const Value geometry = word(arena, add(table, shl(getter(Src::GeometryIndex), u32(2))));
+          // (No positions: both reads at 0xFFFFFFF0, in the arena's last tile, never mapped, which
+          // reads 0; the table read too, or 0xFFFFFFFF + 4 * GeometryIndex reads past the arena's end.)
+          const Value none = cmp(Pred::IEq, table, u32(0xFFFFFFFFu));
+          const Value geometry = word(arena, select(none, u32(0xFFFFFFF0u), add(table, shl(getter(Src::GeometryIndex), u32(2)))));
           const Value at = add(add(geometry, mul(getter(Src::PrimitiveIndex), u32(36))), u32(fr.shift));
-          // (No positions: an offset past every buffer, which reads 0.)
-          field_getters[{pi, fr.src, fr.shift}] = word(arena, select(cmp(Pred::IEq, table, u32(0xFFFFFFFFu)), u32(0xFFFFFFF0u), at));
+          field_getters[{pi, fr.src, fr.shift}] = word(arena, select(none, u32(0xFFFFFFF0u), at));
           continue;
         }
         const Value g = getter(fr.src);
