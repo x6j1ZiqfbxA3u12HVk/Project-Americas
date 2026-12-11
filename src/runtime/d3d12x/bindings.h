@@ -42,8 +42,14 @@ void notify_storage_write(uint64_t address, uint64_t size);
 // The frame summary's memory line: the textures' bookkeeping and the memory ledger
 // (memory_ledger.h, where every piece of host GPU memory is registered).
 std::string host_memory_counts();
-// Called once a frame (PresentX): dropped textures are released some frames later.
+// Called once a frame (PresentX): dropped textures are released some frames later; the textures
+// over memory the title gave away go, and the card's room is looked at (docs/notes/memory-plan.md,
+// "The plan (2026-12-11)").
 void bindings_frame_ended();
+// The title unmapped `bytes` of its memory at `address`, or mapped other pages there (gpu_memory's
+// view listener). Queued (the listener runs under the title memory's lock); the textures over it
+// are judged at the next frame's end.
+void bindings_title_memory_gone(uint64_t address, uint64_t bytes);
 // How many times textures were dropped so far. A host list notes it when it begins: a dropped
 // texture is released only once no held queue keeps a list that began before its drop
 // (oldest_held_list_epoch, list.cpp), as such a list may still read its view.

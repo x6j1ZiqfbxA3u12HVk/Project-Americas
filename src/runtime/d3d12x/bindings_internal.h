@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <deque>
 #include <vector>
 
@@ -185,6 +186,10 @@ bool texture_from_descriptor(const uint32_t words[8], D3D12_RESOURCE_DESC& desc,
 
 // Under the bindings' lock: drops the least recently used textures until `bytes` are freed (texture_make.cpp).
 size_t drop_least_used(Bindings* b, uint64_t bytes);
+// Under the bindings' lock, at each frame's end (texture_make.cpp): the copies of textures the game
+// let go, and the safety net (drops while over the limit).
+void drop_given_away(Bindings* b);
+void look_at_room(Bindings* b);
 
 // Levels on demand (texture_make.cpp; docs/notes/memory-plan.md step 2). The title places a
 // texture's whole chain but may hold only its smaller levels: the larger levels' memory not
@@ -223,21 +228,23 @@ Microsoft::WRL::ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles,
 // Tiles free in the pool's heaps: video memory DXGI counts as used that new textures take first.
 uint64_t pool_free_bytes();
 std::string pool_line();  // for the memory line
-// The textures' limit (texture_make.cpp, docs/notes/video-memory.md): 19/20 of the least of DXGI's
-// budget, the commit room and the card's room (our usage plus its local segments' size less what
-// every process holds resident: present::card_memory); the 1/20 ahead is for what is made without
-// this check (targets, rings, lazy copies, the driver's own). TextureRoom::used is DXGI's usage
-// (the pool's free tiles in it); 0 limit when the device does not say.
+// The safety net for our texture copies (texture_make.cpp; docs/notes/memory-plan.md, "The plan
+// (2026-12-11)"). Our copies follow the game (a copy goes when the game unmaps its memory:
+// bindings_frame_ended), so the game's own Series S budget bounds
+// them; this limit is only what may never be passed: the least of DXGI's budget, the commit room and
+// the card's room (our usage plus its local segments' size less what every process holds resident:
+// present::card_memory). TextureRoom::used is DXGI's usage (the pool's free tiles in it); 0 limit
+// when the device does not say.
 struct TextureRoom {
   uint64_t used = 0, limit = 0;
   uint64_t budget = 0, card = 0, commit = 0;  // the three bounds (UINT64_MAX: none)
   uint64_t card_size = 0, card_resident = 0;  // the card's local segments, every process's resident bytes
   uint64_t left() const { return limit > used ? limit - used : 0; }
-  // A texture dropped lately and asked for again (in use) may take the 1/20 ahead too: drops are
-  // on their way and give it back.
+  // A texture dropped lately and asked for again is in use (a shader reads it now): it may take the
+  // card's room past the limit (the frame's look then drops what is idle), never past the card.
   uint64_t urgent_left() const {
-    const uint64_t whole = limit / 19 * 20;
-    return whole > used ? whole - used : 0;
+    const uint64_t most = card == UINT64_MAX ? limit : std::max(limit, card);
+    return most > used ? most - used : 0;
   }
 };
 TextureRoom texture_room();
@@ -568,9 +575,12 @@ struct Bindings {
   // Textures dropped, by cause (kDrop*), and of those how many were made again at the same
   // address within kProtectMs (a shader asked for it again: the drop cost a remake and an upload).
   // The cause by address of the textures dropped lately (counted when made again, then forgotten).
-  enum DropCause : uint8_t { kDropOverlap, kDropLevels, kDropBudget, kDropUnmapped, kDropConsole, kDropTargetCopy, kDropCauses };
+  enum DropCause : uint8_t {
+    kDropOverlap, kDropLevels, kDropBudget, kDropUnmapped, kDropGivenAway, kDropConsole, kDropTargetCopy, kDropCauses
+  };
   static constexpr const char* kDropNames[kDropCauses] = {"memory reused", "a larger level held", "the budget",
-                                                         "the budget, copy no longer held", "console resource gone", "target copies"};
+                                                         "the budget, copy no longer held", "the game unmapped its memory",
+                                                         "console resource gone", "target copies"};
   uint64_t drops_by[kDropCauses] = {}, refaults_by[kDropCauses] = {};
   struct Gone {
     uint64_t tick = 0;
@@ -595,8 +605,12 @@ struct Bindings {
   // bindings_forget_host).
   std::map<uint32_t, ID3D12Resource*> host_views;
   uint64_t frames = 0, evictions = 0;
-  uint64_t made_since_check = 0, budget_drops = 0, budget_refusals = 0;  // the video memory budget (add_texture)
+  uint64_t budget_drops = 0, budget_refusals = 0;  // the card's room (add_texture, look_at_room)
   uint64_t budget_drops_named = 0;  // of budget_drops, textures a title heap still named (none other was left)
+  // Textures the game may have let go (its GPU pages changed under them: bindings_title_memory_gone),
+  // by view, judged at each frame's end until they go or are found still held; how many went.
+  std::unordered_set<uint32_t> gone_views;
+  uint64_t gone_drops = 0, gone_bytes = 0;
   const void* recording = nullptr;  // the list being flushed into
   const void* readback_list = nullptr;
 

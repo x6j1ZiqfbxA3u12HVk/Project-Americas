@@ -1,4 +1,146 @@
-# Fitting the console's one memory into the PC's two (plan, 2026-12-03)
+# Fitting the console's one memory into the PC's two
+
+## The plan (2026-12-11; replaces the steps further down, which are kept as history)
+
+Asked by the user: one clear plan for video memory instead of rules tuned run by run.
+
+### What the runs measure (runs 195, 196; the ledger and the texture census)
+
+The card: DXGI's budget 14.3 GiB, the card 15.9 GiB with ~1.2 GiB held by other processes.
+Runs 192, 195 and 196 went over the budget (14.6-14.8 GiB) and Windows moved our memory into
+system RAM ("shared" 4-7.3 GiB). The GPU then reads it over PCIe; run 195 slowed to a frame per
+10 s and Windows reset the GPU (LiveKernelEvent 141, no fault).
+
+| Ours at the world (run 195, frame 1682) | Size | On the console |
+|---|---|---|
+| Texture copies (the tile pool) | 7.1 GiB | none: a texture is its memory |
+| Render targets | 2.2 GiB | the same (the title's own) |
+| Windows over title memory | 2.4 GiB of RAM | none |
+| Lazy tiles (copies of pages the GPU reads) | 1.3 GiB | none |
+| Ray-tracing structures and scratch | 1.8 GiB | the title's (sizes from the PC's driver) |
+| Buffers (staging ring) | 0.5 GiB | none |
+
+The title's own memory in use: 4.6 GiB. The texture census at the loss: copies of memory the title
+holds nothing of 1.7 GiB; held but named in no title heap 2.1 GiB; named 2.9 GiB (run 196: 0.85,
+1.7, 2.4 GiB). Run 91 measured that dropping the first kind is safe (101 of 15,153 made again
+within 60 s).
+
+### The sources
+
+- **GDK** (graphics-memory-overview, xg-memory-overview, series-s-optimizations): one memory for
+  CPU and GPU; a texture is memory plus a descriptor, and titles alias memory freely ("memory
+  aliasing": never viewed at once; "data aliasing": the same bytes in another format). The Series
+  S title gets 7.8-8.0 GiB of GPU memory in all.
+- **Reference** (ref\lobomfz--victory-xmem, victory-gpu resource.rs `let_go_idle`, host.rs
+  `vram_keep`/`vram_plan`): one host copy per title texture; a copy goes when the title releases
+  it, or when nothing holds it (no list, no descriptor slot) and it was idle; how long idle counts
+  follows the whole card's use, with room kept for render targets not made yet.
+- **Ours until now** (video-memory.md): one limit for textures alone, 19/20 of the least of the
+  budget, the card's room and the commit room, checked when a texture is made and once a second.
+  Everything else (targets, lazy tiles, ray tracing, scratch, the driver's) is made without a
+  check, so the card goes over while textures still fit their limit.
+
+### The model
+
+Three kinds of video memory:
+1. **What the console has too** (render targets, ray-tracing structures, the title's buffers):
+   made when the title asks, never dropped by us.
+2. **Copies the PC needs** (texture copies, lazy tiles): a cache of title memory. A copy may
+   exist only while the title holds that memory; within that, it is kept while there is room.
+3. **Copies nobody can read** (a texture whose memory the title gave away): none.
+
+### The steps (one batch, one run)
+
+1. **Copies of memory the title gave away go at once** when idle (4 frames, so no list in flight
+   uses them), at every look, not only over a limit. Expected: -0.85 to -1.7 GiB.
+2. **One limit for the whole card.** Room = the least of DXGI's budget and the card's room
+   (local segment size less what other processes hold, as measured now). The cache (kind 2) gets
+   what kinds 1 and the driver's leave, less the largest growth of kind 1 between two looks seen
+   in the run: measured, not a fixed share. The 19/20 goes.
+3. **Looked at each frame** (numbers only, no walk), not once a second, so a burst of targets or
+   ray-tracing builds is answered by dropping the least recently used cached copies in the same
+   frame.
+4. **The memory line gives the three kinds and the room**, so every run shows the model's numbers.
+
+### RAM (run 196 at the world: 23.3 GiB committed, 2.1 GiB of 23.9 GiB free)
+
+| Where | RAM |
+|---|---|
+| The game's own (its physical pages 5.0 GiB, allocations 3.0 GiB) | 8.1 GiB |
+| Our video memory Windows moved out (shared 7.3 GiB less our RAM buffers 2.7 GiB) | ~4.6 GiB |
+| The driver's: command memory 1.2 GiB, heaps 1.9 GiB | 3.1 GiB |
+| Ours: uploads 1.1 GiB, our C++ heap 0.9 GiB, lazy tiles 0.4 GiB | 2.4 GiB |
+
+The moved video memory is the largest part we cause; the steps above remove it. The rest is
+measured in the same run (the memory owners line) before anything is changed for it: the uploads'
+ring after the world's load, our C++ heap (its owners named by a sampled profile first), the driver's
+command memory against the commands a frame (~80,000).
+
+### Run 197 and the design as built (2026-12-11)
+
+Run 197 (the first version: CPU view unmaps as the signal, a measured margin) failed: no copy went
+for given-away memory (the game changes its GPU mappings through its page table, not CPU views),
+the margin (one frame's 2.2 GiB jump) dropped 44,718 copies of which 43% were asked for again
+within 60 s, and ray tracing grew to 3.3 GiB. The device hung in 4b1180d5 (a ray-tracing walk).
+
+The user's direction: do what the Xbox version does. On the console there is no drop system: the
+game's own streaming keeps its textures within its Series S budget by mapping pages, writing
+descriptors, and unmapping. So our copies follow the game:
+
+- **A copy exists while the game has the texture**: its GPU page table maps the memory and one of
+  its descriptors names it. Signals: `map_gpu_pages` (gpu_memory.cpp; only a real change, the same
+  pages mapped again are none) and the CPU view listener call `bindings_title_memory_gone`;
+  native_views.cpp's `set_source` calls `bindings_view_unnamed` when the last slot copying a view
+  lets go. At each frame's end (`bindings_frame_ended`, `drop_given_away`) a texture so marked goes
+  once idle 4 frames if the game holds nothing of its memory ("the game unmapped its memory") or
+  no descriptor names it ("no descriptor of the game's names it").
+- **Ray-tracing structures** follow the same GPU page-table signal (`rt_title_memory_gone`), as
+  they followed the CPU views before. Render targets already match the game's (2.2 GiB for 2.1 GiB
+  of its memory).
+- **Our limit is only a safety net**: the least of DXGI's budget, the card's room and the commit
+  room, no share kept ahead, looked at each frame (`look_at_room`). A texture in use may go up to
+  the card's room. It should not fire; the drops "the budget" count it.
+
+### Runs 198 and 199 (2026-12-11)
+
+- Run 198 (copies dropped on GPU page-table changes and when no descriptor heap named them): the
+  safety net never fired and the card stayed under the budget (14.2 of 14.3 GiB, nothing moved to
+  RAM). "The game unmapped its memory": 31,749 drops, 8% asked for again within 60 s (right). "No
+  descriptor heap names it": 50,465 drops, 42% asked for again: wrong, as the game keeps texture
+  descriptors in plain memory too. That rule is removed; copies follow the game's memory only.
+- Run 199 (that rule gone; 24ea80d5 skipped for one run): reached the cell (frames 3200, 3400),
+  4.9-5.1 frames a second. "The game unmapped its memory" 30,499 drops (14% back). Still over the
+  budget at the end (15.4 of 14.3 GiB), for two measured reasons:
+  1. **The pool's free tiles**: 1.2 GiB free, spread over 110 chunks of 64 MiB, none empty, so none
+     given back; the safety net subtracts free tiles from usage and saw 14.2 GiB. To do: the net
+     counts real usage, and the emptiest chunks drain (no new textures placed there, their idle
+     textures let go, the chunk given back): the reference's draining blocks (victory-xmem
+     host.rs `vram_plan`, pool.rs).
+  2. **Overlapping copies**: 5.6 GiB on the card for 4.9 GiB of the game's memory (the game has 4.6
+     GiB in all); 4.1 GiB of it are textures over memory another texture also covers (the GDK's
+     memory and data aliasing). The "memory reused" rule churns: 14,312 drops, 71% asked for again
+     within 60 s. To design from the census of which overlaps are live at once.
+  3. 1.3 GiB of copies whose memory the game holds nothing of were never signalled: another
+     release path to find (CPU-committed memory freed with VirtualFree/XMemFree is the candidate).
+
+### What the run must show (one run to the cell, ~10 minutes)
+
+- GPU local never over the budget; shared only our windows, uploads and the driver's (no moved
+  memory).
+- Copies of given-away memory: ~0 after 4 frames.
+- Named textures dropped for room: 0; drops made again within 60 s: under 1%.
+- No device loss; frame rate at the world at least run 196's 4.4 a second.
+
+### Not memory (measured in run 196, separate work)
+
+- **The frame rate is bound by our CPU work:** ~4,700 ExecuteIndirect a frame at 54 us, ~9,000
+  native table bindings at 21 us (AMERICAS_CPU_TIMING).
+- **24ea80d5** (CS_ScreenProbes_ActivateRays, flattened): 57 ms a dispatch, ~40% of the GPU time;
+  the lift worker makes a faster form.
+
+---
+
+The earlier plan (2026-12-03):
 
 Decided with the user to keep for later, or to take up when one of them is the bottleneck.
 Measured on this PC (15.9 GiB RAM, RX 9060 XT 16 GB) in runs 1203-0349 to 1203-0649.

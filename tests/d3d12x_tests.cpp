@@ -2497,7 +2497,8 @@ TEST_CASE(d3d12x_copy_held_by_its_levels) {
 
 // The tile pool hands out tiles from several of its chunks, and a reserved texture mapped from them
 // (map_more_levels: one UpdateTileMappings per heap) reads back what was copied into it: every tile
-// mapped where the copy put it. The textures' limit counts the card's room (docs/notes/video-memory.md).
+// mapped where the copy put it. The textures' limit is the least of the budget, the card's room and
+// the commit room (docs/notes/memory-plan.md, "The plan (2026-12-11)").
 TEST_CASE(d3d12x_pool_tiles_across_chunks) {
   using namespace am;
   rt::present::HostGpu* gpu = rt::present::host_gpu();
@@ -2506,7 +2507,7 @@ TEST_CASE(d3d12x_pool_tiles_across_chunks) {
   CHECK(rt::present::card_memory(size, resident));
   CHECK(size > 0 && resident > 0 && resident <= size);
   const binding::TextureRoom room = binding::texture_room();
-  CHECK(room.limit > 0 && room.limit <= room.budget / 20 * 19);
+  CHECK(room.limit > 0 && room.limit <= std::min({room.budget, room.card, room.commit}));
   CHECK(room.card <= room.used + size);
   // Fewer free tiles than the level's 16 (512x512 of 4 bytes: 4x4 tiles of 128x128), but some:
   // its mapping takes them and the rest from a chunk made for it.

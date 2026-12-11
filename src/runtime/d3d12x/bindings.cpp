@@ -159,7 +159,7 @@ std::string Bindings::drop_line() const {
   for (int k = 0; k < kDropCauses; ++k) {
     if (!drops_by[k]) continue;
     text += (text.empty() ? "" : ", ") + std::string(kDropNames[k]) + " " + std::to_string(drops_by[k]);
-    if (k <= kDropUnmapped) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
+    if (k <= kDropGivenAway) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
   }
   return text.empty() ? "none" : text;
 }
@@ -1225,9 +1225,33 @@ void bindings_forget_host(Microsoft::WRL::ComPtr<ID3D12Resource> host, std::vect
   if (!slots.empty()) b.table_dirty = true;
 }
 
+namespace {
+// Memory the title gave away since the last frame's end (bindings_title_memory_gone): a lock of its
+// own, as the view listener runs under the title memory's lock.
+std::mutex g_gone_lock;
+std::vector<std::pair<uint64_t, uint64_t>> g_gone;
+}  // namespace
+
+void bindings_title_memory_gone(uint64_t address, uint64_t bytes) {
+  std::lock_guard q(g_gone_lock);
+  g_gone.emplace_back(address, bytes);
+}
+
 void bindings_frame_ended() {
-  std::lock_guard g(bindings().lock);
-  ++bindings().frames;
+  std::vector<std::pair<uint64_t, uint64_t>> gone;
+  {
+    std::lock_guard q(g_gone_lock);
+    gone.swap(g_gone);
+  }
+  Bindings& b = bindings();
+  std::lock_guard g(b.lock);
+  ++b.frames;
+  if (!b.usable) return;
+  for (const auto& [at, bytes] : gone) {
+    b.each_texture_over(at, at + bytes, [&](size_t k) { b.gone_views.insert(b.textures[k].view); });
+  }
+  drop_given_away(&b);
+  look_at_room(&b);
 }
 
 namespace {

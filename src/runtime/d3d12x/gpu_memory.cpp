@@ -1740,6 +1740,8 @@ void on_view(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view)
   // Ray-tracing structures named in pages unmapped or mapped again end (queued: the listener runs
   // under the title memory's lock).
   rt_title_memory_gone(address, pages * kPage);
+  // So are our copies of textures there (judged at the frame's end: bindings_frame_ended).
+  bindings_title_memory_gone(address, pages * kPage);
   GpuMemory& m = memory();
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits)) return;
   std::vector<uint32_t> entries(pages, 0u);
@@ -2105,8 +2107,9 @@ void cut_gpu_runs(std::map<uint64_t, GpuMemory::GpuRun>& runs, uint64_t first, u
 }
 
 // The CPU side of a GPU mapping: each page's bytes (the committed pool's mirror for its pages,
-// else the source view), as runs.
-void record_gpu_runs(GpuMemory& m, uint64_t address, const int64_t* pages, uint64_t count, uint64_t source, uint64_t source_step) {
+// else the source view), as runs. Whether any page now shows other bytes than before (the title
+// maps the same pages again too: nothing of what is there changes then).
+bool record_gpu_runs(GpuMemory& m, uint64_t address, const int64_t* pages, uint64_t count, uint64_t source, uint64_t source_step) {
   const uint64_t mirror = m.pool_mirror.load();
   std::vector<uint64_t> at(count), view(count);
   for (uint64_t k = 0; k < count; ++k) {
@@ -2115,6 +2118,20 @@ void record_gpu_runs(GpuMemory& m, uint64_t address, const int64_t* pages, uint6
   }
   std::lock_guard g(m.gpu_runs_lock);
   const uint64_t first = address / kPage;
+  bool changed = false;
+  {
+    auto run = m.gpu_runs.upper_bound(first);
+    if (run != m.gpu_runs.begin()) --run;
+    for (uint64_t k = 0; k < count && !changed; ++k) {
+      const uint64_t page = first + k;
+      while (run != m.gpu_runs.end() && run->first + run->second.pages <= page) ++run;
+      uint64_t before = 0;  // unmapped
+      if (run != m.gpu_runs.end() && run->first <= page) {
+        before = run->second.source ? run->second.source + (page - run->first) * run->second.step : 0;
+      }
+      changed = before != at[k];
+    }
+  }
   cut_gpu_runs(m.gpu_runs, first, count);
   for (uint64_t k = 0; k < count;) {
     uint64_t step = 0;
@@ -2124,6 +2141,7 @@ void record_gpu_runs(GpuMemory& m, uint64_t address, const int64_t* pages, uint6
     m.gpu_runs[first + k] = {j - k, at[k], step, view[k]};
     k = j;
   }
+  return changed;
 }
 
 }  // namespace
@@ -2178,7 +2196,14 @@ bool gpu_write_ranges(uint64_t address, uint64_t size, std::vector<std::pair<uin
 void map_gpu_pages(uint64_t address, const int64_t* pages, uint64_t count, uint64_t source, uint64_t source_step) {
   open_pool_if_ready();
   GpuMemory& m = memory();
-  if (!(address >> kAddressBits) && address % kPage == 0) record_gpu_runs(m, address, pages, count, source, source_step);
+  // The title's own GPU page table changed here (its tile mappings, queue.cpp): what it placed in
+  // these pages before is gone for the GPU. Our copies of textures and the ray-tracing structures
+  // there follow the game (judged at the frame's end: bindings_frame_ended; ray_tracing.cpp's
+  // queue). Only a real change: the same pages mapped again leave them be.
+  if (!(address >> kAddressBits) && address % kPage == 0 && record_gpu_runs(m, address, pages, count, source, source_step) && count) {
+    rt_title_memory_gone(address, count * kPage);
+    bindings_title_memory_gone(address, count * kPage);
+  }
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits) || address % kPage) return;
   std::vector<uint32_t> entries(count, 0u);
   {

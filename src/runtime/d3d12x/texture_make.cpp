@@ -166,6 +166,41 @@ uint64_t droppable_bytes(const Bindings* b) {
   }
   return bytes;
 }
+// Under the bindings' lock. Drops the textures `picked` (index, rank: as drop_least_used ranks them,
+// 0 its copy no longer held, 1 named in no title heap, 2 named; from drop_given_away, 3 its memory
+// unmapped by the game) in one pass. Their memory is
+// freed once the GPU is past them (reclaim). The count dropped.
+size_t drop_picked(Bindings* b, const std::vector<std::pair<size_t, int>>& picked) {
+  if (picked.empty()) return 0;
+  const uint64_t now = GetTickCount64();
+  // The images of the textures dropped go in one pass at the end: a pass per texture walked every
+  // image for each (run 35: 19,099 textures dropped at once, of 20,679).
+  std::unordered_set<uint32_t> views_gone;
+  size_t drop = 0;
+  for (const auto& [index, rank] : picked) {
+    Texture& old = b->textures[index];
+    const uint32_t view_index = old.view;
+    views_gone.insert(view_index);
+    if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
+      std::erase_if(b->dropped_at, [now](const auto& d) { return now - d.second >= kProtectMs; });
+    }
+    b->dropped_at[old.address] = now;
+    static constexpr Bindings::DropCause kCause[] = {Bindings::kDropUnmapped, Bindings::kDropBudget, Bindings::kDropBudget,
+                                                     Bindings::kDropGivenAway};
+    b->note_gone(old.address, kCause[rank]);
+    b->budget_drops_named += rank == 2;
+    const uint64_t vram = old.host_bytes ? old.host_bytes : old.size;  // what our copy takes (levels on demand: less)
+    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->version_without(), old.address, 2, vram});
+    ++drop;
+  }
+  b->images.erase_if([&views_gone](const shader::ImageBinding& i) { return views_gone.count(i.srv) != 0; });
+  ++g_drop_epoch;
+  for (const uint32_t view : views_gone) {
+    if (const auto it = b->by_view.find(view); it != b->by_view.end()) b->erase_texture(it->second);
+  }
+  b->table_dirty = true;
+  return drop;
+}
 size_t drop_least_used(Bindings* b, uint64_t bytes) {
   // AMERICAS_TEXTURE_DROPS=0 (diagnosis): none dropped (a texture that does not fit is still not
   // made). Every lost device of runs 1202-1624 to 2006 was a GPU page fault shortly after a batch
@@ -201,45 +236,26 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
          format_bytes(bytes).c_str(), order.size(), b->textures.size(), static_cast<unsigned long long>(kIdleFrames), ranked[0], ranked[1],
          ranked[2]);
   }
-  // The images of the textures dropped go in one pass at the end: a pass per texture walked every
-  // image for each (run 35: 19,099 textures dropped at once, of 20,679).
-  std::unordered_set<uint32_t> views_gone;
+  std::vector<std::pair<size_t, int>> picked;
   uint64_t freed = 0;
-  size_t drop = 0;
   for (const Candidate& c : order) {
     if (freed >= bytes) break;
-    Texture& old = b->textures[c.index];
-    const uint32_t view_index = old.view;
-    views_gone.insert(view_index);
-    if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
-      std::erase_if(b->dropped_at, [now](const auto& d) { return now - d.second >= kProtectMs; });
-    }
-    b->dropped_at[old.address] = now;
-    b->note_gone(old.address, c.rank ? Bindings::kDropBudget : Bindings::kDropUnmapped);
-    b->budget_drops_named += c.rank == 2;
-    const uint64_t vram = old.host_bytes ? old.host_bytes : old.size;  // what our copy takes (levels on demand: less)
-    b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(old.resource), view_index, b->version_without(), old.address, 2, vram});
-    freed += vram;
-    ++drop;
+    const Texture& t = b->textures[c.index];
+    freed += t.host_bytes ? t.host_bytes : t.size;
+    picked.emplace_back(c.index, c.rank);
   }
-  if (drop) {
-    b->images.erase_if([&views_gone](const shader::ImageBinding& i) { return views_gone.count(i.srv) != 0; });
-    ++g_drop_epoch;
-    for (const uint32_t view : views_gone) {
-      if (const auto it = b->by_view.find(view); it != b->by_view.end()) b->erase_texture(it->second);
-    }
-    b->budget_drops += drop;
-    b->table_dirty = true;
-  }
+  const size_t drop = drop_picked(b, picked);
+  b->budget_drops += drop;
   return drop;
 }
 
-// The textures' limit (bindings_internal.h, docs/notes/video-memory.md). The commit room: on AMD's
-// driver a byte of video memory costs a byte of the process's commit like RAM (memory_owners.cpp),
-// and every physical page the game holds must still find commit when it is touched (run 59: our
-// textures took the commit that was left, the game's next page was refused and it crashed). The
-// card's room: DXGI's budget does not subtract what other processes hold, and runs 81, 89 and 91
-// lost the device with the card at 96-100% of the budget.
+// The safety net for texture copies (bindings_internal.h; docs/notes/memory-plan.md, "The plan
+// (2026-12-11)"). The commit room: on AMD's driver a byte of video memory costs a byte of the
+// process's commit like RAM (memory_owners.cpp), and every physical page the game holds must still
+// find commit when it is touched (run 59: our textures took the commit that was left, the game's
+// next page was refused and it crashed). The card's room: DXGI's budget does not subtract what other
+// processes hold (video-memory.md, run 91). No share kept ahead: run 197's margin (the most the rest
+// grew in a frame, 2.2 GiB) dropped 44,718 copies, 43% of them asked for again within 60 s.
 TextureRoom texture_room() {
   TextureRoom r;
   present::HostGpu* gpu = present::host_gpu();
@@ -255,15 +271,89 @@ TextureRoom texture_room() {
   r.commit = room == INT64_MAX ? UINT64_MAX : static_cast<uint64_t>(std::max<int64_t>(static_cast<int64_t>(r.used) + room, 0));
   r.card = UINT64_MAX;
   if (present::card_memory(r.card_size, r.card_resident)) r.card = r.used + (r.card_size > r.card_resident ? r.card_size - r.card_resident : 0);
-  r.limit = std::min({r.budget, r.commit, r.card}) / 20 * 19;
+  r.limit = std::max<uint64_t>(std::min({r.budget, r.commit, r.card}), 1);
   return r;
+}
+
+// Under the bindings' lock, at each frame's end: our copies follow the game. A texture whose GPU
+// pages the game changed (gone_views) goes once no frame in flight can use it (droppable) when the
+// game holds nothing of its memory any more: on the console that texture no longer exists, as the
+// game's streaming let it go within its own Series S budget. One still held stays (it reads what the
+// memory holds, as the console's would; the write watch uploads it again). Whether a descriptor heap
+// names it says nothing: the game keeps texture descriptors in plain memory too (run 198: of 50,465
+// copies dropped for naming in no heap, 42% were asked for again within 60 s). Before, these copies
+// stayed until the card was full (run 195: 1.7 GiB whose memory was gone).
+void drop_given_away(Bindings* b) {
+  if (b->gone_views.empty()) return;
+  const uint64_t now = GetTickCount64();
+  std::vector<std::pair<size_t, int>> picked;
+  uint64_t bytes = 0;
+  for (auto it = b->gone_views.begin(); it != b->gone_views.end();) {
+    const auto at = b->by_view.find(*it);
+    if (at == b->by_view.end()) {  // gone already
+      it = b->gone_views.erase(it);
+      continue;
+    }
+    const Texture& t = b->textures[at->second];
+    if (!droppable(b, t, now)) {  // in use these frames: judged again later
+      ++it;
+      continue;
+    }
+    if (!copy_held(t)) {
+      picked.emplace_back(at->second, 3);
+      bytes += t.host_bytes ? t.host_bytes : t.size;
+    }
+    it = b->gone_views.erase(it);
+  }
+  const size_t n = drop_picked(b, picked);
+  b->gone_drops += n;
+  b->gone_bytes += bytes;
+}
+
+// Under the bindings' lock, at each frame's end: the safety net. The least recently used copies
+// are dropped while our usage (less the pool's free tiles, which a texture takes first) is past the
+// limit, less what is already on its way out. Every frame, not every 32 textures and once a second
+// as before: targets and ray-tracing builds come without asking. With copies following the game it
+// should not fire; the memory line counts it ("the budget"). AMERICAS_TEXTURE_BUDGET_MB (a setting, none by default): our textures' bytes kept
+// under it. (Before 2026-12-02: a quarter of the budget for textures and the oldest tenth dropped
+// each time: 7,152 drops of textures in use by run 1202-1010's world; research\vram-and-amd-features.md
+// item 3, HANDOFF rule 4.)
+void look_at_room(Bindings* b) {
+  const TextureRoom room = texture_room();
+  if (!room.limit) return;
+  static const uint64_t asked = [] {
+    char text[16] = {};
+    return GetEnvironmentVariableA("AMERICAS_TEXTURE_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) << 20 : 0ull;
+  }();
+  uint64_t need = 0;
+  if (asked) {
+    uint64_t texture_bytes = 0;
+    for (const Texture& t : b->textures) texture_bytes += t.size;
+    if (texture_bytes > asked) need = texture_bytes - asked;
+  }
+  const uint64_t used = room.used - std::min(room.used, pool_free_bytes());
+  if (used > room.limit) {
+    uint64_t leaving = 0;
+    for (const auto& e : b->evicted) {
+      if (e.resource) leaving += e.bytes;
+    }
+    const uint64_t over = used - room.limit;
+    if (over > leaving) need = std::max(need, over - leaving);
+  }
+  if (!need) return;
+  const size_t drop = drop_least_used(b, need);
+  static std::atomic<int> told{0};
+  if (drop && told.fetch_add(1, std::memory_order_relaxed) < 8) {
+    logf("bindings: video memory %s of %s: %zu least recently used textures dropped (%s needed)", format_bytes(used).c_str(),
+         format_bytes(room.limit).c_str(), drop, format_bytes(need).c_str());
+  }
 }
 
 std::string texture_room_line() {
   const TextureRoom r = texture_room();
   if (!r.limit) return "the textures' limit not known";
   const auto bound = [](uint64_t v) { return v == UINT64_MAX ? std::string("none") : format_bytes(v); };
-  return "the textures' limit " + format_bytes(r.limit) + " (19/20 of the least of: DXGI's budget " + bound(r.budget) + ", the card's room " +
+  return "the textures' limit " + format_bytes(r.limit) + " (the least of: DXGI's budget " + bound(r.budget) + ", the card's room " +
          bound(r.card) + ", the commit room " + bound(r.commit) + "), our usage " + format_bytes(r.used) + "; the card " +
          format_bytes(r.card_resident) + " resident of " + format_bytes(r.card_size) + " for every process";
 }
@@ -1007,7 +1097,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       const size_t drop = !cannot_fit && leaving < over ? drop_least_used(b, over - leaving) : 0;
       // One the budget dropped within kProtectMs and a shader asks for again is in use (read
       // through the table every frame, so its last_use looked old): made now anyway, from the
-      // textures' urgent room (the 1/20 ahead: the drops give it back), and kept (protect_until). Refused, the probe programs read zeros
+      // textures' urgent room (up to the card's room: the frame's look gives it back), and kept (protect_until). Refused, the probe programs read zeros
       // for good and their data-driven loops ran for seconds: the device timed out or page
       // faulted (runs 1202-1624 to 2109; with drops off, run 2038, 868f80d5 took 0.26 s a call
       // instead of 4.4-5 s).
@@ -1047,49 +1137,6 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
                static_cast<unsigned long long>(oldest_held_list_epoch()));
         }
         return;
-      }
-    }
-  }
-  // Room ahead: with the card's usage less the pool's free tiles past the textures' limit
-  // (texture_room: 19/20 of the least of the budget, the card's room and the commit's; other
-  // allocations, the targets and the lazy copies, come without this check), at most once a second,
-  // the least recently used textures go until it is back under (drop_least_used).
-  // AMERICAS_TEXTURE_BUDGET_MB (a setting, none by default): our textures' bytes kept under it.
-  // (Before 2026-12-02: a quarter of the budget for textures by default, and the oldest tenth of
-  // them dropped each time: 7,152 drops of textures in use by run 1202-1010's world, each made
-  // and uploaded again; research\vram-and-amd-features.md item 3, HANDOFF rule 4.)
-  if (++b->made_since_check >= 32) {
-    b->made_since_check = 0;
-    static const uint64_t asked = [] {
-      char text[16] = {};
-      return GetEnvironmentVariableA("AMERICAS_TEXTURE_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) << 20 : 0ull;
-    }();
-    static uint64_t last_drop = 0;
-    const uint64_t now = GetTickCount64();
-    uint64_t need = 0;
-    if (asked) {
-      uint64_t texture_bytes = 0;
-      for (const Texture& t : b->textures) texture_bytes += t.size;
-      if (texture_bytes > asked) need = texture_bytes - asked;
-    }
-    const TextureRoom room = texture_room();
-    const uint64_t used = room.used - std::min(room.used, pool_free_bytes());
-    const uint64_t budget = room.limit;
-    if (budget && used > budget && now - last_drop >= 1000) {
-      uint64_t leaving = 0;
-      for (const auto& e : b->evicted) {
-        if (e.resource) leaving += e.bytes;
-      }
-      const uint64_t over = used - budget;
-      if (over > leaving) need = std::max(need, over - leaving);
-      last_drop = now;
-    }
-    if (need) {
-      const size_t drop = drop_least_used(b, need);
-      static std::atomic<int> told{0};
-      if (drop && told.fetch_add(1, std::memory_order_relaxed) < 8) {
-        logf("bindings: video memory %s of %s: %zu least recently used textures dropped (%s needed)", format_bytes(used).c_str(),
-             format_bytes(budget).c_str(), drop, format_bytes(need).c_str());
       }
     }
   }
