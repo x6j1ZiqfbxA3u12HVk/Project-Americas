@@ -87,6 +87,7 @@ struct WalkFit {
   struct Input {
     Src s = Src::Unknown;
     uint64_t c = 0;
+    Value v = kNone;  // CommittedHitKind: the value before the walk, read before a commit (kNone: 0)
   };
   std::map<Value, Input> body_inputs;
   // The body's own state: a variable of the walk only the body changes (the nearest t of some

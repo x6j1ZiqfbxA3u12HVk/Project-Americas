@@ -1292,8 +1292,108 @@ WalkFit fit_walk(const Module& m, const std::set<Block>& walk, Block entry, Bloc
             continue;
           }
         }
+        // The committed hit's kind (XboxRayQuery keeps it for the committed getters; GDK
+        // rt-standalone.md, larp-main sites.rs Meaning::HitKind): walk phis that take one value on
+        // entry (0, or the kind an earlier query of the program left) and otherwise the candidate's
+        // kind where a candidate commits (the walk's opaque commit, the body's exit), or the
+        // constant kind every candidate that reaches the body has. Not required to vary: where the
+        // walk culls back faces only front faces reach the body, and with the first hit accepted no
+        // probe commits before it.
+        std::string not_kind;
+        {
+          std::set<Value> seen_phis;
+          std::vector<Value> stack{v};
+          Value on_entry = kNone;
+          if (!walk_phi.count(v)) not_kind = "not a phi of the walk";
+          while (not_kind.empty() && !stack.empty()) {
+            const Value p = stack.back();
+            stack.pop_back();
+            if (!seen_phis.insert(p).second) continue;
+            const Inst& pi = m.inst(static_cast<uint32_t>(m.value(p).bits));
+            for (size_t k = 0; not_kind.empty() && k + 1 < pi.ops.size(); k += 2) {
+              const Value x = m.resolve(pi.ops[k]);
+              uint64_t c = 0;
+              Values xs;
+              if (!walk.count(pi.ops[k + 1])) {
+                if (on_entry != kNone && on_entry != x) not_kind = "two values on entry";
+                on_entry = x;
+              } else if (walk_phi.count(x)) {
+                stack.push_back(x);
+              } else if (m.constant_int(x, c)) {
+                for (size_t q = 0; not_kind.empty() && q < np; ++q) {
+                  if (use[q] && c != expect(WalkFit::Src::HitKind, probes[q])) not_kind = "a constant %" + std::to_string(x) + " not the candidate's kind";
+                }
+              } else if (!values(x, xs)) {
+                not_kind = "%" + std::to_string(x) + " not run";
+              } else {
+                for (size_t q = 0; not_kind.empty() && q < np; ++q) {
+                  if (use[q] && xs[q] != expect(WalkFit::Src::HitKind, probes[q])) not_kind = "%" + std::to_string(x) + " not the candidate's kind";
+                }
+              }
+            }
+          }
+          if (not_kind.empty() && on_entry == kNone) not_kind = "no value on entry";
+          if (not_kind.empty()) {
+            uint64_t c = 1;
+            WalkFit::Input in_kind{WalkFit::Src::CommittedHitKind, 0, kNone};
+            if (!(m.constant_int(on_entry, c) && c == 0)) in_kind.v = on_entry;
+            fit.body_inputs[v] = in_kind;
+            continue;
+          }
+        }
+        // The candidate's triangle pointer (the walk's node in every probe, the pointer a commit
+        // leaves): D3D has no node pointers, and the query's hit stands for one (larp-main sites.rs:
+        // "A candidate's triangle pointer: 1"). Only where the body passes it on (select, phi) or
+        // tests it against 0; the outputs it reaches are read only as hit or not (ray_query.cpp).
+        std::string not_ptr;
+        {
+          uint64_t ptr = 0;
+          for (const auto& [ov, mn] : fit.meanings) {
+            if (mn.hit == WalkFit::Src::Pointer) ptr = mn.hit_c;
+          }
+          Values xs;
+          if (ptr == 0) not_ptr = "the walk leaves no pointer";
+          else if (!values(v, xs)) not_ptr = "not run";
+          for (size_t q = 0; not_ptr.empty() && q < np; ++q) {
+            if (use[q] && xs[q] != ptr) not_ptr = "not the pointer in probe " + std::to_string(q);
+          }
+          std::set<Value> through{v};
+          std::vector<Value> users{v};
+          while (not_ptr.empty() && !users.empty()) {
+            const Value u = users.back();
+            users.pop_back();
+            for (Block b : body) {
+              for (const auto* list : {&m.block_info(b).phis, &m.block_info(b).insts}) {
+                for (uint32_t ii : *list) {
+                  const Inst& ui = m.inst(ii);
+                  if (ui.op == Op::Read || ui.op == Op::Write) continue;  // (the lifter's variables, gone in SSA)
+                  if (ui.result != kNone && m.resolve(ui.result) != ui.result) continue;
+                  bool reads = false;
+                  for (size_t k = 0; k < ui.ops.size(); k += ui.op == Op::Phi ? 2 : 1) {
+                    if (ui.op == Op::Br || ((ui.op == Op::CondBr || ui.op == Op::Switch) && k > 0)) break;
+                    if (m.resolve(ui.ops[k]) == u) reads = true;
+                  }
+                  if (!reads) continue;
+                  const bool passes = ui.op == Op::Phi || (ui.op == Op::Select && m.resolve(ui.ops[0]) != u);
+                  const bool tests = ui.op == Op::Cmp && (zero(ui.ops[0]) || zero(ui.ops[1])) &&
+                                     (static_cast<Pred>(ui.code) == Pred::IEq || static_cast<Pred>(ui.code) == Pred::INe);
+                  if (passes) {
+                    if (through.insert(ui.result).second) users.push_back(ui.result);
+                  } else if (!tests && not_ptr.empty()) {
+                    not_ptr = "read by %" + std::to_string(ui.result) + " (op " + std::to_string(static_cast<int>(ui.op)) + ")";
+                  }
+                }
+              }
+            }
+          }
+          if (not_ptr.empty()) {
+            fit.body_inputs[v] = {WalkFit::Src::Const, ptr, kNone};
+            continue;
+          }
+        }
         if (is_soft) continue;
-        return fail("an any-hit body reading a value of the walk that is no getter (%" + std::to_string(v) + (state_why.empty() ? "" : ": " + state_why) + ")");
+        return fail("an any-hit body reading a value of the walk that is no getter (%" + std::to_string(v) + (state_why.empty() ? "" : ": " + state_why) +
+                    "; not the committed kind: " + not_kind + "; not the candidate's pointer: " + not_ptr + ")");
       }
       const Inst& x = m.inst(mk->second);
       // A node pointer's test against 0: true for every candidate.

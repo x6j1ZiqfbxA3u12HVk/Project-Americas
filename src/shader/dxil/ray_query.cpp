@@ -1401,7 +1401,7 @@ bool Module::ray_queries(std::string& error) {
           phi.op = Op::Phi;
           phi.type = i32_;
           phi.result = add_value(ValueKind::Inst, i32_, insts_.size());
-          phi.ops = {kind, face, u32(0), enter};
+          phi.ops = {kind, face, in.v != kNone ? as_type(in.v, i32_) : u32(0), enter};
           g = as_type(phi.result, t);
           blocks_[join].phis.push_back(add_inst(std::move(phi)));
           enter = join;
