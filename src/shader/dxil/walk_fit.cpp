@@ -1259,6 +1259,39 @@ WalkFit fit_walk(const Module& m, const std::set<Block>& walk, Block entry, Bloc
           fit.body_inputs[v] = {WalkFit::Src::State, static_cast<uint64_t>(sv)};
           continue;
         }
+        // The committed hit's kind (XboxRayQuery keeps it for the committed getters; GDK
+        // rt-standalone.md, larp-main sites.rs Meaning::HitKind): walk phis that are 0 on entry and
+        // take the candidate's kind where a candidate commits (the walk's opaque commit, the body's
+        // exit). Where the walk accepts the first hit, no probe can commit before the body runs: the
+        // phis' incoming values decide it.
+        {
+          std::set<Value> seen_phis;
+          std::vector<Value> stack{v};
+          bool kind = walk_phi.count(v) != 0;
+          while (kind && !stack.empty()) {
+            const Value p = stack.back();
+            stack.pop_back();
+            if (!seen_phis.insert(p).second) continue;
+            const Inst& pi = m.inst(static_cast<uint32_t>(m.value(p).bits));
+            for (size_t k = 0; kind && k + 1 < pi.ops.size(); k += 2) {
+              const Value x = m.resolve(pi.ops[k]);
+              uint64_t c = 1;
+              if (!walk.count(pi.ops[k + 1])) kind = m.constant_int(x, c) && c == 0;
+              else if (walk_phi.count(x)) stack.push_back(x);
+              else {
+                // The candidate's kind in every probe that enters the body (not required to vary:
+                // where the walk culls back faces, only front faces reach it).
+                Values xs;
+                kind = values(x, xs);
+                for (size_t q = 0; kind && q < np; ++q) kind = !use[q] || xs[q] == expect(WalkFit::Src::HitKind, probes[q]);
+              }
+            }
+          }
+          if (kind) {
+            fit.body_inputs[v] = {WalkFit::Src::CommittedHitKind, 0};
+            continue;
+          }
+        }
         if (is_soft) continue;
         return fail("an any-hit body reading a value of the walk that is no getter (%" + std::to_string(v) + (state_why.empty() ? "" : ": " + state_why) + ")");
       }
