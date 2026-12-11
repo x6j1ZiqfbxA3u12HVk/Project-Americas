@@ -109,3 +109,23 @@ conditions depend on a lane's own value through data.
 
 This PC: 23.9 GB of memory, commit limit 44.9 GB. The compiler's need for this program is above
 what this PC has; revictory's numbers are from a machine whose memory its notes do not give.
+
+## RDNA4 code of the forms (RGA, gfx1201), 2026-12-11 evening
+
+| form | ISA bytes | VGPRs | scratch a thread | scalar branches (scc) | lane branches (execz) |
+|---|---|---|---|---|---|
+| console (for scale) | 333,760 | 49 | 0 | 5,801 | 10 |
+| installed (nested by dominators) | 2,066,704 | 256 | 113,840 | 35 | 13,144 |
+| + every v_readfirstlane as WaveReadLaneFirst | 1,607,128 | 256 | 113,792 | 9,169 | 1,712 |
+| + the variables made SSA values by the lifter (no allocas) | 1,682,836 | 256 | 115,024 | 9,144 | 1,758 |
+
+WaveReadLaneFirst kept (lab switch `AMERICAS_FIRSTLANE=1`, lift.cpp) makes AMD's compiler see the tree's
+branches as uniform, as they are on the console. But the scratch is not the variables: made SSA
+values they still need it. It is the flattened form itself: a value made in one node and used in a
+node it does not dominate is carried through every node between them, and thousands are live at
+once. The console code keeps each value live only along its paths (49 VGPRs). The SSA variant was
+taken out again (no gain).
+
+The faithful program's shape (22,332 blocks): one outer loop holds 22,241 of them, a sampling loop
+(a hash of the counter picks a candidate) that carries 5 values from one iteration to the next. Its
+body is one decision tree of about 11,000 blocks, then an inner loop of about 11,000 blocks.
