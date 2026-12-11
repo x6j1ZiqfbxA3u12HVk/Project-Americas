@@ -80,3 +80,32 @@ inner one.
 
 Result: 855,236 bytes, 21,790 blocks; CreateComputePipelineState S_OK in 588.0 s, peak memory
 10,305 MiB. Installed 14:49:19; GPU time from the next run.
+
+RDNA4 code of the second form (RGA, gfx1201): 2,066,704 bytes of ISA (Xbox: 333,760), 256 of 256
+VGPRs, 101 SGPRs, no spills, but 113,840 bytes of scratch per thread. The driver did not turn the
+variables back into registers; they went to scratch. Flattening is the wrong road.
+
+## The faithful program, and why AMD's compiler does not finish it (2026-12-11 evening)
+
+revictory keeps the console program's control flow as it is (`structure.rs`: "the control-flow
+graph keeps its shape"); its ActivateRays makes a pipeline and runs in 0.73 ms (`docs/card-time.md`).
+Its emitter gives each critical edge a block of its own (`emit/lower.rs`, `exit`).
+
+The shape AMD's structurizer meets there: one block joins 1,942 forward edges, and its one phi
+takes the same value from all of them. The console compiler merged all the empty ends of the
+decision tree's ifs into one block. Compiled HLSL has an end per if.
+
+Two lab passes on the faithful lift, both measured with `am-shaders pso` and both removed again:
+
+| lift | bytes, blocks | largest join | result |
+|---|---|---|---|
+| critical edges split (as revictory's emitter) | 473,832, 22,331 | 1,942 | process ended after 18.8 min, no pipeline |
+| plus a join per dominator subtree (each if's own end back) | 491,260, 28,887 | 13 | E_OUTOFMEMORY after 2,718.6 s, peak 19,155 MiB |
+
+So neither the critical edges nor the merged ends are the cause. Not branch uniformity either (see
+the table at the top): in the console code the tree is almost all scalar branches (s_cbranch_scc
+5,801, vccz/vccnz 4,186, execz 10; 1,989 v_readfirstlane), and in our DXIL only 14 of 10,010
+conditions depend on a lane's own value through data.
+
+This PC: 23.9 GB of memory, commit limit 44.9 GB. The compiler's need for this program is above
+what this PC has; revictory's numbers are from a machine whose memory its notes do not give.
