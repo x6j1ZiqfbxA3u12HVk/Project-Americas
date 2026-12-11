@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <deque>
@@ -193,9 +194,20 @@ void note_lifted_made(const std::vector<std::string>& markers, const char* kind)
   static std::mutex lock;
   static std::set<std::string> noted;
   std::lock_guard g(lock);
+  // Each line: the program, the pipeline kind, and its installed DXIL's last write as Unix-epoch
+  // nanoseconds: the dashboard counts a program compiled only while that file is still the one
+  // compiled (a re-lift installs new code under the same marker).
   std::string lines;
+  const std::filesystem::path lifted = p->cache_dir() / "shaders" / "lifted";
   for (const std::string& m : markers) {
-    if (!m.empty() && noted.insert(m).second) lines += m + "\t" + kind + "\n";
+    if (m.empty() || !noted.insert(m).second) continue;
+    std::error_code ec;
+    const auto written = std::filesystem::last_write_time(lifted / (m + ".dxil"), ec);
+    long long stamp = 0;
+    if (!ec) {
+      stamp = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::clock_cast<std::chrono::system_clock>(written).time_since_epoch()).count();
+    }
+    lines += m + "\t" + kind + "\t" + std::to_string(stamp) + "\n";
   }
   if (lines.empty()) return;
   std::ofstream out(p->cache_dir() / "shaders" / "lifted" / "compiled.tsv", std::ios::binary | std::ios::app);

@@ -482,6 +482,12 @@ constexpr uint64_t kArenaBytes = uint64_t{1} << 32;
 constexpr uint64_t kArenaTile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;  // 64 KiB
 constexpr uint64_t kArenaHeapBytes = uint64_t{64} << 20;
 constexpr uint32_t kNoPositions = 0xFFFFFFFFu;
+// The instance table bound where no top level's is (none ready at the slot's structure: the empty
+// one, or one whose build has not run while the view may still show its earlier place): an entry
+// for every instance index D3D12 allows, since the lifted read is a root view (no bounds) at
+// InstanceIndex * 4 and the walk's hit may be in the earlier place's instances. Run 176: 70c880d5
+// faulted at 0x50068000, near none of our objects, with 64 KiB here.
+constexpr uint64_t kNoneBytes = uint64_t{4} * D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE;
 
 struct Arena {
   std::mutex lock;  // a leaf
@@ -489,7 +495,7 @@ struct Arena {
   bool refused = false;  // this device made no arena
   ComPtr<ID3D12Resource> buffer;
   std::vector<ComPtr<ID3D12Heap>> heaps;
-  ComPtr<ID3D12Resource> none;  // the empty top level's instance table: 64 KiB of 0xFF
+  ComPtr<ID3D12Resource> none;  // the instance table of no top level: kNoneBytes of 0xFF
   uint64_t end = 0;     // the ranges lie below it
   uint64_t mapped = 0;  // tiles are behind [0, mapped)
   uint64_t used = 0, ranges = 0;
@@ -542,11 +548,15 @@ bool ensure_arena(Arena& a, ID3D12Device* d) {
   }
   if (a.buffer) return true;
   if (a.refused) return false;
-  const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kArenaBytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+  // One tile past the 4 GiB, never mapped: a read at a uint offset below 4 GiB stays in the
+  // resource (an unmapped tile reads 0). The lifted read's first load is at the none entry's
+  // 0xFFFFFFFF plus 4 * GeometryIndex before its none test (run 178: e8f580d5 faulted at the
+  // arena's end, 0x22200000000).
+  const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kArenaBytes + kArenaTile, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
   D3D12_HEAP_PROPERTIES hp{};
   hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-  const D3D12_RESOURCE_DESC nd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kArenaTile, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+  const D3D12_RESOURCE_DESC nd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kNoneBytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                D3D12_RESOURCE_FLAG_NONE};
   ComPtr<ID3D12Resource> buffer, none;
   void* m = nullptr;
@@ -557,7 +567,7 @@ bool ensure_arena(Arena& a, ID3D12Device* d) {
     logf("ray tracing: no reserved buffer of %s for hit-triangle positions: programs reading them are not bound", format_bytes(kArenaBytes).c_str());
     return false;
   }
-  std::memset(m, 0xFF, kArenaTile);
+  std::memset(m, 0xFF, kNoneBytes);
   none->Unmap(0, nullptr);
   buffer->SetName(L"ray tracing: hit-triangle positions");
   none->SetName(L"ray tracing: the empty top level's instance table");

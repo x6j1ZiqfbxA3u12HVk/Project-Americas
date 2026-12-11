@@ -278,7 +278,7 @@ DXR 1.1 has no getter. The lift worker lifts the read to buffers of ours.
   into `RootSignatureDesc::positions`. merge_lifted appends them after every slot. bind_lifted
   sets t0 to the arena and tN to `rt_positions_table` of the structure that the program's
   structure slot names (`native_structure_at`: the title descriptor read as make_slot reads it).
-  The empty top level's table is a 64 KiB upload buffer of 0xFF.
+  The instance table of no top level (the empty one, or one whose build has not run while its view may still show its earlier place) is an upload buffer of 0xFF with an entry for every instance index D3D12 allows (2^24, 64 MiB): the read is a root view without bounds (run 176: a fault at 0x50068000 in 70c880d5 with 64 KiB).
 - **States**: the arena stays in COMMON. Writes are root UAVs in host steps, followed by the
   steps' null UAV barriers, as the title's own memory is used.
 - **Measures**: the frame summary's ray-tracing line gives the arena's bytes, ranges and mapped
