@@ -3,6 +3,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <fstream>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,8 @@
 
 #include "core/text.h"
 #include "runtime/log.h"
+#include "runtime/present/host_gpu.h"
+#include "runtime/process.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -67,12 +70,26 @@ void add_peak(Totals& t) {
   }
 }
 
+class Entry;
+// The buffers alive by their host GPU address (Entry::va_), for the map written at a device loss:
+// a fault's address (AMD's crash dump, RGD) found among them, or between them (run 188:
+// 0xbae0000000, an address no log named).
+std::mutex g_live_lock;
+std::map<uint64_t, const Entry*> g_live;
+void write_address_map();
+
 // Held by the object as private data: D3D12 releases it when the object is destroyed, and the
 // entry then leaves the ledger.
 class Entry final : public IUnknown {
  public:
-  Entry(int kind, int pool, int64_t bytes, uint64_t address, const char* why)
-      : kind_(kind), pool_(pool), bytes_(bytes), address_(address), why_(why) {
+  // `counted` false: only its addresses are kept (its memory is counted where its heap is made).
+  Entry(int kind, int pool, int64_t bytes, uint64_t address, const char* why, uint64_t va, uint64_t va_bytes, bool counted = true)
+      : kind_(kind), pool_(pool), bytes_(counted ? bytes : 0), address_(address), why_(why), counted_(counted), va_(va), va_bytes_(va_bytes) {
+    if (va_) {
+      std::lock_guard g(g_live_lock);
+      g_live[va_] = this;
+    }
+    if (!counted_) return;
     Totals& t = g_totals[kind_];
     t.alive_bytes[pool_] += bytes_;
     ++t.alive_count;
@@ -96,11 +113,17 @@ class Entry final : public IUnknown {
   ULONG STDMETHODCALLTYPE Release() override {
     const ULONG n = --refs_;
     if (n == 0) {
-      Totals& t = g_totals[kind_];
-      t.alive_bytes[pool_] -= bytes_;
-      --t.alive_count;
-      count_reason(kind_, why_, -1, -bytes_);
-      trace('-');
+      if (va_) {
+        std::lock_guard g(g_live_lock);
+        if (const auto it = g_live.find(va_); it != g_live.end() && it->second == this) g_live.erase(it);
+      }
+      if (counted_) {
+        Totals& t = g_totals[kind_];
+        t.alive_bytes[pool_] -= bytes_;
+        --t.alive_count;
+        count_reason(kind_, why_, -1, -bytes_);
+        trace('-');
+      }
       delete this;
     }
     return n;
@@ -126,7 +149,36 @@ class Entry final : public IUnknown {
   int64_t bytes_;
   uint64_t address_;
   const char* why_;
+  const bool counted_;
+
+ public:
+  const uint64_t va_, va_bytes_;  // a buffer's host GPU addresses [va_, va_ + va_bytes_); 0 for others
+  // One line of the address map.
+  std::string line() const {
+    char t[256];
+    std::snprintf(t, sizeof t, "%016llx %016llx %10s %s%s%s%s", static_cast<unsigned long long>(va_),
+                  static_cast<unsigned long long>(va_ + va_bytes_), format_bytes(va_bytes_).c_str(), kNames[kind_],
+                  why_ ? ": " : "", why_ ? why_ : "", address_ ? (" (title 0x" + hex(address_) + ")").c_str() : "");
+    return t;
+  }
 };
+
+// At a device loss: logs\address-map.txt, the buffers alive by host GPU address.
+void write_address_map() {
+  std::vector<std::string> lines;
+  {
+    std::lock_guard g(g_live_lock);
+    lines.reserve(g_live.size());
+    for (const auto& [va, e] : g_live) lines.push_back(e->line());
+  }
+  const TitleProcess* p = process();
+  if (!p || p->logs_dir().empty()) return;
+  const std::filesystem::path file = p->logs_dir() / "address-map.txt";
+  std::ofstream out(file, std::ios::trunc);
+  out << "host GPU addresses of the buffers alive at the loss: from, to, size, kind: why (title address)\n";
+  for (const std::string& l : lines) out << l << "\n";
+  logf("gpu: at the loss: %zu buffers' host GPU addresses in %s", lines.size(), file.string().c_str());
+}
 // {6f3b9a52-0c41-4d7e-9a1d-3e5f0b7c2a91}
 constexpr GUID kEntryGuid = {0x6f3b9a52, 0x0c41, 0x4d7e, {0x9a, 0x1d, 0x3e, 0x5f, 0x0b, 0x7c, 0x2a, 0x91}};
 
@@ -169,8 +221,24 @@ void ledger_track(MemoryKind kind, ID3D12Object* object, uint64_t bytes, uint64_
     pool = pool_of(d.Properties);
     if (!bytes) bytes = d.SizeInBytes;
   }
-  auto* e = new Entry(static_cast<int>(kind), pool, static_cast<int64_t>(bytes), title_address, why);
+  uint64_t va = 0, va_bytes = 0;
+  if (resource && resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+    va = resource->GetGPUVirtualAddress();
+    va_bytes = resource->GetDesc().Width;
+    static std::once_flag once;
+    std::call_once(once, [] { present::set_loss_reporter(&write_address_map); });
+  }
+  auto* e = new Entry(static_cast<int>(kind), pool, static_cast<int64_t>(bytes), title_address, why, va, va_bytes);
   object->SetPrivateDataInterface(kEntryGuid, e);  // holds its own reference
+  e->Release();
+}
+
+void ledger_name_addresses(MemoryKind kind, ID3D12Resource* buffer, uint64_t title_address, const char* why) {
+  if (!buffer || buffer->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return;
+  static std::once_flag once;
+  std::call_once(once, [] { present::set_loss_reporter(&write_address_map); });
+  auto* e = new Entry(static_cast<int>(kind), 0, 0, title_address, why, buffer->GetGPUVirtualAddress(), buffer->GetDesc().Width, false);
+  buffer->SetPrivateDataInterface(kEntryGuid, e);
   e->Release();
 }
 

@@ -2198,22 +2198,36 @@ DrawCounts& draw_counts() {
   return *once.get([] { return new DrawCounts; });
 }
 
-// Frame lab "upto <k>" (arm_op_limit): draws and dispatches past the k-th are left out of the
-// replay, so a target's statistics after any prefix of the frame show which operation first
-// wrote what into it (bisected: about 13 replays for a frame of thousands).
-std::atomic<uint64_t> g_op_limit{UINT64_MAX}, g_ops_seen{0};
+// Frame lab "upto <k>" (arm_op_limit): the frame's commands in the order the GPU runs them (its
+// lists' parts in the order the frame submitted them, replay_recordings), and of their draws and
+// dispatches those past the k-th command left out of the replay; so a target's statistics after
+// any prefix of the frame show which operation first wrote what into it (bisected: about 16
+// replays for a frame of tens of thousands of commands). A prefix in the order the lists were
+// recorded is not one the GPU runs (a list submitted early can be recorded late): its draws ran
+// on inputs left out and hung the GPU (runs 175-184).
+std::atomic<uint64_t> g_op_limit{UINT64_MAX};
 std::mutex g_op_lock;
+uint64_t g_ops_seen = 0, g_ops_ran = 0, g_op_commands = 0;  // (under g_op_lock)
+uint64_t g_op_last_rank = 0, g_op_next_rank = UINT64_MAX;
 std::string g_op_last, g_op_next;
+thread_local uint64_t t_op_rank = UINT64_MAX;  // the command being recorded: its place in the GPU's order
 // Counts an operation; true when it is past the limit (left out).
 bool op_left_out(const void* pipeline, const char* kind) {
   const uint64_t limit = g_op_limit.load(std::memory_order_relaxed);
-  if (limit == UINT64_MAX) return false;
-  const uint64_t n = ++g_ops_seen;
-  if (n == limit || n == limit + 1) {
-    std::lock_guard g(g_op_lock);
-    (n == limit ? g_op_last : g_op_next) = std::string(kind) + " " + describe_pipeline(pipeline).substr(0, 160);
+  if (limit == UINT64_MAX || t_op_rank == UINT64_MAX) return false;
+  const uint64_t rank = t_op_rank;
+  const bool out = rank > limit;
+  std::lock_guard g(g_op_lock);
+  ++g_ops_seen;
+  g_ops_ran += !out;
+  if (!out && rank >= g_op_last_rank) {
+    g_op_last_rank = rank;
+    g_op_last = std::string(kind) + " " + describe_pipeline(pipeline).substr(0, 160);
+  } else if (out && rank < g_op_next_rank) {
+    g_op_next_rank = rank;
+    g_op_next = std::string(kind) + " " + describe_pipeline(pipeline).substr(0, 160);
   }
-  return n > limit;
+  return out;
 }
 
 // A counted draw's query index, or -1 (not armed, not matching, or full). `what()`: its name.
@@ -6617,15 +6631,18 @@ void arm_op_limit(uint64_t k) {
   std::lock_guard g(g_op_lock);
   g_op_last.clear();
   g_op_next.clear();
-  g_ops_seen = 0;
+  g_ops_seen = g_ops_ran = g_op_commands = 0;
+  g_op_last_rank = 0;
+  g_op_next_rank = UINT64_MAX;
   g_op_limit = k;
 }
 
 std::string op_limit_report() {
   const uint64_t limit = g_op_limit.exchange(UINT64_MAX);
   std::lock_guard g(g_op_lock);
-  return "ran " + std::to_string(std::min(limit, g_ops_seen.load())) + " of " + std::to_string(g_ops_seen.load()) +
-         " draws and dispatches; the last run: " + (g_op_last.empty() ? "-" : g_op_last) + "; the next: " + (g_op_next.empty() ? "-" : g_op_next);
+  return "ran " + std::to_string(g_ops_ran) + " of " + std::to_string(g_ops_seen) + " draws and dispatches (commands up to the " +
+         std::to_string(std::min(limit, g_op_commands)) + "th of " + std::to_string(g_op_commands) + " in the GPU's order); the last run: " +
+         (g_op_last.empty() ? "-" : g_op_last) + "; the next: " + (g_op_next.empty() ? "-" : g_op_next);
 }
 
 // After a replay (the GPU idle): each counted draw's results, in the order drawn; disarms.
@@ -6668,6 +6685,40 @@ void note_recording_targets(const Recording& r) {
 // meanwhile (its render thread is in the lab), so what the commands name is alive.
 void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
                        std::vector<void*>& lists) {
+  // "upto": each command's place in the GPU's order. A list's parts begin at its start and after
+  // each memory-value wait (cut_at_wait); they go in the frame's order of submission (steps),
+  // then those it did not submit, list by list (as below).
+  std::vector<std::vector<uint64_t>> rank;
+  if (g_op_limit.load(std::memory_order_relaxed) != UINT64_MAX) {
+    rank.resize(recordings.size());
+    std::vector<std::vector<uint32_t>> starts(recordings.size());
+    for (size_t i = 0; i < recordings.size(); ++i) {
+      const std::vector<Command>& cs = recordings[i]->commands;
+      rank[i].assign(cs.size(), UINT64_MAX);
+      starts[i].push_back(0);
+      for (uint32_t c = 0; c < cs.size(); ++c) {
+        if (cs[c].op == kWaitValue32 || cs[c].op == kWaitValue64) starts[i].push_back(c + 1);
+      }
+    }
+    uint64_t next = 0;
+    const auto place = [&](size_t i, uint32_t from) {
+      const std::vector<uint32_t>& st = starts[i];
+      const auto it = std::find(st.begin(), st.end(), from);
+      if (it == st.end()) return;
+      const uint32_t to = it + 1 == st.end() ? static_cast<uint32_t>(rank[i].size()) : *(it + 1);
+      for (uint32_t c = from; c < to && c < rank[i].size(); ++c) {
+        if (rank[i][c] == UINT64_MAX) rank[i][c] = ++next;
+      }
+    };
+    for (const auto& [i, from] : steps) {
+      if (i < recordings.size()) place(i, from);
+    }
+    for (size_t i = 0; i < recordings.size(); ++i) {
+      for (const uint32_t from : starts[i]) place(i, from);
+    }
+    std::lock_guard g(g_op_lock);
+    g_op_commands = next;
+  }
   for (size_t i = 0; i < recordings.size(); ++i) {
     if (lists.size() <= i) lists.push_back(make_object<CommandList>(list_kind()));
     auto* l = static_cast<CommandList*>(lists[i]);
@@ -6678,10 +6729,12 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
     const Recording& r = *recordings[i];
     l->rec.data = r.data;
     l->rec.commands.reserve(r.commands.size());
-    for (const Command& c : r.commands) {
-      l->rec.commands.push_back(c);
+    for (size_t c = 0; c < r.commands.size(); ++c) {
+      l->rec.commands.push_back(r.commands[c]);
+      if (!rank.empty()) t_op_rank = rank[i][c];
       forward(l, l->rec.commands.back());
     }
+    t_op_rank = UINT64_MAX;
     t0 = timed ? cpu_ticks() : 0;
     list_close(l);
     if (timed) cpu_timing_add(kMaxSlots + 2, cpu_ticks() - t0);

@@ -310,6 +310,21 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         force_target_dumps(false);
         show(nullptr);
         logf("lab: stats of targets with \"%s\" logged (%.1f ms)", only.c_str(), all);
+      } else if (what == "region") {
+        // Statistics of a rectangle of every target from now on, beside the whole's: fractions
+        // of its width and height (e.g. "region 0.1 0.7 0.3 0.95"); "region off" ends it.
+        float r[4] = {};
+        std::string first;
+        words >> first;
+        if (first == "off") {
+          set_target_region(0, 0, 0, 0);
+          logf("lab: region off");
+        } else {
+          r[0] = std::strtof(first.c_str(), nullptr);
+          words >> r[1] >> r[2] >> r[3];
+          set_target_region(r[0], r[1], r[2], r[3]);
+          logf("lab: region %.3f %.3f - %.3f %.3f", r[0], r[1], r[2], r[3]);
+        }
       } else if (what == "upto") {
         // A replay of the frame's first k draws and dispatches only, then the statistics of the
         // targets whose label holds one of the texts (as "stats"): which operation first writes

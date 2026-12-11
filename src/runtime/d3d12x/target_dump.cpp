@@ -42,6 +42,9 @@ std::vector<Target> g_targets;
 
 std::atomic<bool> g_forced{false};  // the frame lab's "dump" (force_target_dumps)
 std::string g_forced_dir;           // and where its pictures go
+// The lab's "region x0 y0 x1 y1": statistics of that rectangle too (fractions of each target's
+// width and height, so one rectangle names the same place on targets of any size); x1 <= x0: off.
+float g_region[4] = {0, 0, 0, 0};
 std::string g_only;                 // the lab's "stats <text>": only targets whose label holds it, no pictures
 
 bool dump_wanted() {
@@ -182,6 +185,10 @@ void save(const std::filesystem::path& file, const std::vector<uint8_t>& rgb, ui
 
 }  // namespace
 
+void set_target_region(float x0, float y0, float x1, float y1) {
+  g_region[0] = x0, g_region[1] = y0, g_region[2] = x1, g_region[3] = y1;
+}
+
 void force_target_dumps(bool on, const std::string& dir, const std::string& only) {
   g_forced_dir = on ? dir : std::string();
   g_only = on ? only : std::string();
@@ -235,22 +242,54 @@ size_t clear_dumped_targets(const std::string& only) {
       FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
     return 0;
   }
-  std::vector<ComPtr<ID3D12Resource>> zeros;
+  // Their first subresource (the one a dump reads), each copied from one zeroed buffer by its
+  // footprint: no full-size copy of every target beside it (run 180: near the video memory
+  // budget, the copies were not made and the list of the one that was hung the GPU).
+  struct Zeroing {
+    ID3D12Resource* target;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+  };
+  std::vector<Zeroing> zeroing;
+  UINT64 largest = 0;
   for (const Target& t : targets) {
     if (!label_matches(t.label, only)) continue;
     const D3D12_RESOURCE_DESC d = t.resource->GetDesc();
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1) continue;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    ComPtr<ID3D12Resource> zero;  // zeroed by D3D12 (no CREATE_NOT_ZEROED)
-    if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&zero)))) continue;
-    list->CopyResource(t.resource.Get(), zero.Get());  // both from COMMON (the lists leave targets so), promoted
-    zeros.push_back(zero);
+    Zeroing z{t.resource.Get(), {}};
+    UINT64 total = 0;
+    gpu->device->GetCopyableFootprints(&d, 0, 1, 0, &z.footprint, nullptr, nullptr, &total);
+    if (total == UINT64_MAX || total == 0) continue;
+    largest = std::max(largest, total);
+    zeroing.push_back(z);
   }
-  if (FAILED(list->Close()) || zeros.empty()) return 0;
+  if (zeroing.empty()) return 0;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC b{};
+  b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  b.Width = largest;
+  b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+  b.SampleDesc.Count = 1;
+  b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ComPtr<ID3D12Resource> zero;  // zeroed by D3D12 (no CREATE_NOT_ZEROED)
+  if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&zero)))) {
+    logf("targets: no zeroed buffer of %llu bytes; the targets are not zeroed", static_cast<unsigned long long>(largest));
+    return 0;
+  }
+  for (const Zeroing& z : zeroing) {
+    D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+    to.pResource = z.target;
+    to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    to.SubresourceIndex = 0;
+    from.pResource = zero.Get();
+    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint = z.footprint;
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);  // both from COMMON (the lists leave targets so), promoted
+  }
+  if (FAILED(list->Close())) return 0;
   ID3D12CommandList* lists[] = {list.Get()};
   gpu->wait(gpu->submit(1, lists));
-  return zeros.size();
+  return zeroing.size();
 }
 
 void dump_frame_targets() {
@@ -328,11 +367,16 @@ void dump_frame_targets() {
     double sum[4] = {}, peak[4] = {};
     uint64_t lit = 0, nans = 0, infs = 0, negatives = 0;
     uint32_t channels = 4;
+    const bool region = g_region[2] > g_region[0] && g_region[3] > g_region[1];
+    const uint32_t rx0 = static_cast<uint32_t>(g_region[0] * w), ry0 = static_cast<uint32_t>(g_region[1] * h);
+    const uint32_t rx1 = static_cast<uint32_t>(g_region[2] * w), ry1 = static_cast<uint32_t>(g_region[3] * h);
+    double region_sum[4] = {}, region_lit = 0, region_pixels = 0, region_nans = 0;
     for (uint32_t y = 0; y < h; ++y) {
       const uint8_t* row = p + fp.Offset + uint64_t{y} * fp.Footprint.RowPitch;
       for (uint32_t x = 0; x < w; ++x) {
         float v[4] = {};
         const uint8_t* at = row + uint64_t{x} * eb;
+        const bool in_region = region && x >= rx0 && x < rx1 && y >= ry0 && y < ry1;
         if (!texel(f, at, v, channels)) {
           for (uint32_t k = 0; k < 4 && k < eb; ++k) v[k] = at[k] / 255.0f;
           channels = std::min<uint32_t>(eb, 4);
@@ -352,6 +396,10 @@ void dump_frame_targets() {
         bool any = false;
         for (uint32_t k = 0; k < channels && k < 3; ++k) any = any || v[k] != 0.0f;
         lit += any;
+        if (in_region) {
+          region_pixels += 1, region_lit += any, region_nans += nan;
+          for (int k = 0; k < 4; ++k) region_sum[k] += v[k];
+        }
         for (int k = 0; k < 4; ++k) {
           sum[k] += v[k];
           peak[k] = std::max<double>(peak[k], v[k]);
@@ -438,6 +486,11 @@ void dump_frame_targets() {
          name, t.label.c_str(), 100.0 * lit / pixels, sum[0] / pixels, sum[1] / pixels, sum[2] / pixels, sum[3] / pixels, peak[0], peak[1],
          peak[2], peak[3], static_cast<unsigned long long>(nans), static_cast<unsigned long long>(infs),
          static_cast<unsigned long long>(negatives));
+    if (region && region_pixels > 0) {
+      logf("targets: %s region %u,%u-%u,%u: %.1f%% not black; means %.4f %.4f %.4f %.4f; NaN %.0f", name, rx0, ry0, rx1, ry1,
+           100.0 * region_lit / region_pixels, region_sum[0] / region_pixels, region_sum[1] / region_pixels, region_sum[2] / region_pixels,
+           region_sum[3] / region_pixels, region_nans);
+    }
   }
 }
 

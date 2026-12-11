@@ -186,8 +186,9 @@ void report_debug_buffer_now();
 // The lab's "count <text>": queries around the matching draws of the next replay (list.cpp), then
 // their results logged ("lab count N:").
 bool arm_draw_counts(const std::string& text);
-// Frame lab "upto <k>": the next replay runs only its first k draws and dispatches (in the order
-// translated); op_limit_report says how many there were and names the k-th (the last run).
+// Frame lab "upto <k>": the next replay leaves out the draws and dispatches past the k-th command
+// in the order the GPU runs them (list.cpp); op_limit_report says how many ran of how many, the
+// frame's command count, and names the last operation run and the next.
 void arm_op_limit(uint64_t k);
 std::string op_limit_report();
 void report_draw_counts();
@@ -203,6 +204,8 @@ void dump_frame_targets();
 size_t clear_dumped_targets(const std::string& only);
 // The frame lab's "dump": targets noted and dumped without AMERICAS_DUMP_TARGETS, into `dir`.
 void force_target_dumps(bool on, const std::string& dir = {}, const std::string& only = {});
+// The lab's "region": statistics of a rectangle of each target too (fractions; x1 <= x0: off).
+void set_target_region(float x0, float y0, float x1, float y1);
 std::string skip_counts();
 
 void begin_part_batch();

@@ -202,6 +202,7 @@ struct GpuMemory {
       return nullptr;
     }
     b->SetName(widen("title GPU addresses 0x" + hex(seg * kVaStride) + " (mirror of lazy-pool pages)").c_str());
+    ledger_name_addresses(MemoryKind::LazyTiles, b.Get(), seg * kVaStride, "the title's GPU addresses (a mirror of lazy-pool pages)");
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
       logf("gpu memory: the title's GPU addresses 0x%s-0x%s mirrored in a reserved buffer, at GPU 0x%s (%zu segments)", hex(seg * kVaStride).c_str(),
@@ -494,7 +495,10 @@ struct GpuMemory {
       if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu memory: no video memory copy of lazy pool chunk %llu", static_cast<unsigned long long>(chunk));
       return c.window;
     }
-    if (c.vram) c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk)).c_str());
+    if (c.vram) {
+      c.vram->SetName(widen("lazy pool chunk " + std::to_string(chunk)).c_str());
+      ledger_name_addresses(MemoryKind::LazyTiles, c.vram.Get(), 0, "a lazy pool chunk");
+    }
     Window w;
     w.base = reinterpret_cast<uint64_t>(c.mirror);  // not a title address
     w.size = bytes;
@@ -1021,6 +1025,7 @@ struct GpuMemory {
                                D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         if (SUCCEEDED(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&c.vram)))) {
           c.vram->SetName(widen("lazy pool chunk " + std::to_string(lazy->second)).c_str());
+          ledger_name_addresses(MemoryKind::LazyTiles, c.vram.Get(), 0, "a lazy pool chunk (made again)");
           w.buffer = c.vram;
           std::map<int32_t, std::pair<std::vector<D3D12_TILED_RESOURCE_COORDINATE>, std::vector<UINT>>> by_heap;
           for (uint64_t k = 0; k < c.pages; ++k) {
@@ -1065,6 +1070,7 @@ struct GpuMemory {
         } else {
           w.buffer->SetName(widen("window over 0x" + hex(w.base) + " (" + format_bytes(w.size) + ")").c_str());
           ledger_track(MemoryKind::Window, w.heap.Get(), w.size, n == pool_window ? 0 : w.base, "title memory opened again");
+          ledger_name_addresses(MemoryKind::Window, w.buffer.Get(), 0, "a window over title memory");
         }
       }
       (w.buffer ? made : refused) += 1;
@@ -1289,6 +1295,7 @@ struct GpuMemory {
     }
     w.buffer->SetName(widen("window over 0x" + hex(base) + " (" + format_bytes(size) + ")").c_str());
     ledger_track(MemoryKind::Window, w.heap.Get(), size, base, whole ? "a title allocation opened" : "a part of a title allocation opened");
+    ledger_name_addresses(MemoryKind::Window, w.buffer.Get(), base, "a window over title memory");
     const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
     const uint32_t n = add_window(std::move(w));
     title_windows.emplace(base, n);
@@ -1341,6 +1348,7 @@ struct GpuMemory {
     }
     w.buffer->SetName(L"window over the physical page pool");
     ledger_track(MemoryKind::Window, w.heap.Get(), w.size, 0, "the physical page pool opened");
+    ledger_name_addresses(MemoryKind::Window, w.buffer.Get(), 0, "a window over title memory");
     const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
     pool_window = add_window(std::move(w));
     logf("gpu memory: window %u over the physical page pool, %s, at GPU 0x%s", pool_window, format_bytes(pages * kPage).c_str(),

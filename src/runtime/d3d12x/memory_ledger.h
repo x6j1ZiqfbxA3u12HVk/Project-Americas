@@ -14,6 +14,8 @@
 // * AMERICAS_MEMORY_TRACE=1 logs each make and each release (kind, size, address, reason), for
 //   tracing a leak, churn, or what was alive at a loss. AMERICAS_MEMORY_TRACE=<MiB> logs only
 //   objects of at least that size.
+// * At a device loss, logs\address-map.txt: every buffer alive by its host GPU addresses, to find
+//   what a fault's address (AMD's crash dump, RGD) was in or next to.
 
 #include <windows.h>
 #include <d3d12.h>
@@ -45,6 +47,10 @@ const char* memory_kind_name(MemoryKind kind);
 // the title memory it stands for, 0 for none. `why`: a string literal (kept, not copied).
 void ledger_track(MemoryKind kind, ID3D12Object* object, uint64_t bytes = 0, uint64_t title_address = 0,
                   const char* why = nullptr);
+
+// Keeps only a buffer's host GPU addresses (for the address map written at a device loss,
+// logs\address-map.txt): a reserved buffer, or one placed in a heap the ledger counts already.
+void ledger_name_addresses(MemoryKind kind, ID3D12Resource* buffer, uint64_t title_address = 0, const char* why = nullptr);
 
 // Alive per kind (count and bytes, video memory and RAM apart), the peak, and made in all.
 std::string ledger_line();

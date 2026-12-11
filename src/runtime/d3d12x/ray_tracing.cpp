@@ -572,6 +572,7 @@ bool ensure_arena(Arena& a, ID3D12Device* d) {
   buffer->SetName(L"ray tracing: hit-triangle positions");
   none->SetName(L"ray tracing: the empty top level's instance table");
   ledger_track(MemoryKind::Upload, none.Get(), 0, 0, "ray tracing: the empty top level's instance table");
+  ledger_name_addresses(MemoryKind::Structure, buffer.Get(), 0, "ray tracing: the hit-triangle positions arena (reserved)");
   a.buffer = std::move(buffer);
   a.none = std::move(none);
   return true;
