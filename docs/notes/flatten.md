@@ -166,3 +166,23 @@ Open, needs a decision before code:
   has (cb[31].y and the factor's bound), with threads past their n doing nothing.
 - Whether one half of the body (11,000 blocks of tree) compiles on this PC at all is not measured.
   First step: lift part 2 alone (lab) and compile it.
+
+## Measured: the parts do not compile either (2026-12-11 night)
+
+Lab cut (taken out again): the faithful program, WaveReadLaneFirst kept, cut at the inner loop.
+Part 1 (one iteration up to the inner loop): 5,533 blocks, 37 values in, 25 out, 224,108 bytes.
+Part 2 (the inner loop and the rest of the iteration): 5,339 blocks, 50 values in, 5 out, 217,592
+bytes; it holds the 1,942-edge join, and all 4,929 of its branch conditions are uniform by data.
+
+RGA, gfx1201: part 1 failed in the driver after 8 min ("failed to extract pipeline binary", with
+part 2 compiling beside it); part 2 was still compiling after 60 min at 16 GB committed and was
+stopped. So halving the program does not bring the compile within reach on this PC; the state a
+cut would carry is small (under 60 dwords a thread), if a much finer cut is ever needed.
+
+revictory, read again for what makes this program easy there: nothing in its code. It emits the
+console's shape (structure.rs), splits critical edges (emit/lower.rs `exit`), reads every
+v_readfirstlane as WaveReadLaneFirst (emit/valu.rs), and cleans up with exact passes only (dead
+code, folding, reuse, branch facts, loads; victory-dxil bitcode/opt.rs). Its notes name a 9950X3D
+machine (shader-status.md), and its ActivateRays time follows the data (0.12 ms alone, 0.73 ms in
+the frame, 22-25 ms over the memory budget; card-time.md). The likely difference is the memory
+the driver's compiler gets, not the program.
