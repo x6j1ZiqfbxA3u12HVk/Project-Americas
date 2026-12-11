@@ -312,3 +312,28 @@ no-hit pointer: the load never returns (DEVICE_HUNG, no DRED page fault). Wanted
 only where CommittedStatus says a hit (triangle-only ones under COMMITTED_TRIANGLE_HIT), the no-hit
 values on the other path; Candidate* likewise. Likely the same in 686180d5 and 70c880d5 (runs
 146-147).
+
+## Walks into wild addresses (runs 176-190, 2026-12-11)
+
+Device losses every 5-6 minutes, always in a ray-walking program (70c880d5, e8f580d5, 686180d5,
+4b1180d5, 8e3480d5), DEVICE_HUNG with DRED's breadcrumbs only. AMD's crash dump (RGD, the
+Radeon Developer Panel CLI in crash mode, PLAN.md's Local tools) of run 188: a page fault at
+0xbae0000000 during a 1x1x1 dispatch of 686180d5; run 189's address map (logs\address-map.txt,
+written at every loss) puts all our buffers between 0x20005f000 and 0x11b3dc0000, so the walk
+followed a wild pointer: a structure's bytes were not what the walk expected. 686180d5 binds no
+root views (its root signature has tables and constants only): the pointer came from a structure.
+
+Cause: a whole build of a bottom level went into the place its last build held when it fit,
+while top levels built before named that place (their pins). DXR wants every top level over a
+bottom level rebuilt before it is walked again; the title does not rebuild them all (about one
+top build a frame for four top levels). Run 190 with every whole build in a new place: 15
+minutes, no loss, the frame rate alike, structures 2.5 GiB against 1.4. Now: a whole build goes in
+its place only when nothing else holds it (the lease's use count is the structure's alone).
+
+Sources: the GDKX pages (BuildRaytracingAccelerationStructure, rt-bvhbuilders) say nothing of a
+top level over a bottom level built again. ref\larp-main (rt.rs, header and `freed`) builds every
+structure in place at the title's address and relies on the title's order; ref\lobomfz--victory-xmem
+docs\RT-PARITY.md lists "replacement of a BLAS still referenced by an older TLAS" as a case still
+to verify. Why whole builds and not updates: an update keeps a bottom level's layout (same shape,
+shape_of), a whole build need not, and a top level built before keeps what it took from the old
+layout. Updates stay in place.

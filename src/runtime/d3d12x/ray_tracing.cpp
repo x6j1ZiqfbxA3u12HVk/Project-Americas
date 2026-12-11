@@ -1532,7 +1532,14 @@ void record(void* list, std::vector<Job>& jobs) {
     if (!j.lease) {
       const uint64_t need = j.update ? j.from->size : j.sizes.ResultDataMaxSizeInBytes;
       const auto at = s.structures.find(j.dest);
-      if (at != s.structures.end() && at->second.lease && at->second.lease != j.from && at->second.top == j.top && at->second.lease->size >= need) {
+      // A whole build goes in its place only when nothing else holds that place: no top level's
+      // pins (a top level built before names it, and DXR wants every top level over a bottom
+      // level built again before it is walked: the console's title does not rebuild them all), no
+      // list's ticket or copy. Runs 176-189 walked such structures into wild addresses (RGD: a
+      // page fault at 0xbae0000000, past every buffer of ours) and hung every 5-6 minutes; run 190,
+      // every whole build in a new place: 15 minutes without a loss, the frame rate alike.
+      if (at != s.structures.end() && at->second.lease && at->second.lease.use_count() == 1 && at->second.lease != j.from &&
+          at->second.top == j.top && at->second.lease->size >= need) {
         j.lease = at->second.lease;  // built again in its place
       } else {
         j.lease = take_lease(d, need);
