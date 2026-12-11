@@ -129,3 +129,40 @@ taken out again (no gain).
 The faithful program's shape (22,332 blocks): one outer loop holds 22,241 of them, a sampling loop
 (a hash of the counter picks a candidate) that carries 5 values from one iteration to the next. Its
 body is one decision tree of about 11,000 blocks, then an inner loop of about 11,000 blocks.
+
+GPU time of the forms in the world (main worker): flat chain (run 196) 52-58 ms a dispatch; nested
+by dominators (installed 14:49; runs 197, 198) 58-72 ms. revictory: 0.73 ms (the faithful shape).
+
+## Design: 24ea80d5 in parts (proposal, 2026-12-11 evening)
+
+Why parts: the faithful shape is the fast one (values live only along their paths: 49 VGPRs on the
+console), but AMD's compiler does not finish it in one program on this PC (E_OUTOFMEMORY, 19 GB).
+Flattening compiles but carries every crossing value through every node (256 VGPRs, 113 KB
+scratch, 52-72 ms). Parts keep the faithful shape and give the compiler smaller programs.
+
+The program: prologue P; outer loop L (header test `i < n`; carries i, n and 3 more values); its body
+is tree T (about 11,000 blocks) then inner loop L2 with its own tree (about 11,000 blocks), then
+the latch; then epilogue E (a loop over `tid + 32k <= 127` and the stores).
+
+n is per thread: fptosi(max(saturated terms, 1 - x) * cb[31].y), and the body may set it to 0 or
+another value. So no count the CPU knows bounds the iterations.
+
+The parts, each its own compute program with the same group size and bindings plus one UAV, the
+state buffer (per thread: the values live at its cut, as written by the program before it):
+1. P: runs the prologue, writes the state at L's header.
+2. T: one iteration's tree, from L's header to L2's preheader; a thread whose `i < n` failed does
+   nothing.
+3. L2 + latch: the inner loop and the latch, writes the state at L's header again.
+4. E: the epilogue.
+Parts 2 and 3 run once per iteration, alternating. The live values at each cut are found by the
+lifter (liveness on the faithful program) and stored as dwords; their count is known when lifting.
+
+Open, needs a decision before code:
+- The repetition: the iteration count is known only on the GPU. Options: (a) ExecuteIndirect with a
+  count the GPU writes (a small program takes the maximum n over the dispatch), one command
+  signature with a root constant for the phase, parts 2 and 3 merged into one program that picks its
+  half by that constant (then the compiler still sees both halves, but not inside one loop);
+  needs UAV ordering between the commands. (b) A fixed number of rounds read from data the CPU
+  has (cb[31].y and the factor's bound), with threads past their n doing nothing.
+- Whether one half of the body (11,000 blocks of tree) compiles on this PC at all is not measured.
+  First step: lift part 2 alone (lab) and compile it.
