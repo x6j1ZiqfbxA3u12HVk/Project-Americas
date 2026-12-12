@@ -186,3 +186,26 @@ code, folding, reuse, branch facts, loads; victory-dxil bitcode/opt.rs). Its not
 machine (shader-status.md), and its ActivateRays time follows the data (0.12 ms alone, 0.73 ms in
 the frame, 22-25 ms over the memory budget; card-time.md). The likely difference is the memory
 the driver's compiler gets, not the program.
+
+## 2026-12-11/12: faithful forms with fewer branches, no wave operations, uniform branches
+
+Same program as the references: the BLAKE3 of our container 8ae931bd... (cache\shaders\pack) is
+39f0e9aeb156a61c, revictory's ActivateRays (docs/card-time.md: RX 9070 XT, driver
+32.0.32029.2010, 0.73 ms) and the one vesper limits to 512 loop iterations
+(vesper-gpu shader_cache.rs OWN_LOOP_LIMITS). This PC has the same driver (RX 9060 XT), so the
+difference is the DXIL. The console code itself has the two huge joins: label_50708 is the target
+of 1,142 branches, label_2A068 of 1,062.
+
+All RGA gfx1201, faithful shape (AMERICAS_FLATTEN_JOINS=4294967295), lab switches:
+
+| form | result |
+|---|---|
+| uniform reads (FIRSTLANE) + no [branch] hints | 41 GB after 8 min, stopped |
+| + branch facts (condbr 10,010 -> 5,727, blocks 10,923 -> 8,296) | failed in 4.5 min |
+| facts + 33 dead ballots removed + no hints, no FIRSTLANE | failed in 4 min (> 15 GB) |
+| that + every branch on the first lane's condition (wrong results, a probe) | failed in 7.5 min, ~24 GB |
+
+The last one rules out divergence: with no divergent branch at all AMD's compiler still does not
+finish, so it is the size and shape of the uniform graph (the 1,000-way joins inside the loop),
+not structurisation of divergent regions. Branch facts and dead wave operations: correct (all of
+nest40 lifts; 26 of 40 change with dead wave ops), kept as lab switches until a form compiles.
