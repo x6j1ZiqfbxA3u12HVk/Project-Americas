@@ -293,6 +293,9 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         for (const auto& r : frame) note_recording_targets(*r);
         double cpu = 0, all = 0;
         replay(&cpu, &all);
+        // Also the targets the replay made again: one dropped for the video memory budget since
+        // has no host texture before it (a second `stats` found none, run 232).
+        for (const auto& r : frame) note_recording_targets(*r);
         dump_frame_targets();
         force_target_dumps(false);
         show(nullptr);
@@ -306,6 +309,9 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         for (const auto& r : frame) note_recording_targets(*r);
         double cpu = 0, all = 0;
         replay(&cpu, &all);
+        // Also the targets the replay made again: one dropped for the video memory budget since
+        // has no host texture before it (a second `stats` found none, run 232).
+        for (const auto& r : frame) note_recording_targets(*r);
         dump_frame_targets();
         force_target_dumps(false);
         show(nullptr);
@@ -339,6 +345,9 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         for (const auto& r : frame) note_recording_targets(*r);
         double cpu = 0, all = 0;
         replay(&cpu, &all);
+        // Also the targets the replay made again: one dropped for the video memory budget since
+        // has no host texture before it (a second `stats` found none, run 232).
+        for (const auto& r : frame) note_recording_targets(*r);
         dump_frame_targets();
         force_target_dumps(false);
         show(nullptr);

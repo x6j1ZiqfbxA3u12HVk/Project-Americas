@@ -20,8 +20,9 @@
 // Before that, the values that cross blocks in such a level go through local variables: each phi
 // of its blocks (and of its loops' exits) is stored by each predecessor and loaded at the block's
 // start, each value used in another block stored where it is made and loaded where it is used
-// (handles, which cannot be stored, are made again there). The PC's compiler turns the variables
-// back into registers.
+// (handles, which cannot be stored, are made again there). Values never live at once on the
+// program's own paths share a variable (coloured as registers are), so the new form keeps what the
+// program kept live. The PC's compiler turns the variables back into registers.
 //
 // Programs whose levels have smaller joins keep their form: AMD's compiler takes them (measured:
 // docs/notes/flatten.md). AMERICAS_FLATTEN_JOINS=<n> sets the rule for a lab lift.
@@ -29,6 +30,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -219,32 +221,271 @@ bool Module::flatten_unstructured(std::string& error) {
   };
   cur_ = scratch;
 
-  // ---- 1. Phis of those blocks: stored by each predecessor, loaded at the block's start ----
-  for (Block b : order_) {
-    if (!phi_block[b]) continue;
-    for (uint32_t pi : blocks_[b].phis) {
-      const Inst p = insts_[pi];
-      if (!live(p)) continue;
-      const Type t = values_[p.result].type;
-      if (!storable(t)) {
-        error = "flatten: a phi of a type no variable holds";
-        return false;
-      }
-      const Value s = slot(t);
-      cur_ = scratch;
-      std::unordered_set<Block> stored;
-      for (size_t k = 0; k + 1 < p.ops.size(); k += 2) {
-        const Block from = p.ops[k + 1];
-        if (pos[from] == UINT32_MAX || !stored.insert(from).second) continue;
-        put(s, resolve(p.ops[k]));
-        made_at(tail, from);
-      }
-      const Value v = get(s, t);
-      made_at(head, b);
-      forward_.resize(values_.size(), kNone);
-      forward_[p.result] = v;
+  // ---- 1. Values that cross blocks there: through variables, one per colour ----
+  // The rewrite keeps each lane's order of blocks (a lane runs only the blocks it ran before), so one
+  // variable can carry values that are never live at once on the program's own paths. They are
+  // coloured on the program as it is, as registers are: liveness by block (a variable is read at a
+  // block's start and written before its end), colours in dominance order. What the new form keeps
+  // across its nodes is then what the program kept live, not every crossing value at once (one
+  // variable per value: 256 VGPRs and 113,840 bytes of scratch a thread on RDNA4, 24ea80d5).
+  // Crossing: each phi of those blocks as its incoming value (written by each predecessor, read at
+  // the block's start, where it becomes the phi) and each value made in one of them that another
+  // block reads, a phi's result too (written at its block's end, read at the start of each reader;
+  // a phi's operand is read by its predecessor). Handles are made again where they are used (step 4).
+  {
+    std::vector<Block> def_of(insts_.size(), kNone);
+    for (Block b : order_) {
+      for (uint32_t ii : blocks_[b].phis) def_of[ii] = b;
+      for (uint32_t ii : blocks_[b].insts) def_of[ii] = b;
     }
-    blocks_[b].phis.clear();
+    const auto def_block = [&](Value v) -> Block {
+      if (v >= values_.size() || values_[v].kind != ValueKind::Inst) return kNone;
+      const uint64_t ii = values_[v].bits;
+      return ii < def_of.size() ? def_of[ii] : kNone;
+    };
+    // The operands an instruction reads as values (not its blocks, cases or callee).
+    const auto operand_range = [&](const Inst& in, size_t& first, size_t& n) {
+      first = in.op == Op::Call ? 1 : 0;
+      n = in.ops.size();
+      if (in.op == Op::Br) n = 0;
+      if (in.op == Op::CondBr || in.op == Op::Switch || in.op == Op::Extract) n = 1;
+      if (in.op == Op::Insert) n = 2;
+    };
+    // Two kinds: a value (an instruction's or a phi's result) read in another block, and a phi's
+    // incoming value, as each predecessor leaves it. They are kept apart: where a predecessor also
+    // goes elsewhere and that path still reads the phi (a loop's exit reading its header's phi), the
+    // predecessor's store of the next value must not be the one the exit reads (the lost copy).
+    std::unordered_map<Value, uint32_t> id;        // the values
+    std::unordered_map<Value, uint32_t> incoming;  // the phis' incoming values, by phi
+    std::vector<Value> crossing;
+    std::vector<uint8_t> is_in;  // a phi's incoming value
+    std::vector<Block> home;     // the value's block; the phi's block
+    std::vector<std::vector<uint32_t>> reads(blocks_.size()), writes(blocks_.size());
+    const auto add = [&](Value v, bool in, Block b) {
+      crossing.push_back(v);
+      is_in.push_back(in ? 1 : 0);
+      home.push_back(b);
+      return static_cast<uint32_t>(crossing.size() - 1);
+    };
+    // A value read in block u: crossing when made in one of those blocks, other than u.
+    const auto read_in = [&](Value v, Block u) {
+      const Block d = def_block(v);
+      if (d == kNone || d == u || !phi_block[d] || !storable(values_[v].type)) return;
+      const auto it = id.find(v);
+      const uint32_t x = it != id.end() ? it->second : id.emplace(v, add(v, false, d)).first->second;
+      reads[u].push_back(x);
+      writes[d].push_back(x);
+    };
+    for (Block b : order_) {
+      if (!phi_block[b]) continue;
+      for (uint32_t pi : blocks_[b].phis) {
+        const Inst& p = insts_[pi];
+        if (!live(p)) continue;
+        if (!storable(values_[p.result].type)) {
+          error = "flatten: a phi of a type no variable holds";
+          return false;
+        }
+        const uint32_t x = add(p.result, true, b);
+        incoming.emplace(p.result, x);
+        reads[b].push_back(x);
+        for (size_t k = 0; k + 1 < p.ops.size(); k += 2) {
+          if (pos[p.ops[k + 1]] != UINT32_MAX) writes[p.ops[k + 1]].push_back(x);
+        }
+      }
+    }
+    for (Block u : order_) {
+      for (uint32_t pi : blocks_[u].phis) {
+        const Inst& p = insts_[pi];
+        if (!live(p)) continue;
+        for (size_t k = 0; k + 1 < p.ops.size(); k += 2) {
+          if (pos[p.ops[k + 1]] != UINT32_MAX) read_in(resolve(p.ops[k]), p.ops[k + 1]);
+        }
+      }
+      for (uint32_t ii : blocks_[u].insts) {
+        const Inst& in = insts_[ii];
+        if (in.op == Op::Read || in.op == Op::Write || !live(in)) continue;
+        size_t first = 0, n = 0;
+        operand_range(in, first, n);
+        for (size_t k = first; k < n; ++k) read_in(resolve(in.ops[k]), u);
+      }
+    }
+    for (auto* lists : {&reads, &writes}) {
+      for (auto& l : *lists) {
+        std::sort(l.begin(), l.end());
+        l.erase(std::unique(l.begin(), l.end()), l.end());
+      }
+    }
+    const size_t nx = crossing.size(), words = (nx + 63) / 64;
+    // ---- liveness of the variables, by block ----
+    std::vector<std::vector<uint64_t>> live_in(blocks_.size()), live_out(blocks_.size());
+    for (Block b : order_) {
+      live_in[b].assign(words, 0);
+      live_out[b].assign(words, 0);
+    }
+    std::vector<uint64_t> kill(words), gen(words);
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (size_t i = order_.size(); i-- > 0;) {
+        const Block b = order_[i];
+        std::vector<uint64_t> out(words, 0);
+        for (Block t : succs(b)) {
+          if (pos[t] == UINT32_MAX) continue;
+          for (size_t w = 0; w < words; ++w) out[w] |= live_in[t][w];
+        }
+        std::fill(kill.begin(), kill.end(), 0);
+        std::fill(gen.begin(), gen.end(), 0);
+        for (uint32_t x : writes[b]) kill[x >> 6] |= uint64_t{1} << (x & 63);
+        for (uint32_t x : reads[b]) gen[x >> 6] |= uint64_t{1} << (x & 63);
+        bool diff = out != live_out[b];
+        for (size_t w = 0; w < words; ++w) {
+          const uint64_t in_w = gen[w] | (out[w] & ~kill[w]);
+          if (in_w != live_in[b][w]) {
+            live_in[b][w] = in_w;
+            diff = true;
+          }
+        }
+        if (diff) {
+          live_out[b] = std::move(out);
+          changed = true;
+        }
+      }
+    }
+    // ---- colours: a palette per stored type, lowest free colour in dominance order ----
+    const auto stored_type = [&](uint32_t x) {
+      const Type t = values_[crossing[x]].type;
+      return t == i1_ ? i32_ : t;
+    };
+    std::vector<uint32_t> colour(nx, UINT32_MAX);
+    std::unordered_map<Type, uint32_t> colours;  // palette -> colours used
+    std::vector<uint32_t> taken;  // stamp per colour of the current palette
+    uint32_t stamp = 0;
+    const auto mark_set = [&](const std::vector<uint64_t>& set, Type t) {
+      for (size_t w = 0; w < words; ++w) {
+        for (uint64_t bits = set[w]; bits; bits &= bits - 1) {
+          const uint32_t y = static_cast<uint32_t>(w * 64 + static_cast<unsigned>(std::countr_zero(bits)));
+          if (colour[y] == UINT32_MAX || stored_type(y) != t) continue;
+          if (taken.size() <= colour[y]) taken.resize(colour[y] + 1, 0);
+          taken[colour[y]] = stamp;
+        }
+      }
+    };
+    std::vector<std::vector<uint32_t>> defined_at(blocks_.size());
+    for (uint32_t x = 0; x < nx; ++x) defined_at[home[x]].push_back(x);
+    for (Block b : order_) {
+      // (The phis' incoming values first, then the values in their order.)
+      std::stable_sort(defined_at[b].begin(), defined_at[b].end(), [&](uint32_t a, uint32_t c) { return is_in[a] > is_in[c]; });
+      for (uint32_t x : defined_at[b]) {
+        const Type t = stored_type(x);
+        ++stamp;
+        if (is_in[x]) {
+          mark_set(live_in[b], t);
+          for (Block p : blocks_[b].preds) {
+            if (pos[p] != UINT32_MAX) mark_set(live_out[p], t);
+          }
+        } else {
+          mark_set(live_out[b], t);
+        }
+        uint32_t c = 0;
+        while (c < taken.size() && taken[c] == stamp) ++c;
+        colour[x] = c;
+        uint32_t& used = colours[t];
+        used = std::max(used, c + 1);
+      }
+    }
+    // Check every block's sets; a clash (where dominance order did not see it) takes a new colour.
+    for (bool clash = true; clash;) {
+      clash = false;
+      std::unordered_map<uint64_t, uint32_t> seen;
+      for (Block b : order_) {
+        for (const auto* set : {&live_in[b], &live_out[b]}) {
+          seen.clear();
+          for (size_t w = 0; w < words; ++w) {
+            for (uint64_t bits = (*set)[w]; bits; bits &= bits - 1) {
+              const uint32_t y = static_cast<uint32_t>(w * 64 + static_cast<unsigned>(std::countr_zero(bits)));
+              const uint64_t key = (uint64_t{stored_type(y)} << 32) | colour[y];
+              if (seen.emplace(key, y).second) continue;
+              colour[y] = colours[stored_type(y)]++;
+              clash = true;
+            }
+          }
+        }
+      }
+    }
+    // ---- the rewrite: a load at each reader's start, a store before each writer's end ----
+    std::unordered_map<uint64_t, uint32_t> var;  // (palette, colour) -> variable
+    const auto var_of = [&](uint32_t x) {
+      const uint64_t key = (uint64_t{stored_type(x)} << 32) | colour[x];
+      auto [it, fresh] = var.try_emplace(key, 0);
+      if (fresh) it->second = slot(stored_type(x));
+      return it->second;
+    };
+    std::vector<std::unordered_map<uint32_t, Value>> local(blocks_.size());
+    for (Block b : order_) {
+      for (uint32_t x : reads[b]) {
+        cur_ = scratch;
+        local[b][x] = get(var_of(x), values_[crossing[x]].type);
+        made_at(head, b);
+      }
+    }
+    const auto in_block = [&](Value v, Block u) -> Value {
+      const auto it = id.find(v);
+      if (it == id.end()) return v;
+      const uint32_t x = it->second;
+      if (home[x] == u) return v;  // made here: itself (a phi: its incoming value, loaded at the start)
+      const auto l = local[u].find(x);
+      return l == local[u].end() ? v : l->second;
+    };
+    for (Block u : order_) {
+      for (uint32_t pi : blocks_[u].phis) {
+        Inst& p = insts_[pi];
+        if (!live(p) || phi_block[u]) continue;
+        for (size_t k = 0; k + 1 < p.ops.size(); k += 2) {
+          if (pos[p.ops[k + 1]] != UINT32_MAX) p.ops[k] = in_block(resolve(p.ops[k]), p.ops[k + 1]);
+        }
+      }
+      for (uint32_t ii : blocks_[u].insts) {
+        Inst& in = insts_[ii];
+        if (in.op == Op::Read || in.op == Op::Write || !live(in)) continue;
+        size_t first = 0, n = 0;
+        operand_range(in, first, n);
+        for (size_t k = first; k < n; ++k) in.ops[k] = in_block(resolve(in.ops[k]), u);
+      }
+    }
+    for (Block b : order_) {
+      for (uint32_t x : writes[b]) {
+        Value v = crossing[x];
+        if (is_in[x]) {  // the phi's operand for this predecessor
+          const Inst& p = insts_[values_[v].bits];
+          v = kNone;
+          for (size_t k = 0; k + 1 < p.ops.size(); k += 2) {
+            if (p.ops[k + 1] == b) {
+              v = in_block(resolve(p.ops[k]), b);
+              break;
+            }
+          }
+          if (v == kNone) continue;
+        } else if (const auto in = incoming.find(v); in != incoming.end()) {
+          v = local[b].at(in->second);  // a phi read elsewhere: its incoming value, loaded at the start
+        }
+        cur_ = scratch;
+        put(var_of(x), v);
+        made_at(tail, b);
+      }
+    }
+    forward_.resize(values_.size(), kNone);
+    for (Block b : order_) {
+      if (!phi_block[b]) continue;
+      for (uint32_t pi : blocks_[b].phis) {
+        const Inst& p = insts_[pi];
+        if (!live(p)) continue;
+        const auto l = local[b].find(incoming.at(p.result));
+        if (l != local[b].end()) forward_[p.result] = l->second;
+      }
+      blocks_[b].phis.clear();
+    }
+    size_t vars = 0;
+    for (const auto& [t, n] : colours) vars += n;
+    std::fprintf(stderr, "flatten: %zu values cross blocks, in %zu variables\n", nx, vars);
   }
   splice();
 

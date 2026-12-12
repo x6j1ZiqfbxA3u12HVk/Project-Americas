@@ -796,6 +796,7 @@ std::string compute_marker_of(const void* object) {
 size_t forget_pipelines_of(const std::string& prefix) {
   if (prefix.empty()) return 0;
   forget_made_compute(prefix);
+  forget_made_compute("lifted " + prefix);  // a lifted program's are kept as "lifted <marker> <root>" (kept: run 234 ran the old one)
   size_t n = 0;
   std::lock_guard all(g_all_pipelines_lock);
   for (PipelineState* p : g_all_pipelines) {

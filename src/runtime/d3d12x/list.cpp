@@ -31,6 +31,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -3693,6 +3694,9 @@ bool gpu_copy_texels(HostList& h, ID3D12GraphicsCommandList* list, const TexelCo
 // resolved into readback memory (a ring of kPairs calls). At each frame's end the calls the GPU
 // has run are totalled by program; every 5 s the ones that took the GPU longest are logged, and
 // any one call over 250 ms at once. For "the frame's GPU work takes seconds: whose is it".
+// AMERICAS_GPU_TIMING=<text>[,<text>...] (instead of 1): also each call whose name holds one of
+// the texts, in every report, below the longest (none of them run: said so): a cheap program's
+// time, and whether it ran at all.
 struct GpuTiming {
   static constexpr uint32_t kPairs = 32768;
   ComPtr<ID3D12QueryHeap> heap;
@@ -3709,14 +3713,25 @@ struct GpuTiming {
   };
   std::map<std::string, Total> totals;
   uint64_t since = 0;
+  std::vector<std::string> watched;  // AMERICAS_GPU_TIMING's texts
 };
 
 GpuTiming* gpu_timing() {
   static GpuTiming* const made = []() -> GpuTiming* {
-    if (!GetEnvironmentVariableA("AMERICAS_GPU_TIMING", nullptr, 0)) return nullptr;
+    char value[512] = {};
+    const DWORD n = GetEnvironmentVariableA("AMERICAS_GPU_TIMING", value, sizeof value);
+    if (!n) return nullptr;
     present::HostGpu* gpu = present::host_gpu();
     if (!gpu) return nullptr;
     auto* t = new GpuTiming;
+    if (n < sizeof value && std::string_view(value) != "1") {
+      for (std::string_view rest(value); !rest.empty();) {
+        const size_t comma = rest.find(',');
+        const std::string_view text = rest.substr(0, comma);
+        if (!text.empty()) t->watched.emplace_back(text);
+        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+      }
+    }
     D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, GpuTiming::kPairs * 2, 0};
     UINT64 freq = 0;
     D3D12_HEAP_PROPERTIES heap{};
@@ -3803,6 +3818,18 @@ void timing_frame(bool report_now) {
   for (size_t k = 0; k < top.size() && k < 12; ++k) {
     logf("gpu timing:   %8.1f ms in %5llu calls (longest %.1f ms): %s", top[k].second.ms, static_cast<unsigned long long>(top[k].second.calls),
          top[k].second.max, top[k].first.c_str());
+  }
+  for (const std::string& text : t->watched) {
+    bool ran = false;
+    for (size_t k = 0; k < top.size(); ++k) {
+      if (top[k].first.find(text) == std::string::npos) continue;
+      ran = true;
+      if (k < 12) continue;  // listed above
+      logf("gpu timing:   %8.1f ms in %5llu calls (longest %.1f ms, %.3f ms a call): %s (watched)", top[k].second.ms,
+           static_cast<unsigned long long>(top[k].second.calls), top[k].second.max, top[k].second.ms / static_cast<double>(top[k].second.calls),
+           top[k].first.c_str());
+    }
+    if (!ran) logf("gpu timing:   no call of %s in this report (watched)", text.c_str());
   }
   t->totals.clear();
   t->lost = 0;

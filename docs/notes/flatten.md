@@ -230,3 +230,134 @@ has 4,780 labels and 1,377 far jumps (s_getpc / s_setpc); our faithful form has 
 one per console block, so the lift does not duplicate code. Next: bisect our DXIL (control flow
 alone, with the instructions between the branches taken out) to find what AMD's compiler spends
 its memory on.
+
+## 2026-12-12 evening: what AMD's compiler spends on, measured (main worker)
+
+**larp proves nothing about this program.** When a compute pipeline fails, larp logs "host pipeline:
+refused" and drops it (`crates/larp-gpu/src/pipeline/host.rs`, `BuildOutcome::Refused`); its
+"0.5 GB a pipeline worker" is a general line of its docs. So it may never run ActivateRays on a
+PC like this one, and "our DXIL is the difference" was not shown.
+
+**Method.** The faithful lift (`AMERICAS_FLATTEN_JOINS=4294967295`, PC form) as text
+(`dxc -dumpbin`), edited, and assembled again with `IDxcAssembler` (it parses LLVM text) plus
+`IDxcValidator` (signs); then RGA 2.15 (`-s dx12 -c gfx1200`, the lift's `.rs`) with time and
+peak private memory of `dx12_backend`. Lab scripts only (scratchpad), nothing installed.
+
+**A family of smaller programs of the same kind:** each two-way branch inside a loop whose
+successors are both in that loop's body becomes, with probability p, a jump to one of them;
+unreachable blocks go, phis lose the edges that went. Same loops, same kind of tree.
+
+| blocks | joins (edges into them) | compile | peak |
+|---|---|---|---|
+| 254 | 38 (94) | 1.1 s | 0.06 GB |
+| 926 | 158 (600) | 15.5 s | 0.37 GB |
+| 3,534 | 680 (3,099) | over 580 s, stopped | over 18 GB, rising |
+| 10,923 (the program) | 2,300 (12,299) | E_OUTOFMEMORY (earlier: 19-41 GB) | |
+
+From 926 to 3,534 blocks (3.8 times) the time grows more than 37 times and the memory more than
+49 times: far faster than the square. The whole program is out of reach on any ordinary machine,
+so a bigger page file is no answer.
+
+**Probes at 926 blocks** (the same program changed one way; compile time and peak):
+
+| probe | compile | peak |
+|---|---|---|
+| as it is | 15.5 s | 0.37 GB |
+| no `dx.controlflow.hints` | 17.0 s | 0.43 GB |
+| no loops (every back edge leaves its loop) | 12.2 s | 0.34 GB |
+| one annotateHandle per resource in the entry | 14.7 s | 0.44 GB |
+| the legacy multiply's zero test dropped | 14.9 s | 0.44 GB |
+| **control flow only**: every instruction gone, each condition a constant-buffer load, one store a block | 17.9 s | 0.43 GB |
+| control flow only, blocks in reverse postorder | 17.6 s | 0.44 GB |
+
+So the cost is **the control-flow graph itself**: 2,300 joins taking 12,299 edges, unstructured.
+Not the instructions, the values, the handles, the hints, the loops or the block order. Any form
+AMD's compiler takes must be structured by us, at a size about linear in the program.
+
+**Why the installed (flattened) form is slow.** Its RDNA4 code (RGA, `work\rt\rga24`): 56,171
+`scratch_store_b32`, 50,344 `scratch_load_b32`, 13,144 `s_cbranch_execz`, 2,751
+`s_and_saveexec`: every `next` test is a divergent branch, and the 2,238 values that cross nodes
+(one variable each, as local memory, made SSA again by the driver) are spilled per lane. The
+console runs the same paths in 49 VGPRs: its register allocation is already a valid colouring of
+those values on every path.
+
+**Flattening before SSA (a lab switch, measured and dropped).** The same rewrite on the lift's
+variables before `build_ssa`, so our SSA construction places the phis in the new graph: 19,151
+blocks, 46,033 phis, up to 2,170 in one block (the lift makes its variables per join and
+register). RGA: 1,525 s, 16.08 GB, 116,448 bytes of scratch, 256 VGPRs. With the variables of one
+console register and type merged into one (a key per register from the lift): up to 73 phis a
+block, 875 s, 18.52 GB, 55,840 bytes of scratch, 256 VGPRs, 17,935 `s_cbranch_execz`. Its largest
+live set by block is 302 values (117 phis, 39 handles, about 140 other values), where the faithful
+form's is 158 (39 handles). Liveness computed on the flattened graph is the cause: a value made in
+one node and read in a later one is live through every node between, on paths no lane takes. The
+switch and the register keys were taken out again.
+
+**Coloured variables (flatten.cpp step 1, 2026-12-12 night).** The flattened program keeps each
+lane's order of blocks, so values never live at once on the program's own paths can share one
+variable, as registers do. Step 1 now colours the crossing values on the original graph, before
+the rewrite:
+- what crosses: each phi of the flattened blocks as its incoming value (written at the end of each
+  predecessor, read at the block's start, where it becomes the phi) and each value made there that
+  another block reads, a phi's result too (written at the end of its block, read at the start of
+  each reader);
+- liveness by block over those (bit sets, to a fixed point), since a variable is only read at a
+  block's start and written at its end;
+- one palette per stored type (i1 as i32); lowest free colour in dominance order (a phi's incoming
+  value: not the colours live into its block or out of its predecessors; a value: not those live
+  out of its block); then every block's live-in and live-out sets are checked, and a clash takes a
+  new colour;
+- one variable (alloca) per colour.
+
+A phi's incoming value and its result are two values. If they were one, a predecessor that also
+goes elsewhere (a loop's latch going out) would overwrite the header's value before the exit reads
+it: the lost copy of leaving SSA. The first version had this bug. The GPU test below gets 512 of
+512 lanes wrong on it, and the fix gets 0.
+
+24ea80d5: 7,482 crossing values in 85 variables (before: 2,238 variables, one per value). RGA
+(gfx1200):
+
+| form | compile | peak | scratch a lane | VGPRs | code |
+|---|---|---|---|---|---|
+| installed until now (nested by dominators, a variable per value) | 588 s (`am-shaders pso`) | 10.3 GB | 113,840 bytes | 256 | 2,066,704 bytes (gfx1201) |
+| flattened before SSA, registers merged | 875 s | 18.52 GB | 55,840 bytes | 256 | |
+| **coloured** | **125 s** | **6.66 GB** | **0** | **100** (103 SGPRs) | **743,572 bytes** |
+
+The coloured code has 8,223 `s_cbranch_execz` (installed: 13,144). It has 60k vector and 79k
+scalar instructions (installed: 118k and 130k) and no scratch instruction.
+
+**The test.** `dxil_flatten_keeps_every_lanes_results` (tests/dxil_tests.cpp) checks the flatten
+on 24 random programs and one hand-made one. The random programs have an outer loop holding an
+inner loop, two-way branches and switches, breaks out of one loop or both, copies, and values of
+each type a variable holds (i32, f32, i1, i64). The hand-made one holds the lost copy, which the
+random programs did not reach. Each program is flattened at every join (`AMERICAS_FLATTEN_JOINS=2`)
+and run on the GPU, unflattened, flattened and in the lift's PC form. Every lane is compared with a
+CPU run: 75 programs, 50 flattened, 0 lanes wrong.
+
+**In the game (runs 228-231, 2026-12-12 night).** The coloured 24ea80d5 is installed. The form it
+replaces is kept in `cache\shaders\lifted-before-colour-1212`.
+- Run 228 stopped at the start: the memory trace's known AMD stall in device creation (the title's
+  watchdog after 600 s).
+- Run 229 compiled the program inside the game. The driver's heaps grew to 7.4 GiB, the PC ran out
+  of commit (548 MiB of RAM free) and the title crashed at frame 1521. So it is compiled before
+  runs, as every lifted program is. It is now on `used.txt`, so `prebuild -What lifted-used`
+  builds it: 58.9 s (the form it replaces: 588 s and 10.3 GB, or out of memory).
+- Run 230 loaded it from the library (0.0 s) and reached 136,000 storage requests with no crash.
+  Its memory trace has no compute scratch ring (run 225: 305 MiB).
+- Run 231 (`AMERICAS_GPU_TIMING=24ea80d5`, which now also reports a named program): **0.06-0.08 ms
+  a dispatch**, 12-18 dispatches every 5 s from about 104,000 requests on. The form it replaces
+  took 52-75 ms a dispatch at the same rate (runs 197, 198), about 40% of all GPU time.
+
+**Not yet compared in a frame.** A lab replay of the old form against the new one did not work out
+(runs 232-235). Two lab bugs were found and fixed on the way:
+- `reload` never forgot a lifted program's pipeline: its key is `lifted <marker> <root>`, so the
+  lab kept running the program it had;
+- a second `stats` found no targets: textures dropped for the video memory budget had no host
+  texture before the replay; targets are now noted after the replay too.
+
+The old form is also not in the library for today's root signature, so the lab has to compile it,
+with 10 GB in the game process.
+
+A lab session also stalls the GPU sooner or later. Lists stand still with no compute program in
+them, then the device hangs (0x887a0006). This happened in runs 232, 234 and 235, and in run 183
+on December 11 with the old program, so it is the lab's own problem and still open. Until then,
+the flatten is proven by the GPU test above, which covers 75 programs including the lost copy.

@@ -384,7 +384,42 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
    run 220 stalled the same way. That is 2 of 6 traced runs. `am-rmv --record` now says so in
    `.cli.txt`; HANDOFF section 2: end the run and start it again.
 
+   **The re-lift, measured (2026-12-12 evening).** The 353 used compute programs whose PC form had
+   local arrays were lifted again with the merged lifter (lift-rest) and installed
+   (`am-shaders lift @list --install`, 168 s). Checked: all 353 equal to the new lift, root
+   signatures unchanged, none with an alloca; the 20 programs without arrays lifted byte-identical
+   to the installed ones. The originals are kept in `cache\shaders\lifted-before-chains-1212`.
+   `prebuild -What lifted-used`: 351 built, 519 already in the library, 0 failed.
+   - Run 226 (same switches as 225) ended at frame ~300 in the menus with a title crash at
+     game+0x540abf5 (below). Not the re-lift: the same place crashed runs 40, 166 and 182 (12-08 to
+     12-11), and only 3 compute pipelines had been made.
+   - Run 227 (the same again): 131,000 requests, no crash. **The compute scratch ring is gone**
+     (run 225: 305.2 MiB; now no such allocation); the graphics one (54.2 MiB, 2^18 × 217) stays.
+     Frames in the world 2-4 a second, as in run 225. Commit 18.7 GiB at the stop (run 225:
+     18.9 GiB). The card's totals do not compare: run 227's trace ended inside an upload burst
+     (an upkeep asked 268 MiB: the upload ring at 1 GiB and a 1 GiB buffer on the card), run
+     225's after the rings had shrunk.
+   With 24ea80d5 skipped, the program-made scratch on the card is now the graphics ring only.
+   - 24ea80d5 itself, flattened with coloured variables (flatten.md, 2026-12-12 night): 0 bytes of
+     scratch, 100 VGPRs. Run 230 runs it, and its trace still has no compute scratch ring.
+     0.06-0.08 ms a dispatch (run 231), against 52-75 ms before. The skip
+     (`AMERICAS_SKIP_PROGRAMS=24ea80d5`) is no longer needed.
+   24ea80d5 itself: docs/notes/flatten.md (2026-12-12).
+
+   **A title crash: a page of the title's small-block heap overwritten.** game+0x540abf5 is the
+   title's small-block free (called from +0x187a2 via +0x4de7f42, from many callers). It takes the
+   16 KiB page of the pointer (`ptr & ~0x3FFF`), reads the page's header, and through the owner
+   pointer at page+0x18 the owner's block count at +0xB0. Four crashes there, each with the
+   header gone: run 226 all zeros (owner 0), run 40 ASCII ("SignText"), runs 166 and 182 small or
+   wild numbers. Runs 166, 182 and 226 have the page at 0x9a..., inside the title's 1.1 GiB
+   allocation at 0x980200000 (XMem flags 0x183, protection 0x22004: CPU read-write, GPU
+   read-write and coherent). Something writes that page after the title made it a small-block
+   page: a GPU write through a zero-copy window, a DirectStorage write landing late, or one of
+   our copies into title memory. Open; next time it happens, the page's last writers are wanted
+   (which window or request covers it).
+
    **Still open.**
+   - The title page overwritten above (4 of about 230 runs).
    - Seven unnamed 64 MiB heaps on the card (448 MiB, made while the game loads, 96–132 s before
      run 225's dump; six in run 223). Every heap of ours is named, so they are not ours.
    - The host command lists: 14 until the world, then 555 within 27 frames and 856 by 134,000

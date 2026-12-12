@@ -124,7 +124,7 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_D3D12_GBV=<markers>` | GPU-based validation for those programs (heavy) |
 | `AMERICAS_D3D12_DRED=1` | on by default in runs: a lost device names the list and operation |
 | `AMERICAS_FIND_REMOVAL=1` | the removed reason read after every view, sampler, descriptor copy, tile mapping and submission: the first call that finds the device gone is logged with its arguments (`found removed`); DXGI_ERROR_INVALID_CALL there is AMD's driver refusing that call (0.7 us a call) |
-| `AMERICAS_GPU_TIMING=1` | GPU time by program every 5 s (`gpu timing:`), any call over 250 ms |
+| `AMERICAS_GPU_TIMING=1` | GPU time by program every 5 s (`gpu timing:`), any call over 250 ms; `=<text>[,<text>...]` instead of 1: also every call whose name holds a text, in each report (`(watched)`, the time a call; `no call of <text>`: it did not run), e.g. `AMERICAS_GPU_TIMING=24ea80d5` |
 | `AMERICAS_SAMPLE=10` | every thread sampled every 4 ms; top places every 10 s (`sample:`) |
 | `AMERICAS_TRACE_FRAMES=auto` | a millisecond timeline of 3 frames (`trace:`); `world+N`: N frames after the world's; `fps:N`: from the first 5-second window in the world at N frames a second or more |
 | `AMERICAS_PIPELINE_STATS=1` | per host list of the world frame: mesh/vertex primitives, clipper in/out, pixels (`stats:`) |
