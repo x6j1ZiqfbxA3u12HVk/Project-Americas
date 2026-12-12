@@ -1,11 +1,13 @@
-# Usage: python -I scripts/stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map"
+# Usage: python -I scripts/stacks.py <pid> "C:/Project Americas/build/release/bin/americas_rt.map" [--all]
 # (the PID from tasklist). Prints each thread: where it waits | the runtime functions on its stack.
 # Heuristic stacks of a stuck americas.exe: for each thread, its RIP and the return addresses
-# found on its stack that fall in americas_rt.dll, named from the linker map.
+# found on its stack that fall in americas_rt.dll, named from the linker map. --all: those in every
+# module (Windows' and the driver's DLLs too, by module and offset), for waits inside them.
 import ctypes, ctypes.wintypes as wt, sys, bisect, re
 
 pid = int(sys.argv[1])
 mapfile = sys.argv[2]
+every_module = '--all' in sys.argv[3:]
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 psapi = ctypes.WinDLL('psapi', use_last_error=True)
 
@@ -96,7 +98,12 @@ for tid in tids:
             elif w and ('americas_rt' in w):
                 frames.append(w)
         top = where(rip) or hex(rip)
-        rt = [f for f in frames if '+' in f and not f.split('+')[0].endswith('.dll') and not f.split('+')[0].endswith('.DLL')]
-        print('thread %d: %s | %s' % (tid, top, ' < '.join(rt[:10])))
+        if every_module:
+            seen = [where(v) for v in list(stack)[: got.value // 8]]
+            rt = [f for i, f in enumerate(seen) if f and (i == 0 or f != seen[i - 1])]
+            print('thread %d: %s | %s' % (tid, top, ' < '.join(rt[:24])))
+        else:
+            rt = [f for f in frames if '+' in f and not f.split('+')[0].endswith('.dll') and not f.split('+')[0].endswith('.DLL')]
+            print('thread %d: %s | %s' % (tid, top, ' < '.join(rt[:10])))
     k32.ResumeThread(ht)
     k32.CloseHandle(ht)

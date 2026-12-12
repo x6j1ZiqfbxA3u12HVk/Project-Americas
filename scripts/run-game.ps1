@@ -18,8 +18,12 @@ param(
   [string]$StopWhen = '',                       # end the run once its log has this many lines matching (regex) ...
   [int]$StopCount = 1,                          # ... (scripts\stop-run-when.ps1)
   [int]$StopAtStorage = 130000,                 # or once this many storage requests were made (the world is in by then; 0: off)
-  [int[]]$CaptureAtStorage = @()                # pictures (logs\script-N.bmp) at these storage counts, not every 30 s:
+  [int[]]$CaptureAtStorage = @(),               # pictures (logs\script-N.bmp) at these storage counts, not every 30 s:
                                                 # the menu script up to its first capture, then `storage N` + `capture` each
+  [switch]$MemoryTrace                          # a Radeon Memory Visualizer trace of the run, dumped when -StopWhen or
+                                                # -StopAtStorage ends it, or at the first commit refused for the memory
+                                                # limit: logs\rmv\run-<stamp>-<Name>.rmv, read by am-rmv into .txt
+                                                # beside it (where the video memory is, the driver's included)
 )
 $ErrorActionPreference = 'Stop'
 # One game run at a time, and none beside a compile (americas --compile, scripts\prebuild.ps1):
@@ -34,6 +38,9 @@ if ($compiles.Count) {
   throw 'a compile (scripts\prebuild.ps1) is going: let it finish first (a run beside it would lose pipelines from the library)'
 }
 $root = 'C:\Project Americas'
+if ($MemoryTrace -and -not ($StopWhen -or $StopAtStorage -gt 0)) {
+  throw '-MemoryTrace needs -StopWhen or -StopAtStorage: the trace is dumped when they end the run, while the game still runs'
+}
 # The commit cap as the system reports it (HANDOFF rule 4: no invented caps): the commit Windows
 # has free now (its commit limit less what everything running has committed), so the game may
 # use all of it and nothing other programs hold. (Before 2026-12-03: a fixed 32 GiB, half the
@@ -70,6 +77,11 @@ if ($Start) {
   }
   $lines += "set AMERICAS_SCRIPT=@$script"
 }
+# The memory trace (-MemoryTrace): the runtime has it dumped at its first commit refused for the
+# memory limit, the run's height (the title fails lines later, and a trace not dumped while the game
+# runs is lost).
+$trace = "$root\logs\rmv\run-$stamp-$safe.rmv"
+if ($MemoryTrace) { $lines += "set AMERICAS_RMV_TRACE=$trace" }
 if (-not $NoDred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
 # Lifted mode unless -Set names AMERICAS_PROGRAMS (the runtime runs lifted programs only, user
 # 2026-12-08): runs 69 to 72 left it out and ran translated programs (2026-12-09).
@@ -91,6 +103,18 @@ $lines += 'timeout /t 10 /nobreak >nul'
 New-Item -ItemType Directory -Force "$root\tools\runs" | Out-Null
 $cmd = "$root\tools\runs\run-$stamp-$safe.cmd"
 Set-Content -Path $cmd -Value $lines -Encoding ASCII
+# The memory trace's recorder (am-rmv --record: AMD's RadeonDeveloperPanelCLI under a pseudo console)
+# traces the game only if the game creates its device after the CLI enabled tracing: it says so
+# with <trace>.ready, and the game starts after that.
+if ($MemoryTrace) {
+  $cli = "$root\tools\rdts\RadeonDeveloperToolSuite-2026-10-02-1872\RadeonDeveloperPanelCLI.exe"
+  $recorder = Start-Process -PassThru -WindowStyle Hidden -FilePath "$root\build\release\bin\am-rmv.exe" -ArgumentList @(
+    '--record', "`"$trace`"", '--cli', "`"$cli`"", '--process', 'americas', '--minutes', ($Minutes + 5))
+  while (-not (Test-Path "$trace.ready")) {
+    if ($recorder.HasExited) { throw "the memory trace's recorder ended before the game started (see $([System.IO.Path]::ChangeExtension($trace, '.cli.txt')))" }
+    Start-Sleep -Milliseconds 100
+  }
+}
 # `cmd /c` inside `start`: the window closes when the run ends (a bare `start x.cmd` keeps it open
 # at a prompt). Windows left over from earlier runs (at a prompt, the game gone) are closed first.
 Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
@@ -116,6 +140,7 @@ if (-not $boards.Count) {
 if ($StopWhen -or $StopAtStorage -gt 0) {
   $watch = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\stop-run-when.ps1`"", '-Count', $StopCount, '-Storage', $StopAtStorage)
   if ($StopWhen) { $watch += @('-Pattern', "`"$StopWhen`"") }
+  if ($MemoryTrace) { $watch += @('-MemoryTrace', "`"$trace`"") }
   Start-Process -FilePath powershell.exe -ArgumentList $watch -WindowStyle Hidden
 }
-"started $stamp '$safe' ($Minutes min, $MemoryMiB MiB, switches: $($Set -join ',')); ends at: $(if ($StopWhen) { "$StopCount x '$StopWhen' or " })$(if ($StopAtStorage) { "$StopAtStorage storage requests or " })$Minutes min; log kept as $keep when it ends"
+"started $stamp '$safe' ($Minutes min, $MemoryMiB MiB, switches: $($Set -join ',')); ends at: $(if ($StopWhen) { "$StopCount x '$StopWhen' or " })$(if ($StopAtStorage) { "$StopAtStorage storage requests or " })$Minutes min; log kept as $keep when it ends$(if ($MemoryTrace) { "; memory trace $trace" })"

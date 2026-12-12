@@ -53,5 +53,11 @@ if(EXISTS "${AM_GDKX_DEVPC}/include/devpctools/gen9/d3d12_xs.h")
   add_subdirectory(src/tools/xbox-roundtrip)
 endif()
 
+# Lab only: the reader of Radeon Memory Visualizer traces, where RMV's source is unpacked.
+set(AM_RMV_SOURCE "C:/Project Americas/tools/rmv-src" CACHE PATH "Radeon Memory Visualizer's source (GPUOpen-Tools)")
+if(EXISTS "${AM_RMV_SOURCE}/source/backend/rmt_data_set.h")
+  add_subdirectory(src/tools/am-rmv)
+endif()
+
 enable_testing()
 add_subdirectory(tests)

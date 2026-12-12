@@ -2,6 +2,7 @@
 #include "runtime/memory/write_watch.h"
 
 #include <psapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -76,6 +77,46 @@ uint64_t private_commit() {
   counters.cb = sizeof counters;
   GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof counters);
   return counters.PrivateUsage;
+}
+
+bool process_runs(const wchar_t* exe) {
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return false;
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof entry;
+  bool found = false;
+  for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry)) {
+    found = _wcsicmp(entry.szExeFile, exe) == 0;
+  }
+  CloseHandle(snapshot);
+  return found;
+}
+
+// A memory trace records the run (run-game.ps1 -MemoryTrace sets AMERICAS_RMV_TRACE to its file):
+// dumped at the first commit refused for the memory limit, when the memory is at its height (run
+// 222's title crashed three lines after its first refusal, before its stop asked for the dump, and
+// the trace was lost: the driver saves nothing once the game is gone). The recorder (am-rmv
+// --record) dumps when <trace>.dump appears and deletes it when the trace is saved or failed; this
+// thread waits for that, so the trace shows the memory as it was at the refusal.
+void dump_memory_trace_at_limit() {
+  static std::atomic<bool> asked{false};
+  if (asked.exchange(true)) return;
+  const DWORD length = GetEnvironmentVariableW(L"AMERICAS_RMV_TRACE", nullptr, 0);
+  if (!length) return;
+  std::wstring request(length, L'\0');
+  request.resize(GetEnvironmentVariableW(L"AMERICAS_RMV_TRACE", request.data(), length));
+  request += L".dump";
+  // Opened, not made new: scripts\stop-run-when.ps1 may have asked already.
+  HANDLE file = CreateFileW(request.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    logf("memory: no memory trace dump asked for at the memory limit (%s: error %lu)", narrow(request).c_str(), GetLastError());
+    return;
+  }
+  CloseHandle(file);
+  logf("memory: the memory trace is dumped at the memory limit (%s)", narrow(request).c_str());
+  const ULONGLONG start = GetTickCount64();
+  while (GetFileAttributesW(request.c_str()) != INVALID_FILE_ATTRIBUTES && process_runs(L"am-rmv.exe")) Sleep(250);
+  logf("memory: the memory trace's dump ended after %.1f s", (GetTickCount64() - start) / 1000.0);
 }
 
 // The size of the host allocation that starts at `base`; 0 when none starts there.
@@ -826,6 +867,7 @@ bool TitleMemory::commit_room_for(uint64_t fresh) {
   logf("memory: committing %s more would pass the memory limit of %s", format_bytes(fresh * kPage).c_str(),
        format_bytes(options_.commit_cap).c_str());
   SetEvent(memory_limit_event());
+  dump_memory_trace_at_limit();
   SetLastError(ERROR_COMMITMENT_LIMIT);
   return false;
 }

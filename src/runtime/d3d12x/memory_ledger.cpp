@@ -181,6 +181,9 @@ void write_address_map() {
 }
 // {6f3b9a52-0c41-4d7e-9a1d-3e5f0b7c2a91}
 constexpr GUID kEntryGuid = {0x6f3b9a52, 0x0c41, 0x4d7e, {0x9a, 0x1d, 0x3e, 0x5f, 0x0b, 0x7c, 0x2a, 0x91}};
+// d3dcommon.h's WKPDID_D3DDebugObjectNameW (where SetName keeps the name), kept here so this file
+// needs no initguid.h.
+constexpr GUID kDebugObjectName = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
 
 // 1 when the heap's memory is the PC's RAM (upload, readback, custom in pool L0), else 0.
 int pool_of(const D3D12_HEAP_PROPERTIES& p) {
@@ -201,6 +204,12 @@ const char* memory_kind_name(MemoryKind kind) {
 
 void ledger_track(MemoryKind kind, ID3D12Object* object, uint64_t bytes, uint64_t title_address, const char* why) {
   if (!object) return;
+  // Named for what it is for, unless its maker named it: a memory trace (Radeon Memory Visualizer,
+  // run-game.ps1 -MemoryTrace) shows the driver's allocations by these names.
+  if (why) {
+    UINT named = 0;
+    if (FAILED(object->GetPrivateData(kDebugObjectName, &named, nullptr)) || !named) object->SetName(widen(why).c_str());
+  }
   int pool = 0;
   Microsoft::WRL::ComPtr<ID3D12Resource> resource;
   Microsoft::WRL::ComPtr<ID3D12Heap> heap;

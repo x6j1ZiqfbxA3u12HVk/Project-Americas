@@ -69,4 +69,9 @@ std::string ledger_ram_text(uint64_t* total);
 // (tens of milliseconds): for the memory thread, never a frame's. `why` heads the line.
 void log_memory_owners(const char* why);
 
+// The host command lists and allocators the title's lists have made so far (list.cpp), as text:
+// the driver's command memory (in RAM and on the card) follows them, and an allocator is kept
+// with its list for the list's life.
+std::string host_command_counts();
+
 }  // namespace am::rt::d3d12x

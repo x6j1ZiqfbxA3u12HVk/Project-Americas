@@ -696,6 +696,8 @@ void segment_end(HostList& h, Recording* rec, uint32_t at) {
   g_query_segments.fetch_add(1, std::memory_order_relaxed);
 }
 
+std::atomic<uint64_t> g_host_lists_made{0}, g_host_allocators_made{0};
+
 // Called in a GpuUse scope (forward).
 ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   HostList& h = l->host;
@@ -718,6 +720,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
       h.allocators.pop_back();
       return nullptr;
     }
+    g_host_allocators_made.fetch_add(1, std::memory_order_relaxed);
   }
   ID3D12CommandAllocator* a = h.allocators[pick].allocator.Get();
   a->Reset();
@@ -730,6 +733,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   }
   if (!h.list) {
     if (FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, nullptr, IID_PPV_ARGS(&h.list)))) return nullptr;
+    g_host_lists_made.fetch_add(1, std::memory_order_relaxed);
   } else if (FAILED(h.list->Reset(a, nullptr))) {
     return nullptr;
   }
@@ -958,6 +962,11 @@ bool track(HostList& h, const Recording& r, const Command& c) {
 std::atomic<uint64_t> g_draws_run{0}, g_draws_skipped{0}, g_dispatches_run{0}, g_dispatches_skipped{0};
 
 }  // namespace
+
+std::string host_command_counts() {
+  return "host command lists made " + std::to_string(g_host_lists_made.load(std::memory_order_relaxed)) + ", allocators " +
+         std::to_string(g_host_allocators_made.load(std::memory_order_relaxed));
+}
 
 // AMERICAS_CPU_TIMING's phases (defined below; parts as cpu_timing_report names them).
 uint64_t cpu_timing_start();

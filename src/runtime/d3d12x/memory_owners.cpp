@@ -207,8 +207,9 @@ void log_memory_owners(const char* why) {
            static_cast<unsigned long long>(w.regions), ms, bytes(commit).c_str());
   add_text("video memory %s (ours in the ledger %s, the rest %s: pipelines, descriptor heaps, the driver's)", bytes(video).c_str(),
            bytes(std::min(ledger_video, video)).c_str(), bytes(minus(video, ledger_video)).c_str());
-  add_text(" + GPU memory in RAM %s (ours %s%s%s; the driver's %s: command memory and the like)", bytes(gpu_ram).c_str(),
-           bytes(ours_combined).c_str(), ours_ram_text.empty() ? "" : ": ", ours_ram_text.c_str(), bytes(minus(gpu_ram, ours_combined)).c_str());
+  add_text(" + GPU memory in RAM %s (ours %s%s%s; the driver's %s: command memory and the like; %s)", bytes(gpu_ram).c_str(),
+           bytes(ours_combined).c_str(), ours_ram_text.empty() ? "" : ": ", ours_ram_text.c_str(), bytes(minus(gpu_ram, ours_combined)).c_str(),
+           host_command_counts().c_str());
   add_text(" + the game's allocations %s + its images %s", bytes(w.title).c_str(), bytes(w.images).c_str());
   add_text(" + heaps and the rest %s (our C++ heap %s, the game's malloc %s, our readback heaps %s; the driver's, Windows' and free "
            "heap space %s%s; largest: %s)",
