@@ -31,8 +31,8 @@ agent's preference.
    clear after one look, a fix did not work, or before any change to how the console's GPU,
    memory, queues, shaders or an API is modelled: first read the SDK docs' page on that feature
    (`tools\gdkx-docs`, `grep -rli "<feature>"`; e.g. mesh shaders are in
-   `features\graphics\newfeatures\ms\`), then how the furthest reference does it** (`ref\`,
-   git-ignored; section 3 says where). The SDK says what the console does; the reference shows
+   `features\graphics\newfeatures\ms\`), then how the references do it** (`ref\larp` first, then
+   `ref\vodka`, the only two; git-ignored; section 3 says where). The SDK says what the console does; the reference shows
    one working way to do it on PC; neither is always right, so judge both. When neither answers,
    search for it; only then work it out ourselves (CLAUDE.md, principle 4). Read the whole feature
    in each (every file of the reference, every site in the title's code, found by scanning the
@@ -167,14 +167,19 @@ and service. Tests in `tests\` (`d3d12x_tests.cpp`, `translate_tests.cpp`, ...).
 (pipeline library, graphics recipes, `prebuild-skip.txt`, `compiler-crashes.txt`), `tools\` (RGA,
 LLVM, zstd, the GDKX docs and headers), `americas.ini`.
 
-**The references** (`ref\`, git-ignored; read only): several projects for this same game, all with
-one layout: `crates\*-gpu` (D3D12 back end: queues, page tables, resources, the frame), `*-shader`
-(RDNA to HLSL/DXIL), `*-hle` (console libraries), `*-pipeline` (PSOs), `*-formats` (textures,
-tiling), `*-loader`, `*-game` (title-specific handling), and `docs\`. **The furthest** is the one
-that ships a prebuilt release next to its source (the source folder has `AGENTS.md` and
-`docs\TESTING-HANDOFF.md`); its docs say it runs the game in the world on this PC's GPU with 16 GB.
-Start there: `grep -rn "<concept>" ref\<that folder>\crates` (for example `ExecuteIndirect`,
-`page table`, `mesh`, `physical`, `CopyPageMappings`).
+**The references** (`ref\`, git-ignored; read only): **`ref\larp` and `ref\vodka`, and only these
+two** (user, 2026-12-12; every earlier one is retired, and notes naming them are history). Both run
+this same game on PC, with one layout: `crates\larp-gpu` (D3D12 back end: queues, page tables,
+resources, ray tracing in `rt.rs` and `bvh.rs`), `larp-shader` (RDNA to HLSL/DXIL), `larp-hle`
+(console libraries), `larp-pipeline` (PSOs), `larp-formats` (textures, tiling), `larp-loader`,
+`larp-game` (title-specific handling, the title's function addresses for 1.0.2.1 in `hooks.rs`),
+and `docs\` (`architecture.md`, `environment-variables.md`).
+1. **`ref\larp` (LarpCity)**: has an AMD build, so it matches this PC's card: look here first.
+2. **`ref\vodka`**: a fork of larp for NVIDIA cards only (frame rate, VRAM stability, setup); its
+   README says AMD cards crash in its shader compiler. Read it for its memory and frame-rate work,
+   and judge what is NVIDIA-specific.
+Start with `grep -rn "<concept>" ref\larp\crates` (for example `ExecuteIndirect`, `page table`,
+`pool`, `bvh`, `CopyPageMappings`), then the same in `ref\vodka\crates`.
 
 **The console SDK docs** (`tools\gdkx-docs`, `gdkx-headers`): read to match behaviour; never copy;
 name the page you used. Its tools (the Xbox shader compiler, `newbe_xs`) may be run to understand
@@ -182,18 +187,6 @@ how HLSL becomes console code, never as part of our build or runtime (user, 2026
 meaning through the `xbox-docs` MCP server (`.mcp.json`, https://docs.xbox.com/mcp: tools
 `search_xbox_game_development`, `query_docs_filesystem_xbox_game_development`; public pages only,
 including the D3D12.X reference; the local SDK docs stay the primary source).
-
-**New reference (2026-12-02): `ref\Xiaohu-Victory-Nvidia-v1.9.14`** (a VIctory fork for 12 GB NVIDIA
-cards, `docs\findings.md`, `docs\fork-ray-tracing.md`, `FORK.md`). Worth reading for: device losses
-that were page faults "in a texture made and shown in the last tenth of a second" (`VICTORY_SHOW_AFTER`:
-a slot shows a new texture only after the submission with its upload finished,
-`crates\victory-gpu\src\descriptor\host.rs`); texture eviction that keeps textures a table showed
-recently (a texture drawn through a table every frame never asks again, so its last use looks old;
-`resource.rs` `slot_evict`, off in their tuned profile); and **ray tracing**: the title's indirect
-light and the shadows of its lamps and sun are ray traced in compute code with the hardware
-instructions `image_bvh64_intersect_ray` / `image_bvh_intersect_ray` and a builder of 52 programs;
-with `VICTORY_BVH_BUILDER=1` rooms get their indirect light (~40 ms a frame). Ours answers those
-instructions "no hit" and our builder hangs the GPU: the way to the missing light.
 
 ## 4. State and next steps (replace this section every session)
 

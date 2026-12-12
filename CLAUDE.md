@@ -19,6 +19,10 @@ The four principles (user, 2026-12-09), for every change, always:
    code) before writing any code, and write the design down first.
 
 The essentials, so they are never missed:
+- **The references are `ref\larp` and `ref\vodka`, and only these two** (user, 2026-12-12). `larp`
+  (LarpCity) runs on AMD, this PC's card: look there first. `vodka` is a fork of larp for NVIDIA
+  cards only (frame rate, VRAM stability). Every earlier reference (victory-xmem, revictory, vesper,
+  larp-main and the rest) is retired; old notes and commits that name them are history.
 - Ask the user before every game run (user, 2026-12-09).
 - Use the procedures in HANDOFF section 2 (scripts in `scripts\`); do not invent new ways or new
   one-off run scripts.
