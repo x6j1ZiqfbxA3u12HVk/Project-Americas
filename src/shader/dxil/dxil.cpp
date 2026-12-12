@@ -872,7 +872,7 @@ bool Module::finish(std::string& error) {
   if (!GetEnvironmentVariableA("AM_DXIL_NO_OPT", nullptr, 0)) optimize();
   if (!size_heap_handles(error)) return false;
   if (dxc_layout_) {
-    index_arrays();
+    if (!chains_kept_) index_arrays();
     bool_flags();
     retype_floats();
     hoist_common();

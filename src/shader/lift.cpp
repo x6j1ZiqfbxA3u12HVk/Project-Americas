@@ -9661,6 +9661,7 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
     }
     m = dxil::Module();
     m.set_dxc_layout();
+    if (form == LiftForm::Pc) m.set_chains_kept();
     m.set_branch_hints();
     Lifter l(program, code, info, form, m, error);
     l.hints = &hints;

@@ -372,6 +372,12 @@ class Module {
   // given, so the decompile's round trip needs it (docs/notes/decompile.md); the translator's
   // output is unchanged.
   void set_dxc_layout() { dxc_layout_ = true; }
+  // A program for this PC's GPU (the lift's PC form): select chains on an index stay chains, the
+  // console code's own form. DXC's local array (index_arrays) is only for the console compiler's
+  // round trip: AMD's PC compiler keeps each such array in scratch memory, per lane, and the driver
+  // sizes its scratch ring for the largest program at full occupancy (1.6 GiB of video memory for
+  // 24ea80d5 alone, run 223; docs/notes/memory-plan.md, step 3).
+  void set_chains_kept() { chains_kept_ = true; }
   // Every forward conditional branch as HLSL's `[branch] if` (DXC's `!dx.controlflow.hints`
   // {1}): the console compiler keeps it a branch, where it would make small arms selects. A
   // branch in console code is one the source kept, so the decompile marks them all (lab:
@@ -382,6 +388,7 @@ class Module {
 
  private:
   bool dxc_layout_ = false;
+  bool chains_kept_ = false;
   bool branch_hints_ = false;
   Md branch_hint_ = kNone;
   // dxc_layout_: flags kept in a VGPR as 0 / -1 (the back end's form of an i1 phi): i32 phis of 0,

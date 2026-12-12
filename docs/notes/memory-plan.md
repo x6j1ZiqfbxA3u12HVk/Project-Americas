@@ -275,7 +275,122 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
      - The texture copies (3.9 GiB) are the one large duplicate left. Removing them means
        sampling the title's bytes in place, which is the tiled-memory redesign (prototype only).
 
-3. *The driver's 2.6 GiB on the card* (pipelines, descriptor heaps): measured before anything.
+3. *The driver's 2.6 GiB on the card.* (User, 2026-12-12: "do step 3 now while keeping what's
+   left of step 2 in mind".)
+
+   **The tool.** The driver's share is what our ledger does not see, so it is measured with AMD's
+   memory trace (Radeon Memory Visualizer). `run-game.ps1 -MemoryTrace` records one through
+   `am-rmv --record`: AMD's RadeonDeveloperPanelCLI under a pseudo console. Its output to a pipe
+   arrives only at its exit, and it refuses a program that connects before it reports "feature
+   enabled". The trace is dumped while the game still runs; a dump asked for after the game is gone
+   reports success and writes nothing. Two things ask for it:
+   - stop-run-when.ps1, before it stops the run;
+   - the runtime at its first commit refused for the memory limit (AMERICAS_RMV_TRACE). The
+     refusing thread waits until the trace is saved, so the trace shows the run at its height.
+     Run 222's title crashed three lines after its first refusal, and that trace was lost.
+   `am-rmv <trace> [--top N] [--made-within S]` reports:
+   - per heap: the allocations by what they hold, the ledger's names included (`ledger_track` now
+     names every object it tracks);
+   - the largest allocations, with when each was made;
+   - what was made in the last S seconds.
+   - RMV's page table counts a page once per GPU address, and our windows map pages many times, so
+     its "mapped" figure overcounts. The allocations are the physical truth: run 221's 9,754 MiB on
+     the card matched DXGI's 9.5 GiB.
+   - RMV gives every resource the kernel driver as its owner. Only names tell ours from the
+     driver's.
+
+   **Run 221 (frame 1500, before the burst).** Driver objects on the card came to 0.45 GiB; the
+   log's "the rest" was 470 MiB.
+
+   **Run 223 (dumped at the first refused commit, 24.5 GiB, 114,000 requests).** 13,667 MiB on
+   the card:
+   - texture tile pool chunks 3,008;
+   - targets 2,238;
+   - the upkeeps' staging ring 2,048 (step 2's remainder: it doubles while the GPU is behind);
+   - **driver allocations with no resource 1,773**;
+   - lazy pool tiles 832;
+   - textures 768;
+   - ray tracing 1,086 (structures, call buffers, hit positions);
+   - card pages 448;
+   - pipelines 130, command buffers 106, descriptors 66, the rest small.
+
+   The driver's share is almost all one allocation: **1,619 MiB, made 8.8 s before the dump**. It
+   was never mapped and never made resident by a request. Its size is exactly
+   1024 × 64 × 4 × 6,477 bytes. RMV shows the same kind of allocation elsewhere:
+   - run 221: 248,774,656 bytes = 2^18 × 949;
+   - run 223: a second one of 2^18 × 217.
+
+   That is **the driver's shader scratch ring**: 1024 waves (this card's 32 compute units × 32)
+   × 64 lanes × the largest per-lane scratch of any program it has run, in dwords. It never
+   shrinks.
+
+   **What the console does** (GDKX D3D12XBOX_CREATE_DEVICE_PARAMETERS,
+   ID3D12GraphicsCommandList6::SetShaderScratchSpaceX). Scratch is a fixed allocation, 16 MB for
+   graphics and 16 MB for compute by default. A program with more scratch runs fewer waves: the
+   tmpring registers cap them, and memory stays fixed. The title takes the defaults: its device
+   parameters have both sizes 0. PC D3D12 has no such setting, so AMD's driver sizes the ring for
+   full occupancy.
+
+   **Which programs.** RGA (gfx1200, the installed driver; `--cs-blob` with the lifted program's
+   `.rs` root signature) on the 32 large programs first made in the burst:
+   - 14 use scratch, from 112 to 4,304 bytes a lane, with no register spills;
+   - the most is 72f680d5 at 4,304 bytes, which alone makes a 282 MiB ring;
+   - 24ea80d5 (835 KiB of DXIL): see below.
+
+   In the ISA, the scratch holds 8-dword arrays of wave-uniform values (SGPRs stored per lane),
+   read with a per-lane index and bounds-checked. That is the lifter's select chain over an
+   M0-indexed array (lift.cpp `movrel`), turned back into an array by AMD's compiler. Each such
+   array gets its own frame slot: 029c80d5's 3,808 bytes are about 119 of them.
+
+   **The burst after it.** In the 10 s after the ring appeared, the trace has:
+   - 748 of the run's 776 DRED breadcrumb buffers, one per command list;
+   - 753 command buffer allocations;
+   - 619 one-MiB chunks in RAM and 564 small ones on the card, all with no resource: about
+     1 GiB of driver command memory.
+
+   Before the ring, few were made. The ring took the card past its budget (13.3 of 13.2 GiB), and
+   the GPU stalled: one frame took 6.4 s. Our host lists and allocators then grew with the
+   backlog, as the staging ring did. An allocator is kept with its list for the list's life.
+   The memory owners line now counts the host lists and allocators made
+   (`host_command_counts`).
+
+   **24ea80d5 is the ring's owner (run 225, AMERICAS_SKIP_PROGRAMS=24ea80d5, dumped at 134,000
+   requests).** RGA on 24ea80d5 ran over 20 minutes of CPU without an answer and was stopped, so
+   the run measured it instead:
+   - the scratch ring: 320,077,824 bytes = 2^18 × 1,221 (4,884 bytes a lane, from a program
+     outside the 31 above), plus the graphics one of 2^18 × 217;
+   - no commit refused for the memory limit: 18.9 GiB committed at 134,000 requests, against run
+     223's 24.5 GiB at 114,000;
+   - the card: 11,135 MiB in allocations, against 13,667;
+   - the staging ring was back at its size (run 223: 2,048 MiB while the GPU was behind).
+
+   **Where the scratch comes from.** Not the `movrel` chain: 029c80d5 has no `v_movrels`. It is
+   `Module::index_arrays()`, one of the DXC-layout passes in `finish()`. The console back end
+   writes an HLSL local array read at an index (`v[i]`) as a compare/select chain. The pass turns
+   each such chain of 3 or more back into DXC's local array (alloca, a store per element, a load at
+   the index), so the console compiler's round trip comes out identical. The lift ran it for both
+   forms. AMD's PC compiler keeps each of those arrays in scratch, per lane. 029c80d5's installed
+   PC form has 38 allocas (26 of `[8 x i32]`), which is the 8-dword arrays in its ISA.
+
+   **The fix: the PC form keeps the chains** (`Module::set_chains_kept`, set for `LiftForm::Pc`).
+   The chain is the console code's own form; the array exists only for the round trip, and the
+   console form still gets it. 029c80d5 lifted again: the PC form has 0 allocas (1,422 selects,
+   against 605 selects and the arrays); the console form is byte-identical.
+
+   **Run 224's black screen.** Not our code. Under the memory trace, D3D12CreateDevice waited
+   inside amdxc64 for the trace tool's handshake. cdb (non-invasive) showed the device creation
+   blocked and the loader lock free, and the CLI never logged `POSTDEVICEINIT`. The call returned
+   after about 7 minutes and the game reached 102,000 requests before it was stopped by mistake;
+   run 220 stalled the same way. That is 2 of 6 traced runs. `am-rmv --record` now says so in
+   `.cli.txt`; HANDOFF section 2: end the run and start it again.
+
+   **Still open.**
+   - Seven unnamed 64 MiB heaps on the card (448 MiB, made while the game loads, 96–132 s before
+     run 225's dump; six in run 223). Every heap of ours is named, so they are not ours.
+   - The host command lists: 14 until the world, then 555 within 27 frames and 856 by 134,000
+     requests, with no big ring. At the world the title records about 200 lists a frame and the
+     frame rate falls to 3 a second. About 1.4 GiB of driver command memory goes with them
+     (Application chunks with no resource: 504 MiB on the card, 859 MiB in RAM).
 
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
