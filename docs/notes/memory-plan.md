@@ -48,12 +48,68 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
    - the game's memory first: commit_room already keeps every physical page the game holds.
    What was wrong: the commit room was the free commit at start. It is now the least of that and
    what Windows has left now, less the game's pages not touched yet (TitleMemory::commit_room).
-2. *One copy for streamed memory* (ref\larp: crates/larp-gpu/src/pager.rs, streamed.rs,
-   wcdemand.rs, pieces.rs, finals.rs). larp replaces the title's streaming pager: streamed chunks
-   are written once by the loader and final until released; the RAM pages of a placed chunk that
-   hold only loaded textures' bytes are given up once the textures are on the card; the
-   write-combined heap is committed as the title hands it out. To read in full (and the GDKX
-   pages on XMem physical pages and write-combined memory) before the design is written here.
+2. *One copy for streamed memory.* (User, 2026-12-12: the GDK says how the console works; larp is
+   one data point, a more native way wins.)
+
+   **What the console does** (GDKX: XMemAllocatePhysicalPages, XMemMapPhysicalPages,
+   DirectStorage). A physical page is 64 KiB of the one memory. DirectStorage writes a request with
+   a page destination straight into physical pages by number (our dstorage.cpp, kPageDestination);
+   the GPU reads them through its page mappings. Nothing is copied.
+
+   **What the game does with them (run 212, AMERICAS_PAGE_CENSUS=1, to frame 1979).** Of 3,849
+   storage writes sampled (1 page in 16), every page had a CPU view, and the game's code touched
+   none of them afterwards; our texture uploads read 2,232 (the RAM copy is there for us alone).
+   The textures cover 4.9 GiB of title memory (run 210) of the 5.0 GiB of pages touched: the
+   streamed pages are mostly textures, the rest meshes (the lazy tiles, 1.1 GiB).
+
+   **What it costs us now** (a texture's bytes): the RAM page (commit), the texture's PC copy on the
+   card (commit as well, memory_owners.cpp), and for pages a buffer view reads a third, the lazy
+   tile. larp (crates/larp-gpu/src/streamed.rs `give_up`) discards the RAM pages of loaded textures
+   with DiscardVirtualMemory: RAM goes back, the commit stays, so it does not reach what stops us.
+
+   **The design: a streamed page's one home is the card, in one form.**
+   - *2a. Storage writes to the card.* A request with a page destination writes its bytes into the
+     page's card page (the lazy pool's chunks: a reserved buffer per 64 MiB, a 64 KiB tile behind
+     each page that has one) through the upkeep's upload ring and a copy on the host queue, ahead of
+     the status entry that tells the game (every later submission of the game's runs after it on
+     that queue). The RAM page is not written: it stays uncommitted (pages commit on touch). The
+     page is marked card-homed. Our reads go to the card: textures over card-homed pages are
+     detiled on the GPU from the card pages (the page table path the lazy copies use today), no
+     CPU read, no hash, no write watch. Should the game's CPU touch a card-homed page (the census:
+     never), the fault handler commits it, fills it from the card (a copy and a wait) and the page
+     is homed in RAM again; counted.
+   - *2b. One form.* A card page that holds only bytes of textures whose PC copies are made whole
+     is given back (its tile unmapped: no commit, no video memory). Those textures are then the
+     bytes' home: not dropped while the game holds the memory (the game's own budget bounds them,
+     as on the console), unless their bytes are first tiled back into card pages (the texel
+     copy's console layouts, copy.cpp `aim_at_pattern`). A later need of the raw bytes (another
+     T# over them, a buffer view, a CPU fault) tiles them back first. A storage write over a given
+     back page makes it a new card page, and the textures over it stale (the console's semantics:
+     they now show the new bytes; they are made again from them when named).
+   - Expected (run 210's numbers): RAM -5 GiB (the pages), commit about -5 GiB, the card about the
+     same (console pages there only until their textures are made; the lazy tiles become the card
+     pages of meshes).
+   - Order: 2a, one run (correct pictures, RAM and commit down, the card up for a while), then 2b,
+     one run. Each measured against run 210/212.
+   - *How 2a fits what is there* (gpu_memory.cpp, read 2026-12-12):
+     - the card pages are the lazy pool's chunks (LazyChunk: a reserved buffer per 64 MiB, a tile
+       per page from tile heaps); today a page has a tile only while a page-table entry names it
+       (lazy_refs, tiles_on_demand) and its bytes come from RAM (c.mirror, take_lazy). A card-homed
+       page keeps its tile from the storage write until the game frees the page or storage writes
+       it again: its lifetime is the page's, not the GPU mapping's;
+     - the GPU's page table holds the game's GPU mappings only ("other lazy pages reach the GPU only
+       where the title maps them for it"); textures are named at CPU views of the pages (on the
+       console one address for both), so their uploads read RAM ("copied, detiled on the GPU (not
+       mapped)": 2.0 GiB in 5 s, run 207). A card-homed page's CPU views get page-table entries
+       too (the console's one address space): its textures take the page-table path (gpu_sees)
+       and are detiled from the card;
+     - the storage write: the request's bytes into the upkeep's upload ring, a copy into the
+       chunk's buffer at the page, submitted on the host queue before the request's status entry
+       is written (HostGpu::submit_then; the game's later submissions run after it there);
+     - the safety net: a fault on a card-homed page's CPU view commits it, copies the page back from
+       the card (a readback and a wait) and homes it in RAM; counted in the census line.
+
+
 3. *The driver's 2.6 GiB on the card* (pipelines, descriptor heaps): measured before anything.
 
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
