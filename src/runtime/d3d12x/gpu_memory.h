@@ -114,6 +114,12 @@ constexpr uint32_t kViewSlots = 65536;
 // A number for a texture view (and the CPU handle to make it in); 0 when there is no room (the
 // translated heap full; in lifted mode only when D3D12 makes no more heaps).
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
+// A slot of the translated heap in either mode, for the views our own programs read through
+// ResourceDescriptorHeap with that heap set (texel copies, the plane pass, the grading stand-in).
+// Lifted mode's numbers from allocate_view_slot lie past that heap's end: read there, they took
+// descriptors from whatever memory followed it (runs 204, 207: page faults in texel copies).
+// Given back with release_view_slot.
+uint32_t allocate_helper_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
 // Gives a slot back (once no submitted work reads it): the next allocation takes it. The slot
 // holds a null view until then: a stale read of it reads zeros, not a freed texture's memory.
 void release_view_slot(uint32_t index);

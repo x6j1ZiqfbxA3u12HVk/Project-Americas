@@ -1,5 +1,42 @@
 # Fitting the console's one memory into the PC's two
 
+## One copy per byte (2026-12-12, the user: "mimic what the Xbox S does")
+
+Resizable BAR is on (rebar-on: GPU_UPLOAD heaps, 12 GiB tested). The question: can the title's
+GPU memory be one copy, in video memory the CPU writes, as on the console?
+
+**What the sources say.**
+- GDK: on the console a texture is its memory plus a descriptor; titles alias memory freely.
+- `ref\larp`: no one copy. A title buffer gets a host copy brought up to date from title memory
+  (crates/larp-gpu/src/shadow.rs, write-watched pages); CPU-writable VRAM
+  (`Host::card_mapped_buffer_as`, host.rs) holds those copies, staging arenas (staging.rs) and the
+  binding directory (memory.rs). Streamed textures are copies in texheap.
+- D3D12: a GPU_UPLOAD heap's CPU address is the driver's (`ID3D12Resource::Map`, no address
+  argument). Nothing in user mode maps video memory at an address we choose, nor turns it into a
+  section that `MapViewOfFile3` can place.
+
+**So.** The title chooses where its pages appear (XMemMapPhysicalPages into its reservations,
+the same page at several addresses, remapped at will), and the CPU address is its GPU address.
+Its bytes therefore stay in our page-file sections, as now. Video memory cannot be them; it can
+only hold what the PC needs in another form, or read them over the bus:
+- **buffers and the title's allocations**: read in place through windows (one copy, already);
+  the lazy-pool tiles are a second copy of the pages the GPU reads most (1.2 GiB). Kept for now:
+  whether reading them over PCIe 3.0 x16 is fast enough is measured before they go.
+- **textures**: the PC's layouts are not the console's, so a texture needs its own form on the
+  card. One per byte of title memory is the floor: not one per texture object.
+- **render targets**: run 205: 2.1 GiB of targets stand for 2.0 GiB of title memory, 1.3 GiB of
+  it never committed on the CPU side. Already one copy.
+
+**Where the second copies are (run 205, frame 3300, video memory 11.0 GiB in the ledger).**
+Texture pool 5.3 GiB of which 2.0 GiB free (fragmentation: the texture moves, built, address it);
+3.3 GiB of copies for 4.4 GiB of title memory, of which 2.0 GiB are copies of memory another
+texture already describes (11,830 partly over one, 7,513 inside a larger one, most "elsewhere",
+not a level or slice of it), and 853 MiB copies of memory the title holds nothing of.
+
+**What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
+be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
+commit for video memory, so every GiB less on the card is a GiB less commit.
+
 ## The plan (2026-12-11; replaces the steps further down, which are kept as history)
 
 Asked by the user: one clear plan for video memory instead of rules tuned run by run.

@@ -1278,7 +1278,7 @@ std::string levels_line(const std::vector<Texture>& textures) {
 // gives the whole game): their host bytes by format (the largest five), and how much of the title
 // memory they copy more than one texture describes, with those textures' host bytes (the same
 // memory made again as another texture: other T#s of it, or the title's later use of it).
-std::string texture_memory_line(const std::vector<Texture>& textures) {
+std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t frames) {
   std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> by_format;
   // By the console's swizzle mode (layout.h): the uploads detile only SW_4KB_S (5) and keep the
   // others linear, and the XOR modes' addresses (16 on) depend on the console's pipes
@@ -1314,6 +1314,14 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
   }
   uint64_t covered = 0, described = 0, shared_host = 0, reach = 0;
   size_t shared = 0;
+  // Of the pairs (one over another's memory, that other): which of the two was used (made, named
+  // again or written: last_use) in the last kRecent frames. A copy of the pair idle that long is
+  // a second copy nothing asked for lately (the one-copy work, memory-plan.md).
+  constexpr uint64_t kRecent = 600;
+  const auto recent = [frames](const Texture* x) { return x->last_use + kRecent > frames; };
+  enum { kBothUsed, kThisUsed, kOwnerUsed, kNeither, kPairs };
+  static constexpr const char* kPairNames[kPairs] = {"both used", "only the one over it used", "only the one it lies over used", "neither used"};
+  uint64_t pair_host[kPairs] = {}, pair_count[kPairs] = {};
   // Those over another's memory, by how they lie against the texture reaching furthest before
   // them: its very range in its format, its range in another format, inside it, partly over it.
   // Of each kind: how many are named, and how many lie over one that is.
@@ -1343,6 +1351,13 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
                                                                               : kPartly;
       how_host[how] += t->host_bytes;
       ++how_count[how];
+      {
+        const bool a = recent(t), o = recent(owner);
+        const int pair = a && o ? kBothUsed : a ? kThisUsed : o ? kOwnerUsed : kNeither;
+        // The idle one's bytes (both used: the smaller; neither: this one's).
+        pair_host[pair] += pair == kOwnerUsed ? owner->host_bytes : pair == kBothUsed ? std::min(t->host_bytes, owner->host_bytes) : t->host_bytes;
+        ++pair_count[pair];
+      }
       if (how == kInside) {
         const uint64_t at = t->address - owner->address;
         int where = kElsewhere;
@@ -1382,6 +1397,10 @@ std::string texture_memory_line(const std::vector<Texture>& textures) {
   for (int k = 0; k < kHow; ++k) {
     text += std::string(k ? "," : "") + " " + kHowNames[k] + " " + std::to_string(how_count[k]) + " (" + format_bytes(how_host[k]) + "; named " +
             std::to_string(how_named[k]) + ", over a named one " + std::to_string(how_over_named[k]) + ")";
+  }
+  text += "; of those, used in the last " + std::to_string(kRecent) + " frames (bytes: the copy idle):";
+  for (int k = 0; k < kPairs; ++k) {
+    text += std::string(k ? "," : "") + " " + kPairNames[k] + " " + std::to_string(pair_count[k]) + " (" + format_bytes(pair_host[k]) + ")";
   }
   text += "; inside a larger one, where:";
   for (int k = 0; k < kWheres; ++k) {
@@ -1427,14 +1446,16 @@ std::string host_memory_counts() {
     text = "textures alive " + std::to_string(bindings().textures.size()) + ", dropped " + std::to_string(bindings().evictions) +
            " (for the budget " + std::to_string(bindings().budget_drops) + ", of them still named in a title heap " +
            std::to_string(bindings().budget_drops_named) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
+           ", T#s over memory the title holds none of, not made: " + std::to_string(bindings().nothing_held) + " asks (" +
+           format_bytes(bindings().nothing_held_bytes) + ")" +
            " (by cause: " + bindings().drop_line() + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
-           " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + ", " + texture_room_line() + ", buffers waiting for the release thread " +
+           " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + " (the safety net: " + std::to_string(bindings().chunks_drained) + " chunks set draining, " + std::to_string(bindings().moved_textures) + " textures in use moved out of them, " + format_bytes(bindings().moved_bytes) + "), " + texture_room_line() + ", buffers waiting for the release thread " +
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
            ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +
            std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +
            ", watched writes tried again " + std::to_string(mem::retried_watched_writes()) + "; ";
-    text += levels_line(bindings().textures) + "; " + texture_memory_line(bindings().textures) + "; ";
+    text += levels_line(bindings().textures) + "; " + texture_memory_line(bindings().textures, bindings().frames) + "; ";
     if (!lifted_mode()) text += bindings().feedback_line() + "; ";
   }
   text += ledger_line() + "; " + host_target_cover();

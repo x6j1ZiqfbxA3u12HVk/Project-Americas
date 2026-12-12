@@ -193,6 +193,13 @@ size_t drop_least_used(Bindings* b, uint64_t bytes);
 // let go, and the safety net (drops while over the limit).
 void drop_given_away(Bindings* b);
 void look_at_room(Bindings* b);
+// Under the bindings' lock: moves the textures `ks` (reserved ones: is_movable) out of the pool
+// chunks they lie in into tiles of the chunks that do not drain, on the GPU: a copy of each into a
+// twin over the new tiles, then the twin's mappings copied onto it, behind the copy and ahead of
+// any later submission. The texture and its views stay; its old tiles go once the GPU is past
+// every list begun before. Stops when the pool has no tiles for the next. How many moved.
+size_t move_textures(Bindings* b, const std::vector<size_t>& ks);
+bool is_movable(const Texture& t);
 
 // Levels on demand (texture_make.cpp; docs/notes/memory-plan.md step 2). The title places a
 // texture's whole chain but may hold only its smaller levels: the larger levels' memory not
@@ -221,9 +228,10 @@ bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t fr
 // tiles. `tiles` tiles in one run of one heap (`contiguous`: a placed texture) or in runs of any
 // of its heaps (a reserved texture's mapping, one UpdateTileMappings per heap); the holder
 // returned gives them back when released (set it as the resource's private data). The pool grows
-// (`grow`) only within the room texture_room gives (kUrgent: its urgent room). Null when it has not
+// (`grow`) only within the room texture_room gives (kUrgent: its urgent room; kMove: never, and
+// never from draining chunks: a texture moved out of them, move_textures). Null when it has not
 // the tiles and may not grow, or the device refuses a heap.
-enum class PoolGrow { kNo, kYes, kUrgent };
+enum class PoolGrow { kNo, kYes, kUrgent, kMove };
 struct PoolRun {
   ID3D12Heap* heap;       // held by the holder
   uint32_t first, count;  // tiles of the heap
@@ -470,7 +478,12 @@ struct Bindings {
     uint64_t size = 0, head = 0;
     std::deque<Span> spans;  // in flight, oldest first
     uint64_t idle_since = 0;
+    // The largest buffer asked of it in its last kRingWindow asks, and how many asks that counts:
+    // a ring grown for a burst (the world's first uploads, 750 MiB in one upkeep) is made again
+    // of what the upkeeps ask now (ring_buffer).
+    uint64_t window_peak = 0, window_asks = 0;
   };
+  static constexpr uint64_t kRingWindow = 600;
   Ring upload_ring, staging_ring;
   // A buffer of `size` bytes placed in `ring` (upload: CPU-written; else the GPU's UAV staging),
   // and the heap and span end it holds (for ring_done); null when the device refuses the heap.
@@ -621,12 +634,23 @@ struct Bindings {
   std::map<uint32_t, ID3D12Resource*> host_views;
   uint64_t frames = 0, evictions = 0;
   uint64_t budget_drops = 0, budget_refusals = 0;  // the card's room (add_texture, look_at_room)
+  // T#s over memory the title holds none of, not made (add_texture: no copy of nothing), and
+  // the bytes their copies would have taken.
+  uint64_t nothing_held = 0, nothing_held_bytes = 0;
   uint64_t budget_drops_named = 0;  // of budget_drops, textures a title heap still named (none other was left)
   // Textures the game may have let go (its GPU pages changed under them: bindings_title_memory_gone),
   // by view, judged at each frame's end until they go or are found still held; how many went.
   std::unordered_set<uint32_t> gone_views;
   uint64_t gone_drops = 0, gone_bytes = 0;
   uint64_t chunks_drained = 0;  // pool chunks the safety net set draining (look_at_room)
+  uint64_t moved_textures = 0, moved_bytes = 0;  // textures in use moved out of them (move_textures)
+  // Lists of those moves' copies, each with the fence after it (reused once the GPU is past it).
+  struct MoveList {
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    uint64_t fence = 0;
+  };
+  std::vector<MoveList> move_lists;
   const void* recording = nullptr;  // the list being flushed into
   const void* readback_list = nullptr;
 

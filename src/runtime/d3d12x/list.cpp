@@ -1623,7 +1623,7 @@ void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const 
     uint32_t& v = pass->views[table];
     if (!v) {
       D3D12_CPU_DESCRIPTOR_HANDLE handle{};
-      if (!(v = allocate_view_slot(&handle))) return;
+      if (!(v = allocate_helper_view_slot(&handle))) return;
       D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
       u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
       u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
@@ -3267,7 +3267,7 @@ uint32_t texel_view(ID3D12Resource* texture, uint32_t mip, uint32_t slice, uint3
   if (!gpu || format == DXGI_FORMAT_UNKNOWN) return 0;
   if (!depth && !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return 0;
   D3D12_CPU_DESCRIPTOR_HANDLE handle{};
-  const uint32_t index = allocate_view_slot(&handle);
+  const uint32_t index = allocate_helper_view_slot(&handle);
   if (!index) return 0;
   if (depth) {  // read through a shader view of the plane (a depth texture takes no UAV)
     D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
@@ -3558,7 +3558,7 @@ void record_plane_pass(CommandList* l, HostList& h, ID3D12GraphicsCommandList* l
     auto& v = p.views[twin];
     if (!v) {
       D3D12_CPU_DESCRIPTOR_HANDLE slot{};
-      v = allocate_view_slot(&slot);
+      v = allocate_helper_view_slot(&slot);
       if (!v) return;
       D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
       sv.Format = steps ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_FLOAT;

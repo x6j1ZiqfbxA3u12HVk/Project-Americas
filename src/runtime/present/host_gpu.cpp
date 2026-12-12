@@ -80,6 +80,18 @@ uint64_t HostGpu::submit(UINT count, ID3D12CommandList* const* lists) {
   return v;
 }
 
+uint64_t HostGpu::submit_then(UINT count, ID3D12CommandList* const* lists, const std::function<void(ID3D12CommandQueue*)>& after) {
+  std::lock_guard g(submit_lock);
+  check_removed(device.Get(), "the submissions before this one", [] { return std::string("(found at a submission)"); });
+  if (count) queue->ExecuteCommandLists(count, lists);
+  check_removed(device.Get(), "ExecuteCommandLists", [&] { return describe_lists(count, lists); });
+  after(queue.Get());
+  const uint64_t v = next_++;
+  queue->Signal(fence.Get(), v);
+  if (FAILED(device->GetDeviceRemovedReason())) note_gpu_lost(device.Get());
+  return v;
+}
+
 bool dred_enabled() {
   static const bool on = GetEnvironmentVariableA("AMERICAS_D3D12_DRED", nullptr, 0) != 0;
   return on;

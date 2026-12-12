@@ -1627,6 +1627,11 @@ struct GpuMemory {
   // allocate_lifted_view.
   uint32_t allocate_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
     if (lifted_mode()) return allocate_lifted_view(handle);
+    return allocate_translated_view(handle);
+  }
+  // A slot of the translated heap itself, in either mode: the views our own programs read through
+  // ResourceDescriptorHeap with that heap set (allocate_helper_view_slot).
+  uint32_t allocate_translated_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
     uint32_t n = 0;
     if (!free_views.empty()) {
       n = free_views.back();
@@ -2051,6 +2056,12 @@ uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
   return m ? m->allocate_view(handle) : 0;
+}
+
+uint32_t allocate_helper_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
+  std::lock_guard g(memory().lock);
+  GpuMemory* m = ready();
+  return m ? m->allocate_translated_view(handle) : 0;
 }
 
 void release_view_slot(uint32_t index) {

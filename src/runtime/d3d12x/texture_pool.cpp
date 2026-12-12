@@ -221,7 +221,7 @@ ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous
         p.free_bytes = 0;
         p.device = device;
       }
-      if (take(p, tiles, contiguous, taken, false) || take(p, tiles, contiguous, taken, true)) {
+      if (take(p, tiles, contiguous, taken, false) || (grow != PoolGrow::kMove && take(p, tiles, contiguous, taken, true))) {
         for (const Taken& t : taken) runs.push_back({t.chunk->heap.Get(), t.first, t.count});
         ComPtr<IUnknown> holder;
         holder.Attach(new Holder(std::move(taken)));  // (its one reference, taken over)
@@ -229,7 +229,7 @@ ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous
       }
       if (!contiguous) short_by = tiles - static_cast<uint32_t>(p.free_bytes / kTile);
     }
-    if (attempt == 2 || grow == PoolGrow::kNo) break;
+    if (attempt == 2 || grow == PoolGrow::kNo || grow == PoolGrow::kMove) break;
     if (attempt == 0) {
       growing = std::unique_lock<std::mutex>(p.grow_lock);
       continue;

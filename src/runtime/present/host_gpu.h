@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <vector>
 
@@ -34,6 +35,9 @@ struct HostGpu {
   uint64_t signal();
   // Submits `lists` and signals after them, in one step; returns the value.
   uint64_t submit(UINT count, ID3D12CommandList* const* lists);
+  // The same, with `after` given the queue right after the lists, before any other submission (its
+  // queue calls, such as tile mappings, run behind these lists and ahead of anything later).
+  uint64_t submit_then(UINT count, ID3D12CommandList* const* lists, const std::function<void(ID3D12CommandQueue*)>& after);
   bool done(uint64_t value) const { return fence->GetCompletedValue() >= value; }
   void wait(uint64_t value);
   void wait_idle() { wait(signal()); }
