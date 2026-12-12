@@ -1,4 +1,5 @@
 #include "runtime/memory/title_memory.h"
+#include "runtime/memory/write_watch.h"
 
 #include <psapi.h>
 
@@ -98,6 +99,9 @@ void log_commit_failure(uint64_t bytes, DWORD error) {
        format_bytes(uint64_t{perf.CommitLimit} * perf.PageSize).c_str());
 }
 
+// Whether a code address is the game's (set_title_code_test): whose access a fault was.
+std::atomic<bool (*)(uint64_t)> g_title_code_test{nullptr};
+
 // Every live TitleMemory, for the fault handler (tests make several).
 std::shared_mutex g_instances_mutex;  // shared in the fault handler
 std::vector<TitleMemory*> g_instances;
@@ -107,9 +111,50 @@ LONG CALLBACK on_access_violation(EXCEPTION_POINTERS* info) {
   if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
   std::shared_lock lock(g_instances_mutex);
   for (TitleMemory* m : g_instances) {
-    if (m->commit_on_fault(e->ExceptionInformation[1], e->ExceptionInformation[0], info->ContextRecord->Rip)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (m->commit_on_fault(e->ExceptionInformation[1], e->ExceptionInformation[0], info->ContextRecord->Rip, info->ContextRecord)) {
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
   }
   return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The first frame of the faulting thread outside the C runtime and ntdll (the access is usually in
+// their memcpy): the code that asked for it. Walked from the fault's context.
+// One frame up from `c`.
+void unwind_once(CONTEXT& c) {
+  DWORD64 image = 0;
+  PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
+  if (!f) {  // a leaf: its return address on top of the stack
+    c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
+    c.Rsp += 8;
+    return;
+  }
+  void* data = nullptr;
+  DWORD64 frame = 0;
+  RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, f, &c, &data, &frame, nullptr);
+}
+
+// `parent`: the frame that called it (the copy helpers the access is often in are shared by many).
+uint64_t caller_of(const CONTEXT* context, uint64_t* parent = nullptr) {
+  if (parent) *parent = 0;
+  if (!context) return 0;
+  static const HMODULE skip[] = {GetModuleHandleW(L"vcruntime140.dll"), GetModuleHandleW(L"ucrtbase.dll"), GetModuleHandleW(L"ntdll.dll")};
+  CONTEXT c = *context;
+  for (int depth = 0; depth < 8 && c.Rip; ++depth) {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(c.Rip),
+                       &module);
+    if (!module || std::find(std::begin(skip), std::end(skip), module) == std::end(skip)) {
+      const uint64_t rip = c.Rip;
+      if (parent && module) {
+        unwind_once(c);
+        *parent = c.Rip;
+      }
+      return rip;
+    }
+    unwind_once(c);
+  }
+  return c.Rip;
 }
 
 bool access_allowed(uint32_t protection, uint64_t kind) {
@@ -252,6 +297,7 @@ void* TitleMemory::allocate(const ConsoleRequest& request) {
   region.xmem_flags = request.xmem_flags;
   region.cpu_protect = h.cpu_protect;
   region.gpu_access = h.gpu_access;
+  region.caching = h.dropped_protect;
   region.physical = h.physical_reservation;
 
   if (h.action == Action::KeepPlaceholder) {
@@ -352,6 +398,27 @@ bool TitleMemory::release_physical(uint64_t base, uint64_t size) {
 }
 
 bool TitleMemory::protect(void* address, uint64_t size, uint32_t new_protect, uint32_t* old_protect) {
+  // The page census's guards come off first: the title must not be told our protection as its old
+  // one (run 217: it put a guard's PAGE_NOACCESS back after the guard was gone, and read there).
+  if (!census_guard_.empty() && size) {
+    const uint64_t a = reinterpret_cast<uint64_t>(address);
+    std::shared_lock lock(mutex_);
+    for (uint64_t page = a / kPage, last = (a + size - 1) / kPage; page <= last; ++page) {
+      uint64_t at = 0;
+      const View* v = view_at(page * kPage, &at);
+      if (!v) continue;
+      const uint64_t slot = v->first + (page * kPage - at) / kPage, bit = uint64_t{1} << (slot % 64);
+      if (slot / 64 >= census_guard_.size()) continue;
+      std::lock_guard g(census_lock_);
+      if (!(std::atomic_ref<uint64_t>(census_guard_[slot / 64]).load() & bit)) continue;
+      census_protect(slot, false, nullptr);
+      std::atomic_ref<uint64_t>(census_guard_[slot / 64]).fetch_and(~bit);
+      ++census_protected_;
+    }
+  }
+  // So do the write watches' read-only ranges (reported written: the title changes the
+  // protection to touch the memory).
+  release_for_host_write(address, size);
   DWORD old = 0;
   const BOOL ok = VirtualProtect(address, size, host_protection(new_protect), &old);
   if (old_protect) *old_protect = old;
@@ -432,7 +499,12 @@ bool TitleMemory::ensure_pool() {
   }
   allocated_.assign((capacity_ + 63) / 64, 0);
   committed_.assign((slot_end() + 63) / 64, 0);
-  if (GetEnvironmentVariableA("AMERICAS_PAGE_CENSUS", nullptr, 0)) census_guard_.assign((slot_end() + 63) / 64, 0);
+  homed_.assign((slot_end() + 63) / 64, 0);
+  first_commit_.assign(slot_end(), 0);
+  if (GetEnvironmentVariableA("AMERICAS_PAGE_CENSUS", nullptr, 0)) {
+    census_guard_.assign((slot_end() + 63) / 64, 0);
+    census_by_address_.assign((slot_end() + 63) / 64, 0);
+  }
   fresh_.assign((capacity_ + 63) / 64, 0);
   mirrored_.assign((capacity_ + 63) / 64, 0);
   slot_of_.resize(capacity_ - lazy_pages_);
@@ -628,7 +700,16 @@ bool TitleMemory::free_pages(uint64_t count, const uint64_t* pages) {
       ok = false;
       continue;
     }
-    // Views still showing the page keep showing it until unmapped, as on the console.
+    // Views still showing the page keep showing it until unmapped, as on the console. A card
+    // page is given back: the GPU side keeps its tile as the page's copy while the page table
+    // names the page.
+    if (const uint64_t s = slot(i); !homed_.empty() && test_bit(homed_, s)) {
+      clear_bit(homed_, s);
+      --homed_count_;
+      std::vector<std::pair<uint64_t, uint64_t>> views;
+      cpu_views_of_slot(s, views);
+      if (const CardHomes* homes = homes_.load(std::memory_order_acquire)) homes->moved(pool_page_code(s), false, views);
+    }
     clear_bit(allocated_, i);
     clear_bit(fresh_, i);
     clear_bit(mirrored_, i);  // (its views keep their slots until unmapped)
@@ -672,8 +753,10 @@ void TitleMemory::place_fresh(uint64_t address, const std::vector<uint64_t>& ind
   if (index[0] >= start + n) return;
   // The whole reservation the title cut this piece from (it maps one allocation across pieces).
   uint64_t base = 0, region = 0, piece = 0, flags = 0;
-  uint32_t cpu = 0, gpu = 0;
-  if (const Region* r = region_at(address, &piece)) base = r->origin, region = r->origin_size, flags = r->xmem_flags, cpu = r->cpu_protect, gpu = r->gpu_access;
+  uint32_t cpu = 0, gpu = 0, caching = 0;
+  if (const Region* r = region_at(address, &piece)) {
+    base = r->origin, region = r->origin_size, flags = r->xmem_flags, cpu = r->cpu_protect, gpu = r->gpu_access, caching = r->caching;
+  }
   if (test_bit(mirrored_, start)) return;
   if (g->second.anchor == UINT64_MAX && test_bit(fresh_, index[0])) {
     // The first mapping, every page fresh: an allocation mapped into a reservation larger than
@@ -721,10 +804,10 @@ void TitleMemory::place_fresh(uint64_t address, const std::vector<uint64_t>& ind
   static std::atomic<int> told{0};
   if (n >= 1024 && told.fetch_add(1, std::memory_order_relaxed) < 48) {
     logf("memory: %llu pages mapped at 0x%s: from page %llu of an allocation of %llu (anchor 0x%s; reservation 0x%s of %s, XMem flags 0x%s, "
-         "CPU protection 0x%x, GPU access 0x%x); moved %llu, not fresh %llu, outside %llu, slot taken %llu",
+         "CPU protection 0x%x, caching 0x%x, GPU access 0x%x); moved %llu, not fresh %llu, outside %llu, slot taken %llu",
          static_cast<unsigned long long>(count), hex(address).c_str(), static_cast<unsigned long long>(index[0] - start),
          static_cast<unsigned long long>(n), anchor == UINT64_MAX ? "none" : hex(anchor).c_str(), hex(base).c_str(),
-         format_bytes(region).c_str(), hex(flags).c_str(), cpu, gpu, static_cast<unsigned long long>(moved_ - moved),
+         format_bytes(region).c_str(), hex(flags).c_str(), cpu, caching, gpu, static_cast<unsigned long long>(moved_ - moved),
          static_cast<unsigned long long>(stale), static_cast<unsigned long long>(outside), static_cast<unsigned long long>(busy));
   }
 }
@@ -846,7 +929,7 @@ bool TitleMemory::commit_page(uint64_t at, const View& view, uint64_t page) {
   return true;
 }
 
-bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip) {
+bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip, const CONTEXT* context) {
   if (address < views_low_.load(std::memory_order_relaxed) || address >= views_high_.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -855,17 +938,30 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip)
   const View* v = view_at(address, &at);
   if (!v) return false;
   const uint64_t page = (address - at) / kPage;
-  if (!census_guard_.empty() && census_fault(v->first + page, kind, rip)) return true;
-  if (test_bit(committed_, v->first + page)) {
+  const uint64_t slot = v->first + page;
+  if (!census_guard_.empty() && census_fault(slot, kind, rip)) return true;
+  const auto committed = [&] {
     // Claimed already: committed by another thread (the access can run again) or being committed
     // by one now (commit_page waits for it), or the page's protection refuses this access (a
     // real fault).
     MEMORY_BASIC_INFORMATION mbi;
     if (!commit_page(at, *v, page)) return false;
-    return VirtualQuery(ptr(address), &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT &&
-           access_allowed(mbi.Protect, kind);
-  }
-  return commit_page(at, *v, page);
+    return VirtualQuery(ptr(address), &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT && access_allowed(mbi.Protect, kind);
+  };
+  const bool homing = !homed_.empty();
+  if (test_bit(committed_, slot) && !(homing && test_bit(homed_, slot))) return committed();
+  // A page that may live on the card: decided under its home lock (write_card_page).
+  std::unique_lock<std::mutex> home;
+  if (homes_.load(std::memory_order_acquire)) home = std::unique_lock(home_lock(slot));
+  if (homing && test_bit(homed_, slot)) return fill_from_card(at, *v, page, rip, context);
+  if (test_bit(committed_, slot)) return committed();
+  if (!commit_page(at, *v, page)) return false;
+  // The page's first touch: whose (the census of what keeps pages off the card).
+  const auto test = g_title_code_test.load(std::memory_order_acquire);
+  const bool game = test && test(rip);
+  note_first_commit(slot, game ? kByGame : kByUs);
+  if (!game) first_commit_sites_.add(context);
+  return true;
 }
 
 void TitleMemory::views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const {
@@ -907,7 +1003,20 @@ bool TitleMemory::commit_range(const void* address, uint64_t size) {
     const uint64_t from = (std::max(a, at) - at) / kPage;
     const uint64_t to = (std::min(end, at + it->second.size) - at + kPage - 1) / kPage;
     for (uint64_t page = from; page < to; ++page) {
+      const uint64_t slot = it->second.first + page;
+      const bool homing = !homed_.empty();
+      if (test_bit(committed_, slot) && !(homing && test_bit(homed_, slot))) continue;
+      // A page on the card is filled from it (a kernel call writing part of it keeps the rest);
+      // decided under its home lock (write_card_page).
+      std::unique_lock<std::mutex> home;
+      if (homes_.load(std::memory_order_acquire)) home = std::unique_lock(home_lock(slot));
+      if (homing && test_bit(homed_, slot)) {
+        if (!fill_from_card(at, it->second, page, 0)) return false;
+        continue;
+      }
+      const bool fresh = !test_bit(committed_, slot);
       if (!commit_page(at, it->second, page)) return false;
+      if (fresh) note_first_commit(slot, kByKernel);
     }
   }
   return true;
@@ -1033,6 +1142,7 @@ bool TitleMemory::map_pages_scatter(void* const* addresses, uint64_t count, cons
   return true;
 }
 
+
 bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64_t offset, const uint8_t* data,
                               uint64_t size) {
   if (!size) return true;
@@ -1042,7 +1152,11 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
   }
   const uint64_t first = offset / kPage, last = (offset + size - 1) / kPage;
   std::vector<uint64_t> index(last - first + 1);
-  std::vector<int64_t> codes;
+  std::vector<int64_t> codes(index.size());
+  // Card homes (CardHomes): a lazy-section page whose RAM page was never committed goes to the
+  // card, if the GPU side takes it; the others are committed and written here.
+  const CardHomes* homes = homes_.load(std::memory_order_acquire);
+  std::vector<uint8_t> card(index.size(), 0);
   {
     std::shared_lock lock(mutex_);
     for (uint64_t k = first; k <= last; ++k) {
@@ -1055,15 +1169,38 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
       if (index[k - first] >= lazy_pages_) clear_bit(fresh_, index[k - first]);
       index[k - first] = slot(index[k - first]);  // (slots from here on)
     }
+    for (size_t k = 0; k < index.size(); ++k) codes[k] = pool_page_code(index[k]);
+  }
+  // The card pages first, page by page under the lock (shared: a view mapped or unmapped meanwhile
+  // is told by the listener, the GPU side knowing the page is homed already); those it has no card
+  // page for are written to RAM with the rest.
+  if (homes) {
+    uint64_t done = 0, within = offset % kPage;
+    for (size_t k = 0; k < index.size(); ++k) {
+      const uint64_t n = std::min(kPage - within, size - done);
+      std::shared_lock lock(mutex_);
+      card[k] = write_card_page(homes, index[k], within, data + done, n, true);
+      done += n;
+      within = 0;
+    }
+  }
+  std::vector<uint64_t> ram;
+  for (size_t k = 0; k < index.size(); ++k) {
+    if (!card[k]) ram.push_back(index[k]);
+  }
+  if (!ram.empty()) {
+    std::shared_lock lock(mutex_);
     uint64_t fresh = 0;
-    for (uint64_t i : index) fresh += !test_bit(committed_, i);
+    for (uint64_t i : ram) fresh += !test_bit(committed_, i);
     if (!commit_room_for(fresh)) return false;
     // Pages new to commit, committed through our view (the section's page, for every view).
     // A page another thread claimed may still be under way: committed through ours too then (a
     // commit of a committed page changes nothing).
     ++commits_in_flight_;
-    for (uint64_t i : index) {
+    for (uint64_t i : ram) {
+      if (slot_kind(i) != 1) ++ram_writes_by_[i < first_commit_.size() ? std::atomic_ref<uint8_t>(first_commit_[i]).load() : 0];
       const bool claimed = claim_bit(committed_, i);
+      if (claimed) note_first_commit(i, kByStorage);
       if (!claimed && (slot_kind(i) == 1 || commits_in_flight_.load() == 1)) continue;
       if (!VirtualAlloc(host_view_of(i), kPage, MEM_COMMIT, PAGE_READWRITE)) {
         const DWORD error = GetLastError();
@@ -1076,27 +1213,237 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
       if (claimed) ++committed_count_;
     }
     --commits_in_flight_;
-    if (pages_written_) {
-      codes.resize(index.size());
-      for (size_t k = 0; k < index.size(); ++k) codes[k] = pool_page_code(index[k]);
-    }
   }
-  // The copies outside the lock (they are large), page by page through our views.
+  // The RAM pages' copies outside the lock (they are large), page by page through our views.
   uint64_t done = 0, within = offset % kPage;
-  for (const uint64_t i : index) {
+  for (size_t k = 0; k < index.size(); ++k) {
     const uint64_t n = std::min(kPage - within, size - done);
-    std::memcpy(host_view_of(i) + within, data + done, n);
+    if (!card[k]) std::memcpy(host_view_of(index[k]) + within, data + done, n);
     done += n;
     within = 0;
   }
   if (pages_written_) pages_written_(codes.data(), codes.size());
-  if (!census_guard_.empty()) census_guard(index);
+  if (!census_guard_.empty() && !ram.empty()) census_guard(ram, false);
   return true;
 }
 
-namespace {
-std::atomic<bool (*)(uint64_t)> g_title_code_test{nullptr};
-}  // namespace
+// Under the lock. The title's CPU-only views of `slot`: views of the mirror's slots (kind 2) are
+// the GPU's too, and their entries are there already (the listener's gpu_view).
+void TitleMemory::cpu_views_of_slot(uint64_t slot, std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+  out.clear();
+  if (slot_kind(slot) != 0) return;
+  for (const auto& [at, v] : views_) {
+    if (slot < v.first || slot >= v.first + v.size / kPage) continue;
+    const uint64_t page_at = at + (slot - v.first) * kPage;
+    out.emplace_back(page_at, page_at + kPage);
+  }
+}
+
+bool TitleMemory::write_card_page(const CardHomes* homes, uint64_t slot, uint64_t within, const uint8_t* data, uint64_t n, bool may_home) {
+  if (slot_kind(slot) == 1) return false;
+  std::lock_guard home(home_lock(slot));
+  const bool homed = test_bit(homed_, slot);
+  if (!homed && (!may_home || test_bit(committed_, slot))) return false;
+  const int64_t code = pool_page_code(slot);
+  std::vector<std::pair<uint64_t, uint64_t>> views;
+  if (!homes->write(code, within, data, n)) {
+    // A card page the GPU side no longer has (its device lost): the page goes to RAM.
+    if (homed) {
+      clear_bit(homed_, slot);
+      --homed_count_;
+      cpu_views_of_slot(slot, views);
+      homes->moved(code, false, views);
+    }
+    return false;
+  }
+  if (!homed) {
+    set_bit(homed_, slot);
+    ++homed_count_;
+    cpu_views_of_slot(slot, views);
+    homes->moved(code, true, views);
+  }
+  ++homed_written_;
+  homed_bytes_written_ += n;
+  return true;
+}
+
+void TitleMemory::write_to_card(uint64_t address, const uint8_t* data, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& left) {
+  left.clear();
+  if (!size) return;
+  const CardHomes* homes = homes_.load(std::memory_order_acquire);
+  if (!homes || address < views_low_.load(std::memory_order_relaxed) || address + size > views_high_.load(std::memory_order_relaxed)) {
+    left.emplace_back(0, size);
+    return;
+  }
+  const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
+  std::vector<uint64_t> slots(last - first + 1);
+  {
+    std::shared_lock lock(mutex_);
+    for (uint64_t k = 0; k < slots.size(); ++k) {
+      uint64_t at = 0;
+      const View* v = view_at((first + k) * kPage, &at);
+      if (!v) {
+        left.emplace_back(0, size);
+        return;
+      }
+      slots[k] = v->first + ((first + k) * kPage - at) / kPage;
+    }
+  }
+  uint64_t done = 0, within = address % kPage;
+  for (uint64_t k = 0; k < slots.size(); ++k) {
+    const uint64_t n = std::min(kPage - within, size - done);
+    bool card = false;
+    {
+      // A page never touched stays for RAM: the game's code reads most pages written to addresses
+      // (run 215 homed them all: it brought 16,331 of 27,000 back, 2 ms each).
+      std::shared_lock lock(mutex_);
+      card = write_card_page(homes, slots[k], within, data + done, n, false);
+    }
+    if (!card) {
+      if (!left.empty() && left.back().second == done) {
+        left.back().second += n;
+      } else {
+        left.emplace_back(done, done + n);
+      }
+    }
+    done += n;
+    within = 0;
+  }
+}
+
+bool TitleMemory::no_ram_page(uint64_t address) const {
+  if (address < views_low_.load(std::memory_order_relaxed) || address >= views_high_.load(std::memory_order_relaxed)) return false;
+  uint64_t s = 0;
+  if (view_slots_ && address / kPage < kTableEntries) {
+    s = view_slot_at(address);
+    if (!s) return false;
+    --s;
+  } else {
+    std::shared_lock lock(mutex_);
+    uint64_t at = 0;
+    const View* v = view_at(address, &at);
+    if (!v) return false;
+    s = v->first + (address - at) / kPage;
+  }
+  if (s < homed_.size() * 64 && test_bit(homed_, s)) return true;
+  return slot_kind(s) != 1 && !test_bit(committed_, s);
+}
+
+bool TitleMemory::card_homed(uint64_t address) const {
+  if (homed_count_.load(std::memory_order_relaxed) == 0) return false;
+  if (address < views_low_.load(std::memory_order_relaxed) || address >= views_high_.load(std::memory_order_relaxed)) return false;
+  if (view_slots_ && address / kPage < kTableEntries) {
+    const uint64_t s = view_slot_at(address);
+    return s && test_bit(homed_, s - 1);
+  }
+  std::shared_lock lock(mutex_);
+  uint64_t at = 0;
+  const View* v = view_at(address, &at);
+  return v && test_bit(homed_, v->first + (address - at) / kPage);
+}
+
+bool TitleMemory::card_homed_any(uint64_t address, uint64_t size) const {
+  if (!size || homed_count_.load(std::memory_order_relaxed) == 0) return false;
+  for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
+    if (card_homed(page * kPage)) return true;
+  }
+  return false;
+}
+
+// Under the shared lock: the access faulted on a card-homed page (its RAM page uncommitted).
+// The card page is read first, while every view still faults (other threads' accesses wait
+// here), then the RAM page is committed and filled and the page leaves its card home. Another
+// thread's access between the commit and the fill (a copy in RAM, microseconds) reads the page
+// before it is filled: only a race of the title's own (or ours) on a page storage just wrote.
+bool TitleMemory::fill_from_card(uint64_t at, const View& view, uint64_t page, uint64_t rip, const CONTEXT* context) {
+  const uint64_t slot = view.first + page;
+  const CardHomes* homes = homes_.load(std::memory_order_acquire);
+  if (!homes) return false;
+  thread_local std::unique_ptr<uint8_t[]> bytes;
+  if (!bytes) bytes.reset(new uint8_t[kPage]);
+  const int64_t code = pool_page_code(slot);
+  homes->read(code, bytes.get());
+  if (!commit_page(at, view, page)) return false;
+  std::memcpy(host_view_of(slot), bytes.get(), kPage);
+  clear_bit(homed_, slot);
+  --homed_count_;
+  std::vector<std::pair<uint64_t, uint64_t>> views;
+  cpu_views_of_slot(slot, views);
+  homes->moved(code, false, views);
+  const auto test = g_title_code_test.load(std::memory_order_acquire);
+  const bool game = test && test(rip);
+  ++fills_[game ? 1 : 0];
+  note_first_commit(slot, kByFill);
+  if (!game) fill_sites_.add(context);
+  return true;
+}
+
+// A site is its two addresses; the slot is claimed by its first (a slot whose parent is not yet
+// written is skipped by others until it is).
+void TitleMemory::Sites::add(uint64_t rip, uint64_t parent) {
+  if (!rip) return;
+  for (Site& s : site) {
+    uint64_t seen = s.rip.load(std::memory_order_acquire);
+    if (!seen) {
+      if (s.rip.compare_exchange_strong(seen, ~uint64_t{0})) {
+        s.parent.store(parent, std::memory_order_relaxed);
+        s.rip.store(rip, std::memory_order_release);
+        ++s.count;
+        return;
+      }
+    }
+    if (seen == rip && s.parent.load(std::memory_order_relaxed) == parent) {
+      ++s.count;
+      return;
+    }
+  }
+}
+
+void TitleMemory::Sites::add(const CONTEXT* context) {
+  uint64_t parent = 0;
+  const uint64_t rip = caller_of(context, &parent);
+  add(rip, parent);
+}
+
+std::string TitleMemory::Sites::line() const {
+  const auto where = [](uint64_t rip) {
+    HMODULE module = nullptr;
+    wchar_t name[MAX_PATH] = {};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(rip), &module) &&
+        GetModuleFileNameW(module, name, MAX_PATH)) {
+      const wchar_t* base = wcsrchr(name, L'\\');
+      return narrow(base ? base + 1 : name) + "+0x" + hex(rip - reinterpret_cast<uint64_t>(module));
+    }
+    return "0x" + hex(rip);
+  };
+  std::string out;
+  for (const Site& s : site) {
+    const uint64_t rip = s.rip.load();
+    if (!rip) break;
+    if (rip == ~uint64_t{0}) continue;
+    const uint64_t parent = s.parent.load();
+    out += (out.empty() ? "" : ", ") + where(rip) + (parent ? " from " + where(parent) : "") + " x" + std::to_string(s.count.load());
+  }
+  return out;
+}
+
+std::string TitleMemory::card_homes_line() const {
+  const uint64_t written = homed_written_.load();
+  if (!written && !homes_.load()) return {};
+  const std::string fills = fill_sites_.line(), firsts = first_commit_sites_.line();
+  const auto n = [](const std::atomic<uint64_t>& v) { return std::to_string(v.load()); };
+  return "card pages: " + n(homed_count_) + " title pages on the card now (" + format_bytes(homed_count_.load() * kPage) + "), " +
+         std::to_string(written) + " storage writes there (" + format_bytes(homed_bytes_written_.load()) +
+         "); brought back to RAM by a fault: the game's code " + n(fills_[1]) + ", ours " + n(fills_[0]) +
+         (fills.empty() ? "" : " (" + fills + ")") + "; pages first committed by: the game's code " + n(first_commits_[kByGame]) +
+         ", our code " + n(first_commits_[kByUs]) + (firsts.empty() ? "" : " (" + firsts + ")") + ", storage writes to RAM " +
+         n(first_commits_[kByStorage]) + ", kernel calls " + n(first_commits_[kByKernel]) + ", fills " + n(first_commits_[kByFill]) +
+         "; storage writes that found a lazy page in RAM, first committed by: nobody (no card page for it) " + n(ram_writes_by_[kByNobody]) +
+         ", the game " + n(ram_writes_by_[kByGame]) + ", us " + n(ram_writes_by_[kByUs]) + ", storage " + n(ram_writes_by_[kByStorage]) +
+         ", kernel calls " + n(ram_writes_by_[kByKernel]) + ", fills " + n(ram_writes_by_[kByFill]);
+}
+
 
 void set_title_code_test(bool (*test)(uint64_t address)) { g_title_code_test.store(test, std::memory_order_release); }
 
@@ -1112,13 +1459,17 @@ void TitleMemory::census_protect(uint64_t slot, bool guard, uint64_t* views) {
   }
 }
 
-void TitleMemory::census_guard(const std::vector<uint64_t>& slots) {
+void TitleMemory::census_guard(const std::vector<uint64_t>& slots, bool by_address) {
   std::shared_lock lock(mutex_);
   for (const uint64_t s : slots) {
     if (s % 16 || s / 64 >= census_guard_.size()) continue;  // one page in 16
-    ++census_written_;
+    if (test_bit(homed_, s)) continue;                       // on the card: its fills are counted
+    ++census_written_[by_address];
+    const uint64_t bit = uint64_t{1} << (s % 64);
+    (by_address ? std::atomic_ref<uint64_t>(census_by_address_[s / 64]).fetch_or(bit)
+                : std::atomic_ref<uint64_t>(census_by_address_[s / 64]).fetch_and(~bit));
     // The bit first: a fault on a guarded view finds it set (census_fault).
-    std::atomic_ref<uint64_t>(census_guard_[s / 64]).fetch_or(uint64_t{1} << (s % 64));
+    std::atomic_ref<uint64_t>(census_guard_[s / 64]).fetch_or(bit);
     uint64_t views = 0;
     {
       std::lock_guard g(census_lock_);
@@ -1126,10 +1477,45 @@ void TitleMemory::census_guard(const std::vector<uint64_t>& slots) {
     }
     census_views_ += views;
     if (!views) {
-      ++census_no_view_;
-      std::atomic_ref<uint64_t>(census_guard_[s / 64]).fetch_and(~(uint64_t{1} << (s % 64)));
+      ++census_no_view_[by_address];
+      std::atomic_ref<uint64_t>(census_guard_[s / 64]).fetch_and(~bit);
+    } else if (by_address) {
+      std::lock_guard g(census_lock_);
+      if (CensusRegion* r = census_region_of_slot(s)) ++r->written;
     }
   }
+}
+
+// Under the shared lock and census_lock_: the census's count for the reservation the slot's first
+// view lies in (null: none).
+TitleMemory::CensusRegion* TitleMemory::census_region_of_slot(uint64_t slot) {
+  for (const auto& [at, v] : views_) {
+    if (slot < v.first || slot >= v.first + v.size / kPage) continue;
+    uint64_t base = 0;
+    const Region* r = region_at(at + (slot - v.first) * kPage, &base);
+    if (!r) return nullptr;
+    const uint64_t origin = r->origin ? r->origin : base;
+    CensusRegion& c = census_regions_[origin];
+    c.size = r->origin_size ? r->origin_size : r->size;
+    c.xmem_flags = r->xmem_flags;
+    c.gpu_access = r->gpu_access;
+    c.caching = r->caching;
+    return &c;
+  }
+  return nullptr;
+}
+
+void TitleMemory::census_written(uint64_t address, uint64_t size) {
+  if (census_guard_.empty() || !size) return;
+  std::vector<uint64_t> slots;
+  {
+    std::shared_lock lock(mutex_);
+    for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
+      uint64_t at = 0;
+      if (const View* v = view_at(page * kPage, &at)) slots.push_back(v->first + (page * kPage - at) / kPage);
+    }
+  }
+  census_guard(slots, true);
 }
 
 // Under the shared lock. A fault on a guarded slot: its views given their protection back, then
@@ -1144,24 +1530,53 @@ bool TitleMemory::census_fault(uint64_t slot, uint64_t kind, uint64_t rip) {
   std::atomic_ref<uint64_t>(census_guard_[slot / 64]).fetch_and(~bit);
   const auto test = g_title_code_test.load(std::memory_order_acquire);
   const bool game = test && test(rip);
-  ++census_touched_[game ? 1 : 0][kind == 1 ? 1 : 0];
+  const bool by_address = (std::atomic_ref<uint64_t>(census_by_address_[slot / 64]).load() & bit) != 0;
+  ++census_touched_[by_address][game ? 1 : 0][kind == 1 ? 1 : 0];
+  if (by_address) {
+    if (game) census_game_sites_.add(rip);
+    if (CensusRegion* r = census_region_of_slot(slot)) ++(game ? r->game : r->ours);
+  }
   return true;
 }
 
 std::string TitleMemory::census_line() const {
   if (census_guard_.empty()) return {};
-  const uint64_t written = census_written_.load(), no_view = census_no_view_.load();
   uint64_t guarded_now = 0;
   for (const uint64_t& w : census_guard_) guarded_now += std::popcount(std::atomic_ref<uint64_t>(const_cast<uint64_t&>(w)).load());
-  char text[512];
-  std::snprintf(text, sizeof text,
-                "page census (1 storage-written page in 16): %llu written, %llu with no CPU view, %llu CPU views guarded; touched after "
-                "the write: by the game %llu reads, %llu writes; by us %llu reads, %llu writes; still untouched %llu",
-                static_cast<unsigned long long>(written), static_cast<unsigned long long>(no_view),
-                static_cast<unsigned long long>(census_views_.load()), static_cast<unsigned long long>(census_touched_[1][0].load()),
-                static_cast<unsigned long long>(census_touched_[1][1].load()), static_cast<unsigned long long>(census_touched_[0][0].load()),
-                static_cast<unsigned long long>(census_touched_[0][1].load()), static_cast<unsigned long long>(guarded_now));
-  return text;
+  const auto part = [&](int a) {
+    char text[384];
+    std::snprintf(text, sizeof text,
+                  "%llu written, %llu with no CPU view; touched after the write: by the game %llu reads, %llu writes; by us %llu reads, "
+                  "%llu writes",
+                  static_cast<unsigned long long>(census_written_[a].load()), static_cast<unsigned long long>(census_no_view_[a].load()),
+                  static_cast<unsigned long long>(census_touched_[a][1][0].load()),
+                  static_cast<unsigned long long>(census_touched_[a][1][1].load()),
+                  static_cast<unsigned long long>(census_touched_[a][0][0].load()),
+                  static_cast<unsigned long long>(census_touched_[a][0][1].load()));
+    return std::string(text);
+  };
+  const std::string sites = census_game_sites_.line();
+  std::string regions;
+  {
+    // The reservations that took the most, with their console attributes.
+    std::lock_guard g(census_lock_);
+    std::vector<std::pair<uint64_t, uint64_t>> order;
+    for (const auto& [origin, r] : census_regions_) order.emplace_back(r.written, origin);
+    std::sort(order.rbegin(), order.rend());
+    for (size_t k = 0; k < order.size() && k < 16; ++k) {
+      const CensusRegion& r = census_regions_.at(order[k].second);
+      char text[256];
+      std::snprintf(text, sizeof text, "%s0x%llx (%s, XMem 0x%llx, GPU 0x%x, caching 0x%x): %llu written, the game %llu, us %llu",
+                    regions.empty() ? "" : "; ", static_cast<unsigned long long>(order[k].second), format_bytes(r.size).c_str(),
+                    static_cast<unsigned long long>(r.xmem_flags), r.gpu_access, r.caching, static_cast<unsigned long long>(r.written),
+                    static_cast<unsigned long long>(r.game), static_cast<unsigned long long>(r.ours));
+      regions += text;
+    }
+  }
+  return "page census (1 storage-written page in 16): to pages by number: " + part(0) + "; to addresses: " + part(1) +
+         (sites.empty() ? "" : " (the game's first accesses at " + sites + ")") + "; " + std::to_string(census_views_.load()) +
+         " CPU views guarded, still untouched " + std::to_string(guarded_now) + ", guards taken off for the title's protection changes " +
+         std::to_string(census_protected_.load()) + (regions.empty() ? "" : "; writes to addresses by reservation: " + regions);
 }
 
 uint8_t* TitleMemory::host_view_of(uint64_t slot) const {
@@ -1171,7 +1586,11 @@ uint8_t* TitleMemory::host_view_of(uint64_t slot) const {
 }
 
 int64_t TitleMemory::commit_room() const {
-  const uint64_t allocated = allocated_count_.load(std::memory_order_relaxed), committed = committed_count_.load(std::memory_order_relaxed);
+  // Card-homed pages are not among those still to commit: their commit is the card page's,
+  // already in the process's (video memory costs commit on this driver).
+  const uint64_t homed = homed_count_.load(std::memory_order_relaxed);
+  const uint64_t all = allocated_count_.load(std::memory_order_relaxed), committed = committed_count_.load(std::memory_order_relaxed);
+  const uint64_t allocated = all > homed ? all - homed : 0;
   // What Windows has left to commit now, less the pages the game holds and has not touched yet
   // (they commit on touch). The limit set at start (free commit then) does not see what other
   // processes commit since: run 210 was 5.2 GiB under it with 2.7 GiB left in the system, and the

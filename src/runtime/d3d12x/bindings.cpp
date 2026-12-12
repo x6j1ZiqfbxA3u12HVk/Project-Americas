@@ -1448,6 +1448,7 @@ std::string host_memory_counts() {
            std::to_string(bindings().budget_drops_named) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
            ", T#s over memory the title holds none of, not made: " + std::to_string(bindings().nothing_held) + " asks (" +
            format_bytes(bindings().nothing_held_bytes) + ")" +
+           ", upload reads on the CPU over pages with no RAM page (zeros) " + format_bytes(g_read_no_ram_bytes.load()) +
            " (by cause: " + bindings().drop_line() + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + " (the safety net: " + std::to_string(bindings().chunks_drained) + " chunks set draining, " + std::to_string(bindings().moved_textures) + " textures in use moved out of them, " + format_bytes(bindings().moved_bytes) + "), " + texture_room_line() + ", buffers waiting for the release thread " +

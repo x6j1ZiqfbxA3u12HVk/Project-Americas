@@ -85,12 +85,21 @@ class TitleMemory {
   // Writes bytes [offset, offset + size) of the pages listed (64 KiB each, in order), mapped
   // anywhere or not (DirectStorage destinations). False if a page is unknown.
   bool write_pages(const uint64_t* pages, uint64_t page_count, uint64_t offset, const uint8_t* data, uint64_t size);
+  // Storage writes to an address (DirectStorage destinations in the title's views of physical
+  // pages): the bytes of pages that live on the card go to their card pages (CardHomes); the rest
+  // is left for the caller to copy through the title's views, whose pages commit on touch (the
+  // game's code reads most of them: run 215). `left`: those ranges, as [offset, end) into `data`
+  // (all of it when no page lives on the card or a page of the range is in no view).
+  void write_to_card(uint64_t address, const uint8_t* data, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& left);
+  // The page census (census_line) of a storage write to an address, after its copy.
+  void census_written(uint64_t address, uint64_t size);
   // Whether `number` names an allocated physical page (diagnosis).
   bool is_allocated_page(uint64_t number) const;
 
   // The fault handler's part: commits the never-touched physical page under `address` for an
   // access of `kind` (0 read, 1 write, 8 execute). True when the access can run again.
-  bool commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip = 0);
+  // `context`: the faulting thread's, for the census of who touches pages first (card_homes_line).
+  bool commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip = 0, const CONTEXT* context = nullptr);
   // AMERICAS_PAGE_CENSUS=1 (diagnosis; memory-plan.md, "One copy per byte", step 2): of the pages
   // storage writes, one in 16 has the title's CPU views made inaccessible after the write; the
   // first access after it is counted (by the game's code or ours, read or write) and the views are
@@ -141,6 +150,34 @@ class TitleMemory {
   using PagesWritten = void (*)(const int64_t* codes, uint64_t count);
   void set_pages_written(PagesWritten listener) { pages_written_ = listener; }
 
+  // Card homes (docs/notes/memory-plan.md, "The three steps", 2a). A lazy-pool page that storage
+  // writes before anything committed its RAM page lives on the card alone, in CPU-writable video
+  // memory: its RAM page stays uncommitted. The GPU side's calls, by pool page code (-2 - N: the
+  // lazy section's page N):
+  struct CardHomes {
+    // Bytes [offset, offset + size) of the page into its card page, which is made if the page has
+    // none (the rest of it zeros). False when it has no card page for it (no GPU upload heaps, no
+    // room, no device): the page is written to RAM.
+    bool (*write)(int64_t code, uint64_t offset, const uint8_t* data, uint64_t size);
+    // The card page's 64 KiB into `to` (zeros when it has none).
+    void (*read)(int64_t code, uint8_t* to);
+    // The page now lives on the card (`homed`) or no longer does (a fault filled its RAM page, or
+    // the title freed it). `views`: the title's CPU-only views of it, as [first, end) ranges (one
+    // page each): their page-table entries follow. Under the title memory's lock.
+    void (*moved)(int64_t code, bool homed, const std::vector<std::pair<uint64_t, uint64_t>>& views);
+  };
+  void set_card_homes(const CardHomes* homes) { homes_.store(homes, std::memory_order_release); }
+  // Whether the page a title view shows at `address` lives on the card. Without the lock.
+  bool card_homed(uint64_t address) const;
+  // Whether its RAM page holds nothing: it lives on the card, or it was never touched (zeros, no
+  // commit). Reading it on the CPU would fault it into RAM. Without the lock.
+  bool no_ram_page(uint64_t address) const;
+  // Whether any page under [address, address + size) does.
+  bool card_homed_any(uint64_t address, uint64_t size) const;
+  // The memory line's part: pages on the card and the faults that brought pages back (empty
+  // when there are none).
+  std::string card_homes_line() const;
+
  private:
   struct Region {
     uint64_t size = 0;
@@ -148,6 +185,7 @@ class TitleMemory {
     uint64_t xmem_flags = 0;
     uint32_t cpu_protect = 0;  // what mapped physical pages get
     uint32_t gpu_access = 0;
+    uint32_t caching = 0;      // the console's PAGE_NOCACHE / PAGE_WRITECOMBINE (none: CPU cached)
     bool physical = false;     // a console physical-page reservation, kept as host placeholders
     // The reservation it was cut from (the title splits its placeholders into pieces).
     uint64_t origin = 0, origin_size = 0;
@@ -252,11 +290,72 @@ class TitleMemory {
   uint64_t view_slot_at(uint64_t address) const;
   void note_view_slots(uint64_t at, uint64_t pages, uint64_t first, bool mapped);
   // The page census (census_line): slots guarded (a bit each), and the counts.
+  // Card homes: the GPU side's calls, the pages living on the card (a bit by slot, atomic bit
+  // operations; set and cleared under the lock, shared or alone), and the faults that brought
+  // pages back to RAM, by whose code, ours by code address.
+  std::atomic<const CardHomes*> homes_{nullptr};
+  std::vector<uint64_t> homed_;
+  std::atomic<uint64_t> homed_count_{0}, homed_written_{0}, homed_bytes_written_{0};
+  std::atomic<uint64_t> fills_[2] = {};  // [the game's code]
+  // A lazy page's way between RAM and the card is decided under its home lock (one of these, by
+  // slot), taken under the lock (shared): a storage write's test (homed, or never committed) with
+  // its card write and claim, and a fault's or kernel call's test (homed) with its fill or first
+  // commit. So a page is never committed in RAM while a write homes it on the card (the title's
+  // later CPU write would land in RAM, the GPU reading the card), and a fill never reads a card
+  // page half written.
+  static constexpr uint64_t kHomeLocks = 256;
+  std::mutex home_locks_[kHomeLocks];
+  std::mutex& home_lock(uint64_t slot) { return home_locks_[(slot * 0x9E3779B97F4A7C15ull) >> 56]; }
+  // Under the lock (shared): bytes [within, within + n) of the page at `slot` to its card page,
+  // if it lives on the card or, never committed and `may_home`, can; false leaves them to RAM.
+  bool write_card_page(const CardHomes* homes, uint64_t slot, uint64_t within, const uint8_t* data, uint64_t n, bool may_home);
+  // Code addresses (ours: the first frame outside the C runtime and ntdll, whose memcpy the access
+  // is usually in, and the frame that called it) and how often each was seen.
+  struct Sites {
+    static constexpr int kSites = 32;
+    struct Site {
+      std::atomic<uint64_t> rip{0}, parent{0}, count{0};
+    } site[kSites];
+    void add(uint64_t rip, uint64_t parent = 0);
+    void add(const CONTEXT* context);
+    std::string line() const;
+  };
+  Sites fill_sites_;
+  // Under the lock (shared) and the page's home lock.
+  bool fill_from_card(uint64_t at, const View& view, uint64_t page, uint64_t rip, const CONTEXT* context = nullptr);
+  // Who committed each slot first (by slot): 0 nobody yet, 1 the game's code (a fault), 2 ours (a
+  // fault), 3 a storage write to RAM, 4 a kernel call (commit_range), 5 a fill from the card. Storage
+  // writes that find a lazy-section page in RAM are counted by it: whose touch kept the page off
+  // the card.
+  enum : uint8_t { kByNobody, kByGame, kByUs, kByStorage, kByKernel, kByFill, kByKinds };
+  std::vector<uint8_t> first_commit_;
+  std::atomic<uint64_t> first_commits_[kByKinds] = {};
+  std::atomic<uint64_t> ram_writes_by_[kByKinds] = {};
+  Sites first_commit_sites_;  // ours
+  void note_first_commit(uint64_t slot, uint8_t by) {
+    if (slot < first_commit_.size()) std::atomic_ref<uint8_t>(first_commit_[slot]).store(by, std::memory_order_relaxed);
+    ++first_commits_[by];
+  }
+  // The title's CPU-only views (not the mirror's) of `slot`, as one-page ranges. Under the lock.
+  void cpu_views_of_slot(uint64_t slot, std::vector<std::pair<uint64_t, uint64_t>>& out) const;
   std::vector<uint64_t> census_guard_;
+  std::vector<uint64_t> census_by_address_;  // guarded after a write to an address (a bit by slot)
   mutable std::mutex census_lock_;  // a guard taken off: its views given back their protection first
-  std::atomic<uint64_t> census_written_{0}, census_no_view_{0}, census_views_{0};
-  std::atomic<uint64_t> census_touched_[2][2] = {};  // [the game's code][write]
-  void census_guard(const std::vector<uint64_t>& slots);
+  // [written to an address] (else to pages by number)
+  std::atomic<uint64_t> census_written_[2] = {}, census_no_view_[2] = {}, census_views_{0};
+  std::atomic<uint64_t> census_touched_[2][2][2] = {};  // [to an address][the game's code][write]
+  Sites census_game_sites_;  // the game's first accesses, by code address
+  // Writes to addresses by the reservation they land in (its origin): pages guarded, and first
+  // touched by the game's code and by ours. Under census_lock_.
+  struct CensusRegion {
+    uint64_t size = 0, xmem_flags = 0;
+    uint32_t gpu_access = 0, caching = 0;
+    uint64_t written = 0, game = 0, ours = 0;
+  };
+  std::map<uint64_t, CensusRegion> census_regions_;
+  CensusRegion* census_region_of_slot(uint64_t slot);
+  std::atomic<uint64_t> census_protected_{0};  // guards taken off for the title's protect()
+  void census_guard(const std::vector<uint64_t>& slots, bool by_address);
   bool census_fault(uint64_t slot, uint64_t kind, uint64_t rip);
   void census_protect(uint64_t slot, bool guard, uint64_t* views);
 };

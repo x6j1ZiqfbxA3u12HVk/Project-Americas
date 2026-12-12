@@ -19,15 +19,23 @@ bool read_guarded(const void* from, void* to, size_t size) {
 }
 
 // Title memory as the GPU sees it (gpu_bytes_at: through the GPU's own page mappings); bytes it
-// cannot read are zero.
+// cannot read are zero. A page with no RAM page (TitleMemory::no_ram_page) reads as zeros without
+// a touch: never touched, it is zeros; on the card, a storage write homed it after the upload
+// chose this path (the texture did not see it then), and that write's notice uploads the texture
+// again, through the page table. Touched, the first would be committed in RAM and the second
+// brought back from the card, 2 ms a page (run 215: 810 and 2,217 pages).
 bool read_gpu(uint64_t address, void* to, uint64_t size) {
   bool ok = true;
   auto* out = static_cast<uint8_t*>(to);
+  const mem::TitleMemory& tm = mem::title_memory();
   while (size) {
     uint64_t run = 0;
     const void* from = gpu_bytes_at(address, &run);
-    const uint64_t n = std::min(size, std::max<uint64_t>(run, 1));
-    if (from) {
+    const uint64_t n = std::min({size, std::max<uint64_t>(run, 1), mem::kPage64K - reinterpret_cast<uint64_t>(from) % mem::kPage64K});
+    if (from && tm.no_ram_page(reinterpret_cast<uint64_t>(from))) {
+      std::memset(out, 0, n);
+      g_read_no_ram_bytes.fetch_add(n, std::memory_order_relaxed);
+    } else if (from) {
       ok = read_guarded(from, out, n) && ok;
     } else {
       std::memset(out, 0, n);

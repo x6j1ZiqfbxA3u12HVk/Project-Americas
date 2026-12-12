@@ -28,14 +28,27 @@ uint64_t checksum_span(uint64_t h, const uint64_t* p, uint64_t words) {
   return h ? h : 1;  // 0 means unreadable
 }
 
+// Pages whose RAM page holds nothing are not read (TitleMemory::no_ram_page): those that live on
+// the card change only by storage writes and GPU writes, both reported, or by a CPU write, which
+// faults them back to RAM first, and a CPU read would fault them back too (2 ms a page); those
+// never touched are zeros, and a read would commit them in RAM (run 214: 2,931 pages), keeping
+// the storage writes that follow off the card. Either becoming a RAM page changes the sum.
 uint64_t checksum_of(uint64_t address, uint64_t size) {
   uint64_t h = 0x9E3779B97F4A7C15ull;
+  const mem::TitleMemory& tm = mem::title_memory();
   for (uint64_t at = address, end = address + size / 8 * 8; at < end;) {
     uint64_t run = 0;
     const void* from = gpu_bytes_at(at, &run);
     const uint64_t n = std::min(end - at, std::max<uint64_t>(run, 8)) / 8 * 8;
-    if (from) h = checksum_span(h, static_cast<const uint64_t*>(from), n / 8);
-    if (!h) return 0;
+    if (from) {
+      for (uint64_t done = 0; done < n;) {
+        const uint64_t src = reinterpret_cast<uint64_t>(from) + done;
+        const uint64_t piece = std::min(n - done, mem::kPage64K - src % mem::kPage64K);
+        if (!tm.no_ram_page(src)) h = checksum_span(h, reinterpret_cast<const uint64_t*>(src), piece / 8);
+        if (!h) return 0;
+        done += piece;
+      }
+    }
     h += n;
     at += n;
   }

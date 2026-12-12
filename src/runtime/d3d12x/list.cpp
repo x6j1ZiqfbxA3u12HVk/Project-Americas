@@ -6085,6 +6085,9 @@ void log_memory(uint64_t frame) {
   if (const std::string census = mem::title_memory().census_line(); !census.empty()) {
     logf("frame %llu: %s", static_cast<unsigned long long>(frame), census.c_str());
   }
+  if (const std::string homes = mem::title_memory().card_homes_line(); !homes.empty()) {
+    logf("frame %llu: %s", static_cast<unsigned long long>(frame), homes.c_str());
+  }
   if (native_heaps_on()) logf("frame %llu: native: %s", static_cast<unsigned long long>(frame), native_counts().c_str());
   if (const std::string rt = rt_counts(); !rt.empty()) logf("frame %llu: ray tracing: %s", static_cast<unsigned long long>(frame), rt.c_str());
 }

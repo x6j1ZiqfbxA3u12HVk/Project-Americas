@@ -33,6 +33,7 @@ enum class MemoryKind {
   Upload,      // an upload buffer: bytes on their way from title memory to video memory
   Readback,    // a readback buffer: GPU results the CPU reads
   LazyTiles,   // a heap of tiles under the lazy pool's reserved buffers (gpu_memory)
+  CardPages,   // a heap of card pages: title pages storage wrote, homed on the card alone (gpu_memory)
   Window,      // title memory opened as a GPU heap: no new memory, but its pages are locked in RAM
   Scratch,     // the lists' own GPU buffers (scratch, arguments, page table)
   Structure,   // the title's ray-tracing structures, built by the host (ray_tracing.cpp)

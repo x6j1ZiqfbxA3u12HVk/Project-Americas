@@ -2,6 +2,7 @@
 // shader compiler) and which GPU the runtime would pick.
 //
 //   am-probe [--json <file>]
+//   am-probe --upload-tiles   (reserved-buffer tiles in CPU-writable video memory: upload_tiles.cpp)
 
 #include <cstdio>
 #include <fstream>
@@ -14,6 +15,10 @@
 #include "host/dxc.h"
 #include "host/gpu.h"
 #include "host/system.h"
+
+namespace am::probe {
+int probe_upload_tiles();
+}
 
 namespace {
 
@@ -33,7 +38,7 @@ std::string vendor_name(uint32_t id) {
 }
 
 int usage() {
-  std::fprintf(stderr, "usage: am-probe [--json <file>]\n");
+  std::fprintf(stderr, "usage: am-probe [--json <file>] | --upload-tiles\n");
   return 2;
 }
 
@@ -43,7 +48,9 @@ int wmain(int argc, wchar_t** argv) {
   std::wstring json_path;
   for (int i = 1; i < argc; ++i) {
     const std::wstring arg = argv[i];
-    if (arg == L"--json" && i + 1 < argc) {
+    if (arg == L"--upload-tiles") {
+      return am::probe::probe_upload_tiles();
+    } else if (arg == L"--json" && i + 1 < argc) {
       json_path = argv[++i];
     } else {
       return usage();

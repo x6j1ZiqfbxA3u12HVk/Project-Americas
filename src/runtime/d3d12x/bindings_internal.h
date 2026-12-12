@@ -40,6 +40,7 @@
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/log.h"
+#include "runtime/memory/title_memory.h"
 #include "runtime/memory/write_watch.h"
 #include "runtime/present/host_gpu.h"
 #include "shader/image_bindings.h"
@@ -73,6 +74,8 @@ inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 // texture_uploads.cpp
 bool read_guarded(const void* from, void* to, size_t size);
 bool read_gpu(uint64_t address, void* to, uint64_t size);
+// What read_gpu read as zeros, its pages holding no RAM page (TitleMemory::no_ram_page): bytes.
+inline std::atomic<uint64_t> g_read_no_ram_bytes{0};
 ID3D12PipelineState* upload_texels_pipeline();
 // The same program reading a raw copy of the bytes (Upload::staged) through its own root
 // signature: 12 root constants (b0), the upkeep's upload buffer (a root SRV, t0), the staging
@@ -637,6 +640,9 @@ struct Bindings {
   // T#s over memory the title holds none of, not made (add_texture: no copy of nothing), and
   // the bytes their copies would have taken.
   uint64_t nothing_held = 0, nothing_held_bytes = 0;
+  // Uploads over pages that live on the card (TitleMemory::CardHomes) read on the CPU all the
+  // same (thick 3D textures, memory the page table does not show whole): each such page is
+  // faulted back to RAM (memory-plan 2a; counted to know whether the GPU path should take them).
   uint64_t budget_drops_named = 0;  // of budget_drops, textures a title heap still named (none other was left)
   // Textures the game may have let go (its GPU pages changed under them: bindings_title_memory_gone),
   // by view, judged at each frame's end until they go or are found still held; how many went.

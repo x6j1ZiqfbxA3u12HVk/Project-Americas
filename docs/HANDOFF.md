@@ -136,7 +136,8 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_SLOT_CHECK=1` | reports table entries naming freed view slots |
 | `AMERICAS_SKIP_DRAWS=<text>,...` | mesh draws of pipelines whose description holds a text are skipped |
 | `AMERICAS_LAZY_COPY_MB=<MiB>` | a ceiling for the lazy-pool copies in video memory (default: none) |
-| `AMERICAS_PAGE_CENSUS=1` | of the pages storage writes, 1 in 16 has the game's CPU views guarded after the write; the first access is counted (the game's code or ours, read or write) (`page census:`) |
+| `AMERICAS_PAGE_CENSUS=1` | of the pages storage writes (to pages by number and to addresses, counted apart), 1 in 16 has the game's CPU views guarded after the write; the first access is counted (the game's code or ours, read or write), the game's by code address (`page census:`) |
+| `AMERICAS_CARD_HOMES=0` | card pages off: pages storage writes stay in RAM, with the lazy copies (the A/B for memory-plan 2a; on by default where the card has GPU upload heaps, i.e. Resizable BAR) (`card pages:`) |
 | `AMERICAS_LIST_WAIT_MS`, `AMERICAS_WAIT_FORCE=0` | list-wait let-go time; the present's forced run of held work off |
 | `AMERICAS_OUTPUT_SIZE=WxH` | the window's swap chain size (default 1280x720; the game still renders 4K) |
 | `AMERICAS_TRACE_WAITS=<ms>` | the title's kernel waits over that long, who released them and what that thread waited for before (`wait:`) |

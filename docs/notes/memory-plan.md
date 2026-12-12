@@ -68,16 +68,13 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
    with DiscardVirtualMemory: RAM goes back, the commit stays, so it does not reach what stops us.
 
    **The design: a streamed page's one home is the card, in one form.**
-   - *2a. Storage writes to the card.* A request with a page destination writes its bytes into the
-     page's card page (the lazy pool's chunks: a reserved buffer per 64 MiB, a 64 KiB tile behind
-     each page that has one) through the upkeep's upload ring and a copy on the host queue, ahead of
-     the status entry that tells the game (every later submission of the game's runs after it on
-     that queue). The RAM page is not written: it stays uncommitted (pages commit on touch). The
-     page is marked card-homed. Our reads go to the card: textures over card-homed pages are
-     detiled on the GPU from the card pages (the page table path the lazy copies use today), no
-     CPU read, no hash, no write watch. Should the game's CPU touch a card-homed page (the census:
-     never), the fault handler commits it, fills it from the card (a copy and a wait) and the page
-     is homed in RAM again; counted.
+   - *2a. Storage writes to the card.* A request with a page destination writes its bytes straight
+     into the page's card page: CPU-writable video memory (a GPU upload heap, Resizable BAR), one
+     memcpy, no RAM page, no copy on a queue. The page is then card-homed. Details below ("How 2a
+     fits"). Our reads go to the card: textures over card-homed pages are detiled on the GPU from
+     the card pages, with no CPU read, hash or write watch. Should any CPU code touch a card-homed
+     page (the census: the game's never does), the fault handler commits the page and copies the
+     card page into it; the page is homed in RAM again, and this is counted.
    - *2b. One form.* A card page that holds only bytes of textures whose PC copies are made whole
      is given back (its tile unmapped: no commit, no video memory). Those textures are then the
      bytes' home: not dropped while the game holds the memory (the game's own budget bounds them,
@@ -91,24 +88,192 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
      pages of meshes).
    - Order: 2a, one run (correct pictures, RAM and commit down, the card up for a while), then 2b,
      one run. Each measured against run 210/212.
-   - *How 2a fits what is there* (gpu_memory.cpp, read 2026-12-12):
-     - the card pages are the lazy pool's chunks (LazyChunk: a reserved buffer per 64 MiB, a tile
-       per page from tile heaps); today a page has a tile only while a page-table entry names it
-       (lazy_refs, tiles_on_demand) and its bytes come from RAM (c.mirror, take_lazy). A card-homed
-       page keeps its tile from the storage write until the game frees the page or storage writes
-       it again: its lifetime is the page's, not the GPU mapping's;
-     - the GPU's page table holds the game's GPU mappings only ("other lazy pages reach the GPU only
-       where the title maps them for it"); textures are named at CPU views of the pages (on the
-       console one address for both), so their uploads read RAM ("copied, detiled on the GPU (not
-       mapped)": 2.0 GiB in 5 s, run 207). A card-homed page's CPU views get page-table entries
-       too (the console's one address space): its textures take the page-table path (gpu_sees)
-       and are detiled from the card;
-     - the storage write: the request's bytes into the upkeep's upload ring, a copy into the
-       chunk's buffer at the page, submitted on the host queue before the request's status entry
-       is written (HostGpu::submit_then; the game's later submissions run after it there);
-     - the safety net: a fault on a card-homed page's CPU view commits it, copies the page back from
-       the card (a readback and a wait) and homes it in RAM; counted in the census line.
+   - *The probe* (am-probe --upload-tiles, 2026-12-12, RX 9060 XT; the GPU-upload-heaps spec does
+     not say whether a reserved resource's tiles may lie in such a heap). A reserved buffer's
+     tiles map onto a GPU upload heap, here in reverse order. The GPU reads the CPU's bytes through
+     the buffer, all 16 Mi words right. The CPU reads the GPU's write in the heap. Unmapped tiles
+     read zeros. The CPU writes 5.3 GB/s into the heap and reads only 0.04 GB/s from it, the same
+     with streaming loads (MOVNTDQA): about 2 ms a page. The heap costs its size in commit, as all
+     video memory does on this driver.
+   - *How 2a fits what is there* (gpu_memory.cpp, title_memory.cpp, dstorage.cpp, read
+     2026-12-12). The 2026-12-12 copy design (an upload ring and a copy on the host queue ahead of
+     the status entry) is replaced: with the card page writable by the CPU there is nothing to
+     copy and nothing to order.
+     - *Where a card page lives.* The lazy pool's chunks stay as they are: a reserved buffer per
+       64 MiB, with a 64 KiB tile behind each page that has one. A card page is a tile from a
+       *home heap*: 1024 tiles in a GPU upload heap, with one placed buffer over it, mapped once
+       for the CPU. Tile heaps of every kind are in one list (video, system, home), so the
+       mirror of the title's GPU addresses (remap_va) and the chunk mappings work unchanged.
+     - *The write* (TitleMemory::write_pages). Each page of the request is homed on the card when
+       it lies in the lazy section, its RAM page was never committed, and the GPU side has a card
+       page for it. If the GPU side has no card page for it (no GPU upload heaps, the card has no
+       room, or no device), the page is written to RAM as before. The GPU side, under its own
+       homes lock:
+       - a page without a card page takes a home tile, and the rest of the page is zeroed;
+       - the bytes are copied in;
+       - the chunk maps the tile at the next page-table flush, before any title work that the
+         status entry lets run.
+       A tile the page had as a lazy copy is given back. The page's dirty mark is cleared.
+     - *One address* (the console's): every CPU view of a card-homed page gets its page-table
+       entry, now (the views at the write, under title memory's shared lock so none changes
+       meanwhile) and later (on_view). gpu_sees() counts a card-homed page as seen: the card is
+       its truth, and CPU writes fault. Textures there take the page-table path and are detiled
+       from the card. Storage writes reach them through pool_page_names, which now hold those
+       views too.
+     - *Never read on the CPU.* The checksums (live, the watcher, an upload's) skip card-homed
+       pages. Their bytes change only by storage writes and GPU writes, both reported, or by a
+       CPU write, which faults first. take_lazy and take_lazy_for_upload skip them. mark_lazy
+       ignores them. update_tiles never unmaps them.
+     - *The fault* (commit_on_fault, under the page's home lock since run 214). The card page is read into a buffer
+       while the RAM page is still uncommitted, so other threads fault and wait. The RAM page is
+       then committed and filled, and the page leaves its card home. Its CPU views lose their
+       entries, and its tile stays as the lazy copy while the page table names it elsewhere.
+       Counted: the game's code or ours, and ours by code address (americas.exe+RVA).
+     - *Freed pages* (free_pages): the card home ends. A home tile the GPU may still read
+       (unmapped at a flush, work in flight) is used again only once the host queue has passed a
+       fence signalled after that flush. The CPU writes a reused tile at once, outside queue
+       order.
+     - *The commit room*: card-homed pages are not among the pages still to commit. Their
+       commit is the video memory's, already in the process's.
+     - *A reattach* (AMERICAS_REATTACH, off and not yet complete): card pages are lost with the
+       device. Completing it means replaying their storage requests from the package files into
+       the new device's card pages. Until then the count lost is logged.
+     - AMERICAS_CARD_HOMES=0 turns it off (the A/B).
+   - *Runs 213 and 214 (2026-12-12, card pages on).* Both are correct so far: no GPU fault, and
+     no access by the game's code to a card page. Both still stop at the commit cap, about frame
+     1950, as runs 211 and 212 did. Only 548 MiB of 6.6 GiB of storage writes went to the card:
+     - Run 214 split the storage writes by path. Writes to physical pages by number were 822 MiB.
+       Writes to addresses in the title's views of physical pages were 2,699 MiB, and they went
+       through the views, so each page committed on its first touch. Writes elsewhere were
+       773 MiB.
+     - The census of first commits named the other pages' first touch:
+       - 36,878 pages (2.3 GiB): those address writes, through dstorage's `guarded_copy`. The map
+         names it `guarded_store`, since the linker folds identical functions.
+       - 7,123: the game's code.
+       - 5,956: kernel calls (commit_range).
+       - 2,931 (183 MiB): our texture checksums reading never-touched pages.
+     - 3,137 pages came back from the card into RAM through a fault, all in our
+       `binding::read_guarded`. That is a 64 KiB read of video memory each, about 2 ms. Which
+       caller was not known: the census kept one frame.
+   - *So (the batch after run 214).*
+     - Writes to addresses take the same way as writes to pages (TitleMemory::write_to_card). The
+       request's pages are found through the title's views, under the lock. Each page that lives
+       on the card, or that was never touched, is written to its card page. The rest is left to
+       the copy through the views, as before.
+     - The way a page goes is decided under the page's home lock: one of 256 locks, by slot, taken
+       under the title memory's shared lock. Two sides decide:
+       - a storage write tests whether the page is homed or never committed, writes the card
+         page, and claims the page;
+       - a fault, or a kernel call, tests whether the page is homed, then fills it from the card
+         or commits it.
 
+       Without the lock, a fault could commit the RAM page between the write's test and its
+       claim. The title's next CPU write would then land in RAM while the GPU reads the card. A
+       fill could also read a card page half written. The fill's one-at-a-time lock and its
+       shared buffer are gone (a buffer per thread).
+     - The checksums skip every page with no RAM page (TitleMemory::no_ram_page): card pages as
+       before, and never-touched pages, which read as zeros.
+     - The census keeps the caller of each site too ("A from B").
+   - *Run 215 (that batch).* It reached frame 2700 without the crash, but it streamed only
+     2.65 GiB in 43,000 requests; run 214 had streamed 6.6 GiB by its crash. Address writes now
+     reached the card: 1,724 of 1,780 MiB. The game's code then brought 16,331 of those pages back,
+     2 ms each, and the loading crawled. So address destinations are mostly the CPU's data, unlike
+     page destinations, which the game never touched in runs 213 to 215.
+     - Our 2,217 fills, and 810 first commits, came from `read_gpu` (texture_uploads.cpp), which
+       the texture uploads' CPU path uses. The upload chose that path before a storage write homed
+       the pages.
+   - *So (the batch after run 215).*
+     - The console says which memory the CPU reads: its caching attribute (GDK, graphics memory
+       overview). "Garlic" memory is mapped write-combined (`PAGE_WRITECOMBINE` with graphics
+       access). It is the GPU's: the CPU writes it, and its reads are uncached, slow on the
+       console too, as a card page's are here. "Onion" and "cached garlic" are CPU-cached: the
+       CPU reads them.
+     - A title reservation keeps its caching attribute now (Region::caching, from the request's
+       dropped bits). An address write goes to the card only where the title's view is garlic,
+       or GPU-only (TitleMemory::memory_kind_at). Page destinations keep the 2a rule: the game
+       never touched them.
+     - The census counts card pages, and fills, by the kind of memory their view is.
+     - `read_gpu` reads a page with no RAM page as zeros, without touching it. Never touched, it
+       holds zeros. On the card, the storage write that homed it notifies the texture, which is
+       uploaded again through the page table.
+   - *Run 216 (that batch).* Loading ran at full speed: 124,000 requests and 7.7 GiB by frame
+     1560, where the commit limit stopped it. Run 214 had stopped at 110,000.
+     - The game's code touched no card page.
+     - The caching rule decided nothing. Every card page, 10,958 from page destinations, lay in
+       CPU-cached views, and so did every address write, which therefore stayed in RAM (4.4 GiB).
+       This title maps its streamed memory cached, textures included. The rule is gone; the
+       caching attribute stays in the mapping log.
+     - Our 1,614 fills were address writes landing on pages already on the card, copied through
+       the views. Such a write now goes to the card page.
+     - Commit at the end (memory owners, frame 1540), 18.0 GiB of process commit:
+       - video memory 11.6 GiB: in our ledger 9.3 GiB, the rest the driver's 2.3 GiB;
+       - the game's allocations 3.0 GiB;
+       - heaps 2.1 GiB.
+       Beside it, the title's sections held 4.4 GiB of touched pages.
+     - The ledger's video memory, 9.4 GiB:
+       - textures 3.9 GiB, the PC copies of 4.7 GiB of title memory;
+       - render targets 2.2 GiB;
+       - lazy tiles 1.1 GiB;
+       - card pages 704 MiB;
+       - ray-tracing structures 579 MiB (the game builds them with its ray tracing off);
+       - the staging ring 512 MiB;
+       - scratch 466 MiB.
+     - A card page costs commit as a RAM page does (the probe), so 2a lowers RAM, not commit. Commit
+       falls only where a copy goes: 2b (a card page given back once its textures are whole), the
+       lazy tiles, and the textures' raw bytes in RAM. The section's pages cannot be decommitted
+       one by one, so bytes that reach RAM stay committed.
+   - *Runs 217 and 218 (the page census over writes to addresses, 1 page in 16).*
+     - Run 218, by frame 1200: 2,429 pages sampled. The game's code touched 1,099 of them first
+       (835 reads, 264 writes), ours 792 (most of them storage writes into the rest of the page),
+       and 450 were still untouched.
+     - All of them lay in one reservation: 3.9 GiB at 0x218a00000 (XMem 0x23, GPU access 0x2000,
+       CPU-cached). The title's streaming heap holds its resources' CPU parts and GPU parts side
+       by side, page by page.
+     - The game's sites (disassembled from the game's image) are a resource loader's work:
+       - 0x144e956f1, a loop over a fix-up table patching pointers;
+       - 0x144da6341, an object's vtable written in place;
+       - 0x1409df92c, a file header's magic tested.
+       The CPU builds the resources' object graphs in the pages storage just wrote.
+     - So neither the console's attributes nor the reservation tell a page the CPU will touch from
+       one it will not, before the write.
+     - Run 217 crashed on a census guard (the game read a page left PAGE_NOACCESS). The title's
+       protect() was told the guard's protection as the old one and put it back after the guard
+       was gone. Now the title's protect() takes census guards off first. It also releases the
+       write watches' read-only ranges first, reported written, the same leak.
+   - *The probe (2026-12-12): section pages cannot give commit back.* On a pagefile-backed
+     SEC_RESERVE section, VirtualFree(MEM_DECOMMIT) on the view fails (error 87).
+     DiscardVirtualMemory and OfferVirtualMemory give back RAM, but not commit. Only closing the
+     section does. A title page that reaches RAM stays committed until then.
+   - *Where step 2 stands.*
+     - For commit it comes down to the page destinations. The game never touched those in runs 213
+       to 218, so they live on the card, and 2b gives back the card pages whose textures are whole.
+     - Writes to addresses stay in RAM. The CPU builds objects in their pages, and a RAM page cannot
+       be given back.
+     - The batch also stops our own code from committing pages that hold nothing: checksums and the
+       uploads' CPU reads of never-touched pages (run 214: 2,931 + 810 pages).
+     - Measured: run 216 streamed 124,000 requests before the commit limit, against run 214's
+       110,000.
+   - *Run 219 (the batch, census off).* It stopped at the commit limit at frame 1593, after
+     109,000 requests. The count at the limit varies from run to run: 110,000 in run 214, 124,000
+     in run 216. There were no GPU faults and no crash.
+     - Of 1,653 MiB written to pages by number, 746 MiB went to the card. 24,427 pages (1.5 GiB)
+       found their RAM page committed already, most of them by an earlier write to an address
+       (14,940) or by the game's code (6,383). The title reuses its pages between CPU data and
+       GPU data, and a committed page cannot be given back. So the card's share shrinks as the
+       game runs, toward none.
+     - The game's code brought back 308 card pages: pages written by number, then by address
+       (the title's CPU data), then touched.
+   - *Conclusion for step 2.*
+     - The title's own pages converge to its pool in RAM: 4.6 GiB in use, 4.3 GiB touched. That is
+       the console's memory, within the Series S's 7.8 GiB.
+     - What passes the limit is ours:
+       - video memory about 12 GiB, which costs commit on this driver as all WDDM video memory does;
+       - the driver's 2.3 GiB;
+       - RAM for the GPU, and heaps, about 3 GiB.
+     - Card pages trade RAM for video memory at equal commit, and the trade fades.
+     - 2b gives back card pages, and so it fades with them: it is not worth its cost.
+     - The texture copies (3.9 GiB) are the one large duplicate left. Removing them means
+       sampling the title's bytes in place, which is the tiled-memory redesign (prototype only).
 
 3. *The driver's 2.6 GiB on the card* (pipelines, descriptor heaps): measured before anything.
 

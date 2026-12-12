@@ -187,6 +187,14 @@ struct Scheduler {
 
 // Totals for report.json, apart from the scheduler: reporting must not start its threads.
 std::atomic<uint64_t> g_requests{0}, g_bytes{0}, g_failures{0};
+// Where the bytes go (memory-plan 2a: which writes can live on the card): to physical pages by
+// number; to addresses in views of physical pages (of them, to card pages), elsewhere; and the
+// requests that read title memory (their source in views of physical pages, on card pages).
+struct Flow {
+  std::atomic<uint64_t> to_pages{0}, to_views{0}, views_to_card{0}, to_other{0};
+  std::atomic<uint64_t> from_memory{0}, from_views{0}, from_card{0};
+};
+Flow g_flow;
 
 Scheduler& scheduler();
 
@@ -297,6 +305,9 @@ HRESULT execute(const Request& r) {
   const uint8_t* src = nullptr;
   HRESULT hr = S_OK;
   if (r.options & kMemorySource) {
+    g_flow.from_memory += r.source_size;
+    if (mem::title_memory().in_physical_view(r.source)) g_flow.from_views += r.source_size;
+    if (mem::title_memory().card_homed_any(reinterpret_cast<uint64_t>(r.source), r.source_size)) g_flow.from_card += r.source_size;
     t_source.resize(r.source_size);
     if (!guarded_copy(t_source.data(), r.source, r.source_size)) return E_INVALIDARG;
   } else {
@@ -359,6 +370,7 @@ HRESULT execute(const Request& r) {
     // reported done.
     static const bool skip = GetEnvironmentVariableA("AMERICAS_SKIP_PAGE_WRITES", nullptr, 0) != 0;
     if (skip) return S_OK;
+    g_flow.to_pages += data.size();
     const uint64_t within = r.page_offset & 0xFFFF;
     const uint64_t pages = (within + data.size() + kPage - 1) / kPage;
     std::vector<uint64_t> numbers(pages);
@@ -398,7 +410,28 @@ HRESULT execute(const Request& r) {
     }
     return S_OK;
   }
-  if (!guarded_copy(r.destination, data.data(), data.size())) return E_INVALIDARG;
+  // Into the title's views of physical pages: the bytes of pages that live on the card, or never
+  // touched can, go to their card pages (memory-plan 2a); the rest through the views, whose pages
+  // commit on touch.
+  thread_local std::vector<std::pair<uint64_t, uint64_t>> left;
+  const auto destination = reinterpret_cast<uint64_t>(r.destination);
+  const bool in_views = mem::title_memory().in_physical_view(r.destination);
+  if (in_views) {
+    g_flow.to_views += data.size();
+    mem::title_memory().write_to_card(destination, data.data(), data.size(), left);
+  } else {
+    g_flow.to_other += data.size();
+    left.assign(1, {0, data.size()});
+  }
+  uint64_t to_ram = 0;
+  for (const auto& [from, end] : left) {
+    if (!guarded_copy(reinterpret_cast<void*>(destination + from), data.data() + from, end - from)) return E_INVALIDARG;
+    to_ram += end - from;
+  }
+  if (in_views) {
+    g_flow.views_to_card += data.size() - to_ram;
+    mem::title_memory().census_written(destination, data.size());  // AMERICAS_PAGE_CENSUS=1
+  }
   // AMERICAS_WATCH_ADDR=<hex> (diagnosis): requests whose destination covers that address are
   // logged with their source and the 8 bytes they put there.
   static const uint64_t watch = [] {
@@ -464,9 +497,15 @@ void worker() {
     }
     // Progress, for telling a slow load from a stalled one.
     if (const uint64_t n = g_requests.fetch_add(1, std::memory_order_relaxed) + 1; n % 1000 == 0) {
-      logf("dstorage: %llu requests so far, %llu MiB, %llu failed (last %s)", static_cast<unsigned long long>(n),
-           static_cast<unsigned long long>(g_bytes.load() >> 20), static_cast<unsigned long long>(g_failures.load()),
-           (request.options & kMemorySource) ? "from memory" : static_cast<const File*>(request.source)->name.c_str());
+      logf("dstorage: %llu requests so far, %llu MiB, %llu failed (last %s); written to physical pages by number %llu MiB, to "
+           "addresses in their views %llu MiB (to card pages %llu), elsewhere %llu MiB; read from memory %llu MiB (in physical pages' views %llu, on "
+           "card pages %llu)",
+           static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_bytes.load() >> 20),
+           static_cast<unsigned long long>(g_failures.load()),
+           (request.options & kMemorySource) ? "from memory" : static_cast<const File*>(request.source)->name.c_str(),
+           static_cast<unsigned long long>(g_flow.to_pages.load() >> 20), static_cast<unsigned long long>(g_flow.to_views.load() >> 20),
+           static_cast<unsigned long long>(g_flow.views_to_card.load() >> 20), static_cast<unsigned long long>(g_flow.to_other.load() >> 20), static_cast<unsigned long long>(g_flow.from_memory.load() >> 20),
+           static_cast<unsigned long long>(g_flow.from_views.load() >> 20), static_cast<unsigned long long>(g_flow.from_card.load() >> 20));
     }
     g_bytes.fetch_add(request.destination_size, std::memory_order_relaxed);
     if (FAILED(hr) && g_failures.fetch_add(1, std::memory_order_relaxed) < 16) {
