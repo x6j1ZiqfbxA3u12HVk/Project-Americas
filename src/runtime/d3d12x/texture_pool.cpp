@@ -41,6 +41,7 @@ struct Chunk {
   uint32_t free_tiles = 0;
   std::map<uint32_t, uint32_t> free;  // first tile -> count, runs merged
   bool attached = true;               // in the pool's list (false: a lost device's, going with its textures)
+  bool draining = false;              // to be given back whole (pool_drain): takes tiles last
 };
 
 struct Pool {
@@ -166,11 +167,13 @@ uint32_t take_from(Chunk& c, uint32_t tiles, bool contiguous, std::vector<Taken>
 }
 
 // Under the pool's lock: `tiles` tiles, or none when the pool has not that many (in one run of one
-// chunk when `contiguous`). Fullest chunks first: the emptier ones drain and are let go.
-bool take(Pool& p, uint32_t tiles, bool contiguous, std::vector<Taken>& taken) {
+// chunk when `contiguous`). Fullest chunks first: the emptier ones drain and are let go. Chunks
+// draining (pool_drain) only when `draining`: pool_take asks them last, before growing.
+bool take(Pool& p, uint32_t tiles, bool contiguous, std::vector<Taken>& taken, bool draining) {
   if (contiguous) {
     std::shared_ptr<Chunk> best;
     for (const auto& c : p.chunks) {
+      if (c->draining && !draining) continue;
       if (c->free_tiles < tiles || (best && c->free_tiles >= best->free_tiles)) continue;
       bool fits = false;
       for (const auto& [first, count] : c->free) fits = fits || count >= tiles;
@@ -180,9 +183,13 @@ bool take(Pool& p, uint32_t tiles, bool contiguous, std::vector<Taken>& taken) {
   } else {
     if (p.free_bytes < uint64_t{tiles} * kTile) return false;
     std::vector<std::shared_ptr<Chunk>> order;
+    uint64_t room = 0;
     for (const auto& c : p.chunks) {
-      if (c->free_tiles) order.push_back(c);
+      if (!c->free_tiles || (c->draining && !draining)) continue;
+      order.push_back(c);
+      room += c->free_tiles;
     }
+    if (room < tiles) return false;
     std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x->free_tiles < y->free_tiles; });
     uint32_t got = 0;
     for (const auto& c : order) {
@@ -214,7 +221,7 @@ ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous
         p.free_bytes = 0;
         p.device = device;
       }
-      if (take(p, tiles, contiguous, taken)) {
+      if (take(p, tiles, contiguous, taken, false) || take(p, tiles, contiguous, taken, true)) {
         for (const Taken& t : taken) runs.push_back({t.chunk->heap.Get(), t.first, t.count});
         ComPtr<IUnknown> holder;
         holder.Attach(new Holder(std::move(taken)));  // (its one reference, taken over)
@@ -268,13 +275,34 @@ uint64_t pool_free_bytes() {
   return p.free_bytes;
 }
 
+std::vector<PoolChunk> pool_chunks() {
+  Pool& p = pool();
+  std::lock_guard g(p.lock);
+  std::vector<PoolChunk> out;
+  out.reserve(p.chunks.size());
+  for (const auto& c : p.chunks) out.push_back({c->heap.Get(), uint64_t{c->tiles} * kTile, uint64_t{c->free_tiles} * kTile, c->draining});
+  return out;
+}
+
+void pool_drain(const std::vector<const void*>& heaps) {
+  Pool& p = pool();
+  std::lock_guard g(p.lock);
+  for (const auto& c : p.chunks) {
+    if (std::find(heaps.begin(), heaps.end(), static_cast<const void*>(c->heap.Get())) != heaps.end()) c->draining = true;
+  }
+}
+
 std::string pool_line() {
   Pool& p = pool();
   std::lock_guard g(p.lock);
   uint64_t bytes = 0;
-  for (const auto& c : p.chunks) bytes += uint64_t{c->tiles} * kTile;
+  size_t draining = 0;
+  for (const auto& c : p.chunks) {
+    bytes += uint64_t{c->tiles} * kTile;
+    draining += c->draining;
+  }
   return "texture tile pool " + std::to_string(p.chunks.size()) + " chunks (" + format_bytes(bytes) + ", " + format_bytes(p.free_bytes) +
-         " free; " + std::to_string(p.chunks_made) + " made so far, " + std::to_string(p.chunks_let_go) + " let go; " +
+         " free; " + std::to_string(draining) + " draining; " + std::to_string(p.chunks_made) + " made so far, " + std::to_string(p.chunks_let_go) + " let go; " +
          std::to_string(p.no_room) + " takes found no room to grow)";
 }
 

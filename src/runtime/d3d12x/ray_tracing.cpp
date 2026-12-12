@@ -40,6 +40,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <unordered_set>
 
 #include "core/text.h"
 #include "host/dxc_compile.h"
@@ -301,6 +302,15 @@ Slabs& slabs() {
   return s;
 }
 
+struct Lease;
+struct Range;
+// A top level's build's pins: the places of the bottom levels it could name, and when it was built.
+struct Pins {
+  std::vector<std::shared_ptr<Lease>> leases;
+  std::vector<std::shared_ptr<Range>> ranges;
+  uint64_t built_ms = GetTickCount64();
+};
+
 struct Lease {
   ComPtr<ID3D12Resource> own;  // a buffer of its own
   int slab = -1;
@@ -317,7 +327,7 @@ struct Lease {
   // thousands of frames while bottom levels below it move or end, and a top level naming a place
   // given to something else hangs the GPU in its walk (run 128: 4 top builds, 611 bottom; 8e3480d5
   // never finished). Under State::lock.
-  std::shared_ptr<void> pins;
+  std::shared_ptr<Pins> pins;
   ~Lease();
 };
 
@@ -1567,22 +1577,22 @@ void record(void* list, std::vector<Job>& jobs) {
   // builds among them, and the empty bottom level after them.
   std::shared_ptr<Pooled> table;
   uint32_t entries = 0;
-  std::shared_ptr<void> pins;
+  std::shared_ptr<Pins> pins;
   if (any_top) {
     const auto positions = [](const std::shared_ptr<Range>& r) -> uint64_t { return r ? r->offset : kNoPositions; };
     std::map<uint64_t, std::array<uint64_t, 2>> bottoms;  // title address -> host address, positions
-    auto held = std::make_shared<std::vector<std::shared_ptr<void>>>();  // their places: the top levels' pins
+    auto held = std::make_shared<Pins>();  // their places: the top levels' pins
     for (const auto& [at, st] : s.structures) {
       if (st.top || !st.lease) continue;
       bottoms[at] = {st.lease->va, positions(st.positions)};
-      held->push_back(st.lease);
-      if (st.positions) held->push_back(st.positions);
+      held->leases.push_back(st.lease);
+      if (st.positions) held->ranges.push_back(st.positions);
     }
     for (const Job& j : jobs) {
       if (j.refused || j.top) continue;
       bottoms[j.dest] = {j.lease->va, positions(j.positions)};
-      held->push_back(j.lease);
-      if (j.positions) held->push_back(j.positions);
+      held->leases.push_back(j.lease);
+      if (j.positions) held->ranges.push_back(j.positions);
     }
     pins = std::move(held);
     std::vector<std::array<uint64_t, 3>> rows;  // 24 bytes: the instances pass's table
@@ -2035,12 +2045,34 @@ std::string rt_counts() {
   };
   uint64_t tops = 0, bottoms = 0, bytes = 0;
   uint32_t missing = 0, unnamed = 0;
+  // Places no structure is at that pins still hold: those of the top levels alive, those of the top
+  // levels' places waiting for their views (retire_at), and the oldest top level alive's age.
+  uint64_t pinned = 0, pinned_bytes = 0, retired = 0, retired_bytes = 0, oldest_ms = 0;
   {
     State& s = state();
     std::lock_guard g(s.lock);
+    std::unordered_set<const Lease*> alive, seen;
     for (const auto& [at, st] : s.structures) {
       (st.top ? tops : bottoms) += 1;
-      if (st.lease) bytes += st.lease->size;
+      if (st.lease) bytes += st.lease->size, alive.insert(st.lease.get());
+    }
+    const uint64_t now = GetTickCount64();
+    const auto count = [&](const std::shared_ptr<Pins>& p, uint64_t& n, uint64_t& b) {
+      if (!p) return;
+      for (const std::shared_ptr<Lease>& l : p->leases) {
+        if (!alive.count(l.get()) && seen.insert(l.get()).second) ++n, b += l->size;
+      }
+    };
+    for (const auto& [at, st] : s.structures) {
+      if (!st.top || !st.lease || !st.lease->pins) continue;
+      oldest_ms = std::max(oldest_ms, now - st.lease->pins->built_ms);
+      count(st.lease->pins, pinned, pinned_bytes);
+    }
+    for (const auto& [at, leases] : s.retire_at) {
+      for (const std::shared_ptr<Lease>& l : leases) {
+        if (seen.insert(l.get()).second) ++retired, retired_bytes += l->size;
+        count(l->pins, retired, retired_bytes);
+      }
     }
     if (s.stats_mapped) missing = s.stats_mapped[0], unnamed = s.stats_mapped[1];
   }
@@ -2067,7 +2099,8 @@ std::string rt_counts() {
          "; refused: " + (refused.empty() ? std::string("none") : refused) + "; alive: " + std::to_string(bottoms) + " bottom, " +
          std::to_string(tops) + " top in " + format_bytes(bytes) + " (slabs " + std::to_string(slab_count) + " of " + format_bytes(kSlabBytes) +
          ", " + format_bytes(slab_used) + " used; " + std::to_string(own_count) + " in buffers of their own, " + format_bytes(own) +
-         "); ended: placed over " + n(g_counts.ended_over) + ", unmapped " + n(g_counts.ended_unmapped) + "; instances " + n(g_counts.instances) +
+         "; places of no structure held by the top levels' pins " + std::to_string(pinned) + " (" + format_bytes(pinned_bytes) + "), by top levels' places waiting for their views " +
+         std::to_string(retired) + " (" + format_bytes(retired_bytes) + "), the oldest top level built " + std::to_string(oldest_ms / 1000) + " s ago); ended: placed over " + n(g_counts.ended_over) + ", unmapped " + n(g_counts.ended_unmapped) + "; instances " + n(g_counts.instances) +
          ", naming no host structure " + std::to_string(missing) + ", naming none " + std::to_string(unnamed) + "; post-build sizes not shown " +
          n(g_counts.posts_unreached) + "; views: of host structures " + n(g_counts.views_host) + ", empty " + n(g_counts.views_empty) +
          ", made again " + n(g_counts.remade) + "; hit-triangle positions " + format_bytes(positions_used) + " in " + std::to_string(positions_ranges) +

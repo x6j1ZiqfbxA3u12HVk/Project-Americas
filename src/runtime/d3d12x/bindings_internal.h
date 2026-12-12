@@ -144,6 +144,9 @@ struct alignas(64) Texture {
     dirty = true;
   }
   uint64_t host_bytes = 0;  // our copy's video memory
+  // The pool's chunks (their heaps) its tiles lie in: the safety net gives chunks back whole
+  // (look_at_room). Empty for a committed copy.
+  std::vector<const void*> heaps;
   uint64_t full_bytes = 0;  // (levels on demand) what a whole copy would take
   // Its view as made before the first level's clamp (levels on demand: the view made again when
   // larger levels arrive, grow_levels).
@@ -212,7 +215,8 @@ bool levels_on_demand();
 // of their own for levels [from, first_now), mapped on the host queue now (before any upload
 // recorded later), held by the texture; `bytes`: that memory. False when the device refuses (then
 // nothing is mapped).
-bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t from, uint32_t first_now, uint64_t address, uint64_t& bytes);
+bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t from, uint32_t first_now, uint64_t address, uint64_t& bytes,
+                     std::vector<const void*>* heaps = nullptr);  // gets the pool chunks used
 // The texture tile pool (texture_pool.cpp): title textures' video memory in shared heaps of 64 KiB
 // tiles. `tiles` tiles in one run of one heap (`contiguous`: a placed texture) or in runs of any
 // of its heaps (a reserved texture's mapping, one UpdateTileMappings per heap); the holder
@@ -227,6 +231,17 @@ struct PoolRun {
 Microsoft::WRL::ComPtr<IUnknown> pool_take(ID3D12Device* device, uint32_t tiles, bool contiguous, PoolGrow grow, std::vector<PoolRun>& runs);
 // Tiles free in the pool's heaps: video memory DXGI counts as used that new textures take first.
 uint64_t pool_free_bytes();
+// The pool's chunks (by heap): their bytes, the free ones, and whether they drain.
+struct PoolChunk {
+  const void* heap;
+  uint64_t bytes, free;
+  bool draining;
+};
+std::vector<PoolChunk> pool_chunks();
+// Chunks to give back whole (the safety net, look_at_room): they take tiles only when no other chunk
+// has them, and go once all their tiles are back, as any chunk all free again
+// (ref\lobomfz--victory-xmem pool.rs, its draining blocks).
+void pool_drain(const std::vector<const void*>& heaps);
 std::string pool_line();  // for the memory line
 // The safety net for our texture copies (texture_make.cpp; docs/notes/memory-plan.md, "The plan
 // (2026-12-11)"). Our copies follow the game (a copy goes when the game unmaps its memory:
@@ -611,6 +626,7 @@ struct Bindings {
   // by view, judged at each frame's end until they go or are found still held; how many went.
   std::unordered_set<uint32_t> gone_views;
   uint64_t gone_drops = 0, gone_bytes = 0;
+  uint64_t chunks_drained = 0;  // pool chunks the safety net set draining (look_at_room)
   const void* recording = nullptr;  // the list being flushed into
   const void* readback_list = nullptr;
 

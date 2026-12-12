@@ -637,20 +637,21 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       uint32_t view;
       uint64_t bytes;
       bool ok;
+      std::vector<const void*> heaps;  // the pool chunks the new levels' tiles lie in
     };
     std::vector<Grow> grows;
     for (const uint32_t k : dirty) {
       const Texture& tex = textures[k];
       if (!tex.first_level) continue;
       const uint32_t held = first_held_level(tex.address, tex.layout, next_texture_after(tex.address));
-      if (held < tex.first_level) grows.push_back({k, held, tex.resource.Get(), tex.address, tex.first_level, tex.view_desc, 0, 0, false});
+      if (held < tex.first_level) grows.push_back({k, held, tex.resource.Get(), tex.address, tex.first_level, tex.view_desc, 0, 0, false, {}});
     }
     ID3D12Device* const d = device.Get();
     run_on_upload_workers(grows.size(), [&grows, d](size_t n) {
       Grow& g = grows[n];
       D3D12_CPU_DESCRIPTOR_HANDLE slot{};
       if (!(g.view = allocate_view_slot(&slot))) return;
-      if (!map_more_levels(d, g.resource, g.from, g.first_now, g.address, g.bytes)) {
+      if (!map_more_levels(d, g.resource, g.from, g.first_now, g.address, g.bytes, &g.heaps)) {
         release_unused_view_slot(g.view);
         g.view = 0;
         return;
@@ -681,6 +682,9 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       images.push_back(ib);
       tex.first_level = g.from;
       tex.host_bytes += g.bytes;
+      for (const void* h : g.heaps) {
+        if (std::find(tex.heaps.begin(), tex.heaps.end(), h) == tex.heaps.end()) tex.heaps.push_back(h);
+      }
       tex.mark_whole();  // its new levels' memory holds nothing yet
       tex.uploaded = false;  // (their tiles: what the pool's last texture left; the new view shows them)
       table_dirty = true;
