@@ -293,6 +293,7 @@ int wmain(int argc, wchar_t** argv) {
     tools::lift_install(install, out);
     return tools::lift(narrow(positional[0]), out, raw.empty() ? out.parent_path() / L"lift" : raw);
   }
+  if (command == L"pso" && positional.size() == 1) return tools::pso(positional[0]);
   if (command == L"install-rs" && !positional.empty()) {
     return tools::install_root_signatures(std::vector<fs::path>(positional.begin(), positional.end()), out);
   }

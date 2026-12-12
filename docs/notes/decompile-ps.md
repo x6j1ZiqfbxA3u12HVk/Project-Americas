@@ -150,6 +150,23 @@ lift.cpp, shared with compute):
   a `Value` keeps a phi of the values (undef where a path had none), read as data only by a path
   that wrote one ("sN read as data kind 3": 364 -> 0).
 
+## The 5c6210ac GPU hang: a break that dirtied the outer mask (2026-12-09)
+
+The lift of PS `5c6210acd4224aa0139c9c10baaafa1c_0` (marker `7fa880d5…`) hung the GPU. Two loops
+(blocks 1891/1914 and 6238/6261 of the PC form) passed their header's counter back unchanged from
+one path, and from that same path the continue flag was constant true. The cause was in
+`after_step`. The break inside the loop, `s_andn2_b64 s14, s14, exec` (drop the lanes that leave),
+marked s14 as dirty in every open region. So the later `s_and_b64 exec, s16, s14` could not
+close the outer `if (c1)` region, and the counter's `+6` advance stayed inside `if (c1)`: lanes
+with c1 false went round forever. A mask-dropping `s_andn2 d, d, exec` now dirties only what it
+wrote besides its own register (d, and d+1 in wave64). After the fix both loops reach the advance.
+
+The fix changed no other program: a lift of all PS and VS with and without it differs only in
+5c6210ac. `scripts\spin-loops.py` finds this loop shape (dxc -dumpbin per program, over all
+cores). It finds 0 among the 14,247 new PS/VS forms. In the installed `cache\shaders\lifted`
+(25,261 programs) it found only 7fa880d5, whose fixed form is now installed (0 after). 5c6210ac is
+still not bit-identical (its first difference is elsewhere).
+
 ## 64-bit texture atomics
 
 `image_atomic_* dmask 3` (two registers a value) is the Xbox extension

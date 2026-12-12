@@ -1,4 +1,5 @@
 #include "shader/dxil/dxil.h"
+#include "shader/lift.h"
 
 #include <windows.h>
 
@@ -7,8 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
+#include <tuple>
 #include <unordered_set>
 
 namespace am::shader::dxil {
@@ -583,6 +586,10 @@ uint32_t Module::declare_resource(const Resource& r) {
                         {array(i8_, r.bytes)});
       ext = md_node({md_u32(1), md_u32(r.bytes)});  // tag 1: the stride
       flags_ |= kFlagRawBuffers;
+    } else if (r.kind == ResourceKind::RTAccelerationStructure) {
+      // DXC's declaration of a RaytracingAccelerationStructure: element type tag i32 (4).
+      st = named_struct("struct.RaytracingAccelerationStructure", {i32_});
+      ext = md_node({md_u32(0), md_u32(4)});
     } else {
       need(r.comps >= 1 && r.comps <= 4, "a typed resource of more than four components");
       const Type elem = r.comp_type == 9 ? f32_ : r.comp_type == 8 ? f16_ : r.comp_type == 6 || r.comp_type == 7 ? i64_ : i32_;
@@ -628,7 +635,7 @@ Value Module::annotate(Value handle, uint32_t resource) {
     p0 = static_cast<uint32_t>(ResourceKind::Sampler) | (r.cmp ? kPropsSamplerCmp : 0u);
   } else if (r.kind == ResourceKind::StructuredBuffer) {
     p1 = r.bytes;
-  } else if (r.kind != ResourceKind::RawBuffer) {
+  } else if (r.kind != ResourceKind::RawBuffer && r.kind != ResourceKind::RTAccelerationStructure) {
     p1 = r.comp_type | (uint32_t{r.comps} << 8);
   }
   const Value props = aggregate(res_props_, {u32(p0), u32(p1)});
@@ -655,6 +662,11 @@ Value Module::heap_raw_buffer(Value index, bool uav, bool non_uniform) {
 
 Value Module::heap_handle(Value index, bool sampler_heap, bool non_uniform, uint32_t props0, uint32_t props1) {
   flags_ |= sampler_heap ? kFlagHeapSamplers : kFlagHeapResources;
+  // An index the program does not know as a constant: at most the heap's null slot (lift.h).
+  if (values_[index].kind != ValueKind::Int) {
+    index = dx_call(40, "binary", i32_, i32_, {i32_, i32_}, Attr::ReadNone,
+                    {index, u32(sampler_heap ? am::shader::kLiftSamplerNullSlot : am::shader::kLiftViewNullSlot)});  // UMin
+  }
   const Value h = dx_call(218, "createHandleFromHeap", kNone, handle_, {i32_, i1_, i1_}, Attr::ReadNone,
                           {index, boolean(sampler_heap), boolean(non_uniform)});
   const Value props = aggregate(res_props_, {u32(props0), u32(props1)});
@@ -864,6 +876,54 @@ bool Module::compute_order(std::string& error) {
   return true;
 }
 
+// A pixel program's arbitrary inputs no loadInput or attributeAtVertex reads: out of its signature,
+// the others' ids renumbered in their reads.
+void Module::drop_unread_inputs() {
+  std::vector<uint8_t> read(inputs_.size(), 0);
+  std::vector<Inst*> reads;
+  for (Block b : order_) {
+    for (uint32_t ii : blocks_[b].insts) {
+      Inst& in = insts_[ii];
+      if (in.op != Op::Call || (in.result != kNone && resolve(in.result) != in.result)) continue;
+      const std::string& n = functions_[values_[in.ops[0]].bits].name;
+      if (n.rfind("dx.op.loadInput.", 0) != 0 && n.rfind("dx.op.attributeAtVertex.", 0) != 0) continue;
+      uint64_t id = 0;
+      if (!constant_int(in.ops[2], id) || id >= inputs_.size()) return;  // (an id not known: all kept)
+      read[id] = 1;
+      reads.push_back(&in);
+    }
+  }
+  std::vector<uint32_t> now(inputs_.size(), kNone);
+  std::vector<SigElement> kept;
+  std::vector<uint8_t> masks;
+  for (size_t k = 0; k < inputs_.size(); ++k) {
+    if (!read[k] && inputs_[k].kind == 0) continue;
+    now[k] = static_cast<uint32_t>(kept.size());
+    kept.push_back(inputs_[k]);
+    masks.push_back(input_masks_[k]);
+  }
+  if (kept.size() == inputs_.size()) return;
+  for (Inst* in : reads) {
+    uint64_t id = 0;
+    constant_int(in->ops[2], id);
+    in->ops[2] = u32(now[id]);
+  }
+  inputs_ = std::move(kept);
+  input_masks_ = std::move(masks);
+  // dx.viewIdState ({input scalars, output scalars, then a mask a scalar}): as many input scalars as
+  // the kept rows reach (the dropped ones had no output depending on them).
+  if (view_id_state_.size() >= 2) {
+    uint32_t n = 0;
+    for (const SigElement& e : inputs_) {
+      if (e.row >= 0) n = std::max<uint32_t>(n, (static_cast<uint32_t>(e.row) + e.rows - 1) * 4 + e.col + e.cols);
+    }
+    if (n < view_id_state_[0]) {
+      view_id_state_[0] = n;
+      view_id_state_.resize(2 + size_t{n});
+    }
+  }
+}
+
 bool Module::finish(std::string& error) {
   if (finished_) return true;
   if (!compute_order(error)) return false;
@@ -871,13 +931,17 @@ bool Module::finish(std::string& error) {
   // AM_DXIL_NO_OPT=1: the module as made (to compare what the optimizer does).
   if (!GetEnvironmentVariableA("AM_DXIL_NO_OPT", nullptr, 0)) optimize();
   if (!size_heap_handles(error)) return false;
+  // The walks of the console's ray-tracing structures (the PC form; the console form keeps them).
+  if (ray_queries_ && !ray_queries(error)) return false;
   if (dxc_layout_) {
+    mesh_outputs();
     if (!chains_kept_) index_arrays();
     bool_flags();
     retype_floats();
     hoist_common();
     sink_to_uses();
   }
+  if (flatten_ && !flatten_unstructured(error)) return false;
   // Blocks in the order the maker gave (where it gave one; the entry first; dominators must come
   // before what they dominate, as a forward-only program's code order has it).
   if (!layout_.empty() && !order_.empty()) {
@@ -1057,6 +1121,7 @@ bool Module::finish(std::string& error) {
     }
   }
   if (stage_ != Stage::Compute && stage_ != Stage::Pixel && !uavs_.empty()) flags_ |= kFlagUavsEveryStage;
+  if (drop_unread_inputs_ && stage_ == Stage::Pixel) drop_unread_inputs();
   entry_metadata();
   finished_ = true;
   return true;
@@ -2609,6 +2674,359 @@ void Module::hoist_common() {
   }
 }
 
+// A mesh program's outputs as its source wrote them: SetMeshOutputCounts first, then
+// `if (tid < n) { compute; store }`. The console compiler computes the outputs above its output
+// request and stores them after it, in ifs on the same conditions; the lift has that order
+// (`if (c) x = ...; SetMeshOutputCounts; if (c) store x`), which the back end lowers otherwise
+// (v_cmp + s_and_saveexec where the game has v_cmpx, and a check of the packed primitive the
+// game has not: lab, docs/notes/decompile-ms.md). Here each store block (`br c, E, K`, E one
+// block of output stores and what only they read) goes to the end of the earlier if on the same
+// c (`br c, X .. Xend, J`, J joining only the two), J's phis read as Xend gives them, and the
+// call goes up, with the pure values it reads, to the end of the first such if's block.
+void Module::mesh_outputs() {
+  if (stage_ != Stage::Mesh || order_.empty()) return;
+  const auto callee = [&](const Inst& in) -> const FunctionInfo& { return functions_[values_[in.ops[0]].bits]; };
+  const auto live = [&](const Inst& in) {
+    return in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result);
+  };
+  const auto is_call = [&](const Inst& in, std::string_view prefix) { return in.op == Op::Call && callee(in).name.starts_with(prefix); };
+  const auto output = [&](const Inst& in) {
+    return is_call(in, "dx.op.storeVertexOutput.") || is_call(in, "dx.op.storePrimitiveOutput.") || is_call(in, "dx.op.emitIndices");
+  };
+  // Where each value is made, and the dominator tree's intervals.
+  const size_t nb = blocks_.size();
+  std::vector<Block> home(values_.size(), kNone);
+  uint32_t call = kNone;
+  Block call_block = kNone;
+  for (const Block b : order_) {
+    for (const uint32_t pi : blocks_[b].phis) home[insts_[pi].result] = b;
+    for (const uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      if (in.result != kNone) home[in.result] = b;
+      if (live(in) && is_call(in, "dx.op.setMeshOutputCounts")) {
+        if (call != kNone) return;
+        call = ii;
+        call_block = b;
+      }
+    }
+  }
+  if (call == kNone) return;
+  const std::vector<Block> idom = idoms();
+  std::vector<uint32_t> enter(nb, 0), leave(nb, 0);
+  {
+    std::vector<std::vector<Block>> kids(nb);
+    for (const Block b : order_) {
+      if (b != order_[0] && idom[b] != kNone) kids[idom[b]].push_back(b);
+    }
+    uint32_t clock = 0;
+    std::vector<std::pair<Block, size_t>> stack{{order_[0], 0}};
+    enter[order_[0]] = clock++;
+    while (!stack.empty()) {
+      auto& [b, k] = stack.back();
+      if (k < kids[b].size()) {
+        const Block c = kids[b][k++];
+        enter[c] = clock++;
+        stack.push_back({c, 0});
+      } else {
+        leave[b] = clock++;
+        stack.pop_back();
+      }
+    }
+  }
+  const auto dominates = [&](Block a, Block b) { return enter[a] <= enter[b] && leave[b] <= leave[a]; };
+  // A value is there at the end of block b: not an instruction's, or made in a block that dominates b.
+  const auto there = [&](Value v, Block b) {
+    v = resolve(v);
+    return values_[v].kind != ValueKind::Inst || (home[v] != kNone && dominates(home[v], b));
+  };
+  // Uses of each value (live instructions and phis).
+  std::unordered_map<Value, std::vector<Block>> users;
+  for (const Block b : order_) {
+    for (const uint32_t pi : blocks_[b].phis) {
+      const Inst& p = insts_[pi];
+      if (resolve(p.result) != p.result) continue;
+      for (size_t k = 0; k + 1 < p.ops.size(); k += 2) users[resolve(p.ops[k])].push_back(b);
+    }
+    for (const uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      if (!live(in)) continue;
+      const size_t n = in.op == Op::Extract ? 1 : in.op == Op::Insert ? 2 : in.op == Op::Br ? 0 : in.op == Op::CondBr ? 1 : in.ops.size();
+      for (size_t k = in.op == Op::Call ? 1 : 0; k < n; ++k) users[resolve(in.ops[k])].push_back(b);
+    }
+  }
+  const auto incoming = [&](const Inst& phi, Block from) -> Value {
+    for (size_t k = 0; k + 1 < phi.ops.size(); k += 2) {
+      if (phi.ops[k + 1] == from) return resolve(phi.ops[k]);
+    }
+    return kNone;
+  };
+  // The counts as the source gave them: the back end reads a count it cannot prove uniform with
+  // v_readfirstlane (the lift's WaveReadLaneFirst), and its export guards compare that copy
+  // (`n' > tid`) where the source's if compares n (`tid < n`; 00104e0e).
+  const auto first_lane_of = [&](Value v) {
+    v = resolve(v);
+    if (values_[v].kind != ValueKind::Inst) return v;
+    const Inst& in = insts_[values_[v].bits];
+    return is_call(in, "dx.op.waveReadLaneFirst.") && in.ops.size() == 3 ? resolve(in.ops[2]) : v;
+  };
+  const auto same_condition = [&](Value a, Value b) {
+    a = resolve(a), b = resolve(b);
+    if (a == b) return true;
+    if (values_[a].kind != ValueKind::Inst || values_[b].kind != ValueKind::Inst) return false;
+    const Inst& x = insts_[values_[a].bits];
+    const Inst& y = insts_[values_[b].bits];
+    if (x.op != Op::Cmp || y.op != Op::Cmp || x.ops.size() != 2 || y.ops.size() != 2) return false;
+    const Value x0 = first_lane_of(x.ops[0]), x1 = first_lane_of(x.ops[1]);
+    const Value y0 = first_lane_of(y.ops[0]), y1 = first_lane_of(y.ops[1]);
+    const auto swapped = [](Pred p) {
+      switch (p) {
+        case Pred::IUgt: return Pred::IUlt;
+        case Pred::IUlt: return Pred::IUgt;
+        case Pred::IUge: return Pred::IUle;
+        case Pred::IUle: return Pred::IUge;
+        case Pred::ISgt: return Pred::ISlt;
+        case Pred::ISlt: return Pred::ISgt;
+        case Pred::ISge: return Pred::ISle;
+        case Pred::ISle: return Pred::ISge;
+        default: return p;
+      }
+    };
+    const Pred px = static_cast<Pred>(x.code), py = static_cast<Pred>(y.code);
+    return (x0 == y0 && x1 == y1 && px == py) || (x0 == y1 && x1 == y0 && px == swapped(py));
+  };
+  struct Move {
+    Block be, e, xend, j;
+  };
+  std::vector<Move> moves;
+  Block first = kNone;  // the first producing if's block
+  for (const Block be : order_) {
+    if (!dominates(call_block, be)) continue;  // (the call's own block too: its branch is after it)
+    const Inst& t = insts_[blocks_[be].insts.back()];
+    if (t.op != Op::CondBr) continue;
+    const Value c = resolve(t.ops[0]);
+    const Block e = t.ops[1], k = t.ops[2];
+    if (e == k || blocks_[e].preds.size() != 1 || !blocks_[e].phis.empty()) continue;
+    const Inst& et = insts_[blocks_[e].insts.back()];
+    if (et.op != Op::Br || et.ops[0] != k) continue;
+    bool live_phi = false;
+    for (const uint32_t pi : blocks_[k].phis) live_phi |= resolve(insts_[pi].result) == insts_[pi].result;
+    if (live_phi) continue;
+    // E: output stores and values only E reads.
+    bool ok = true, stores = false;
+    for (size_t q = 0; q + 1 < blocks_[e].insts.size() && ok; ++q) {
+      const Inst& in = insts_[blocks_[e].insts[q]];
+      if (!live(in)) continue;
+      if (output(in)) {
+        stores = true;
+        continue;
+      }
+      const bool pure = in.op == Op::Bin || in.op == Op::Cast || in.op == Op::Cmp || in.op == Op::Select || in.op == Op::Extract ||
+                        (in.op == Op::Call && callee(in).attr == Attr::ReadNone);
+      if (!pure || in.result == kNone) ok = false;
+      else if (const auto u = users.find(in.result); u != users.end()) {
+        for (const Block ub : u->second) ok &= ub == e;
+      }
+    }
+    if (!ok || !stores) continue;
+    // The if on c that computed what E stores, before it.
+    Move mv{be, e, kNone, kNone};
+    for (const Block bp : order_) {
+      if (bp == be || !dominates(bp, be)) continue;
+      const Inst& pt = insts_[blocks_[bp].insts.back()];
+      if (pt.op != Op::CondBr || !same_condition(pt.ops[0], c)) continue;
+      const Block x = pt.ops[1], j = pt.ops[2];
+      if (x == j || blocks_[x].preds.size() != 1 || blocks_[j].preds.size() != 2) continue;
+      const Block xend = blocks_[j].preds[0] == bp ? blocks_[j].preds[1] : blocks_[j].preds[1] == bp ? blocks_[j].preds[0] : kNone;
+      if (xend == kNone || xend == bp || !dominates(x, xend) || !dominates(j, be)) continue;
+      if (insts_[blocks_[xend].insts.back()].op != Op::Br) continue;
+      mv.xend = xend;
+      mv.j = j;
+      if (first == kNone || dominates(bp, first)) first = bp;
+      break;
+    }
+    if (mv.xend == kNone) continue;
+    // What E reads from outside: there at Xend's end, or J's phis (Xend's value).
+    for (const uint32_t ii : blocks_[e].insts) {
+      const Inst& in = insts_[ii];
+      if (!live(in) || in.op == Op::Br) continue;
+      const size_t n = in.op == Op::Extract ? 1 : in.ops.size();
+      for (size_t q = in.op == Op::Call ? 1 : 0; q < n && ok; ++q) {
+        const Value v = resolve(in.ops[q]);
+        if (values_[v].kind == ValueKind::Inst && home[v] == e) continue;
+        if (there(v, mv.xend)) continue;
+        const uint32_t vi = values_[v].kind == ValueKind::Inst ? static_cast<uint32_t>(values_[v].bits) : kNone;
+        ok = vi != kNone && insts_[vi].op == Op::Phi && home[v] == mv.j && incoming(insts_[vi], mv.xend) != kNone &&
+             there(incoming(insts_[vi], mv.xend), mv.xend);
+      }
+    }
+    if (ok) moves.push_back(mv);
+  }
+  if (moves.empty() || first == kNone || !dominates(first, call_block)) return;
+  // The call's counts, made again at the end of `first` where they are not there: pure values
+  // whose operands are (no division: it may fault where the source did not divide).
+  std::vector<uint32_t> chain;  // in order, operands first
+  std::unordered_set<Value> seen;
+  bool movable = true;
+  const std::function<void(Value)> need_at = [&](Value v) {
+    v = resolve(v);
+    if (!movable || there(v, first) || !seen.insert(v).second) return;
+    if (values_[v].kind != ValueKind::Inst) return;
+    const uint32_t vi = static_cast<uint32_t>(values_[v].bits);
+    const Inst& in = insts_[vi];
+    const bool divides = in.op == Op::Bin && (static_cast<Bin>(in.code) == Bin::UDiv || static_cast<Bin>(in.code) == Bin::SDiv ||
+                                              static_cast<Bin>(in.code) == Bin::URem || static_cast<Bin>(in.code) == Bin::SRem);
+    const bool pure = (in.op == Op::Bin && !divides) || in.op == Op::Cast || in.op == Op::Cmp || in.op == Op::Select ||
+                      (in.op == Op::Call && callee(in).attr == Attr::ReadNone);
+    if (!pure) {
+      movable = false;
+      return;
+    }
+    for (size_t q = in.op == Op::Call ? 1 : 0; q < in.ops.size(); ++q) need_at(in.ops[q]);
+    chain.push_back(vi);
+  };
+  // The counts without the back end's WaveReadLaneFirst (it reads them so again); one only the
+  // call read goes.
+  std::vector<std::pair<size_t, Value>> plain;
+  for (size_t q = 2; q < insts_[call].ops.size(); ++q) {
+    const Value o = resolve(insts_[call].ops[q]), f = first_lane_of(o);
+    if (f != o) plain.push_back({q, f});
+  }
+  for (size_t q = 1; q < insts_[call].ops.size(); ++q) {
+    const auto it = std::find_if(plain.begin(), plain.end(), [&](const auto& pq) { return pq.first == q; });
+    need_at(it != plain.end() ? it->second : insts_[call].ops[q]);
+  }
+  if (!movable) return;
+  std::vector<Value> stripped;
+  for (const auto& [q, f] : plain) {
+    stripped.push_back(resolve(insts_[call].ops[q]));
+    insts_[call].ops[q] = f;
+  }
+  for (const uint32_t ii : chain) {  // (pure: each has a result)
+    auto& from = blocks_[home[insts_[ii].result]].insts;
+    from.erase(std::find(from.begin(), from.end(), ii));
+    auto& list = blocks_[first].insts;
+    list.insert(list.end() - 1, ii);
+    home[insts_[ii].result] = first;
+  }
+  {
+    auto& from = blocks_[call_block].insts;
+    from.erase(std::find(from.begin(), from.end(), call));
+    auto& list = blocks_[first].insts;
+    list.insert(list.end() - 1, call);
+  }
+  for (const Move& mv : moves) {
+    std::vector<uint32_t> body(blocks_[mv.e].insts.begin(), blocks_[mv.e].insts.end() - 1);
+    for (const uint32_t ii : body) {
+      Inst& in = insts_[ii];
+      const size_t n = in.op == Op::Extract ? 1 : in.ops.size();
+      for (size_t q = in.op == Op::Call ? 1 : 0; q < n; ++q) {
+        const Value v = resolve(in.ops[q]);
+        if (values_[v].kind == ValueKind::Inst && home[v] == mv.j && insts_[values_[v].bits].op == Op::Phi)
+          in.ops[q] = incoming(insts_[values_[v].bits], mv.xend);
+      }
+    }
+    auto& e = blocks_[mv.e].insts;
+    e.erase(e.begin(), e.end() - 1);
+    auto& list = blocks_[mv.xend].insts;
+    list.insert(list.end() - 1, body.begin(), body.end());
+    for (const uint32_t ii : body) {
+      if (insts_[ii].result != kNone) home[insts_[ii].result] = mv.xend;
+    }
+    insts_[blocks_[mv.be].insts.back()].ops[0] = boolean(false);
+    // A 16-bit output the lift read back from its packed dword (through J's phi it could not see
+    // the halves the dword was made of: lift_vs.cpp's halves): `fptrunc(f16tof32(w))` with w
+    // `lo | hi << 16` (or `w >> 16`) of `f32tof16(fpext h)` halves is h. Both halves of a packed
+    // dword or neither: the console compiler joins the two at the first of their stores, where a
+    // value sink_to_uses puts at the second's store is not made yet (sink_to_uses, Mesh).
+    std::map<std::tuple<uint64_t, uint64_t, uint64_t>, std::pair<uint32_t, Value>> halves;  // (id, row, col) -> store, h
+    for (const uint32_t ii : body) {
+      Inst& in = insts_[ii];
+      if (!is_call(in, "dx.op.storeVertexOutput.f16") && !is_call(in, "dx.op.storePrimitiveOutput.f16")) continue;
+      if (in.ops.size() < 6) continue;
+      const auto def = [&](Value v) -> const Inst* {
+        v = resolve(v);
+        return values_[v].kind == ValueKind::Inst ? &insts_[values_[v].bits] : nullptr;
+      };
+      const auto bin = [&](Value v, Bin b, Value& x, uint64_t& k) {
+        const Inst* d = def(v);
+        if (!d || d->op != Op::Bin || static_cast<Bin>(d->code) != b || !constant_int(d->ops[1], k)) return false;
+        x = d->ops[0];
+        return true;
+      };
+      const auto half_of = [&](Value v) -> Value {  // f32tof16(fpext h): h
+        const Inst* c = def(v);
+        if (!c || !is_call(*c, "dx.op.legacyF32ToF16") || c->ops.size() != 3) return kNone;
+        const Inst* e = def(c->ops[2]);
+        if (!e || e->op != Op::Cast || static_cast<Cast>(e->code) != Cast::FpExt || values_[resolve(e->ops[0])].type != f16_) return kNone;
+        return resolve(e->ops[0]);
+      };
+      const auto parts = [&](Value w, Value& lo, Value& hi) {  // lo | hi << 16
+        const Inst* o = def(w);
+        if (!o || o->op != Op::Bin || static_cast<Bin>(o->code) != Bin::Or) return false;
+        for (int s = 0; s < 2; ++s) {
+          Value x = kNone;
+          uint64_t k = 0;
+          if (bin(o->ops[1 - s], Bin::Shl, x, k) && k == 16) {
+            lo = o->ops[s];
+            hi = x;
+            return true;
+          }
+        }
+        return false;
+      };
+      const auto folded = [&]() -> Value {
+        const Inst* t = def(in.ops[5]);
+        if (!t || t->op != Op::Cast || static_cast<Cast>(t->code) != Cast::FpTrunc) return kNone;
+        const Inst* f = def(t->ops[0]);
+        if (!f || !is_call(*f, "dx.op.legacyF16ToF32") || f->ops.size() != 3) return kNone;
+        Value w = f->ops[2], lo = kNone, hi = kNone, sh = kNone;
+        uint64_t k = 0;
+        if (bin(w, Bin::LShr, sh, k) && k == 16 && parts(sh, lo, hi)) return half_of(lo) != kNone ? half_of(hi) : kNone;
+        if (parts(w, lo, hi)) return half_of(hi) != kNone ? half_of(lo) : kNone;
+        return kNone;
+      };
+      uint64_t id = 0, row = 0, col = 0;
+      if (!constant_int(in.ops[2], id) || !constant_int(in.ops[3], row) || !constant_int(in.ops[4], col)) {
+        id = UINT64_MAX;  // (not paired: never folded)
+        row = ii;
+      }
+      halves[{id, row, col}] = {ii, id == UINT64_MAX ? kNone : folded()};
+    }
+    for (const auto& [key, store] : halves) {
+      const auto& [id, row, col] = key;
+      const auto partner = halves.find({id, row, col ^ 1});
+      if (store.second == kNone || (partner != halves.end() && partner->second.second == kNone)) continue;
+      insts_[store.first].ops[5] = store.second;
+    }
+  }
+  fold_constant_branches();
+  remove_dead();  // (J's phis only the stores read, the guards' compares)
+  // A WaveReadLaneFirst of a count that nothing reads now goes (a wave operation: kept by
+  // remove_dead).
+  if (stripped.empty()) return;
+  std::unordered_set<Value> read;
+  for (const Block b : order_) {
+    for (const auto* list : {&blocks_[b].phis, &blocks_[b].insts}) {
+      for (const uint32_t ii : *list) {
+        const Inst& in = insts_[ii];
+        if (!live(in)) continue;
+        if (in.op == Op::Phi) {
+          for (size_t k = 0; k + 1 < in.ops.size(); k += 2) read.insert(resolve(in.ops[k]));
+          continue;
+        }
+        if (in.op == Op::Br) continue;
+        const size_t n = in.op == Op::Extract ? 1 : in.op == Op::Insert ? 2 : in.op == Op::CondBr || in.op == Op::Switch ? 1 : in.ops.size();
+        for (size_t k = in.op == Op::Call ? 1 : 0; k < n; ++k) read.insert(resolve(in.ops[k]));
+      }
+    }
+  }
+  for (const Value o : stripped) {
+    if (read.count(o)) continue;
+    forward_.resize(values_.size(), kNone);
+    forward_[o] = undef(values_[o].type);
+  }
+}
+
 // DXC's order within a block: a value is computed where the source asks for it, just before its
 // first use (its operands before it, in turn); the parts of a vector result are taken out right
 // after the call that makes it. So instructions go in units: a call or instruction with its
@@ -3204,6 +3622,21 @@ void Module::sink_to_uses() {
       if (to_group) {
         while (at > 0 && member_unit.count(placed[at - 1]) && member_unit[placed[at - 1]] == user_unit->second) --at;
       }
+      // A mesh program's 16-bit output, the second half of a packed dword: made before the first
+      // half's store, where the console compiler joins the two (the Mesh order above).
+      if (found && stage_ == Stage::Mesh && at > 0) {
+        const Inst& s2 = insts_[placed[at]];
+        const Inst& s1 = insts_[placed[at - 1]];
+        uint64_t c2 = 0, c1 = 0;
+        const auto half_store = [&](const Inst& s) {
+          return s.op == Op::Call && s.ops.size() == 7 &&
+                 (callee(s).name == "dx.op.storeVertexOutput.f16" || callee(s).name == "dx.op.storePrimitiveOutput.f16");
+        };
+        if (half_store(s2) && half_store(s1) && s1.ops[0] == s2.ops[0] && resolve(s1.ops[2]) == resolve(s2.ops[2]) &&
+            resolve(s1.ops[3]) == resolve(s2.ops[3]) && resolve(s1.ops[6]) == resolve(s2.ops[6]) && constant_int(s2.ops[4], c2) &&
+            constant_int(s1.ops[4], c1) && (c2 & 1) && c1 + 1 == c2)
+          --at;
+      }
       // Before the annotateHandle calls written right at that use, and before the chains of the
       // operands already moved there that rank after this one.
       const uint32_t user = placed[at];
@@ -3607,8 +4040,12 @@ void Module::optimize() {
 
   cse();
 
-  // Dead code: from what has an effect (stores, atomics, calls that write or synchronize,
-  // terminators), every instruction whose value it uses, transitively.
+  remove_dead();
+}
+
+// Dead code: from what has an effect (stores, atomics, calls that write or synchronize,
+// terminators), every instruction whose value it uses, transitively; the rest is forwarded to undef.
+void Module::remove_dead() {
   std::vector<uint8_t> live(insts_.size(), 0);
   std::vector<uint32_t> work;
   const auto use = [&](Value v) {
@@ -3675,7 +4112,8 @@ void Module::optimize() {
       for (uint32_t ii : *list) {
         const Inst& in = insts_[ii];
         if (live[ii] || in.result == kNone || in.op == Op::Read || in.op == Op::Write || resolve(in.result) != in.result) continue;
-        fwd(in.result, undef(values_[in.result].type));
+        forward_.resize(values_.size(), kNone);
+        forward_[in.result] = undef(values_[in.result].type);
       }
     }
   }

@@ -70,6 +70,10 @@ struct LiftInfo {
   LiftVsIo vs;  // a vertex program's interface (lift_vs.h; read_vs_io)
 };
 bool read_psv0(std::span<const uint8_t> psv0, LiftInfo& out, std::string& error);
+// PSV0's resource types by the console's classes (0 SRV, 1 sampler, 2 CBV, 3 UAV), and the PSV0
+// resource a used resource is (lift_meta.cpp; lift.cpp reads them too).
+bool same_class(uint32_t psv_type, uint8_t console_kind);
+const LiftResource* psv_for(const LiftInfo& info, uint8_t console_kind, uint32_t reg);
 bool read_psv0_signatures(std::span<const uint8_t> psv0, LiftInfo& out, std::string& error);
 
 // The root signature a program was compiled against, rebuilt from its root layout, used

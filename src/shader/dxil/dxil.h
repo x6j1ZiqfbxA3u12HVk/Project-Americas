@@ -90,7 +90,7 @@ struct BlockInfo {
 // Resource kinds and classes as DXIL numbers them.
 enum class ResourceKind : uint8_t {
   Texture1D = 1, Texture2D, Texture2DMS, Texture3D, TextureCube, Texture1DArray, Texture2DArray, Texture2DMSArray,
-  TextureCubeArray, TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, Sampler,
+  TextureCubeArray, TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, Sampler, TBuffer, RTAccelerationStructure,
 };
 enum class ResourceClass : uint8_t { Srv, Uav, CBuffer, Sampler };
 
@@ -107,6 +107,8 @@ struct SigElement {
   int32_t row = 0;
   int8_t col = 0;
 };
+
+class WalkRun;  // walk_run.h
 
 class Module {
  public:
@@ -314,6 +316,7 @@ class Module {
 
   // Makes variables SSA and checks every block ends. False with `error` if not.
   bool finish(std::string& error);
+  void drop_unread_inputs();  // (finish, set_drop_unread_inputs)
   // Lab (scripts\orders.py): moves finish() applies, as AM_MOVE=<block>:<from>:<to>[;...] does.
   void set_moves(std::string moves) { moves_ = std::move(moves); }
   bool finished() const { return finished_; }
@@ -372,6 +375,14 @@ class Module {
   // given, so the decompile's round trip needs it (docs/notes/decompile.md); the translator's
   // output is unchanged.
   void set_dxc_layout() { dxc_layout_ = true; }
+  void set_ray_queries() { ray_queries_ = true; }  // the PC form: walks to RayQuery (ray_query.cpp)
+  // The PC form: levels of the control flow joined at kJoinsToFlatten edges or more as one if per
+  // block (flatten.cpp).
+  void set_flatten() { flatten_ = true; }
+  static constexpr uint32_t kJoinsToFlatten = 33;  // measured: docs/notes/flatten.md
+  // The PC form: a pixel program's arbitrary inputs it never reads are left out of its signature
+  // (a mesh or vertex program then need not write them to link; ms-pair.py).
+  void set_drop_unread_inputs() { drop_unread_inputs_ = true; }
   // A program for this PC's GPU (the lift's PC form): select chains on an index stay chains, the
   // console code's own form. DXC's local array (index_arrays) is only for the console compiler's
   // round trip: AMD's PC compiler keeps each such array in scratch memory, per lane, and the driver
@@ -387,7 +398,10 @@ class Module {
   Md branch_hint() const { return branch_hint_; }
 
  private:
+  friend class WalkRun;
   bool dxc_layout_ = false;
+  bool ray_queries_ = false;
+  bool drop_unread_inputs_ = false;
   bool chains_kept_ = false;
   bool branch_hints_ = false;
   Md branch_hint_ = kNone;
@@ -401,7 +415,12 @@ class Module {
   void fold_thread_fields();  // SV_GroupIndex taken apart into bit fields and put together again: the index
   void index_arrays();   // dxc_layout_: select chains on i == 1 .. N-1 as DXC's local array (alloca, stores, load)
   void sink_to_uses();   // dxc_layout_: values just before their first use
+  void mesh_outputs();   // dxc_layout_: a mesh program's output stores in the ifs that compute them
+  void remove_dead();    // what nothing with an effect reads, forwarded to undef
+  bool ray_queries(std::string& error);  // ray_query.cpp: the walks of the console's structures to RayQuery (the PC form)
   bool size_heap_handles(std::string& error);  // kSizeFromUses
+  bool flatten_unstructured(std::string& error);  // flatten.cpp (set_flatten)
+  bool flatten_ = false;
   std::string producer_ = "Project Americas DXIL writer";
   std::string triple_ = "dxil-ms-dx";
   std::vector<uint32_t> view_id_state_;
