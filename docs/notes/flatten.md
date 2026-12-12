@@ -218,3 +218,15 @@ binary"). The 64 GB page file set on F: (KINGSTON SA400 SSD, RAID bus) is in the
 C: only, with no event saying why. Next: give the compiler more commit (a page file Windows does
 open: on C:, which has 18 GB free, or F: added while running, which needs administrator rights),
 then let one faithful compile run to its end and keep the pipeline.
+
+ref\larp (the reference from 2026-12-12) on the same question: no rule for ActivateRays
+(emit/by_hash: no 39f0e9aeb156a61c; shaders/replace: no replacement), so it runs larp's general
+translation, which keeps the console's shape (structure.rs, as revictory's: SSA with a phi for every
+live register at every join, ir.rs). Yet its docs say a pipeline worker adds about 0.5 GB while
+compiling and 16 GB PCs compile the whole set (environment-variables.md LARP_PRELOAD_THREADS,
+setup-and-quickstart.md). So the DXIL larp gives AMD's compiler for this program does not need
+tens of GB, and ours does: the difference is in our DXIL, not in the machine. The console program
+has 4,780 labels and 1,377 far jumps (s_getpc / s_setpc); our faithful form has 10,923 blocks, about
+one per console block, so the lift does not duplicate code. Next: bisect our DXIL (control flow
+alone, with the instructions between the branches taken out) to find what AMD's compiler spends
+its memory on.
