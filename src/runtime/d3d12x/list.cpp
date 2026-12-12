@@ -6082,6 +6082,9 @@ void log_memory(uint64_t frame) {
        static_cast<unsigned long long>(frame), format_bytes(pm.PrivateUsage).c_str(), format_bytes(pm.WorkingSetSize).c_str(),
        format_bytes(ts.physical_allocated).c_str(), format_bytes(ts.physical_committed).c_str(), gpu_text.c_str(),
        format_bytes(ram.ullAvailPhys).c_str(), format_bytes(ram.ullTotalPhys).c_str(), host_memory_counts().c_str());
+  if (const std::string census = mem::title_memory().census_line(); !census.empty()) {
+    logf("frame %llu: %s", static_cast<unsigned long long>(frame), census.c_str());
+  }
   if (native_heaps_on()) logf("frame %llu: native: %s", static_cast<unsigned long long>(frame), native_counts().c_str());
   if (const std::string rt = rt_counts(); !rt.empty()) logf("frame %llu: ray tracing: %s", static_cast<unsigned long long>(frame), rt.c_str());
 }

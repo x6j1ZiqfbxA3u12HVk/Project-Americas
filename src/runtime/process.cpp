@@ -717,6 +717,11 @@ void TitleProcess::mark_ready(const MappedImage* m) {
 void TitleProcess::publish(MappedImage* m) {
   const size_t n = image_count_.load(std::memory_order_relaxed);
   if (n >= kMaxImages) return;
+  // The page census tells the game's accesses from ours by the code's address (title_memory.h).
+  static std::once_flag census_test;
+  std::call_once(census_test, [] {
+    mem::set_title_code_test([](uint64_t address) { return process() && process()->module_containing(reinterpret_cast<const void*>(address)); });
+  });
   images_[n].store(m, std::memory_order_release);
   image_count_.store(n + 1, std::memory_order_release);
 }

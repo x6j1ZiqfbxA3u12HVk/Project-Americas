@@ -7,7 +7,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <bit>
+#include <cstdio>
 #include <mutex>
+#include <string>
 #include <shared_mutex>
 #include <vector>
 
@@ -104,7 +107,7 @@ LONG CALLBACK on_access_violation(EXCEPTION_POINTERS* info) {
   if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
   std::shared_lock lock(g_instances_mutex);
   for (TitleMemory* m : g_instances) {
-    if (m->commit_on_fault(e->ExceptionInformation[1], e->ExceptionInformation[0])) return EXCEPTION_CONTINUE_EXECUTION;
+    if (m->commit_on_fault(e->ExceptionInformation[1], e->ExceptionInformation[0], info->ContextRecord->Rip)) return EXCEPTION_CONTINUE_EXECUTION;
   }
   return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -429,6 +432,7 @@ bool TitleMemory::ensure_pool() {
   }
   allocated_.assign((capacity_ + 63) / 64, 0);
   committed_.assign((slot_end() + 63) / 64, 0);
+  if (GetEnvironmentVariableA("AMERICAS_PAGE_CENSUS", nullptr, 0)) census_guard_.assign((slot_end() + 63) / 64, 0);
   fresh_.assign((capacity_ + 63) / 64, 0);
   mirrored_.assign((capacity_ + 63) / 64, 0);
   slot_of_.resize(capacity_ - lazy_pages_);
@@ -842,7 +846,7 @@ bool TitleMemory::commit_page(uint64_t at, const View& view, uint64_t page) {
   return true;
 }
 
-bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind) {
+bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip) {
   if (address < views_low_.load(std::memory_order_relaxed) || address >= views_high_.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -851,6 +855,7 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind) {
   const View* v = view_at(address, &at);
   if (!v) return false;
   const uint64_t page = (address - at) / kPage;
+  if (!census_guard_.empty() && census_fault(v->first + page, kind, rip)) return true;
   if (test_bit(committed_, v->first + page)) {
     // Claimed already: committed by another thread (the access can run again) or being committed
     // by one now (commit_page waits for it), or the page's protection refuses this access (a
@@ -1085,7 +1090,78 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
     within = 0;
   }
   if (pages_written_) pages_written_(codes.data(), codes.size());
+  if (!census_guard_.empty()) census_guard(index);
   return true;
+}
+
+namespace {
+std::atomic<bool (*)(uint64_t)> g_title_code_test{nullptr};
+}  // namespace
+
+void set_title_code_test(bool (*test)(uint64_t address)) { g_title_code_test.store(test, std::memory_order_release); }
+
+// Every view of `slot` made inaccessible (guard) or given its region's protection back; the
+// views counted into `views`.
+void TitleMemory::census_protect(uint64_t slot, bool guard, uint64_t* views) {
+  for (const auto& [at, v] : views_) {
+    if (slot < v.first || slot >= v.first + v.size / kPage) continue;
+    const uint64_t page_at = at + (slot - v.first) * kPage;
+    DWORD old = 0;
+    VirtualProtect(ptr(page_at), kPage, guard ? PAGE_NOACCESS : view_protection(page_at), &old);
+    if (views) ++*views;
+  }
+}
+
+void TitleMemory::census_guard(const std::vector<uint64_t>& slots) {
+  std::shared_lock lock(mutex_);
+  for (const uint64_t s : slots) {
+    if (s % 16 || s / 64 >= census_guard_.size()) continue;  // one page in 16
+    ++census_written_;
+    // The bit first: a fault on a guarded view finds it set (census_fault).
+    std::atomic_ref<uint64_t>(census_guard_[s / 64]).fetch_or(uint64_t{1} << (s % 64));
+    uint64_t views = 0;
+    {
+      std::lock_guard g(census_lock_);
+      census_protect(s, true, &views);
+    }
+    census_views_ += views;
+    if (!views) {
+      ++census_no_view_;
+      std::atomic_ref<uint64_t>(census_guard_[s / 64]).fetch_and(~(uint64_t{1} << (s % 64)));
+    }
+  }
+}
+
+// Under the shared lock. A fault on a guarded slot: its views given their protection back, then
+// the guard's bit cleared, under census_lock_ (another thread's fault there waits, then finds the
+// bit clear and the page open).
+bool TitleMemory::census_fault(uint64_t slot, uint64_t kind, uint64_t rip) {
+  if (slot / 64 >= census_guard_.size()) return false;
+  const uint64_t bit = uint64_t{1} << (slot % 64);
+  std::lock_guard g(census_lock_);
+  if (!(std::atomic_ref<uint64_t>(census_guard_[slot / 64]).load() & bit)) return false;
+  census_protect(slot, false, nullptr);
+  std::atomic_ref<uint64_t>(census_guard_[slot / 64]).fetch_and(~bit);
+  const auto test = g_title_code_test.load(std::memory_order_acquire);
+  const bool game = test && test(rip);
+  ++census_touched_[game ? 1 : 0][kind == 1 ? 1 : 0];
+  return true;
+}
+
+std::string TitleMemory::census_line() const {
+  if (census_guard_.empty()) return {};
+  const uint64_t written = census_written_.load(), no_view = census_no_view_.load();
+  uint64_t guarded_now = 0;
+  for (const uint64_t& w : census_guard_) guarded_now += std::popcount(std::atomic_ref<uint64_t>(const_cast<uint64_t&>(w)).load());
+  char text[512];
+  std::snprintf(text, sizeof text,
+                "page census (1 storage-written page in 16): %llu written, %llu with no CPU view, %llu CPU views guarded; touched after "
+                "the write: by the game %llu reads, %llu writes; by us %llu reads, %llu writes; still untouched %llu",
+                static_cast<unsigned long long>(written), static_cast<unsigned long long>(no_view),
+                static_cast<unsigned long long>(census_views_.load()), static_cast<unsigned long long>(census_touched_[1][0].load()),
+                static_cast<unsigned long long>(census_touched_[1][1].load()), static_cast<unsigned long long>(census_touched_[0][0].load()),
+                static_cast<unsigned long long>(census_touched_[0][1].load()), static_cast<unsigned long long>(guarded_now));
+  return text;
 }
 
 uint8_t* TitleMemory::host_view_of(uint64_t slot) const {

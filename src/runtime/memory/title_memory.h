@@ -21,6 +21,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <string>
 #include <memory>
 #include <shared_mutex>
 #include <vector>
@@ -89,7 +90,12 @@ class TitleMemory {
 
   // The fault handler's part: commits the never-touched physical page under `address` for an
   // access of `kind` (0 read, 1 write, 8 execute). True when the access can run again.
-  bool commit_on_fault(uint64_t address, uint64_t kind);
+  bool commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip = 0);
+  // AMERICAS_PAGE_CENSUS=1 (diagnosis; memory-plan.md, "One copy per byte", step 2): of the pages
+  // storage writes, one in 16 has the title's CPU views made inaccessible after the write; the
+  // first access after it is counted (by the game's code or ours, read or write) and the views are
+  // given back their protection. Says whether the pages the GPU reads could live on the card alone.
+  std::string census_line() const;
   // Commits the physical pages under [address, address + size) now. False (last error
   // ERROR_COMMITMENT_LIMIT) when that would pass the memory limit.
   bool commit_range(const void* address, uint64_t size);
@@ -245,7 +251,18 @@ class TitleMemory {
   std::unique_ptr<std::atomic<uint64_t>[]> view_slots_made_;  // kTableEntries / kTablePageEntries bits
   uint64_t view_slot_at(uint64_t address) const;
   void note_view_slots(uint64_t at, uint64_t pages, uint64_t first, bool mapped);
+  // The page census (census_line): slots guarded (a bit each), and the counts.
+  std::vector<uint64_t> census_guard_;
+  mutable std::mutex census_lock_;  // a guard taken off: its views given back their protection first
+  std::atomic<uint64_t> census_written_{0}, census_no_view_{0}, census_views_{0};
+  std::atomic<uint64_t> census_touched_[2][2] = {};  // [the game's code][write]
+  void census_guard(const std::vector<uint64_t>& slots);
+  bool census_fault(uint64_t slot, uint64_t kind, uint64_t rip);
+  void census_protect(uint64_t slot, bool guard, uint64_t* views);
 };
+
+// The census's test for the game's code (process.cpp sets it: an address in one of its images).
+void set_title_code_test(bool (*test)(uint64_t address));
 
 // VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2: Windows 10 1803 and later.
 bool host_supports_placeholders();
