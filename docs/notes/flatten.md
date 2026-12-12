@@ -209,3 +209,12 @@ The last one rules out divergence: with no divergent branch at all AMD's compile
 finish, so it is the size and shape of the uniform graph (the 1,000-way joins inside the loop),
 not structurisation of divergent regions. Branch facts and dead wave operations: correct (all of
 nest40 lifts; 26 of 40 change with dead wave ops), kept as lab switches until a form compiles.
+
+Memory, not shape, is the likely limit: with nothing compiling, Windows already has 15.8 GB of its
+41.1 GB commit limit in use (24 GB RAM + the 17.5 GB page file on C:), which leaves the compiler
+about 25 GB, the size at which the last three compiles ended ("failed to extract pipeline
+binary"). The 64 GB page file set on F: (KINGSTON SA400 SSD, RAID bus) is in the registry
+(PagingFiles, ExistingPageFiles) but Windows does not open it at boot: Win32_PageFileUsage lists
+C: only, with no event saying why. Next: give the compiler more commit (a page file Windows does
+open: on C:, which has 18 GB free, or F: added while running, which needs administrator rights),
+then let one faithful compile run to its end and keep the pipeline.
