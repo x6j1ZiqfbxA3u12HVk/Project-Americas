@@ -33,6 +33,29 @@ Texture pool 5.3 GiB of which 2.0 GiB free (fragmentation: the texture moves, bu
 texture already describes (11,830 partly over one, 7,513 inside a larger one, most "elsewhere",
 not a level or slice of it), and 853 MiB copies of memory the title holds nothing of.
 
+**The three steps (user, 2026-12-12: one at a time).** Run 210 before the GPU stopped: 23.3 GiB in
+all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, targets 2.1, lazy tiles
+1.1), the driver's on the card 2.6, the driver's and Windows' in RAM 2.7, ours in RAM 1.2.
+
+1. *The waste.* Read in full before any code, most of it was measured already:
+   - copies named in no title heap are not unreachable: the game keeps T#s in plain memory too
+     (run 198: 42% of those dropped asked for again within 60 s);
+   - overlapping copies are read together: run 205's "memory reused" drops were made again within
+     60 s 75% of the time;
+   - the lazy tiles exist because reading the lazy pool in place pinned it in RAM and took the
+     GPU's shared budget past its end (gpu_memory.cpp, the lazy pool's comment); they are made only
+     behind pages the page table names;
+   - the game's memory first: commit_room already keeps every physical page the game holds.
+   What was wrong: the commit room was the free commit at start. It is now the least of that and
+   what Windows has left now, less the game's pages not touched yet (TitleMemory::commit_room).
+2. *One copy for streamed memory* (ref\larp: crates/larp-gpu/src/pager.rs, streamed.rs,
+   wcdemand.rs, pieces.rs, finals.rs). larp replaces the title's streaming pager: streamed chunks
+   are written once by the loader and final until released; the RAM pages of a placed chunk that
+   hold only loaded textures' bytes are given up once the textures are on the card; the
+   write-combined heap is committed as the title hands it out. To read in full (and the GDKX
+   pages on XMem physical pages and write-combined memory) before the design is written here.
+3. *The driver's 2.6 GiB on the card* (pipelines, descriptor heaps): measured before anything.
+
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
 commit for video memory, so every GiB less on the card is a GiB less commit.

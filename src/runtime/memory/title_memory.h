@@ -101,9 +101,9 @@ class TitleMemory {
   void views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const;
 
   MemoryStats stats() const;
-  // The commit the memory limit leaves for our own memory once every physical page the game
-  // holds is touched (pages commit on touch; on the console all are backed): negative past it,
-  // INT64_MAX without a limit. Without the lock: the textures' budget asks under the bindings'.
+  // The commit left for our own memory once every physical page the game holds is touched (pages
+  // commit on touch; on the console all are backed): the least of the memory limit's and what
+  // Windows has left to commit now; negative past it. Without the lock: the textures' budget asks under the bindings'.
   // (Pages allocated or committed, whichever is more: the committed pool counts whole from the
   // start, so the GPU pool's pages the game has not taken may be missed while it holds others.)
   int64_t commit_room() const;

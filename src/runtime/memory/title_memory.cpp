@@ -1095,9 +1095,22 @@ uint8_t* TitleMemory::host_view_of(uint64_t slot) const {
 }
 
 int64_t TitleMemory::commit_room() const {
-  if (!options_.commit_cap) return INT64_MAX;
-  const uint64_t pages = std::max(allocated_count_.load(std::memory_order_relaxed), committed_count_.load(std::memory_order_relaxed));
-  return static_cast<int64_t>(options_.commit_cap) - static_cast<int64_t>(private_commit() + pages * kPage);
+  const uint64_t allocated = allocated_count_.load(std::memory_order_relaxed), committed = committed_count_.load(std::memory_order_relaxed);
+  // What Windows has left to commit now, less the pages the game holds and has not touched yet
+  // (they commit on touch). The limit set at start (free commit then) does not see what other
+  // processes commit since: run 210 was 5.2 GiB under it with 2.7 GiB left in the system, and the
+  // GPU stopped with RAM nearly gone.
+  int64_t room = INT64_MAX;
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof status;
+  if (GlobalMemoryStatusEx(&status)) {
+    room = static_cast<int64_t>(status.ullAvailPageFile) - static_cast<int64_t>((allocated > committed ? allocated - committed : 0) * kPage);
+  }
+  if (options_.commit_cap) {
+    const uint64_t pages = std::max(allocated, committed);
+    room = std::min(room, static_cast<int64_t>(options_.commit_cap) - static_cast<int64_t>(private_commit() + pages * kPage));
+  }
+  return room;
 }
 
 void TitleMemory::allocation_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
