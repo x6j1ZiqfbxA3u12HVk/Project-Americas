@@ -170,6 +170,75 @@ Run 19: PS f8a6cb97... (2f9d80d5c56bfe03...), MS 975665c5... (cf1d80d5f155fe03..
   round trip cannot judge it yet. Its packed outputs are written as
   `legacyF16ToF32(word | word >> 16)` -> `fptrunc` -> `storeVertexOutput.f16` (same values).
 
+## The PC form's count check (2026-12-13): the frame lab's losses at mesh dispatches
+
+**What stopped.** The frame lab's losses in runs 183, 184, 186, 232-234 and 236 stopped at an
+indirect mesh dispatch (DRED: ExecuteIndirect of type 10, at most 1, no count buffer, small
+arguments), each time a different pipeline; in-game run 96 lost the device at one too. Run 236
+(RGD crash mode): `DispatchMeshIndirectMulti` in progress, no page fault; MS 327a80d5
+(MS_VS_TransformD_8f670aab_Wrapped) with PS f72880d5. Its counts are
+`min(start + 2^k, limit) - start` times a grid from 7-bit fields, the limit read from a buffer
+the GPU writes: a group past the limit asks for about 4 billion vertices. The console's own check
+(above: 1 and 1 where a count is 0 or past the maxima, the exports under `counts good`) draws
+nothing for it; the lift takes that check off (`mesh_checked`) on the understanding that the PC
+compiler puts it back. The replay's start state differs from the frame's, so the lab reaches
+such groups where the game rarely does.
+
+**What the PC compiler does** (RGA 2.15, gfx1200, the installed driver's compiler; 327a80d5
+and the 620 used mesh programs). Before `s_sendmsg MSG_GS_ALLOC_REQ` it handles only the zero case
+(`verts * prims == 0`: M0 = 0); a count past the maxima goes into M0 as it is. The position export
+is guarded by the allocated counts read back from LDS, the primitive export only by the program's
+own `tid < prims`, and no primitive's indices are checked. The GDKX pages (ms-api-design,
+ms-usage): the counts "must be less than or equal to" the output arrays' lengths and every write
+"within the bounds declared by that call". ref\larp (lower.rs `emit_mesh_alloc`) clamps the
+counts to the maxima, gives 0 and 0 for an empty or out-of-range request and guards the primitive
+exports by index < count.
+
+**First form, rejected.** The PC form kept the console's whole check. Over the 619 used programs
+that compiled both ways: LDS a group 1,024 -> 3,186 bytes on average (all 619 up), VGPRs 34.6 ->
+37.7 (up to +64), SGPRs 65.3 -> 70.8, code 4,971 -> 5,754 bytes. The exports' guards became
+`good && tid < n`, so `mesh_outputs` no longer put the stores in the ifs that compute them.
+
+**The form now** (dxil.cpp `mesh_count_guard`, PC form only: lift.cpp `mesh_counts` sets it with
+the record's and the declared maxima). From the point where both counts are made, every read of a
+count takes `bad ? 0 : count` (at most the declared maximum where the PC form declares fewer),
+`bad` = either count 0 or past the record's maxima. Reads before that point keep the raw count:
+it is the program's work as the console does it (0058061c reads its vertex count before its
+primitive count is made). The request and every output store must come after that point. A
+program that writes memory is refused: a failed group does no work but its stores on the console,
+and its ifs here test the safe count. None of the 8,291 mesh programs does (no buffer or texture
+stores, no atomics). So a group the console's check fails asks for nothing and stores nothing;
+the compute ifs and the stores still test the same value, so `mesh_outputs` joins them as
+before. The PC form also keeps the console's cull of a primitive with an index at or past the
+vertex count (`export_`); the console form is as it was.
+
+Measured (the 620 used mesh programs, RGA, old installed form against the new):
+
+| | old | count check | first form |
+|---|---|---|---|
+| LDS a group (mean) | 1,024 | 1,024 (all the same) | 3,186 |
+| VGPRs (mean) | 34.6 | 34.9 (at most +4) | 37.7 |
+| SGPRs (mean) | 65.3 | 65.9 (at most +4) | 70.8 |
+| code bytes (mean) | 4,966 | 5,129 (median +176) | 5,754 |
+
+327a80d5's code: `v_cmp_eq 0` and `v_cmp_lt 0x80` of both counts, `v_cndmask 0`, readfirstlane,
+then M0. All 8,765 mesh containers lift (8,694; the 71 below), none refused by the check, 0 loops
+that can spin (`spin-loops.py`); the console forms of the 620 are byte-equal to the earlier lift.
+
+**Installed** (2026-12-13, `am-shaders lift @<mesh containers> --install`): all 8,765, root
+signatures unchanged; the old forms in `cache\shaders\lifted-before-meshguard-1213`. The 71
+whose outputs pass 32 KiB: today's `lift-ms-unread.tsv` (1fc9214: a packed input pairs by its
+first link id) leaves them over, and the installed forms (12-11) were lifted with the table before
+it (`lift-ms-unread.old.tsv`). Lifted again with that table (`AMERICAS_LIFT_MS_UNREAD`): output
+signatures equal to the installed ones in all 71, so they are installed so, with the check. The
+one pair lift (858580d5 + 0e0980d5) again through `ms-pair.py`, which now uses main's release
+lifter (it used the lift worker's `build\lift-child`).
+
+**Run 237** (frame lab, the same switches as run 236, which hung at its first replay): frame 1476
+captured (197 lists), then replayed 23 times (1, 1, 1, 10, 10), each done on the GPU in 217-1,320
+ms. No loss, no failed pipeline. The changed mesh pipelines compiled in the game once: 32 draws
+waited for theirs, 3.4 s in all.
+
 ## Tools added (scripts\)
 
 - `memgate.py`: the memory gate (while americas.exe runs, a job starts only when free physical

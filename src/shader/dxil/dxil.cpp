@@ -933,6 +933,7 @@ bool Module::finish(std::string& error) {
   if (!size_heap_handles(error)) return false;
   // The walks of the console's ray-tracing structures (the PC form; the console form keeps them).
   if (ray_queries_ && !ray_queries(error)) return false;
+  if (mesh_guard_ && !mesh_count_guard(error)) return false;
   if (dxc_layout_) {
     mesh_outputs();
     if (!chains_kept_) index_arrays();
@@ -2672,6 +2673,184 @@ void Module::hoist_common() {
       for (size_t g = 1; g < group.size(); ++g) forward_[insts_[group[g]].result] = first.result;
     }
   }
+}
+
+// A mesh program's counts made safe (the PC form, set_mesh_count_guard). The lift takes the console
+// compiler's own check off (1 and 1 where a count is 0 or past the record's maxima, a culled
+// primitive, the exports only where the counts are good), so the output stores can go in the ifs
+// that compute them (mesh_outputs). AMD's PC compiler puts back only the zero case (both 0 where
+// one is, gfx1200): a count past the maxima reaches the hardware's output request as it is, and
+// the GPU stands still (the frame lab's losses at indirect mesh dispatches, runs 183-236:
+// 327a80d5's count is min(start + 2^k, limit) - start, about 4 billion for a group past the
+// limit). Here each count, read anywhere after both are made, is 0 where the console's check
+// fails it (and at most the declared maximum where the PC form declares fewer): such a group
+// requests nothing and its ifs store nothing, as the console's draws nothing. The compute ifs and
+// the stores still test the same value, so mesh_outputs joins them as before.
+bool Module::mesh_count_guard(std::string& error) {
+  if (!mesh_guard_ || stage_ != Stage::Mesh || order_.empty()) return true;
+  const auto callee = [&](const Inst& in) -> const FunctionInfo& { return functions_[values_[in.ops[0]].bits]; };
+  const auto live = [&](const Inst& in) {
+    return in.op != Op::Read && in.op != Op::Write && (in.result == kNone || resolve(in.result) == in.result);
+  };
+  const auto is_call = [&](const Inst& in, std::string_view prefix) { return in.op == Op::Call && callee(in).name.starts_with(prefix); };
+  std::vector<Block> home(values_.size(), kNone);
+  uint32_t call = kNone;
+  for (const Block b : order_) {
+    for (const uint32_t pi : blocks_[b].phis) {
+      if (insts_[pi].result != kNone) home[insts_[pi].result] = b;
+    }
+    for (const uint32_t ii : blocks_[b].insts) {
+      const Inst& in = insts_[ii];
+      if (in.result != kNone) home[in.result] = b;
+      if (!live(in) || !is_call(in, "dx.op.setMeshOutputCounts")) continue;
+      if (call != kNone) {
+        error = "mesh count guard: SetMeshOutputCounts twice";
+        return false;
+      }
+      call = ii;
+    }
+  }
+  if (call == kNone) return true;  // no request: nothing is drawn
+  // The counts as the source gave them: through the capped form's UMin(n, declared) and the back
+  // end's WaveReadLaneFirst (what the guards read too, mesh_outputs' first_lane_of).
+  const auto source_of = [&](Value o, uint32_t declared) {
+    o = resolve(o);
+    for (int k = 0; k < 2 && values_[o].kind == ValueKind::Inst; ++k) {
+      const Inst& in = insts_[values_[o].bits];
+      uint64_t op = 0, d = 0;
+      if (is_call(in, "dx.op.binary.") && in.ops.size() == 4 && constant_int(in.ops[1], op) && op == 40 && constant_int(in.ops[3], d) && d == declared) {
+        o = resolve(in.ops[2]);
+      } else if (is_call(in, "dx.op.waveReadLaneFirst.") && in.ops.size() == 3) {
+        o = resolve(in.ops[2]);
+      } else {
+        break;
+      }
+    }
+    return o;
+  };
+  Value count[2];
+  bool varies[2];
+  for (int k = 0; k < 2; ++k) {
+    count[k] = source_of(insts_[call].ops[2 + k], mesh_guard_declared_[k]);
+    varies[k] = values_[count[k]].kind == ValueKind::Inst;
+  }
+  if (!varies[0] && !varies[1]) return true;  // the source's own constants
+  if (count[0] == count[1] && (mesh_guard_max_[0] != mesh_guard_max_[1] || mesh_guard_declared_[0] != mesh_guard_declared_[1])) {
+    error = "mesh count guard: one value for both counts, with different maxima";
+    return false;
+  }
+  const std::vector<Block> idom = idoms();
+  const auto dominates = [&](Block a, Block b) {
+    for (;;) {
+      if (a == b) return true;
+      if (b == order_[0] || idom[b] == kNone || idom[b] == b) return false;
+      b = idom[b];
+    }
+  };
+  // Where the later of the two is made: the start of its block's instructions (a phi), or just
+  // after it. Reads before that are the program's work with the count as the console has it
+  // (a count read before the other is made: 0058061c's vertex count); from there on every read
+  // takes the safe count. The request and every output store must come after it.
+  Block at = kNone;
+  size_t after = 0;
+  for (int k = 0; k < 2; ++k) {
+    if (!varies[k]) continue;
+    const Block b = home[count[k]];
+    if (b == kNone) {
+      error = "mesh count guard: a count made in no block";
+      return false;
+    }
+    const uint32_t di = static_cast<uint32_t>(values_[count[k]].bits);
+    size_t pos = 0;
+    if (insts_[di].op != Op::Phi) {
+      const auto& list = blocks_[b].insts;
+      pos = static_cast<size_t>(std::find(list.begin(), list.end(), di) - list.begin()) + 1;
+    }
+    if (at == kNone || (b == at && pos > after) || (b != at && dominates(at, b))) {
+      at = b;
+      after = pos;
+    } else if (b != at && !dominates(b, at)) {
+      error = "mesh count guard: the counts are made where neither comes first";
+      return false;
+    }
+  }
+  const auto is_count = [&](Value v) {
+    v = resolve(v);
+    return (varies[0] && v == count[0]) || (varies[1] && v == count[1]);
+  };
+  // After the counts: in a block they dominate, or in their own block from `after` on.
+  const auto past = [&](Block u, size_t i) { return u == at ? i >= after : dominates(at, u); };
+  // The operands that are values (as mesh_outputs reads them).
+  const auto operands = [&](const Inst& in) -> std::pair<size_t, size_t> {
+    const size_t n = in.op == Op::Extract ? 1
+                     : in.op == Op::Insert ? 2
+                     : in.op == Op::Br     ? 0
+                     : (in.op == Op::CondBr || in.op == Op::Switch) ? 1
+                                                                     : in.ops.size();
+    return {in.op == Op::Call ? 1 : 0, n};
+  };
+  // A group the check fails does nothing on the console but its work: a program that wrote
+  // memory (none of the 8291 mesh programs, 2026-12-13) would lose that work where its ifs test
+  // the safe count.
+  for (const Block u : order_) {
+    const auto& list = blocks_[u].insts;
+    for (size_t i = 0; i < list.size(); ++i) {
+      const Inst& in = insts_[list[i]];
+      if (!live(in) || in.op != Op::Call) continue;
+      if (is_call(in, "dx.op.bufferStore.") || is_call(in, "dx.op.rawBufferStore.") || is_call(in, "dx.op.textureStore") ||
+          is_call(in, "dx.op.atomicBinOp.") || is_call(in, "dx.op.atomicCompareExchange.")) {
+        error = "mesh count guard: a mesh program that writes memory";
+        return false;
+      }
+      const bool output = list[i] == call || is_call(in, "dx.op.storeVertexOutput.") || is_call(in, "dx.op.storePrimitiveOutput.") ||
+                          is_call(in, "dx.op.emitIndices");
+      if (output && !past(u, i)) {
+        error = "mesh count guard: an output written before the counts are made";
+        return false;
+      }
+    }
+  }
+  // bad = either 0 or past the record's maxima (the console's check); each count 0 where bad.
+  const Block scratch = block();
+  const Block was = cur_;
+  cur_ = scratch;
+  Value bad = kNone;
+  for (int k = 0; k < 2; ++k) {
+    const Value b = or_(cmp(Pred::IEq, count[k], u32(0)), cmp(Pred::IUgt, count[k], u32(mesh_guard_max_[k])));
+    bad = bad == kNone ? b : or_(bad, b);
+  }
+  Value safe[2];
+  for (int k = 0; k < 2; ++k) {
+    Value c = count[k];
+    const uint32_t declared = mesh_guard_declared_[k];
+    if (declared < mesh_guard_max_[k]) c = select(cmp(Pred::IUlt, c, u32(declared)), c, u32(declared));
+    safe[k] = select(bad, u32(0), c);
+  }
+  cur_ = was;
+  const std::vector<uint32_t> made(blocks_[scratch].insts.begin(), blocks_[scratch].insts.end());
+  blocks_[scratch].insts.clear();
+  const auto safe_of = [&](Value v) { return resolve(v) == count[0] ? safe[0] : safe[1]; };
+  for (const Block u : order_) {
+    for (const uint32_t pi : blocks_[u].phis) {
+      Inst& p = insts_[pi];
+      if (!live(p)) continue;
+      for (size_t k = 0; k + 1 < p.ops.size(); k += 2) {
+        if (is_count(p.ops[k]) && dominates(at, p.ops[k + 1])) p.ops[k] = safe_of(p.ops[k]);  // (at the end of its block)
+      }
+    }
+    const auto& list = blocks_[u].insts;
+    for (size_t i = 0; i < list.size(); ++i) {
+      Inst& in = insts_[list[i]];
+      if (!live(in) || !past(u, i)) continue;
+      const auto [lo, hi] = operands(in);
+      for (size_t q = lo; q < hi; ++q) {
+        if (is_count(in.ops[q])) in.ops[q] = safe_of(in.ops[q]);
+      }
+    }
+  }
+  auto& list = blocks_[at].insts;
+  list.insert(list.begin() + static_cast<std::ptrdiff_t>(after), made.begin(), made.end());
+  return true;
 }
 
 // A mesh program's outputs as its source wrote them: SetMeshOutputCounts first, then

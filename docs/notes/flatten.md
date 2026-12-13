@@ -348,16 +348,18 @@ replaces is kept in `cache\shaders\lifted-before-colour-1212`.
   took 52-75 ms a dispatch at the same rate (runs 197, 198), about 40% of all GPU time.
 
 **Not yet compared in a frame.** A lab replay of the old form against the new one did not work out
-(runs 232-235). Two lab bugs were found and fixed on the way:
-- `reload` never forgot a lifted program's pipeline: its key is `lifted <marker> <root>`, so the
-  lab kept running the program it had;
-- a second `stats` found no targets: textures dropped for the video memory budget had no host
-  texture before the replay; targets are now noted after the replay too.
+(runs 232-235). One lab bug was found and fixed on the way: `reload` never forgot a lifted
+program's pipeline (its key is `lifted <marker> <root>`), so the lab kept running the program it
+had. A second `stats` in run 232 found no targets only because the device was already lost by then
+(a lost device has no host textures), not a bug of its own.
 
 The old form is also not in the library for today's root signature, so the lab has to compile it,
 with 10 GB in the game process.
 
-A lab session also stalls the GPU sooner or later. Lists stand still with no compute program in
-them, then the device hangs (0x887a0006). This happened in runs 232, 234 and 235, and in run 183
-on December 11 with the old program, so it is the lab's own problem and still open. Until then,
-the flatten is proven by the GPU test above, which covers 75 programs including the lost copy.
+A lab session also stalled the GPU sooner or later: lists stood still, then the device hung
+(0x887a0006). The reports named no compute program only because lifted dispatches were never
+noted (list.cpp `note_dispatched` now). DRED stopped at an indirect mesh dispatch in runs 183,
+184, 186, 232, 233, 234 and 236. The cause was a mesh program's count past its maxima, which AMD's
+PC compiler sends to the hardware as it is (decompile-ms.md, "The PC form's count check"); with the
+check, run 237 replayed its frame 23 times with no loss. Run 235 ended otherwise (0x887a0007, a
+reset whose DRED looked at no list): not explained by this, open.

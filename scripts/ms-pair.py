@@ -25,7 +25,7 @@ import tempfile
 
 ROOT = "C:/Project Americas"
 LIFTED = ROOT + "/cache/shaders/lifted/"
-EXE = ROOT + "/build/lift-child/bin/am-shaders.exe"
+EXE = ROOT + "/build/release/bin/am-shaders.exe"  # the lifter the shared lifts come from (main's)
 DXC = ROOT + "/tools/rdts/RadeonDeveloperToolSuite-2026-10-02-1872/utils/dx12/dxc/v1.8.2505.1/dxc.exe"
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("ms_unread", os.path.join(HERE, "ms-unread.py"))

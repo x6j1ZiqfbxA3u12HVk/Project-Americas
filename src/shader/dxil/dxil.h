@@ -376,6 +376,13 @@ class Module {
   // output is unchanged.
   void set_dxc_layout() { dxc_layout_ = true; }
   void set_ray_queries() { ray_queries_ = true; }  // the PC form: walks to RayQuery (ray_query.cpp)
+  // The PC form of a mesh program whose console check the lift took off: its counts made 0 where
+  // that check failed them (mesh_count_guard). The record's maxima, then those declared.
+  void set_mesh_count_guard(uint32_t max_v, uint32_t max_p, uint32_t declared_v, uint32_t declared_p) {
+    mesh_guard_ = true;
+    mesh_guard_max_[0] = max_v, mesh_guard_max_[1] = max_p;
+    mesh_guard_declared_[0] = declared_v, mesh_guard_declared_[1] = declared_p;
+  }
   // The PC form: levels of the control flow joined at kJoinsToFlatten edges or more as one if per
   // block (flatten.cpp).
   void set_flatten() { flatten_ = true; }
@@ -416,6 +423,9 @@ class Module {
   void index_arrays();   // dxc_layout_: select chains on i == 1 .. N-1 as DXC's local array (alloca, stores, load)
   void sink_to_uses();   // dxc_layout_: values just before their first use
   void mesh_outputs();   // dxc_layout_: a mesh program's output stores in the ifs that compute them
+  bool mesh_count_guard(std::string& error);  // set_mesh_count_guard
+  bool mesh_guard_ = false;
+  uint32_t mesh_guard_max_[2] = {}, mesh_guard_declared_[2] = {};
   void remove_dead();    // what nothing with an effect reads, forwarded to undef
   bool ray_queries(std::string& error);  // ray_query.cpp: the walks of the console's structures to RayQuery (the PC form)
   bool size_heap_handles(std::string& error);  // kSizeFromUses

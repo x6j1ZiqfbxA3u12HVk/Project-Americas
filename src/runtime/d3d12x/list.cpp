@@ -1667,6 +1667,14 @@ bool op_left_out(const void* pipeline, const char* kind);  // the frame lab's "u
 // no root arguments change in them).
 void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c, bool compute = false);
 
+// The bound compute program among those the list runs (its submissions' programs: the reports of
+// lists still running and of a loss name them, note_submitted).
+void note_dispatched(HostList& h) {
+  if (h.dispatched.size() >= 64) return;
+  std::string m = compute_marker_of(h.pipeline);
+  if (std::find(h.dispatched.begin(), h.dispatched.end(), m) == h.dispatched.end()) h.dispatched.push_back(std::move(m));
+}
+
 void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, ID3D12PipelineState* pso, const RootSignatureDesc& rs,
                      const void* root_object, const Indirect* indirect) {
   if (indirect) {
@@ -1676,6 +1684,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
       return;
     }
     describe_if_asked(h, pso, rs, c, true);  // AMERICAS_DESCRIBE_DRAWS
+    note_dispatched(h);
     list->SetPipelineState(pso);
     const int64_t timed = timing_begin(list, [&] { return "lifted CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (indirect)"; });
     record_indirect(h, list, indirect);
@@ -1712,6 +1721,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
     return;
   }
   describe_if_asked(h, pso, rs, c, true);  // AMERICAS_DESCRIBE_DRAWS
+  note_dispatched(h);
   if (present::dred_enabled()) {
     note_name(h.dred_names, 0, "lifted " + compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) +
                                  "x" + std::to_string(gz) + h.dred_roots);
@@ -1816,10 +1826,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     note_skip("dispatch: no binding table");
     return;
   }
-  if (h.dispatched.size() < 64) {
-    std::string m = compute_marker_of(h.pipeline);
-    if (std::find(h.dispatched.begin(), h.dispatched.end(), m) == h.dispatched.end()) h.dispatched.push_back(std::move(m));
-  }
+  note_dispatched(h);
   const HostSplit* split = host_compute_split(h.pipeline);
   if (!h.compute_bound && !split) {
     list->SetComputeRootSignature(translated_root_signature());

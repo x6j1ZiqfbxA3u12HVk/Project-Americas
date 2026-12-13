@@ -3671,10 +3671,12 @@ struct Lifter {
         Value idx[3];
         // The back end packs EmitIndices' three indices in 10-bit fields and culls a primitive
         // with one past the vertices (`select(i >= n, 0x80000000, packed)`), its own check: the
-        // packed word's fields are the indices it was given (it checks them again).
+        // packed word's fields are the indices it was given (it checks them again). The console
+        // form only: AMD's PC compiler checks no index (D3D12 leaves one past the vertices
+        // undefined), so the PC form keeps the cull.
         const dxil::ValueInfo& xi = m.value(x0);
         uint32_t top = 0;
-        if (mesh_checked && xi.kind == dxil::ValueKind::Inst) {
+        if (mesh_checked && form == LiftForm::Console && xi.kind == dxil::ValueKind::Inst) {
           const dxil::Inst& in = m.inst(static_cast<uint32_t>(xi.bits));
           if (in.op == dxil::Op::Select && in.ops.size() == 3 && constant(in.ops[1], top) && (top >> 31)) {
             x0 = in.ops[2];
@@ -8210,6 +8212,9 @@ struct Lifter {
     // primitive below): DXC's SetMeshOutputCounts has the counts as the source gave them, and the
     // console compiler puts the check back (000c62f8: kept, it ran twice, the second time through
     // LDS). The flag is false from here: what reads it (the exports' `counts good` mask) folds.
+    // AMD's PC compiler puts back only the zero case, so the PC form has the check on the counts
+    // themselves instead (Module::mesh_count_guard; kept as the console has it, its masks keep the
+    // output stores out of the ifs that compute them: 2 KiB more LDS a group, 619 of 619 programs).
     {
       const auto sel = [&](Value x, Value& c, Value& t, Value& f) {
         const dxil::ValueInfo& vi = m.value(x);
@@ -8263,6 +8268,7 @@ struct Lifter {
           else if ((reg.kind == SKind::Mask || reg.kind == SKind::MaskHi) && is_good(reg.v)) reg.v = m.boolean(true);
         }
         mesh_checked = true;
+        if (form == LiftForm::Pc) m.set_mesh_count_guard(p.ms_max_vertices, p.ms_max_primitives, mesh_max_v, mesh_max_p);
       }
     }
     if (mesh_capped) {
