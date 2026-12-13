@@ -1350,26 +1350,10 @@ struct W {
 }
 
 // What the driver's pipeline compiles cost the process: with AM_PIPELINE_MEMORY set to a folder
-// of compiled programs (the shader service's dxil folder), the largest compute programs there
+// of compiled programs (the translator's dxil folder, rt<N>), the largest compute programs there
 // (AM_PIPELINE_MEMORY_COUNT, default 12) are made into pipelines one at a time, and the process
 // commit and the GPU's memory are logged around each. Nothing runs on the GPU. Without the
 // variable the test does nothing.
-// Not a test: builds the compute pipelines of the programs named in AM_PREBUILD (comma-separated
-// markers) into the pipeline library a game run loads (AM_PREBUILD_CACHE: the cache folder), as
-// the runtime describes them, one at a time with nothing else running, and saves it. For programs
-// whose pipelines the driver needs too much memory for next to a game run (13 MB of DXIL).
-TEST_CASE(d3d12x_prebuild_compute_pipelines) {
-  using namespace am;
-  char markers[4096] = {}, cache[1024] = {};
-  if (!GetEnvironmentVariableA("AM_PREBUILD", markers, sizeof markers) ||
-      !GetEnvironmentVariableA("AM_PREBUILD_CACHE", cache, sizeof cache)) {
-    return;
-  }
-  std::setvbuf(stdout, nullptr, _IONBF, 0);
-  if (!rt::present::host_gpu()) return;
-  CHECK(rt::d3d12x::prebuild_compute_pipelines(markers, std::filesystem::path(cache).wstring()) == 0);
-}
-
 TEST_CASE(d3d12x_driver_pipeline_memory) {
   using namespace am;
   char dir[1024] = {}, count_text[32] = {};
@@ -2230,95 +2214,6 @@ TEST_CASE(d3d12x_depth_texture_views_take_their_planes) {
     at.ptr += step;
   }
   CHECK(device->GetDeviceRemovedReason() == S_OK);
-}
-
-// Graphics and mesh pipelines are noted as recipes as runs make them; a prebuild makes them again
-// from the programs compiled then, as the runtime makes them: here a vertex and pixel pipeline
-// with an input layout, the same drawn as a rect list (with the generated geometry shader), a
-// mesh pipeline, and one whose pixel program is not compiled yet (left for a later prebuild).
-TEST_CASE(d3d12x_graphics_recipes_prebuild) {
-  using namespace am;
-  std::string why;
-  if (!host::dxc_available(&why) || !rt::present::host_gpu() || !translated_graphics_root_signature()) return;
-  const auto compile = [](const char* hlsl, const char* profile) { return host::compile_hlsl(hlsl, "main", profile).dxil; };
-  const std::vector<uint8_t> vs = compile(
-      "struct O { float4 p : SV_Position; float4 c : TEXCOORD0; };\n"
-      "O main(float4 p : POSITION0, float4 c : COLOR0) { O o; o.p = p; o.c = c; return o; }",
-      "vs_6_6");
-  const std::vector<uint8_t> ps = compile("float4 main(float4 p : SV_Position, float4 c : TEXCOORD0) : SV_Target { return c; }", "ps_6_6");
-  const std::vector<uint8_t> ms = compile(
-      "struct V { float4 p : SV_Position; float4 c : TEXCOORD0; };\n"
-      "[outputtopology(\"triangle\")] [numthreads(1, 1, 1)]\n"
-      "void main(out vertices V v[3], out indices uint3 t[1]) {\n"
-      "  SetMeshOutputCounts(3, 1);\n"
-      "  for (uint k = 0; k < 3; ++k) { v[k].p = float4(k, 0, 0, 1); v[k].c = float4(1, 1, 1, 1); }\n"
-      "  t[0] = uint3(0, 1, 2);\n"
-      "}",
-      "ms_6_6");
-  CHECK(!vs.empty() && !ps.empty() && !ms.empty());
-  if (vs.empty() || ps.empty() || ms.empty()) return;
-  const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("am-recipes-" + std::to_string(GetCurrentProcessId()));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  const std::filesystem::path programs = dir / "shaders" / "dxil" / ("rt" + std::to_string(am::shader::kTranslatorVersion));
-  std::filesystem::create_directories(programs, ec);
-  const std::string mv(48, 'a'), mp(48, 'b'), mm(48, 'c'), missing(48, 'd');
-  for (const auto& [m, code] : {std::pair{mv, &vs}, {mp, &ps}, {mm, &ms}}) {
-    std::ofstream(programs / (m + ".dxil"), std::ios::binary).write(reinterpret_cast<const char*>(code->data()), static_cast<std::streamsize>(code->size()));
-  }
-  D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-  d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-  d.SampleMask = UINT_MAX;
-  d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-  d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-  d.RasterizerState.DepthClipEnable = TRUE;
-  d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-  d.NumRenderTargets = 1;
-  d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-  d.SampleDesc.Count = 1;
-  GraphicsRecipe g;
-  g.vs = mv;
-  g.ps = mp;
-  g.states = d;
-  g.names = {"POSITION", "COLOR"};
-  for (UINT k = 0; k < 2; ++k) {
-    g.elements.push_back({nullptr, 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16 * k, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
-  }
-  GraphicsRecipe rect = g;
-  rect.rect_list = true;
-  GraphicsRecipe mesh;
-  mesh.mesh = true;
-  mesh.ms = mm;
-  mesh.ps = mp;
-  mesh.states = d;
-  GraphicsRecipe later = g;
-  later.ps = missing;
-  const std::filesystem::path file = dir / "d3d12" / "graphics-recipes.bin";
-  for (const GraphicsRecipe* r : {&g, &rect, &mesh, &later}) append_graphics_recipe(file, *r);
-  const std::vector<GraphicsRecipe> back = read_graphics_recipes(file);
-  CHECK(back.size() == 4);
-  if (back.size() == 4) {
-    CHECK(back[0].vs == mv && back[0].ps == mp && !back[0].mesh && !back[0].rect_list && back[1].rect_list && back[2].mesh && back[2].ms == mm);
-    CHECK(back[0].names.size() == 2 && back[0].names[1] == "COLOR" && back[0].elements[1].AlignedByteOffset == 16);
-    CHECK(back[0].states.RTVFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM && back[0].states.SampleMask == UINT_MAX);
-  }
-  CHECK(prebuild_graphics_pipelines(dir.wstring()) == 0);  // three built, one waiting: none failed
-  // Built again, they come from the library (when this test's folder holds it: an earlier test may
-  // have opened none): the names a recipe gives are the ones its pipelines were stored under.
-  const auto loaded = [] {
-    const std::string c = pipeline_cache_counts();
-    return std::strtoull(c.c_str() + c.find("library ") + 8, nullptr, 10);
-  };
-  if (std::filesystem::exists(dir / "d3d12" / "host-pipelines.bin")) {
-    const uint64_t before = loaded();
-    CHECK(prebuild_graphics_pipelines(dir.wstring()) == 0);
-    CHECK(loaded() - before == 3);
-  }
-  // The mesh maker's pipeline, as a run makes it.
-  ID3D12PipelineState* made = make_host_mesh_pipeline(ms, ps, d);
-  CHECK(made != nullptr);
-  if (made) made->Release();
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST_CASE(d3d12x_graphics_pipeline_from_files) {

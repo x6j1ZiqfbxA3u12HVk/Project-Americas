@@ -29,11 +29,9 @@
 //   am-shaders images [--out <dir>]
 //       Every image instruction of the corpus by its form and stage.
 //   am-shaders precompile [all] [refresh] [--out <dir>] [--raw <hlsl dir>]
-//   am-shaders serve [jobs] [demand] [--log <file>]
-//       The shader service, while the game runs: what it waits for first, then the rest.
 //       The programs the game's pipelines use (saved by the runtime in <cache>\shaders\runtime),
 //       or with `all` every program, translated with the runtime's binding and compiled to
-//       <cache>\shaders\dxil\rt<translator version>\<marker>.dxil, where the runtime loads them. Resumable.
+//       <cache>\shaders\dxil\rt<translator version>\<marker>.dxil (the translator's GPU tests read them). Resumable.
 
 #include <windows.h>
 
@@ -79,8 +77,7 @@ int usage() {
                "       am-shaders tsurvey [<programs to compile>] [--out <dir>] [--raw <hlsl dir>]\n"
                "       am-shaders ours-survey [<one container in N>] [--out <dir>]\n"
                "       am-shaders images [--out <dir>]\n"
-               "       am-shaders precompile [all] [refresh] [--out <dir>] [--raw <hlsl dir>]\n"
-               "       am-shaders serve [jobs]\n");
+               "       am-shaders precompile [all] [refresh] [--out <dir>] [--raw <hlsl dir>]\n");
   return 2;
 }
 
@@ -268,14 +265,13 @@ int wmain(int argc, wchar_t** argv) {
   fs::path out = config.cache_dir() / L"shaders" / L"pack";
   std::vector<std::wstring> positional;
   bool install = false;  // lift: validated PC forms into <cache>/shaders/lifted too
-  fs::path raw, log;  // --log: serve appends its output there too
+  fs::path raw;
   for (int i = 2; i < argc; ++i) {
     const std::wstring a = argv[i];
     if (a == L"--out" && i + 1 < argc) out = argv[++i];
     else if (a == L"--raw" && i + 1 < argc) raw = argv[++i];
     else if (a == L"--slots") tools::slot_form_for_all();
     else if (a == L"--install") install = true;
-    else if (a == L"--log" && i + 1 < argc) log = argv[++i];
     else if (!a.empty() && a[0] != L'-') positional.push_back(a);
     else return usage();
   }
@@ -308,20 +304,6 @@ int wmain(int argc, wchar_t** argv) {
     return tools::precompile(out, out.parent_path() / L"runtime",
                              out.parent_path() / L"dxil" / (L"rt" + std::to_wstring(shader::kTranslatorVersion)), all, raw,
                              refresh);
-  }
-  if (command == L"guard-loops" && positional.size() <= 1) {
-    const bool apply = !positional.empty() && positional[0] == L"apply";
-    return tools::invalidate_loops(out, out.parent_path() / L"runtime",
-                                   out.parent_path() / L"dxil" / (L"rt" + std::to_wstring(shader::kTranslatorVersion)), apply);
-  }
-  if (command == L"serve" && positional.size() <= 2) {
-    // serve [jobs] [demand]: what the game asks for first; when nothing waits, the rest of what
-    // its pipelines need (two workers kept free for its requests). `demand`: only what it asks for.
-    const bool everything = std::find(positional.begin(), positional.end(), L"demand") == positional.end();
-    const bool has_jobs = !positional.empty() && positional[0] != L"demand";
-    const unsigned jobs = has_jobs ? std::stoul(positional[0]) : std::max(1u, std::thread::hardware_concurrency() - 2);
-    return tools::serve(out, out.parent_path() / L"runtime",
-                        out.parent_path() / L"dxil" / (L"rt" + std::to_wstring(shader::kTranslatorVersion)), jobs, log, everything);
   }
   if (command == L"ours-survey" && positional.size() <= 1) {
     return tools::ours_survey(out, out.parent_path() / L"ours.json", positional.empty() ? 1 : std::stoul(positional[0]));

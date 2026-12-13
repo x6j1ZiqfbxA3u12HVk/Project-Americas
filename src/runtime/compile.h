@@ -1,15 +1,10 @@
 #pragma once
 
-// americas --compile [all]: every shader and pipeline the game needs, made before a game run, in
-// one program, in one order of priority, with a live view of the progress by kind (shaders,
-// compute, graphics and mesh pipelines: done, of how many, failed, what is being compiled now and
-// its size, the time left).
-//
-// The order: (1) the shaders the game's pipelines use (those runs waited for first, then the
-// largest), (2) the compute pipelines (those runs waited for, then those they dispatched),
-// (3) the graphics and mesh pipelines runs made (in the order they were first made); with
-// `all`, then every other shader and compute program. A pipeline is built after its shaders, so
-// none is left waiting for one.
+// americas --compile [lifted | lifted-used]: the lifted compute pipelines the game will ask for,
+// made before a game run, with a live view of the progress (done, of how many, failed, what is
+// being compiled now, the time left). `lifted`: every installed lifted compute program with the
+// title root signatures runs used; `lifted-used` (the default): only the programs game runs
+// dispatched (cache\d3d12\used.txt). Graphics and mesh pipelines are made by the runs.
 //
 // Pipelines are built in this executable: AMD's driver caches compiled pipelines per executable,
 // so only builds in americas.exe serve game runs. Its compiler can crash the process on a

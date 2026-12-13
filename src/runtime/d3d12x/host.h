@@ -127,14 +127,6 @@ bool load_lifted_pair(const std::string& name, std::vector<uint8_t>& dxil);
 void note_lifted_made(const std::vector<std::string>& markers, const char* kind);
 // "graphics N made, M refused; programs not lifted K", for the frame log.
 std::string lifted_pipeline_counts();
-// Builds translated compute pipelines, in this process (AMD's driver keeps what it compiles in a
-// cache of the executable's own): each named program in rt<N> (its parts when it has a .split:
-// "parts <n> group <bytes> record <bytes>", <marker>.part<i>.dxil, shader/translate.h), into the
-// pipeline library under `cache`, two at a time. `markers`: comma-separated; "large" for every
-// compute program in rt<N> over 256 KiB of DXIL; "wanted" for those runs waited for or
-// dispatched (wanted-first.txt, dispatched.txt); "all" for those, then every other compute
-// program in rt<N>, smallest first. Returns how many failed.
-int prebuild_compute_pipelines(const std::string& markers, const std::wstring& cache);
 // A title root signature a lifted compute pipeline was made or dispatched with, kept
 // for the prebuild below (<cache>\d3d12\title-roots\<hash>.rs, listed in compute.txt), once each;
 // with `marker`, the pair too (pairs.txt: "<marker> <hash>"), so the prebuild makes each program
@@ -149,8 +141,8 @@ void note_compute_title_root(const void* title_root, const std::string& marker =
 // runs dispatched (used.txt) first, then the rest, smallest first. `only`: one marker (the
 // supervisor's suspect), else all. Returns how many failed.
 int prebuild_lifted_compute(const std::wstring& cache, const std::string& only = std::string(), bool used_only = false);
-// A compute program a dispatch asked for (its pipeline is made then): listed in
-// rt<N>\dispatched.txt, for `americas --prebuild wanted`.
+// A compute program this run dispatched: "compute <marker>" in <cache>\d3d12\used.txt (started
+// anew each run, each program once, in first-use order), for `americas --compile lifted-used`.
 void note_dispatched(const std::string& marker);
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what);
 // A pipeline of lifted programs (`markers`) with a host root signature made from
@@ -183,29 +175,6 @@ const LiftedRoot* pipeline_root(const ID3D12PipelineState* pso);
 // 0), else target 0's SRC1 factors become its source's (D3D12 cannot do both: logged).
 void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]);
 
-// What a host graphics pipeline is made from, to make it again before a run (the driver takes
-// 10-35 s and up to 2 GB for one in game): its programs by marker (their DXIL may be compiled again
-// meanwhile: the prebuild takes what is there then), whether it is a mesh pipeline (MS, PS) and
-// drawn as a rect list, its states (pointers left out) and its input layout. Each pipeline a run
-// made was noted once in <cache>\d3d12\graphics-recipes.bin (translated runs, until 2026-12-13).
-struct GraphicsRecipe {
-  bool mesh = false, rect_list = false;
-  std::string vs, ps, ms;  // markers ("": none)
-  D3D12_GRAPHICS_PIPELINE_STATE_DESC states{};
-  std::vector<D3D12_INPUT_ELEMENT_DESC> elements;  // SemanticName from `names`
-  std::vector<std::string> names;
-};
-// Its name in logs, the skip list and requests.txt: "mesh <MS16> / <PS16>", "graphics <VS16> / <PS16>".
-std::string graphics_recipe_name(const GraphicsRecipe& r);
-// cache\d3d12\requests.txt: what the game asked for, across kinds, in the order first asked for
-// ("compute <marker>", "pipeline <recipe name>"): a compile takes them in that order.
-void note_request(const std::string& key);
-// What this run uses, in first-use order, each once: "pipeline <recipe name>" for every graphics
-// and mesh pipeline it makes, "compute <marker>" for every compute program it dispatches, in
-// <cache>\d3d12\used.txt (started anew each run). `americas --compile used` compiles only these.
-void note_used(const std::string& key);
-void append_graphics_recipe(const std::filesystem::path& file, const GraphicsRecipe& r);  // no check for one there
-std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& file);
 // A mesh pipeline (the translated mesh root signature filled in; lifted programs: the title's
 // `root_signature` made on the host) from its programs and the description's states (blend,
 // sample mask, rasterizer, depth, target and depth formats, samples): from the pipeline library,
@@ -213,14 +182,6 @@ std::vector<GraphicsRecipe> read_graphics_recipes(const std::filesystem::path& f
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
                                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result = nullptr,
                                              const void* root_signature = nullptr, const std::vector<std::string>& markers = {});
-// Builds every graphics and mesh pipeline runs noted (read_graphics_recipes) into the pipeline
-// library under `cache`, as the runtime makes them, before a run (americas --prebuild graphics).
-// Returns how many failed.
-int prebuild_graphics_pipelines(const std::wstring& cache);
-// Programs the build above put on current-form.txt (a pipeline using them is on the crash list):
-// the compile runs again so they take today's translation (shader/service.h).
-int current_form_added();
-
 // pipeline.cpp: a console pipeline's host pipeline (nullptr when there is none) and its console
 // root signature object. The console's own pipelines (slot 57) are made at their first draw, for
 // the render targets bound then.

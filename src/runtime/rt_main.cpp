@@ -3,15 +3,15 @@
 //   americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]
 //            [--allow-missing-cpu-features] [--console auto|series_s|series_x]
 //            [--memory-limit <MiB>] [--timeout <seconds>]
-//            [--compile [all | used | lifted | lifted-used]] [-- <title arguments>]
+//            [--compile [lifted | lifted-used]] [-- <title arguments>]
 //
 // --memory-limit caps the process's committed memory (a job object, which counts private memory;
 // the physical page pool holds itself to the same cap); --timeout ends the run after that many
 // seconds, report written. Both are for unattended test runs. --console overrides americas.ini.
-// --compile makes every shader and pipeline the game needs and ends, the title not run, with a
-// live view of the progress (compile.h); `all`: every program too; `used`: only what the last run
-// used (cache\d3d12\used.txt), in the order it used it; `lifted`: the lifted compute programs with
-// the title root signatures lifted runs kept (cache\d3d12\title-roots).
+// --compile makes the lifted compute pipelines before a run and ends, the title not run, with a
+// live view of the progress (compile.h); `lifted-used` (the default): the programs the last runs
+// dispatched (cache\d3d12\used.txt); `lifted`: every installed lifted compute program, with the
+// title root signatures runs kept (cache\d3d12\title-roots).
 //
 // Without --title it runs the executable MicrosoftGame.Config names in game_dir (americas.ini).
 
@@ -51,7 +51,7 @@ int usage() {
                "usage: americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]\n"
                "                [--allow-missing-cpu-features] [--console auto|series_s|series_x]\n"
                "                [--memory-limit <MiB>] [--timeout <seconds>]\n"
-               "                [--compile [all | used | lifted | lifted-used]] [-- <title arguments>]\n");
+               "                [--compile [lifted | lifted-used]] [-- <title arguments>]\n");
   return 2;
 }
 
@@ -107,8 +107,8 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
     } else if (a == L"--force-relocation") {
       options.force_relocation = true;
     } else if (a == L"--compile") {
-      // --compile [all | used | lifted | lifted-used]: an optional word after it.
-      compile = "wanted";
+      // --compile [lifted | lifted-used]: an optional word after it.
+      compile = "lifted-used";
       if (i + 1 < info->argc && (std::wstring(info->argv[i + 1]) == L"all" || std::wstring(info->argv[i + 1]) == L"used" ||
                                  std::wstring(info->argv[i + 1]) == L"lifted" || std::wstring(info->argv[i + 1]) == L"lifted-used")) {
         compile = narrow(info->argv[++i]);

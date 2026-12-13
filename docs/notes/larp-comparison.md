@@ -204,12 +204,13 @@ clears, memory and texel copies, indirect arguments, GPU uploads, the plane pass
 table's buffer (helpers take its address) and `flush_bindings` with its misses and feedback (the
 translator's GPU tests).
 
-Left for the user to decide (stale since runs are lifted only, not part of this step):
-- the translated prebuild (`americas --compile wanted|used|all`, `prebuild.ps1 -What used`):
-  graphics-recipes.bin is no longer written, and runs never load rt6;
-- the shader service (`am-shaders serve`, `scripts\shader-service.ps1`): it compiles translated
-  programs for that prebuild only;
-- `scripts\lab-variant.py`: it installs translated DXIL into rt6, which runs do not load.
+Removed afterwards at the user's word (2026-12-13), stale since runs are lifted only:
+- the translated prebuild (`americas --compile wanted|used|all`, `prebuild.ps1 -What used|all`,
+  graphics-recipes.bin, requests.txt, dispatched.txt, current-form rounds); `--compile` makes
+  lifted compute pipelines only (`lifted-used` by default, `lifted`);
+- the shader service (`am-shaders serve`, `guard-loops`, `scripts\shader-service.ps1`,
+  shader/service.h: current-form.txt and slot-form.txt moved to shader/translate.h);
+- `scripts\lab-variant.py`.
 
 Outside the code: the PC's page file. F:'s is set to a fixed 64 GiB, but F:
 has 57 GiB free, so Windows never made it. Runs 247-249 died at a commit cap of 20.8-23.4 GiB

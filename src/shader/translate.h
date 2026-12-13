@@ -27,6 +27,17 @@
 
 namespace am::shader {
 
+// <dxil dir>\current-form.txt: programs (markers, or "<ps>~<ms>") a pipeline uses that AMD's
+// compiler crashed on (the compile's pipeline step lists them). They take today's translation;
+// every other program keeps DXIL made from an older but equivalent form (TranslateInput's
+// entry_wqm_quad_reads), so such a change does not compile thousands of programs again.
+inline constexpr wchar_t kCurrentFormFile[] = L"current-form.txt";
+// <dxil dir>\slot-form.txt: programs (markers) that take the slot form (TranslateInput::slot_map,
+// docs/notes/slot-map.md), one a line. Listing one makes its DXIL stale once; others are as they
+// were. The runtime keeps the slot maps while any program is listed.
+inline constexpr wchar_t kSlotFormFile[] = L"slot-form.txt";
+
+
 // Bumped whenever the output for some input changes: part of the cache key.
 constexpr uint32_t kTranslatorVersion = 6;
 // The shader-visible heap slot of a null raw UAV (reads give zero, writes are dropped): title
