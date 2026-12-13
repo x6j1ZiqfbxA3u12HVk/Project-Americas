@@ -143,4 +143,8 @@ class TitleProcess {
 // The running title, for the wrappers.
 TitleProcess* process();
 
+// Another thread of ours stopped for a moment and its frames unwound (at most `max`; 0 when it
+// could not be stopped or read): the lab's profile.
+int sample_thread_stack(HANDLE thread, uint64_t* frames, int max);
+
 }  // namespace am::rt

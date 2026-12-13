@@ -36,6 +36,10 @@
 //   free <GiB>         the least recently used textures (none the frame uses) dropped until that
 //                      much video memory is freed: room for `vram` (replay once between)
 //   set NAME=VALUE     an environment switch (only those read at each use take it)
+//   profile [n]        n replays (10) with the lab's thread stopped every millisecond and its
+//                      frames unwound whole: the stacks, folded, in logs\lab\profile-<k>.txt
+//                      ("<samples>\t<leaf>;<caller>;..."; scripts\profile.py names them through
+//                      the linker map and sums them by function)
 //   resume [n]         the title goes on; with n, for n frames, then the lab captures again
 //   stats <texts>      a replay, then the statistics of the targets whose label holds one of the
 //                      comma-separated texts (NaN / infinite / negative counts; 1x1 values), no pictures
@@ -63,6 +67,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "runtime/d3d12x/commands.h"
@@ -248,7 +253,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, resume [n], quit",
+       "<name>, dump, stats <texts>, reload <marker prefix>, count <text>, depth-always <text>, depth-normal, watch <text>, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, profile [n], resume [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -279,6 +284,70 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
           logf("lab: frame replayed (%d of %d): translated and submitted in %.1f ms, done on the GPU after %.1f ms", k + 1, n, cpu, all);
           lab_timing_report();  // AMERICAS_GPU_TIMING: the replay's calls by program
         }
+      } else if (what == "profile") {
+        // Where the replay's CPU time goes, by function (the frame is CPU-bound in our layer: run
+        // 237, 220-300 ms a replay for 13,347 commands). A thread of its own stops this one every
+        // millisecond (a high-resolution timer); stacks are kept as addresses and named once
+        // after the replays, so the sampling costs microseconds.
+        int n = 10;
+        words >> n;
+        n = std::max(n, 1);
+        HANDLE me = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+        if (!me) {
+          logf("lab: profile: this thread cannot be opened (error %lu)", GetLastError());
+          continue;
+        }
+        std::map<std::vector<uint64_t>, uint64_t> stacks;
+        std::atomic<bool> stop{false};
+        uint64_t samples = 0;
+        std::thread sampler([&] {
+          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+          HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+          uint64_t frames[96];
+          while (!stop.load(std::memory_order_relaxed)) {
+            if (timer) {
+              LARGE_INTEGER due;
+              due.QuadPart = -10000;  // 1 ms
+              SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+              WaitForSingleObject(timer, INFINITE);
+            } else {
+              Sleep(1);
+            }
+            const int count = sample_thread_stack(me, frames, 96);
+            if (count <= 0) continue;
+            ++stacks[std::vector<uint64_t>(frames, frames + count)];
+            ++samples;
+          }
+          if (timer) CloseHandle(timer);
+        });
+        double cpu_total = 0, all_total = 0;
+        for (int k = 0; k < n; ++k) {
+          double cpu = 0, all = 0;
+          replay(&cpu, &all);
+          cpu_total += cpu;
+          all_total += all;
+        }
+        stop = true;
+        sampler.join();
+        CloseHandle(me);
+        show(nullptr);
+        static int profiles = 0;
+        const std::filesystem::path out = dir / ("profile-" + std::to_string(++profiles) + ".txt");
+        std::map<uint64_t, std::string> names;
+        std::ofstream f(out, std::ios::binary);
+        f << "# " << n << " replays, " << samples << " samples (1 ms), translated and submitted " << cpu_total / n << " ms, done on the GPU "
+          << all_total / n << " ms a replay\n";
+        for (const auto& [stack, count] : stacks) {
+          f << count << '\t';
+          for (size_t k = 0; k < stack.size(); ++k) {
+            auto it = names.find(stack[k]);
+            if (it == names.end()) it = names.emplace(stack[k], process()->describe_address(stack[k])).first;
+            f << (k ? ";" : "") << it->second;
+          }
+          f << '\n';
+        }
+        logf("lab: profile: %d replays (%.1f ms each translated and submitted, %.1f ms done on the GPU), %llu samples in %s", n, cpu_total / n,
+             all_total / n, static_cast<unsigned long long>(samples), out.string().c_str());
       } else if (what == "shot") {
         std::string name;
         words >> name;

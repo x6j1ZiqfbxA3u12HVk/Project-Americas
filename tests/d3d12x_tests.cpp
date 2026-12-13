@@ -2605,31 +2605,57 @@ static std::vector<uint8_t> psv0_container(const std::vector<std::array<uint32_t
 }
 
 // A lifted program's structure registers, from its PSV0 (kind 16), get ranges of their own marked
-// as structures; the rest of the table keeps its registers at their places.
-TEST_CASE(d3d12x_mark_structures_by_psv0) {
+// as structures; the rest of the table keeps its registers at their places. Its typed buffers
+// (SRVTyped 3 / UAVTyped 6 of kind 10) are marked in their ranges, which stay whole.
+TEST_CASE(d3d12x_mark_ranges_by_psv0) {
   const std::vector<uint8_t> blob = psv0_container({{4, 1, 5, 5, 16, 0},     // t5 space 1: a structure
-                                                    {3, 1, 3, 3, 10, 0}});   // t3 space 1: a typed buffer
+                                                    {3, 1, 3, 3, 10, 0},     // t3 space 1: a typed buffer
+                                                    {6, 1, 0, 0, 10, 0},     // u0 space 1: a typed RWBuffer
+                                                    {3, 1, 9, 9, 2, 0}});    // t9 space 1: a texture (no range: no mark)
   RootSignatureDesc d;
   RootParameter p;
   p.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   p.ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 3, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND});  // t3-t7 at 0
   p.ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND});  // u0 at 5
   d.parameters.push_back(p);
-  CHECK(mark_structures(d, blob, "test"));
+  CHECK(mark_ranges(d, blob, "test"));
   const std::vector<RootRange>& r = d.parameters[0].ranges;
   CHECK(r.size() == 4);
   CHECK(r[0].base_register == 3 && r[0].count == 2 && r[0].table_offset == 0 && !r[0].structure);
+  CHECK(r[0].typed == std::vector<uint32_t>{0});
+  CHECK(range_make_type(r[0], 0) == kRangeTypedSrv && range_make_type(r[0], 1) == D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
   CHECK(r[1].base_register == 5 && r[1].count == 1 && r[1].table_offset == 2 && r[1].structure);
-  CHECK(range_make_type(r[1]) == kRangeStructure);
-  CHECK(r[2].base_register == 6 && r[2].count == 2 && r[2].table_offset == 3 && !r[2].structure);
+  CHECK(range_make_type(r[1], 0) == kRangeStructure);
+  CHECK(r[2].base_register == 6 && r[2].count == 2 && r[2].table_offset == 3 && !r[2].structure && r[2].typed.empty());
   CHECK(r[3].type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && r[3].table_offset == 5);
+  CHECK(range_make_type(r[3], 0) == kRangeTypedUav);
+  CHECK(range_view_type(kRangeTypedUav) == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && range_view_type(kRangeTypedSrv) == D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
   CHECK(d.positions.empty());
+}
+
+// Two programs' typed marks on the same range merge into one range marked where either reads it
+// typed; the host root signature of the marked merge is not the unmarked one's.
+TEST_CASE(d3d12x_merge_typed_marks) {
+  RootSignatureDesc a;
+  RootParameter p;
+  p.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  p.ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0, 0});
+  a.parameters.push_back(p);
+  RootSignatureDesc b = a, plain = a;
+  a.parameters[0].ranges[0].typed = {1};
+  b.parameters[0].ranges[0].typed = {3};
+  const LiftedRoot* both = lifted_root_signature_of(nullptr, {a, b});
+  const LiftedRoot* none = lifted_root_signature_of(nullptr, {plain});
+  CHECK(both && none && both != none);
+  if (!both) return;
+  CHECK(both->desc.parameters.size() == 1 && both->desc.parameters[0].ranges.size() == 1);
+  CHECK((both->desc.parameters[0].ranges[0].typed == std::vector<uint32_t>{1, 3}));
 }
 
 // Hit-triangle positions: raw SRVs in space 2 no slot of the program's root signature holds are
 // root SRVs of ours, t0 the arena, t(1 + n) the instance table of the n-th structure register;
 // merged after every slot of the title's.
-TEST_CASE(d3d12x_mark_structures_positions) {
+TEST_CASE(d3d12x_mark_ranges_positions) {
   const std::vector<uint8_t> blob = psv0_container({{4, 0, 356, 356, 16, 0},  // t356: the second structure
                                                     {4, 0, 355, 355, 16, 0},  // t355: the first
                                                     {4, 2, 0, 2, 11, 0},      // t0-t2 space 2: positions
@@ -2645,7 +2671,7 @@ TEST_CASE(d3d12x_mark_structures_positions) {
   view.shader_register = 9;
   view.space = kPositionsSpace;
   d.parameters.push_back(view);
-  CHECK(mark_structures(d, blob, "test"));
+  CHECK(mark_ranges(d, blob, "test"));
   CHECK(d.positions.size() == 3);
   if (d.positions.size() != 3) return;
   CHECK(d.positions[0].shader_register == 0 && d.positions[0].positions == kPositionsArena);

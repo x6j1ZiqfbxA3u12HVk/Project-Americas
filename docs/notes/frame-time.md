@@ -297,3 +297,31 @@ CPU reads 88 ms, lazy-pool copies 62 ms a submission): while the world streams, 
 by the uploads' work, not the hops. A/B with the same switches (runs 167 and 169, the same replay):
 the storage's 100,000th request ~20 s sooner, the 160,000th ~10 s sooner. Next: the uploads' CPU
 reads and lazy-pool copies (why ~1 GB/s on every core: the lazy pages' first touch faults).
+
+### Run 240: where a lab replay's CPU time goes (the lab `profile`, 2026-12-13)
+
+The frame lab's new `profile [n]` (replay.cpp) samples the lab thread every millisecond during n
+replays. scripts\profile.py sums the samples by function through the linker map, self and
+inclusive (`--under <text>` for one subtree).
+
+Run 240's captured frame: 14,915 commands, 256 ms a replay.
+- **upkeep_for_submission: 82%.**
+  - the `pick_live` walk 20%;
+  - hashing (`checksum_span`, `checksum_of`) 28%;
+  - end_upkeep 15.5%;
+  - `gpu_bytes_at` 10%;
+  - the rest waiting on the upload workers.
+- **The commands themselves (`forward`): 12%**, about 32 ms.
+
+With `set AMERICAS_CPU_TIMING=1`, 2 replays: 225 submissions, 162 upkeeps of about 1.6 ms each;
+live hashes 167 ms (the walk 75 ms), end_upkeep 72 ms.
+
+In 5 s of the frozen lab the upkeeps uploaded:
+- copies and loads: 995, 392 MiB;
+- GPU writes and maps: 2,733, 1.2 GiB;
+- live checks: 1,761, 307 MiB.
+
+**The lab overstates the upkeep.** A replay submits about 112 times. The game batches a frame
+into about 6 submissions (runs 168-169), and each submission pays one upkeep. In the game the
+upkeep's cost is the streaming uploads (above); in the lab it is the per-submission walk and
+hashes, paid 112 times. To be measured in the game, not the lab, before it is changed.

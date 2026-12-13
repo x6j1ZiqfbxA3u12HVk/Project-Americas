@@ -299,20 +299,20 @@ ComPtr<ID3D12Resource> Bindings::ring_buffer(Ring& ring, uint64_t size, bool cpu
   // for the world's first uploads and kept it, 4 GiB of commit, while later upkeeps asked tens of
   // MiB). As when it grows, the old heap stays with the buffers placed in it until the GPU is past
   // them.
+  // Sizes in whole placement units (64 KiB), not powers of 2: run 240's upkeeps asked 284 and
+  // 341 MiB once, and both rings became 1 GiB where twice the ask, 568 and 682 MiB, was the need.
+  const auto units = [](uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; };
   ring.window_peak = std::max(ring.window_peak, need);
   uint64_t shrink_to = 0;
   if (++ring.window_asks >= kRingWindow) {
-    uint64_t fits = kAlign;
-    while (fits < ring.window_peak * 2) fits <<= 1;
+    const uint64_t fits = units(ring.window_peak * 2);
     if (ring.heap && fits * 2 <= ring.size) shrink_to = fits;
     ring.window_peak = ring.window_asks = 0;
   }
   if (at == UINT64_MAX || shrink_to) {
     // Outgrown (or none yet): a new heap twice what it had or what this upkeep needs. The old one
     // stays with the buffers placed in it until the GPU is past them.
-    uint64_t grow = shrink_to ? std::max(shrink_to, need * 2) : std::max<uint64_t>(ring.size * 2, need * 2);
-    uint64_t rounded = kAlign;
-    while (rounded < grow) rounded <<= 1;
+    const uint64_t rounded = units(shrink_to ? std::max(shrink_to, need * 2) : std::max<uint64_t>(ring.size * 2, need * 2));
     D3D12_HEAP_DESC hd{};
     hd.SizeInBytes = rounded;
     hd.Properties.Type = cpu_written ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT;

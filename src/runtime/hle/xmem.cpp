@@ -137,19 +137,44 @@ bool commit_buffer(const void* buffer, DWORD size) {
   return false;
 }
 
+// How a handle was opened, as the kernel keeps it (FileModeInformation): unbuffered (0x8: the
+// buffer, size and offset must be sector-aligned) and synchronous (0x10 / 0x20; neither: an
+// overlapped handle, which a read without an OVERLAPPED fails with error 87).
+ULONG file_mode(HANDLE file) {
+  struct Status {
+    LONG status;
+    ULONG_PTR information;
+  };
+  using Query = LONG(NTAPI*)(HANDLE, Status*, void*, ULONG, int);
+  static const auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile"));
+  ULONG mode = 0;
+  Status io{};
+  if (!query || query(file, &io, &mode, sizeof mode, 16 /* FileModeInformation */) < 0) return ~0u;
+  return mode;
+}
+
 // The first failures are logged: the game retries some reads forever (Sleep(1) on any error but
-// 6, 38 and 87), so a read that keeps failing stalls it silently.
-void note_read_failure(const char* where, LPVOID buffer, DWORD size, DWORD error) {
+// 6, 38 and 87), so a read that keeps failing stalls it silently. The file, the offset asked and
+// the handle's mode say which rule the read broke.
+void note_read_failure(const char* where, HANDLE file, LPVOID buffer, DWORD size, const OVERLAPPED* overlapped, DWORD error) {
   static std::atomic<int> told{0};
-  if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-    logf("files: ReadFile failed (%s) into %p, %lu bytes: error %lu", where, buffer, static_cast<unsigned long>(size),
-         static_cast<unsigned long>(error));
+  if (told.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+  wchar_t path[MAX_PATH * 2] = L"?";
+  if (const DWORD n = GetFinalPathNameByHandleW(file, path, static_cast<DWORD>(std::size(path)), FILE_NAME_NORMALIZED); !n || n >= std::size(path)) {
+    path[0] = L'?';
+    path[1] = 0;
   }
+  LARGE_INTEGER at{};
+  const bool here = !overlapped && SetFilePointerEx(file, {}, &at, FILE_CURRENT);
+  const uint64_t offset = overlapped ? (uint64_t{overlapped->OffsetHigh} << 32 | overlapped->Offset) : here ? static_cast<uint64_t>(at.QuadPart) : ~uint64_t{0};
+  logf("files: ReadFile failed (%s) into %p, %lu bytes at offset 0x%llx%s of %s (mode 0x%lx): error %lu", where, buffer,
+       static_cast<unsigned long>(size), static_cast<unsigned long long>(offset), overlapped ? " (overlapped)" : "", narrow(path).c_str(),
+       static_cast<unsigned long>(file_mode(file)), static_cast<unsigned long>(error));
 }
 
 BOOL WINAPI my_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD read, LPOVERLAPPED overlapped) {
   if (!commit_buffer(buffer, size)) {
-    note_read_failure("committing the buffer", buffer, size, GetLastError());
+    note_read_failure("committing the buffer", file, buffer, size, overlapped, GetLastError());
     return FALSE;
   }
   mem::release_for_host_write(buffer, size);  // the kernel's write would not fault: it would fail
@@ -157,7 +182,7 @@ BOOL WINAPI my_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD read, LP
   const BOOL ok = ReadFile(file, buffer, size, read, overlapped);
   if (!ok) {
     const DWORD error = GetLastError();
-    note_read_failure("the read", buffer, size, error);
+    note_read_failure("the read", file, buffer, size, overlapped, error);
     SetLastError(error);
   }
   return ok;

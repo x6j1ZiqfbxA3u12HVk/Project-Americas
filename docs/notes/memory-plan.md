@@ -427,6 +427,44 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
      frame rate falls to 3 a second. About 1.4 GiB of driver command memory goes with them
      (Application chunks with no resource: 504 MiB on the card, 859 MiB in RAM).
 
+4. *Run 239 took the PC down (2026-12-13).*
+   - **At its start** the system had only 20.7 GiB of commit room. Run 238 had 28.3 GiB, so
+     other programs held about 7.6 GiB more. The commit limit is 37.8 GiB: 23.9 GiB of RAM and a
+     fixed 14 GB pagefile.
+   - **At frame 1848:** process commit 16.5 GiB, GPU shared 3.7 GiB (DXGI's budget had shrunk
+     from 15.1 to 13.2 GiB), 3.4 GiB of RAM free.
+   - **Then:** our limit refused a 64 KiB commit (the limit is the room at start, 20.7 GiB), and
+     the title failed (an access violation at game+0x4684d5 on a reserved page of a mapped view).
+   - **The bugcheck** (minidump in `logs\minidump\121326-18625-01.dmp`): 0xC2 BAD_POOL_CALLER,
+     P1 0x61. An NTFS SetEndOfFile sent a TRIM (DSM IOCTL) down the storage stack.
+     storport!RaUnitStorageDataSetManagementIoctl asked StorAllocateContiguousIoResources for a
+     DMA common buffer. Under the exhausted memory that allocation failed, and its error path
+     (MmFreeContiguousMemory) bugchecked. The disk's miniport is Intel's inbox RST driver
+     (iaStorAVC 15.44, 2019). That is Windows' code; the trigger is the system out of memory.
+   - So our footprint is what to cut. Run 240 (27.8 GiB of room at its start) at frame 1757:
+     - process commit 18.5 GiB, and beside it the title's sections, 4.2 GiB touched: about
+       23 GiB of the system's commit, against the Series S's 7.8 GiB for the game;
+     - the ledger's video memory, 10.0 GiB:
+       - textures 3.8 GiB, for 5.2 GiB of title memory (3.1 GiB of it described again by
+         26,921 textures);
+       - targets 2.2 GiB (1,371);
+       - the upkeeps' staging ring 1.0 GiB;
+       - lazy tiles 1.2 GiB;
+       - card pages 832 MiB;
+       - scratch 464 MiB;
+       - ray-tracing structures 548 MiB (programs read them: 2,228 structure SRVs made, with the
+         game's ray tracing off);
+     - in RAM: the upload ring 1.0 GiB; the driver's command memory 1.0 GiB (890 host lists,
+       908 allocators); heaps 2.3 GiB.
+   - **The rings, sized to need (built 2026-12-13).** In run 240 one upkeep asked 284 MiB of
+     staging and another 341 MiB of uploads. Each ring was made anew at twice the ask, rounded up
+     to a power of 2: 1 GiB each. Rings are now sized in whole 64 KiB units: 576 and 704 MiB for
+     those asks, about 770 MiB less at the peak.
+   - **Not done: waiting for the GPU instead of growing.** A ring that is full only because the
+     GPU has not passed its oldest span would wait for that span's fence. The upkeep holds the
+     bindings' lock, though. The GPU's queued work can wait on a fence that a title thread
+     signals, and that thread may need the lock, so the wait could deadlock.
+
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
 commit for video memory, so every GiB less on the card is a GiB less commit.

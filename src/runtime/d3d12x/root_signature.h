@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -33,16 +34,37 @@ struct RootRange {
   uint32_t flags = 0;  // from 1.1
   uint32_t table_offset = 0;
   // An SRV the lifted program reads as a ray-tracing structure (its PSV0 resource of kind 16,
-  // RTAccelerationStructure; mark_structures): not serialized (D3D12's ranges do not say it); its
+  // RTAccelerationStructure; mark_ranges): not serialized (D3D12's ranges do not say it); its
   // slots are made as views of structures (native_views.cpp), never as the buffer the title's
   // descriptor names.
   bool structure = false;
+  // The registers of the range (from base_register, sorted) the lifted programs read as typed
+  // buffers (PSV0 typed SRVs and UAVs of kind TypedBuffer: Buffer, RWBuffer; mark_ranges): their
+  // slots are made as typed views in the format the title's descriptor names (a V#'s own, which
+  // the console's typed loads and stores convert by), not as the raw or structured view its other
+  // fields describe (through which a typed load reads nothing). Not serialized; marks, not a split
+  // range, so a VS and PS pair whose ranges are the same merge whatever each reads typed.
+  std::vector<uint32_t> typed;
 };
 
-// The type a range's slots are made as (native_views.cpp): its D3D12 range type, or
-// kRangeStructure for a structure's.
+// The type a range's slot j is made as (native_views.cpp): its D3D12 range type, kRangeStructure
+// for a structure's, kRangeTypedSrv or kRangeTypedUav for a typed buffer's.
 constexpr uint32_t kRangeStructure = 4;
-inline uint32_t range_make_type(const RootRange& r) { return r.structure ? kRangeStructure : r.type; }
+constexpr uint32_t kRangeTypedSrv = 5;
+constexpr uint32_t kRangeTypedUav = 6;
+inline uint32_t range_make_type(const RootRange& r, uint32_t j) {
+  if (r.structure) return kRangeStructure;
+  if (!r.typed.empty() && std::binary_search(r.typed.begin(), r.typed.end(), j)) {
+    return r.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? kRangeTypedUav : kRangeTypedSrv;
+  }
+  return r.type;
+}
+// The D3D12 range type of a make type's views (a structure's and a typed SRV's: SRV).
+inline uint32_t range_view_type(uint32_t make) {
+  return make == kRangeStructure || make == kRangeTypedSrv ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+         : make == kRangeTypedUav                          ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                                                           : make;
+}
 
 struct RootParameter {
   uint32_t type = 0;  // D3D12_ROOT_PARAMETER_TYPE
@@ -52,7 +74,7 @@ struct RootParameter {
   uint32_t constants = 0;  // 32-bit values, for root constants
   uint32_t flags = 0;      // descriptors, from 1.1
   std::vector<RootRange> ranges;  // descriptor tables
-  // A root SRV of ours for a lifted program's hit-triangle positions (mark_structures; after the
+  // A root SRV of ours for a lifted program's hit-triangle positions (mark_ranges; after the
   // title's slots, never set by the title): kPositionsArena, or kPositionsTable, the instance table
   // of the structure at register structure_register, space structure_space. Not serialized.
   uint32_t positions = 0;
@@ -70,7 +92,7 @@ struct RootSignatureDesc {
   uint32_t flags = 0;
   std::vector<RootParameter> parameters;
   std::vector<D3D12_STATIC_SAMPLER_DESC1> samplers;  // Flags is 0 before 1.2
-  // A lifted program's root SRVs for hit-triangle positions (mark_structures): merged after every
+  // A lifted program's root SRVs for hit-triangle positions (mark_ranges): merged after every
   // slot (merge_lifted). Not serialized.
   std::vector<RootParameter> positions;
 };
@@ -82,9 +104,10 @@ std::vector<uint8_t> serialize_root_signature(const RootSignatureDesc& desc);
 bool parse_root_signature(const void* data, size_t size, RootSignatureDesc& out);
 // A lifted program's root signature (`desc`, its .rs) marked by its DXIL's PSV0: each table
 // register it reads as a ray-tracing structure gets a range of its own with `structure` set; each
-// raw SRV in kPositionsSpace no slot of `desc` holds is a root SRV of ours (desc.positions).
-// False (logged once) when the DXIL has no PSV0 to read; `desc` is then unmarked.
-bool mark_structures(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, const std::string& marker);
+// it reads as a typed buffer is marked in its range's `typed`; each raw SRV in kPositionsSpace no
+// slot of `desc` holds is a root SRV of ours (desc.positions). False (logged once) when the DXIL
+// has no PSV0 to read; `desc` is then unmarked.
+bool mark_ranges(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, const std::string& marker);
 
 // d3d12_xs!D3D12SerializeVersionedRootSignature(description, blob, error blob).
 HRESULT WINAPI serialize_versioned_root_signature(const void* desc, void** blob, void** error_blob);

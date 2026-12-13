@@ -353,13 +353,19 @@ program's pipeline (its key is `lifted <marker> <root>`), so the lab kept runnin
 had. A second `stats` in run 232 found no targets only because the device was already lost by then
 (a lost device has no host textures), not a bug of its own.
 
-The old form is also not in the library for today's root signature, so the lab has to compile it,
-with 10 GB in the game process.
-
 A lab session also stalled the GPU sooner or later: lists stood still, then the device hung
 (0x887a0006). The reports named no compute program only because lifted dispatches were never
 noted (list.cpp `note_dispatched` now). DRED stopped at an indirect mesh dispatch in runs 183,
-184, 186, 232, 233, 234 and 236. The cause was a mesh program's count past its maxima, which AMD's
-PC compiler sends to the hardware as it is (decompile-ms.md, "The PC form's count check"); with the
-check, run 237 replayed its frame 23 times with no loss. Run 235 ended otherwise (0x887a0007, a
-reset whose DRED looked at no list): not explained by this, open.
+184, 186, 232, 233, 234 and 236. Two causes, both in mesh programs (decompile-ms.md, "The PC
+form's count check"): a count past the maxima, which AMD's PC compiler sends to the hardware as it
+is (run 237, with the check: 23 replays, no loss), and counts that differ across a group, where a
+lane stored past what thread 0 asked for (run 238's sixth replay; now thread 0's counts for every
+thread). Run 235 ended otherwise (0x887a0007, a reset whose DRED looked at no list): not explained
+by this, open.
+
+**Run 238, old against new.** The old form loaded from the library (it is there for the root
+signature runs use, 5e237b57: `prebuild -What lifted-used` found it, 0.0 s) and ran in a replay
+(279 ms in all). Its stats could not be taken: the next replay hung at a mesh dispatch (above),
+before them. The new form's two stats replays differ from each other in 42 of 66 targets (the
+frame's history moves each replay; largest relative change 0.375 on a 1280x720 target), so a
+comparison has to beat that noise: stats new, new, old, old, new.

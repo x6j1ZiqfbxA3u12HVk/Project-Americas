@@ -1023,6 +1023,15 @@ bool system_module(const std::string& where) {
 
 }  // namespace
 
+int sample_thread_stack(HANDLE thread, uint64_t* frames, int max) {
+  if (SuspendThread(thread) == static_cast<DWORD>(-1)) return 0;
+  CONTEXT ctx{};
+  ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+  const int count = GetThreadContext(thread, &ctx) ? unwind_frames(ctx, frames, max) : 0;
+  ResumeThread(thread);
+  return count;
+}
+
 void TitleProcess::start_sampler(unsigned seconds) {
   if (!seconds) return;
   std::thread([this, seconds] {

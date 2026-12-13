@@ -1134,7 +1134,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
         break;
     }
   }
-  // Hit-triangle positions (mark_structures): root SRVs of ours after the title's slots. An
+  // Hit-triangle positions (mark_ranges): root SRVs of ours after the title's slots. An
   // instance table is the one of the top level the program's structure slot shows: the structure
   // the title's descriptor in that slot names (native_structure_at), as its slot was made.
   for (size_t k = title_rs.parameters.size(); k < rs.parameters.size(); ++k) {

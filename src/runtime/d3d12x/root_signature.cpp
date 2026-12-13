@@ -548,6 +548,13 @@ bool merge_lifted(const RootSignatureDesc* title, const std::vector<RootSignatur
             }
             have = true;
             m.structure = m.structure || r.structure;
+            // Typed where any program reads it typed (the other reads no typed view as raw: a
+            // census in native_views.cpp counts the slots a typed range found otherwise).
+            if (!r.typed.empty()) {
+              std::vector<uint32_t> both;
+              std::set_union(m.typed.begin(), m.typed.end(), r.typed.begin(), r.typed.end(), std::back_inserter(both));
+              m.typed = std::move(both);
+            }
           }
           if (!have) q.ranges.push_back(r);
         }
@@ -635,11 +642,17 @@ const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const
   }
   static std::mutex lock;
   static std::map<std::vector<uint8_t>, std::unique_ptr<LiftedRoot>> made;  // never freed: pipelines keep pointers
-  // Keyed by the blob and the structure marks (which the blob does not hold): one host root
-  // signature per blob would bind a structure's slots as another program's buffers.
+  // Keyed by the blob and the structure and typed marks (which the blob does not hold): one host
+  // root signature per blob would bind a structure's or a typed buffer's slots as another
+  // program's buffers.
   std::vector<uint8_t> key = blob;
   for (const RootParameter& p : d.parameters) {
-    for (const RootRange& r : p.ranges) key.push_back(r.structure ? 1 : 0);
+    for (const RootRange& r : p.ranges) {
+      key.push_back(r.structure ? 1 : 0);
+      const uint32_t typed = static_cast<uint32_t>(r.typed.size());
+      key.insert(key.end(), reinterpret_cast<const uint8_t*>(&typed), reinterpret_cast<const uint8_t*>(&typed) + 4);
+      for (const uint32_t j : r.typed) key.insert(key.end(), reinterpret_cast<const uint8_t*>(&j), reinterpret_cast<const uint8_t*>(&j) + 4);
+    }
     if (p.positions) {
       for (const uint32_t v : {p.positions, p.structure_register, p.structure_space}) key.insert(key.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 4);
     }
@@ -663,7 +676,7 @@ const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const
   return e.get();
 }
 
-bool mark_structures(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, const std::string& marker) {
+bool mark_ranges(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, const std::string& marker) {
   std::string error;
   const auto c = shader::parse_container(dxil, error);
   const shader::Part* psv0 = c ? c->find("PSV0") : nullptr;
@@ -719,6 +732,31 @@ bool mark_structures(RootSignatureDesc& desc, const std::vector<uint8_t>& dxil, 
         }
       }
       if (!found) say_once("program " + marker + ": structure t" + std::to_string(reg) + " space " + std::to_string(res.space) + " is in no range of its root signature");
+    }
+  }
+  // Typed buffers (PSV0 SRVTyped 3 or UAVTyped 6 of kind TypedBuffer 10): marked in their table
+  // range's `typed` (a root view cannot be typed in D3D12, and the lift binds none so).
+  constexpr uint32_t kSrvTyped = 3, kUavTyped = 6, kTypedBuffer = 10;
+  for (const shader::LiftResource& res : info.resources) {
+    if (res.kind != kTypedBuffer || (res.type != kSrvTyped && res.type != kUavTyped)) continue;
+    const uint32_t want = res.type == kSrvTyped ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    const char letter = res.type == kSrvTyped ? 't' : 'u';
+    for (uint32_t reg = res.lo; reg <= res.hi && reg != UINT32_MAX; ++reg) {
+      bool found = false;
+      for (RootParameter& p : desc.parameters) {
+        if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+        for (RootRange& r : p.ranges) {
+          if (r.type != want || r.space != res.space || reg < r.base_register || (r.count != UINT32_MAX && reg - r.base_register >= r.count)) continue;
+          found = true;
+          const uint32_t j = reg - r.base_register;
+          const auto at = std::lower_bound(r.typed.begin(), r.typed.end(), j);
+          if (at == r.typed.end() || *at != j) r.typed.insert(at, j);
+        }
+      }
+      if (!found) {
+        say_once("program " + marker + ": typed buffer " + letter + std::to_string(reg) + " space " + std::to_string(res.space) +
+                 " is in no table range (a root view or the heap): made as the title's descriptor says, not typed");
+      }
     }
   }
   // Hit-triangle positions: raw SRVs in kPositionsSpace the title's slots do not hold. t0 the

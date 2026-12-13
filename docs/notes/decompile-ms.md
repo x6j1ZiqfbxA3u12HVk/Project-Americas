@@ -239,6 +239,27 @@ captured (197 lists), then replayed 23 times (1, 1, 1, 10, 10), each done on the
 ms. No loss, no failed pipeline. The changed mesh pipelines compiled in the game once: 32 draws
 waited for theirs, 3.4 s in all.
 
+**Run 238: one cause left.** Its sixth replay hung (0x887a0006) at an indirect mesh dispatch of
+MS 5ff180d5 (MS_VS_TransformD_8f670aab, 327a80d5's family, with the check) and PS 984880d5
+(PS_DeferredTextured_edc1bca3), the pipeline run 232 hung at too. Neither program has a loop or
+a barrier. The counts are not the same across the group: where the record's flag (cbuffer word
+>> 29) is not 0, a group's start is `base + tid / (W + 1)`, so every count read from it can
+differ by lane. The hardware is asked for thread 0's (AMD's compiler sends wave 0's first lane,
+as the console's back end does: `v_readfirstlane`), but each lane's stores test its own count
+(`tid < n`; the console's exports test each wave's first-lane copy). A lane whose count is larger
+stores past what was asked for; the primitive export has no other guard. The game's data never
+makes the counts differ (its draws would hang the same way, and thousands run in every run);
+the lab's replays start from buffers the last replay left.
+
+**Thread 0's counts for every thread** (`mesh_count_guard`, after the check): `if (tid == 0)
+lds = counts; barrier; counts = lds` at the point where both counts are made, and every later
+read takes those. That is what the hardware is asked for, and in the game's data the same value
+each lane had. ref\larp does the same where it cannot prove the counts uniform (`lds_slot`: 8
+bytes of LDS and a group barrier). The barrier wants every thread through that point once: no way
+from the entry to an end past it, none from it back to it (else the lift refuses; none of the
+8,694 does). The broadcast is before the first compute if, so `mesh_outputs` still joins the
+stores to it.
+
 ## Tools added (scripts\)
 
 - `memgate.py`: the memory gate (while americas.exe runs, a job starts only when free physical

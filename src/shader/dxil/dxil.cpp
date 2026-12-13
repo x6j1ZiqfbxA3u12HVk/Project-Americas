@@ -2810,6 +2810,35 @@ bool Module::mesh_count_guard(std::string& error) {
       }
     }
   }
+  // The broadcast's barrier wants every thread through `at` once: no way from the entry to an end
+  // past it, and no way from it back to it.
+  std::vector<std::vector<Block>> succ(blocks_.size());
+  for (const Block b : order_) {
+    for (const Block q : blocks_[b].preds) {
+      if (std::find(succ[q].begin(), succ[q].end(), b) == succ[q].end()) succ[q].push_back(b);
+    }
+  }
+  const auto reaches = [&](Block from, const auto& stop, Block avoid) {
+    std::vector<uint8_t> seen(blocks_.size(), 0);
+    std::vector<Block> work{from};
+    while (!work.empty()) {
+      const Block b = work.back();
+      work.pop_back();
+      if (b == avoid || seen[b]) continue;
+      seen[b] = 1;
+      if (stop(b)) return true;
+      for (const Block s : succ[b]) work.push_back(s);
+    }
+    return false;
+  };
+  const bool ends_past = at != order_[0] && reaches(order_[0], [&](Block b) { return succ[b].empty(); }, at);
+  bool loops = false;
+  for (const Block s : succ[at]) loops |= reaches(s, [&](Block b) { return b == at; }, kNone);
+  if (ends_past || loops) {
+    error = ends_past ? "mesh count guard: a thread can end without passing where the counts are made"
+                      : "mesh count guard: the counts are made in a loop";
+    return false;
+  }
   // bad = either 0 or past the record's maxima (the console's check); each count 0 where bad.
   const Block scratch = block();
   const Block was = cur_;
@@ -2826,16 +2855,33 @@ bool Module::mesh_count_guard(std::string& error) {
     if (declared < mesh_guard_max_[k]) c = select(cmp(Pred::IUlt, c, u32(declared)), c, u32(declared));
     safe[k] = select(bad, u32(0), c);
   }
-  cur_ = was;
   const std::vector<uint32_t> made(blocks_[scratch].insts.begin(), blocks_[scratch].insts.end());
   blocks_[scratch].insts.clear();
-  const auto safe_of = [&](Value v) { return resolve(v) == count[0] ? safe[0] : safe[1]; };
+  // Thread 0's counts to every thread (`if (tid == 0) lds = counts; barrier; counts = lds`): the
+  // hardware is asked for thread 0's (AMD's compiler sends wave 0's first lane, as the console's
+  // back end does), and each lane's stores test its own count. Where the counts differ across the
+  // group, which the game's data never makes (its draws would export past what they asked for)
+  // but stale buffers do (the frame lab, run 238: 5ff180d5's start of a group is
+  // `base + tid / (W + 1)`), a lane stored past the request. ref\larp (lower.rs emit_mesh_alloc,
+  // `lds_slot`) broadcasts them so. J, a new block, takes the rest of `at`; T stores.
+  Value sent[2] = {safe[0], safe[1]};
+  const Block t0 = block(), j = block();
+  const Type pair = array(i32_, 2);
+  const Value lds = global("am.mesh_counts", pair, 3, 4);
+  cur_ = t0;
+  for (int k = 0; k < 2; ++k) store(gep(pair, lds, {u32(0), u32(k)}), safe[k], 4);
+  br(j);
+  cur_ = j;
+  dx_call(80, "barrier", kNone, void_, {i32_}, Attr::NoDuplicate, {u32(9)});  // GroupMemoryBarrierWithGroupSync
+  for (int k = 0; k < 2; ++k) sent[k] = load(i32_, gep(pair, lds, {u32(0), u32(k)}), 4);
+  cur_ = was;
+  const auto sent_of = [&](Value v) { return resolve(v) == count[0] ? sent[0] : sent[1]; };
   for (const Block u : order_) {
     for (const uint32_t pi : blocks_[u].phis) {
       Inst& p = insts_[pi];
       if (!live(p)) continue;
       for (size_t k = 0; k + 1 < p.ops.size(); k += 2) {
-        if (is_count(p.ops[k]) && dominates(at, p.ops[k + 1])) p.ops[k] = safe_of(p.ops[k]);  // (at the end of its block)
+        if (is_count(p.ops[k]) && dominates(at, p.ops[k + 1])) p.ops[k] = sent_of(p.ops[k]);  // (at the end of its block)
       }
     }
     const auto& list = blocks_[u].insts;
@@ -2844,12 +2890,36 @@ bool Module::mesh_count_guard(std::string& error) {
       if (!live(in) || !past(u, i)) continue;
       const auto [lo, hi] = operands(in);
       for (size_t q = lo; q < hi; ++q) {
-        if (is_count(in.ops[q])) in.ops[q] = safe_of(in.ops[q]);
+        if (is_count(in.ops[q])) in.ops[q] = sent_of(in.ops[q]);
       }
     }
   }
-  auto& list = blocks_[at].insts;
-  list.insert(list.begin() + static_cast<std::ptrdiff_t>(after), made.begin(), made.end());
+  // `at`: what it had up to the counts, the check, then `br tid == 0, T, J`; J: the rest.
+  std::vector<uint32_t>& list = blocks_[at].insts;
+  std::vector<uint32_t> rest(list.begin() + static_cast<std::ptrdiff_t>(after), list.end());
+  list.resize(after);
+  list.insert(list.end(), made.begin(), made.end());
+  std::vector<uint32_t>& jl = blocks_[j].insts;
+  jl.insert(jl.end(), rest.begin(), rest.end());
+  for (const Block s : succ[at]) {  // (`at`'s edges are J's now)
+    for (Block& q : blocks_[s].preds) {
+      if (q == at) q = j;
+    }
+    for (const uint32_t pi : blocks_[s].phis) {
+      Inst& ph = insts_[pi];
+      for (size_t k = 1; k < ph.ops.size(); k += 2) {
+        if (ph.ops[k] == at) ph.ops[k] = j;
+      }
+    }
+  }
+  cur_ = at;
+  cond_br(cmp(Pred::IEq, flat_thread_id_in_group(), u32(0)), t0, j);
+  cur_ = was;
+  order_.insert(std::find(order_.begin(), order_.end(), at) + 1, {t0, j});
+  if (layout_key(at) != UINT64_MAX) {
+    set_layout(t0, layout_key(at));
+    set_layout(j, layout_key(at));
+  }
   return true;
 }
 

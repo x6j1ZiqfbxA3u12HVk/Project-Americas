@@ -96,6 +96,8 @@ struct BufferView {
   uint32_t kind = 0, format = 0, stride = 0;
   bool raw = false;
   uint32_t generation = 1;
+  // A typed SRV's component mapping (a title V#'s selects: make_title_typed); views of ours the default.
+  uint32_t mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 };
 
 struct BufferKey {
@@ -175,7 +177,8 @@ enum Count {
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
   kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
   kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kNotTexture, kNullKept,
-  kMadeStructure, kStructureLater, kCounts
+  kMadeStructure, kStructureLater, kTypedTitle, kTypedNoFormat, kTypedStride, kTypedUavSelects, kTypedUavFormat, kTypedOfUntyped,
+  kTypedNotBuffer, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -195,7 +198,14 @@ constexpr const char* kCountNames[kCounts] = {
     "words of no texture kind the host makes (not 2D, 3D, cube or 2D array: null, the bindings not asked)",
     "null kept (the slot held that null view already: not written again)",
     "ray-tracing structure SRVs",
-    "ray-tracing structure SRVs made null until the host's empty structure is built (made again then)"};
+    "ray-tracing structure SRVs made null until the host's empty structure is built (made again then)",
+    "typed buffer views made from the title's V#s in their format",
+    "typed buffer slots whose V# format D3D12 has no typed format of (null)",
+    "typed buffer V#s whose stride is not their format's element (the console steps by the stride; made by the element)",
+    "typed buffer UAVs whose V# selects are not the format's own (a UAV has no mapping: unswizzled)",
+    "typed buffer UAVs of a format D3D12 takes no typed UAV of (null)",
+    "typed buffer slots holding a raw or structured view of ours (made as it was)",
+    "typed buffer slots holding no buffer descriptor (null)"};
 
 struct Native {
   // Shared by binds (native_make_tables), by a scan's compare and making, and by the shadows'
@@ -414,7 +424,21 @@ void write_null(ID3D12Device* d, uint32_t heap_type, uint32_t type, D3D12_CPU_DE
     present::check_removed(d, "CreateSampler", [&] { return present::describe_sampler(s); });
     return;
   }
-  if (type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+  if (type == kRangeTypedUav) {
+    // A typed buffer's: a typed view of no buffer (reads 0, writes dropped).
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = DXGI_FORMAT_R32_UINT;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    d->CreateUnorderedAccessView(nullptr, nullptr, &u, at);
+    present::check_removed(d, "CreateUnorderedAccessView", [&] { return present::describe_uav(nullptr, nullptr, &u); });
+  } else if (type == kRangeTypedSrv) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.Format = DXGI_FORMAT_R32_UINT;
+    v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d->CreateShaderResourceView(nullptr, &v, at);
+    present::check_removed(d, "CreateShaderResourceView", [&] { return present::describe_srv(nullptr, &v); });
+  } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -796,7 +820,7 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   } else {
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Shader4ComponentMapping = b.mapping;
     v.Format = b.raw ? DXGI_FORMAT_R32_TYPELESS : b.stride ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(b.format);
     v.Buffer.FirstElement = sh.dst_offset / element;
     v.Buffer.NumElements = host_elements(b, view_bytes / element);
@@ -902,9 +926,10 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   }
   ID3D12Resource* placed = nullptr;
   uint64_t placed_at = 0;
-  if (offset % align && b.stride && !b.raw && host_aligned_buffer_at(b.address, b.bytes, element, &placed, &placed_at)) {
-    // A structured view whose stride does not divide its offset in the window: on a buffer placed
-    // over the same memory where its first element starts (host_aligned_buffer_at), in place.
+  if (offset % align && (b.stride || b.format) && !b.raw && host_aligned_buffer_at(b.address, b.bytes, element, &placed, &placed_at)) {
+    // A structured or typed view whose element does not divide its offset in the window: on a
+    // buffer placed over the same memory where its first element starts (host_aligned_buffer_at),
+    // in place.
     resource = placed, offset = placed_at;
     count(kPlaced);
   }
@@ -936,7 +961,7 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   }
   D3D12_SHADER_RESOURCE_VIEW_DESC v{};
   v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-  v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  v.Shader4ComponentMapping = b.mapping;
   v.Format = b.raw ? DXGI_FORMAT_R32_TYPELESS : b.stride ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(b.format);
   v.Buffer.FirstElement = first;
   v.Buffer.NumElements = host_elements(b, elements);
@@ -1042,6 +1067,89 @@ uint64_t structure_address(const Native& n, const uint32_t* w) {
   return address & 0xFFFFFFFF00ull;
 }
 
+// A V#'s format (word 3 bits 12-18: RDNA 2's unified buffer format, the order format_table in
+// shader/translate.cpp lists: each size's unorm, snorm, uscaled, sscaled, uint, sint, float) as the
+// DXGI format whose typed view reads and writes the same, and its channels. dxgi 0: none (the
+// scaled formats, which give floats of the integers; the 11_11_10 and 10_10_10_2 orders and the
+// snorm and sint 2_10_10_10, which DXGI lacks).
+struct TitleBufferFormat {
+  uint32_t dxgi = 0, channels = 0;
+};
+TitleBufferFormat title_buffer_format(uint32_t code) {
+  constexpr uint32_t k0 = DXGI_FORMAT_UNKNOWN;
+  static constexpr uint32_t kDxgi[78] = {
+      k0,  // invalid
+      DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_SNORM, k0, k0, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_SINT,  // 1-6: 8
+      DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_SNORM, k0, k0, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_FLOAT,  // 7-13: 16
+      DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_SNORM, k0, k0, DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_SINT,  // 14-19: 8_8
+      DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_FLOAT,  // 20-22: 32
+      DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM, k0, k0, DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16_SINT,
+      DXGI_FORMAT_R16G16_FLOAT,                                  // 23-29: 16_16
+      k0, k0, k0, k0, k0, k0, DXGI_FORMAT_R11G11B10_FLOAT,       // 30-36: 10_11_11 (X 11 bits at bit 0, as DXGI's R11G11B10)
+      k0, k0, k0, k0, k0, k0, k0,                                // 37-43: 11_11_10 (X 10 bits at bit 0)
+      k0, k0, k0, k0, k0, k0,                                    // 44-49: 10_10_10_2 (X 2 bits at bit 0)
+      DXGI_FORMAT_R10G10B10A2_UNORM, k0, k0, k0, DXGI_FORMAT_R10G10B10A2_UINT, k0,  // 50-55: 2_10_10_10 (X 10 bits at bit 0)
+      DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_SNORM, k0, k0, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_SINT,  // 56-61
+      DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32_FLOAT,  // 62-64: 32_32
+      DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM, k0, k0, DXGI_FORMAT_R16G16B16A16_UINT,
+      DXGI_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R16G16B16A16_FLOAT,  // 65-71: 16_16_16_16
+      DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32_FLOAT,  // 72-74: 32_32_32
+      DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32G32B32A32_FLOAT};  // 75-77
+  static constexpr uint8_t kChannels[78] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2,
+                                            2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+                                            4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 4, 4, 4};
+  if (code >= 78) return {};
+  return {kDxgi[code], kChannels[code]};
+}
+
+// A typed buffer's slot from the title's V# `w` (address and stride in `b`): a typed view in the
+// V#'s own format, as the console's typed loads and stores convert by it (a raw or structured view
+// of the same words reads nothing through a typed handle: the exposure's 1x1 average read 0 and
+// the picture washed out, run 240). Its records by the stride (the number of records is elements
+// with a stride, bytes without); its selects (DST_SEL: 0 and 1 constants, 4-7 the format's X-W)
+// as an SRV's component mapping.
+bool make_title_typed(HostHeap& h, uint32_t i, uint32_t view_type, const uint32_t* w, BufferView b) {
+  const uint32_t code = (w[3] >> 12) & 0x7Fu;
+  const TitleBufferFormat f = title_buffer_format(code);
+  if (!f.dxgi) {
+    count(kTypedNoFormat, [&] { return "format " + std::to_string(code) + ": V# " + hex_bytes(w, 16); });
+    return false;
+  }
+  const uint32_t element = format_size(f.dxgi).bytes;
+  if (view_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && element == 12) {  // R32G32B32: SRVs only
+    count(kTypedUavFormat, [&] { return "format " + std::to_string(code) + ": V# " + hex_bytes(w, 16); });
+    return false;
+  }
+  if (b.stride != element) {
+    count(kTypedStride, [&] { return "stride " + std::to_string(b.stride) + ", element " + std::to_string(element) + ": V# " + hex_bytes(w, 16); });
+  }
+  b.bytes = b.stride ? uint64_t{w[2]} * b.stride : w[2];
+  b.format = f.dxgi;
+  b.stride = 0;
+  b.raw = false;
+  b.kind = view_type;
+  // What each component reads, as a token: a format channel 0-3, else 4 for 0 and 5 for 1 (a
+  // channel past the format's reads 0, its W 1, on both).
+  const auto token = [&](uint32_t m) { return m < 4 ? (m < f.channels ? m : m == 3 ? 5u : 4u) : m; };
+  uint32_t m[4];
+  bool own = true;
+  for (uint32_t c = 0; c < 4; ++c) {
+    const uint32_t sel = (w[3] >> (3 * c)) & 7u;
+    m[c] = sel >= 4 ? sel - 4 : sel == 1 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1 : D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+    own = own && token(m[c]) == token(c);
+  }
+  if (!own) {
+    if (view_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+      count(kTypedUavSelects, [&] { return "V# " + hex_bytes(w, 16); });
+    } else {
+      b.mapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(m[0], m[1], m[2], m[3]);
+    }
+  }
+  count(kTypedTitle, [&] { return "format " + std::to_string(code) + " as DXGI " + std::to_string(f.dxgi) + ", stride " +
+                                  std::to_string((w[1] >> 16) & 0x3FFFu) + ": V# " + hex_bytes(w, 16); });
+  return make_buffer(h, i, view_type, b);
+}
+
 void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   Slot& s = h.slots[i];
   uint32_t w[8] = {};
@@ -1077,6 +1185,9 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   if (!d) return;
   bool made = false;
   MakeTimer timer{n};
+  // The D3D12 range type of the slot's view (a typed buffer's: its SRV or UAV).
+  const uint32_t view_type = range_view_type(type);
+  const bool typed = type == kRangeTypedSrv || type == kRangeTypedUav;
   if (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
     timer.kind = kMakeSampler;
     if (w[0] == kRecordMagic && (w[1] & 0xFFFF) == kRecordSampler) {
@@ -1093,7 +1204,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
       count(kSamplerOther, [&] { return "words " + hex_bytes(w, 16); });
     }
   } else if (type == kRangeStructure) {
-    // A slot the lifted program reads as a ray-tracing structure (its PSV0: mark_structures): a
+    // A slot the lifted program reads as a ray-tracing structure (its PSV0: mark_ranges): a
     // view of the host's structure at the address the title's descriptor names
     // (structure_address), else of the empty one, never the descriptor's own view (D3D12 walks
     // whatever the slot holds as a structure: a buffer view there faults).
@@ -1107,7 +1218,10 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     const uint32_t index = w[5], generation = w[6];
     BufferView b;
     if (buffer_at(n, index, &b) && b.generation == generation) {
-      made = make_buffer(h, i, type, b);
+      if (typed && (b.raw || b.stride)) {
+        count(kTypedOfUntyped, [&] { return std::string(b.raw ? "raw" : "structured") + " view at 0x" + hex(b.address) + " +" + std::to_string(b.bytes); });
+      }
+      made = make_buffer(h, i, view_type, b);
     } else {
       count(kBufferUnknown);
     }
@@ -1120,15 +1234,20 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     // bits), or a CBV's (views.cpp): the view its fields describe. RDNA 2: base address 48 bits, stride 14 bits, the
     // number of records (elements by the stride, bytes without one): a structured view by the
     // stride, a raw view without one (the reference's book.rs reads them the same way).
+    // A typed buffer's slot: a typed view in the V#'s format (make_title_typed).
     BufferView b;
     b.address = w[0] | (uint64_t{w[1] & 0xFFFFu} << 32);
     b.stride = (w[1] >> 16) & 0x3FFFu;
-    b.raw = b.stride == 0;
-    b.bytes = uint64_t{w[2]} * std::max(b.stride, 1u);
-    b.kind = type;
     timer.kind = kMakeTitleBuffer;
     count(kTitleBuffer, [&] { return "V# " + hex_bytes(w, 16); });
-    made = make_buffer(h, i, type, b);
+    if (typed) {
+      made = make_title_typed(h, i, view_type, w, b);
+    } else {
+      b.raw = b.stride == 0;
+      b.bytes = uint64_t{w[2]} * std::max(b.stride, 1u);
+      b.kind = type;
+      made = make_buffer(h, i, type, b);
+    }
   } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && (w[3] >> 30) == 0) {
     // A CBV range's slot: the console's program loads its first 4 dwords (a V#) and reads
     // through them; the other 16 bytes are no part of it, and the title leaves other words there
@@ -1144,6 +1263,9 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     made = make_buffer(h, i, type, b);
   } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
     count(kTextureOnCbv, [&] { return "slot " + std::to_string(i) + ": " + hex_bytes(w, 32); });
+  } else if (typed) {
+    // A typed buffer's slot holding an image's T# or other words: the program reads a buffer.
+    count(kTypedNotBuffer, [&] { return "slot " + std::to_string(i) + ": " + hex_bytes(w, 32); });
   } else if (const uint32_t kind = w[3] >> 28; kind != 9 && kind != 10 && kind != 11 && kind != 13) {
     // Words of no texture kind the host makes (a T#'s type: 2D, 3D, cube or 2D array, as
     // texture_from_descriptor takes them): mostly constants the title keeps among its descriptors
@@ -1240,13 +1362,14 @@ void take_released(Native& n) {
   }
 }
 
-// What a slot a scan found changed is made as: a buffer view as the title made it; else what
-// the slot was made as before (a table's range type); else an SRV (what e7afa6cb declares for
-// each of the 16 textures it picks by index). A table that reads it otherwise makes it so.
+// What a slot a scan found changed is made as: a structure's or a typed buffer's as before (its
+// bind said so); a buffer view as the title made it; else what the slot was made as before (a
+// table's range type); else an SRV (what e7afa6cb declares for each of the 16 textures it picks by
+// index). A table that reads it otherwise makes it so.
 uint32_t scan_type(const Native& n, const HostHeap& h, uint32_t i, const uint32_t* w) {
   if (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
   const Slot& s = h.slots[i];
-  if (s.made == kRangeStructure + 1) return kRangeStructure;  // a structure's slot stays one (its bind says so)
+  if (const uint32_t made = s.made; made == kRangeStructure + 1 || made == kRangeTypedSrv + 1 || made == kRangeTypedUav + 1) return made - 1;
   BufferView b;
   if (w[4] == kNativeTag && buffer_at(n, w[5], &b)) return b.kind;
   return s.made ? s.made - 1 : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1583,9 +1706,9 @@ static MadeCause tables_made(const Native& n, const RootSignatureDesc& rs, const
         if (slot >= h.count) break;
         if (slot >= h.host_count) return kCausePast;
         const Slot& s = h.slots[slot];
-        if (s.made != range_make_type(r) + 1) {
+        if (const uint32_t want = range_make_type(r, j); s.made != want + 1) {
           if (!s.made) return kCauseNever;
-          if (s.made <= 4 && r.type < 4 && !r.structure) n.bind_retyped[s.made - 1][r.type].fetch_add(1, std::memory_order_relaxed);
+          if (s.made <= 4 && want < 4) n.bind_retyped[s.made - 1][want].fetch_add(1, std::memory_order_relaxed);
           return kCauseRetyped;
         }
         if (s.shadow) shadows.push_back(s.shadow - 1);
@@ -1656,7 +1779,7 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
         const uint64_t slot = uint64_t{t.first} + start + j;
         if (slot >= h.count) break;
         const uint32_t i = static_cast<uint32_t>(slot);
-        const uint32_t type = range_make_type(r);
+        const uint32_t type = range_make_type(r, j);
         if (h.slots[i].made != type + 1) {
           std::lock_guard one(n.stripe_of(h, i));
           if (h.slots[i].made != type + 1) make_slot(n, h, i, type, 1);
@@ -1763,7 +1886,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
         // changed); a table says how its slots are read: one made as another range type, or
         // never, is made here. Reading and comparing every bound slot at every draw (run 54:
         // 2.4 million unchanged in 5 frames, under this lock) told nothing the scan did not.
-        if (const uint32_t type = range_make_type(r); h.slots[slot].made != type + 1) make_slot(n, h, static_cast<uint32_t>(slot), type, n.defer);
+        if (const uint32_t type = range_make_type(r, j); h.slots[slot].made != type + 1) make_slot(n, h, static_cast<uint32_t>(slot), type, n.defer);
         note_shadow(h, static_cast<uint32_t>(slot));
       }
       at = start + r.count;

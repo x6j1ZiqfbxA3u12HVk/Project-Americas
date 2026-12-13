@@ -381,6 +381,82 @@ address) in an ExecuteIndirect of CS_IrradianceCache_ShadowTrace_WithFar (686180
 Before it: "a heap of lazy-pool tiles in video memory not made" and 16 ExecuteIndirects with no
 argument buffer. Not yet looked at.
 
+## 9. The haze: typed buffers read through raw views (2026-12-13, run 240's lab)
+
+Run 240's picture is washed out. The 1x1 exposure target (f2) reads 0.0028 / -8.45 / -7.49:
+exposure 2^-8.45, the scene brightened about 350 times. The whole exposure chain runs through
+typed buffers (PSV0 of the installed lifted programs):
+- ComputeSceneHistogramCS (cd7d80d5bae3): `buffer_atomic_add` into u17, a RWBuffer;
+- ComputeAverageLuminanceFromHistogramCS (c89b80d5ba35): `buffer_load_format_x` from u17,
+  `buffer_store_format_xyzw` into u20;
+- PS_CalculateExposure (3bb580d5): u8, a RWBuffer.
+
+The item left open in section 8 is the cause. A V# the title writes itself was made as a raw view
+(stride 0) or a structured one; its format (word 3 bits 12-18, RDNA 2's unified buffer format) was
+never read. A typed load through such a view reads zeros on AMD, and a typed store writes nothing.
+The title's V#s look like D3D12X's own (run 240's sample `0x31016fac` in word 3: selects X Y Z W,
+format 22 = 32_FLOAT, out-of-bounds mode 3), so a buffer the title reads raw and one it reads
+typed carry the same kind of words: only the program says which.
+
+**The fix (built 2026-12-13, not yet run).**
+- `mark_ranges` (root_signature.cpp, formerly `mark_structures`) marks each register a lifted
+  program declares SRVTyped or UAVTyped of kind TypedBuffer in its range's `typed` list. These are
+  marks, not split ranges, so a VS and PS pair whose ranges are the same still merges; a merge
+  unions them, and the host root signature's key includes them.
+- Their slots are made as two new make types, kRangeTypedSrv and kRangeTypedUav
+  (`range_make_type(r, j)`).
+- `make_title_typed` (native_views.cpp) makes a typed view in the V#'s own format:
+  - **format:** `title_buffer_format`, all 78 unified formats to DXGI. The scaled formats, the
+    11_11_10 and 10_10_10_2 orders, and snorm/sint 2_10_10_10 have no DXGI format: those slots
+    are made null and counted.
+  - **size:** elements are the V#'s records with a stride, bytes without one.
+  - **selects:** an SRV's component mapping. A UAV has no mapping, so non-identity selects on a
+    UAV are counted.
+  - **alignment:** an offset off the element is placed (`host_aligned_buffer_at`) or shadowed,
+    as structured views are.
+- R32G32B32 has no typed UAV, so those slots are made null and counted.
+- Views of ours read typed while raw or structured are counted ("made as it was").
+- On AMD the view's format does the conversion and the handle's declared type (the lift declares
+  F32) only names the 32 bits, as on the console. The UAV path's R32_FLOAT as R32_UINT, kept for
+  atomics, moves the same bits.
+
+**Reach.** 5,919 of the 25,317 installed lifted programs declare typed buffers (5,301 typed SRVs,
+2,147 typed UAVs). Every one of them that reads a title-written V# read zeros until now.
+
+**What the next run counts** (frame summary's native line):
+- typed views made from the title's V#s, the first 6 logged with their format and stride;
+- V#s whose stride is not the format's element: the console steps by the stride, a D3D12 typed
+  view by the element; the stride-0 case reads element 0 at every index on the console;
+- formats with no DXGI typed format;
+- non-identity selects on UAVs;
+- raw or structured views of ours read typed;
+- words that are no buffer.
+
+**Not covered.** Typed buffers a program reads through the heap (SM 6.6 indexing: the ped mesh
+program's typed-meshlet branch, section 8) are in no range: their slots are made as the scan
+decides (SRV). That needs the lift to say which heap reads are typed.
+
+## 10. The black squares are hair tiles missing (run 237's picture)
+
+Run 237's shot (`logs\lab\run237.bmp`, Lucia's back): the dark mass below her neck is her hair,
+with lighter blocks across it, and a ladder of dark stripes along her right shoulder. The blocks
+are tiles of the tiled hair pass that are missing or wrong, not black pixels. The tiled hair chain:
+1. CS_VisHair (18af80d5 / 0e6380d5): a 64-bit atomic max into u10, a Tex2D.
+2. CS_HairTileReset (01ad80d5): structured u24.
+3. CS_HairTileClassify (f24180d5): t237 and the lists in u24. Its lifted DXIL was checked against
+   the console code.
+4. CS_HairTileArgSetup (7e9380d58959): t238 into u25, raw.
+5. VS_TiledHairBlur (9d1080d5 / 0ce080d5): t16 and t239, structured.
+6. PS_HairCopy (793580d5): t234.
+
+None of them reads a typed buffer. UAV clears are not involved either: the title made no
+ClearUnorderedAccessView call in run 240 (0 done, 0 skipped), even though list.cpp `clear_uav`
+does skip texture clears.
+
+Next: a lab capture in a scene with hair. Then `count 9d1080d5` and `count 793580d5` (the tile
+draws' vertex and pixel counts per class), and stats of the hair targets after each pass
+(`upto`).
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.
