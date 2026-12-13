@@ -13,6 +13,7 @@
 #include <map>
 #include <set>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 
 #include "shader/lift_ps.h"
@@ -52,6 +53,7 @@ struct S {
   SKind kind = SKind::Unknown;
   Value v = kNone;
   uint32_t a = 0, b = 0;
+  uint32_t blk = kNone;  // Mask, MaskHi: the block it was made in (kNone: not known; over_mask_lanes)
 };
 
 constexpr uint32_t kVcc = 106, kM0 = 124, kNull = 125, kExecLo = 126, kExecHi = 127, kLiteral = 255;
@@ -351,7 +353,10 @@ struct Lifter {
         (x.kind == SKind::MaskHi && x.a != 0)) {
       const Value bit = x.kind == SKind::Mask ? x.v : x.a != 0 ? x.a - 1 : s[r - 1].v;
       const dxil::Type i = m.i32();
-      const Value b = m.dx_call(116, "waveActiveBallot", kNone, m.named_struct("dx.types.fouri32", {i, i, i, i}), {m.i1()}, dxil::Attr::None, {bit});
+      const uint32_t made = x.kind == SKind::Mask || x.blk != kNone ? x.blk : s[r - 1].blk;
+      const Value b = over_mask_lanes(made, bit, 116, [&] {
+        return m.dx_call(116, "waveActiveBallot", kNone, m.named_struct("dx.types.fouri32", {i, i, i, i}), {m.i1()}, dxil::Attr::None, {bit});
+      });
       out = mark(m.extract(b, x.kind == SKind::Mask ? 0 : 1), true);
       return true;
     }
@@ -722,9 +727,48 @@ struct Lifter {
 
   void set_mask(uint32_t r, Value bit) {
     s[r] = {SKind::Mask, bit};
+    s[r].blk = m.current();
     // (The high half keeps which bit, plus one: mbcnt_hi reads it after the low half was
     // written again, f1197d90.)
-    if (wave64 && r + 1 < s.size()) s[r + 1] = {SKind::MaskHi, kNone, bit + 1};
+    if (wave64 && r + 1 < s.size()) {
+      s[r + 1] = {SKind::MaskHi, kNone, bit + 1};
+      s[r + 1].blk = m.current();
+    }
+  }
+
+  // A wave operation over a mask's bit (ballot, count, prefix count, any-true) made over the lanes
+  // that ran where the console made the mask (block `blk`): its mask is a scalar made once, which
+  // its code may read in a narrower region (CS_GenBlurArgs counts its ballot inside `if
+  // (WaveIsFirstLane())`: picture-audit section 12). Only while such a region is open or its skip
+  // edge waits at a join ahead; else, or where `blk` does not dominate this block, made here. One
+  // per block, operation and bit, but not prefix counts (wave64's halves carry their own tags).
+  std::map<std::tuple<uint32_t, Value, uint32_t>, Value> mask_ops;
+  bool region_since(uint32_t blk) const {
+    for (const Region& r : open) {
+      if (r.from != kNone && dominates(blk, r.from)) return true;
+    }
+    for (const auto& [at, t] : targets) {
+      if (at <= last_here) continue;
+      for (const Edge& e : t.in) {
+        if (e.cond != kNone && dominates(blk, e.from)) return true;
+      }
+    }
+    return false;
+  }
+  template <class Make>
+  Value over_mask_lanes(uint32_t blk, Value bit, uint32_t op, Make&& make) {
+    const dxil::Block here = m.current();
+    if (blk == kNone || blk == here || !m.terminated(blk) || !dominates(blk, here) || !region_since(blk)) return make();
+    const auto key = std::make_tuple(blk, bit, op);
+    const bool once = op != 136;
+    if (const auto it = mask_ops.find(key); once && it != mask_ops.end()) return it->second;
+    const uint32_t end = m.open_end(blk);
+    m.at(blk);
+    const Value r = make();
+    m.close_end(blk, end);
+    m.at(here);
+    if (once) mask_ops.emplace(key, r);
+    return r;
   }
 
   // ---- lane masks: a lane's bit (i1), folded as the lifter goes ----
@@ -1287,7 +1331,11 @@ struct Lifter {
         values = values && x.kind == SKind::Value;
         masks = masks && x.kind == SKind::Mask;
       }
-      if (same) continue;
+      if (same) {
+        // (One mask made in other blocks on the paths: which lanes it is over is not known.)
+        if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].blk != first.blk; })) out.s[r].blk = kNone;
+        continue;
+      }
       if (values) {
         const auto get = [&](const State& st) { return st.s[r].v; };
         const Value again = remade(get);
@@ -1320,6 +1368,7 @@ struct Lifter {
           else if (t == 1 && f < 0 && implies(c, in[skip].st.s[r].v)) merged = in[skip].st.s[r].v;
         }
         out.s[r] = {SKind::Mask, merged != kNone ? merged : phi(m.i1(), [&](const State& st) { return st.s[r].v; })};
+        out.s[r].blk = m.current();  // made at the join: over its lanes
       } else if (std::all_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::CodeLo; })) {
         // Addresses in the code's tables the paths chose differently (`c ? tblA[i] : tblB[j]`, the
         // load merged after the join): the byte offset from the lowest table's start, read from
@@ -1412,6 +1461,7 @@ struct Lifter {
       } else if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::MaskHi; }) &&
                  std::none_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::Value; })) {
         out.s[r] = {SKind::MaskHi};
+        out.s[r].blk = m.current();
       } else if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::MaskHi; }) &&
                  std::all_of(in.begin(), in.end(), [&](const Edge& e) {
                    const SKind k = e.st.s[r].kind;
@@ -1421,6 +1471,7 @@ struct Lifter {
         // mask's half, and the value (undefined on the mask's paths) for a read as data.
         const auto get = [&](const State& st) { return st.s[r].kind == SKind::Value ? st.s[r].v : kNone; };
         out.s[r] = {SKind::MaskHi, phi(m.i32(), get)};
+        out.s[r].blk = m.current();
       } else if (std::any_of(in.begin(), in.end(), [&](const Edge& e) { return e.st.s[r].kind == SKind::Value; }) &&
                  std::all_of(in.begin(), in.end(), [&](const Edge& e) {
                    const SKind k = e.st.s[r].kind;
@@ -1960,7 +2011,10 @@ struct Lifter {
         lp.vars.push_back({slot, var, m.i32(), true});
         out.s[r] = {SKind::Value, mark(m.read(var), true)};
       } else if (values) out.s[r] = {SKind::Value, make(slot, m.i32(), [&](const State& st) { return st.s[r].v; })};
-      else if (masks) out.s[r] = {SKind::Mask, make(slot, m.i1(), [&](const State& st) { return st.s[r].v; })};
+      else if (masks) {
+        out.s[r] = {SKind::Mask, make(slot, m.i1(), [&](const State& st) { return st.s[r].v; })};
+        out.s[r].blk = m.current();  // made at the loop's header: over its lanes
+      }
       else if (!same) out.s[r] = {SKind::Unknown};
     }
     bool scc_known = true, scc_same = true;
@@ -3190,8 +3244,9 @@ struct Lifter {
   // the result: x. The atomic optimizer of a value that differs between lanes adds the sum once
   // and gives each lane the first lane's result plus its prefix.
   std::unordered_map<Value, Value> wave_sums, wave_prefix_sums;
-  Value prefix_bits(Value bit) {
-    const Value r = mark(m.dx_call(136, "wavePrefixOp", kNone, m.i32(), {m.i1()}, dxil::Attr::None, {bit}), false);
+  // (blk: the block the mask was made in, over_mask_lanes.)
+  Value prefix_bits(Value bit, uint32_t blk = kNone) {
+    const Value r = over_mask_lanes(blk, bit, 136, [&] { return mark(m.dx_call(136, "wavePrefixOp", kNone, m.i32(), {m.i1()}, dxil::Attr::None, {bit}), false); });
     bool k = false;
     if (known(bit, k) && k) prefix_running.insert(r);
     return r;
@@ -3217,7 +3272,7 @@ struct Lifter {
         r = p.stage == HwStage::Ms ? mesh_lane() : lane_index();
         if (wave64) div_tags[r] = {Div::LaneLo, kNone, r, true};
       } else if (is_mask(f0)) {
-        r = prefix_bits(s[f0].v);
+        r = prefix_bits(s[f0].v, s[f0].blk);
         if (wave64) div_tags[r] = {Div::PrefixLo, s[f0].v, r, true};
       } else {
         return false;
@@ -3232,7 +3287,7 @@ struct Lifter {
       return true;
     }
     if (t->step == Div::PrefixLo && f0 >= 1 && f0 < s.size() && s[f0].kind == SKind::MaskHi && ((is_mask(f0 - 1) && s[f0 - 1].v == t->x) || s[f0].a == t->x + 1)) {
-      v[vd] = prefix_bits(t->x);
+      v[vd] = prefix_bits(t->x, s[f0].blk != kNone ? s[f0].blk : is_mask(f0 - 1) ? s[f0 - 1].blk : kNone);
       return true;
     }
     return false;
@@ -3865,7 +3920,7 @@ struct Lifter {
     if (name == "s_bcnt1_i32" + std::string(width) && is_mask(src)) {
       Value bit;
       if (!mask(src, bit)) return false;
-      const Value r = m.dx_call(135, "waveAllOp", kNone, m.i32(), {m.i1()}, dxil::Attr::None, {bit});
+      const Value r = over_mask_lanes(s[src].blk, bit, 135, [&] { return m.dx_call(135, "waveAllOp", kNone, m.i32(), {m.i1()}, dxil::Attr::None, {bit}); });
       scc = m.cmp(dxil::Pred::INe, r, m.u32(0));
       return set_scalar(dst, mark(r, true));
     }
@@ -7964,7 +8019,7 @@ struct Lifter {
       } else if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
         Value bit;
         if (!mask(kVcc, bit)) return false;
-        if (!uniform(bit)) bit = any_true(bit);
+        if (!uniform(bit)) bit = over_mask_lanes(s[kVcc].blk, bit, 113, [&] { return any_true(bit); });
         c = name == "s_cbranch_vccnz" ? bit : b_not(bit);
       } else if (name == "s_cbranch_execz" && tail != tails.end() && tail_gives_exec_back(tail->first)) {
         // An if in the loop whose skipped threads go straight back (`if (c) { ... }` at the
@@ -8089,7 +8144,7 @@ struct Lifter {
       } else {
         // Not known the same in every lane: whether any running lane's is set (WaveActiveAnyTrue,
         // 113; where the back end knew it uniform, the lane's own bit is the same).
-        if (!uniform(bit)) bit = any_true(bit);
+        if (!uniform(bit)) bit = over_mask_lanes(s[kVcc].blk, bit, 113, [&] { return any_true(bit); });
         c = nz ? bit : b_not(bit);
       }
     } else {

@@ -61,10 +61,38 @@ float half_to_float(uint16_t h) {
   return s ? -v : v;
 }
 
+// The bytes of a texel of the formats texel() reads (0: others). A view's format is read so only
+// when its texel is as large as the resource's (the footprint's row over its width), so no read
+// leaves the copy.
+uint32_t decoded_bytes(DXGI_FORMAT f) {
+  switch (f) {
+    case DXGI_FORMAT_R8_UNORM: return 1;
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: return 2;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+      return 4;
+    // The depth plane of a 32-bit depth with stencil: subresource 0 holds the depth alone.
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return 4;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R32G32_FLOAT: return 8;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+    default: return 0;
+  }
+}
+
 // A texel as up to four floats (0-1 for normalized formats), by the view's format; false for
 // formats this does not read (their first bytes are shown as they are).
 bool texel(DXGI_FORMAT f, const uint8_t* p, float out[4], uint32_t& channels) {
   switch (f) {
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_D16_UNORM: {
+      uint16_t v;
+      std::memcpy(&v, p, 2);
+      out[0] = v / 65535.0f, out[1] = out[2] = out[3] = 0;
+      channels = 1;
+      return true;
+    }
     case DXGI_FORMAT_R8G8B8A8_UNORM:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
@@ -144,23 +172,6 @@ bool texel(DXGI_FORMAT f, const uint8_t* p, float out[4], uint32_t& channels) {
       return true;
     }
     default: return false;
-  }
-}
-
-uint32_t bytes_of(DXGI_FORMAT f) {
-  switch (f) {
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
-      return 8;
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-      return 16;
-    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UINT:
-      return 1;
-    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UINT:
-      return 2;
-    default:
-      return 4;
   }
 }
 
@@ -361,8 +372,16 @@ void dump_frame_targets() {
     const uint8_t* p = nullptr;
     if (FAILED(back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p))))) continue;
     const uint32_t w = static_cast<uint32_t>(d.Width), h = d.Height;
-    const DXGI_FORMAT f = t.view ? t.view : d.Format;
-    const uint32_t eb = bytes_of(f);
+    // A texel's bytes as the copy holds them (the resource's format, its first plane), and the
+    // view's format read only where its texel is that large.
+    if (!w || rows != h || row_bytes % w) {
+      logf("targets: %s: %ux%u f%d copied as %u rows of %llu bytes: not read", t.label.c_str(), w, h, static_cast<int>(d.Format), rows,
+           static_cast<unsigned long long>(row_bytes));
+      back->Unmap(0, nullptr);
+      continue;
+    }
+    const uint32_t eb = static_cast<uint32_t>(row_bytes / w);
+    const DXGI_FORMAT f = decoded_bytes(t.view) == eb ? t.view : decoded_bytes(d.Format) == eb ? d.Format : DXGI_FORMAT_UNKNOWN;
     std::vector<uint8_t> rgb(uint64_t{w} * h * 3);
     double sum[4] = {}, peak[4] = {};
     uint64_t lit = 0, nans = 0, infs = 0, negatives = 0;
@@ -478,7 +497,7 @@ void dump_frame_targets() {
     back->Unmap(0, nullptr);
     const double pixels = static_cast<double>(w) * h;
     char name[96];
-    std::snprintf(name, sizeof name, "target-%02d-%ux%u-f%u.bmp", n, w, h, static_cast<unsigned>(f));
+    std::snprintf(name, sizeof name, "target-%02d-%ux%u-f%u.bmp", n, w, h, static_cast<unsigned>(t.view ? t.view : d.Format));
     const std::filesystem::path dir = g_forced_dir.empty() ? proc->logs_dir() : std::filesystem::path(g_forced_dir);
     if (g_only.empty()) save(dir / name, rgb, w, h);
     logf("targets: %s (%s): %.1f%% of pixels not black; means %.4f %.4f %.4f %.4f, peaks %.3f %.3f %.3f %.3f; NaN %llu, infinite %llu, "

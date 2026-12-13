@@ -5,7 +5,7 @@
 
 Every file must have an allowed type, be at most 512 KiB, be text without NUL bytes, and contain
 no long hex, byte-list or base64 runs (the usual shape of binary data pasted into source).
-An exception needs an entry in ALLOW with the reason.
+An exception needs an entry in ALLOW (every rule) or LARGE (the size alone) with the reason.
 """
 import argparse
 import os
@@ -23,6 +23,11 @@ ALLOWED_NAMES = {'.gitignore', '.gitattributes', '.clang-format', '.editorconfig
 
 # 'path/in/repo': 'why this file may break a rule'
 ALLOW = {}
+# 'path/in/repo': 'why this file may be over MAX_BYTES' (every other rule still applies)
+LARGE = {
+    'src/shader/lift.cpp': 'our own source: the lifter, one Lifter struct of ~9,500 lines in an anonymous '
+                           'namespace; splitting it is the lift worker\'s call (2026-12-13)',
+}
 
 RULES = [
     (re.compile(rb'[0-9A-Fa-f]{96,}'), 'a hex run of 48+ bytes'),
@@ -56,7 +61,7 @@ def problems(path, data):
     if name not in ALLOWED_NAMES and suffix not in ALLOWED_SUFFIXES:
         yield f'file type not allowed ({suffix or name})'
         return
-    if len(data) > MAX_BYTES:
+    if len(data) > MAX_BYTES and path not in LARGE:
         yield f'{len(data)} bytes is over the {MAX_BYTES} byte limit'
     if b'\0' in data:
         yield 'contains NUL bytes (binary data)'
@@ -90,7 +95,7 @@ def main():
             failed += 1
     if failed:
         print(f'asset policy: {failed} problem(s); nothing from the game belongs in the repository '
-              f'(an exception needs an ALLOW entry with its reason in scripts/check_assets.py).', file=sys.stderr)
+              f'(an exception needs an ALLOW or LARGE entry with its reason in scripts/check_assets.py).', file=sys.stderr)
         return 1
     return 0
 

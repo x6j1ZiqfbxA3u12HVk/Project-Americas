@@ -561,6 +561,113 @@ console's; the 4 x 8 group gives 112.
 **Next run:** the blocks and the sun's shadow edges on the legs; the depth pyramid's users
 (occlusion: objects popping); mip chains (blurred or wrong distant textures).
 
+## 12. The squares: the hair blur's vertex count, a ballot counted by one lane (run 242, fixed)
+
+**Run 242** (lab at storage:115000, frame 1731, the "nine months ago" cutscene card; `resume 315`
+to frame 2046, Jason at the cell's window at dusk). Frame 2046 is a different moment than in
+run 241, where the cutscene was still playing.
+- The lit target (22, #5b48) has no 8 px grid: phases 0.92-1.10 in x and y.
+- 16x16 squares remain at the hair's edge (neck, shoulders):
+  - flat colour where the hair elsewhere has its dither;
+  - aligned on 16 px (x 336-352, y 384-400);
+  - already in the G-buffer targets (03 f29, 05, 06, 08 f28), so written before the lighting.
+
+**The lane fix (section 11) on the same frame.** An A/B in the lab:
+- the old 4x8 / 8x8 forms of the shadow mask and its denoise reloaded, a dump, the new ones, a dump;
+- the lit targets differ in 0.58% of pixels by more than 16 (mostly the hair);
+- two replays with the same programs differ in 0.24%;
+- barriers after every dispatch (`set AMERICAS_DISPATCH_BARRIERS=1`): 0.48%, the squares still
+  there and moving between replays.
+
+So this frame's squares were neither the shadow mask's lanes nor a missing compute barrier. The
+section 11 fix stays: it is the console's semantics, measured on the probe.
+
+**The chain.** VS_TiledHairBlur (9d1080d5) with PS_HairCopy (793580d5) is one indirect draw.
+- Its vertex program draws one 16x16 tile per 6 vertices, at t239[vertex / 6] (x | y << 16).
+- CS_ResetBlurArgs (5bd680d5) sets the draw's arguments to (0, 1, 0, 0).
+- CS_GenBlurArgs (fa1e80d5, 8x8, one thread a tile of t236 ≥ 0.5) appends each blurred tile:
+  `count = WaveActiveCountBits(b)`; `if (WaveIsFirstLane()) old = InterlockedAdd(args.vertices,
+  count * 6)`; each lane with b writes its tile at `ReadFirstLane(old) / 6 + WavePrefixCountBits(b)`.
+- The console code (`am-shaders disasm d2abf928992f4275`):
+  - makes the ballot once at the full EXEC (`v_cmp_le_f32` 0.5, `s_and_b64 s0, vcc, exec`);
+  - narrows EXEC to the first lane (`v_cmpx_eq_i32` lane, ff1);
+  - counts the scalar mask there: `s_bcnt1_i32_b64 s0, s0`, `v_mul_u32_u24` 6.
+- The lift made the count where the console reads it, inside `if (WaveIsFirstLane())`. There
+  WaveActiveCountBits sees one lane: each wave added at most one tile's 6 vertices while all its
+  tiles were written.
+- `count` in the lab: the draw ran 60 vertex runs and 20 primitives, so 10 of the tiles were
+  blurred. Waves' bases overlapped, so which tiles were drawn changed with the waves' order:
+  squares that move between replays.
+
+**The fix (lift.cpp, `over_mask_lanes`).** A mask register now keeps the DXIL block it was made
+in (`S::blk`: `set_mask`; a join's or loop header's new mask, that block). Every wave operation
+on a mask's bit is made at the end of that block, over the lanes that ran there:
+- the ballot read as data;
+- `s_bcnt1` (count);
+- `v_mbcnt` (prefix count);
+- the VCC branches' any-true.
+
+The block must dominate the reading block; else (or not known) the operation is made where it
+is read, as before. It moves only where fewer lanes run than where the mask was made: a region
+split at or after the mask's block is still open, or its skip edge waits at a join ahead
+(`region_since`). After the join the same lanes run again, so the operation stays where the
+console reads it. Without that test 585 programs changed (53 used), mostly reductions moved over
+joins with the same lanes, which is equivalent and only churn. Both forms are lifted so.
+GenBlurArgs' PC form now counts before the branch. A prefix count (`mbcnt`) is not shared
+between its two halves: each carries its own division tag (24c3f871, 9dcc2d66 refused without
+that).
+
+**What it changed (measured).** Every compute program was lifted again (2673 lifted; 9 refused, as
+before: ray queries, `s_cbranch_execnz` under a partial EXEC). The pixel, vertex and mesh programs
+lifted again are the 5985 installed ones whose SFI0 asks for wave operations: only those can
+change. A program that differs from its installed form was lifted once more with the lifter before
+the fix, so that the fix's own changes stand apart from earlier lifter changes (736 compute and 4023
+graphics programs differ only by those, and stay as installed):
+- 55 compute programs (21 in the used set), among them GenBlurArgs;
+- 1 pixel program (246b80d5).
+
+Most are counts of EXEC (`waveAllOp(135, true)`): the console saves EXEC at the start and counts it
+inside a branch, and the lift counted the branch's lanes (701980d5, 246b80d5, a07780d5). The 56
+were installed; their old files are in cache\shaders\lifted-before-masks-1213. Prebuilt
+(`-What lifted-used`) with 0 failed.
+
+**Run 243 (the lab, measured).** Run 243c's lab was captured at storage:178000 (frame 2452: Lucia
+in the yard at dusk). Both forms of GenBlurArgs ran on the same frame (`reload fa1e80d5`, two
+frames, `count 9d1080d5`):
+
+| GenBlurArgs | VS runs | primitives | tiles blurred |
+|---|---|---|---|
+| before | 66 | 22 | 11 |
+| fixed | 3600 (3660, 4932 on other replays) | 1200 | 600 |
+
+The hair is now blurred along its whole edge.
+
+**Squares that remain.** Two other kinds of squares are in the same shots with the hair blur
+skipped (`set AMERICAS_SKIP_DRAWS=9d1080d5`), so they come from other passes:
+- Bright orange chips on the shoulder's sunlit edge. They are 16 px blocks cut by the silhouette.
+  The G-buffer targets are clean; the chips first appear in the lit target (22, f10, #07e0):
+  sun on whole 16 px tiles of a shadowed shoulder. The sun term's 16 px tile flags (t380, see
+  section 11) are the first suspect. Run 242's shot has the same chips.
+- Light blocks at the hair's top-left, in the upscaler's 1920x1080 target (37).
+
+An `upto` bisect on the chip (region 592,527-610,544 of target 22) read 0 for every prefix short
+of the whole frame (38465 commands), so the partial replays do not show this target. That has to
+be understood before the next bisect.
+
+**Run 243 itself ended at the memory limit.** Its lab `resume` crashed at frame ~1706 (game+0x465a75
+reading a reserved page of a mapped view, as run 216). The run's cap is what Windows had free to
+commit at its start: 24.4 GiB, against 26.6 GiB for run 242. Process commit was 19.0 GiB, of it
+video memory about 11 GiB (WDDM charges the evictable allocations to commit), and title pages
+4.6 GiB. This PC's commit limit is 37.8 GiB, and with no game running about 11.6 GiB of it is
+committed. The page file settings name F:\pagefile.sys at a fixed 64 GiB, but F: has 57 GiB free
+and the file does not exist; only C:'s (14 GiB, C: has 10 GiB free) is in use.
+
+**The lab's dump crashed in run 243b** (americas_rt dump_frame_targets): the 16-bit depth targets
+(format 55) were read 4 bytes a texel, past the end of their copy on the last rows. Run 242's
+depth means were two texels read as RGBA8. A texel's size now comes from the copy's footprint (the
+resource's row over its width), and a view's format is decoded only where its texel is that size;
+D16 and R16_UNORM are read as depth.
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.
