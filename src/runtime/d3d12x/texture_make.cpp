@@ -338,7 +338,7 @@ void drop_stale(Bindings* b) {
 // Every frame: targets and ray-tracing builds come without asking. AMERICAS_TEXTURE_BUDGET_MB (a
 // setting, none by default): our textures' bytes kept under it. (Before 2026-12-02: a quarter of
 // the budget for textures and the oldest tenth dropped each time: 7,152 drops of textures in use by
-// run 1202-1010's world; research\vram-and-amd-features.md item 3, HANDOFF rule 4.)
+// run 1202-1010's world; docs\archive\research-vram-and-amd-features-2026-12-01.md item 3, HANDOFF rule 4.)
 void look_at_room(Bindings* b) {
   const TextureRoom room = texture_room();
   if (!room.limit) return;
