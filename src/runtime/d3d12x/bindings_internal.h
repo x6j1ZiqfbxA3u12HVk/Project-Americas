@@ -564,8 +564,9 @@ struct Bindings {
   // an older table back over a newer one: views of textures freed since, a GPU page fault.)
   uint64_t table_version = 0;  // the newest uploaded
   uint64_t version_done = 0;   // the newest the GPU has run
-  // The first table version without a texture dropped now: the next one; 0 in lifted mode, which
-  // uploads no table (lifted programs bind the native heaps' views), so no texture is in one.
+  // The first table version without a texture dropped now: the next one; 0 while no table was
+  // uploaded (a game run uploads none: lifted programs bind the native heaps' views; only the
+  // translator's tests do, flush_bindings), so no texture is in one.
   uint64_t version_without() const;
   struct VersionUpload {
     uint64_t version, fence;
@@ -592,7 +593,7 @@ struct Bindings {
     uint64_t address = 0;  // what it was (for a slot check's report): its title address
     uint32_t why = 0;      // 1 its view made again (larger levels), 2 dropped (drop_picked), 3 its console resource gone, 4 a target's copy
     uint64_t bytes = 0;    // its memory (the budget check counts what is on its way out)
-    // Native heaps (lifted mode): the pass number its view's host copies are made null after
+    // Native heaps: the pass number its view's host copies are made null after
     // (native_view_slot_released, native_release_epoch); UINT64_MAX: not asked yet.
     uint64_t native_epoch = UINT64_MAX;
   };
@@ -628,17 +629,6 @@ struct Bindings {
   void note_gone(uint64_t address, uint8_t cause);
   void note_made(uint64_t address);
   std::string drop_line() const;
-  // Slots given back, by slot: what they held (AMERICAS_SLOT_CHECK's reports).
-  struct Released {
-    uint64_t address = 0, dropped = 0, released = 0;  // frames
-    uint32_t why = 0;
-  };
-  std::unordered_map<uint32_t, Released> released;
-  // AMERICAS_SLOT_CHECK=1 (diagnosis): the table carries the heap's slots in use (view_slot_bits),
-  // its header's word 7 their place; programs built with slot guards check a texture's views
-  // against them and report a freed one (miss kind 5).
-  static bool slot_check();
-  uint64_t slots_uploaded = UINT64_MAX;  // the slot bits' generation in the table
   // The host textures the images' views view, by the image's srv slot (textures the GPU writes;
   // bindings_forget_host).
   std::map<uint32_t, ID3D12Resource*> host_views;

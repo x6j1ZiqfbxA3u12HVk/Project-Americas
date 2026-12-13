@@ -10,7 +10,7 @@
 //   buffers   the V# (words 0-3), then kNativeTag, the entry's index in the buffer views and its
 //             generation (words 4-6): the view as the title asked for it (kind, format, stride);
 //             a CBV only its V#, the other words zero (its address and size are all of it)
-//   samplers  views.cpp's record; in lifted mode its 8-byte field is the entry's index and
+//   samplers  views.cpp's record; its 8-byte field is the entry's index and
 //             generation in the samplers (the host description)
 // A slot of a host heap is made from the title's slot when a draw or dispatch that reads it
 // through a table is recorded, and again whenever the title's slot holds something else then.
@@ -27,11 +27,8 @@
 
 namespace am::rt::d3d12x {
 
-// Lifted mode (AMERICAS_PROGRAMS=lifted): the game runs lifted programs only, bound natively.
-bool lifted_mode();
-// The host heaps are kept: in lifted mode, or with AMERICAS_NATIVE_HEAPS=1 next to the
-// translated programs (made and counted, not read: what native binding would find).
-bool native_heaps_on();
+// The game runs lifted programs only, bound as a PC title binds (user, 2026-12-08): the host
+// heaps behind the title's, the title's root signatures made on the host.
 
 constexpr uint32_t kNativeTag = 0x564E4D41;  // "AMNV", word 4 of a buffer view's descriptor
 
@@ -40,8 +37,7 @@ constexpr uint32_t kNativeTag = 0x564E4D41;  // "AMNV", word 4 of a buffer view'
 // `bytes`: the view's size from `address`; `format`: a typed view's DXGI format (0 otherwise);
 // `stride`: a structured view's; `raw`: a byte-address view.
 void native_note_buffer(uint32_t words[8], uint32_t kind, uint64_t address, uint64_t bytes, uint32_t format, uint32_t stride, bool raw);
-// A sampler the title made: the 8 bytes its record keeps in lifted mode (the entry's index and
-// generation), 0 otherwise.
+// A sampler the title made: the 8 bytes its record keeps (the entry's index and generation).
 uint64_t native_note_sampler(const D3D12_SAMPLER_DESC& desc);
 // D3D12's description of a console sampler description (D3D12XBOX_SAMPLER_DESC, 27 dwords).
 D3D12_SAMPLER_DESC sampler_desc_from_x(const uint32_t* x);
@@ -92,7 +88,7 @@ void native_list_begun(const ID3D12GraphicsCommandList* list);
 // fill. The shadows it reads after this are copied again first.
 void native_shadows_stale(const ID3D12GraphicsCommandList* list);
 
-// Before each submission (lifted mode): every slot of the host heaps whose title slot holds
+// Before each submission: every slot of the host heaps whose title slot holds
 // something else than it was made from is made again. The title's root signatures index the
 // heaps directly (SM 6.6), and its programs pick slots by indices they read from memory (e7afa6cb:
 // 16 textures), which no table names. The title's memory at submission is what the console's GPU
@@ -128,14 +124,6 @@ void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& t
 // The frame lab's "snapshots" (the GPU idle): every kept snapshot the GPU reached, written as at a
 // loss (<text>-gpu-<n>-lab); how many.
 size_t native_write_snapshots();
-
-// Lifted mode's stages: every stage, or those AMERICAS_LIFTED_STAGES lists ("cs,ps": a frame-lab
-// switch that keeps the other stages translated, to compare pictures; never for game runs).
-// `stage`: "cs", "vs", "ps", "ms", "gs".
-bool lifted_stage(const char* stage);
-// Graphics pipelines are made of lifted programs (any graphics stage lifted: a pipeline's stages
-// share one root signature, so they are all lifted or none).
-bool lifted_graphics();
 
 // The host heaps behind the title's bound heaps (their addresses: CBV/SRV/UAV, sampler; 0 none):
 // how many go to SetDescriptorHeaps, in `out`.

@@ -9,7 +9,7 @@
 #                                                                   on current-form.txt; the older forms
 #                                                                   the refresh keeps are left for the
 #                                                                   programs not used)
-#   powershell -NoProfile -File scripts\prebuild.ps1 -What lifted  (lifted mode: every installed
+#   powershell -NoProfile -File scripts\prebuild.ps1 -What lifted  (every installed
 #                                                                   lifted compute program with each
 #                                                                   title root signature lifted runs
 #                                                                   used, cache\d3d12\title-roots;

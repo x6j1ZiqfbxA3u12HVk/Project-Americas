@@ -282,8 +282,7 @@ void* runtime_fill(void* to, int value, size_t bytes) {
 
 bool wanted() {
   char text[8] = {};
-  if (GetEnvironmentVariableA("AMERICAS_DESCRIPTOR_MARKS", text, sizeof text)) return text[0] != '0';
-  return d3d12x::lifted_mode();
+  return !GetEnvironmentVariableA("AMERICAS_DESCRIPTOR_MARKS", text, sizeof text) || text[0] != '0';
 }
 
 }  // namespace

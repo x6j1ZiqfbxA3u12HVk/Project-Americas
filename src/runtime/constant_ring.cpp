@@ -65,8 +65,7 @@ void write_stub(uint8_t* out, const uint8_t* entry) {
 
 bool wanted() {
   char text[8] = {};
-  if (GetEnvironmentVariableA("AMERICAS_TITLE_CBV_ALIGN", text, sizeof text)) return text[0] != '0';
-  return d3d12x::lifted_mode();
+  return !GetEnvironmentVariableA("AMERICAS_TITLE_CBV_ALIGN", text, sizeof text) || text[0] != '0';
 }
 
 }  // namespace

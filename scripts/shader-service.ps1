@@ -1,6 +1,7 @@
 # The shader service (am-shaders serve), the one way to start and stop it (HANDOFF.md, "Standard
-# procedures"). A game run starts it by itself in demand mode (only what the game asks for), so it is
-# rarely started by hand. Started by hand it is in demand mode too. -Everything (the backlog: every
+# procedures"). It compiles translated programs, which game runs no longer use (2026-12-13: they run
+# lifted programs only and do not start it); the translated prebuild (prebuild.ps1 -What used/all)
+# reads what it compiles. Started by hand it is in demand mode. -Everything (the backlog: every
 # program of the game's pipelines not compiled yet, thousands the game has never asked for) only
 # when the user asks for it (2026-12-03: compile only what is needed, the prebuilt `used` set).
 #

@@ -134,7 +134,7 @@ struct GpuMemory {
     const auto it = known.find(page >> 10);
     return it == known.end() || !it->second ? 0u : it->second[page & 1023];
   }
-  // The title's GPU addresses mirrored (lifted mode's buffers in lazy-pool memory): reserved
+  // The title's GPU addresses mirrored (lifted programs' buffers in lazy-pool memory): reserved
   // buffers over the title's GPU address space, offset = the title's GPU address, whose pages views
   // read are mapped onto the tiles of the lazy-pool copies that hold them (want_va, remap_va). The
   // copies are laid out by pool page; a buffer the title placed at consecutive GPU addresses lies
@@ -312,17 +312,16 @@ struct GpuMemory {
   // last stops (update_tiles). `tile_changes`: the pages whose count went to or from 0.
   std::unordered_map<uint32_t, uint32_t> lazy_refs;
   std::vector<uint32_t> tile_changes;
-  // Lifted mode: a lazy page gets a tile only once a host buffer views it (want_lazy), not because
+  // A lazy page gets a tile only once a host buffer views it (want_lazy), not because
   // the page table names it: lifted programs read no page table, only the views, root views and
   // vertex and index buffers the host makes. Tiles under every page the title maps for its GPU
   // held 1.9 GiB of video memory in run 10, nearly all of it pages no lifted program read (the
   // streamed textures' pages: their textures are made from title memory). AMERICAS_LAZY_TILES=all:
-  // tiles under every page the page table names, as for translated programs.
+  // tiles under every page the page table names.
   static bool tiles_on_demand() {
     static const bool on = [] {
       char v[8] = {};
-      if (GetEnvironmentVariableA("AMERICAS_LAZY_TILES", v, sizeof v)) return std::strcmp(v, "all") != 0;
-      return lifted_mode();
+      return !GetEnvironmentVariableA("AMERICAS_LAZY_TILES", v, sizeof v) || std::strcmp(v, "all") != 0;
     }();
     return on;
   }
@@ -357,7 +356,7 @@ struct GpuMemory {
   UINT step = 0;
   uint32_t next_view = shader::kFeedbackView;  // the lowest index handed out to a texture view so far (the feedback and null views above)
   std::vector<uint32_t> free_views;  // given back (release_view_slot), handed out first
-  // Lifted mode's texture views: numbered from kViewSlots up, in CPU-only heaps of kViewSlots
+  // The title's texture views: numbered from kViewSlots up, in CPU-only heaps of kViewSlots
   // slots made as they fill (as many as the title's textures need); the native heaps copy them
   // (native_views.cpp) and no program reads the translated heap's. Its 65536 slots (a layout the
   // translated programs keep) are the windows' then: run 73 (2026-12-09) had 60,924 textures alive,
@@ -367,12 +366,10 @@ struct GpuMemory {
   std::vector<uint32_t> lifted_live;  // a bit a lifted view handed out (a reattach forgets them)
   uint32_t next_lifted = kViewSlots;
   std::vector<uint32_t> free_lifted;
-  std::vector<uint32_t> live = std::vector<uint32_t>(kHeapSize / 32, 0u);  // slots in use (view_slot_bits)
-  uint64_t live_generation = 0;
+  std::vector<uint32_t> live = std::vector<uint32_t>(kHeapSize / 32, 0u);  // the heap's slots in use, a bit each
   void set_live(uint32_t n, bool on) {
     if (on) live[n >> 5] |= 1u << (n & 31);
     else live[n >> 5] &= ~(1u << (n & 31));
-    ++live_generation;
   }
   uint32_t pool_window = 0;  // the committed physical page pool's window, once opened
   // The lazy pool (title memory's pages [0, lazy_pages)): the game streams its meshes and
@@ -935,10 +932,8 @@ struct GpuMemory {
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return fail("no shader-visible heap");
     step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    if (native_heaps_on()) {
-      D3D12_DESCRIPTOR_HEAP_DESC td{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-      if (FAILED(device->CreateDescriptorHeap(&td, IID_PPV_ARGS(&twins)))) return fail("no heap of view twins");
-    }
+    D3D12_DESCRIPTOR_HEAP_DESC td{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    if (FAILED(device->CreateDescriptorHeap(&td, IID_PPV_ARGS(&twins)))) return fail("no heap of view twins");
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kTableEntries * 4, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
@@ -1143,7 +1138,6 @@ struct GpuMemory {
     present::HostGpu* gpu = present::host_gpu();
     if (!gpu || FAILED(gpu->device.As(&device))) return false;
     std::fill(live.begin(), live.end(), 0u);
-    ++live_generation;
     next_view = shader::kFeedbackView;
     free_views.clear();
     lifted_heaps.clear();
@@ -1313,7 +1307,7 @@ struct GpuMemory {
   // page of what is opened into the PC's memory, also pages the title never touched (VMMap, run
   // 1203-0402: the 2.15 GB and 1.14 GB allocations 100% locked, 3.3 GB of the 15.9 GB RAM;
   // jaxe's inplace.rs measured the same). Pages outside the parts opened read as nothing.
-  // Lifted mode: on unless AMERICAS_WINDOW_PARTS=0. Lifted programs read title memory only
+  // On unless AMERICAS_WINDOW_PARTS=0. Lifted programs read title memory only
   // through the views, root views, vertex and index buffers the host makes (host_buffer_at,
   // host_gpu_address), which open the parts they cover; no program follows a raw pointer into a
   // part nobody opened (the prototype's open question, translated programs only). Run 9 locked
@@ -1321,8 +1315,7 @@ struct GpuMemory {
   static bool window_parts() {
     static const bool on = [] {
       char v[8] = {};
-      if (GetEnvironmentVariableA("AMERICAS_WINDOW_PARTS", v, sizeof v)) return v[0] == '1';
-      return lifted_mode();
+      return !GetEnvironmentVariableA("AMERICAS_WINDOW_PARTS", v, sizeof v) || v[0] == '1';
     }();
     return on;
   }
@@ -1766,7 +1759,7 @@ struct GpuMemory {
     return n >= kViewSlots && k / 32 < lifted_live.size() && (lifted_live[k / 32] & (1u << (k % 32)));
   }
 
-  // A lifted mode texture view's number (lifted_heaps); 0 only when D3D12 makes no more heaps.
+  // A title texture view's number (lifted_heaps); 0 only when D3D12 makes no more heaps.
   uint32_t allocate_lifted_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
     uint32_t n = 0;
     if (!free_lifted.empty()) {
@@ -1790,15 +1783,10 @@ struct GpuMemory {
     return n;
   }
 
-  // A heap index for a texture view, from the top down; 0 when the heap is full. Lifted mode:
-  // allocate_lifted_view.
-  uint32_t allocate_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
-    if (lifted_mode()) return allocate_lifted_view(handle);
-    return allocate_translated_view(handle);
-  }
-  // A slot of the translated heap itself, in either mode: the views our own programs read through
-  // ResourceDescriptorHeap with that heap set (allocate_helper_view_slot).
-  uint32_t allocate_translated_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
+  // A slot of the shader heap itself, from the top down (0 when it is full): the views our own
+  // programs read through ResourceDescriptorHeap with that heap set (allocate_helper_view_slot).
+  // The title's texture views take lifted slots (allocate_lifted_view).
+  uint32_t allocate_helper_view(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
     uint32_t n = 0;
     if (!free_views.empty()) {
       n = free_views.back();
@@ -2330,7 +2318,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
 }
 
 void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view) {
-  if (!native_heaps_on() || index >= kViewSlots) return;  // a lifted view was made in its only slot
+  if (index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
@@ -2341,7 +2329,7 @@ void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOU
 }
 
 void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view) {
-  if (!native_heaps_on() || index >= kViewSlots) return;  // a lifted view was made in its only slot
+  if (index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
   std::lock_guard g(memory().lock);
@@ -2354,13 +2342,13 @@ void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_AC
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
-  return m ? m->allocate_view(handle) : 0;
+  return m ? m->allocate_lifted_view(handle) : 0;
 }
 
 uint32_t allocate_helper_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
-  return m ? m->allocate_translated_view(handle) : 0;
+  return m ? m->allocate_helper_view(handle) : 0;
 }
 
 void release_view_slot(uint32_t index) {
@@ -2374,17 +2362,6 @@ void release_unused_view_slot(uint32_t index) {
   if (!index) return;
   std::lock_guard g(memory().lock);
   if (GpuMemory* m = ready()) m->release_view(index);
-}
-
-void view_slot_bits(std::vector<uint32_t>& bits, uint64_t* generation) {
-  std::lock_guard g(memory().lock);
-  GpuMemory* m = ready();
-  if (!m) {
-    bits.clear();
-    return;
-  }
-  bits = m->live;
-  if (generation) *generation = m->live_generation;
 }
 
 namespace {

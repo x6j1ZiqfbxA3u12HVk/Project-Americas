@@ -47,9 +47,6 @@ ID3D12RootSignature* translated_root_signature();
 // The translated programs' feedback buffer (shader/feedback.h, heap slot shader::kFeedbackView);
 // nullptr without one. The bindings' upkeep writes its frame and reads its reports.
 ID3D12Resource* feedback_buffer();
-// A program loaded (its marker; a linked pixel program's name too): the feedback names the
-// programs at a slot by it (feedback.cpp).
-void feedback_note_program(const std::string& marker);
 // Compute: user data at root parameter 0, the binding table at 1. Graphics: the vertex stage's
 // user data at root parameter 0, the pixel stage's at 1 (both b0, 20 constants, each visible to
 // its stage), the binding table at 2.
@@ -108,15 +105,16 @@ std::string host_memory_fault_owner(uint64_t va);
 D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index);
 void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view);
 void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* view);
-// The translated heap's slots: translated mode's texture views are below it; lifted mode's from it
-// up, in CPU-only heaps made as they fill (view_slot_twin is their only slot).
+// The translated heap's slots (our own programs' views, allocate_helper_view_slot); the title's
+// texture views are numbered from it up, in CPU-only heaps made as they fill (view_slot_twin is
+// their only slot).
 constexpr uint32_t kViewSlots = 65536;
-// A number for a texture view (and the CPU handle to make it in); 0 when there is no room (the
-// translated heap full; in lifted mode only when D3D12 makes no more heaps).
+// A number for a title texture view (and the CPU handle to make it in); 0 only when D3D12 makes
+// no more heaps.
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
-// A slot of the translated heap in either mode, for the views our own programs read through
-// ResourceDescriptorHeap with that heap set (texel copies, the plane pass, the grading stand-in).
-// Lifted mode's numbers from allocate_view_slot lie past that heap's end: read there, they took
+// A slot of the translated heap, for the views our own programs read through
+// ResourceDescriptorHeap with that heap set (texel copies, the plane pass).
+// The numbers from allocate_view_slot lie past that heap's end: read there, they took
 // descriptors from whatever memory followed it (runs 204, 207: page faults in texel copies).
 // Given back with release_view_slot.
 uint32_t allocate_helper_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle);
@@ -126,9 +124,6 @@ void release_view_slot(uint32_t index);
 // A slot whose view nothing was given (no table, heap or copy named it): free again at once, no
 // release pass of the native heaps (whose pass would make null the copies of the slot's next view).
 void release_unused_view_slot(uint32_t index);
-// The heap's slots in use, a bit each (the page table, windows, the null view, views handed out
-// and not given back): 65536 bits in 2048 words. `generation` counts the changes.
-void view_slot_bits(std::vector<uint32_t>& bits, uint64_t* generation);
 // Records the page table's pending updates into `list` (before work that reads them): the
 // runtime does it in each submission's upkeep (upkeep_for_submission), tests on their lists.
 void flush_page_table(ID3D12GraphicsCommandList* list);

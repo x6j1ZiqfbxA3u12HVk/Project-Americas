@@ -361,7 +361,7 @@ int translate(const std::string& wanted, const fs::path& pack_dir, const fs::pat
                         part_result.dxil.size(), part_result.ok ? "" : part_result.messages.substr(0, 400).c_str());
             if (part_result.ok) ++parts_made;
           }
-          // The parts' description for the runtime (host.h, load_precompiled_split), without the
+          // The parts' description for the prebuild (host.h, prebuild_compute_pipelines), without the
           // key: installing them in the cache adds the program's .src key.
           if (!t.parts.empty() && parts_made == t.parts.size()) {
             std::ofstream(out_dir / widen(wanted + ".split")) << "parts " << t.parts.size() << " group " << t.split_group_bytes << " record "
@@ -1337,7 +1337,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
 // with none waiting, the rest of the game's pipelines' programs follow, smallest first. The
 // runtime looks for a missing program again every two seconds, so a page fills in while it
 // shows. One service at a time (a named mutex); runs until stopped, or until the stop event is
-// set (a game run does that when it finds a newer am-shaders.exe, then starts that one).
+// set (game runs did that, when they still started the service: until 2026-12-13).
 namespace {
 
 // The service's output: its console, and (--log) a file it appends to.
@@ -1462,7 +1462,7 @@ int serve(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path&
   }
   std::error_code ec;
   fs::create_directories(out_dir, ec);
-  // Which build runs: the runtime compares it with the am-shaders.exe it would start.
+  // Which build runs (cache\shaders\service\running.txt).
   const auto record_self = [&] {
     const fs::path service_dir = out_dir.parent_path().parent_path() / shader::kServiceFolder;
     fs::create_directories(service_dir, ec);

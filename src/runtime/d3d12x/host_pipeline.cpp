@@ -81,18 +81,6 @@ std::string program_marker(std::span<const uint8_t> container, uint32_t subobjec
   return {};
 }
 
-void note_wanted(const std::string& marker) {
-  TitleProcess* p = process();
-  // Lifted mode never asks for a translated program (no stand-in for one not lifted yet).
-  if (marker.empty() || !p || p->cache_dir().empty() || lifted_mode()) return;
-  static std::mutex lock;
-  static std::set<std::string> noted;
-  std::lock_guard g(lock);
-  if (!noted.insert(marker).second) return;
-  const std::filesystem::path dir = p->cache_dir() / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
-  std::ofstream(dir / "wanted-first.txt", std::ios::app) << marker << '\n';
-}
-
 void note_dispatched(const std::string& marker) {
   TitleProcess* p = process();
   if (marker.empty() || !p || p->cache_dir().empty()) return;
@@ -113,44 +101,6 @@ void note_dispatched(const std::string& marker) {
   note_request("compute " + marker);
 }
 
-bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil) {
-  TitleProcess* p = process();
-  if (marker.empty() || !p || p->cache_dir().empty()) return false;
-  // One folder a translator version (rt<N>): DXIL from an older translator is never loaded.
-  const std::filesystem::path file =
-      p->cache_dir() / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion)) / (marker + ".dxil");
-  std::ifstream in(file, std::ios::binary);
-  if (!in) {
-    static std::mutex lock;
-    static std::set<std::string> told;
-    std::lock_guard g(lock);
-    if (told.insert(marker).second) {
-      if (told.size() <= 64) logf("gpu: no precompiled shader %s (run am-shaders precompile)", marker.c_str());
-    }
-    return false;
-  }
-  dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  feedback_note_program(marker);
-  // Large DXIL compiled unoptimized (its .src key lacks "-o3": from before every compile was
-  // optimized) is not used: AMD's driver compiler takes over 20 GB on it. Treated as missing, the
-  // caller lists it and the shader service compiles it again, optimized.
-  if (dxil.size() >= (1u << 20)) {
-    std::string key;
-    std::ifstream(std::filesystem::path(file).replace_extension(".src")) >> key;
-    if (key.size() < 3 || key.compare(key.size() - 3, 3, "-o3") != 0) {
-      static std::mutex lock;
-      static std::set<std::string> told;
-      std::lock_guard g(lock);
-      if (told.insert(marker).second && told.size() <= 32) {
-        logf("gpu: shader %s was compiled unoptimized (%zu KiB of DXIL): asked for again", marker.c_str(), dxil.size() >> 10);
-      }
-      dxil.clear();
-      return false;
-    }
-  }
-  return !dxil.empty();
-}
-
 // Lifted pipelines this run (the frame log's line, which scripts\shaders-dashboard.py reads).
 std::atomic<uint64_t> g_lifted_graphics_made{0}, g_lifted_graphics_refused{0}, g_lifted_missing{0};
 
@@ -169,7 +119,6 @@ bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
     return false;
   }
   dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  feedback_note_program(marker);
   return !dxil.empty();
 }
 
@@ -179,7 +128,6 @@ bool load_lifted_pair(const std::string& name, std::vector<uint8_t>& dxil) {
   std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (name + ".dxil"), std::ios::binary);
   if (!in) return false;
   dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  feedback_note_program(name);
   return !dxil.empty();
 }
 
@@ -212,39 +160,6 @@ void note_lifted_made(const std::vector<std::string>& markers, const char* kind)
   if (lines.empty()) return;
   std::ofstream out(p->cache_dir() / "shaders" / "lifted" / "compiled.tsv", std::ios::binary | std::ios::app);
   out << lines;
-}
-
-bool load_precompiled_split(const std::string& marker, SplitProgram& out) {
-  TitleProcess* p = process();
-  if (marker.empty() || !p || p->cache_dir().empty()) return false;
-  const std::filesystem::path dir = p->cache_dir() / "shaders" / "dxil" / ("rt" + std::to_string(shader::kTranslatorVersion));
-  std::ifstream desc(dir / (marker + ".split"));
-  if (!desc) return false;
-  out.described = true;
-  std::string word, key, src;
-  uint32_t parts = 0;
-  while (desc >> word) {
-    if (word == "key") desc >> key;
-    else if (word == "parts") desc >> parts;
-    else if (word == "group") desc >> out.group_bytes;
-    else if (word == "record") desc >> out.record_bytes;
-  }
-  std::ifstream(dir / (marker + ".src")) >> src;
-  if (key.empty() || key != src || parts < 2 || parts > 64 || !out.group_bytes || !out.record_bytes) {
-    logf("gpu: split program %s not used (%s)", marker.c_str(), key != src ? "its parts are of another compile" : "a bad description");
-    return false;
-  }
-  out.parts.clear();
-  for (uint32_t i = 0; i < parts; ++i) {
-    std::ifstream in(dir / (marker + ".part" + std::to_string(i) + ".dxil"), std::ios::binary);
-    std::vector<uint8_t> code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (code.empty()) {
-      logf("gpu: split program %s lacks part %u", marker.c_str(), i);
-      return false;
-    }
-    out.parts.push_back(std::move(code));
-  }
-  return true;
 }
 
 int prebuild_compute_pipelines(const std::string& markers, const std::wstring& cache) {
@@ -766,27 +681,6 @@ std::vector<std::string> recipe_records(const std::filesystem::path& file) {
 }
 
 }  // namespace
-
-void note_graphics_recipe(const GraphicsRecipe& r) {
-  TitleProcess* p = process();
-  if (!p || p->cache_dir().empty()) return;
-  static std::mutex lock;
-  static std::set<std::string> known;
-  static bool read = false;
-  const std::filesystem::path file = p->cache_dir() / "d3d12" / "graphics-recipes.bin";
-  const std::string rec = recipe_bytes(r);
-  note_used("pipeline " + graphics_recipe_name(r));
-  {
-    std::lock_guard g(lock);
-    if (!read) {  // each pipeline once in the file, over all runs
-      read = true;
-      for (std::string& x : recipe_records(file)) known.insert(std::move(x));
-    }
-    if (!known.insert(rec).second) return;
-    append_graphics_recipe(file, r);
-  }
-  note_request("pipeline " + graphics_recipe_name(r));
-}
 
 std::string graphics_recipe_name(const GraphicsRecipe& r) {
   return (r.mesh ? "mesh " + r.ms.substr(0, 16) : "graphics " + r.vs.substr(0, 16)) + " / " +

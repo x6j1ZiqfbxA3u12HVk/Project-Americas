@@ -1,6 +1,6 @@
 #pragma once
 
-// What the shader service (`am-shaders serve`) and the runtime that starts it agree on.
+// What the shader service (`am-shaders serve`), the prebuild and the translator agree on.
 
 namespace am::shader {
 

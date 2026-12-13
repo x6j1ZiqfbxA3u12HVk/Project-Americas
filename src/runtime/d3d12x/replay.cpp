@@ -30,8 +30,6 @@
 //                      shader runs)
 //   depth-always <text> pipelines whose description holds the text drawn with the depth test
 //                      "always" from the next replay; depth-normal undoes it
-//   watch <text>       the next replay's first 4 draws of pipelines whose description holds the
-//                      text: their pixel program's tables and buffers (AMERICAS_WATCH_PIXEL)
 //   debug              AMERICAS_DEBUG_BUFFER's slots as the last replay left them (for a probe
 //                      variant of a program installed in the cache, then "reload")
 //   vram <which>       an experiment: the windows over title memory (system memory, read over
@@ -52,7 +50,7 @@
 //                      with the named targets' pictures in logs\lab\upto-<k>; names the k-th and
 //                      the next (bisect which operation writes a target)
 //   texture <address>  the host texture of the GPU-written console texture at that title address
-//                      (hex; a T# the watch logs) read by every later dump, stats and upto as a
+//                      (hex) read by every later dump, stats and upto as a
 //                      target, labelled "texture 0x<address>" (a frame's target keeps its own
 //                      label, which ends "at 0x<address>": pick either by the address); "texture
 //                      off" ends them
@@ -265,7 +263,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, upto <k> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, watch <text>, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, profile [n], resume [n], quit",
+       "<name>, dump, stats <texts>, upto <k> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, profile [n], resume [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -496,11 +494,6 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         if (gpu) gpu->wait_idle();
         logf("lab: depth test %s for pipelines with \"%s\": %zu made again at their next use", text.empty() ? "as the title has it" : "always",
              text.c_str(), set_lab_depth_always(text));
-      } else if (what == "watch") {
-        std::string text;
-        words >> text;
-        watch_pixel_program(text);
-        logf("lab: the next replay's first 4 draws of pipelines with \"%s\" are watched (AMERICAS_WATCH_PIXEL)", text.c_str());
       } else if (what == "snapshots") {
         if (gpu) gpu->wait_idle();
         logf("lab: %zu GPU snapshots of described draws written (AMERICAS_DESCRIBE_DRAWS at the start makes them)", native_write_snapshots());

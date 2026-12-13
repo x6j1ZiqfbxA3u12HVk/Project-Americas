@@ -2,13 +2,12 @@
 //
 //   americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]
 //            [--allow-missing-cpu-features] [--console auto|series_s|series_x]
-//            [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]
-//            [--compile [all | used | lifted]] [-- <title arguments>]
+//            [--memory-limit <MiB>] [--timeout <seconds>]
+//            [--compile [all | used | lifted | lifted-used]] [-- <title arguments>]
 //
 // --memory-limit caps the process's committed memory (a job object, which counts private memory;
 // the physical page pool holds itself to the same cap); --timeout ends the run after that many
 // seconds, report written. Both are for unattended test runs. --console overrides americas.ini.
-// --no-shader-service: do not start `am-shaders serve` (americas.ini shader_service = off).
 // --compile makes every shader and pipeline the game needs and ends, the title not run, with a
 // live view of the progress (compile.h); `all`: every program too; `used`: only what the last run
 // used (cache\d3d12\used.txt), in the order it used it; `lifted`: the lifted compute programs with
@@ -35,7 +34,6 @@
 #include "runtime/log.h"
 #include "runtime/memory/title_memory.h"
 #include "runtime/process.h"
-#include "runtime/shader_service.h"
 #include "runtime/title_config.h"
 
 // The TLS carriers (runtime/tls.h): imported, so Windows loads them with their slots.
@@ -52,8 +50,8 @@ int usage() {
   std::fprintf(stderr,
                "usage: americas [--title <exe>] [--force-relocation] [--unimplemented zero|trap]\n"
                "                [--allow-missing-cpu-features] [--console auto|series_s|series_x]\n"
-               "                [--memory-limit <MiB>] [--timeout <seconds>] [--no-shader-service]\n"
-               "                [--compile [all | used | lifted]] [-- <title arguments>]\n");
+               "                [--memory-limit <MiB>] [--timeout <seconds>]\n"
+               "                [--compile [all | used | lifted | lifted-used]] [-- <title arguments>]\n");
   return 2;
 }
 
@@ -67,8 +65,7 @@ bool limit_memory(uint64_t mib) {
   HANDLE job = CreateJobObjectW(nullptr, nullptr);
   if (!job) return false;
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-  // Breakaway allowed: the shader service leaves the job (shader_service.h).
-  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
   limits.ProcessMemoryLimit = static_cast<SIZE_T>(mib) << 20;
   return SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits) &&
          AssignProcessToJobObject(job, GetCurrentProcess());
@@ -98,7 +95,6 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
   uint64_t memory_limit_mib = 0, timeout_s = 0;
   std::string compile;
   std::string console_setting = config.console;
-  bool shader_service = config.shader_service;
   options.logs_dir = config.logs_dir();
   options.cache_dir = config.cache_dir();
   options.image_window = info->image_window;
@@ -117,8 +113,6 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
                                  std::wstring(info->argv[i + 1]) == L"lifted" || std::wstring(info->argv[i + 1]) == L"lifted-used")) {
         compile = narrow(info->argv[++i]);
       }
-    } else if (a == L"--no-shader-service") {
-      shader_service = false;
     } else if (a == L"--allow-missing-cpu-features") {
       options.allow_missing_cpu_features = true;
     } else if (a == L"--memory-limit" && i + 1 < info->argc) {
@@ -157,7 +151,6 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
   for (const std::string& w : warnings) rt::logf("warning: %s", w.c_str());
   rt::logf("title %s", narrow(options.title.wstring()).c_str());
   rt::set_title_config(rt::read_title_config(options.title.parent_path()));
-  rt::configure_shader_service(shader_service, config.shader_jobs, options.cache_dir, options.logs_dir);
   rt::files::configure({options.title.parent_path(), config.userdata_dir() / L"persistent", config.userdata_dir() / L"temp"});
   if (const rt::TitleConfig& tc = rt::title_config(); tc.title_id) {
     rt::logf("title id %08X, %s %s", tc.title_id, tc.identity_name.c_str(), tc.version.c_str());

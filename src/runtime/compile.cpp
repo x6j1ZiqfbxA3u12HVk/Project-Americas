@@ -95,7 +95,7 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   d3d12x::set_after_compiler_crash(&after_compiler_crash);
   progress.set_activity("starting");
   if (mode == "lifted" || mode == "lifted-used") {
-    // Lifted mode's programs are compiled already (am-shaders lift --install): only the driver's
+    // Lifted programs are compiled already (am-shaders lift --install): only the driver's
     // part, the compute pipelines the game will ask for (prebuild_lifted_compute). lifted-used:
     // only the programs game runs dispatched (used.txt), after a re-lift (user, 2026-12-08: not
     // every lifted program with every root signature).

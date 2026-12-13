@@ -13,10 +13,8 @@ enum CpuPart : size_t {
   kCpuEndUpkeep,   // the upkeep: end_upkeep, whose phases follow in order
   kCpuReclaim,
   kCpuTitleWrites,
-  kCpuMisses,
   kCpuCpuWrites,
   kCpuUploads,
-  kCpuTable,
   kCpuScans,       // the descriptor scans before a submission
   kCpuShadows,     // the upkeep: the buffer views' aligned copies
   kCpuUploadChoose,  // the uploads' phases

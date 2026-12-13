@@ -113,11 +113,9 @@ bool plan_resource_copy(const Command& c, std::vector<TexelCopy>& out, ID3D12Res
 D3D12_DEPTH_STENCIL_DESC console_depth_stencil(uint32_t depth_control, uint32_t stencil_control, uint32_t stencil_masks);
 
 // host_pipeline.cpp: the 24-byte marker (hex) of a shader container's program of a stage (a
-// stream subobject type: 1 VS, 2 PS, 6 CS); its precompiled DXIL; a host graphics pipeline
-// from a description (the translated root signature is filled in), or nullptr.
+// stream subobject type: 1 VS, 2 PS, 6 CS).
 std::string program_marker(std::span<const uint8_t> container, uint32_t subobject);
-bool load_precompiled(const std::string& marker, std::vector<uint8_t>& dxil);
-// Lifted mode (native_views.h): a program's lifted DXIL, <cache>\shaders\lifted\<marker>.dxil
+// A program's lifted DXIL, <cache>\shaders\lifted\<marker>.dxil
 // (am-shaders lift --install); false when it has none (said once per program: its pipeline is
 // not made, there is no translated stand-in).
 bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil);
@@ -127,36 +125,22 @@ bool load_lifted_pair(const std::string& name, std::vector<uint8_t>& dxil);
 // each once a run in <cache>\shaders\lifted\compiled.tsv (marker, kind), which
 // scripts\shaders-dashboard.py counts.
 void note_lifted_made(const std::vector<std::string>& markers, const char* kind);
-// "graphics N made, M refused; programs not lifted K", for the frame log in lifted mode.
+// "graphics N made, M refused; programs not lifted K", for the frame log.
 std::string lifted_pipeline_counts();
-// Whether a console compute pipeline's host pipeline is its lifted program (bound natively).
-bool compute_pipeline_lifted(const void* console_pipeline);
-// A program the driver cannot build whole, precompiled in parts (shader/translate.h, split mode):
-// rt<N>\<marker>.split says "key <the .src key> parts <n> group <bytes> record <bytes>", next to
-// <marker>.part<i>.dxil. Used only while its key is the program's .src key (a program compiled
-// again leaves stale parts).
-struct SplitProgram {
-  std::vector<std::vector<uint8_t>> parts;
-  uint32_t group_bytes = 0, record_bytes = 0;
-  bool described = false;  // a .split is there (used or not: the whole program is then not built)
-};
-bool load_precompiled_split(const std::string& marker, SplitProgram& out);
-// Whether `marker`'s host pipeline was made as a split program (in parts): for the loss report.
-bool split_program_made(const std::string& marker);
-// Builds compute pipelines before a run, in this process (AMD's driver keeps what it compiles
-// in a cache of the executable's own: built by another program, a game run compiles them
-// again): each named program, as the runtime makes it (its parts when it has a .split), into the
+// Builds translated compute pipelines, in this process (AMD's driver keeps what it compiles in a
+// cache of the executable's own): each named program in rt<N> (its parts when it has a .split:
+// "parts <n> group <bytes> record <bytes>", <marker>.part<i>.dxil, shader/translate.h), into the
 // pipeline library under `cache`, two at a time. `markers`: comma-separated; "large" for every
 // compute program in rt<N> over 256 KiB of DXIL; "wanted" for those runs waited for or
 // dispatched (wanted-first.txt, dispatched.txt); "all" for those, then every other compute
 // program in rt<N>, smallest first. Returns how many failed.
 int prebuild_compute_pipelines(const std::string& markers, const std::wstring& cache);
-// Lifted mode: a title root signature a lifted compute pipeline was made or dispatched with, kept
+// A title root signature a lifted compute pipeline was made or dispatched with, kept
 // for the prebuild below (<cache>\d3d12\title-roots\<hash>.rs, listed in compute.txt), once each;
 // with `marker`, the pair too (pairs.txt: "<marker> <hash>"), so the prebuild makes each program
 // only with the root signatures it was dispatched with.
 void note_compute_title_root(const void* title_root, const std::string& marker = {});
-// Lifted mode's compute pipelines before a run (americas --compile lifted, prebuild.ps1 -What
+// Lifted compute pipelines before a run (americas --compile lifted, prebuild.ps1 -What
 // lifted): each installed lifted compute program with the title root signatures it was dispatched
 // with (pairs.txt), or, never dispatched yet, with each one runs made lifted compute pipelines
 // with (note_compute_title_root), merged as the runtime merges them: the same
@@ -165,14 +149,11 @@ void note_compute_title_root(const void* title_root, const std::string& marker =
 // runs dispatched (used.txt) first, then the rest, smallest first. `only`: one marker (the
 // supervisor's suspect), else all. Returns how many failed.
 int prebuild_lifted_compute(const std::wstring& cache, const std::string& only = std::string(), bool used_only = false);
-// A program a draw or dispatch waited for: listed in rt<N>\wanted-first.txt, which the next
-// `am-shaders precompile` compiles before everything else.
-void note_wanted(const std::string& marker);
 // A compute program a dispatch asked for (its pipeline is made then): listed in
 // rt<N>\dispatched.txt, for `americas --prebuild wanted`.
 void note_dispatched(const std::string& marker);
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what);
-// Lifted mode: a pipeline of lifted programs (`markers`) with a host root signature made from
+// A pipeline of lifted programs (`markers`) with a host root signature made from
 // their own root signatures over the title's `root_signature` (an object of ours:
 // lifted_pipeline_root), as make_host_graphics_pipeline.
 ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
@@ -206,7 +187,7 @@ void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]);
 // 10-35 s and up to 2 GB for one in game): its programs by marker (their DXIL may be compiled again
 // meanwhile: the prebuild takes what is there then), whether it is a mesh pipeline (MS, PS) and
 // drawn as a rect list, its states (pointers left out) and its input layout. Each pipeline a run
-// makes is noted once in <cache>\d3d12\graphics-recipes.bin (note_graphics_recipe).
+// made was noted once in <cache>\d3d12\graphics-recipes.bin (translated runs, until 2026-12-13).
 struct GraphicsRecipe {
   bool mesh = false, rect_list = false;
   std::string vs, ps, ms;  // markers ("": none)
@@ -214,7 +195,6 @@ struct GraphicsRecipe {
   std::vector<D3D12_INPUT_ELEMENT_DESC> elements;  // SemanticName from `names`
   std::vector<std::string> names;
 };
-void note_graphics_recipe(const GraphicsRecipe& r);
 // Its name in logs, the skip list and requests.txt: "mesh <MS16> / <PS16>", "graphics <VS16> / <PS16>".
 std::string graphics_recipe_name(const GraphicsRecipe& r);
 // cache\d3d12\requests.txt: what the game asked for, across kinds, in the order first asked for
@@ -257,15 +237,6 @@ ID3D12PipelineState* host_compute_pipeline(const void* console_pipeline, const v
 // the memory writes the title then waits for. All dispatches of one pipeline wait `max_ms` in
 // all, from the first. A program not precompiled (or refused) returns nullptr at once.
 ID3D12PipelineState* host_compute_pipeline_waiting(const void* console_pipeline, const void** root_signature, uint32_t max_ms);
-// A compute pipeline whose program runs in parts (load_precompiled_split): their host pipelines
-// (with the split root signature; host_compute_pipeline gives part 0) and the scratch bytes a
-// group needs. nullptr for a program that runs whole, or before its host pipeline is made.
-struct HostSplit {
-  std::vector<Microsoft::WRL::ComPtr<ID3D12PipelineState>> parts;
-  uint32_t group_bytes = 0;
-  mutable std::atomic<uint32_t> rounds{256};  // the rounds its dispatches record (list.cpp: from the rounds they used)
-};
-const HostSplit* host_compute_split(const void* console_pipeline);
 // Where a console compute pipeline's root parameters arrive, from its program's metadata: per
 // root parameter the user-data dword it starts at (s<user> for compute), its root type (0
 // constants, 1 root descriptor, 3 table, 5 / 6 heap addresses) and descriptor dwords. nullptr

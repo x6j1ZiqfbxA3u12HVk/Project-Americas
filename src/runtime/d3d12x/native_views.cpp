@@ -55,7 +55,7 @@ uint64_t cpu_ticks() {
 
 // Per texture view, the host slots holding a copy of it (Slot::source): kept at every change of
 // a slot's source (set_source), read apart from the native lock (native_view_refs).
-// In blocks of 65536 made at a view's first count: lifted mode numbers views past the translated
+// In blocks of 65536 made at a view's first count: the title's views are numbered past the translated
 // heap's slots, as many as the title's textures need (gpu_memory.cpp, allocate_lifted_view).
 constexpr uint32_t kRefBlock = 1u << 16;
 std::atomic<std::atomic<uint32_t>*> g_view_refs[(uint64_t{1} << 32) / kRefBlock];
@@ -69,11 +69,6 @@ std::atomic<uint32_t>* view_refs(uint32_t view, bool make) {
     else delete[] fresh;  // another thread made it: `p` is theirs
   }
   return p ? &p[view % kRefBlock] : nullptr;
-}
-
-bool env_text_is(const char* name, const char* value) {
-  char text[32] = {};
-  return GetEnvironmentVariableA(name, text, sizeof text) && _stricmp(text, value) == 0;
 }
 
 // views.cpp's record (the first 16 bytes of descriptors that hold no T# or V#): its magic and kinds.
@@ -1463,18 +1458,7 @@ void make_found_shared(Native& n, HostHeap& h, const uint32_t* indices, uint32_t
 
 }  // namespace
 
-bool lifted_mode() {
-  static const bool on = env_text_is("AMERICAS_PROGRAMS", "lifted");
-  return on;
-}
-
-bool native_heaps_on() {
-  static const bool on = lifted_mode() || GetEnvironmentVariableA("AMERICAS_NATIVE_HEAPS", nullptr, 0) != 0;
-  return on;
-}
-
 void native_note_buffer(uint32_t words[8], uint32_t kind, uint64_t address, uint64_t bytes, uint32_t format, uint32_t stride, bool raw) {
-  if (!native_heaps_on()) return;
   Native& n = native();
   const BufferKey key{address, bytes, kind, raw ? 0u : format, raw ? 0u : stride, raw ? 1u : 0u};
   uint32_t index = 0;
@@ -1499,7 +1483,6 @@ void native_note_buffer(uint32_t words[8], uint32_t kind, uint64_t address, uint
 }
 
 uint64_t native_note_sampler(const D3D12_SAMPLER_DESC& desc) {
-  if (!lifted_mode()) return 0;  // translated programs key samplers by the record's words as they were
   Native& n = native();
   std::array<uint8_t, sizeof(D3D12_SAMPLER_DESC)> key{};
   std::memcpy(key.data(), &desc, sizeof desc);
@@ -1566,7 +1549,7 @@ static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>
 }
 
 void native_heap_made(uint64_t address, uint32_t count, uint32_t type) {
-  if (!native_heaps_on() || !count || type > D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return;
+  if (!count || type > D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return;
   Native& n = native();
   auto h = std::make_unique<HostHeap>();
   h->address = address;
@@ -1581,7 +1564,6 @@ void native_heap_made(uint64_t address, uint32_t count, uint32_t type) {
 }
 
 void native_heap_gone(uint64_t address) {
-  if (!native_heaps_on()) return;
   Native& n = native();
   std::lock_guard g(n.lock);
   if (const auto it = n.heaps.find(address); it != n.heaps.end()) forget_heap(n, it);
@@ -1595,7 +1577,6 @@ uint32_t native_view_refs(uint32_t index) {
 }
 
 std::string native_fault_owner(uint64_t va) {
-  if (!native_heaps_on()) return {};
   std::vector<HeapRange> ranges;
   {
     std::lock_guard g(g_ranges_lock);
@@ -1617,14 +1598,13 @@ std::string native_fault_owner(uint64_t va) {
 }
 
 uint64_t native_release_mark() {
-  if (!native_heaps_on()) return 0;
   Native& n = native();
   std::lock_guard g(n.released_lock);
   return g_release_taken;
 }
 
 uint64_t native_view_slot_released(uint32_t index) {
-  if (!native_heaps_on() || !index) return 0;
+  if (!index) return 0;
   Native& n = native();
   std::lock_guard g(n.released_lock);
   n.released.push_back(index);
@@ -1794,7 +1774,6 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
 
 void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args, ID3D12GraphicsCommandList* list,
                         std::vector<std::shared_ptr<void>>* keep) {
-  if (!native_heaps_on()) return;
   Native& n = native();
   const size_t params = std::min(rs.parameters.size(), count_args);
   // Most binds find every slot their tables read made (the scans before submissions make what the
@@ -1895,14 +1874,12 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
 }
 
 void native_list_begun(const ID3D12GraphicsCommandList* list) {
-  if (!native_heaps_on()) return;
   Native& n = native();
   std::lock_guard f(n.fresh_lock);
   n.fresh.erase(list);
 }
 
 void native_shadows_stale(const ID3D12GraphicsCommandList* list) {
-  if (!native_heaps_on()) return;
   Native& n = native();
   std::lock_guard f(n.fresh_lock);
   // Every shadow copied again at its next use in this list (not only those over the bytes written:
@@ -2230,7 +2207,6 @@ void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& t
 }
 
 void native_make_written() {
-  if (!lifted_mode()) return;
   Native& n = native();
   std::lock_guard one(n.scan_lock);
   const auto t0 = std::chrono::steady_clock::now();
@@ -2422,26 +2398,6 @@ void native_make_written() {
   }
 }
 
-bool lifted_stage(const char* stage) {
-  if (!lifted_mode()) return false;
-  static const std::string stages = [] {
-    char text[64] = {};
-    return GetEnvironmentVariableA("AMERICAS_LIFTED_STAGES", text, sizeof text) ? std::string(text) : std::string();
-  }();
-  if (stages.empty()) return true;
-  for (size_t at = 0; at <= stages.size();) {
-    const size_t end = std::min(stages.find_first_of(",;", at), stages.size());
-    if (stages.compare(at, end - at, stage) == 0) return true;
-    at = end + 1;
-  }
-  return false;
-}
-
-bool lifted_graphics() {
-  static const bool on = lifted_stage("vs") || lifted_stage("ps") || lifted_stage("ms") || lifted_stage("gs");
-  return on;
-}
-
 uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* out[2]) {
   {
     // Heaps made on this device: from their places, without the native lock.
@@ -2543,7 +2499,7 @@ static void free_gone(Native& n, present::HostGpu& gpu) {
 }
 
 void native_record_shadows(ID3D12GraphicsCommandList* list) {
-  if (!native_heaps_on() || !list) return;
+  if (!list) return;
   Native& n = native();
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return;

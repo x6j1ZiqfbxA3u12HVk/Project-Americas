@@ -219,7 +219,7 @@ struct HostList {
   // addresses, which programs that index the heaps directly read from their user SGPRs.
   uint64_t heap_address[2] = {0, 0};
   bool compute_bound = false;  // the translated compute root signature and table are set
-  // Lifted mode (native_views.h): the host heaps set last (SetDescriptorHeaps), and the title's
+  // Native heaps (native_views.h): the host heaps set last (SetDescriptorHeaps), and the title's
   // compute root signature whose host twin is set.
   ID3D12DescriptorHeap* native_heaps[2] = {};
   const void* native_compute_root = nullptr;
@@ -1014,7 +1014,7 @@ D3D12_GPU_VIRTUAL_ADDRESS set_heaps(HostList& h, ID3D12GraphicsCommandList* list
   return bindings_table();
 }
 
-// Lifted mode (native_views.h): a dispatch or draw of lifted programs, bound as a PC title binds:
+// A dispatch or draw of lifted programs (native_views.h), bound as a PC title binds:
 // the host heaps behind the title's, the title's root signature `root_object` made on the host,
 // its arguments (a table's handle at the same slot of the host heap, a root view's title address
 // as the host's, constants as given). Returns false when it cannot be bound (counted, skipped).
@@ -1229,258 +1229,6 @@ std::string mesh_name(const std::string& list, uint32_t nth) { return name_of(li
 std::string draw_name(const std::string& list, uint32_t nth) { return name_of(list, 3, nth); }
 std::string indexed_draw_name(const std::string& list, uint32_t nth) { return name_of(list, 4, nth); }
 
-// Split programs (shader/translate.h, split mode): their scratch (the round flags, then a block
-// a group) and the predicate later rounds run on (a copy of their flags). One of each for every
-// list: the console's queues all submit to the host's one queue, in order. Between split
-// dispatches the scratch is in the UAV state and the predicate in the copy-destination state.
-std::atomic<uint64_t> g_split_dispatches{0};
-
-ID3D12Resource* split_scratch(uint64_t bytes, ID3D12Resource** predicate) {
-  static std::mutex lock;
-  static Microsoft::WRL::ComPtr<ID3D12Resource> scratch, pred;
-  static std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;  // smaller ones, lists may still use them
-  static uint64_t have = 0;
-  static uint32_t made_for = 0;  // the device generation they are on
-  std::lock_guard g(lock);
-  present::HostGpu* gpu = present::host_gpu();
-  if (!gpu) return nullptr;
-  if (made_for != present::gpu_generation()) {  // a reattach: made again on the new device
-    scratch.Reset();
-    pred.Reset();
-    retired.clear();
-    have = 0;
-    made_for = present::gpu_generation();
-  }
-  const auto make = [&](uint64_t size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC d{};
-    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    d.Width = size;
-    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
-    d.SampleDesc.Count = 1;
-    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    d.Flags = flags;
-    Microsoft::WRL::ComPtr<ID3D12Resource> r;
-    if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&r)))) return r;
-    ledger_track(MemoryKind::Scratch, r.Get(), 0, 0, "split dispatch scratch");
-    return r;
-  };
-  if (!pred) pred = make(shader::Translation::kSplitFlagsBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-  if (bytes > have) {
-    const uint64_t size = (bytes + (64ull << 20) - 1) & ~((64ull << 20) - 1);
-    Microsoft::WRL::ComPtr<ID3D12Resource> r = make(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    // Its GPU address too: reached through a root view (not bounds-checked), a page fault past it is its.
-    logf("gpu: split programs' scratch: %llu MiB%s at GPU 0x%llx", static_cast<unsigned long long>(size >> 20), r ? "" : " (not made)",
-         r ? static_cast<unsigned long long>(r->GetGPUVirtualAddress()) : 0ull);
-    if (!r) return nullptr;
-    if (scratch) retired.push_back(scratch);
-    scratch = r;
-    have = size;
-  }
-  *predicate = pred.Get();
-  return pred ? scratch.Get() : nullptr;
-}
-
-D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
-  D3D12_RESOURCE_BARRIER b{};
-  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-  b.Transition.pResource = r;
-  b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-  b.Transition.StateBefore = from;
-  b.Transition.StateAfter = to;
-  return b;
-}
-
-// The rounds split dispatches used, read back once the GPU has run them: each dispatch copies
-// its round flags to a slot of a buffer the CPU reads, with GPU timestamps at its start and
-// end; a slot is read when it is used again (16 dispatches on), or at the next dispatch half a
-// second on, and its program's round budget follows: twice the rounds it used (at least 8), all
-// 256 again when it used every round it had (threads may have been left unfinished, and are
-// said). The first dispatches' GPU times are logged.
-struct SplitSlot {
-  const HostSplit* program = nullptr;
-  uint32_t budget = 0;
-  uint64_t at = 0;  // when recorded (ticks); 0: free
-};
-constexpr uint32_t kSplitSlots = 16;
-constexpr uint64_t kSplitSlotBytes = shader::Translation::kSplitFlagsBytes + 256;  // flags, then two timestamps
-
-struct SplitReadback {
-  std::mutex lock;
-  Microsoft::WRL::ComPtr<ID3D12Resource> back;
-  Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
-  const uint8_t* mapped = nullptr;
-  uint64_t frequency = 0;
-  SplitSlot slots[kSplitSlots];
-  uint32_t next = 0;
-};
-
-SplitReadback& split_readback() {
-  static present::OncePerDevice<SplitReadback*> once;  // a reattach: a new one (the old one abandoned)
-  return *once.get([] {
-    auto* x = new SplitReadback;
-    present::HostGpu* gpu = present::host_gpu();
-    if (!gpu) return x;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_READBACK;
-    D3D12_RESOURCE_DESC d{};
-    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    d.Width = kSplitSlotBytes * kSplitSlots;
-    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
-    d.SampleDesc.Count = 1;
-    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                       IID_PPV_ARGS(&x->back)))) {
-      void* q = nullptr;
-      if (SUCCEEDED(x->back->Map(0, nullptr, &q))) x->mapped = static_cast<const uint8_t*>(q);
-    }
-    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2 * kSplitSlots, 0};
-    if (FAILED(gpu->device->CreateQueryHeap(&qd, IID_PPV_ARGS(&x->queries)))) x->queries.Reset();
-    UINT64 f = 0;
-    if (gpu->queue && SUCCEEDED(gpu->queue->GetTimestampFrequency(&f))) x->frequency = f;
-    return x;
-  });
-}
-
-void read_split_slot(SplitSlot& slot, const uint8_t* flags, uint64_t frequency) {
-  using shader::Translation;
-  if (frequency) {
-    uint64_t t[2] = {};
-    std::memcpy(t, flags + Translation::kSplitFlagsBytes, sizeof t);
-    static std::atomic<int> timed{0};
-    const int n = timed.fetch_add(1, std::memory_order_relaxed);
-    if (t[1] > t[0] && (n < 16 || n % 1000 == 0)) {
-      logf("gpu: a split dispatch took %.2f ms on the GPU (%u rounds recorded)", 1000.0 * static_cast<double>(t[1] - t[0]) / static_cast<double>(frequency),
-           slot.budget);
-    }
-  }
-  uint32_t last = 0;
-  for (uint32_t r = 1; r < Translation::kSplitMaxRounds; ++r) {
-    uint32_t flag = 0;
-    std::memcpy(&flag, flags + 8 * r, 4);
-    if (flag) last = r;
-  }
-  const uint32_t used = last + 1;
-  const bool all = used >= slot.budget;
-  const uint32_t next = all ? Translation::kSplitMaxRounds : std::clamp<uint32_t>(2 * used, 8, Translation::kSplitMaxRounds);
-  const uint32_t before = slot.program->rounds.exchange(next, std::memory_order_relaxed);
-  static std::atomic<int> told{0};
-  if ((all || before != next) && told.fetch_add(1, std::memory_order_relaxed) < 32) {
-    logf("gpu: a split dispatch ran %u of its %u rounds%s; its program's budget now %u", used, slot.budget,
-         all ? " (all: threads may have been left unfinished)" : "", next);
-  }
-  slot.at = 0;
-}
-
-// A split program's dispatch: its parts in order, round after round, each dispatch seeing what
-// the one before wrote. Round 0 runs; a later round only when its flag is set (a thread went
-// back to an earlier part): copied to the predicate, its dispatches predicated on it. The
-// rounds recorded: the program's budget (above). AMERICAS_SPLIT_ROUNDS: a fixed number instead;
-// AMERICAS_SPLIT_SCRATCH_MB: the most scratch (2048).
-void split_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const HostSplit& sp, const uint32_t* cs, D3D12_GPU_VIRTUAL_ADDRESS table,
-                    uint64_t gx, uint64_t gy, uint64_t gz) {
-  using shader::Translation;
-  static const uint32_t fixed_rounds = [] {
-    char text[16] = {};
-    const uint32_t n = GetEnvironmentVariableA("AMERICAS_SPLIT_ROUNDS", text, sizeof text) ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
-    return n ? std::clamp<uint32_t>(n, 1, Translation::kSplitMaxRounds) : 0u;
-  }();
-  static const uint64_t cap = [] {
-    char text[16] = {};
-    return (GetEnvironmentVariableA("AMERICAS_SPLIT_SCRATCH_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 2048ull) << 20;
-  }();
-  const uint64_t groups = gx * gy * gz;
-  const uint64_t bytes = Translation::kSplitFlagsBytes + groups * sp.group_bytes;
-  ID3D12Resource* predicate = nullptr;
-  ID3D12Resource* scratch = bytes <= cap ? split_scratch(bytes, &predicate) : nullptr;
-  ID3D12RootSignature* root = translated_split_root_signature();
-  const uint32_t budget = fixed_rounds ? fixed_rounds : std::clamp<uint32_t>(sp.rounds.load(std::memory_order_relaxed), 1, Translation::kSplitMaxRounds);
-  static std::atomic<int> told{0};
-  if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-    logf("gpu: split dispatch of %s: %llu x %llu x %llu groups, %zu parts, %u rounds, %llu MiB of scratch%s",
-         compute_marker_of(h.pipeline).substr(0, 16).c_str(), static_cast<unsigned long long>(gx), static_cast<unsigned long long>(gy),
-         static_cast<unsigned long long>(gz), sp.parts.size(), budget, static_cast<unsigned long long>(bytes >> 20),
-         !scratch ? (bytes > cap ? ": over the cap, skipped" : ": no scratch, skipped") : "");
-  }
-  if (!scratch || !root) {
-    ++g_dispatches_skipped;
-    note_skip(bytes > cap ? "dispatch: split program's scratch over the cap" : "dispatch: split program without scratch");
-    return;
-  }
-  // Its readback slot (above): earlier slots read, this one's start timestamp.
-  SplitReadback& rb = split_readback();
-  uint32_t slot_index = kSplitSlots;
-  if (rb.mapped) {
-    std::lock_guard g(rb.lock);
-    const uint64_t now = GetTickCount64();
-    for (uint32_t k = 0; k < kSplitSlots; ++k) {
-      if (rb.slots[k].at && now >= rb.slots[k].at + 500) read_split_slot(rb.slots[k], rb.mapped + kSplitSlotBytes * k, rb.frequency);
-    }
-    slot_index = rb.next;
-    rb.next = (rb.next + 1) % kSplitSlots;
-    if (rb.slots[slot_index].at) read_split_slot(rb.slots[slot_index], rb.mapped + kSplitSlotBytes * slot_index, rb.frequency);
-    rb.slots[slot_index] = {};
-  }
-  if (slot_index < kSplitSlots && rb.queries) list->EndQuery(rb.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot_index);
-  list->SetComputeRootSignature(root);
-  h.compute_bound = false, h.native_compute_root = nullptr;  // the next program run whole binds its own again
-  list->SetComputeRootUnorderedAccessView(1, table);
-  list->SetComputeRootUnorderedAccessView(2, scratch->GetGPUVirtualAddress());
-  list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
-  D3D12_RESOURCE_BARRIER uav{};
-  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  bool predicated = false;
-  for (uint32_t r = 0; r < budget; ++r) {
-    if (r > 0) {
-      const D3D12_RESOURCE_BARRIER before[2] = {
-          transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-          transition(predicate, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST)};
-      list->ResourceBarrier(predicated ? 2 : 1, before);
-      list->CopyBufferRegion(predicate, 8ull * r, scratch, 8ull * r, 8);
-      const D3D12_RESOURCE_BARRIER after[2] = {
-          transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-          transition(predicate, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION)};
-      list->ResourceBarrier(2, after);
-      predicated = true;
-      list->SetPredication(predicate, 8ull * r, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    }
-    for (const auto& part : sp.parts) {
-      list->SetPipelineState(part.Get());
-      const uint32_t consts[4] = {static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), r, 0};
-      list->SetComputeRoot32BitConstants(3, 4, consts, 0);
-      if (r > 0 || std::addressof(part) != sp.parts.data()) note_helper_dispatch(list, "split part %u, round %u", static_cast<unsigned>(std::addressof(part) - sp.parts.data()), r);
-      list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
-      list->ResourceBarrier(1, &uav);
-    }
-    if (r > 0) list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-  }
-  if (predicated) {
-    const D3D12_RESOURCE_BARRIER back = transition(predicate, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST);
-    list->ResourceBarrier(1, &back);
-  }
-  // Its flags and end timestamp to its readback slot.
-  if (slot_index < kSplitSlots) {
-    const uint64_t base = kSplitSlotBytes * slot_index;
-    if (rb.queries) {
-      list->EndQuery(rb.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot_index + 1);
-      list->ResolveQueryData(rb.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot_index, 2, rb.back.Get(), base + Translation::kSplitFlagsBytes);
-    }
-    const D3D12_RESOURCE_BARRIER to_copy = transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->ResourceBarrier(1, &to_copy);
-    list->CopyBufferRegion(rb.back.Get(), base, scratch, 0, Translation::kSplitFlagsBytes);
-    const D3D12_RESOURCE_BARRIER to_uav = transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    list->ResourceBarrier(1, &to_uav);
-    std::lock_guard g(rb.lock);
-    rb.slots[slot_index] = {&sp, budget, GetTickCount64()};
-  }
-  ++g_split_dispatches;
-  ++g_dispatches_run;
-}
-
-// A dispatch, when its compute pipeline has a host pipeline: the translated compute root
-// signature with the user data and the binding table, the dispatch, then a barrier so what it
-// wrote is seen by the work after it. A program run in parts: split_dispatch.
 // ExecuteIndirect on the host: the host signature and the arguments copied for it.
 struct Indirect {
   ID3D12CommandSignature* signature = nullptr;
@@ -1513,148 +1261,6 @@ bool barrier_after_each_dispatch() {
 // AMERICAS_GPU_TIMING (below): a timed call's start and end in a list; -1 without timing.
 int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name);
 void timing_end(ID3D12GraphicsCommandList* list, int64_t n);
-
-// A spilled user-data table (dispatch): `dwords` written at a slot of a ring in title memory the
-// GPU sees (16 MiB, 256 bytes a table: 65,536 dispatches before a slot is used again, far more than
-// the GPU is ever behind). Returns its address, 0 when there is none.
-uint64_t spill_table(const uint32_t* dwords, uint32_t count) {
-  static constexpr uint64_t kRing = uint64_t{16} << 20, kSlot = 256;
-  static uint8_t* const ring = [] {
-    auto* r = static_cast<uint8_t*>(mem::allocate_title_range(kRing, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    if (r && !open_gpu_window(reinterpret_cast<uint64_t>(r))) {
-      logf("gpu: no GPU window over the spilled user-data tables");
-      return static_cast<uint8_t*>(nullptr);
-    }
-    if (r) logf("gpu: spilled user-data tables at 0x%s", hex(reinterpret_cast<uint64_t>(r)).c_str());
-    return r;
-  }();
-  static std::atomic<uint64_t> next{0};
-  if (!ring || !count) return 0;
-  uint8_t* at = ring + (next.fetch_add(1, std::memory_order_relaxed) % (kRing / kSlot)) * kSlot;
-  std::memcpy(at, dwords, std::min<uint64_t>(uint64_t{count} * 4, kSlot));
-  return reinterpret_cast<uint64_t>(at);
-}
-
-void watch_compute(const HostList& h, const uint32_t* cs);  // below, with the pixel watch
-bool read_as_gpu(void* to, uint64_t at, size_t size);  // below
-
-// A stand-in for the game's colour grading (AMERICAS_GRADING=identity: on; unset or "game": the
-// game's own, the default since 2026-12-02). The tone map (PS 1dd680d5...) takes every colour
-// through a 64x64x64 R16G16B16A16F table that a compute pass builds each frame (90d680d5...,
-// dispatch(4,4,64), the table's T# at byte 32 of the table at its user SGPR s5). Ours held 0.2031
-// in every texel (runs 1202-0736 and 0757), so every picture was one grey-blue: the builder reads
-// its tone curve's segment coefficients from a table after its own code (s_getpc_b64), and read
-// title memory near address 0 instead (translate.cpp code_table). With that fixed, a slice of the
-// game's table on screen is a smooth graded ramp (lab, run 1202-1138, probe3d). The stand-in,
-// right after that pass, overwrites the table with the identity (each texel its own coordinate:
-// (i + 0.5) / size), so colours go through as they are.
-struct GradingPass {
-  std::mutex lock;
-  bool tried = false;
-  ComPtr<ID3D12RootSignature> root;
-  ComPtr<ID3D12PipelineState> pso;
-  std::map<ID3D12Resource*, uint32_t> views;
-  uint32_t made_for = 0;  // the device generation it was made on
-};
-
-bool grading_standin_on() {
-  char text[32] = {};
-  if (!GetEnvironmentVariableA("AMERICAS_GRADING", text, sizeof text)) return false;
-  return _stricmp(text, "identity") == 0;
-}
-
-GradingPass* grading_pass() {
-  static GradingPass pass;
-  std::lock_guard g(pass.lock);
-  if (pass.tried && pass.made_for != present::gpu_generation()) {  // a reattach: made again on the new device
-    pass.root.Reset();
-    pass.pso.Reset();
-    pass.views.clear();
-    pass.tried = false;
-  }
-  if (pass.tried) return pass.pso ? &pass : nullptr;
-  pass.tried = true;
-  pass.made_for = present::gpu_generation();
-  present::HostGpu* gpu = present::host_gpu();
-  if (!gpu) return nullptr;
-  static const char* const kHlsl = R"hlsl(
-#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=4, b0)"
-cbuffer am_pass : register(b0) { uint am_table; uint am_w; uint am_h; uint am_d; };
-[RootSignature(RS)]
-[numthreads(4, 4, 4)]
-void identity(uint3 at : SV_DispatchThreadID) {
-  if (at.x >= am_w || at.y >= am_h || at.z >= am_d) return;
-  RWTexture3D<float4> table = ResourceDescriptorHeap[am_table];
-  table[at] = float4((float3(at) + 0.5f) / float3(am_w, am_h, am_d), 1.0f);
-}
-)hlsl";
-  const host::CompileResult cs = host::compile_hlsl(kHlsl, "identity", "cs_6_6");
-  if (!cs.ok) {
-    logf("gpu: the grading stand-in does not compile: %s", cs.messages.substr(0, 300).c_str());
-    return nullptr;
-  }
-  if (FAILED(gpu->device->CreateRootSignature(0, cs.dxil.data(), cs.dxil.size(), IID_PPV_ARGS(&pass.root)))) return nullptr;
-  D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-  d.pRootSignature = pass.root.Get();
-  d.CS = {cs.dxil.data(), cs.dxil.size()};
-  if (FAILED(gpu->device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pass.pso)))) return nullptr;
-  logf("gpu: grading stand-in on (AMERICAS_GRADING=identity; unset: the game's own table)");
-  return &pass;
-}
-
-void record_grading_standin(HostList& h, ID3D12GraphicsCommandList* list, const uint32_t* cs) {
-  static const std::string kBuilder = "90d680d59a4dfe037639cd7ca6e180d5b39bff0386991acb";
-  if (compute_marker_of(h.pipeline) != kBuilder || !grading_standin_on()) return;
-  GradingPass* pass = grading_pass();
-  if (!pass) return;
-  static std::atomic<int> told{0};
-  uint32_t t[8] = {};
-  if (!read_as_gpu(t, uint64_t{cs[5]} + 32, sizeof t) && !guarded_copy(t, reinterpret_cast<const void*>(uint64_t{cs[5]} + 32), sizeof t)) {
-    if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: grading stand-in: the table's T# is not readable");
-    return;
-  }
-  const uint64_t address = (uint64_t{t[0]} | (uint64_t{t[1] & 0xFF} << 32)) << 8;
-  D3D12_RESOURCE_DESC desc{};
-  ID3D12Resource* table = host_texture_at(address, &desc);
-  if (!table || table->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
-      !(table->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-    if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
-      logf("gpu: grading stand-in: no writable 3D host texture at 0x%llx", static_cast<unsigned long long>(address));
-    }
-    return;
-  }
-  const D3D12_RESOURCE_DESC hd = table->GetDesc();
-  uint32_t view = 0;
-  {
-    std::lock_guard g(pass->lock);
-    uint32_t& v = pass->views[table];
-    if (!v) {
-      D3D12_CPU_DESCRIPTOR_HANDLE handle{};
-      if (!(v = allocate_helper_view_slot(&handle))) return;
-      D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-      u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-      u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-      u.Texture3D = {0, 0, UINT_MAX};
-      present::host_gpu()->device->CreateUnorderedAccessView(table, nullptr, &u, handle);
-      present::check_removed(present::host_gpu()->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(table, nullptr, &u); });
-      logf("gpu: grading stand-in on the table %llux%ux%u at 0x%llx", static_cast<unsigned long long>(hd.Width), hd.Height,
-           hd.DepthOrArraySize, static_cast<unsigned long long>(address));
-    }
-    view = v;
-  }
-  set_heaps(h, list);
-  const uint32_t constants[4] = {view, static_cast<uint32_t>(hd.Width), hd.Height, hd.DepthOrArraySize};
-  list->SetComputeRootSignature(pass->root.Get());
-  list->SetComputeRoot32BitConstants(0, 4, constants, 0);
-  list->SetPipelineState(pass->pso.Get());
-  note_helper_dispatch(list, "grading stand-in %llux%ux%u", static_cast<unsigned long long>(hd.Width), hd.Height, hd.DepthOrArraySize);
-  list->Dispatch((static_cast<UINT>(hd.Width) + 3) / 4, (hd.Height + 3) / 4, (hd.DepthOrArraySize + 3) / 4);
-  D3D12_RESOURCE_BARRIER uav{};
-  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  list->ResourceBarrier(1, &uav);
-  h.compute_bound = false, h.native_compute_root = nullptr;  // the next program binds its own root signature again
-}
-
 
 bool op_left_out(const void* pipeline, const char* kind);  // the frame lab's "upto" (below)
 
@@ -1800,7 +1406,6 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   const uint64_t looked = cpu_timing_start();
   ID3D12PipelineState* pso = host_compute_pipeline_waiting(h.pipeline, &rs_object, wait_ms);
   const RootSignatureDesc* rs = root_signature_desc(h.compute_root_signature ? h.compute_root_signature : rs_object);
-  const bool lifted = pso && rs && compute_pipeline_lifted(h.pipeline);
   cpu_timing_stop(kCpuLookups, looked);
   if (!pso || !rs) {
     ++g_dispatches_skipped;
@@ -1812,298 +1417,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
     }
     return;
   }
-  if (lifted) {
-    lifted_dispatch(h, list, c, pso, *rs, h.compute_root_signature ? h.compute_root_signature : rs_object, indirect);
-    return;
-  }
-  native_make_tables(*rs, h.compute_args, HostList::kParams);  // native heaps (native_views.h): the tables' slots
-  const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
-  if (!table) {
-    ++g_dispatches_skipped;
-    note_skip("dispatch: no binding table");
-    return;
-  }
-  note_dispatched(h);
-  const HostSplit* split = host_compute_split(h.pipeline);
-  if (!h.compute_bound && !split) {
-    list->SetComputeRootSignature(translated_root_signature());
-    list->SetComputeRootUnorderedAccessView(1, table);
-    h.compute_bound = true;
-  }
-  uint32_t cs[kUserDataConstants] = {};
-  if (const std::vector<UserSlot>* layout = compute_user_layout(h.pipeline)) {
-    // Spilled user data: a compute program has at most 16 user SGPRs; a layout that places
-    // parameters at user-data dword 16 or above keeps them in a table in memory instead, whose
-    // 40-bit address arrives in s0 and s1 (bits 32-39), dword N at byte 4 * (N - 16). The console
-    // writes that table at the dispatch; so do we, in title memory the GPU sees through the page
-    // table (a ring of tables, each used once).
-    uint32_t spill[48] = {};
-    uint32_t spill_dwords = 0;
-    for (const UserSlot& u : *layout) {
-      if (u.slot >= HostList::kParams || u.user < 16) continue;
-      const uint32_t at = u.user - 16u;
-      if (u.root == 3 && at < 48) {
-        spill[at] = static_cast<uint32_t>(h.compute_args[u.slot]);
-        spill_dwords = std::max(spill_dwords, at + 1);
-      } else if (u.root == 1 && at + 1 < 48) {
-        spill[at] = static_cast<uint32_t>(h.compute_args[u.slot]);
-        spill[at + 1] = static_cast<uint32_t>(h.compute_args[u.slot] >> 32);
-        spill_dwords = std::max(spill_dwords, at + 2);
-      } else if (u.root == 0) {
-        const std::vector<uint32_t>& values = h.compute_constants[u.slot];
-        for (uint32_t k = 0; k < values.size() && at + k < 48; ++k) spill[at + k] = values[k];
-        spill_dwords = std::max<uint32_t>(spill_dwords, std::min<uint32_t>(48, at + static_cast<uint32_t>(values.size())));
-      }
-    }
-    if (spill_dwords) {
-      if (const uint64_t spilled = spill_table(spill, spill_dwords)) {
-        cs[0] = static_cast<uint32_t>(spilled);
-        cs[1] = static_cast<uint32_t>(spilled >> 32) & 0xFFu;
-      } else {
-        ++g_dispatches_skipped;
-        note_skip("dispatch: no spilled user-data table");
-        return;
-      }
-    }
-    // The descriptor heaps' addresses (root types 5 and 6) where the program's register table
-    // names them; a layout from the pipeline's metadata does not name them: after the last
-    // parameter there, as user_data_sgprs places them.
-    {
-      bool named = false;
-      uint32_t end = 0;
-      for (const UserSlot& u : *layout) {
-        if (u.root == 5 || u.root == 6) {
-          named = true;
-          if (u.user < kUserDataConstants) cs[u.user] = static_cast<uint32_t>(h.heap_address[u.root - 5]);
-        }
-        const uint32_t size = u.root == 3 ? 1u : u.root == 1 ? 2u : u.root == 0 && u.slot < rs->parameters.size() ? rs->parameters[u.slot].constants : 0u;
-        if (u.root <= 3) end = std::max<uint32_t>(end, u.user + size);
-      }
-      if (!named && end) {
-        if ((rs->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) && end < kUserDataConstants) {
-          cs[end++] = static_cast<uint32_t>(h.heap_address[0]);
-        }
-        if ((rs->flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) && end < kUserDataConstants) {
-          cs[end++] = static_cast<uint32_t>(h.heap_address[1]);
-        }
-      }
-    }
-    // The program's own placement: each root parameter at the user-data dword its metadata names.
-    for (const UserSlot& u : *layout) {
-      if (u.slot >= HostList::kParams || u.user >= kUserDataConstants || u.user >= 16) continue;
-      if (u.root == 3) {
-        cs[u.user] = static_cast<uint32_t>(h.compute_args[u.slot]);
-      } else if (u.root == 1) {
-        cs[u.user] = static_cast<uint32_t>(h.compute_args[u.slot]);
-        if (u.user + 1 < kUserDataConstants) cs[u.user + 1] = static_cast<uint32_t>(h.compute_args[u.slot] >> 32);
-      } else if (u.root == 0) {
-        const std::vector<uint32_t>& values = h.compute_constants[u.slot];
-        for (uint32_t k = 0; k < values.size() && u.user + k < kUserDataConstants; ++k) cs[u.user + k] = values[k];
-      }
-    }
-  } else {
-    user_data_sgprs(*rs, D3D12_SHADER_VISIBILITY_ALL, h.compute_args, h.compute_constants, cs, kUserDataConstants, 0, h.heap_address);
-  }
-  watch_compute(h, cs);
-  // AMERICAS_WATCH_PROGRAM=<marker prefix> (diagnosis): that program's user data and the first 64
-  // bytes at the address in its first two (s[0..1], as its loads take it), as the CPU sees them at
-  // recording, for its first 16 dispatches.
-  static const std::string watched = [] {
-    char text[64] = {};
-    return GetEnvironmentVariableA("AMERICAS_WATCH_PROGRAM", text, sizeof text) ? std::string(text) : std::string();
-  }();
-  // The light-scale factor (ComputeLuxCompressionInfo, ff6780d5...: its table at s5, the output
-  // buffer's V# at byte 96 of it; it writes factor, 1/factor, x, 1/x there for the next frame's
-  // lighting): watched for CPU writes that would copy its page again over the GPU's value
-  // (watch_gpu_output), with the CPU's bytes there at the first dispatches. AMERICAS_WATCH_LUX=1.
-  static const bool watch_lux = GetEnvironmentVariableA("AMERICAS_WATCH_LUX", nullptr, 0) != 0;
-  if (watch_lux && compute_marker_of(h.pipeline).rfind("ff6780d5b7fdfe03", 0) == 0) {
-    uint32_t v[4] = {};
-    guarded_copy(v, reinterpret_cast<const void*>(uint64_t{cs[5]} + 96), sizeof v);
-    const uint64_t out = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
-    if (out) watch_gpu_output(out, "the light-scale factor");
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 12) {
-      float cpu[4] = {};
-      if (out) guarded_copy(cpu, reinterpret_cast<const void*>(out), sizeof cpu);
-      logf("gpu: light-scale factor program: table 0x%x, output 0x%llx (V# %08x %08x %08x %08x); the CPU's bytes there: %g %g %g %g; "
-           "the GPU sees it %s",
-           cs[5], static_cast<unsigned long long>(out), v[0], v[1], v[2], v[3], cpu[0], cpu[1], cpu[2], cpu[3],
-           !out ? "-" : gpu_sees(out, 16) ? "in title memory itself" : gpu_maps(out, 16) ? "in a lazy-pool copy (CPU writes to its page copy it again)" : "not mapped");
-      // Its constants: the table's 4 dwords at byte 160 point (low 48 bits) at a block whose
-      // floats at +64 are high, low, the luminance's floor and ceiling (factor = low + (high -
-      // low) * sqrt(saturate((lum - floor) / (ceiling - floor)))), at +80 the last pair's value.
-      // Its input: the luminance image's T# at byte 32 (texel 0,0).
-      uint32_t p[4] = {}, t[8] = {};
-      float k[5] = {};
-      guarded_copy(p, reinterpret_cast<const void*>(uint64_t{cs[5]} + 160), sizeof p);
-      const uint64_t block = p[0] | (uint64_t{p[1] & 0xFFFFu} << 32);
-      if (block) {
-        guarded_copy(k, reinterpret_cast<const void*>(block + 64), 4 * sizeof(float));
-        guarded_copy(&k[4], reinterpret_cast<const void*>(block + 80), sizeof(float));
-      }
-      guarded_copy(t, reinterpret_cast<const void*>(uint64_t{cs[5]} + 32), sizeof t);
-      const uint64_t image = (uint64_t{t[0]} | (uint64_t{t[1] & 0xFF} << 32)) << 8;
-      D3D12_RESOURCE_DESC d{};
-      ID3D12Resource* host = image ? host_texture_at(image, &d) : nullptr;
-      float cpu_lum[4] = {};
-      if (image) guarded_copy(cpu_lum, reinterpret_cast<const void*>(image), sizeof cpu_lum);
-      logf("gpu: light-scale factor constants at 0x%llx: high %g, low %g, luminance floor %g, ceiling %g, last %g; luminance image at "
-           "0x%llx (T# %08x %08x %08x %08x): host texture %s (%llux%u format %u); title memory there: %g %g %g %g",
-           static_cast<unsigned long long>(block), k[0], k[1], k[2], k[3], k[4], static_cast<unsigned long long>(image), t[0], t[1], t[2],
-           t[3], host ? "yes" : "none", static_cast<unsigned long long>(d.Width), d.Height, d.Format, cpu_lum[0], cpu_lum[1], cpu_lum[2],
-           cpu_lum[3]);
-    }
-  }
-  if (!watched.empty() && compute_marker_of(h.pipeline).rfind(watched, 0) == 0) {
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
-      const uint64_t at = cs[0] | (uint64_t{cs[1] & 0xFFFFu} << 32);
-      uint32_t words[16] = {};
-      guarded_copy(words, reinterpret_cast<const void*>(at), sizeof words);
-      std::string text;
-      for (const uint32_t w : words) text += " " + hex(w);
-      logf("gpu: watched %s%s: user data %s %s %s %s; at 0x%s:%s", watched.c_str(), indirect ? " (indirect)" : "", hex(cs[0]).c_str(),
-           hex(cs[1]).c_str(), hex(cs[2]).c_str(), hex(cs[3]).c_str(), hex(at).c_str(), text.c_str());
-      // Where they came from: the program's layout (root type, user dword, parameter), the root
-      // signature's parameters (type) and the arguments the list holds.
-      std::string why;
-      if (const std::vector<UserSlot>* layout = compute_user_layout(h.pipeline)) {
-        for (const UserSlot& u : *layout) why += " [root " + std::to_string(u.root) + " s" + std::to_string(u.user) + " param " + std::to_string(u.slot) + "]";
-      } else {
-        why = " no layout (arguments from s8)";
-      }
-      why += "; root signature " + hex(reinterpret_cast<uint64_t>(h.compute_root_signature)) + ":";
-      for (size_t k = 0; k < rs->parameters.size() && k < 8; ++k) {
-        why += " p" + std::to_string(k) + " type " + std::to_string(rs->parameters[k].type) + " = " + hex(h.compute_args[k]) + "/" +
-               std::to_string(h.compute_constants[k].size()) + "c";
-      }
-      logf("gpu: watched %s: layout%s", watched.c_str(), why.c_str());
-      // The first 16 bytes at each root view's address (a structure's header, for the
-      // structure builder's programs), as the CPU sees them at recording.
-      for (size_t k = 0; k < rs->parameters.size() && k < HostList::kParams; ++k) {
-        const uint32_t type = rs->parameters[k].type;
-        if ((type != 2 && type != 3 && type != 4) || !h.compute_args[k]) continue;
-        uint32_t head[4] = {};
-        const bool read = guarded_copy(head, reinterpret_cast<const void*>(h.compute_args[k]), sizeof head);
-        logf("gpu: watched %s: p%zu at 0x%s: %s", watched.c_str(), k, hex(h.compute_args[k]).c_str(),
-             read ? (hex(head[0]) + " " + hex(head[1]) + " " + hex(head[2]) + " " + hex(head[3])).c_str() : "not readable");
-      }
-    }
-  }
-  {
-    static std::mutex told_lock;
-    static std::set<const void*> told;
-    std::lock_guard g(told_lock);
-    if (told.size() < 6 && told.insert(rs).second) {
-      std::string params;
-      for (const RootParameter& p : rs->parameters) {
-        params += " [type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility) + " n " + std::to_string(p.constants) + "]";
-      }
-      logf("gpu: compute root signature of %s:%s", describe_pipeline(h.pipeline).c_str(), params.c_str());
-    }
-  }
-  if (op_left_out(h.pipeline, indirect ? "indirect dispatch" : "dispatch")) return;
-  if (indirect) {
-    if (split) {
-      ++g_dispatches_skipped;
-      note_skip("dispatch: indirect dispatch of a program run in parts");
-      static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu: an indirect dispatch of a program run in parts: skipped");
-      return;
-    }
-    list->SetPipelineState(pso);
-    const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (indirect)"; });
-    if (shader::sliced_program(compute_marker_of(h.pipeline))) {
-      // In slices (shader::kSlicedPrograms): the same arguments kSlices times, each slice's
-      // groups running, the others returning at once.
-      uint32_t sliced[kUserDataConstants];
-      std::memcpy(sliced, cs, sizeof sliced);
-      for (uint32_t k = 0; k < shader::kSlices; ++k) {
-        sliced[18] = shader::kSlices;
-        sliced[19] = k;
-        list->SetComputeRoot32BitConstants(0, kUserDataConstants, sliced, 0);
-        record_indirect(h, list, indirect);
-      }
-    } else {
-      list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
-      record_indirect(h, list, indirect);
-    }
-    if (barrier_after_each_dispatch()) {
-      D3D12_RESOURCE_BARRIER b{};
-      b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-      list->ResourceBarrier(1, &b);
-    }
-    timing_end(list, timed);
-    ++g_dispatches_run;
-    return;
-  }
-  // Large dispatches are named (the GPU ran some for seconds, and lost the device): D3D12 takes
-  // at most 65,535 groups a dimension, the console more; those are skipped, not sent.
-  uint64_t gx = static_cast<uint32_t>(c.a[0]), gy = static_cast<uint32_t>(c.a[1]), gz = static_cast<uint32_t>(c.a[2]);
-  if (c.op == 80 && (c.a[3] & 0x20)) {
-    // Counted in threads: the groups that hold them.
-    uint32_t size[3];
-    if (compute_group_size(h.pipeline, size)) {
-      gx = (gx + size[0] - 1) / size[0];
-      gy = (gy + size[1] - 1) / size[1];
-      gz = (gz + size[2] - 1) / size[2];
-    } else {
-      static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
-        logf("gpu: a dispatch counted in threads, group size not known (%s): taken as groups", compute_marker_of(h.pipeline).substr(0, 16).c_str());
-      }
-    }
-  }
-  const bool too_large = gx > 65535 || gy > 65535 || gz > 65535;
-  if (too_large || gx * gy * gz > (uint64_t{1} << 20)) {
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 24) {
-      logf("gpu: a dispatch of %llu x %llu x %llu groups (%s)%s", static_cast<unsigned long long>(gx), static_cast<unsigned long long>(gy),
-           static_cast<unsigned long long>(gz), compute_marker_of(h.pipeline).substr(0, 16).c_str(),
-           too_large ? ": over D3D12's 65,535 a dimension, skipped" : "");
-    }
-    if (too_large) {
-      ++g_dispatches_skipped;
-      note_skip("dispatch: over 65,535 groups a dimension");
-      return;
-    }
-  }
-  if (gx == 0 || gy == 0 || gz == 0) return;  // nothing to run
-  if (present::dred_enabled()) {  // names the dispatch's program and grid in DRED's breadcrumbs
-    note_name(h.dred_names, 0, compute_marker_of(h.pipeline).substr(0, 16) + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" +
-                                 std::to_string(gz));
-  }
-  if (split) {
-    const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16) + " (in parts)"; });
-    split_dispatch(h, list, *split, cs, table, gx, gy, gz);
-    timing_end(list, timed);
-    return;
-  }
-  list->SetPipelineState(pso);
-  const int64_t timed = timing_begin(list, [&] { return "CS " + compute_marker_of(h.pipeline).substr(0, 16); });
-  if (shader::sliced_program(compute_marker_of(h.pipeline))) {
-    uint32_t sliced[kUserDataConstants];
-    std::memcpy(sliced, cs, sizeof sliced);
-    for (uint32_t k = 0; k < shader::kSlices; ++k) {
-      sliced[18] = shader::kSlices;
-      sliced[19] = k;
-      list->SetComputeRoot32BitConstants(0, kUserDataConstants, sliced, 0);
-      if (k > 0) note_helper_dispatch(list, "slice %u of the program before", k);
-      list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
-    }
-  } else {
-    list->SetComputeRoot32BitConstants(0, kUserDataConstants, cs, 0);
-    list->Dispatch(static_cast<UINT>(gx), static_cast<UINT>(gy), static_cast<UINT>(gz));
-  }
-  if (barrier_after_each_dispatch()) {
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    list->ResourceBarrier(1, &b);
-  }
-  timing_end(list, timed);
-  ++g_dispatches_run;
-  record_grading_standin(h, list, cs);
+  lifted_dispatch(h, list, c, pso, *rs, h.compute_root_signature ? h.compute_root_signature : rs_object, indirect);
 }
 
 // ClearUnorderedAccessViewUint / Float (view GPU handle, view CPU handle, resource, values,
@@ -2279,139 +1593,6 @@ void count_end(ID3D12GraphicsCommandList* list, int i) {
                          uint64_t{DrawCounts::kMax} * 8 + uint64_t{k} * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
 }
 
-// Title memory as the GPU sees it (through its own page mappings: pool pages the title maps for
-// the GPU alone are not at that address for the CPU), `size` bytes at `at`; false if any is not.
-bool read_as_gpu(void* to, uint64_t at, size_t size) {
-  auto* out = static_cast<uint8_t*>(to);
-  while (size) {
-    uint64_t run = 0;
-    const void* from = gpu_bytes_at(at, &run);
-    if (!from || !run) return false;
-    const size_t n = static_cast<size_t>(std::min<uint64_t>(size, run));
-    if (!guarded_copy(out, from, n)) return false;
-    out += n;
-    at += n;
-    size -= n;
-  }
-  return true;
-}
-
-// AMERICAS_WATCH_PIXEL's state (below): set again by the frame lab (watch_pixel_program).
-std::mutex g_watch_pixel_lock;
-std::string g_watch_pixel;
-bool g_watch_pixel_read = false, g_watch_pixel_all = false;
-std::atomic<uint64_t> g_watch_pixel_seen{0};
-std::atomic<int> g_watch_pixel_told{0};
-
-// The watch's tables (AMERICAS_WATCH_PIXEL, the lab's "watch"): of a program's 16 user SGPRs from
-// `first`, each that looks like a 32-bit table address: its first 64 dwords (programs load
-// constants straight from their tables) and the buffer descriptors (V#s) in its first 6 KiB with
-// the first 24 floats of the buffer each names, or "all zero".
-void log_program_tables(const uint32_t* regs, uint32_t first) {
-  std::vector<std::string> memory;
-  for (uint32_t k = first; k < kUserDataConstants && k < first + 16; ++k) {
-    const uint64_t table = regs[k];
-    if (table < 0x10000) continue;
-    std::vector<uint32_t> words(1536);
-    // As much as can be read (the table may end where its memory does).
-    bool table_read = false;
-    for (const size_t bytes : {size_t{6144}, size_t{2048}, size_t{512}, size_t{256}}) {
-      std::fill(words.begin(), words.end(), 0u);
-      table_read = read_as_gpu(words.data(), table, bytes) || guarded_copy(words.data(), reinterpret_cast<const void*>(table), bytes);
-      if (table_read) break;
-    }
-    if (!table_read) {
-      logf("gpu:   table s%u = 0x%llx: not readable", k, static_cast<unsigned long long>(table));
-      continue;
-    }
-    logf("gpu:   table s%u = 0x%llx:", k, static_cast<unsigned long long>(table));
-    for (uint32_t d = 0; d < 64; d += 8) {
-      char row[160];
-      float f[8];
-      std::memcpy(f, words.data() + d, sizeof f);
-      std::snprintf(row, sizeof row, "gpu:     s%u+%u: %08x %08x %08x %08x %08x %08x %08x %08x (%g %g %g %g %g %g %g %g)", k, d * 4, words[d],
-                    words[d + 1], words[d + 2], words[d + 3], words[d + 4], words[d + 5], words[d + 6], words[d + 7], f[0], f[1], f[2], f[3], f[4], f[5],
-                    f[6], f[7]);
-      logf("%s", row);
-    }
-    char t[96];
-    // Image descriptors (T#s, 32 bytes, type 8-15 in the 4th dword's top bits): decoded as the
-    // binding misses' report does (bindings.cpp report_not_made), to name a program's images by
-    // their place in its table (the light PS's light grid, 3D, at table s9+320).
-    static const char* const kImageTypes[8] = {"1D", "2D", "3D", "cube", "1D array", "2D array", "2D MSAA", "2D MSAA array"};
-    for (uint32_t d = 0; d + 7 < 1536; d += 8) {
-      const uint32_t* w = words.data() + d;
-      const uint64_t address = (uint64_t{w[0]} | (uint64_t{w[1] & 0xFF} << 32)) << 8;
-      if ((w[3] >> 28) < 8 || address < 0x10000) continue;
-      char line[320];
-      std::snprintf(line, sizeof line,
-                    "gpu:     s%u+%u T# %s %ux%u x%u, format %u, mips %u-%u, mode %u, at 0x%llx (%08x %08x %08x %08x %08x %08x %08x %08x)", k,
-                    d * 4, kImageTypes[(w[3] >> 28) - 8], ((((w[2] & 0x3FFF) << 2) | (w[1] >> 30)) + 1), ((w[2] >> 14) & 0xFFFF) + 1,
-                    (w[4] & 0x1FFF) + 1, (w[1] >> 20) & 0x1FF, (w[3] >> 12) & 15, (w[3] >> 16) & 15, (w[3] >> 20) & 31,
-                    static_cast<unsigned long long>(address), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-      memory.push_back(line);
-    }
-    for (uint32_t d = 0; d + 3 < 1536; d += 4) {
-      const uint32_t* v = words.data() + d;
-      const uint64_t base = v[0] | (uint64_t{v[1] & 0xFFFFu} << 32);
-      // Not a V#. (Title memory starts low: the light PS's constant buffer is at 0xf3bf960.)
-      if ((v[3] >> 30) != 0 || (v[3] & 0xFFFu) != 0xFACu || !v[2] || base < 0x10000) continue;
-      float f[24] = {};
-      const bool read = read_as_gpu(f, base, sizeof f) || guarded_copy(f, reinterpret_cast<const void*>(base), sizeof f);
-      bool zero = true;
-      for (const float x : f) zero = zero && x == 0.0f;
-      std::string line;
-      std::snprintf(t, sizeof t, "gpu:     s%u+%u V# 0x%llx (%u records, stride %u):", k, d * 4, static_cast<unsigned long long>(base), v[2],
-                    (v[1] >> 16) & 0x3FFFu);
-      line = t;
-      if (!read || zero) {
-        line += read ? " all zero" : " not readable";
-      } else {
-        for (const float x : f) {
-          std::snprintf(t, sizeof t, " %g", x);
-          line += t;
-        }
-      }
-      memory.push_back(std::move(line));
-    }
-    for (const std::string& line : memory) logf("%s", line.c_str());
-    memory.clear();
-  }
-}
-
-// The watch (AMERICAS_WATCH_PIXEL / the lab's "watch <text>") on compute programs too: a dispatch
-// whose pipeline's description holds the text logs its user SGPRs (from s0) and their tables,
-// at most 4 dispatches per "watch" (the 64x64x64 colour-grading table's builder, 90d680d5...,
-// reads only buffers and tables).
-std::atomic<int> g_watch_compute_told{0};
-std::atomic<bool> g_watch_lab{false};  // the lab's "watch" was given (watch_pixel_program)
-void watch_compute(const HostList& h, const uint32_t* cs) {
-  // Nothing to do in a run without the watch: no lock per dispatch.
-  static const bool from_start = GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", nullptr, 0) != 0;
-  if (!from_start && !g_watch_lab.load(std::memory_order_relaxed)) return;
-  std::string watch;
-  {
-    std::lock_guard g(g_watch_pixel_lock);
-    if (!g_watch_pixel_read) {
-      char text[64] = {};
-      if (GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", text, sizeof text)) g_watch_pixel = text;
-      g_watch_pixel_read = true;
-    }
-    watch = g_watch_pixel;
-  }
-  if (watch.empty() || g_watch_compute_told.load(std::memory_order_relaxed) >= 4) return;
-  const std::string what = describe_pipeline(h.pipeline);
-  if (what.find(watch) == std::string::npos || g_watch_compute_told.fetch_add(1, std::memory_order_relaxed) >= 4) return;
-  std::string regs;
-  for (uint32_t k = 0; k < kUserDataConstants && k < 16; ++k) {
-    char t[16];
-    std::snprintf(t, sizeof t, " %08x", cs[k]);
-    regs += t;
-  }
-  logf("gpu: watched compute program %s: user SGPRs%s", what.substr(0, 160).c_str(), regs.c_str());
-  log_program_tables(cs, 0);
-}
-
 // AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): draws (mesh and others) of pipelines whose
 // description holds one of the texts are skipped (counted). Read again at most twice a second,
 // so the frame lab's `set AMERICAS_SKIP_DRAWS=...` bisects a frame's draws in its replays (the
@@ -2447,99 +1628,6 @@ bool skip_draws_of(const void* pipeline) {
   return false;
 }
 
-// A draw of translated programs: the translated root signature and binding table, the vertex and
-// pixel stages' user data from the title's root arguments. False: skipped (counted).
-bool bind_translated_draw(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs, const Indirect* indirect) {
-  if (!h.bound || h.mesh_bound) {
-    const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
-    if (!table) {
-      ++g_draws_skipped;
-      note_skip("draw: no binding table");
-      return false;
-    }
-    list->SetGraphicsRootSignature(translated_graphics_root_signature());
-    list->SetGraphicsRootUnorderedAccessView(2, table);
-    h.bound = true;
-    h.mesh_bound = false;
-  }
-  uint32_t vs[kUserDataConstants] = {}, ps[kUserDataConstants] = {};
-  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_VERTEX, h.args, h.constants, vs, kUserDataConstants, kUserDataFirst, h.heap_address);
-  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
-  {
-    // AMERICAS_WATCH_PIXEL=<text in the pipeline's description, e.g. the light PS's marker prefix>
-    // (diagnosis, the dark world): the pixel program's user SGPRs, and at each pair of them that
-    // names title memory (a table or constants: high word under 0x10000), its first 32 floats as
-    // the CPU sees them. Logged at the 1st, 50th, 500th, then every 2000th matching draw (the world's
-    // light passes come thousands of draws in), at most 16 times.
-    // The frame lab's "watch <text>" sets it again (watch_pixel_program): then its first 4 draws.
-    std::string watch;
-    bool all = false;
-    {
-      std::lock_guard g(g_watch_pixel_lock);
-      if (!g_watch_pixel_read) {
-        char text[64] = {};
-        if (GetEnvironmentVariableA("AMERICAS_WATCH_PIXEL", text, sizeof text)) g_watch_pixel = text;
-        g_watch_pixel_read = true;
-      }
-      watch = g_watch_pixel;
-      all = g_watch_pixel_all;
-    }
-    std::atomic<uint64_t>& seen = g_watch_pixel_seen;
-    std::atomic<int>& told = g_watch_pixel_told;
-    if (!watch.empty() && told.load(std::memory_order_relaxed) < 16 && describe_pipeline(h.pipeline).find(watch) != std::string::npos) {
-      const uint64_t n = seen.fetch_add(1, std::memory_order_relaxed);
-      if ((all || n == 0 || n == 49 || n == 499 || (n + 1) % 2000 == 0) && told.fetch_add(1, std::memory_order_relaxed) < (all ? 4 : 16)) {
-        // One log line per V# (a log line holds 2,048 characters: one line for all of them ended
-        // at the table's +480, before the light PS's scale V#s at +672 and +5696).
-        std::string regs;
-        for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 16; ++k) {
-          char t[16];
-          std::snprintf(t, sizeof t, " %08x", ps[k]);
-          regs += t;
-        }
-        logf("gpu: watched pixel program (draw %llu of it) %s: user SGPRs%s", static_cast<unsigned long long>(n + 1),
-             describe_pipeline(h.pipeline).substr(0, 160).c_str(), regs.c_str());
-        log_program_tables(ps, kUserDataFirst);
-      }
-    }
-  }
-  {
-    // AMERICAS_WATCH_DRAW=<text in the pipeline's description> (diagnosis): the vertex program's
-    // user SGPRs s8-s19 at its first draws, and the root parameters they come from (type,
-    // visibility, constants given).
-    static const std::string watch = [] {
-      char text[64] = {};
-      return GetEnvironmentVariableA("AMERICAS_WATCH_DRAW", text, sizeof text) ? std::string(text) : std::string();
-    }();
-    static std::atomic<int> watched{0};
-    if (!watch.empty() && watched.load(std::memory_order_relaxed) < 24) {
-      const std::string what = describe_pipeline(h.pipeline);
-      if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 24) {
-        std::string params, regs;
-        for (size_t k = 0; k < rs.parameters.size(); ++k) {
-          const RootParameter& p = rs.parameters[k];
-          params += " [" + std::to_string(k) + ": type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility);
-          if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && k < HostList::kParams) {
-            params += " n " + std::to_string(p.constants) + " =";
-            for (const uint32_t v : h.constants[k]) params += " " + std::to_string(v);
-          }
-          params += "]";
-        }
-        for (uint32_t k = kUserDataFirst; k < kUserDataConstants && k < kUserDataFirst + 12; ++k) {
-          char t[16];
-          std::snprintf(t, sizeof t, " %08x", vs[k]);
-          regs += t;
-        }
-        logf("gpu: watched draw (%s)%s: VS s%u..%s; root parameters%s", what.substr(0, 90).c_str(), indirect ? " (indirect)" : "", kUserDataFirst,
-             regs.c_str(), params.c_str());
-      }
-    }
-  }
-  list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, vs, 0);
-  list->SetGraphicsRoot32BitConstants(1, kUserDataConstants, ps, 0);
-  return true;
-}
-
 // AMERICAS_DESCRIBE_DRAWS=<text>,... (diagnosis): the first two draws of lifted pipelines whose
 // description holds one of the texts have their tables, the buffers those view and the title's
 // heaps written out (native_describe_tables), skipped by AMERICAS_SKIP_DRAWS or not. Lifted
@@ -2559,7 +1647,7 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
     }
     return out;
   }();
-  if (texts.empty() || !lifted_graphics()) return;
+  if (texts.empty()) return;
   // (A compute pipeline's description has no program marker: its own is added, as DRED names it.)
   const std::string d = describe_pipeline(h.pipeline) + (compute ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
   for (const std::string& t : texts) {
@@ -2602,7 +1690,7 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
 
 void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   if (skip_draws_of(h.pipeline)) {
-    if (lifted_graphics()) {  // AMERICAS_DESCRIBE_DRAWS: skipped draws are described too
+    {  // AMERICAS_DESCRIBE_DRAWS: skipped draws are described too
       const void* rs_object = nullptr;
       ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
       if (const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object)) describe_if_asked(h, pso, *rs, c);
@@ -2630,19 +1718,16 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     }
     return;
   }
-  // Native heaps (native_views.h): the tables' slots. Lifted draws make theirs as they bind
-  // (bind_lifted, by the pipeline's own root signature): made here too, by the title's, each draw
-  // took the native lock twice, and a slot the two read as different range types was made again
-  // twice a draw.
-  if (!lifted_graphics()) native_make_tables(*rs, h.args, HostList::kParams);
+  // The tables' slots are made as the draw binds (bind_lifted, by the pipeline's own root
+  // signature).
   describe_if_asked(h, pso, *rs, c);
   // The frame lab takes only frames that draw the world: the tiled lighting's tile draws (its
   // vertex program 7c7580d5..., words 03fe3564417dfff7) come in world frames only.
   if (replay_capturing() && describe_pipeline(h.pipeline).find("03fe3564417dfff7") != std::string::npos) replay_note_world_draw();
-  // Lifted mode: the title's root signature and arguments (bind_lifted); else the translated ones.
+  // The title's root signature and arguments (bind_lifted).
   const void* root_object = h.root_signature ? h.root_signature : rs_object;
-  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, pso, false) : !bind_translated_draw(h, list, *rs, indirect)) {
-    if (lifted_graphics()) ++g_draws_skipped;
+  if (!bind_lifted(h, list, *rs, root_object, pso, false)) {
+    ++g_draws_skipped;
     return;
   }
   list->SetPipelineState(pso);
@@ -2662,7 +1747,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   if (present::dred_enabled()) {
     note_name(h.dred_names, c.op == kDrawIndexedInstanced ? 4 : 3,
               describe_pipeline(h.pipeline).substr(0, 320) + " (" + std::to_string(c.a[0] & 0xFFFFFFFF) + " x " + std::to_string(c.a[1] & 0xFFFFFFFF) + ")" +
-                  (lifted_graphics() ? h.dred_roots : std::string()));
+                  h.dred_roots);
   }
   if (c.op == kDrawIndexedInstanced) {
     list->DrawIndexedInstanced(static_cast<UINT>(c.a[0]), static_cast<UINT>(c.a[1]), static_cast<UINT>(c.a[2]),
@@ -2678,69 +1763,12 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
 // DispatchMesh (list slot 129): a mesh pipeline's draw. The mesh root signature, the mesh stage's
 // user data (32 SGPRs: root parameters 0 and 1), the pixel stage's (2), the binding table (3).
 // The console numbers mesh groups in x only: the groups go as DispatchMesh(x * y * z, 1, 1).
-// A mesh draw of translated programs: the translated mesh root signature `root` and binding table,
-// the mesh and pixel stages' user data. False: skipped (counted).
-bool bind_translated_mesh(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatureDesc& rs, ID3D12RootSignature* root,
-                          const Indirect* indirect) {
-  if (!h.bound || !h.mesh_bound) {
-    const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
-    if (!table) {
-      ++g_draws_skipped;
-      note_skip("draw: no binding table");
-      return false;
-    }
-    list->SetGraphicsRootSignature(root);
-    list->SetGraphicsRootUnorderedAccessView(3, table);
-    h.bound = true;
-    h.mesh_bound = true;
-  }
-  uint32_t ms[kMeshUserDataConstants] = {}, ps[kUserDataConstants] = {};
-  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_MESH, h.args, h.constants, ms, kMeshUserDataConstants, kMeshUserDataFirst, h.heap_address);
-  user_data_sgprs(rs, D3D12_SHADER_VISIBILITY_PIXEL, h.args, h.constants, ps, kUserDataConstants, kUserDataFirst, h.heap_address);
-  {
-    // AMERICAS_WATCH_MESH=<text in the pipeline's description, e.g. a program's short marker>
-    // (diagnosis): the mesh program's user SGPRs s16-s31 at its first draws, and the root
-    // signature's parameters (type, visibility, dwords) they come from.
-    static const std::string watch = [] {
-      char text[64] = {};
-      return GetEnvironmentVariableA("AMERICAS_WATCH_MESH", text, sizeof text) ? std::string(text) : std::string();
-    }();
-    static std::atomic<int> watched{0};
-    if (!watch.empty() && watched.load(std::memory_order_relaxed) < 12) {
-      const std::string what = describe_pipeline(h.pipeline);
-      if (what.find(watch) != std::string::npos && watched.fetch_add(1, std::memory_order_relaxed) < 12) {
-        std::string params, regs;
-        for (size_t k = 0; k < rs.parameters.size(); ++k) {
-          const RootParameter& p = rs.parameters[k];
-          params += " [type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility) +
-                    (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
-                         ? " n " + std::to_string(p.constants) + " set " + std::to_string(k < HostList::kParams ? h.constants[k].size() : 0)
-                         : std::string()) +
-                    "]";
-        }
-        for (uint32_t k = 16; k < kMeshUserDataConstants; ++k) {
-          char t[16];
-          std::snprintf(t, sizeof t, " %08x", ms[k]);
-          regs += t;
-        }
-        logf("gpu: watched mesh draw (%s)%s: s16-s31%s; root parameters%s", what.substr(0, 90).c_str(), indirect ? " (indirect)" : "",
-             regs.c_str(), params.c_str());
-      }
-    }
-  }
-  list->SetGraphicsRoot32BitConstants(0, kUserDataConstants, ms, 0);
-  list->SetGraphicsRoot32BitConstants(1, kMeshUserDataConstants - kUserDataConstants, ms + kUserDataConstants, 0);
-  list->SetGraphicsRoot32BitConstants(2, kUserDataConstants, ps, 0);
-  return true;
-}
-
 void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
   const void* rs_object = nullptr;
   ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, false);
   const RootSignatureDesc* rs = root_signature_desc(h.root_signature ? h.root_signature : rs_object);
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> list6;
-  ID3D12RootSignature* root = lifted_graphics() ? nullptr : translated_mesh_root_signature();  // lifted: the title's (bind_lifted)
-  if (!pso || !rs || (!root && !lifted_graphics()) || !pipeline_is_mesh(h.pipeline) || FAILED(list->QueryInterface(IID_PPV_ARGS(&list6)))) {
+  if (!pso || !rs || !pipeline_is_mesh(h.pipeline) || FAILED(list->QueryInterface(IID_PPV_ARGS(&list6)))) {
     ++g_draws_skipped;
     note_skip(!pso ? "mesh draw: no host pipeline (not made yet, failed, or the compiler crashed on it)"
                    : "mesh draw: no root signature or not a mesh pipeline");
@@ -2757,7 +1785,6 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     }
     return;
   }
-  if (!lifted_graphics()) native_make_tables(*rs, h.args, HostList::kParams);  // native heaps: as draw()'s
   describe_if_asked(h, pso, *rs, c);  // AMERICAS_DESCRIBE_DRAWS: mesh draws too, skipped or not
   // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
   // elsewhere, and to bisect a frame's draws in the lab.
@@ -2782,10 +1809,10 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
       at = end + 1;
     }
   }
-  // Lifted mode: the title's root signature and arguments (bind_lifted); else the translated ones.
+  // The title's root signature and arguments (bind_lifted).
   const void* root_object = h.root_signature ? h.root_signature : rs_object;
-  if (lifted_graphics() ? !bind_lifted(h, list, *rs, root_object, pso, false) : !bind_translated_mesh(h, list, *rs, root, indirect)) {
-    if (lifted_graphics()) ++g_draws_skipped;
+  if (!bind_lifted(h, list, *rs, root_object, pso, false)) {
+    ++g_draws_skipped;
     return;
   }
   list->SetPipelineState(pso);
@@ -2809,7 +1836,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   }
   if (op_left_out(h.pipeline, "mesh draw")) return;  // (before its name: DRED names draws by their place in the list)
   if (present::dred_enabled()) {
-    const std::string name = describe_pipeline(h.pipeline).substr(0, 320) + ", " + std::to_string(groups) + " groups" + (lifted_graphics() ? h.dred_roots : std::string());
+    const std::string name = describe_pipeline(h.pipeline).substr(0, 320) + ", " + std::to_string(groups) + " groups" + h.dred_roots;
     note_name(h.dred_names, 2, name);
   }
   const int64_t timed = timing_begin(list, [&] { return "mesh " + describe_pipeline(h.pipeline).substr(0, 100); });
@@ -5234,7 +4261,7 @@ std::string programs_between(uint64_t completed, uint64_t fence) {
 }
 
 // For the loss report: every program of the submissions after `completed` up to `last`, once
-// each, in order, split programs (made in parts) marked; and how many submissions that was.
+// each, in order; and how many submissions that was.
 std::string unfinished_programs(uint64_t completed, uint64_t last) {
   std::vector<std::string> seen;
   size_t submissions = 0;
@@ -5248,13 +4275,8 @@ std::string unfinished_programs(uint64_t completed, uint64_t last) {
     }
   }
   std::string text = " " + std::to_string(submissions) + " submissions, " + std::to_string(seen.size()) + " programs:";
-  size_t split = 0;
-  for (const std::string& m : seen) {
-    const bool parts = split_program_made(m);
-    split += parts;
-    text += " " + m.substr(0, 16) + (parts ? " (split)" : "");
-  }
-  return text + "; split " + std::to_string(split);
+  for (const std::string& m : seen) text += " " + m.substr(0, 16);
+  return text;
 }
 
 // Writes wait for the host fence after the lists that hold them, then land in order, from a
@@ -5816,7 +4838,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   std::unique_lock in_order(order);
   if (traced) QueryPerformanceCounter(&t1);
   const uint64_t u0 = c0 ? cpu_ticks() : 0;
-  // Lifted mode: the host heaps' slots the title changed since (slots read by heap index too),
+  // The host heaps' slots the title changed since (slots read by heap index too),
   // before the upkeep, which uploads the textures new views name.
   native_make_written();
   const uint64_t scanned = c0 ? cpu_ticks() : 0;
@@ -6135,7 +5157,7 @@ void log_memory(uint64_t frame) {
   if (const std::string homes = mem::title_memory().card_homes_line(); !homes.empty()) {
     logf("frame %llu: %s", static_cast<unsigned long long>(frame), homes.c_str());
   }
-  if (native_heaps_on()) logf("frame %llu: native: %s", static_cast<unsigned long long>(frame), native_counts().c_str());
+  logf("frame %llu: native: %s", static_cast<unsigned long long>(frame), native_counts().c_str());
   if (const std::string rt = rt_counts(); !rt.empty()) logf("frame %llu: ray tracing: %s", static_cast<unsigned long long>(frame), rt.c_str());
 }
 
@@ -6564,12 +5586,12 @@ void frame_present() {
       ops += (ops.empty() ? "" : ", ") + (name ? std::string(name) : "slot " + std::to_string(op)) + " " +
              std::to_string(f.counts[op]);
     }
-    logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu (split %llu), "
+    logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu, "
          "waiting %llu; list waits let go %llu; ExecuteIndirect run %llu, not run %llu; lists executed before Close %llu, "
          "taken by held queues %llu",
          static_cast<unsigned long long>(f.frame), f.lists, f.commands, ops.c_str(),
          static_cast<unsigned long long>(g_draws_run.load()), static_cast<unsigned long long>(g_draws_skipped.load()),
-         static_cast<unsigned long long>(g_dispatches_run.load()), static_cast<unsigned long long>(g_split_dispatches.load()),
+         static_cast<unsigned long long>(g_dispatches_run.load()),
          static_cast<unsigned long long>(g_dispatches_skipped.load()), static_cast<unsigned long long>(g_waits_let_go.load()),
          static_cast<unsigned long long>(g_indirect_run.load()), static_cast<unsigned long long>(g_indirect_skipped.load()),
          static_cast<unsigned long long>(g_executed_open.load()), static_cast<unsigned long long>(g_works_taken.load()));
@@ -6582,7 +5604,7 @@ void frame_present() {
          static_cast<unsigned long long>(g_gpu_copies.load() + g_texel_copies.load()),
          static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
          static_cast<unsigned long long>(g_clears_skipped.load()));
-    if (lifted_mode()) logf("frame %llu: lifted pipelines: %s", static_cast<unsigned long long>(f.frame), lifted_pipeline_counts().c_str());
+    logf("frame %llu: lifted pipelines: %s", static_cast<unsigned long long>(f.frame), lifted_pipeline_counts().c_str());
     logf("frame %llu: occlusion queries: begun %llu, counted in %llu segments (most open at once %llu), resolved %llu (%llu with samples)",
          static_cast<unsigned long long>(f.frame), static_cast<unsigned long long>(g_queries_begun.load()),
          static_cast<unsigned long long>(g_query_segments.load()), static_cast<unsigned long long>(g_queries_open_most.load()),
@@ -6640,17 +5662,6 @@ HRESULT create_command_list(const uint32_t* desc, Object* allocator, Object* pip
 // ---- the frame lab (replay.cpp) ----
 
 uint64_t world_frame_number() { return g_world_summary.load(std::memory_order_relaxed); }
-
-void watch_pixel_program(const std::string& text) {
-  std::lock_guard g(g_watch_pixel_lock);
-  g_watch_pixel = text;
-  g_watch_pixel_read = true;
-  g_watch_pixel_all = true;  // its next draws, from the first
-  g_watch_pixel_seen = 0;
-  g_watch_pixel_told = 0;
-  g_watch_compute_told = 0;
-  g_watch_lab = true;
-}
 
 void report_debug_buffer_now() { report_debug_buffer(); }
 
@@ -6951,8 +5962,8 @@ void cpu_timing_report(bool now) {
                                                             "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)",
                                                             // the CpuPart order (cpu_timing.h)
                                                             "(upkeep: page table)", "(upkeep: end_upkeep)", "(end_upkeep: reclaim)",
-                                                            "(end_upkeep: title writes)", "(end_upkeep: misses)", "(end_upkeep: CPU writes)",
-                                                            "(end_upkeep: uploads)", "(end_upkeep: table)", "(submit: scans)", "(upkeep: shadows)",
+                                                            "(end_upkeep: title writes)", "(end_upkeep: CPU writes)",
+                                                            "(end_upkeep: uploads)", "(submit: scans)", "(upkeep: shadows)",
                                                             "(uploads: choose)", "(uploads: CPU reads)", "(uploads: GPU commands)",
                                                             "(uploads: levels grown)", "(uploads: lazy-pool copies)", "(dispatch: pipeline lookups)",
                                                             "(bind: native tables)", "(native tables: lock wait)", "(bind: heaps, roots)",

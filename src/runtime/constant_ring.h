@@ -6,7 +6,7 @@
 // constant buffers it makes for each draw (copied in, then a view of the copy put in the draw's
 // table) and the small buffers a context binds itself come from it on 16 bytes. The console takes a
 // constant buffer view on any 16 bytes; D3D12 only on 256 (made off 256, the device is removed),
-// and a structured view only on its stride. Bound natively (lifted mode), most of the title's
+// and a structured view only on its stride. Bound natively (lifted programs), most of the title's
 // table CBVs were therefore null and some structured views too.
 //
 // The ring's two allocation entries in build 1.0.2.1 (+0x4d9f3e0 graphics, +0x4e32420 compute:
@@ -17,8 +17,8 @@
 // crates\victory-loader\src\constant_ring.rs. Each allocation is padded to 256 bytes out of the
 // same ring (the title waits for a page when it has none free, as it does on the console).
 //
-// AMERICAS_TITLE_CBV_ALIGN: `1` on, `0` off; by default on in lifted mode (AMERICAS_PROGRAMS=
-// lifted), where views are made natively, and off otherwise (the translated programs read memory).
+// On: views are made natively, and D3D12 takes a constant buffer view at 256 bytes only.
+// AMERICAS_TITLE_CBV_ALIGN=0: off.
 
 #include <cstddef>
 #include <cstdint>

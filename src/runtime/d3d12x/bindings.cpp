@@ -44,12 +44,7 @@ D3D12_SAMPLER_DESC sampler_from(const uint32_t w[4], bool& compare) {
   return d;
 }
 
-uint64_t Bindings::version_without() const { return lifted_mode() ? 0 : table_version + 1; }
-
-bool Bindings::slot_check() {
-  static const bool on = GetEnvironmentVariableA("AMERICAS_SLOT_CHECK", nullptr, 0) != 0;
-  return on;
-}
+uint64_t Bindings::version_without() const { return table_version ? table_version + 1 : 0; }
 
 void Bindings::note_gone(uint64_t address, uint8_t cause) {
   ++drops_by[cause];
@@ -219,12 +214,10 @@ void Bindings::forget() {
   version_done = table_version;
   evicted.clear();
   let_go.clear();  // the lost device's objects
-  released.clear();
   gone_at.clear();
   upload_lists.clear();
   held_gpu_writes.clear();
   table_dirty = true;
-  slots_uploaded = UINT64_MAX;
   recording = nullptr;
   device.Reset();
   g_table_address.store(0, std::memory_order_release);
@@ -352,31 +345,6 @@ void Bindings::take_misses() {
     if (r[0] == 2) add_sampler(r + 4);
     else if (null_image) {
     } else if (r[0] == 1 && add_from_descriptor(r + 4)) {
-    } else if (r[0] == 3 || r[0] == 4) {
-      // A program built with lookup guards (diagnosis) found a view or sampler index past its
-      // heap in the table's entry for this T# or S# (entry: srv, alt, uav, flags).
-      static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
-        logf("gpu: GUARD: a %s lookup gave an index past its heap: T# %08x %08x %08x %08x, entry %u %u %u flags %08x",
-             r[0] == 3 ? "texture" : "sampler", r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
-      }
-    } else if (r[0] == 5) {
-      // A program built with slot guards found the entry for this T# naming a view slot not in
-      // use (AMERICAS_SLOT_CHECK): what the slot held last.
-      static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
-        std::string last;
-        for (const uint32_t s : {r[8], r[9], r[10]}) {
-          auto it = released.find(s);
-          if (it == released.end()) continue;
-          last += " slot " + std::to_string(s) + " held the texture at 0x" + hex(it->second.address) + " (dropped at frame " +
-                  std::to_string(it->second.dropped) + " for reason " + std::to_string(it->second.why) + ", given back at frame " +
-                  std::to_string(it->second.released) + ");";
-        }
-        logf("gpu: GUARD: a freed view slot in the entry of T# %08x %08x %08x %08x: srv %u alt %u uav %u flags %08x (frame %llu);%s",
-             r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], static_cast<unsigned long long>(frames),
-             last.empty() ? " never given back before" : last.c_str());
-      }
     } else if (r[0] == 1) {
       if (unknown_images.fetch_add(1) < 8) {
         logf("gpu: a shader used a texture we did not make (T# %08x %08x %08x %08x %08x %08x %08x %08x)", r[4], r[5], r[6], r[7],
@@ -456,12 +424,12 @@ void Bindings::reclaim() {
   });
   const uint64_t oldest_held = oldest_held_list_epoch();
   uint64_t signalled = 0;
-  // Native heaps (lifted mode): the views of every drop not yet seen are given to the native
-  // heaps first, then one mark for all of them, so a drop of several entries (a target's views,
-  // a depth texture and its twin: the resource in one, views in others) has its resource kept
-  // until the copies of all its views are null. Asked one by one, a pass could take some views
-  // between them and the resource go before the rest of its views' copies.
-  if (native_heaps_on()) {
+  // Native heaps: the views of every drop not yet seen are given to the native heaps first,
+  // then one mark for all of them, so a drop of several entries (a target's views, a depth
+  // texture and its twin: the resource in one, views in others) has its resource kept until the
+  // copies of all its views are null. Asked one by one, a pass could take some views between
+  // them and the resource go before the rest of its views' copies.
+  {
     bool fresh = false;
     for (Evicted& e : evicted) {
       if (e.native_epoch != UINT64_MAX) continue;
@@ -491,7 +459,7 @@ void Bindings::reclaim() {
     // the GPU timeout (5 s a call), not releases. Never a wait for held lists without bound
     // either (run 1202-2046: 3.7 GiB never freed, the driver hung).
     const bool unnamed = by_table_only || (frames >= it->frame + 3 && oldest_held > it->epoch);
-    // Native heaps (lifted mode): lifted programs reach a texture through host heap slots copied
+    // Native heaps: lifted programs reach a texture through host heap slots copied
     // from its view, not the binding table, and those stayed until the release: lists recorded
     // after the drop still copied its view, ran after the fence and read freed memory (run 16:
     // the device hung, a page fault owned by no allocation, in an instanced draw). So its copies
@@ -503,10 +471,7 @@ void Bindings::reclaim() {
       it->fence = signalled;
     }
     if (it->fence && gpu->done(it->fence)) {
-      if (it->view) {
-        release_view_slot(it->view);
-        if (slot_check()) released[it->view] = {it->address, it->frame, frames, it->why};
-      }
+      if (it->view) release_view_slot(it->view);
       if (it->resource) dead.push_back(std::move(it->resource));
       it = evicted.erase(it);
     } else {
@@ -582,17 +547,14 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   if (!u) return nullptr;
   const bool traced = frame_traced();
   const bool timed = cpu_timing_start() != 0;  // AMERICAS_CPU_TIMING: the phases below
-  LARGE_INTEGER t[8] = {};
+  LARGE_INTEGER t[5] = {};
   if (traced || timed) QueryPerformanceCounter(&t[0]);
   reclaim();
   if (traced || timed) QueryPerformanceCounter(&t[1]);
   apply_title_writes();
   if (traced || timed) QueryPerformanceCounter(&t[2]);
-  const size_t textures_before = textures.size();
-  take_misses();  // textures they add are uploaded below, and in the table
-  if (traced || timed) QueryPerformanceCounter(&t[3]);
   take_cpu_writes();
-  if (traced || timed) QueryPerformanceCounter(&t[4]);
+  if (traced || timed) QueryPerformanceCounter(&t[3]);
   recording = list;
   // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
   // kUploadBudget the remaining textures stay dirty for a later submission. Unbounded, it
@@ -848,7 +810,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     const uint64_t bytes = shared->GetDesc().Width;
     retired.push_back({kPending, recording, std::move(shared), bytes, &upload_ring, std::move(shared_heap), shared_end});
   }
-  if (traced || timed) QueryPerformanceCounter(&t[5]);
+  if (traced || timed) QueryPerformanceCounter(&t[4]);
   if (deferred) {
     ++uploads_deferred;
     static std::atomic<int> told{0};
@@ -856,15 +818,13 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       logf("bindings: %zu texture uploads wait for the GPU (%s of uploads in flight)", deferred, format_bytes(in_flight).c_str());
     }
   }
-  flush(list);  // the table after the textures it views, or the misses' readback
-  if (traced || timed) QueryPerformanceCounter(&t[6]);
   if (timed) {
-    for (size_t k = 0; k < 6; ++k) cpu_timing_span(static_cast<CpuPart>(kCpuReclaim + k), static_cast<uint64_t>(t[k + 1].QuadPart - t[k].QuadPart));
+    for (size_t k = 0; k < 4; ++k) cpu_timing_span(static_cast<CpuPart>(kCpuReclaim + k), static_cast<uint64_t>(t[k + 1].QuadPart - t[k].QuadPart));
     // The uploads' phases: choosing them (and dropping textures that hold larger levels),
     // the CPU's reads (on every core), the GPU's commands.
-    cpu_timing_span(kCpuUploadChoose, static_cast<uint64_t>(chosen.QuadPart - t[4].QuadPart));
+    cpu_timing_span(kCpuUploadChoose, static_cast<uint64_t>(chosen.QuadPart - t[3].QuadPart));
     cpu_timing_span(kCpuUploadReads, static_cast<uint64_t>(filled.QuadPart - chosen.QuadPart));
-    cpu_timing_span(kCpuUploadCommands, static_cast<uint64_t>(t[5].QuadPart - filled.QuadPart));
+    cpu_timing_span(kCpuUploadCommands, static_cast<uint64_t>(t[4].QuadPart - filled.QuadPart));
     // Inside the choice: levels grown, the lazy pool's copies.
     cpu_timing_span(kCpuLevelsGrown, static_cast<uint64_t>(g1.QuadPart - g0.QuadPart));
     cpu_timing_span(kCpuLazyCopies, lazy_ticks);
@@ -877,10 +837,10 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     const auto span = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) {
       return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart);
     };
-    trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, misses %.3f (%zu textures made), CPU writes %.3f, uploads %.3f (%zu, %s; %zu wait; "
-                      "begin %.3f, fill %.3f, record %.3f), table %.3f",
-                      ms(0, 1), ms(1, 2), ms(2, 3), textures.size() - std::min(textures.size(), textures_before), ms(3, 4), ms(4, 5), uploaded,
-                      format_bytes(this_upkeep).c_str(), deferred, span(t[4], u0), span(u0, u1), span(u1, t[5]), ms(5, 6));
+    trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, CPU writes %.3f, uploads %.3f (%zu, %s; %zu wait; "
+                      "begin %.3f, fill %.3f, record %.3f)",
+                      ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), uploaded, format_bytes(this_upkeep).c_str(), deferred,
+                      span(t[3], u0), span(u0, u1), span(u1, t[4]));
   }
   if (FAILED(list->Close())) {
     u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
@@ -916,22 +876,8 @@ void Bindings::flush(ID3D12GraphicsCommandList* list) {
   // Freed once the GPU has run the lists that read them.
   reclaim();
   recording = list;
-  // Lifted programs bind the views the native heaps make (native_views.cpp) and read no binding
-  // table: its hash of every image (50,000 in the world) built and uploaded (up to 16 MiB) at each
-  // submission that made or dropped a texture, under this lock, the misses' readback and the
-  // translated programs' feedback are not theirs.
-  if (lifted_mode()) {
-    table_dirty = false;
-    return;
-  }
   take_misses();
   feedback_take();
-  std::vector<uint32_t> slot_bits;
-  uint64_t slot_generation = 0;
-  if (slot_check()) {
-    view_slot_bits(slot_bits, &slot_generation);
-    if (!slot_bits.empty() && slot_generation != slots_uploaded) table_dirty = true;
-  }
   if (table && misses_capacity && readback_state == Readback::idle) read_misses(list, !table_dirty);
   feedback_flush(list);
   D3D12_RESOURCE_BARRIER b{};
@@ -939,11 +885,6 @@ void Bindings::flush(ID3D12GraphicsCommandList* list) {
   if (table_dirty) {
     std::vector<uint32_t> words = shader::build_bindings(images.items(), sampler_bindings, 256);
     if (words.empty()) return;
-    if (!slot_bits.empty()) {
-      words[7] = static_cast<uint32_t>(words.size() * 4);  // the slot bits' place (header word 7)
-      words.insert(words.end(), slot_bits.begin(), slot_bits.end());
-      slots_uploaded = slot_generation;
-    }
     const uint64_t bytes = words.size() * 4;
     if (!ensure_table(bytes)) return;
     ComPtr<ID3D12Resource> up = upload_buffer(bytes);
@@ -1471,7 +1412,6 @@ std::string host_memory_counts() {
            std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +
            ", watched writes tried again " + std::to_string(mem::retried_watched_writes()) + "; ";
     text += levels_line(bindings().textures) + "; " + texture_memory_line(bindings().textures, bindings().frames) + "; ";
-    if (!lifted_mode()) text += bindings().feedback_line() + "; ";
   }
   text += ledger_line() + "; " + host_target_cover();
   if (const std::string more = gpu_memory_counts(); !more.empty()) text += "; " + more;

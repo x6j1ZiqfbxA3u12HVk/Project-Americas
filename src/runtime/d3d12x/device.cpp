@@ -20,7 +20,6 @@
 #include "runtime/descriptor_marks.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
-#include "runtime/shader_service.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -413,10 +412,6 @@ HRESULT WINAPI create_device(void* adapter, const uint32_t* params, const GUID* 
        d->params[8], d->params[9], d->params[10], d->params[11], d->params[12], d->params[13], d->params[14],
        d->params[15], d->params[16], d->params[17], d->params[18], d->params[19]);
   if (riid && !IsEqualGUID(*riid, kDeviceIid)) logf("  (an interface we have not seen the game ask for)");
-  // The title wants its GPU programs from here on. The shader service compiles translated
-  // programs: lifted mode runs lifted programs only (user, 2026-12-08), so it is not started.
-  if (lifted_mode()) logf("shader service: not started: lifted mode (lifted programs only, no translated ones are compiled)");
-  else start_shader_service();
   *out = d;
   return S_OK;
 }

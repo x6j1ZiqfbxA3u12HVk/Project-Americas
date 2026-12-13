@@ -82,20 +82,8 @@ What was checked, over `src` and `tests` (about 100,000 lines) and `scripts`:
   (`am_*` in translate.cpp).
 - **Source files not built: none.** Every `.cpp` is in a CMakeLists.
 - **Scripts nothing names: none.**
-- **The translated mode is legacy, still wired in.** The runtime's own default is translated;
-  only `run-game.ps1` sets `AMERICAS_PROGRAMS=lifted`. The user decided on 2026-12-08: lifted
-  programs only. The translated path is about 600-1,000 lines over 8 files:
-  - `lifted_mode()` and `native_heaps_on()`, 31 sites;
-  - `Bindings::flush`'s table upload, `read_misses`, `take_misses`;
-  - feedback.cpp and `feedback_buffer`;
-  - `version_without` with the table versions;
-  - `AMERICAS_SLOT_CHECK`;
-  - `allocate_translated_view`;
-  - `note_wanted` and the `!lifted` branches in pipeline.cpp;
-  - `start_shader_service` in device.cpp.
-
-  To be removed in one batch with a run, not without one: pipeline.cpp's program choice runs for
-  every pipeline the game makes.
+- **The translated mode was legacy, still wired in.** The runtime's own default was translated;
+  only `run-game.ps1` set `AMERICAS_PROGRAMS=lifted`. Removed in step 5 (below).
 - **110 `AMERICAS_*` switches.** About 60 are named nowhere in docs or scripts. Most are
   diagnostic hooks that cost nothing when off. They are history of finished investigations, to
   be pruned with the event work below, which removes the machinery most of them watch.
@@ -191,14 +179,38 @@ they report are still marked, as before, at no cost of their own.
 
 ## Design: the translated mode out of the runtime (step 5)
 
-`lifted_mode()` is true in every run, so it becomes constant and goes away:
-- `AMERICAS_PROGRAMS` goes, and so does `run-game.ps1`'s line that sets it;
-- every `!lifted_mode()` branch and what only it reaches goes: the binding table's upload and
-  readback, the misses, the feedback, the slot check, the table versions, the shader service
-  start, `note_wanted`.
+`lifted_mode()` was true in every run, so it became constant and went away. What went:
+- the switches `AMERICAS_PROGRAMS`, `AMERICAS_NATIVE_HEAPS`, `AMERICAS_LIFTED_STAGES`, and
+  `run-game.ps1`'s line that set the first;
+- the shader service start (runtime shader_service.cpp, `--no-shader-service`, the ini's
+  `shader_service` and `shader_jobs`), `note_wanted`, `note_graphics_recipe`,
+  `load_precompiled`, `load_precompiled_split`;
+- pipeline.cpp's translated choices: the translated compute, graphics and mesh pipelines, split
+  programs, `compiler_crashes_on`, `mesh_outputs_packed`, retries for programs still compiling;
+- list.cpp's translated binding (`bind_translated_draw`, `bind_translated_mesh`, the translated
+  dispatch tail), split dispatches, the grading stand-in, and the diagnostics that only watched
+  translated draws (`AMERICAS_WATCH_PIXEL`, `_PROGRAM`, `_MESH`, `_LUX`, `AMERICAS_GRADING`, the
+  lab's `watch`);
+- the game's upkeep no longer uploads the binding table or reads its misses and feedback (lifted
+  mode skipped them already), so an evicted texture is freed once its fence passes
+  (`version_without` is 0 while no table was uploaded);
+- `AMERICAS_SLOT_CHECK` and the guard reports (miss kinds 3-5): the translator builds no
+  programs with slot or lookup guards any more;
+- feedback.cpp's program names by slot (lifted programs report nothing).
 
-The translator itself stays: the lift worker and the tools use it.
+What stays, and why: the translator (the lift worker, `am-shaders` and the tests use it); the
+translated root signatures and shader heap (our own helper programs bind through them: fills,
+clears, memory and texel copies, indirect arguments, GPU uploads, the plane pass); the binding
+table's buffer (helpers take its address) and `flush_bindings` with its misses and feedback (the
+translator's GPU tests).
 
-Before any of it, outside the code: the PC's page file. F:'s is set to a fixed 64 GiB, but F:
+Left for the user to decide (stale since runs are lifted only, not part of this step):
+- the translated prebuild (`americas --compile wanted|used|all`, `prebuild.ps1 -What used`):
+  graphics-recipes.bin is no longer written, and runs never load rt6;
+- the shader service (`am-shaders serve`, `scripts\shader-service.ps1`): it compiles translated
+  programs for that prebuild only;
+- `scripts\lab-variant.py`: it installs translated DXIL into rt6, which runs do not load.
+
+Outside the code: the PC's page file. F:'s is set to a fixed 64 GiB, but F:
 has 57 GiB free, so Windows never made it. Runs 247-249 died at a commit cap of 20.8-23.4 GiB
 (memory-plan.md 5). That cap, not the RAM, ends the runs.

@@ -1,6 +1,7 @@
 // The translated programs' feedback buffer (shader/feedback.h): what they report, read back and
 // put to use; what they read (the frame for their texture marks and guards, the loop guard's
-// limit), written.
+// limit), written. Only where the binding table is flushed (flush_bindings: the translator's GPU
+// tests); game runs run lifted programs, which report nothing (user, 2026-12-08).
 //
 // Programs of today's form (TranslateInput::feedback_plain off) report; older DXIL does not, and
 // works as before (the textures it reads keep the older use signal, Texture::last_use from misses
@@ -9,8 +10,7 @@
 // What is done with each report, for now:
 // * texture marks: a texture's last_use becomes the frame a program last looked it up, so the
 //   budget's drops (drop_least_used) see what every frame reads through the binding table;
-// * loop guards: a program slot whose frame moved on is counted and logged (the first time), with
-//   the programs loaded at that slot (feedback_note_program).
+// * loop guards: a program slot whose frame moved on is counted and logged (the first time).
 
 #include <cstring>
 #include <mutex>
@@ -19,31 +19,6 @@
 #include "shader/feedback.h"
 
 namespace am::rt::d3d12x {
-
-namespace {
-
-// The programs loaded, by feedback slot (several when their markers share it).
-std::mutex g_programs_lock;
-std::map<uint32_t, std::vector<std::string>> g_programs;
-
-std::string programs_at(uint32_t slot) {
-  std::lock_guard g(g_programs_lock);
-  const auto it = g_programs.find(slot);
-  if (it == g_programs.end()) return "slot " + std::to_string(slot) + " (no program loaded there)";
-  std::string text;
-  for (const std::string& m : it->second) text += (text.empty() ? "" : " or ") + m;
-  return text;
-}
-
-}  // namespace
-
-void feedback_note_program(const std::string& marker) {
-  const std::string own = marker.substr(0, marker.find('~'));
-  const uint32_t slot = shader::feedback_program_slot(own);
-  std::lock_guard g(g_programs_lock);
-  std::vector<std::string>& at = g_programs[slot];
-  if (std::find(at.begin(), at.end(), own) == at.end()) at.push_back(own);
-}
 
 namespace binding {
 
@@ -138,7 +113,7 @@ void Bindings::feedback_take() {
     fb_guarded[s] = f;
     ++fb_totals.guards;
     if (fb_guard_programs[s]++ == 0) {
-      logf("feedback: a loop guard ended program %s (a loop past %u passes) at frame %u", programs_at(s).c_str(),
+      logf("feedback: a loop guard ended the program at slot %u (a loop past %u passes) at frame %u", s,
            fb_loop_limit ? fb_loop_limit : shader::kDefaultLoopLimit, f - 1);
     }
   }

@@ -184,9 +184,7 @@ bool replay_lab_due();
 // The frame lab is capturing the frame being recorded; a draw of the world's tiled lighting in it.
 bool replay_capturing();
 void replay_note_world_draw();
-// The lab's "watch <text>" (AMERICAS_WATCH_PIXEL again, its next 4 draws) and "debug"
-// (AMERICAS_DEBUG_BUFFER's slots now).
-void watch_pixel_program(const std::string& text);
+// The lab's "debug" (AMERICAS_DEBUG_BUFFER's slots now).
 void report_debug_buffer_now();
 // The lab's "count <texts>": queries around the draws of the next replay whose pipelines hold one
 // of the comma-separated texts (list.cpp), then their results logged ("lab count N:").

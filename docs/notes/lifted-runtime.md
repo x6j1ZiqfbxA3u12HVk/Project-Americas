@@ -446,10 +446,9 @@ Runs 69 to 72 and fidelityfx-pc-1/2 (2026-12-09) ran without `AMERICAS_PROGRAMS=
 translated programs, their pictures (white, magenta) and faults (CS_Gather_Classified_2) say nothing
 of lifted mode. scripts\run-game.ps1 now sets it unless `-Set` names AMERICAS_PROGRAMS.
 
-Switches: `AMERICAS_PROGRAMS=lifted` (lifted mode: native heaps, lifted programs only);
-`AMERICAS_NATIVE_HEAPS=1` (heaps made and counted next to translated programs, nothing bound);
-`AMERICAS_LIFTED_STAGES=cs` (frame lab only: lift only those stages, the rest translated, to
-compare pictures; never for game runs, which are lifted only).
+Switches (until 2026-12-13): `AMERICAS_PROGRAMS=lifted` (lifted mode), `AMERICAS_NATIVE_HEAPS=1`
+and `AMERICAS_LIFTED_STAGES=cs`. All three are gone with the translated mode
+(larp-comparison.md, step 5): the runtime runs lifted programs with native heaps, nothing else.
 
 Still open in the heaps: tables with unbounded ranges and programs that index the heaps directly
 (SM 6.6) need every slot the title wrote, not only those tables name (the title's heap pages
