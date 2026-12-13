@@ -438,6 +438,36 @@ typed carry the same kind of words: only the program says which.
 program's typed-meshlet branch, section 8) are in no range: their slots are made as the scan
 decides (SRV). That needs the lift to say which heap reads are typed.
 
+**Run 241's census.**
+- 6 distinct raw or structured views of ours were read typed (12,874 slot makes).
+- A probe on this card (scratch typedprobe, 2026-12-13; dword k holds k + 0.5) shows what a
+  typed read gets through each view:
+
+| view in a `Buffer<float4>` slot | element i reads |
+|---|---|
+| R32_FLOAT | (i + 0.5, 0, 0, 1) |
+| raw | (0.5, 0.5, 0.5, 0.5) at every i: stride 0 |
+| structured, stride 4 / 16 | the dword at i x stride, in all four channels |
+
+  The V# our views encode for the console (views.cpp: 32_FLOAT, stride 0 raw, else the stride)
+  reads the same X on the console. Only Y-W differ (the console gives 0, 0, 1). So these slots
+  stay as made. A typed R32 view would step by 4 bytes, where the console steps by the stride.
+- 935 typed views were made from title V#s (format 22 → R32_FLOAT, stride 0).
+- 417 slots were made null for format 0. Their words are floats (constants among the
+  descriptors), not V#s.
+
+**The console's strided typed views.** The GDK's D3D12_BUFFER_SRV_FLAGS / _UAV_FLAGS pages have
+a third flag, D3D12XBOX_BUFFER_*_FLAG_STRIDED_TYPED (2): a typed view of a known format whose
+elements are StructureByteStride apart. The page also says "NumElements becomes offset in bytes".
+- The views made this as a structured view. A typed read then got 32 bits at the stride: wrong
+  for every format that is not 32-bit.
+- Now (`write_buffer_view`, the one place all three view calls encode buffers):
+  - a stride equal to the format's element (or 0) is a typed view in the format;
+  - another stride has no D3D12 form and stays a view of the stride.
+- Each new format and stride is logged with FirstElement, NumElements and the buffer's size, to
+  see whether the title uses the flag and which field the page means.
+- ref\larp has no handling of the flag.
+
 ## 10. The black squares are hair tiles missing (run 237's picture)
 
 (Superseded by run 241's lab: the blocks are 8x8 tiles of the lit picture, section 11. The hair

@@ -168,16 +168,11 @@ void WINAPI create_uav(Object* self, Object* resource, Object* counter, const D3
       }
     }
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-      const bool raw = desc && (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
-      const FormatSize f = format_size(desc ? desc->Format : DXGI_FORMAT_UNKNOWN);
-      const uint64_t element = !desc || raw ? 4 : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : std::max<uint32_t>(f.bytes, 1);
-      const uint64_t first = desc ? desc->Buffer.FirstElement : 0;
-      const uint64_t count = desc ? desc->Buffer.NumElements : d.Width / element;
+      // No description: the whole buffer, raw.
       uint32_t v[8] = {};
-      encode_buffer_descriptor(v, address + first * element, count * element, !desc || raw ? 0u : static_cast<uint32_t>(element));
-      const uint32_t stride = desc && !raw ? desc->Buffer.StructureByteStride : 0u;
-      native_note_buffer(v, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, address + first * element, count * element,
-                         desc && !raw && !stride ? static_cast<uint32_t>(desc->Format) : 0u, stride, !desc || raw);
+      write_buffer_view(v, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, address, d.Width, desc ? desc->Format : 0u, desc ? desc->Buffer.FirstElement : 0,
+                        desc ? desc->Buffer.NumElements : 0u, desc ? desc->Buffer.StructureByteStride : 0u,
+                        desc ? static_cast<uint32_t>(desc->Buffer.Flags) : static_cast<uint32_t>(D3D12_BUFFER_UAV_FLAG_RAW));
       std::memcpy(reinterpret_cast<void*>(dest), v, sizeof v);
       return;
     }
@@ -404,6 +399,38 @@ void encode_buffer_descriptor(uint32_t out[4], uint64_t base, uint64_t bytes, ui
   out[3] = 4u | (5u << 3) | (6u << 6) | (7u << 9) | (kFormat32Float << 12) | (1u << 24) | ((stride ? 0u : 3u) << 28);
 }
 
+// Raw (flag 1): bytes, 4 to an element. Structured (a stride, no format): elements of the stride.
+// Typed (a format): elements of the format. Strided typed (flag 2, the console's
+// D3D12XBOX_BUFFER_SRV_FLAG_STRIDED_TYPED, the GDK's D3D12_BUFFER_SRV_FLAGS page): elements of
+// the format `stride` bytes apart. With the stride its format's element that is a typed view.
+// Another stride has no D3D12 form (a typed view steps by its element): it stays a view of the
+// stride, which a typed read takes as 32 bits at element * stride in every channel (measured on
+// this card, 2026-12-13): the console's X for a 32-bit format, not for others. Said for each new
+// format and stride (the page says NumElements becomes an offset in bytes: FirstElement and
+// NumElements are logged with the buffer's size to see which).
+void write_buffer_view(uint32_t words[8], uint32_t kind, uint64_t address, uint64_t width, uint32_t format, uint64_t first,
+                       uint32_t elements, uint32_t stride, uint32_t flags) {
+  const bool raw = (flags & 1u) != 0;
+  const uint32_t format_bytes = format_size(static_cast<DXGI_FORMAT>(format)).bytes;
+  if (!raw && (flags & 2u)) {
+    static std::mutex seen_lock;
+    static std::set<std::tuple<uint32_t, uint32_t, uint32_t>> seen;
+    std::lock_guard g(seen_lock);
+    if (seen.size() < 64 && seen.insert({kind, format, stride}).second) {
+      logf("d3d12x: strided typed %s: format %u (element %u), stride %u, first %llu, elements %u, buffer of %llu bytes%s",
+           kind == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? "UAV" : "SRV", format, format_bytes, stride, static_cast<unsigned long long>(first),
+           elements, static_cast<unsigned long long>(width),
+           stride && stride != format_bytes ? " (no D3D12 form: a view of the stride)" : "");
+    }
+    if (!stride || stride == format_bytes) stride = 0;  // a typed view
+  }
+  const uint64_t element = raw ? 4 : stride ? stride : std::max<uint32_t>(format_bytes, 1);
+  const uint64_t count = elements ? elements : width / element;
+  const uint64_t base = address + first * element, bytes = count * element;
+  encode_buffer_descriptor(words, base, bytes, raw ? 0u : static_cast<uint32_t>(element));
+  native_note_buffer(words, kind, base, bytes, !raw && !stride ? format : 0u, raw ? 0u : stride, raw);
+}
+
 void write_shader_view(uint64_t dest, const D3D12_RESOURCE_DESC* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view,
                        uint64_t address) {
   if (!dest) return;
@@ -412,15 +439,9 @@ void write_shader_view(uint64_t dest, const D3D12_RESOURCE_DESC* resource, const
     return;
   }
   if (view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-    const uint32_t stride = view.Buffer.StructureByteStride;
-    const bool raw = (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
-    const FormatSize f = format_size(view.Format);
-    const uint64_t element = raw ? 4 : stride ? stride : std::max<uint32_t>(f.bytes, 1);
     uint32_t v[8] = {};
-    encode_buffer_descriptor(v, address + view.Buffer.FirstElement * element, view.Buffer.NumElements * element,
-                             raw ? 0u : static_cast<uint32_t>(element));
-    native_note_buffer(v, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, address + view.Buffer.FirstElement * element, view.Buffer.NumElements * element,
-                       !raw && !stride ? static_cast<uint32_t>(view.Format) : 0u, raw ? 0u : stride, raw);
+    write_buffer_view(v, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, address, resource ? resource->Width : 0, view.Format, view.Buffer.FirstElement,
+                      view.Buffer.NumElements, view.Buffer.StructureByteStride, view.Buffer.Flags);
     std::memcpy(reinterpret_cast<void*>(dest), v, sizeof v);
     return;
   }

@@ -233,15 +233,9 @@ void WINAPI create_uav_x(Device*, const D3D12_RESOURCE_DESC* resource, const uin
     }
   }
   if (u.ViewDimension == D3D12_UAV_DIMENSION_BUFFER || (resource && resource->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
-    const bool raw = (u.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
-    const FormatSize f = format_size(u.Format);
-    const uint64_t element = raw ? 4 : u.Buffer.StructureByteStride ? u.Buffer.StructureByteStride : std::max<uint32_t>(f.bytes, 1);
-    const uint64_t count = u.Buffer.NumElements ? u.Buffer.NumElements : (resource ? resource->Width / element : 0);
     uint32_t words[8] = {};
-    encode_buffer_descriptor(words, address + u.Buffer.FirstElement * element, count * element,
-                             raw ? 0u : static_cast<uint32_t>(element));
-    native_note_buffer(words, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, address + u.Buffer.FirstElement * element, count * element,
-                       !raw && !u.Buffer.StructureByteStride ? static_cast<uint32_t>(u.Format) : 0u, raw ? 0u : u.Buffer.StructureByteStride, raw);
+    write_buffer_view(words, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, address, resource ? resource->Width : 0, u.Format, u.Buffer.FirstElement,
+                      u.Buffer.NumElements, u.Buffer.StructureByteStride, u.Buffer.Flags);
     std::memcpy(reinterpret_cast<void*>(dest), words, sizeof words);
     return;
   }

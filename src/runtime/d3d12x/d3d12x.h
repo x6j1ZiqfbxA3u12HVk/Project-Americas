@@ -52,6 +52,12 @@ void write_shader_view(uint64_t dest, const D3D12_RESOURCE_DESC* resource, const
                        uint64_t address);
 // An RDNA 2 buffer descriptor: base address, bytes, stride (0: raw).
 void encode_buffer_descriptor(uint32_t out[4], uint64_t base, uint64_t bytes, uint32_t stride);
+// A buffer view the title made (an SRV or UAV, `kind` its range type) of the buffer at `address`
+// of `width` bytes: its descriptor in `words` (the V#, then the native heaps' note). `flags` as
+// D3D12_BUFFER_SRV_FLAGS / _UAV_FLAGS, with the console's STRIDED_TYPED (2); `elements` 0: the
+// whole buffer.
+void write_buffer_view(uint32_t words[8], uint32_t kind, uint64_t address, uint64_t width, uint32_t format, uint64_t first,
+                       uint32_t elements, uint32_t stride, uint32_t flags);
 
 // views.cpp: the bytes and alignment a resource needs (GetResourceAllocationInfo's rules).
 D3D12_RESOURCE_ALLOCATION_INFO allocation_info(const D3D12_RESOURCE_DESC& d);
