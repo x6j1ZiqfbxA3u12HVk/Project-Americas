@@ -176,9 +176,8 @@ bool gpu_maps(uint64_t address, uint64_t size);
 // A texture upload on the GPU path over lazy-pool memory (memory-plan step 3): true when every
 // 64 KiB page of [address, address + size) is a lazy-pool page with a copy in video memory (or
 // the committed pool); its copies' stale pages are then queued, and record_lazy_for_uploads
-// copies them into the upkeep's list ahead of the upload; with `all_pages`, every page of it (a
-// change a checksum found: the CPU's bytes are the texture's). AMERICAS_LAZY_GPU_UPLOADS=0: off.
-bool lazy_copies_for_upload(uint64_t address, uint64_t size, bool all_pages);
+// copies them into the upkeep's list ahead of the upload. AMERICAS_LAZY_GPU_UPLOADS=0: off.
+bool lazy_copies_for_upload(uint64_t address, uint64_t size);
 void record_lazy_for_uploads(ID3D12GraphicsCommandList* list);
 
 }  // namespace am::rt::d3d12x

@@ -1,0 +1,41 @@
+#pragma once
+
+// AMERICAS_CPU_TIMING=1 (list.cpp): the runtime's CPU time by part, logged with the frame summary
+// beside the commands' own. The parts of the upkeep ahead of each submission and of a bind.
+
+#include <cstddef>
+#include <cstdint>
+
+namespace am::rt::d3d12x {
+
+enum CpuPart : size_t {
+  kCpuPageTable,   // the upkeep: the page table's changes
+  kCpuEndUpkeep,   // the upkeep: end_upkeep, whose phases follow in order
+  kCpuReclaim,
+  kCpuTitleWrites,
+  kCpuMisses,
+  kCpuCpuWrites,
+  kCpuUploads,
+  kCpuTable,
+  kCpuScans,       // the descriptor scans before a submission
+  kCpuShadows,     // the upkeep: the buffer views' aligned copies
+  kCpuUploadChoose,  // the uploads' phases
+  kCpuUploadReads,
+  kCpuUploadCommands,
+  kCpuLevelsGrown,
+  kCpuLazyCopies,
+  kCpuLookups,     // a dispatch's pipeline lookup
+  kCpuTables,      // a bind: the native tables
+  kCpuLockWait,    // the native tables' lock
+  kCpuBindRest,    // a bind: heaps and roots
+  kCpuIndirectSetup,
+  kCpuIndirectCopy,
+  kCpuParts
+};
+
+// 0 when the timing is off; else the tick to pass to cpu_timing_stop.
+uint64_t cpu_timing_start();
+void cpu_timing_stop(CpuPart part, uint64_t started);
+void cpu_timing_span(CpuPart part, uint64_t ticks);
+
+}  // namespace am::rt::d3d12x

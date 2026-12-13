@@ -18,11 +18,13 @@
 #include <cstring>
 
 #include "core/text.h"
+#include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/object.h"
 #include "runtime/hle/xmem.h"
 #include "runtime/log.h"
+#include "runtime/title_hooks.h"
 
 namespace am::rt::d3d12x {
 namespace {
@@ -94,8 +96,25 @@ HRESULT WINAPI map(Resource* self, UINT subresource, const D3D12_RANGE*, void** 
   return S_OK;
 }
 
-// Slot 9: Unmap(subresource, written range): nothing to do on unified memory.
-void WINAPI unmap(Resource* self, UINT subresource, const D3D12_RANGE*) { trace(self, 9, "Unmap", subresource, 0, 0); }
+// Slot 9: Unmap(subresource, written range). Memory is unified: nothing to copy. The end of the
+// CPU's write window on a texture: our copy of it is uploaded again (the title's texture events,
+// title_hooks.h). Inside tex_unlock, which makes most of the title's Unmaps, the lock says what
+// was written: nothing when it was taken to read, else its range; any other Unmap of a texture,
+// the whole texture. Buffers are not textures' memory: nothing.
+void WINAPI unmap(Resource* self, UINT subresource, const D3D12_RANGE*) {
+  trace(self, 9, "Unmap", subresource, 0, 0);
+  if (self->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !self->address) return;
+  const uint64_t first = self->address, end = self->size == UINT64_MAX ? first : first + self->size;
+  if (const TitleUnlock* lock = title_unlock_now()) {
+    if (lock->mode == kLockRead) return;
+    const uint64_t at = title_gpu_address(lock->pointer);
+    if (lock->size && at >= first && at < end) {
+      notify_title_write(at, std::min(lock->size, end - at));
+      return;
+    }
+  }
+  if (end > first) notify_title_write(first, end - first);
+}
 
 // Slot 10: GetDesc (struct return).
 D3D12_RESOURCE_DESC* WINAPI get_desc(uint64_t a0, uint64_t a1) {

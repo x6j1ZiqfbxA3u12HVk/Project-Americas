@@ -43,6 +43,7 @@
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/commands.h"
+#include "runtime/d3d12x/cpu_timing.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
@@ -970,11 +971,6 @@ std::string host_command_counts() {
          std::to_string(g_host_allocators_made.load(std::memory_order_relaxed));
 }
 
-// AMERICAS_CPU_TIMING's phases (defined below; parts as cpu_timing_report names them).
-uint64_t cpu_timing_start();
-void cpu_timing_stop(size_t part, uint64_t started);
-enum : size_t { kTimeLookups = 17, kTimeTables = 18, kTimeBindRest = 20, kTimeIndirectSetup = 21, kTimeIndirectCopy = 22 };
-
 // Work not done, by reason (note_skip): logged with each frame summary, so a run says what it
 // skipped and how often (what to fix next).
 std::mutex g_skips_lock;
@@ -1037,7 +1033,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
   const std::vector<uint32_t>* constants = compute ? h.compute_constants : h.constants;
   uint64_t timed = cpu_timing_start();
   native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), list, &h.allocators[h.current].keep);
-  cpu_timing_stop(kTimeTables, timed);
+  cpu_timing_stop(kCpuTables, timed);
   timed = cpu_timing_start();
   ID3D12DescriptorHeap* heaps[2] = {};
   const uint32_t count = native_heaps_for(h.heap_address, heaps);
@@ -1165,7 +1161,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
     else list->SetGraphicsRootShaderResourceView(static_cast<UINT>(k), va);
   }
   h.dred_roots = std::move(roots);
-  cpu_timing_stop(kTimeBindRest, timed);
+  cpu_timing_stop(kCpuBindRest, timed);
   return true;
 }
 
@@ -1805,7 +1801,7 @@ void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, co
   ID3D12PipelineState* pso = host_compute_pipeline_waiting(h.pipeline, &rs_object, wait_ms);
   const RootSignatureDesc* rs = root_signature_desc(h.compute_root_signature ? h.compute_root_signature : rs_object);
   const bool lifted = pso && rs && compute_pipeline_lifted(h.pipeline);
-  cpu_timing_stop(kTimeLookups, looked);
+  cpu_timing_stop(kCpuLookups, looked);
   if (!pso || !rs) {
     ++g_dispatches_skipped;
     note_skip(!pso ? "dispatch: no host pipeline (not made yet, or failed)" : "dispatch: no root signature");
@@ -4107,13 +4103,13 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? 2u
                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH      ? 3u
                                                                                   : 4u;
-  cpu_timing_stop(kTimeIndirectSetup, timed);
+  cpu_timing_stop(kCpuIndirectSetup, timed);
   timed = cpu_timing_start();
   if (!copy_indirect_arguments(list, table, a.indirect.Get(), at, source, static_cast<uint32_t>(records / 4), count_source, max, stride,
                                kind)) {
     return skip("no copy program");
   }
-  cpu_timing_stop(kTimeIndirectCopy, timed);
+  cpu_timing_stop(kCpuIndirectCopy, timed);
   const char* kind_tag = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH        ? "C "
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? "I "
@@ -4473,7 +4469,7 @@ struct CpuTiming {
   // After the commands' slots: host list closes, then (the lab's replays) list resets, list
   // closes as a whole, submissions; in each submission: the title's copies and value writes on
   // the host, the upkeep, the host queue's ExecuteCommandLists.
-  static constexpr size_t kExtra = 31;  // and the upkeep's page table, live hashes, end_upkeep (and its phases), the scans; draws' and dispatches' phases
+  static constexpr size_t kExtra = 7 + kCpuParts;  // the submissions' and the lab's, then the parts (cpu_timing.h)
   std::atomic<uint64_t> ticks[kMaxSlots + kExtra] = {}, calls[kMaxSlots + kExtra] = {};
   std::atomic<uint64_t> since{0};
 };
@@ -5827,7 +5823,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
   const uint64_t u1 = c0 ? cpu_ticks() : 0;
-  if (c0) cpu_timing_add(kMaxSlots + 16, scanned - u0);  // (until 2026-12-09 counted in the upkeep's)
+  if (c0) cpu_timing_add(kMaxSlots + 7 + kCpuScans, scanned - u0);  // (until 2026-12-09 counted in the upkeep's)
   if (c0) cpu_timing_add(kMaxSlots + 5, u1 - scanned);
   if (traced) QueryPerformanceCounter(&t2);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
@@ -6953,14 +6949,15 @@ void cpu_timing_report(bool now) {
     const size_t slot = top[k].second;
     static const char* const extra[CpuTiming::kExtra] = {"(host list closes)", "(lab: list resets)", "(lab: list closes)", "(lab: submissions)",
                                                             "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)",
-                                                            "(upkeep: page table)", "(upkeep: live hashes)", "(upkeep: end_upkeep)",
-                                                            "(end_upkeep: reclaim)", "(end_upkeep: title writes)", "(end_upkeep: misses)",
-                                                            "(end_upkeep: live check)", "(end_upkeep: uploads)", "(end_upkeep: table)",
-                                                            "(submit: scans)", "(upkeep: shadows)", "(uploads: choose)", "(uploads: CPU reads)",
-                                                            "(uploads: GPU commands)", "(uploads: levels grown)", "(uploads: write watches)",
-                                                            "(uploads: lazy-pool copies)", "(dispatch: pipeline lookups)", "(bind: native tables)",
-                                                            "(native tables: lock wait)", "(bind: heaps, roots)", "(indirect: setup)",
-                                                            "(indirect: argument copy)", "(live hashes: the walk)"};
+                                                            // the CpuPart order (cpu_timing.h)
+                                                            "(upkeep: page table)", "(upkeep: end_upkeep)", "(end_upkeep: reclaim)",
+                                                            "(end_upkeep: title writes)", "(end_upkeep: misses)", "(end_upkeep: CPU writes)",
+                                                            "(end_upkeep: uploads)", "(end_upkeep: table)", "(submit: scans)", "(upkeep: shadows)",
+                                                            "(uploads: choose)", "(uploads: CPU reads)", "(uploads: GPU commands)",
+                                                            "(uploads: levels grown)", "(uploads: lazy-pool copies)", "(dispatch: pipeline lookups)",
+                                                            "(bind: native tables)", "(native tables: lock wait)", "(bind: heaps, roots)",
+                                                            "(indirect: setup)", "(indirect: argument copy)"};
+    static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];
     std::snprintf(part, sizeof part, "%s%s %.1f ms / %llu (%.1f us)", line.empty() ? "" : "; ", name ? name : "?", top[k].first,
@@ -6971,10 +6968,10 @@ void cpu_timing_report(bool now) {
 }
 }  // namespace
 uint64_t cpu_timing_start() { return cpu_timing_on() ? cpu_ticks() : 0; }
-void cpu_timing_stop(size_t part, uint64_t started) {
+void cpu_timing_stop(CpuPart part, uint64_t started) {
   if (started) cpu_timing_add(kMaxSlots + 7 + part, cpu_ticks() - started);
 }
-void cpu_timing_span(size_t part, uint64_t ticks) { cpu_timing_add(kMaxSlots + 7 + part, ticks); }
+void cpu_timing_span(CpuPart part, uint64_t ticks) { cpu_timing_add(kMaxSlots + 7 + part, ticks); }
 void lab_timing_report() {
   timing_frame(true);
   if (cpu_timing_on()) cpu_timing_report(true);

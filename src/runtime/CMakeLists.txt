@@ -11,6 +11,7 @@ add_library(am_runtime STATIC
   process.cpp
   stubs.cpp
   title_config.cpp
+  title_hooks.cpp
   title_settings.cpp
   tls.cpp
   files/console_paths.cpp

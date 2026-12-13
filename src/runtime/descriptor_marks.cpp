@@ -12,6 +12,7 @@
 
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/log.h"
+#include "runtime/title_hooks.h"
 
 namespace am::rt {
 namespace {
@@ -154,32 +155,6 @@ bool decode_store(const uint8_t* at, uint32_t* length, uint32_t* base, uint32_t*
   *base = (sib & 7) | (b << 3);
   *index = ((sib >> 3) & 7) | (x << 3);
   return *index != 4;  // (no index)
-}
-
-// Memory for the stubs within a rel32 of every store.
-uint8_t* alloc_near(uint64_t lowest_store, uint64_t highest_store, size_t bytes) {
-  using Alloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
-  static const auto alloc2 = reinterpret_cast<Alloc2>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2"));
-  if (!alloc2) return nullptr;
-  SYSTEM_INFO si{};
-  GetSystemInfo(&si);
-  const uint64_t granularity = si.dwAllocationGranularity;
-  constexpr uint64_t kReach = 0x7F000000;  // under 2 GiB, less room for the stubs themselves
-  const uint64_t minimum = reinterpret_cast<uint64_t>(si.lpMinimumApplicationAddress);
-  const uint64_t maximum = reinterpret_cast<uint64_t>(si.lpMaximumApplicationAddress);
-  uint64_t low = highest_store > kReach ? highest_store - kReach : 0;
-  low = std::max(low, minimum);
-  low = (low + granularity - 1) / granularity * granularity;
-  uint64_t high = std::min(lowest_store + kReach, maximum);
-  high = high / granularity * granularity - 1;
-  if (high <= low) return nullptr;
-  MEM_ADDRESS_REQUIREMENTS req{};
-  req.LowestStartingAddress = reinterpret_cast<PVOID>(low);
-  req.HighestEndingAddress = reinterpret_cast<PVOID>(high);
-  MEM_EXTENDED_PARAMETER p{};
-  p.Type = MemExtendedParameterAddressRequirements;
-  p.Pointer = &req;
-  return static_cast<uint8_t*>(alloc2(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &p, 1));
 }
 
 struct Emit {

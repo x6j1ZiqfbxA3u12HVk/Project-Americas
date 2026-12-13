@@ -2,14 +2,14 @@
 
 // Writes to title memory, seen as they happen. A watched range is read-only until the title's
 // first write to it: the fault handler makes it writable again, lets the write through and
-// reports the range as written (once; it is then no longer watched). The GPU's copies of the
-// title's textures use it: a texture is uploaded again before the next submission that
-// follows a write, with nothing hashed.
+// reports the range as written (once; it is then no longer watched). The lazy pool's copies in
+// video memory use it (gpu_memory.cpp record_lazy_copies): a page the title's CPU wrote after its
+// copy is copied again, and the texture copies over it are uploaded again (take_cpu_writes).
 //
-// Only whole 4 KiB pages of committed private read-write memory are watched: a view of
-// physical pages is not, since the title may write those pages through another view. Writes by the kernel (ReadFile into a watched buffer) do not fault but fail:
-// code that has the kernel write title memory releases the range first
-// (release_for_host_write).
+// Whole 4 KiB pages of committed read-write memory are watched. The title may write physical
+// pages through any of their views: the caller watches every view (TitleMemory::views_of_pages).
+// Writes by the kernel (ReadFile into a watched buffer) do not fault but fail: code that has the
+// kernel write title memory releases the range first (release_for_host_write).
 
 #include <cstdint>
 #include <utility>
@@ -17,12 +17,9 @@
 
 namespace am::rt::mem {
 
-// Watches [address, address + size) (rounded out to whole pages); false when it cannot, and
-// then nothing is watched. Overlapping watches merge.
-bool watch_writes(uint64_t address, uint64_t size);
-// The same for a view of physical pages, where the caller watches every view of the pages
-// (TitleMemory::views_of_pages): a write through any of them is then seen. The lazy pool's
-// copies in video memory use it (gpu_memory.cpp record_lazy_copies).
+// Watches [address, address + size) (rounded out to whole pages), a view of physical pages whose
+// every view the caller watches; false when it cannot, and then nothing is watched. Overlapping
+// watches merge.
 bool watch_view_writes(uint64_t address, uint64_t size);
 // Writes that faulted on a watched page another thread's write had just let go, tried again
 // (so far): they used to crash the title.

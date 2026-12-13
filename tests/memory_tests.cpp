@@ -374,7 +374,7 @@ TEST_CASE(write_watch_lets_simultaneous_writers_through) {
   std::vector<std::pair<uint64_t, uint64_t>> written;
   int rounds_reported = 0;
   for (int round = 0; round < kRounds; ++round) {
-    CHECK(watch_writes(reinterpret_cast<uint64_t>(page), 4096));
+    CHECK(watch_view_writes(reinterpret_cast<uint64_t>(page), 4096));
     std::atomic<int> ready{0};
     std::vector<std::thread> threads;
     for (int t = 0; t < kThreads; ++t) {

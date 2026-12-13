@@ -27,12 +27,12 @@
 #include "shader/feedback.h"
 #include "shader/translate.h"
 #include "runtime/memory/title_memory.h"
+#include "runtime/d3d12x/cpu_timing.h"
 #include "runtime/memory/write_watch.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/present/removal_watch.h"
 
 namespace am::rt::d3d12x {
-uint64_t cpu_timing_start();  // list.cpp: AMERICAS_CPU_TIMING (0: off)
 namespace {
 
 std::atomic<uint64_t> g_storage_pages_reported{0};  // pages storage_pages_written reported to the textures
@@ -877,9 +877,9 @@ struct GpuMemory {
   // The page-table entries of a texture's pages (GPU addresses: the GPU's own mapping may place
   // pages where no view of the title's is): whether the GPU sees all of them as the CPU does once
   // the planned copies are made (pages of other windows are title memory itself); if so, the
-  // stale lazy-pool pages among them are planned (with `all`, every one: a change only a checksum
-  // found was not seen by the pages' watches). Under lock.
-  bool take_lazy_for_upload(const uint32_t* entries, uint64_t count, bool all) {
+  // stale lazy-pool pages among them are planned (the pages' watches, storage writes and our own
+  // copies mark them: every write to them is seen). Under lock.
+  bool take_lazy_for_upload(const uint32_t* entries, uint64_t count) {
     for (uint64_t k = 0; k < count; ++k) {
       if (!entries[k]) return false;
       const auto it = lazy_by_window.find(entries[k] >> 16);
@@ -893,11 +893,9 @@ struct GpuMemory {
       if (it == lazy_by_window.end()) continue;
       const uint64_t chunk = it->second, page = entries[k] & 0xFFFF;
       LazyChunk& c = lazy_chunks[chunk];
-      if (c.home[page] || (!c.dirty[page] && !all)) continue;  // a card page is the page itself
-      if (c.dirty[page]) {
-        c.dirty[page] = 0;
-        if (--c.dirty_count == 0) std::erase(dirty_chunks, chunk);
-      }
+      if (c.home[page] || !c.dirty[page]) continue;  // a card page is the page itself
+      c.dirty[page] = 0;
+      if (--c.dirty_count == 0) std::erase(dirty_chunks, chunk);
       upload_plan.push_back({c.vram, c.mirror + page * kPage, page * kPage, chunk * kLazyChunkPages + page});
       ++upload_plan_pages;
     }
@@ -1437,8 +1435,8 @@ struct GpuMemory {
     w.size = size;
     w.part = !whole;
     w.allocation_end = allocation_end;
-    // D3D12 opens only an allocation whose pages are all read-write: one read-only page (the
-    // texture write watch leaves watched pages so) and it refuses the whole allocation (the
+    // D3D12 opens only an allocation whose pages are all read-write: one read-only page (a write
+    // watch leaves watched pages so) and it refuses the whole allocation (the
     // title's 2.1 GiB allocation, full of textures, was refused so). Watched ranges in it are
     // released first: reported written, their textures are uploaded again.
     mem::release_for_host_write(reinterpret_cast<const void*>(base), size);
@@ -2531,8 +2529,8 @@ void storage_pages_written(const int64_t* codes, uint64_t count) {
   // The GPU addresses that show these pages: textures there are uploaded again. Before, only
   // requests into addresses were reported: a texture over pages a page destination filled after
   // it was made (the title streams most textures so) kept what was there when it was made,
-  // unless a checksum noticed (watched textures are not checksummed: the write watch sees only
-  // writes through the title's views, not ours into the pages).
+  // and nothing else said so (the write watches see only writes through the title's views, not
+  // ours into the pages).
   // AMERICAS_STORAGE_PAGE_TEXTURES=0: not reported (as before 2026-12-03).
   static const bool report = [] {
     char text[8] = {};
@@ -2800,7 +2798,7 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   // here on one thread: 500 ms, run 1202-0315); pages the title has not touched are not committed
   // in the section and read as zeros.
   // Before the bytes are read: every view of these pages is watched (read-only until written), so
-  // a write of the title's after this copy marks the page to be copied again (check_live hands
+  // a write of the title's after this copy marks the page to be copied again (take_cpu_writes hands
   // the written ranges to lazy_pool_range_written). Without it only storage writes and our own
   // copies reached the copy: what the title's CPU wrote into the lazy pool itself (characters'
   // hair and clothes, rewritten each frame) stayed as first copied, and those meshes stretched
@@ -2888,7 +2886,7 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   record_lazy_copies(list, plan);
 }
 
-bool lazy_copies_for_upload(uint64_t address, uint64_t size, bool all_pages) {
+bool lazy_copies_for_upload(uint64_t address, uint64_t size) {
   static const bool on = [] {
     char text[8] = {};
     return !(GetEnvironmentVariableA("AMERICAS_LAZY_GPU_UPLOADS", text, sizeof text) && text[0] == '0');
@@ -2906,7 +2904,7 @@ bool lazy_copies_for_upload(uint64_t address, uint64_t size, bool all_pages) {
     }
   }
   std::lock_guard g(m.lock);
-  return ready() && !m.lazy_chunks.empty() && m.take_lazy_for_upload(entries.data(), entries.size(), all_pages);
+  return ready() && !m.lazy_chunks.empty() && m.take_lazy_for_upload(entries.data(), entries.size());
 }
 
 void record_lazy_for_uploads(ID3D12GraphicsCommandList* list) {

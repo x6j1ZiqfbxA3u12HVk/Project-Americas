@@ -3,8 +3,6 @@
 
 namespace am::rt::d3d12x {
 
-uint64_t cpu_timing_start();  // list.cpp: AMERICAS_CPU_TIMING (0: off)
-
 namespace binding {
 
 // The title's memory may be bad: a fault leaves zeros.
@@ -496,25 +494,6 @@ void Bindings::trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& de
 
 bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_end, uint64_t* cpu_end, bool staged) {
   t.dirty = false;
-  // Watched before it is read: a write from here on is seen.
-  static const bool watch = GetEnvironmentVariableA("AMERICAS_NO_WRITE_WATCH", nullptr, 0) == 0;
-  LARGE_INTEGER w0{}, w1{};
-  const bool traced = frame_traced();
-  const bool timed = cpu_timing_start() != 0;  // AMERICAS_CPU_TIMING: the watches' share of the choice
-  if (traced || timed) QueryPerformanceCounter(&w0);
-  t.watch_ranges.clear();
-  t.watched = watch && gpu_write_ranges(t.address, t.size, t.watch_ranges) &&
-              std::all_of(t.watch_ranges.begin(), t.watch_ranges.end(),
-                          [](const auto& r) { return mem::watch_writes(r.first, r.second - r.first); });
-  if (traced || timed) QueryPerformanceCounter(&w1);
-  if (timed) watch_ticks += static_cast<uint64_t>(w1.QuadPart - w0.QuadPart);
-  if (traced) {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    begin_watch_ms += 1000.0 * static_cast<double>(w1.QuadPart - w0.QuadPart) / static_cast<double>(f.QuadPart);
-  }
-  t.checksum = 0;
-  u.hash = !t.watched;
   u.t = &t;
   u.subs = static_cast<UINT>(t.layout.subresources.size());
   u.fp.resize(u.subs);
@@ -579,7 +558,6 @@ bool Bindings::begin_upload(Texture& t, Upload& u, bool gpu, uint64_t* staging_e
 
 void Bindings::fill_upload(Upload& u) {
   const Texture& t = *u.t;
-  if (u.hash) u.t->checksum = checksum_of(t.address, t.size);
   if (u.staged) {
     for (const Upload::RawSpan& r : u.raw) read_gpu(t.address + r.from, u.p + r.to, r.size);
     return;

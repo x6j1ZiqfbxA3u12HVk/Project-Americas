@@ -3,7 +3,8 @@
 //   bindings.cpp         the table, the samplers, the misses' readback, the upkeep, releases
 //   texture_make.cpp     host textures from T#s and views, the video memory budget, target copies
 //   texture_uploads.cpp  title memory to host textures: detiling, upload buffers, the GPU path
-//   texture_watch.cpp    noticing that a texture's memory changed (title writes, watches, checksums)
+//   texture_watch.cpp    the title's events that change a texture's memory (writes, CPU write windows,
+//                        video frames, releases); the checksum the buffer views' shadows use
 //   view_formats.cpp     which host format a view reads
 
 #include "runtime/d3d12x/bindings.h"
@@ -51,7 +52,8 @@ namespace am::rt::d3d12x {
 extern std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> g_table_address;
 struct TitleWrite {
   uint64_t address, end;
-  bool live;
+  bool live;   // the GPU's (applied once it has run)
+  bool whole;  // the textures over it uploaded whole (notify_texture_rewritten)
 };
 extern std::mutex g_title_writes_lock;
 extern std::vector<TitleWrite> g_title_writes;
@@ -83,35 +85,38 @@ ID3D12PipelineState* upload_texels_pipeline();
 ID3D12RootSignature* upload_staged_root();
 ID3D12PipelineState* upload_staged_pipeline();
 bool gpu_uploads_on();
-// texture_watch.cpp
-uint64_t checksum_span(uint64_t h, const uint64_t* p, uint64_t words);
+// texture_watch.cpp: a quick checksum of title memory as the GPU sees it (native_views.cpp's shadows).
 uint64_t checksum_of(uint64_t address, uint64_t size);
 // bindings.cpp
 D3D12_SAMPLER_DESC sampler_from(const uint32_t w[4], bool& compare);
 
-// The texture watcher's rounds (see Bindings::watch): a texture that changed is checked every
-// round for kLiveRounds rounds after; a new one for kNewRounds (the title often fills it after
-// making its view, which is when it was first uploaded).
-constexpr uint32_t kLiveRounds = 600, kNewRounds = 200;
+// The title's events, numbered in the order they happen: a texture made or named by a view, and a
+// release of memory (bindings_title_memory_released). A release drops only the copies made or named
+// before it (Texture::named_event).
+inline std::atomic<uint64_t> g_texture_events{0};
+// Memory the title released since the last frame's end, each with the event that released it: a
+// lock of its own (the title's streaming threads release).
+struct ReleasedRange {
+  uint64_t address, end, event;
+};
+inline std::mutex g_released_lock;
+inline std::vector<ReleasedRange> g_released;
 
-// What marked a texture for upload: made, a copy or load into its memory on the CPU (title writes
-// we see), a GPU write or page mapping there, a CPU write to its watched memory, a changed checksum
-// at a submission (live), the watcher's changed checksum.
-enum : uint8_t { kWhyMade, kWhyCopy, kWhyGpuWrite, kWhyWatched, kWhyLive, kWhyWatcher, kWhyCount };
-constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load", "GPU write/map", "watched write", "live check", "watcher"};
+// What marked a texture for upload (docs/notes/larp-comparison.md, "Design: textures by the
+// title's events"): made; a copy, load or CPU write window into its memory (title writes we see);
+// a GPU write or page mapping there; a view of it made again by the title; a video frame decoded
+// into it.
+enum : uint8_t { kWhyMade, kWhyCopy, kWhyGpuWrite, kWhyView, kWhyVideo, kWhyCount };
+constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load/CPU write", "GPU write/map", "view made again", "video frame"};
 
-// The fields the upkeep's walks over every texture test (pick_live, the levels and uploads walks
-// of end_upkeep; ~64,000 textures in the world, walked 3-4 times a submission) come first, in the
-// first cache line of each, which they start (alignas): the rest after them.
+// The fields the upkeep's walk over every texture tests (the dirty ones, end_upkeep; ~64,000
+// textures in the world) come first, in the first cache line of each, which they start (alignas):
+// the rest after them.
 #pragma warning(push)
 #pragma warning(disable : 4324)  // padded to the cache line: what the alignas asks
 struct alignas(64) Texture {
   uint64_t address = 0, size = 0;
-  uint64_t checksum = 0;  // of its bytes in title memory when last uploaded
   ComPtr<ID3D12Resource> resource;
-  // Rounds in a row that found it unchanged since it last changed; kLiveRounds and under: live,
-  // checked every round.
-  uint32_t quiet = kLiveRounds - kNewRounds;
   // Levels on demand (AMERICAS_LEVELS_ON_DEMAND=1): the first level our copy has memory for (a
   // reserved texture with tiles from that level on), 0 for a whole copy.
   uint32_t first_level = 0;
@@ -120,17 +125,7 @@ struct alignas(64) Texture {
   // what the pool's last texture there left (texture_pool.cpp), which the draws would read: its
   // first upload is never left for a later upkeep (end_upkeep). False again when it grows levels.
   bool uploaded = false;
-  // Its memory is watched for writes (mem::watch_writes) since its last upload: neither hashed
-  // nor checked; a write marks it at the next submission. Watched where the title's CPU writes
-  // its bytes (gpu_write_ranges), when all of that is private read-write memory; textures in
-  // physical pages (the GPU's own mappings place those) are hashed instead.
-  bool watched = false;
   uint8_t why = 0;  // what last marked it dirty (kWhy*): the upload statistics
-  // Its title memory changed (a storage, CPU or GPU write, a page mapping, a changed checksum)
-  // since a T# last made or named it, or a program last looked it up: the bytes may be another
-  // resource's now. drop_stale drops such a copy when idle and named by no slot of the game's
-  // heaps (docs/notes/memory-plan.md, "Stale copies").
-  bool written_since_named = false;
   // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
   // writes mark their range; everything else marks the whole. Only the subresources there are
   // uploaded again (on the GPU path).
@@ -151,6 +146,7 @@ struct alignas(64) Texture {
     }
     dirty = true;
   }
+  uint64_t named_event = 0;  // the title's event (g_texture_events) that made it or last named it by a view
   uint64_t host_bytes = 0;  // our copy's video memory
   // The pool's chunks (their heaps) its tiles lie in: the safety net gives chunks back whole
   // (look_at_room). Empty for a committed copy.
@@ -162,7 +158,6 @@ struct alignas(64) Texture {
   D3D12_RESOURCE_DESC desc{};
   TextureLayout layout;
   uint32_t uploads_lately = 0;  // uploads since the last statistics line
-  std::vector<std::pair<uint64_t, uint64_t>> watch_ranges;
   uint32_t view = 0;  // its view slot (the table's srv index)
   uint32_t words[8] = {};  // the T# it was made for (its entry in `images`)
   // The frame (Bindings::frames) it was last made, named again by a T# (a view of it, a miss) or
@@ -175,7 +170,7 @@ struct alignas(64) Texture {
   uint64_t protect_until = 0;
 };
 #pragma warning(pop)
-static_assert(offsetof(Texture, dirty_hi) + sizeof(uint64_t) <= 64, "the walked fields in one cache line");
+static_assert(offsetof(Texture, named_event) + sizeof(uint64_t) <= 64, "the walked fields in one cache line");
 constexpr uint64_t kProtectMs = 60000;
 // A texture made, named or written this recently is taken to be in use (the frames a miss takes to
 // come back as a texture and be read; #1 keeps its hosted textures idle 4 frames before they go).
@@ -203,9 +198,9 @@ size_t drop_least_used(Bindings* b, uint64_t bytes);
 // Under the bindings' lock, at each frame's end (texture_make.cpp): the copies of textures the game
 // let go, and the safety net (drops while over the limit).
 void drop_given_away(Bindings* b);
-// Under the bindings' lock, at each frame's end (texture_make.cpp): the copies whose bytes were
-// written over since a T# named them, idle and named by no slot of the game's heaps.
-void drop_stale(Bindings* b);
+// Under the bindings' lock, at each frame's end (texture_make.cpp): the copies over memory the
+// title released (bindings_title_memory_released) that no view named since.
+void drop_released(Bindings* b);
 void look_at_room(Bindings* b);
 // Under the bindings' lock: moves the textures `ks` (reserved ones: is_movable) out of the pool
 // chunks they lie in into tiles of the chunks that do not drain, on the GPU: a copy of each into a
@@ -400,8 +395,8 @@ struct Bindings {
   // title memory (each block's textures: those with a byte in it, with their range, so a lookup
   // reads no Texture), as indices. Kept by push_texture and erase_texture: an erase moves the last
   // texture into the gap, so no erase shifts the rest and each index mends one texture's entries.
-  // add_texture's checks (the textures a new one overlaps, the next one's start, a T# named again),
-  // check_live and apply_title_writes walked every texture for each texture made or range written:
+  // add_texture's checks (the next one's start, a T# named again), the releases and
+  // apply_title_writes walked every texture for each texture made or range written:
   // run 53, 0.83 ms a texture made among 50,000, under this lock, which the title's threads making
   // views wait for. Then a walk by address from the largest texture's size before the range (a
   // size that only grew): run 82, 20-42 ms a submission applying the title's writes.
@@ -595,7 +590,7 @@ struct Bindings {
     uint32_t view = 0;
     uint64_t version = 0;  // the first table version without it (0: it was in none)
     uint64_t address = 0;  // what it was (for a slot check's report): its title address
-    uint32_t why = 0;      // 1 overlapped by a new texture, 2 the budget, 3 its console resource gone, 4 a target's copy
+    uint32_t why = 0;      // 1 its view made again (larger levels), 2 dropped (drop_picked), 3 its console resource gone, 4 a target's copy
     uint64_t bytes = 0;    // its memory (the budget check counts what is on its way out)
     // Native heaps (lifted mode): the pass number its view's host copies are made null after
     // (native_view_slot_released, native_release_epoch); UINT64_MAX: not asked yet.
@@ -617,12 +612,13 @@ struct Bindings {
   // Textures dropped, by cause (kDrop*), and of those how many were made again at the same
   // address within kProtectMs (a shader asked for it again: the drop cost a remake and an upload).
   // The cause by address of the textures dropped lately (counted when made again, then forgotten).
+  // Those up to kDropReleased are counted as made again too (drop_line).
   enum DropCause : uint8_t {
-    kDropOverlap, kDropLevels, kDropBudget, kDropUnmapped, kDropGivenAway, kDropStale, kDropConsole, kDropTargetCopy, kDropCauses
+    kDropLevels, kDropBudget, kDropUnmapped, kDropGivenAway, kDropReleased, kDropConsole, kDropTargetCopy, kDropCauses
   };
-  static constexpr const char* kDropNames[kDropCauses] = {"memory reused", "a larger level held", "the budget",
-                                                         "the budget, copy no longer held", "the game unmapped its memory",
-                                                         "its bytes written over, named nowhere", "console resource gone", "target copies"};
+  static constexpr const char* kDropNames[kDropCauses] = {"a larger level held", "the budget", "the budget, copy no longer held",
+                                                         "the game unmapped its memory", "the game released its memory",
+                                                         "console resource gone", "target copies"};
   uint64_t drops_by[kDropCauses] = {}, refaults_by[kDropCauses] = {};
   struct Gone {
     uint64_t tick = 0;
@@ -659,6 +655,7 @@ struct Bindings {
   // by view, judged at each frame's end until they go or are found still held; how many went.
   std::unordered_set<uint32_t> gone_views;
   uint64_t gone_drops = 0, gone_bytes = 0;
+  uint64_t released_bytes = 0;  // of the copies over memory the title released (drop_released)
   uint64_t chunks_drained = 0;  // pool chunks the safety net set draining (look_at_room)
   uint64_t moved_textures = 0, moved_bytes = 0;  // textures in use moved out of them (move_textures)
   // Lists of those moves' copies, each with the fence after it (reused once the GPU is past it).
@@ -707,8 +704,8 @@ struct Bindings {
   // made from the descriptor's own fields.
   bool add_from_descriptor(const uint32_t words[8], std::unique_lock<std::mutex>* held = nullptr);
 
-  // A texture's upload in three steps: begin_upload (under the lock: watched, its upload buffer
-  // mapped), fill_upload (its bytes read and detiled into that buffer: no shared state, so the
+  // A texture's upload in three steps: begin_upload (under the lock: its upload buffer mapped),
+  // fill_upload (its bytes read and detiled into that buffer: no shared state, so the
   // textures of an upkeep are filled in parallel), end_upload (under the lock: the copies recorded).
   struct Upload {
     Texture* t = nullptr;
@@ -719,7 +716,6 @@ struct Bindings {
     std::vector<UINT> rows;
     std::vector<UINT64> row_bytes;
     bool first = false;  // its texture's first upload (Texture::uploaded was false)
-    bool hash = false;  // not watched: its checksum is taken while it is read
     bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
     bool shared = false;  // in the upkeep's one upload buffer (fp's offsets): mapped and retired once, not by this upload
     std::vector<UINT> which;  // gpu: the subresources uploaded (those over the dirty range)
@@ -740,9 +736,7 @@ struct Bindings {
   // cpu_end: its footprints placed in the upkeep's one upload buffer from *cpu_end on (moved past
   // them), made and mapped once for all (a committed buffer an upload cost ~0.9 ms each: 559 ms of
   // one world upkeep for 647 textures, run 1202-0315).
-  // The upkeep's time in begin_upload arming write watches (traced frames: the "begin" split).
-  double begin_watch_ms = 0.0;
-  uint64_t watch_ticks = 0, lazy_ticks = 0;  // an upkeep's write watches and lazy-pool copies (CPU timing)
+  uint64_t lazy_ticks = 0;  // an upkeep's lazy-pool copies (CPU timing)
   // staged (with gpu): the raw bytes placed in the upkeep's upload buffer from *cpu_end on.
   bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr, bool staged = false);
 
@@ -765,44 +759,19 @@ struct Bindings {
   // detiled up to 64 MiB a submission, 100-230 ms in the world).
   static void fill_uploads(std::vector<Upload>& uploads);
 
-  // Textures whose memory changed since their upload are uploaded again. Live ones (new, or
-  // changed lately: video frames, glyph atlases) are checked at every submission, right before
-  // the title's lists run (check_live), so what the title wrote before submitting is what they
-  // read. The others are checked by the watcher, a thread of its own: each round hashes up to
-  // kRoundBytes of them in turn with the lock released, then sleeps a little; the whole set
-  // (420 MiB in the menus) goes by in about 200 ms. A texture it finds changed turns live.
-  static constexpr uint64_t kRoundBytes = 48ull << 20;
-  size_t next_check = 0;
-  struct Watched {
-    size_t index;
-    uint64_t address, size, checksum, now;
-  };
-
-  void watch();
-
-  // At a submission, under the lock: watched textures the title wrote, and live ones whose
-  // memory changed, are marked.
+  // A texture's memory changes only at an event of the title's (docs/notes/larp-comparison.md,
+  // "Design: textures by the title's events"): what marks it is told as it happens
+  // (notify_title_write, notify_storage_write, notify_texture_rewritten, a view made again in
+  // add_texture), and its copy goes when the title releases or unmaps the memory. Nothing hashes or
+  // watches a texture's memory.
+  //
+  // At a submission, under the lock: the CPU's writes into the lazy pool's views (their own write
+  // watches, which keep the pool's card copies current) mark the textures over them too.
   std::vector<std::pair<uint64_t, uint64_t>> written_ranges;
-  uint64_t hashed_writes = 0;  // written ranges that marked a hashed texture (check_live)
   uint64_t levels_remade = 0;  // levels on demand: textures made again from a larger held level (grow_levels refused)
   uint64_t levels_grown = 0;   // and those given the larger levels in place (grow_levels)
-  int hashed_writes_told = 0;
-  void check_live();
-
-  // Under the lock, before the upkeep: the live textures to hash at this submission (hashed
-  // without the lock, then applied by check_live). Hashed under it, up to 160 MiB a submission
-  // held the lock ~4 ms each time, and the title's threads making views waited for it (a game
-  // render thread 28 % in bind_texture_view's lock, run 1202-0416).
-  //
-  // First the hot ones: changed at one of their last kHotChecks checks (a video's planes, a
-  // glyph atlas being filled), every one of them at every submission, up to kHotBytes. Taken
-  // in turn with the rest, a video's frame buffers (9 planes, 36 MiB, in turn with hundreds of
-  // new textures while the world loads) were often seen changed only after the frame drew
-  // them: a buffer showed the frame it held three frames before, the picture stepping back and
-  // forth.
-  std::vector<Watched> live_picks;
-  void pick_live(std::vector<Watched>& picks);
-  void set_live_picks(std::vector<Watched>&& picks) { live_picks = std::move(picks); }
+  int cpu_writes_told = 0;
+  void take_cpu_writes();
   // Uploads by what marked them (kWhy*), logged every 5 s with the textures uploaded most.
   uint64_t why_uploads[kWhyCount] = {}, why_bytes[kWhyCount] = {};
   // And by the path they took: read on the GPU; copied as they lie by the CPU and detiled on the
@@ -816,12 +785,8 @@ struct Bindings {
   uint64_t why_logged_at = 0;
   int why_lines = 0;
   void log_upload_reasons();
-  static constexpr uint64_t kLiveBytes = uint64_t{32} << 20;
-  static constexpr uint32_t kHotChecks = 8;
-  static constexpr uint64_t kHotBytes = uint64_t{128} << 20;
   static constexpr uint64_t kUploadPerSubmission = uint64_t{64} << 20;
   static constexpr uint64_t kGpuUploadPerSubmission = uint64_t{256} << 20;
-  size_t live_next = 0;
 
   // The uploads' own lists, run ahead of the title's in the same submission; each reused once
   // the GPU is past it.

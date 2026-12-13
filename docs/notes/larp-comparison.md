@@ -102,39 +102,102 @@ What was checked, over `src` and `tests` (about 100,000 lines) and `scripts`:
 - **Comments carry run logs.** Many explain a rule by the runs that taught it ("run 55: 21,154
   of 30,660 ..."). The reasoning is worth keeping; the run history belongs in the notes.
 
-## The plan, by impact
+## The plan, by impact, and what was decided (2026-12-13)
 
-Each step is one batch with its own run(s). None can be proved without runs.
+The user asked for all of it in one batch, then runs. Each step was weighed against the
+measurements first (principle 3):
+1. **Title hooks, the mechanism.** Built (design below).
+2. **Textures by the title's events.** Built (design below).
+3. **Two host queues: not built.** The measurements say no:
+   - the GPU was busy 38% of the world's frame (run 162);
+   - the frame was bound by the CPU's upkeep, paid once per submission (runs 163-164);
+   - batching the held queues brought ~22 submissions a frame down to ~6 (runs 168-169).
 
-1. **Title hooks, the mechanism.** We load the title's image ourselves, so hooks are placed at
-   load:
-   - a table of the title's functions for build 1.0.2.1, each found and checked by its bytes in
-     our image;
-   - our own trampolines.
+   A second queue overlaps GPU work, but the GPU is not what bounds the frame. It would add
+   cross-queue ordering for the uploads, the page table, the shadows and the lazy pool, with
+   hangs and corruption as the failure mode, and no measured gain. Step 2 removes the upkeep's
+   checks instead. Measure again after step 2.
+4. **Descriptor tables by the title's fills: mostly in place already.** The descriptor marks
+   (descriptor_marks.h, 2026-12-09) patch the title's six table stores, its 128-byte table copy
+   and its memcpy: the scan before each submission takes marks, not compares. larp detours the
+   two fill functions instead (`tablefill.rs`). What is left is the per-bind walk of each table's
+   slot types (native_views.cpp `tables_made`); measure it before changing it.
+5. **The translated mode out of the runtime.** Built.
+6. **One video memory budget: in place.** The safety net (texture_make.cpp `look_at_room`)
+   judges DXGI's whole usage of the card, every kind of our memory included, against the least
+   of DXGI's budget, the commit room and the card's room. larp's classes become: copies the
+   title released go at the release (step 2), then idle copies no slot names, then the least
+   recently used.
 
-   `larp-game\src\hooks.rs` names the functions and their offsets. We use that only as a
-   pointer: each function is read in our own disassembly before it is hooked. Never copied.
-2. **Textures by the title's events.**
-   - Creation is the view (views.cpp already sees `CreateShaderResourceView`) and
-     `tex_init_loaded_q`.
-   - CPU writes are `tex_lock` .. `tex_unlock`.
-   - Releases are `tex_release`, `xmem_free_gpu_memory`, `xmem_stream_free_single_chunk_q` and
-     `xmem_resource_map_release_q`.
+## Design: title hooks (step 1)
 
-   Then these go:
-   - the live checks, the watcher thread, the per-texture write watches and checksums;
-   - the overlap rule, the stale rule and the given-away rule.
+Source: the GDK has no page on this (it is the title's code, not the API).
+`larp-loader\src\detour.rs` and `larp-game\src\hooks.rs` were read for the method and the
+function list. Every function below was read again in our own disassembly of the 1.0.2.1
+executable (llvm-objdump) before its hook was written.
 
-   Expected: the upkeep's hash, watch and walk work (frame-time.md: 6.6 ms live hashes and
-   8.8 ms watches a submission at the steady state, most of the 40-260 ms while streaming), and
-   the stale and overlapping copies (memory-plan.md 5).
-3. **Two host queues** (graphics; the compute queues on the other), ordered by fence waits where
-   the title's waits and signals say, and texture uploads on a copy queue ahead of the
-   submission. This gives async compute back, and takes the upkeep off the path of every hop.
-4. **Descriptor tables by the title's fills** (larp `tablefill.rs`): a bind becomes a copy of a
-   list of views made once, and buffer lookups happen at view creation only.
-5. **The translated mode out of the runtime** (the list above).
-6. **One video memory budget with classes** (larp `cardmem.rs`), the commit room included.
+- `title_hooks.cpp` places a detour over a function's first whole instructions:
+  - the bytes are compared with the build's first (another build is refused, never broken);
+  - a five-byte `jmp rel32` goes to a relay in a page of ours within 2 GiB;
+  - the relay does `jmp [rip]` to our hook;
+  - the displaced instructions are copied after the relay, their RIP-relative displacements
+    moved, then `jmp [rip]` goes back.
+
+  Hooks go in before the title runs (process.cpp, with the settings').
+- `title_settings.cpp`'s own twelve-byte jump moves onto it.
+- The pager's windows: the title's globals at +0x9e1dac0 (window A, the CPU's), +0x9e1dac8
+  (their size), +0x9e1dad0 (window B, the GPU's). The release functions name window A; textures
+  are at GPU addresses (window B). An address in A is moved to B by the same offset.
+
+## Design: textures by the title's events (step 2)
+
+Source: `larp-gpu\src\texevents.rs` (header, `placed`, `object_unmapped`, `video_written`,
+`released`) and `apps\larp\src\hooks.rs` (`chunk_released`, `map_released`).
+
+A texture in title memory changes only at an event of the title's. The events, all seen
+directly:
+
+| Event | Where we see it | What it does to our copy |
+|---|---|---|
+| A view made (slot 70/71) of a T# we hold | `add_texture`, the T# found | uploaded again (the title has made this memory this texture again) |
+| A T# named first | the scan or the view | made and uploaded (as before) |
+| Storage writes, the copy engine, XG, the GPU's writes and page mappings | `notify_storage_write`, `notify_title_write` (as before) | the range marked |
+| The CPU's write window | `tex_unlock` (+0x4e8abe0) keeps its lock's mode; the Unmap it makes (resource slot 9) | the resource's memory marked, unless the mode was read (1) |
+| A video frame decoded | `tex_bink_writeback_frame_planes` (+0x532f140) | each present plane's memory marked |
+| A streamed chunk released | `xmem_stream_free_single_chunk_q` (+0x4f8eb60), physical chunks | the copies over it dropped |
+| A resource map released | `xmem_resource_map_release_q` (+0x4f8ea40): its physical chunks under 0x801 bytes, all of a map with a page count at +2 | the copies over it dropped |
+| Pages unmapped or remapped | `bindings_title_memory_gone` (as before) | as before (`drop_given_away`) |
+
+A release is numbered. It drops a copy only if the copy was made or named by a view before the
+release: a view of the same T# made again at once after it is kept, and uploaded.
+
+What goes, as inference the events replace:
+- the live checks (`pick_live`, the live hashes, `quiet`);
+- the watcher thread;
+- the per-texture write watches (`watched`, `watch_ranges`, the VirtualProtect at each upload);
+- the checksums, and with them the lazy pool's `all_pages` (a page a checksum found changed);
+- the overlap rule (`kDropOverlap`) and the stale rule (`drop_stale`, `written_since_named`);
+- `write_watch`'s single-view watches (only the lazy pool's every-view watches are left).
+
+A view made again marks the copy whole but keeps the lazy pool's page copies as they are: every
+write to those pages is seen already (their watches, storage writes, our copies), and copying all
+of them from the CPU's side would put back what the GPU wrote there.
+
+The event number of a new texture is taken before `add_texture` lets the bindings' lock go to make
+it: a release while it is made comes after, and drops it.
+
+The lazy pool's own watches stay: they keep its card copies current. The textures over a range
+they report are still marked, as before, at no cost of their own.
+
+## Design: the translated mode out of the runtime (step 5)
+
+`lifted_mode()` is true in every run, so it becomes constant and goes away:
+- `AMERICAS_PROGRAMS` goes, and so does `run-game.ps1`'s line that sets it;
+- every `!lifted_mode()` branch and what only it reaches goes: the binding table's upload and
+  readback, the misses, the feedback, the slot check, the table versions, the shader service
+  start, `note_wanted`.
+
+The translator itself stays: the lift worker and the tools use it.
 
 Before any of it, outside the code: the PC's page file. F:'s is set to a fixed 64 GiB, but F:
 has 57 GiB free, so Windows never made it. Runs 247-249 died at a commit cap of 20.8-23.4 GiB

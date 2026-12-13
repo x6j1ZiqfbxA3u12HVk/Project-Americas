@@ -165,8 +165,8 @@ uint64_t droppable_bytes(const Bindings* b) {
 }
 // Under the bindings' lock. Drops the textures `picked` (index, rank: as drop_least_used ranks them,
 // 0 its copy no longer held, 1 named in no title heap, 2 named; from drop_given_away, 3 its memory
-// unmapped by the game; from drop_stale, 4 its bytes written over, named nowhere) in one pass. Their memory is
-// freed once the GPU is past them (reclaim). The count dropped.
+// unmapped by the game; from drop_released, 4 its memory released by the game; each once) in one
+// pass. Their memory is freed once the GPU is past them (reclaim). The count dropped.
 size_t drop_picked(Bindings* b, const std::vector<std::pair<size_t, int>>& picked) {
   if (picked.empty()) return 0;
   const uint64_t now = GetTickCount64();
@@ -183,7 +183,7 @@ size_t drop_picked(Bindings* b, const std::vector<std::pair<size_t, int>>& picke
     }
     b->dropped_at[old.address] = now;
     static constexpr Bindings::DropCause kCause[] = {Bindings::kDropUnmapped, Bindings::kDropBudget, Bindings::kDropBudget,
-                                                     Bindings::kDropGivenAway, Bindings::kDropStale};
+                                                     Bindings::kDropGivenAway, Bindings::kDropReleased};
     b->note_gone(old.address, kCause[rank]);
     b->budget_drops_named += rank == 2;
     const uint64_t vram = old.host_bytes ? old.host_bytes : old.size;  // what our copy takes (levels on demand: less)
@@ -307,23 +307,33 @@ void drop_given_away(Bindings* b) {
   b->gone_bytes += bytes;
 }
 
-// Under the bindings' lock, at each frame's end: a copy whose title memory was written since a T#
-// last named it (written_since_named) holds what the memory held before; on the console its T#
-// would read the new bytes, which belong to another resource unless the game streamed this one's
-// own levels there (run 248: 40,422 copies, 2.8 GiB of them over memory another texture
-// describes, kept until the commit limit because writes counted as use). One that no slot of the
-// game's descriptor heaps names is read by no lifted program (they reach textures only through
-// those slots), and needs an upload before any use: it goes once idle (droppable). A slot naming
-// its T# again makes it anew from the bytes there then. One a slot still names stays: the slot
-// may be read every frame while its levels stream in (memory-plan.md, "Stale copies").
-void drop_stale(Bindings* b) {
-  const uint64_t now = GetTickCount64();
+// Under the bindings' lock, at each frame's end: the title released the memory these copies were
+// made from (the streaming pager's chunks, title_hooks.h). On the console nothing reads that memory
+// as these textures any more: the title makes a view before it reads memory as a texture, and a
+// copy made or named by a view after the release (a later event) is kept. Whether a slot still
+// names one says nothing: its host slots are made null and made again at their next use
+// (native_view_slot_released). Before (run 248), copies over reused memory stayed until the
+// commit limit: 40,422 of them, many over memory another texture held by then.
+void drop_released(Bindings* b) {
+  std::vector<ReleasedRange> released;
+  {
+    std::lock_guard q(g_released_lock);
+    released.swap(g_released);
+  }
+  if (released.empty()) return;
   std::vector<std::pair<size_t, int>> picked;
-  for (size_t k = 0; k < b->textures.size(); ++k) {
-    const Texture& t = b->textures[k];
-    if (t.written_since_named && droppable(b, t, now) && native_view_refs(t.view) == 0) picked.emplace_back(k, 4);
+  std::unordered_set<size_t> taken;
+  uint64_t bytes = 0;
+  for (const ReleasedRange& r : released) {
+    b->each_texture_over(r.address, r.end, [&](size_t k) {
+      const Texture& t = b->textures[k];
+      if (t.named_event >= r.event || !taken.insert(k).second) return;
+      picked.emplace_back(k, 4);
+      bytes += t.host_bytes ? t.host_bytes : t.size;
+    });
   }
   drop_picked(b, picked);
+  b->released_bytes += bytes;
 }
 
 // Under the bindings' lock, at each frame's end: the safety net, should our usage pass the limit
@@ -958,10 +968,16 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   const bool writable = host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   if (const shader::ImageBinding* it = b->images.find(words)) {
     if (!writable || (it->flags & shader::kImageHasUav)) {
-      // Named again (a view made of it, or a miss): in use.
+      // A view made of it again: in use, and (a copy from title memory) the title has made that
+      // memory this texture again, so its bytes are read again (larp-gpu texevents.rs `placed`:
+      // the same description at the same place is filled again).
       if (Texture* t = b->texture_of_view(it->srv)) {
         t->last_use = b->frames;
-        t->written_since_named = false;
+        t->named_event = g_texture_events.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (!host) {
+          t->mark_whole();
+          t->why = kWhyView;
+        }
       }
       return;
     }
@@ -1379,6 +1395,9 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   const uint64_t next = b->next_texture_after(address);  // levels on demand: where the next texture starts
   const uint64_t generation = b->generation;
   const ComPtr<ID3D12Device> device = b->device;
+  // Numbered before the lock is let go: a release of this memory while the texture is made comes
+  // after it, and drops it (drop_released).
+  const uint64_t named_event = g_texture_events.fetch_add(1, std::memory_order_relaxed) + 1;
   if (held) held->unlock();
   MadeTexture m = make_title_texture(device.Get(), resource, view, address, words, layout, next, urgent);
   if (held) held->lock();
@@ -1389,53 +1408,6 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (b->generation != generation || !b->usable || b->images.find(words)) {
     release_unused_view_slot(m.view);
     return;
-  }
-  // Textures the new one's memory overlaps, unless they start where it starts (the same
-  // texture viewed with another mip count or format: dropping those made them replace each other
-  // over and over), and only when their memory was written since their upload (dirty): the title
-  // has put something else there, they are dropped. Overlapping textures whose memory did not
-  // change are both the title's (views of one image at other places, aliased resources): dropping
-  // those too, they replaced each other without end in the world (70,000 drops in minutes, each
-  // made and uploaded again). The budget above bounds what is kept.
-  // Nor one in use (named in the last frames, or kept after coming back from a drop: the budget's
-  // rule, `droppable`): while the world loads, storage writes keep textures dirty and a new one is
-  // dirty until its upload, and neighbours that overlap still took turns (run 35: 121,257 drops,
-  // 83,718 made again within 60 s). Kept, both read what the memory holds, as the console's would.
-  {
-    static std::atomic<int> told_overlap{0}, told_in_use{0};
-    const uint64_t overlap_now = GetTickCount64();
-    std::vector<uint32_t> overlapped;  // by view (indices move as textures are erased)
-    b->each_texture_over(address, address + layout.size, [&](size_t k) {
-      const Texture& o = b->textures[k];
-      const bool in_use = o.address != address && o.dirty && !droppable(b, o, overlap_now);
-      if (o.address == address || !o.dirty || in_use) {
-        std::atomic<int>& told = in_use ? told_in_use : told_overlap;
-        if (o.address != address && told.fetch_add(1, std::memory_order_relaxed) < 12) {
-          logf("bindings: texture %ux%u format %u, %u mips, at 0x%s (%s) overlaps one %llux%u format %u, %u mips, at 0x%s (%s), %s: both kept",
-               width, height, resource.Format, mips, hex(address).c_str(), format_bytes(layout.size).c_str(),
-               static_cast<unsigned long long>(o.desc.Width), o.desc.Height, o.desc.Format, o.desc.MipLevels, hex(o.address).c_str(),
-               format_bytes(o.size).c_str(), in_use ? "in use" : "unchanged");
-        }
-        return;
-      }
-      overlapped.push_back(o.view);
-    });
-    for (const uint32_t v : overlapped) {
-      const auto it = b->by_view.find(v);
-      if (it == b->by_view.end()) continue;
-      Texture& o = b->textures[it->second];
-      b->erase_image_of(o);
-      b->note_gone(o.address, Bindings::kDropOverlap);
-      if (b->dropped_at.size() > 65536) {  // past the protection time they say nothing
-        std::erase_if(b->dropped_at, [overlap_now](const auto& d) { return overlap_now - d.second >= kProtectMs; });
-      }
-      b->dropped_at[o.address] = overlap_now;  // asked for again soon: kept (protect_until), as after a budget drop
-      b->evicted.push_back({b->frames, 0, g_drop_epoch.load(), std::move(o.resource), o.view, b->version_without(), o.address, 1, o.size});
-      ++g_drop_epoch;
-      ++b->evictions;
-      b->erase_texture(it->second);
-      b->table_dirty = true;
-    }
   }
   Texture t;
   t.address = address;
@@ -1456,6 +1428,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   b->images.push_back(ib);
   t.view = m.view;
   t.last_use = b->frames;
+  t.named_event = named_event;
   b->note_made(address);
   if (auto d = b->dropped_at.find(address); d != b->dropped_at.end()) {
     const uint64_t now = GetTickCount64();

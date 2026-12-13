@@ -13,12 +13,13 @@
 #include "runtime/hle/fidelityfx.h"
 #include "runtime/log.h"
 #include "runtime/process.h"
+#include "runtime/title_hooks.h"
 
 namespace am::rt {
 namespace {
 
 constexpr uint32_t kApplyRva = 0x1d70c40;
-// push r15, r14, r13, r12, rsi, rdi, rbp, rbx: twelve bytes, exactly the jump that replaces them.
+// push r15, r14, r13, r12, rsi, rdi, rbp, rbx (title_hooks.h detours it).
 constexpr uint8_t kApplyEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
 constexpr size_t kBlockSize = 0x6f8;
 
@@ -171,31 +172,11 @@ void install_title_settings(uint8_t* base, size_t size) {
   read_choices();
   if (!g_fidelityfx) use_title_upscaler(base, size);
   const bool pc_fidelityfx = g_fidelityfx && hle::fidelityfx_on_pc();
-  uint8_t* at = base + kApplyRva;
-  if (std::memcmp(at, kApplyEntry, sizeof kApplyEntry) != 0) {
-    logf("title settings: the settings apply is not where build 1.0.2.1 has it; the title's settings are kept");
+  if (!detour(base, size, {"frame_settings_mgr_apply", kApplyRva, kApplyEntry}, reinterpret_cast<const void*>(&applying),
+              reinterpret_cast<void**>(&g_apply))) {
+    logf("title settings: the title's settings are kept");
     return;
   }
-  // The stub: the twelve bytes, then jmp [rip] to the apply's thirteenth byte.
-  auto* stub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-  if (!stub) return;
-  std::memcpy(stub, kApplyEntry, sizeof kApplyEntry);
-  const uint8_t far_jump[6] = {0xFF, 0x25, 0, 0, 0, 0};
-  std::memcpy(stub + sizeof kApplyEntry, far_jump, sizeof far_jump);
-  const uint64_t back = reinterpret_cast<uint64_t>(at + sizeof kApplyEntry);
-  std::memcpy(stub + sizeof kApplyEntry + sizeof far_jump, &back, 8);
-  DWORD old = 0;
-  VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old);
-  FlushInstructionCache(GetCurrentProcess(), stub, 64);
-  g_apply = reinterpret_cast<Apply>(stub);
-  // mov rax, applying; jmp rax (rax is free at a call's entry).
-  uint8_t jump[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
-  const uint64_t target = reinterpret_cast<uint64_t>(&applying);
-  std::memcpy(jump + 2, &target, 8);
-  if (!VirtualProtect(at, sizeof jump, PAGE_EXECUTE_READWRITE, &old)) return;
-  std::memcpy(at, jump, sizeof jump);
-  VirtualProtect(at, sizeof jump, old, &old);
-  FlushInstructionCache(GetCurrentProcess(), at, sizeof jump);
   std::string ours;
   for (size_t k = 0; k < kFieldCount; ++k) {
     ours += std::string(" ") + kFields[k].name + "=" + (g_choice[k].set ? std::to_string(g_choice[k].value) : std::string("title's"));

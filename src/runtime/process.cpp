@@ -29,6 +29,7 @@
 #include "runtime/log.h"
 #include "runtime/memory/title_memory.h"
 #include "runtime/title_settings.h"
+#include "runtime/title_hooks.h"
 
 namespace am::rt {
 
@@ -627,6 +628,7 @@ bool TitleProcess::prepare(MappedImage& m, bool is_executable, std::string& erro
     install_title_settings(m.base, m.size);  // ray tracing off (title_settings.h)
     install_constant_alignment(m.base, m.size);  // constant buffers on 256 bytes (constant_ring.h)
     install_descriptor_marks(m.base, m.size);    // the table fillers' stores mark their slots (descriptor_marks.h)
+    install_title_hooks(m.base, m.size);         // the title's releases, CPU write windows and video frames (title_hooks.h)
   }
   return true;
 }

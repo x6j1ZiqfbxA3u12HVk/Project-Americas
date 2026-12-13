@@ -12,8 +12,10 @@
 //
 // * Texture views made through our API (slot 70) write a real T# into the title's descriptor
 //   and add it to the table, with a host texture whose data comes from the title's memory
-//   (laid out as layout.h says), uploaded again when the title's memory there is written
-//   through a path we see (DirectStorage, XG).
+//   (laid out as layout.h says), uploaded again at the title's events: a view of it made again,
+//   its memory written through a path we see (storage, copies, XG, the GPU, the CPU's write
+//   windows, video frames); dropped when the title releases or unmaps the memory
+//   (docs/notes/larp-comparison.md, "Design: textures by the title's events").
 // * Samplers arrive as misses (shaders build most S# from constants): decoded and added.
 // * At each submission the table is rebuilt if it changed, the textures that changed are
 //   uploaded, and the misses the GPU queued are read back for the next frame.
@@ -31,9 +33,12 @@ namespace am::rt::d3d12x {
 void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
                        uint32_t words[8], ID3D12Resource* host = nullptr);
 // The title's memory in [address, address + size) was written: textures over it are uploaded
-// again at the next submission. `live`: they are also checked at every submission for a while
-// (pages the GPU's own mapping just placed there, which the title is about to fill).
+// again at the next submission. `live`: by the GPU, in work recorded now (its copies, page
+// mappings): uploaded at the submission after the one that runs it.
 void notify_title_write(uint64_t address, uint64_t size, bool live = false);
+// The title's CPU rewrote the texture whose memory holds `address` whole, outside any lock (a
+// video frame's plane, title_hooks.h): uploaded again whole at the next submission.
+void notify_texture_rewritten(uint64_t address);
 // The same for pages a storage request wrote, at a GPU address that shows them (gpu_memory.cpp
 // storage_pages_written): only the textures; the lazy-pool copies are told by the caller. May be
 // called under title memory's or the GPU memory's locks: it takes only its own.
@@ -43,10 +48,13 @@ void notify_storage_write(uint64_t address, uint64_t size);
 // (memory_ledger.h, where every piece of host GPU memory is registered).
 std::string host_memory_counts();
 // Called once a frame (PresentX): dropped textures are released some frames later; the textures
-// over memory the title gave away go, and those written over since a T# named them that no slot
-// names (drop_stale), and the card's room is looked at (docs/notes/memory-plan.md,
-// "The plan (2026-12-11)").
+// over memory the title gave away or released go, and the card's room is looked at
+// (docs/notes/memory-plan.md, "The plan (2026-12-11)").
 void bindings_frame_ended();
+// The title released [address, address + bytes) of its streaming memory (title_hooks.h: a
+// physical chunk, a resource map's), at a GPU address. The texture copies over it that no view
+// named since go at the frame's end. Any thread; takes only its own lock.
+void bindings_title_memory_released(uint64_t address, uint64_t bytes);
 // The title unmapped `bytes` of its memory at `address`, or mapped other pages there (gpu_memory's
 // view listener). Queued (the listener runs under the title memory's lock); the textures over it
 // are judged at the next frame's end.

@@ -1,4 +1,5 @@
 #include "runtime/d3d12x/native_views.h"
+#include "runtime/d3d12x/cpu_timing.h"
 
 #include <wrl/client.h>
 
@@ -40,8 +41,6 @@ namespace am::rt::d3d12x {
 namespace binding {
 uint64_t checksum_of(uint64_t address, uint64_t size);  // texture_watch.cpp: the bytes the GPU sees (0: unreadable)
 }
-uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING (0: off)
-void cpu_timing_stop(size_t part, uint64_t started);
 
 namespace {
 
@@ -1806,7 +1805,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
   {
     const uint64_t waited = cpu_timing_start();
     std::shared_lock r(n.lock);
-    cpu_timing_stop(19, waited);  // AMERICAS_CPU_TIMING: "(native tables: lock wait)"
+    cpu_timing_stop(kCpuLockWait, waited);
     const MadeCause cause = tables_made(n, rs, args, params, stale);
     n.bind_causes[cause].fetch_add(1, std::memory_order_relaxed);
     if (cause == kAllMade) {

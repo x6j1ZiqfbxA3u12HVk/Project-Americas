@@ -1,14 +1,11 @@
 #include "runtime/d3d12x/bindings_internal.h"
+#include "runtime/d3d12x/cpu_timing.h"
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/present/removal_watch.h"
 
 #include <chrono>
 
 namespace am::rt::d3d12x {
-
-uint64_t cpu_timing_start();                          // list.cpp: AMERICAS_CPU_TIMING
-void cpu_timing_stop(size_t part, uint64_t started);  // part 0 page table, 1 live hashes (23 its walk), 2 end_upkeep, 10 shadows
-void cpu_timing_span(size_t part, uint64_t ticks);    // 3-8: end_upkeep's reclaim ... table; 11-16 the uploads' phases
 
 namespace binding {
 
@@ -159,7 +156,8 @@ std::string Bindings::drop_line() const {
   for (int k = 0; k < kDropCauses; ++k) {
     if (!drops_by[k]) continue;
     text += (text.empty() ? "" : ", ") + std::string(kDropNames[k]) + " " + std::to_string(drops_by[k]);
-    if (k <= kDropStale) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
+    if (k == kDropReleased) text += " (" + format_bytes(released_bytes) + ")";
+    if (k <= kDropReleased) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
   }
   return text.empty() ? "none" : text;
 }
@@ -169,7 +167,6 @@ bool Bindings::start() {
   if (!make_device_objects()) return false;
   usable = true;
   present::on_gpu_reattach(10, &forget_bindings);
-  std::thread([this] { watch(); }).detach();
   return true;
 }
 
@@ -225,7 +222,6 @@ void Bindings::forget() {
   released.clear();
   gone_at.clear();
   upload_lists.clear();
-  live_picks.clear();
   held_gpu_writes.clear();
   table_dirty = true;
   slots_uploaded = UINT64_MAX;
@@ -480,7 +476,7 @@ void Bindings::reclaim() {
     }
   }
   for (auto it = evicted.begin(); it != evicted.end();) {
-    // The title's textures (overlapped, or over the budget) are reached only through the binding
+    // The title's textures (their view made again, or dropped) are reached only through the binding
     // table: once the GPU has run a table version without one, no work it runs later finds it
     // (upkeeps run in submission order, so tables only move forward), and the fence covers the
     // work in flight. Render targets and their copies are also named by lists directly (copies):
@@ -595,7 +591,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   const size_t textures_before = textures.size();
   take_misses();  // textures they add are uploaded below, and in the table
   if (traced || timed) QueryPerformanceCounter(&t[3]);
-  check_live();
+  take_cpu_writes();
   if (traced || timed) QueryPerformanceCounter(&t[4]);
   recording = list;
   // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
@@ -756,7 +752,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     LARGE_INTEGER l0{}, l1{};
     if (timed) QueryPerformanceCounter(&l0);
     const bool lazy_now = on_gpu && !sees && !tex.layout.thick && gpu_maps(tex.address, tex.size) &&
-                          lazy_copies_for_upload(tex.address, tex.size, tex.why == kWhyLive || tex.why == kWhyWatcher);
+                          lazy_copies_for_upload(tex.address, tex.size);
     if (timed) {
       QueryPerformanceCounter(&l1);
       lazy_ticks += static_cast<uint64_t>(l1.QuadPart - l0.QuadPart);
@@ -863,18 +859,17 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   flush(list);  // the table after the textures it views, or the misses' readback
   if (traced || timed) QueryPerformanceCounter(&t[6]);
   if (timed) {
-    for (int k = 0; k < 6; ++k) cpu_timing_span(3 + k, static_cast<uint64_t>(t[k + 1].QuadPart - t[k].QuadPart));
+    for (size_t k = 0; k < 6; ++k) cpu_timing_span(static_cast<CpuPart>(kCpuReclaim + k), static_cast<uint64_t>(t[k + 1].QuadPart - t[k].QuadPart));
     // The uploads' phases: choosing them (and dropping textures that hold larger levels),
     // the CPU's reads (on every core), the GPU's commands.
-    cpu_timing_span(11, static_cast<uint64_t>(chosen.QuadPart - t[4].QuadPart));
-    cpu_timing_span(12, static_cast<uint64_t>(filled.QuadPart - chosen.QuadPart));
-    cpu_timing_span(13, static_cast<uint64_t>(t[5].QuadPart - filled.QuadPart));
-    // Inside the choice: levels grown, the write watches set (begin_upload), the lazy pool's copies.
-    cpu_timing_span(14, static_cast<uint64_t>(g1.QuadPart - g0.QuadPart));
-    cpu_timing_span(15, watch_ticks);
-    cpu_timing_span(16, lazy_ticks);
+    cpu_timing_span(kCpuUploadChoose, static_cast<uint64_t>(chosen.QuadPart - t[4].QuadPart));
+    cpu_timing_span(kCpuUploadReads, static_cast<uint64_t>(filled.QuadPart - chosen.QuadPart));
+    cpu_timing_span(kCpuUploadCommands, static_cast<uint64_t>(t[5].QuadPart - filled.QuadPart));
+    // Inside the choice: levels grown, the lazy pool's copies.
+    cpu_timing_span(kCpuLevelsGrown, static_cast<uint64_t>(g1.QuadPart - g0.QuadPart));
+    cpu_timing_span(kCpuLazyCopies, lazy_ticks);
   }
-  watch_ticks = lazy_ticks = 0;
+  lazy_ticks = 0;
   if (traced) {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
@@ -882,11 +877,10 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     const auto span = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) {
       return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart);
     };
-    trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, misses %.3f (%zu textures made), live check %.3f, uploads %.3f (%zu, %s; %zu wait; "
-                      "begin %.3f (write watches %.3f), fill %.3f, record %.3f), table %.3f",
+    trace_frame_event("upkeep: reclaim %.3f ms, title writes %.3f, misses %.3f (%zu textures made), CPU writes %.3f, uploads %.3f (%zu, %s; %zu wait; "
+                      "begin %.3f, fill %.3f, record %.3f), table %.3f",
                       ms(0, 1), ms(1, 2), ms(2, 3), textures.size() - std::min(textures.size(), textures_before), ms(3, 4), ms(4, 5), uploaded,
-                      format_bytes(this_upkeep).c_str(), deferred, span(t[4], u0), begin_watch_ms, span(u0, u1), span(u1, t[5]), ms(5, 6));
-    begin_watch_ms = 0.0;
+                      format_bytes(this_upkeep).c_str(), deferred, span(t[4], u0), span(u0, u1), span(u1, t[5]), ms(5, 6));
   }
   if (FAILED(list->Close())) {
     u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
@@ -1084,47 +1078,28 @@ ID3D12CommandList* upkeep_for_submission() {
     Bindings* b = ready();
     if (!b || !(list = b->begin_upkeep())) return nullptr;
   }
-  LARGE_INTEGER t0{}, t1{}, t2{};
+  LARGE_INTEGER t0{}, t1{};
   const bool traced = frame_traced();
   if (traced) QueryPerformanceCounter(&t0);
   uint64_t c0 = cpu_timing_start();
   flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
-  cpu_timing_stop(0, c0);
+  cpu_timing_stop(kCpuPageTable, c0);
   c0 = cpu_timing_start();
   native_record_shadows(list);  // after the lazy pages' copies: what the mirror shows is current
-  if (traced) QueryPerformanceCounter(&t2);
-  cpu_timing_stop(10, c0);
-  c0 = cpu_timing_start();
-  // The live textures' checksums, without the lock (applied in end_upkeep's check_live).
-  static std::vector<Bindings::Watched> picks;  // the upkeep runs under submit_pieces' order lock: one at a time
-  {
-    std::lock_guard g(bindings().lock);
-    Bindings* b = ready();
-    const uint64_t w0 = cpu_timing_start();
-    if (b) b->pick_live(picks);
-    cpu_timing_stop(23, w0);  // (inside the live hashes': the walk, the rest is the hashing)
-  }
-  // On every hardware thread (the upload workers): each texture's checksum is its own.
-  run_on_upload_workers(picks.size(), [](size_t i) { picks[i].now = checksum_of(picks[i].address, picks[i].size); });
-  cpu_timing_stop(1, c0);
+  cpu_timing_stop(kCpuShadows, c0);
   if (traced) {
     QueryPerformanceCounter(&t1);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
-    const auto ms = [&](LARGE_INTEGER a, LARGE_INTEGER b) { return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart); };
-    uint64_t bytes = 0;
-    for (const Bindings::Watched& w : picks) bytes += w.size;
-    trace_frame_event("upkeep: page table %.3f ms, live hash %.3f ms (%zu textures, %s; without the bindings' lock)", ms(t0, t2), ms(t2, t1),
-                      picks.size(), format_bytes(bytes).c_str());
+    trace_frame_event("upkeep: page table and buffer views %.3f ms",
+                      1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart));
   }
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();
   if (!b) return nullptr;
-  b->set_live_picks(std::move(picks));
-  picks = {};
   c0 = cpu_timing_start();
   ID3D12CommandList* made = b->end_upkeep(list);
-  cpu_timing_stop(2, c0);
+  cpu_timing_stop(kCpuEndUpkeep, c0);
   return made;
 }
 
@@ -1241,6 +1216,13 @@ void bindings_title_memory_gone(uint64_t address, uint64_t bytes) {
   g_gone.emplace_back(address, bytes);
 }
 
+void bindings_title_memory_released(uint64_t address, uint64_t bytes) {
+  if (!bytes) return;
+  const uint64_t event = g_texture_events.fetch_add(1, std::memory_order_relaxed) + 1;
+  std::lock_guard q(g_released_lock);
+  g_released.push_back({address, address + bytes, event});
+}
+
 void bindings_frame_ended() {
   std::vector<std::pair<uint64_t, uint64_t>> gone;
   {
@@ -1255,7 +1237,7 @@ void bindings_frame_ended() {
     b.each_texture_over(at, at + bytes, [&](size_t k) { b.gone_views.insert(b.textures[k].view); });
   }
   drop_given_away(&b);
-  drop_stale(&b);
+  drop_released(&b);
   look_at_room(&b);
 }
 
@@ -1458,26 +1440,6 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
   }
   text += " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - census_start).count()) +
           " ms, under the bindings' lock)";
-  {
-    // Those written since a T# named them (memory-plan.md, "Stale copies"): drop_stale takes the
-    // idle ones named by no slot at each frame's end; the others are counted.
-    enum { kStaleBusy, kStaleSlot, kStaleNowhere, kStaleKinds };
-    static constexpr const char* kStaleNames[kStaleKinds] = {"in use these frames", "idle, named by a slot", "idle, named nowhere"};
-    uint64_t stale_host[kStaleKinds] = {}, stale_count[kStaleKinds] = {};
-    const uint64_t now = GetTickCount64();
-    for (size_t k = 0; k < order.size(); ++k) {
-      const Texture* t = order[k];
-      if (!t->written_since_named) continue;
-      const bool idle = t->last_use + kIdleFrames <= frames && t->protect_until <= now;
-      const int kind = !idle ? kStaleBusy : state[k] == kNamed ? kStaleSlot : kStaleNowhere;
-      stale_host[kind] += t->host_bytes;
-      ++stale_count[kind];
-    }
-    text += "; written since named:";
-    for (int k = 0; k < kStaleKinds; ++k) {
-      text += std::string(k ? "," : "") + " " + kStaleNames[k] + " " + std::to_string(stale_count[k]) + " (" + format_bytes(stale_host[k]) + ")";
-    }
-  }
   text += "; by format:";
   for (size_t k = 0; k < top.size() && k < 5; ++k) {
     text += " " + std::to_string(top[k].first) + " " + format_bytes(top[k].second.first) + " (" + std::to_string(top[k].second.second) + ")";
