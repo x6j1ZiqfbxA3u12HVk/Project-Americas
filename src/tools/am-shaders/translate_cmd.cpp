@@ -163,10 +163,10 @@ shader::TranslateInput input_of(const std::vector<uint8_t>& container, const sha
 void slot_form_for_all() { g_slot_form_all = true; }
 
 int translate(const std::string& wanted, const fs::path& pack_dir, const fs::path& out_dir) {
-  // A program's 48-digit marker: that program alone, as the shader service translates and
+  // A program's 48-digit marker: that program alone, as precompile translates and
   // compiles it (runtime binding; -O0 over 1 MiB), with its form, size, nesting and compile time.
   // "<ps>~<ms>" (97 characters): the pixel program linked to that mesh program, its inputs laid
-  // out as the mesh program writes its outputs (as the service makes it, and runs ask for it).
+  // out as the mesh program writes its outputs (as precompile makes it).
   const bool linked = wanted.size() == 97 && wanted[48] == '~';
   const std::string own = linked ? wanted.substr(0, 48) : wanted;
   if (own.size() == 48) {
@@ -931,11 +931,7 @@ void progress_line(const char* format, ...) {
 }
 
 int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::path& out_dir, bool all, const fs::path& hlsl_dir,
-               bool refresh, const std::set<std::string>* only) {
-  // However it ends, the pipeline steps running beside it stop waiting for programs.
-  struct Finished {
-    ~Finished() { core::programs_finished(); }
-  } finished;
+               bool refresh) {
   SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
   std::error_code ec;
   fs::create_directories(out_dir, ec);
@@ -995,22 +991,12 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
       }
     }
   }
-  // The programs the game waited for (the runtime lists them in wanted-first.txt): compiled
-  // before everything else.
-  std::set<std::string> first;
-  {
-    std::ifstream in(out_dir / L"wanted-first.txt");
-    for (std::string m; std::getline(in, m);) {
-      if (!m.empty() && !fs::exists(out_dir / widen(m + ".dxil"), ec) && (!only || only->count(m))) first.insert(m);
-    }
-  }
   for (const fs::path& f : containers(pack_dir)) files.push_back(f);
-  progress_line("precompile: %zu programs wanted from the game's pipelines (%zu new bundles read), %zu the game waited for "
-              "first, %zu containers to look through%s",
-              wanted.size(), new_bundles, first.size(), files.size(), all ? " (all of their programs)" : "");
+  progress_line("precompile: %zu programs wanted from the game's pipelines (%zu new bundles read), %zu containers to look through%s",
+              wanted.size(), new_bundles, files.size(), all ? " (all of their programs)" : "");
   std::fflush(stdout);
   // How many there are, shown from the start (the exact count once every container is read).
-  if (!all) core::Progress::get().set_total(core::Progress::kShaders, only ? only->size() : wanted.size());
+  if (!all) core::Progress::get().set_total(core::Progress::kShaders, wanted.size());
   core::Progress::get().set_activity("looking through " + std::to_string(files.size()) + " shader containers for the " +
                                      std::to_string(wanted.size()) + " programs the game's pipelines use");
   // Pass 1, over the containers in parallel: what each wanted program needs. Programs already
@@ -1022,14 +1008,13 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   struct Job {
     size_t file = 0, blob = 0, program = 0;  // where the program is, to translate it again
     size_t hlsl_size = 0;
-    bool first = false;
     std::string key;
     std::vector<std::pair<std::string, shader::HwStage>> markers;
     bool linked = false;  // a pixel program linked to a mesh program ("<ps>~<ms>"): where that is
     Where mesh;
   };
   // Linked pixel programs made before ("<ps>~<ms>.dxil", the runtime asks for them so): checked
-  // against today's translation too, linked as the service links them. Where their programs are.
+  // against today's translation too, linked as precompile links them. Where their programs are.
   std::vector<std::string> linked_names;
   std::set<std::string> linked_need;
   std::map<std::string, Where> linked_where;
@@ -1037,7 +1022,6 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     const std::string n = narrow(f.path().filename().wstring());
     const size_t tilde = n.find('~');
     if (tilde == std::string::npos || n.size() < 5 || n.compare(n.size() - 5, 5, ".dxil") != 0) continue;
-    if (only && !only->count(n.substr(0, n.size() - 5))) continue;  // `only`: what a run used
     linked_names.push_back(n.substr(0, n.size() - 5));
     linked_need.insert(n.substr(0, tilde));
     linked_need.insert(n.substr(tilde + 1, n.size() - 5 - tilde - 1));
@@ -1091,8 +1075,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
                 continue;
               }
               const std::string marker = marker_of(b.code(p));
-              // `only` (americas --compile used): just the programs a run used.
-              if (only ? !only->count(marker) : (!all && !runtime_file && !wanted.count(marker))) continue;
+              if (!all && !runtime_file && !wanted.count(marker)) continue;
               {
                 std::lock_guard<std::mutex> g(lock);
                 if (!claimed.insert(marker).second) continue;
@@ -1144,10 +1127,8 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
                 continue;
               }
               const auto [it, fresh] = job_of_key.emplace(key, jobs.size());
-              if (fresh) jobs.push_back(Job{i, bi, pi, t.hlsl.size(), false, key, {}});
-              Job& j = jobs[it->second];
-              j.markers.emplace_back(marker, p.stage);
-              j.first = j.first || first.count(marker);
+              if (fresh) jobs.push_back(Job{i, bi, pi, t.hlsl.size(), key, {}});
+              jobs[it->second].markers.emplace_back(marker, p.stage);
             }
           }
         }
@@ -1189,7 +1170,7 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           continue;
         }
         std::lock_guard<std::mutex> g(lock);
-        Job j{own->second.file, own->second.blob, own->second.program, t.hlsl.size(), true, key, {{name, shader::HwStage::Ps}}};
+        Job j{own->second.file, own->second.blob, own->second.program, t.hlsl.size(), key, {{name, shader::HwStage::Ps}}};
         j.linked = true;
         j.mesh = mesh->second;
         jobs.push_back(std::move(j));
@@ -1201,35 +1182,9 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
     progress_line("precompile: %zu linked pixel programs looked at, %zu to compile again (made from an older translation)", linked_names.size(),
                   linked_stale);
   }
-  // Pass 2: the compiles, on every core: what the game waited for first, then the largest
-  // sources first, so no long compile is left running alone at the end.
-  // What the game waited for first; then in the order the game asked for the pipelines that use
-  // them (a compile sets it: "program <name>", the earliest request using it), so a pipeline's
-  // programs come when it does; then the largest first, so no long compile is left alone at the end.
-  const auto asked = [](const Job& j) {
-    int64_t o = core::kUnrequested;
-    for (const auto& [m, stage] : j.markers) o = std::min(o, core::request_order("program " + m));
-    return o;
-  };
-  std::vector<int64_t> job_order;
-  for (const Job& j : jobs) job_order.push_back(asked(j));
-  std::vector<size_t> by(jobs.size());
-  for (size_t k = 0; k < by.size(); ++k) by[k] = k;
-  std::sort(by.begin(), by.end(), [&](size_t a, size_t b) {
-    if (jobs[a].first != jobs[b].first) return jobs[a].first;
-    if (job_order[a] != job_order[b]) return job_order[a] < job_order[b];
-    return jobs[a].hlsl_size > jobs[b].hlsl_size;
-  });
-  {
-    std::vector<Job> sorted;
-    std::vector<int64_t> sorted_order;
-    for (const size_t k : by) {
-      sorted.push_back(std::move(jobs[k]));
-      sorted_order.push_back(job_order[k]);
-    }
-    jobs = std::move(sorted);
-    job_order = std::move(sorted_order);
-  }
+  // Pass 2: the compiles, on every core, the largest sources first, so no long compile is left
+  // running alone at the end.
+  std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.hlsl_size > b.hlsl_size; });
   size_t hlsl_total = 0;
   for (const Job& j : jobs) hlsl_total += j.hlsl_size;
   progress_line("precompile: %zu sources to compile (%zu MiB of HLSL), %zu there already, %zu reused, %zu failed to translate; "
@@ -1244,19 +1199,8 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
   for (const auto& [what, why] : pass1_failures) progress.failed_item(core::Progress::kShaders, what, why);
   in_pass2 = true;
   progress.update(true);
-  // The pipeline steps of a compile run beside this one: they now know which programs are still
-  // to come (a pipeline with one of them waits for it; the others are built at once).
-  {
-    std::vector<std::string> names;
-    for (const Job& j : jobs) {
-      for (const auto& [m, stage] : j.markers) names.push_back(m);
-    }
-    core::programs_pending(names);
-    core::programs_known();
-  }
-  // DXC takes a slot of the pool it shares with the driver's compiles (a compile's other steps);
-  // alone, every hardware thread.
-  if (core::compile_slot_count() < static_cast<int>(threads) && !core::programs_pending_any()) core::set_compile_slot_count(threads);
+  // DXC takes a slot of the compile pool (core/compile_state.h), every hardware thread.
+  if (core::compile_slot_count() < static_cast<int>(threads)) core::set_compile_slot_count(threads);
   const auto start = std::chrono::steady_clock::now();
   std::atomic<size_t> hlsl_done{0};
   next = 0;
@@ -1268,13 +1212,8 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
               progress.begin(core::Progress::kShaders, std::string(shader::hw_stage_name(j.markers[0].second)) + " " + j.markers[0].first, j.hlsl_size);
           std::string error;
           const auto shader = load(files[j.file], error);
-          // Each of the job's programs is done (for the pipelines waiting on it), however it ends.
-          const auto settle = [&](bool ok, const std::string& why) {
-            for (const auto& [m, stage] : j.markers) core::program_done(m, ok, why);
-          };
           if (!shader) {
             progress.end(item, core::Progress::kFailed, "its container could not be read: " + error);
-            settle(false, "its container could not be read");
             continue;
           }
           const shader::NativeBlob& b = shader->shader.blobs[j.blob];
@@ -1283,7 +1222,6 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
             const auto ms = load(files[j.mesh.file], error);
             if (!ms) {
               progress.end(item, core::Progress::kFailed, "its mesh program's container could not be read: " + error);
-              settle(false, "its mesh program's container could not be read");
               continue;
             }
             const shader::NativeBlob& mb = ms->shader.blobs[j.mesh.blob];
@@ -1291,7 +1229,6 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           }
           const shader::Translation t = shader::translate(in, shader::Binding::Runtime);
           const auto t0 = std::chrono::steady_clock::now();
-          core::set_current_order(job_order[i]);
           core::acquire_compile_slots();
           const host::CompileResult c = host::compile_hlsl(t.hlsl, t.entry, t.profile);
           core::release_compile_slots();
@@ -1300,7 +1237,6 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           if (!c.ok) {
             for (const auto& [m, stage] : j.markers) fail(m, stage, "DXC: " + dxc_error(c.messages));
             progress.end(item, core::Progress::kFailed, "DXC: " + dxc_error(c.messages));
-            settle(false, "DXC: " + dxc_error(c.messages));
             continue;
           }
           const auto write = [&](const fs::path& f) {
@@ -1318,11 +1254,9 @@ int precompile(const fs::path& pack_dir, const fs::path& runtime_dir, const fs::
           (void)took;
           (void)left;
           progress.end(item, core::Progress::kCompiled);
-          settle(true, std::string());
         }
       });
   }
-  core::programs_finished();
   progress.update(true);
   progress_line("precompile: %zu compiled, %zu reused from earlier compiles of the same source, %zu there already, %zu failed (%s)",
               done.load(), reused.load(), skipped.load(), failed.load(), narrow((out_dir / L"failures.tsv").wstring()).c_str());

@@ -551,6 +551,21 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
        - Heaps 2.2 GiB.
      - The page file on F: is set to a fixed 64 GiB, but F: has 57 GiB free, so Windows never
        made it. Only C:'s 14 GiB page file is in use, and C: has 7 GB free.
+   - **Run 250 (2026-12-13: title hooks, textures by the title's events, lifted only; commits
+     d3169ea, c146265, 41a3624).** It ended at its cap like 247-249, at 102,000 requests:
+     - the cap was 19.9 GiB (the free commit at its start). At frame 1660 process commit was
+       15.1 GiB and the game's touched pages 4.3 GiB, so 0.5 GiB was left. The textures took
+       it (9.8 of 9.8 GiB), the game's next 64 KiB was refused, and it crashed at game+0x465a75
+       on a reserved page of a mapped view (as runs 216 and 243);
+     - the hooks all installed and the pager windows were found; 6,148 copies (568 MiB) were
+       dropped when the game released their memory; no GPU loss, no draw or dispatch skipped, no
+       lifted pipeline refused;
+     - frame rate at the same storage points against run 249: 80k 17 / 16-20, 90k 16.3 / 11.5,
+       97k 17.6 / 7.5 a second; 100k reached after about 80 s of loading against about 140 s;
+     - uploads from 60k on: made 7.5 GiB, copy/load/CPU write 11.7 GiB, GPU write 7.1 GiB, and
+       "view made again" 15,205 textures, 5.4 GiB (run 249's live check: 13,214, 4.8 GiB).
+       0.75 MiB of uploads a storage request, against run 249's 0.97;
+     - the staging ring grew to 1.5 GiB (peak 1.9 GiB; run 249: 1.2 GiB).
 
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
