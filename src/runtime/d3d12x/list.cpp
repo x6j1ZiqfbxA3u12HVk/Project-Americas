@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -2256,7 +2257,14 @@ int count_begin(ID3D12GraphicsCommandList* list, const void* pipeline, What&& wh
   std::lock_guard g(d.lock);
   if (!d.armed || !d.occlusion || d.names.size() >= DrawCounts::kMax) return -1;
   const std::string name = describe_pipeline(pipeline);
-  if (name.find(d.text) == std::string::npos) return -1;
+  // Any of the comma-separated texts (the draws of several passes counted in one replay).
+  bool named = false;
+  for (size_t at = 0; at <= d.text.size() && !named;) {
+    const size_t end = std::min(d.text.find(',', at), d.text.size());
+    named = end > at && name.find(std::string_view(d.text).substr(at, end - at)) != std::string::npos;
+    at = end + 1;
+  }
+  if (!named) return -1;
   const UINT i = static_cast<UINT>(d.names.size());
   d.names.push_back(what() + " " + name.substr(0, 140));
   list->BeginQuery(d.occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, i);
@@ -6727,6 +6735,110 @@ void note_recording_targets(const Recording& r) {
   }
 }
 
+namespace {
+// Each command's place in the order the GPU runs a frame's lists, from 1 (UINT64_MAX: none); the
+// count in `total`. A list's parts begin at its start and after each memory-value wait
+// (cut_at_wait); they go in the frame's order of submission (steps), then those it did not
+// submit, list by list (as replay_recordings submits them).
+std::vector<std::vector<uint64_t>> gpu_order(const std::vector<std::shared_ptr<Recording>>& recordings,
+                                             const std::vector<std::pair<size_t, uint32_t>>& steps, uint64_t* total) {
+  std::vector<std::vector<uint64_t>> rank(recordings.size());
+  std::vector<std::vector<uint32_t>> starts(recordings.size());
+  for (size_t i = 0; i < recordings.size(); ++i) {
+    const std::vector<Command>& cs = recordings[i]->commands;
+    rank[i].assign(cs.size(), UINT64_MAX);
+    starts[i].push_back(0);
+    for (uint32_t c = 0; c < cs.size(); ++c) {
+      if (cs[c].op == kWaitValue32 || cs[c].op == kWaitValue64) starts[i].push_back(c + 1);
+    }
+  }
+  uint64_t next = 0;
+  const auto place = [&](size_t i, uint32_t from) {
+    const std::vector<uint32_t>& st = starts[i];
+    const auto it = std::find(st.begin(), st.end(), from);
+    if (it == st.end()) return;
+    const uint32_t to = it + 1 == st.end() ? static_cast<uint32_t>(rank[i].size()) : *(it + 1);
+    for (uint32_t c = from; c < to && c < rank[i].size(); ++c) {
+      if (rank[i][c] == UINT64_MAX) rank[i][c] = ++next;
+    }
+  };
+  for (const auto& [i, from] : steps) {
+    if (i < recordings.size()) place(i, from);
+  }
+  for (size_t i = 0; i < recordings.size(); ++i) {
+    for (const uint32_t from : starts[i]) place(i, from);
+  }
+  *total = next;
+  return rank;
+}
+}  // namespace
+
+size_t write_frame_commands(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
+                            const std::string& path) {
+  uint64_t total = 0;
+  const std::vector<std::vector<uint64_t>> rank = gpu_order(recordings, steps, &total);
+  std::vector<std::tuple<uint64_t, size_t, uint32_t>> order;
+  for (size_t i = 0; i < rank.size(); ++i) {
+    for (uint32_t c = 0; c < rank[i].size(); ++c) order.emplace_back(rank[i][c], i, c);
+  }
+  std::sort(order.begin(), order.end());
+  std::ofstream f(path, std::ios::binary);
+  f << "# the frame's commands that bind targets and pipelines, draw, dispatch, copy, clear, wait, write or order (barriers, syncs), in the GPU's order of "
+    << total << " (\"upto k\" runs the draws and dispatches numbered up to k): number, list, command, what\n";
+  size_t lines = 0;
+  const auto args = [](const Command& c, int n) {
+    std::string text;
+    for (int k = 0; k < n; ++k) text += " 0x" + hex(c.a[k]);
+    return text;
+  };
+  for (const auto& [k, i, c] : order) {
+    const Recording& r = *recordings[i];
+    const Command& cmd = r.commands[c];
+    std::string what;
+    switch (cmd.op) {
+      case kSetRenderTargets: what = describe_targets(r, cmd); break;
+      case kSetPipelineState: {
+        const void* p = reinterpret_cast<const void*>(cmd.a[0]);
+        const std::string marker = compute_marker_of(p);  // (a compute pipeline's blocks name no program)
+        what = " [" + describe_pipeline(p) + (marker.empty() ? std::string() : " program " + marker.substr(0, 16)) + "]";
+        break;
+      }
+      case kDrawInstanced:
+      case kDrawIndexedInstanced:
+        what = " (" + std::to_string(cmd.a[0] & 0xFFFFFFFF) + " x " + std::to_string(cmd.a[1] & 0xFFFFFFFF) + ")";
+        break;
+      case kDispatch:
+        what = " (" + std::to_string(cmd.a[0] & 0xFFFFFFFF) + "," + std::to_string(cmd.a[1] & 0xFFFFFFFF) + "," + std::to_string(cmd.a[2] & 0xFFFFFFFF) + ")";
+        break;
+      case kExecuteIndirect: what = " (at most " + std::to_string(cmd.a[1] & 0xFFFFFFFF) + ")" + args(cmd, 4); break;
+      case 129: what = " (" + std::to_string(cmd.a[0] & 0xFFFFFFFF) + ")"; break;
+      case kClearRenderTargetView: what = describe_clear(r, cmd); break;
+      case kClearDepthStencilView:
+      case kClearUavUint:
+      case kClearUavFloat:
+      case kDiscardResource:
+      case kCopyBufferRegion:
+      case kCopyTextureRegion:
+      case kCopyResource:
+      case kCopyTiles:
+      case kCopyMemoryToMemory:
+      case kResolveSubresource:
+      case kWaitValue32:
+      case kWaitValue64:
+      case kWriteValue32:
+      case kWriteValue64:
+      case kResourceBarrier:
+      case kBarrier:
+      case kSyncTopOfPipe:
+      case kSyncBottomOfPipe: what = args(cmd, 4); break;
+      default: continue;
+    }
+    f << k << '\t' << i << '\t' << c << '\t' << op_name(cmd.op) << what << '\n';
+    ++lines;
+  }
+  return lines;
+}
+
 // Each recording translated again into a list of ours (made once, reset each time), command by
 // command as the title recorded it, and closed; then their parts (cut at their memory-value waits)
 // submitted in the order the frame submitted them (`steps`: recording, the part's first command),
@@ -6734,39 +6846,13 @@ void note_recording_targets(const Recording& r) {
 // meanwhile (its render thread is in the lab), so what the commands name is alive.
 void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
                        std::vector<void*>& lists) {
-  // "upto": each command's place in the GPU's order. A list's parts begin at its start and after
-  // each memory-value wait (cut_at_wait); they go in the frame's order of submission (steps),
-  // then those it did not submit, list by list (as below).
+  // "upto": each command's place in the GPU's order (gpu_order).
   std::vector<std::vector<uint64_t>> rank;
   if (g_op_limit.load(std::memory_order_relaxed) != UINT64_MAX) {
-    rank.resize(recordings.size());
-    std::vector<std::vector<uint32_t>> starts(recordings.size());
-    for (size_t i = 0; i < recordings.size(); ++i) {
-      const std::vector<Command>& cs = recordings[i]->commands;
-      rank[i].assign(cs.size(), UINT64_MAX);
-      starts[i].push_back(0);
-      for (uint32_t c = 0; c < cs.size(); ++c) {
-        if (cs[c].op == kWaitValue32 || cs[c].op == kWaitValue64) starts[i].push_back(c + 1);
-      }
-    }
-    uint64_t next = 0;
-    const auto place = [&](size_t i, uint32_t from) {
-      const std::vector<uint32_t>& st = starts[i];
-      const auto it = std::find(st.begin(), st.end(), from);
-      if (it == st.end()) return;
-      const uint32_t to = it + 1 == st.end() ? static_cast<uint32_t>(rank[i].size()) : *(it + 1);
-      for (uint32_t c = from; c < to && c < rank[i].size(); ++c) {
-        if (rank[i][c] == UINT64_MAX) rank[i][c] = ++next;
-      }
-    };
-    for (const auto& [i, from] : steps) {
-      if (i < recordings.size()) place(i, from);
-    }
-    for (size_t i = 0; i < recordings.size(); ++i) {
-      for (const uint32_t from : starts[i]) place(i, from);
-    }
+    uint64_t total = 0;
+    rank = gpu_order(recordings, steps, &total);
     std::lock_guard g(g_op_lock);
-    g_op_commands = next;
+    g_op_commands = total;
   }
   for (size_t i = 0; i < recordings.size(); ++i) {
     if (lists.size() <= i) lists.push_back(make_object<CommandList>(list_kind()));

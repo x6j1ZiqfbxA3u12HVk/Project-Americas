@@ -45,7 +45,8 @@ std::string g_forced_dir;           // and where its pictures go
 // The lab's "region x0 y0 x1 y1": statistics of that rectangle too (fractions of each target's
 // width and height, so one rectangle names the same place on targets of any size); x1 <= x0: off.
 float g_region[4] = {0, 0, 0, 0};
-std::string g_only;                 // the lab's "stats <text>": only targets whose label holds it, no pictures
+std::string g_only;                 // the lab's "stats <text>": only targets whose label holds it
+bool g_pictures = true;             // pictures saved too (not for "stats")
 
 bool dump_wanted() {
   static const bool on = GetEnvironmentVariableA("AMERICAS_DUMP_TARGETS", nullptr, 0) != 0;
@@ -200,9 +201,10 @@ void set_target_region(float x0, float y0, float x1, float y1) {
   g_region[0] = x0, g_region[1] = y0, g_region[2] = x1, g_region[3] = y1;
 }
 
-void force_target_dumps(bool on, const std::string& dir, const std::string& only) {
+void force_target_dumps(bool on, const std::string& dir, const std::string& only, bool pictures) {
   g_forced_dir = on ? dir : std::string();
   g_only = on ? only : std::string();
+  g_pictures = !on || only.empty() || pictures;
   g_forced = on;
 }
 
@@ -499,7 +501,7 @@ void dump_frame_targets() {
     char name[96];
     std::snprintf(name, sizeof name, "target-%02d-%ux%u-f%u.bmp", n, w, h, static_cast<unsigned>(t.view ? t.view : d.Format));
     const std::filesystem::path dir = g_forced_dir.empty() ? proc->logs_dir() : std::filesystem::path(g_forced_dir);
-    if (g_only.empty()) save(dir / name, rgb, w, h);
+    if (g_pictures) save(dir / name, rgb, w, h);
     logf("targets: %s (%s): %.1f%% of pixels not black; means %.4f %.4f %.4f %.4f, peaks %.3f %.3f %.3f %.3f; NaN %llu, infinite %llu, "
          "negative %llu",
          name, t.label.c_str(), 100.0 * lit / pixels, sum[0] / pixels, sum[1] / pixels, sum[2] / pixels, sum[3] / pixels, peak[0], peak[1],

@@ -672,6 +672,55 @@ depth means were two texels read as RGBA8. A texel's size now comes from the cop
 resource's row over its width), and a view's format is decoded only where its texel is that size;
 D16 and R16_UNORM are read as depth.
 
+## 13. The squares in the lit image: live frames only (runs 244-248)
+
+**Where they are.** The live frame's lit image #4bd4 (1280x720, f10, at 0x9d9b40000) has the
+squares. In one of them they are white 16 px blocks that form a "2" glyph, and a black block of
+about 128x128 at the bottom right, all on the 16 px grid. The upscaler's draw (CreatePipelineState
+VS 3332268145b6, PS a1888654bdb0) only carries them over: a textured quad that samples t255
+(#4bd4) into the 1920x1080 target.
+
+**Lab replays of the same frame do not show them.** Exposure, history and motion vectors are not
+the live frame's in a replay, so whatever is wrong only live disappears there. Run 244's first
+"replay with squares" was the live frame: its shot was taken before any replay. So the lab now
+keeps the live frame (replay.cpp):
+- `logs\lab\dump-live`: every target of the frame as it ran, written at capture before any
+  replay;
+- `logs\lab\commands.txt`: the frame's commands in the GPU's order (list.cpp
+  `write_frame_commands`):
+  - targets bound, pipelines (compute ones with their program);
+  - draws, dispatches, ExecuteIndirect with their arguments;
+  - clears, copies, waits, writes, barriers and syncs;
+- `texture <address>`: a title texture is added to the dumps, and kept over `resume` captures;
+- `upto <k> <texts>` saves its pictures in `lab\upto-<k>`; `count` takes texts separated by commas.
+
+**Ruled out (measured in the labs).**
+- *The cutscene's tile blur pass.* It has five steps:
+  1. a classification draw (80x45, 16ff80d5/b2bd80d5);
+  2. CS_ResetBlurArgs (5bd680d5);
+  3. CS_GenBlurArgs (fa1e80d5, 10x6 groups);
+  4. the blur, an indirect draw (1f2f80d5/0ce080d5) into #5dbc;
+  5. the composite, an indirect draw (9d1080d5/793580d5) of #5dbc into the upscaled target.
+
+  The title has a barrier between every step. The tiles it blurs match the classification:
+  769 of 777 composited tiles in the live frame, and the counts agree within each replay (936,
+  777). The zero tests read what they should: #5dbc 19.2% covered, #30e8 unchanged at 97.3%.
+- *The tiled lighting's geometry.* List 131 writes #4bd4 by ExecuteIndirect draws of 630380d5
+  and the class pixel programs (arguments at 0x1b481d60c00 +0x0-0x580; VS 7c7580d5, 47fc80d5,
+  40b080d5). All 180 draws have the same geometry: 180 vertex runs, 120 primitives. Which
+  pixels each class lights comes from stencil and depth: 790,711 pixel runs for 921,600 pixels.
+- *The classification.* e73780d5 (80x45 groups, 16 px tiles, a max in LDS) is lifted with
+  WaveSize 64 and its barrier. a53080d5 reduces it 10x6.
+
+**Suspects: per-tile inputs of the lighting that hold old tiles in live frames.**
+- t71, the 16 px sun shadow mask. In run 248's frame it is at 0xb25d60000. The shadow compute
+  163680d5 and its denoise be0880d5 make it: the denoise writes 0xb475e0000 and 0xb471e0000 in
+  turn.
+- t380, the tile flags: a typed buffer view (format 42) at 0xa0631fe00, 58,368 bytes.
+
+A tile left from an earlier camera cut would look like this. Next: `texture b25d60000` and
+`resume 1` in a lab, so that dump-live holds the live mask beside #4bd4's squares.
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.

@@ -171,6 +171,11 @@ void note_skip(const char* what);
 void replay_note_piece(const Recording& r, uint32_t from);
 uint64_t world_frame_number();
 void note_recording_targets(const Recording& r);
+// The frame lab: a frame's commands that bind targets and pipelines, draw, dispatch, copy, clear,
+// wait, write or order (barriers, syncs), one a line in the order the GPU runs them (numbered as
+// "upto" counts), into `path`; how many lines.
+size_t write_frame_commands(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
+                            const std::string& path);
 void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings, const std::vector<std::pair<size_t, uint32_t>>& steps,
                        std::vector<void*>& lists);
 // At a present: whether this is the frame the lab captured (AMERICAS_REPLAY); then the lab runs
@@ -183,8 +188,8 @@ void replay_note_world_draw();
 // (AMERICAS_DEBUG_BUFFER's slots now).
 void watch_pixel_program(const std::string& text);
 void report_debug_buffer_now();
-// The lab's "count <text>": queries around the matching draws of the next replay (list.cpp), then
-// their results logged ("lab count N:").
+// The lab's "count <texts>": queries around the draws of the next replay whose pipelines hold one
+// of the comma-separated texts (list.cpp), then their results logged ("lab count N:").
 bool arm_draw_counts(const std::string& text);
 // Frame lab "upto <k>": the next replay leaves out the draws and dispatches past the k-th command
 // in the order the GPU runs them (list.cpp); op_limit_report says how many ran of how many, the
@@ -202,8 +207,10 @@ void dump_frame_targets();
 // The frame lab: the targets of the last dump whose label holds one of the comma-separated texts
 // zeroed (CopyResource from a zeroed twin), done before it returns; how many.
 size_t clear_dumped_targets(const std::string& only);
-// The frame lab's "dump": targets noted and dumped without AMERICAS_DUMP_TARGETS, into `dir`.
-void force_target_dumps(bool on, const std::string& dir = {}, const std::string& only = {});
+// The frame lab's "dump": targets noted and dumped without AMERICAS_DUMP_TARGETS, into `dir`;
+// with `only` (comma-separated texts) only the targets whose label holds one, their pictures saved
+// only with `pictures` (the statistics always).
+void force_target_dumps(bool on, const std::string& dir = {}, const std::string& only = {}, bool pictures = false);
 // The lab's "region": statistics of a rectangle of each target too (fractions; x1 <= x0: off).
 void set_target_region(float x0, float y0, float x1, float y1);
 std::string skip_counts();
