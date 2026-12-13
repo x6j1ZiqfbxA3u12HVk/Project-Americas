@@ -43,7 +43,8 @@ void notify_storage_write(uint64_t address, uint64_t size);
 // (memory_ledger.h, where every piece of host GPU memory is registered).
 std::string host_memory_counts();
 // Called once a frame (PresentX): dropped textures are released some frames later; the textures
-// over memory the title gave away go, and the card's room is looked at (docs/notes/memory-plan.md,
+// over memory the title gave away go, and those written over since a T# named them that no slot
+// names (drop_stale), and the card's room is looked at (docs/notes/memory-plan.md,
 // "The plan (2026-12-11)").
 void bindings_frame_ended();
 // The title unmapped `bytes` of its memory at `address`, or mapped other pages there (gpu_memory's

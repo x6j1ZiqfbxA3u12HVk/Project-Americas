@@ -127,6 +127,7 @@ void Bindings::feedback_take() {
     const uint64_t frame = mark - 1;
     if (frame > t.last_use && frame <= frames) {
       t.last_use = frame;
+      t.written_since_named = false;  // read by a program since its bytes changed
       ++fb_totals.marks;
     }
   }

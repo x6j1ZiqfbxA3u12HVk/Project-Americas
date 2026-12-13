@@ -465,6 +465,93 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
      bindings' lock, though. The GPU's queued work can wait on a fence that a title thread
      signals, and that thread may need the lock, so the wait could deadlock.
 
+5. *Stale copies (2026-12-13; the user: "why 12 GiB of video memory when the Xbox has 8 GiB in
+   all?").*
+   - **Run 248, frame 2250, the last line before its crash.**
+     - The game: its pages 4.6 GiB and its allocations 3.0 GiB, 7.6 GiB in all (the Series S
+       gives 7.8).
+     - Ours on the card: 11.2 GiB.
+       - textures 4.6 GiB: 40,422 of them, 32,769 at frame 2159, so 7,600 more in 91 frames;
+       - targets 2.2 GiB;
+       - lazy tiles 1.2 GiB;
+       - ray-tracing structures 1.0 GiB;
+       - card pages 0.64 GiB;
+       - scratch 0.53 GiB;
+       - the driver's 0.9 GiB.
+     - Of the textures' 4.5 GiB, 2.8 GiB are textures over memory another texture describes:
+       inside a larger one, 17,139 (16,048 of them not at a level or slice of it), and partly
+       over one, 14,629.
+     - No texture was dropped for the budget until the commit limit. The textures' limit is the
+       commit room, all of it. The textures reached it (11.8 of 11.8 GiB), the game's next
+       64 KiB was refused, and it crashed (game+0xf10095). Run 247 ended the same way.
+   - **Why the copies stay.**
+     - `apply_title_writes` gives every texture under a write `last_use = frames`, storage writes
+       included. So a texture whose memory the game streams something else into looks used.
+     - Neither `droppable` nor the "memory reused" rule in `add_texture` ever finds it idle while
+       the streaming goes on.
+     - Yet on the console a write is not a use. A T# made before the write reads the new bytes.
+       The game uses it only if the bytes are its own again: streamed levels of that very texture.
+   - **How lifted programs reach a texture.** Only through the host slots of the game's
+     descriptor heaps:
+     - `native_view_refs` counts those slots;
+     - `image_of` caches T#s, and a released view leaves that cache (`image_keys`).
+     - A copy no slot names is therefore read by no program. If a slot names its T# again, the
+       copy is made again from the bytes there now.
+     - A copy written since a T# last named it needs an upload before any use anyway, so
+       dropping it costs a remake, not the bytes.
+   - **The rule (built).**
+     - `Texture::written_since_named` is set by each sign that its bytes changed:
+       - storage and title writes (`apply_title_writes`);
+       - the watch's writes and the CPU writes over hashed textures (`check_live`);
+       - the live check's and the watcher's changed checksums.
+     - It is cleared when a T# makes or names the texture, or when the feedback marks say a
+       program looked it up.
+     - At each frame's end, `drop_stale` drops the textures that are written since named, idle
+       (`droppable`: neither named nor written for 4 frames) and named by no slot. The cause is
+       "its bytes written over, named nowhere", with its made-again-within-60 s count.
+   - **Measured only, not dropped: such textures a slot still names.** The memory line counts
+     them, and those not idle yet.
+     - A slot may hold a stale T# the game will never read again: it overwrites slots only when
+       it reuses them.
+     - Or it may be a texture on screen whose levels are streaming in, read through a slot that
+       does not change. Nulling that slot would leave it black until the game wrote it again.
+     - The run's census says how much of the 2.8 GiB is which, before any rule for them.
+   - **Not changed.** The safety net. A margin kept for the rest has no measured basis: run 197's
+     dropped 44,718 copies, 43% of them asked for again. The rule should keep the textures from
+     reaching the net; the run shows whether it does.
+   - **Run 249 (the rule), against run 248 at the same storage point, 128,000 requests.**
+
+     | | run 248 | run 249 |
+     |---|---|---|
+     | textures alive | 37,274 | 26,846 |
+     | the texture pool | 4.3 GiB | 2.9 GiB |
+     | GPU local | 10.3 GiB | 9.7 GiB |
+     | process commit | 17.4 GiB | 16.1 GiB |
+
+     - The rule dropped 12,661 copies, and 6,397 of them were made again within 60 s (51%). Those
+       are textures the game streamed back to the same place and named again. While a copy is
+       gone no slot names it, so this costs a remake and a whole upload, not the picture.
+     - Idle copies the rule leaves, named by a slot, stayed at 0.1-0.5 GiB.
+     - The census's "inside a larger one" is mostly not second copies. The largest such texture,
+       a 1024x1024 at 0x6d7498000, has a copy of only its small levels (64 KiB), and 56
+       textures lie where its missing levels would be. The census now counts the textures whose
+       copy holds bytes the other's copy holds too (`copied_range`): the duplicates proper.
+     - Run 249 still ended at its cap, now 20.8 GiB: other programs held 2.6 GiB more commit at
+       its start than at run 248's. Process commit was 16.1 GiB and the title's pages 4.6 GiB.
+       - Video memory 9.6 GiB:
+         - textures 2.9 GiB;
+         - targets 2.2 GiB;
+         - the staging ring 1.2 GiB;
+         - lazy tiles 1.0 GiB;
+         - ray tracing 0.65 GiB;
+         - card pages 0.64 GiB;
+         - scratch 0.47 GiB;
+         - the driver's 0.9 GiB.
+       - GPU memory in RAM 1.2 GiB, of it the driver's command memory 0.86 GiB (802 host lists).
+       - Heaps 2.2 GiB.
+     - The page file on F: is set to a fixed 64 GiB, but F: has 57 GiB free, so Windows never
+       made it. Only C:'s 14 GiB page file is in use, and C: has 7 GB free.
+
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
 commit for video memory, so every GiB less on the card is a GiB less commit.

@@ -153,9 +153,6 @@ void layered_view(const uint32_t words[8], uint32_t slices, UINT mips, D3D12_SHA
 // not change is named again only on a view made, so it looks old (run 55: 21,154 of 30,660
 // textures dropped for the budget were made again within 60 s). Their memory is freed once the GPU is past them (reclaim); a shader that
 // still uses one asks for it again. The count dropped.
-// A texture made or named this recently is taken to be in use (the frames a miss takes to come
-// back as a texture and be read; #1 keeps its hosted textures idle 4 frames before they go).
-constexpr uint64_t kIdleFrames = 4;
 bool droppable(const Bindings* b, const Texture& t, uint64_t now) { return t.last_use + kIdleFrames <= b->frames && t.protect_until <= now; }
 // The video memory drop_least_used could free now (every texture it may drop).
 uint64_t droppable_bytes(const Bindings* b) {
@@ -168,7 +165,7 @@ uint64_t droppable_bytes(const Bindings* b) {
 }
 // Under the bindings' lock. Drops the textures `picked` (index, rank: as drop_least_used ranks them,
 // 0 its copy no longer held, 1 named in no title heap, 2 named; from drop_given_away, 3 its memory
-// unmapped by the game) in one pass. Their memory is
+// unmapped by the game; from drop_stale, 4 its bytes written over, named nowhere) in one pass. Their memory is
 // freed once the GPU is past them (reclaim). The count dropped.
 size_t drop_picked(Bindings* b, const std::vector<std::pair<size_t, int>>& picked) {
   if (picked.empty()) return 0;
@@ -186,7 +183,7 @@ size_t drop_picked(Bindings* b, const std::vector<std::pair<size_t, int>>& picke
     }
     b->dropped_at[old.address] = now;
     static constexpr Bindings::DropCause kCause[] = {Bindings::kDropUnmapped, Bindings::kDropBudget, Bindings::kDropBudget,
-                                                     Bindings::kDropGivenAway};
+                                                     Bindings::kDropGivenAway, Bindings::kDropStale};
     b->note_gone(old.address, kCause[rank]);
     b->budget_drops_named += rank == 2;
     const uint64_t vram = old.host_bytes ? old.host_bytes : old.size;  // what our copy takes (levels on demand: less)
@@ -308,6 +305,25 @@ void drop_given_away(Bindings* b) {
   const size_t n = drop_picked(b, picked);
   b->gone_drops += n;
   b->gone_bytes += bytes;
+}
+
+// Under the bindings' lock, at each frame's end: a copy whose title memory was written since a T#
+// last named it (written_since_named) holds what the memory held before; on the console its T#
+// would read the new bytes, which belong to another resource unless the game streamed this one's
+// own levels there (run 248: 40,422 copies, 2.8 GiB of them over memory another texture
+// describes, kept until the commit limit because writes counted as use). One that no slot of the
+// game's descriptor heaps names is read by no lifted program (they reach textures only through
+// those slots), and needs an upload before any use: it goes once idle (droppable). A slot naming
+// its T# again makes it anew from the bytes there then. One a slot still names stays: the slot
+// may be read every frame while its levels stream in (memory-plan.md, "Stale copies").
+void drop_stale(Bindings* b) {
+  const uint64_t now = GetTickCount64();
+  std::vector<std::pair<size_t, int>> picked;
+  for (size_t k = 0; k < b->textures.size(); ++k) {
+    const Texture& t = b->textures[k];
+    if (t.written_since_named && droppable(b, t, now) && native_view_refs(t.view) == 0) picked.emplace_back(k, 4);
+  }
+  drop_picked(b, picked);
 }
 
 // Under the bindings' lock, at each frame's end: the safety net, should our usage pass the limit
@@ -943,7 +959,10 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
   if (const shader::ImageBinding* it = b->images.find(words)) {
     if (!writable || (it->flags & shader::kImageHasUav)) {
       // Named again (a view made of it, or a miss): in use.
-      if (Texture* t = b->texture_of_view(it->srv)) t->last_use = b->frames;
+      if (Texture* t = b->texture_of_view(it->srv)) {
+        t->last_use = b->frames;
+        t->written_since_named = false;
+      }
       return;
     }
     b->images.erase(it);  // its views stay allocated (rare)

@@ -159,7 +159,7 @@ std::string Bindings::drop_line() const {
   for (int k = 0; k < kDropCauses; ++k) {
     if (!drops_by[k]) continue;
     text += (text.empty() ? "" : ", ") + std::string(kDropNames[k]) + " " + std::to_string(drops_by[k]);
-    if (k <= kDropGivenAway) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
+    if (k <= kDropStale) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
   }
   return text.empty() ? "none" : text;
 }
@@ -1255,6 +1255,7 @@ void bindings_frame_ended() {
     b.each_texture_over(at, at + bytes, [&](size_t k) { b.gone_views.insert(b.textures[k].view); });
   }
   drop_given_away(&b);
+  drop_stale(&b);
   look_at_room(&b);
 }
 
@@ -1272,6 +1273,23 @@ std::string levels_line(const std::vector<Texture>& textures) {
     saved += t.full_bytes > t.host_bytes ? t.full_bytes - t.host_bytes : 0;
   }
   return "levels on demand: " + std::to_string(on_demand) + " textures made from a held level (" + format_bytes(saved) + " not made)";
+}
+
+// The title bytes a texture's copy holds, [from, to): with levels on demand, those of its levels from
+// the first held one on (the levels it has no copy of may hold other resources: run 249's census,
+// 56 textures inside the place of a 1024x1024 texture's missing levels); else all of it.
+std::pair<uint64_t, uint64_t> copied_range(const Texture& t) {
+  const TextureLayout& l = t.layout;
+  if (!t.first_level || !l.mips || l.subresources.size() < l.mips) return {t.address, t.address + t.size};
+  uint64_t lo = UINT64_MAX, hi = 0;
+  for (size_t sub = 0; sub < l.subresources.size(); ++sub) {
+    if (sub % l.mips < t.first_level) continue;
+    const SubresourceLayout& r = l.subresources[sub];
+    lo = std::min(lo, r.offset);
+    hi = std::max(hi, r.offset + (r.in_tail ? l.block_bytes : r.size));
+  }
+  if (lo >= hi) return {t.address, t.address + t.size};
+  return {t.address + lo, t.address + hi};
 }
 
 // What the textures' video memory is (2026-12-09: 9.4 GiB of textures in run 81, more than a Series S
@@ -1314,6 +1332,9 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
   }
   uint64_t covered = 0, described = 0, shared_host = 0, reach = 0;
   size_t shared = 0;
+  // Of those over another's memory, the ones whose copy holds bytes the other's copy holds too
+  // (copied_range): the second copies proper, and the title bytes copied twice.
+  uint64_t twice_count = 0, twice_host = 0, twice_bytes = 0;
   // Of the pairs (one over another's memory, that other): which of the two was used (made, named
   // again or written: last_use) in the last kRecent frames. A copy of the pair idle that long is
   // a second copy nothing asked for lately (the one-copy work, memory-plan.md).
@@ -1346,6 +1367,16 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
     if (t->address < reach && owner) {
       ++shared;
       shared_host += t->host_bytes;
+      {
+        const auto [a_lo, a_hi] = copied_range(*t);
+        const auto [o_lo, o_hi] = copied_range(*owner);
+        const uint64_t lo = std::max(a_lo, o_lo), hi = std::min(a_hi, o_hi);
+        if (lo < hi) {
+          ++twice_count;
+          twice_host += t->host_bytes;
+          twice_bytes += hi - lo;
+        }
+      }
       const int how = t->address == owner->address && t->size == owner->size ? (t->desc.Format == owner->desc.Format ? kSameFormat : kOtherFormat)
                       : end <= reach                                          ? kInside
                                                                               : kPartly;
@@ -1393,7 +1424,8 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
   std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
   std::string text = "texture memory: " + format_bytes(host) + " on the card for " + format_bytes(covered) + " of title memory (" +
                      format_bytes(described - covered) + " of it described again by " + std::to_string(shared) + " textures, " +
-                     format_bytes(shared_host) + " on the card:";
+                     format_bytes(shared_host) + " on the card; of them over bytes the other's copy holds too " + std::to_string(twice_count) +
+                     " (" + format_bytes(twice_host) + " on the card, " + format_bytes(twice_bytes) + " of title memory copied twice):";
   for (int k = 0; k < kHow; ++k) {
     text += std::string(k ? "," : "") + " " + kHowNames[k] + " " + std::to_string(how_count[k]) + " (" + format_bytes(how_host[k]) + "; named " +
             std::to_string(how_named[k]) + ", over a named one " + std::to_string(how_over_named[k]) + ")";
@@ -1426,6 +1458,26 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
   }
   text += " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - census_start).count()) +
           " ms, under the bindings' lock)";
+  {
+    // Those written since a T# named them (memory-plan.md, "Stale copies"): drop_stale takes the
+    // idle ones named by no slot at each frame's end; the others are counted.
+    enum { kStaleBusy, kStaleSlot, kStaleNowhere, kStaleKinds };
+    static constexpr const char* kStaleNames[kStaleKinds] = {"in use these frames", "idle, named by a slot", "idle, named nowhere"};
+    uint64_t stale_host[kStaleKinds] = {}, stale_count[kStaleKinds] = {};
+    const uint64_t now = GetTickCount64();
+    for (size_t k = 0; k < order.size(); ++k) {
+      const Texture* t = order[k];
+      if (!t->written_since_named) continue;
+      const bool idle = t->last_use + kIdleFrames <= frames && t->protect_until <= now;
+      const int kind = !idle ? kStaleBusy : state[k] == kNamed ? kStaleSlot : kStaleNowhere;
+      stale_host[kind] += t->host_bytes;
+      ++stale_count[kind];
+    }
+    text += "; written since named:";
+    for (int k = 0; k < kStaleKinds; ++k) {
+      text += std::string(k ? "," : "") + " " + kStaleNames[k] + " " + std::to_string(stale_count[k]) + " (" + format_bytes(stale_host[k]) + ")";
+    }
+  }
   text += "; by format:";
   for (size_t k = 0; k < top.size() && k < 5; ++k) {
     text += " " + std::to_string(top[k].first) + " " + format_bytes(top[k].second.first) + " (" + std::to_string(top[k].second.second) + ")";

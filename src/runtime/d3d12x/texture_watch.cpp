@@ -82,6 +82,7 @@ void Bindings::watch() {
         if (w.now != w.checksum) {
           t.mark_whole();
           t.why = kWhyWatcher;
+          t.written_since_named = true;
           t.quiet = 0;
         }
       }
@@ -123,6 +124,7 @@ void Bindings::check_live() {
           t.watched = false;
           t.mark_whole();
           t.why = kWhyWatched;
+          t.written_since_named = true;
         }
         continue;
       }
@@ -143,6 +145,7 @@ void Bindings::check_live() {
         ++hashed_writes;
         t.mark_range(it->first, it->second);
         t.why = kWhyWatched;
+        t.written_since_named = true;
         t.quiet = 0;
       }
     }
@@ -161,6 +164,7 @@ void Bindings::check_live() {
     if (w.now != w.checksum) {
       t.mark_whole();
       t.why = kWhyLive;
+      t.written_since_named = true;
       t.quiet = 0;
     } else {
       ++t.quiet;
@@ -271,6 +275,7 @@ void Bindings::apply_title_writes() {
       Texture& t = textures[k];
       t.mark_range(w.address, w.end);
       t.last_use = frames;
+      t.written_since_named = true;
       t.why = w.live ? kWhyGpuWrite : kWhyCopy;
       if (w.live) t.quiet = 0;
     });

@@ -126,6 +126,11 @@ struct alignas(64) Texture {
   // physical pages (the GPU's own mappings place those) are hashed instead.
   bool watched = false;
   uint8_t why = 0;  // what last marked it dirty (kWhy*): the upload statistics
+  // Its title memory changed (a storage, CPU or GPU write, a page mapping, a changed checksum)
+  // since a T# last made or named it, or a program last looked it up: the bytes may be another
+  // resource's now. drop_stale drops such a copy when idle and named by no slot of the game's
+  // heaps (docs/notes/memory-plan.md, "Stale copies").
+  bool written_since_named = false;
   // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
   // writes mark their range; everything else marks the whole. Only the subresources there are
   // uploaded again (on the GPU path).
@@ -172,6 +177,9 @@ struct alignas(64) Texture {
 #pragma warning(pop)
 static_assert(offsetof(Texture, dirty_hi) + sizeof(uint64_t) <= 64, "the walked fields in one cache line");
 constexpr uint64_t kProtectMs = 60000;
+// A texture made, named or written this recently is taken to be in use (the frames a miss takes to
+// come back as a texture and be read; #1 keeps its hosted textures idle 4 frames before they go).
+constexpr uint64_t kIdleFrames = 4;
 
 struct Bindings;
 // Under the bindings' lock. With `held` (that lock, as the caller holds it), a texture made from
@@ -195,6 +203,9 @@ size_t drop_least_used(Bindings* b, uint64_t bytes);
 // Under the bindings' lock, at each frame's end (texture_make.cpp): the copies of textures the game
 // let go, and the safety net (drops while over the limit).
 void drop_given_away(Bindings* b);
+// Under the bindings' lock, at each frame's end (texture_make.cpp): the copies whose bytes were
+// written over since a T# named them, idle and named by no slot of the game's heaps.
+void drop_stale(Bindings* b);
 void look_at_room(Bindings* b);
 // Under the bindings' lock: moves the textures `ks` (reserved ones: is_movable) out of the pool
 // chunks they lie in into tiles of the chunks that do not drain, on the GPU: a copy of each into a
@@ -607,11 +618,11 @@ struct Bindings {
   // address within kProtectMs (a shader asked for it again: the drop cost a remake and an upload).
   // The cause by address of the textures dropped lately (counted when made again, then forgotten).
   enum DropCause : uint8_t {
-    kDropOverlap, kDropLevels, kDropBudget, kDropUnmapped, kDropGivenAway, kDropConsole, kDropTargetCopy, kDropCauses
+    kDropOverlap, kDropLevels, kDropBudget, kDropUnmapped, kDropGivenAway, kDropStale, kDropConsole, kDropTargetCopy, kDropCauses
   };
   static constexpr const char* kDropNames[kDropCauses] = {"memory reused", "a larger level held", "the budget",
                                                          "the budget, copy no longer held", "the game unmapped its memory",
-                                                         "console resource gone", "target copies"};
+                                                         "its bytes written over, named nowhere", "console resource gone", "target copies"};
   uint64_t drops_by[kDropCauses] = {}, refaults_by[kDropCauses] = {};
   struct Gone {
     uint64_t tick = 0;
