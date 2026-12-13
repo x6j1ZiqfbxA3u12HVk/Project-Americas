@@ -651,8 +651,12 @@ skipped (`set AMERICAS_SKIP_DRAWS=9d1080d5`), so they come from other passes:
 - Light blocks at the hair's top-left, in the upscaler's 1920x1080 target (37).
 
 An `upto` bisect on the chip (region 592,527-610,544 of target 22) read 0 for every prefix short
-of the whole frame (38465 commands), so the partial replays do not show this target. That has to
-be understood before the next bisect.
+of the whole frame (38465 commands). The one command left out at 38464 is the frame's last, a
+`dispatch(1,1,1)` (blocks f3fd9827722854fd), which cannot draw 16 px sun tiles. More likely the
+lighting writes the title memory under #07e0 through other host textures of it (the run counts
+34157 textures describing memory another one describes), and #07e0 is brought up to date only
+later, so no prefix shows the writes in it. To check before the next bisect: which textures the
+lighting binds over #07e0's memory, and whether `upto` must bring them together before its stats.
 
 **Run 243 itself ended at the memory limit.** Its lab `resume` crashed at frame ~1706 (game+0x465a75
 reading a reserved page of a mapped view, as run 216). The run's cap is what Windows had free to
