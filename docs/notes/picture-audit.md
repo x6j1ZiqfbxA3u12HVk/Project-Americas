@@ -383,9 +383,11 @@ argument buffer. Not yet looked at.
 
 ## 9. The haze: typed buffers read through raw views (2026-12-13, run 240's lab)
 
-Run 240's picture is washed out. The 1x1 exposure target (f2) reads 0.0028 / -8.45 / -7.49:
-exposure 2^-8.45, the scene brightened about 350 times. The whole exposure chain runs through
-typed buffers (PSV0 of the installed lifted programs):
+Run 240's picture is washed out. The 1x1 exposure target (f2) reads 0.0028 / -8.45 / -7.49.
+(Corrected by run 241: that is not over-exposure. Run 241, with the fix below, reads 0.0035 /
+-8.16 / -8.16, an ordinary multiplier for physically based light levels: it darkens. The haze is
+lighter in run 241 but still there, and its cause is not the exposure.) The whole exposure chain
+runs through typed buffers (PSV0 of the installed lifted programs):
 - ComputeSceneHistogramCS (cd7d80d5bae3): `buffer_atomic_add` into u17, a RWBuffer;
 - ComputeAverageLuminanceFromHistogramCS (c89b80d5ba35): `buffer_load_format_x` from u17,
   `buffer_store_format_xyzw` into u20;
@@ -438,6 +440,9 @@ decides (SRV). That needs the lift to say which heap reads are typed.
 
 ## 10. The black squares are hair tiles missing (run 237's picture)
 
+(Superseded by run 241's lab: the blocks are 8x8 tiles of the lit picture, section 11. The hair
+chain below was read, not measured.)
+
 Run 237's shot (`logs\lab\run237.bmp`, Lucia's back): the dark mass below her neck is her hair,
 with lighter blocks across it, and a ladder of dark stripes along her right shoulder. The blocks
 are tiles of the tiled hair pass that are missing or wrong, not black pixels. The tiled hair chain:
@@ -456,6 +461,75 @@ does skip texture clears.
 Next: a lab capture in a scene with hair. Then `count 9d1080d5` and `count 793580d5` (the tile
 draws' vertex and pixel counts per class), and stats of the hair targets after each pass
 (`upto`).
+
+## 11. The blocks: compute lanes in another order than the console's (run 241's lab, fixed)
+
+**What run 241 showed.** Frame 2046 (Jason seated, dusk). The shot has bright orange 8 px blocks
+along his jumpsuit's legs and rims on his arms.
+- The G-buffer targets (05 f29, 06-08 f28) are clean. The blocks first appear in the lit HDR
+  target (21, 1280x720 f10, #9498).
+- Edges in that target sit on multiples of 8 px: summed gradients at x mod 8 = 0 are 2.3 times
+  the mean, the other phases 0.75-0.86.
+- The tiled lighting is not the grid:
+  - VS_TiledLighting (7c7580d5) draws 128 px tiles, 60 a draw, each with 180 vertex runs.
+  - Its tiles test class bits (t85, t86) and the tile's sun amount (t87: mode 1 > 0, mode 2 == 0).
+  - The class depth (0x37800080 steps) selects the pixels.
+- The lighting pixel programs take the sun's visibility from a screen mask: t71, squared, with
+  the 16 px tile flags of t380 (bit 14: filter with the neighbours by depth). The sun's term is
+  made only where that mask is above 0.
+- That mask comes from:
+  - CS_GenerateShadowMasks_Checkerboard_NoHair (163680d5): numthreads(4, 8), wave32, one 8x8
+    screen tile a group, whole-quad mode, 7 quad reads, 17 lane reads, 13 ballots;
+  - then CS_DenoiseShadowMaskLDSPacked (be0880d5): 8x8, LDS, quad reads.
+
+**The cause, measured on this PC.** A console wave holds a group's threads in rows: lane
+= x + X y. A quad is four lanes of a row; the code (s_wqm, v0 and v1 read directly) shows no
+remap. The GDK says the same: Xfest 2022 GR06 sends developers who want 2x2 compute quads to
+remap the thread index themselves. D3D12 makes a 2D group's quads 2x2, and AMD's driver places
+its lanes so, even without quad reads. A probe of one group (scratch quadprobe, this session) gives:
+
+| numthreads | lanes of threads 0-7 | QuadReadAcrossY of (0,0) | WaveReadLaneAt(5) |
+|---|---|---|---|
+| 4 x 8 | 0 1 4 5 2 3 6 7 | (0,1) | thread (3,0) |
+| 32 x 1, x = i % 4, y = i / 4 | 0-7 | (2,0), the console's | thread (1,1), the console's |
+
+So every lifted compute program with a group more than one row deep reads the wrong lanes:
+- across Y and the diagonal read another thread;
+- lane reads, lane indices, ballot bits, prefixes and first lanes name other threads;
+- a compute program's derivatives and implicit-LOD samples come from other neighbours.
+
+In the shadow mask that is the checkerboard's fill and the scalarised loops; in the depth
+pyramids, mip chains and min/max dilates it is the 2x2 reductions.
+
+**The fix (lift.cpp, 2026-12-13).**
+- In the PC form, a compute program of more than one row whose finished code has any wave or quad
+  operation, a derivative, or an implicit-LOD sample is lifted again: `kLinearLanesHint`.
+- The group is declared as one row of X·Y·Z threads. x, y and z are made from the flat index, and
+  SV_DispatchThreadID is made as group id times size plus that.
+- A one-row group with quads needs a multiple of 4 threads; the one 9x9 program
+  (CS_SurfacePrimitivesOptimized: a first-lane read and WaveActiveAnyTrue) keeps its shape.
+- The console form is unchanged.
+- The runtime takes a compute pipeline's group size from the console program
+  (COMPUTE_NUM_THREAD in the deserialized packet at +12 and +16, or the container's program
+  record), not the DXIL. Dispatches counted in threads keep the console's grid.
+
+Test `dxil_one_row_group_keeps_the_consoles_lanes`: one row gives 0 of 160 values unlike the
+console's; the 4 x 8 group gives 112.
+
+**Reach.**
+- 869 installed lifted compute programs are more than one row deep. 341 are now one row and
+  installed (`cache\shaders\lifted-before-lanes-1213` keeps the old files).
+- 155 of those 341 are in runs' used set, among them:
+  - the depth pyramids (InitDepthPyramid3x3, DepthPyramid4);
+  - the mip chains (Texture2DMipmap2/3/4);
+  - MinMaxDilate 1x1/3x3/5x5, ComputeMinMax, DOF2TileClassificationDownsample8x8;
+  - both shadow-mask programs, the shadow denoise;
+  - TemporalResolve2 FrameStatistics.
+- The other 518 lift to the same bytes as before. 10 differ by unrelated lifter changes and were
+  left as they were.
+
+**Next run:** the blocks and the sun's shadow edges on the legs; the depth pyramid's users
+(occlusion: objects popping); mip chains (blurred or wrong distant textures).
 
 ## Not yet looked at
 

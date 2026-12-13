@@ -147,6 +147,10 @@ struct PipelineState : Object {
   std::atomic<uint64_t> compute_missing_at{0};  // its program was not precompiled at this tick
   std::atomic<bool> compute_urgent{false};  // a dispatch waited: moved to the front once
   std::atomic<uint32_t> compute_threads[3] = {0, 0, 0};  // its program's group size (DXIL's PSV0), 0: not known
+  // The console program's group size (its registers: COMPUTE_NUM_THREAD_X/Y/Z), 0: not known. A
+  // dispatch counted in threads takes it: a lifted program may declare its group as one row
+  // (lift.cpp, kLinearLanesHint), which its DXIL's PSV0 says.
+  std::atomic<uint32_t> console_threads[3] = {0, 0, 0};
   std::shared_ptr<const HostSplit> split;  // a program run in parts: set before host_compute
   uint32_t console_programs = 0;  // slot 57: GPU programs given by address
   std::string console_name;       // slot 57: the saved blocks' file, and the programs' markers
@@ -765,6 +769,9 @@ bool compute_group_size(const void* object, uint32_t out[3]) {
   Object* o = object_of_kind(object, pipeline_kind());
   if (!o || !static_cast<const PipelineState*>(o)->compute) return false;
   const auto* p = static_cast<const PipelineState*>(o);
+  // The console's (what the title's dispatch counts in), else its DXIL's.
+  for (int i = 0; i < 3; ++i) out[i] = p->console_threads[i];
+  if (out[0] && out[1] && out[2]) return true;
   for (int i = 0; i < 3; ++i) out[i] = p->compute_threads[i];
   return out[0] && out[1] && out[2];
 }
@@ -1200,6 +1207,7 @@ HRESULT create_compute_pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, u
       for (const shader::NativeBlob& b : console->blobs) {
         for (const shader::NativeProgram& prog : b.programs) {
           if (prog.stage != shader::HwStage::Cs || !p->compute_layout.empty()) continue;
+          for (int i = 0; i < 3; ++i) p->console_threads[i] = prog.cs_threads[i];
           for (const shader::RootArrival& r : prog.root_layout) {
             if (r.root == 4) continue;  // a static sampler: no user data
             bool seen = false;
@@ -2625,7 +2633,20 @@ void capture_console_blocks(PipelineState* p, const void* desc, bool compute) {
   };
   // The packet: its render-state group (depth, stencil, target mask, blend). The pipeline
   // metadata: the input layout.
-  if (take(words[1], words[2], false) && !compute) read_render_state(block, *console);
+  // (A compute pipeline's packet, 28 bytes as an FSPX's registers: COMPUTE_NUM_THREAD_X and _Y
+  // at +12, x | y << 16, _Z at +16, its low half; shader/console_program.cpp read_fspx_shader.)
+  if (take(words[1], words[2], false)) {
+    if (!compute) {
+      read_render_state(block, *console);
+    } else if (block.size() >= 20) {
+      uint32_t xy = 0, zf = 0;
+      std::memcpy(&xy, block.data() + 12, 4);
+      std::memcpy(&zf, block.data() + 16, 4);
+      p->console_threads[0] = xy & 0xFFFF;
+      p->console_threads[1] = xy >> 16;
+      p->console_threads[2] = zf & 0xFFFF;
+    }
+  }
   if (take(words[3], words[4], false) && !compute) read_input_layout(block, *console);
   for (int stage = 0; stage < (compute ? 1 : kStages); ++stage) {
     const uint64_t* e = words + 5 + 4 * stage;

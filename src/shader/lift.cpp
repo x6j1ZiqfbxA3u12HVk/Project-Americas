@@ -129,6 +129,8 @@ struct Lifter {
   std::array<S, 128> s{};
   std::array<Value, 256> v{};
   bool wave64 = true;
+  bool linear_lanes = false;  // kLinearLanesHint: the group declared as one row (compute's entry)
+  bool derivatives = false;   // a derivative made (derivative(): DXIL's `unary` 83-86)
   Value scc = kNone;  // the scalar condition (i1), where an instruction set it as the lifter models
   // SCC from `s_andn2 sN, sN, exec` (a divergent loop's mask, the lanes leaving dropped): whether any
   // lane is left; sN, until the next instruction (kNone: no such SCC).
@@ -169,6 +171,10 @@ struct Lifter {
   // A typed UAV a 32-bit atomic met (InterlockedAdd on an RWBuffer<uint>): D3D allows typed atomics on
   // R32_UINT/SINT only, so its elements are u32 x 1 (learned, by its PSV0 resource; lifted again).
   static constexpr uint32_t kU32Hint = 0xA0000;
+  // (At place 0) the PC form of a compute program of more than one row of threads whose code
+  // reads lanes by their place (lane_placed): one row of all its threads, x, y and z from the
+  // flat index as the console's waves hold them (learned after a lift; the program lifted again).
+  static constexpr uint32_t kLinearLanesHint = 0xB0000;
   // A target a uniform jump reaches inside a region opened after the jump (by its offset): the
   // back end's tail merge of a straight stretch up to an EXEC restore. The jumping path lifts its
   // own copy of the stretch (tail_copy).
@@ -2496,7 +2502,14 @@ struct Lifter {
       m.set_mesh(p.ms_threads, 1, 1, mesh_max_v, mesh_max_p, 2);
       if (!vs_declare(m, ms_io, vs, error)) return false;
     } else {
-      m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
+      // The console's waves hold a group's threads in rows (lane = x + X y + X Y z, a quad four
+      // lanes of a row); D3D12 groups more than one row deep into 2x2 quads, and AMD's driver
+      // places their lanes so (the lab, 2026-12-13: numthreads(4, 8) puts threads 0, 1, 4, 5 in
+      // lanes 0-3). Where the code reads lanes by their place (kLinearLanesHint), one row.
+      linear_lanes = form == LiftForm::Pc && p.stage == HwStage::Cs && hints && hints->count({0, kLinearLanesHint});
+      const uint32_t threads = p.cs_threads[0] * p.cs_threads[1] * p.cs_threads[2];
+      if (linear_lanes) m.set_compute(threads, 1, 1, p.wave32 ? 32 : 64);
+      else m.set_compute(p.cs_threads[0], p.cs_threads[1], p.cs_threads[2], p.wave32 ? 32 : 64);
     }
     // The console compiler takes wave32 from the front end's options, not WaveSize: the
     // GDK's `-D__XBOX_ENABLE_WAVE32=1` (gpu-overview.md, "Xbox shader compiler directive") is
@@ -2579,14 +2592,27 @@ struct Lifter {
     }
     if ((rsrc2 >> 10) & 1) s[next++] = {SKind::Unknown};
     const uint32_t tid = (rsrc2 >> 11) & 3;
-    for (uint32_t axis = 0; axis <= tid && axis < 3; ++axis) v[axis] = tid_v[axis] = m.thread_id_in_group(axis);
+    if (linear_lanes) {
+      // One row (kLinearLanesHint): x, y and z from the flat index, as the console's lanes hold them.
+      const Value flat = m.thread_id_in_group(0);
+      const uint32_t row = p.cs_threads[0], plane = p.cs_threads[0] * p.cs_threads[1];
+      for (uint32_t axis = 0; axis <= tid && axis < 3; ++axis) {
+        Value t = axis == 0 ? flat : m.bin(dxil::Bin::UDiv, flat, m.u32(axis == 1 ? row : plane));
+        if (axis < 2) t = m.bin(dxil::Bin::URem, t, m.u32(p.cs_threads[axis]));
+        v[axis] = tid_v[axis] = t;
+      }
+    } else {
+      for (uint32_t axis = 0; axis <= tid && axis < 3; ++axis) v[axis] = tid_v[axis] = m.thread_id_in_group(axis);
+    }
     // A group of one thread whose code still reads v0: SV_GroupIndex (the console compiler folds
     // SV_GroupThreadID to 0 there, not the flattened index; 300f1cf7's `if (index == 0)`).
     if (tid_v[0] != kNone && p.cs_threads[0] == 1 && p.cs_threads[1] == 1 && p.cs_threads[2] == 1) v[0] = tid_v[0] = m.flat_thread_id_in_group();
     // SV_DispatchThreadID: the console compiler writes it as group id * group size + thread id
     // (add() reads that back; 02421fab). Made here, as DXC has it, in axis order; unused ones go.
+    // (One row: SV_DispatchThreadID is the row's, so the sum is made here.)
     for (uint32_t axis = 0; axis < 3; ++axis) {
-      if (gid_v[axis] != kNone && tid_v[axis] != kNone) dispatch_v[axis] = m.thread_id(axis);
+      if (gid_v[axis] == kNone || tid_v[axis] == kNone) continue;
+      dispatch_v[axis] = linear_lanes ? m.add(m.mul(gid_v[axis], m.u32(p.cs_threads[axis])), tid_v[axis]) : m.thread_id(axis);
     }
     dispatch_block = m.current();
     return true;
@@ -5056,6 +5082,7 @@ struct Lifter {
     for (const auto& d : kDerivs) {
       if (a->second.pattern != d[0] || b->second.pattern != d[1]) continue;
       done = true;
+      derivatives = true;
       return write_v(x, dx_f32(d[2], {f32(a->second.val)}), true);
     }
     return true;
@@ -9554,6 +9581,21 @@ struct Lifter {
 
 namespace {
 std::atomic<uint64_t> attempts{0};
+
+// Whether a finished module reads lanes by their place in the wave: quad reads, lane reads and
+// indices, ballots, prefixes, reductions (which threads share a wave), implicit-derivative samples
+// (a compute program's quads); its derivatives are `unary` calls (Lifter::derivatives says).
+bool lane_placed(const dxil::Module& m) {
+  for (const dxil::Module::FunctionInfo& f : m.functions()) {
+    if (!f.used || f.body) continue;
+    const std::string_view n = f.name;
+    for (const std::string_view k : {"dx.op.wave", "dx.op.quad", "dx.op.sample.", "dx.op.sampleBias.", "dx.op.sampleCmp.", "dx.op.sampleCmpBias.",
+                                     "dx.op.calculateLOD."}) {
+      if (n.substr(0, k.size()) == k) return true;
+    }
+  }
+  return false;
+}
 }  // namespace
 
 uint64_t lift_attempts() { return attempts.load(); }
@@ -9681,6 +9723,18 @@ bool lift(const NativeProgram& program, std::span<const uint32_t> original, cons
         if (m.resolve(x) == x) again = hints.emplace(std::make_pair(q.at, Lifter::kQuadHint), char{1}).second || again;
       }
       if (again) continue;
+      // A PC-form compute program of more than one row whose code reads lanes by their place:
+      // lifted again as one row, the console's lane order (kLinearLanesHint). (D3D12 asks a
+      // one-row group that uses quads for a multiple of 4 threads.)
+      const uint32_t threads = program.cs_threads[0] * program.cs_threads[1] * program.cs_threads[2];
+      if (form == LiftForm::Pc && program.stage == HwStage::Cs && threads != program.cs_threads[0] && threads % 4 == 0 &&
+          !hints.count({0, Lifter::kLinearLanesHint})) {
+        if (!m.finish(error)) return false;
+        if (l.derivatives || lane_placed(m)) {
+          hints.emplace(std::make_pair(size_t{0}, Lifter::kLinearLanesHint), char{1});
+          continue;
+        }
+      }
       if (program.stage == HwStage::Ps && !l.ps.stand_ins_gone(m, error)) return false;
       // A descriptor's dwords used as data other than GetDimensions' fields: not lifted.
       if (!l.stand_ins.empty()) {

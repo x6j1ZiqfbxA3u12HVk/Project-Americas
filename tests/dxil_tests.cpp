@@ -152,6 +152,54 @@ TEST_CASE(dxil_own_module_runs_on_the_gpu) {
   CHECK(wrong == 0);
 }
 
+// The lift's one-row layout (lift.cpp, kLinearLanesHint): a group of 4 x 8 threads declared as
+// one row of 32, x and y from the flat index, holds them in its lanes as the console's waves do
+// (lane = x + 4 y, a quad four lanes of a row): QuadReadAcrossX / Y / Diagonal read x ^ 1, x ^ 2,
+// x ^ 3 of the same row and lane 5 is thread (1, 1). The same group declared 4 x 8 is printed
+// beside it: D3D12 makes its quads 2 x 2 (AMD's driver places its lanes so).
+TEST_CASE(dxil_one_row_group_keeps_the_consoles_lanes) {
+  using namespace am::shader::dxil;
+  std::string why;
+  if (!am::host::dxc_available(&why)) return;
+  for (int rows = 0; rows < 2; ++rows) {  // one row (the lift's), then the group as declared
+    Module m;
+    if (rows == 0) m.set_compute(32, 1, 1, 32);
+    else m.set_compute(4, 8, 1, 32);
+    m.at(0);
+    m.bind_cbuffer(0, 0, 80);
+    const Value mem = m.bind_raw_buffer(ResourceClass::Uav, 0, 0);
+    const Value flat = rows == 0 ? m.thread_id_in_group(0) : m.flat_thread_id_in_group();
+    const Value x = rows == 0 ? m.bin(Bin::URem, flat, m.u32(4)) : m.thread_id_in_group(0);
+    const Value y = rows == 0 ? m.bin(Bin::UDiv, flat, m.u32(4)) : m.thread_id_in_group(1);
+    const Value me = m.add(x, m.mul(y, m.u32(100)));
+    const Value lane = m.dx_call(111, "waveGetLaneIndex", kNone, m.i32(), {}, Attr::ReadOnly, {});
+    std::vector<Value> out = {lane};
+    for (uint8_t k = 0; k < 3; ++k) out.push_back(m.dx_call(123, "quadOp", m.i32(), m.i32(), {m.i32(), m.i8()}, Attr::None, {me, m.u8(k)}));
+    out.push_back(m.dx_call(117, "waveReadLaneAt", m.i32(), m.i32(), {m.i32(), m.i32()}, Attr::None, {me, m.u32(5)}));
+    const Value at = m.mul(flat, m.u32(20));
+    m.raw_store(mem, at, {out[0], out[1], out[2], out[3]}, 4);
+    m.raw_store(mem, m.add(at, m.u32(16)), {out[4]}, 4);
+    m.ret();
+    const am::host::CompileResult c = assemble(m);
+    if (!c.ok) std::printf("    rows %d: refused %s\n", rows, c.messages.substr(0, 600).c_str());
+    CHECK(c.ok);
+    if (!c.ok) return;
+    const am::test::GpuRun g = am::test::run_compute(c.dxil, 1, std::vector<uint32_t>(40, 0), std::vector<uint32_t>(32 * 5, 0), 64);
+    if (!g.ran) {
+      std::printf("    not run: %s\n", g.why.c_str());
+      return;
+    }
+    uint32_t unlike = 0;
+    for (uint32_t t = 0; t < 32; ++t) {
+      const uint32_t tx = t % 4, ty = t / 4, want[5] = {t, (tx ^ 1) + 100 * ty, (tx ^ 2) + 100 * ty, (tx ^ 3) + 100 * ty, 101};
+      for (uint32_t k = 0; k < 5; ++k) unlike += g.memory[t * 5 + k] != want[k];
+    }
+    std::printf("    %s: %u of 160 values unlike the console's (thread 2: lane %u, across Y %u)\n", rows == 0 ? "one row of 32" : "4 x 8 as declared", unlike,
+                g.memory[2 * 5], g.memory[2 * 5 + 2]);
+    if (rows == 0) CHECK(unlike == 0);
+  }
+}
+
 // HLSL compiled by our own compiler (shader/dxil/hlsl.h): a macro, a helper inlined, a loop, an
 // if/else and a goto, through the tests' bindings. Checked against the CPU.
 TEST_CASE(dxil_hlsl_subset_runs_on_the_gpu) {

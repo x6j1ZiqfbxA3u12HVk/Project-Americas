@@ -103,7 +103,8 @@ std::string describe_depth_state(const void* pipeline);
 std::string compute_marker_of(const void* pipeline);
 // Whether a pipeline is a mesh pipeline (a mesh program and a pixel shader: DispatchMesh draws it).
 bool pipeline_is_mesh(const void* pipeline);
-// A compute pipeline's group size (from its program's DXIL, once made); false when not known.
+// A compute pipeline's group size as the console program declares it (its registers), else its
+// DXIL's once made; false when neither is known.
 bool compute_group_size(const void* pipeline, uint32_t out[3]);
 
 // xg.cpp: xg_xs.dll, the console's texture layout library.
