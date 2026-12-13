@@ -80,8 +80,8 @@ bool read_gpu(uint64_t address, void* to, uint64_t size);
 inline std::atomic<uint64_t> g_read_no_ram_bytes{0};
 ID3D12PipelineState* upload_texels_pipeline();
 // The same program reading a raw copy of the bytes (Upload::staged) through its own root
-// signature: 12 root constants (b0), the upkeep's upload buffer (a root SRV, t0), the staging
-// buffer (a root UAV, u0).
+// signature: 12 root constants (b0), the upkeep's upload buffer (a root SRV, t0); the textures'
+// views from the heap set (ResourceDescriptorHeap).
 ID3D12RootSignature* upload_staged_root();
 ID3D12PipelineState* upload_staged_pipeline();
 bool gpu_uploads_on();
@@ -227,6 +227,14 @@ bool copy_held(const Texture& t);
 // Textures whose title memory holds only their smaller levels are made as reserved textures with
 // memory from the first held level on (default; AMERICAS_LEVELS_ON_DEMAND=0: off).
 bool levels_on_demand();
+// The unsigned format of a texture's element (a compressed format's block) of the same size, which
+// the upload program writes it through; UNKNOWN for none.
+DXGI_FORMAT texel_write_format(DXGI_FORMAT f);
+// Whether a title texture of host format `f` is made for the upload program to write
+// (docs/notes/memory-plan.md section 6, cut 1): with unordered access and `casts`, its castable
+// list, which holds its element's unsigned format and its family's other typed formats (an
+// explicit list must name every format a view takes). False: made as before, uploaded on the CPU.
+bool title_texture_writable(ID3D12Device* device, DXGI_FORMAT f, std::vector<DXGI_FORMAT>* casts = nullptr);
 // Larger levels arrived for reserved texture `resource` (made from level `first_now` on): memory
 // of their own for levels [from, first_now), mapped on the host queue now (before any upload
 // recorded later), held by the texture; `bytes`: that memory. False when the device refuses (then
@@ -471,9 +479,8 @@ struct Bindings {
   // Buffers the GPU may still read (uploads), each with the fence value after the lists that use
   // them; kPending until those lists are submitted.
   static constexpr uint64_t kPending = UINT64_MAX;
-  // The upkeeps' upload and staging memory: one heap each, sized to what the upkeeps ask (made
-  // anew, twice the size, when an upkeep's buffer does not fit), handed out in submission order as
-  // a ring. An upkeep's buffer is placed in it (CreatePlacedResource: no allocation, no zeroing)
+  // The upkeeps' upload memory: one heap, sized to what the upkeeps ask (made anew, twice the
+  // size, when an upkeep's buffer does not fit), handed out in submission order as a ring. An upkeep's buffer is placed in it (CreatePlacedResource: no allocation, no zeroing)
   // and its span is free again once the GPU is past it (reclaim). Made and released for every
   // upkeep, those buffers piled up under memory pressure (run 55: 2.1 GiB of staging buffers and
   // 1.8 GiB of upload buffers alive, most waiting for the release thread, video memory past its
@@ -493,10 +500,10 @@ struct Bindings {
     uint64_t window_peak = 0, window_asks = 0;
   };
   static constexpr uint64_t kRingWindow = 600;
-  Ring upload_ring, staging_ring;
-  // A buffer of `size` bytes placed in `ring` (upload: CPU-written; else the GPU's UAV staging),
-  // and the heap and span end it holds (for ring_done); null when the device refuses the heap.
-  ComPtr<ID3D12Resource> ring_buffer(Ring& ring, uint64_t size, bool cpu_written, ComPtr<ID3D12Heap>& heap, uint64_t& end);
+  Ring upload_ring;
+  // A buffer of `size` bytes placed in `ring`, which the CPU writes, and the heap and span end it
+  // holds (for ring_done); null when the device refuses the heap.
+  ComPtr<ID3D12Resource> ring_buffer(Ring& ring, uint64_t size, ComPtr<ID3D12Heap>& heap, uint64_t& end);
   // The GPU is past the buffer placed at the span ending at `end` of `heap`.
   static void ring_done(Ring& ring, const ID3D12Heap* heap, uint64_t end);
   struct Retired {
@@ -507,6 +514,7 @@ struct Bindings {
     Ring* ring = nullptr;  // a ring's buffer (ring_buffer): its span freed, not pooled
     ComPtr<ID3D12Heap> ring_heap;
     uint64_t ring_end = 0;
+    std::vector<uint32_t> views;  // the upload program's views of the textures it wrote (helper slots)
   };
   static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
   uint64_t uploads_deferred = 0;
@@ -525,14 +533,9 @@ struct Bindings {
 
   ComPtr<ID3D12Resource> upload_buffer(uint64_t size);
 
-  // The GPU uploads' staging buffers (video memory the upload program writes), pooled the same way.
-  std::multimap<uint64_t, Pooled> staging_pool;
-  uint64_t staging_pool_bytes = 0;
-  ComPtr<ID3D12Resource> staging_buffer(uint64_t size);
-
-  // Whether the memory segment (local: staging buffers; non-local: upload buffers) is within
-  // DXGI's budget, less a small reserve (AMERICAS_POOL_RESERVE_MB, 256 by default): the pools
-  // keep what the GPU is done with while it is, and let go of all of it when it is not.
+  // Whether the memory segment (non-local: upload buffers) is within DXGI's budget, less a small
+  // reserve (AMERICAS_POOL_RESERVE_MB, 256 by default): the pool keeps what the GPU is done with
+  // while it is, and lets go of all of it when it is not.
   // (Before 2026-12-02: at most 256 MiB a pool, a fixed cap: a burst's 256 MiB upload buffer was
   // made again for each burst, 50-74 ms of an upkeep, run 1202-1522; HANDOFF rule 4.)
   static bool within_budget(DXGI_MEMORY_SEGMENT_GROUP group);
@@ -541,20 +544,17 @@ struct Bindings {
   // what runs out on this PC (15.9 GiB), RAM is (run 1203-0336: 0.4-1.6 GiB free, 1.5 GiB of it
   // in upload buffers, the device reset there with no work of ours stalled).
   static bool ram_room(uint64_t bytes);
-  // A retired buffer the GPU is done with: kept for upload_buffer / staging_buffer, at most two of
+  // A retired buffer the GPU is done with: kept for upload_buffer, at most two of
   // a size (what the upkeeps use again: a burst's buffer, and the one before it), while its memory
   // is within budget (within_budget); else released with the rest of its pool. Keeping all of it
   // up to the budget took the memory the lazy pool's tiles needed ("no room for more lazy-pool
   // tiles", run 1202-1619).
   static constexpr size_t kKeptPerSize = 2;
-  // At each reclaim: the pools are a cache of idle buffers, let go when memory is short (as the
-  // reference's residency.rs trims idle upload storage under pressure, ref/jaxe-main): the upload
-  // pool when Windows signals low memory or less RAM is free than the pool holds (it never keeps
-  // more idle than is left), the staging pool when video memory is over its budget. And a buffer
-  // no upkeep took again within kPoolIdleMs goes too: a burst's buffers serve the bursts close
-  // after it (what the pools are for), not the quiet after them. Run 10 kept 572 MiB of staging
-  // buffers in video memory and 338 MiB of upload buffers in RAM at the world's start so, with
-  // nothing uploading (user, 2026-12-08: both to go).
+  // At each reclaim: the pool is a cache of idle buffers, let go when memory is short: when Windows
+  // signals low memory or less RAM is free than the pool holds (it never keeps more idle than is
+  // left). And a buffer no upkeep took again within kPoolIdleMs goes too: a burst's buffers serve
+  // the bursts close after it (what the pool is for), not the quiet after them. Run 10 kept 338 MiB
+  // of upload buffers in RAM at the world's start so, with nothing uploading (user, 2026-12-08).
   static constexpr uint64_t kPoolIdleMs = 1000;
   void trim_pools_under_pressure(std::vector<ComPtr<ID3D12Resource>>& dead);
   void recycle(ComPtr<ID3D12Resource>& r);
@@ -669,7 +669,7 @@ struct Bindings {
   // The first ready() after the reattach: the device objects again.
   void renew();
 
-  // `fresh`: every byte is written before it is read (upload and staging buffers): not zeroed
+  // `fresh`: every byte is written before it is read (upload buffers): not zeroed
   // (CREATE_NOT_ZEROED). Zeroed, a 128 MiB upload buffer cost ~90 ms of an upkeep on the
   // submitting thread (run 1202-1200: "begin 92 ms" of 139; research vram-and-amd-features item 4).
   ComPtr<ID3D12Resource> buffer(uint64_t size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags,
@@ -706,7 +706,7 @@ struct Bindings {
     std::vector<UINT> rows;
     std::vector<UINT64> row_bytes;
     bool first = false;  // its texture's first upload (Texture::uploaded was false)
-    bool gpu = false;   // read and detiled on the GPU into the upkeep's staging buffer (fp's offsets)
+    bool gpu = false;   // read and detiled on the GPU, written into the texture by the upload program
     bool shared = false;  // in the upkeep's one upload buffer (fp's offsets): mapped and retired once, not by this upload
     std::vector<UINT> which;  // gpu: the subresources uploaded (those over the dirty range)
     // gpu, from memory the GPU does not see as the CPU does (not mapped, or a stale lazy-pool
@@ -721,14 +721,14 @@ struct Bindings {
     std::vector<uint64_t> src;
   };
 
-  // gpu: its footprints placed in the upkeep's staging buffer from *staging_end on (moved past
-  // them), no upload buffer of its own.
+  // gpu: its subresources over the dirty range (`which`, their footprints for their sizes), no
+  // buffer of its own: the upload program writes them into the texture.
   // cpu_end: its footprints placed in the upkeep's one upload buffer from *cpu_end on (moved past
   // them), made and mapped once for all (a committed buffer an upload cost ~0.9 ms each: 559 ms of
   // one world upkeep for 647 textures, run 1202-0315).
   uint64_t lazy_ticks = 0;  // an upkeep's lazy-pool copies (CPU timing)
   // staged (with gpu): the raw bytes placed in the upkeep's upload buffer from *cpu_end on.
-  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* staging_end = nullptr, uint64_t* cpu_end = nullptr, bool staged = false);
+  bool begin_upload(Texture& t, Upload& u, bool gpu = false, uint64_t* cpu_end = nullptr, bool staged = false);
 
   static void fill_upload(Upload& u);
 
@@ -740,10 +740,12 @@ struct Bindings {
   std::map<uint64_t, uint32_t> probed;
   void probe_r32(const Texture& t);
 
-  // The uploads read on the GPU (Upload::gpu), recorded into the upkeep list: each subresource
-  // detiled into `staging` by the upload program, then the staging buffer copied into the textures.
-  // `raw`: the upkeep's upload buffer, which the staged ones read.
-  void record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* staging, ID3D12Resource* raw);
+  // The uploads read on the GPU (Upload::gpu), recorded into the upkeep list: the upload program
+  // detiles each subresource and writes it into the texture, through a view in its element's
+  // unsigned format (texel_write_format) in a helper slot of the translated heap, given back once
+  // the GPU is past the upkeep (Retired::views). `raw`: the upkeep's upload buffer, which the
+  // staged ones read. False when the heap has not the slots: nothing recorded.
+  bool record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<Upload>& uploads, ID3D12Resource* raw);
 
   // Fills the uploads, several threads at once (the CPU's other cores were idle while one thread
   // detiled up to 64 MiB a submission, 100-230 ms in the world).

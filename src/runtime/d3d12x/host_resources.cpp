@@ -78,14 +78,7 @@ std::vector<DXGI_FORMAT> castable_formats(DXGI_FORMAT own) {
 // A colour texture the GPU writes, made castable (castable_formats) when the device casts
 // formats relaxedly; null when it cannot be (the caller makes it as before).
 ComPtr<ID3D12Resource> create_castable(ID3D12Device* device, const D3D12_HEAP_PROPERTIES& heap, const D3D12_RESOURCE_DESC& d) {
-  static const bool relaxed = [device] {
-    D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12{};
-    const bool on = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof o12)) && o12.RelaxedFormatCastingSupported;
-    ComPtr<ID3D12Device10> d10;
-    const bool has10 = SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d10)));
-    logf("gpu: relaxed format casting %s, ID3D12Device10 %s", on ? "supported" : "not supported", has10 ? "present" : "absent");
-    return on && has10;
-  }();
+  const bool relaxed = relaxed_format_casting(device);
   // 2D (arrays too) and 3D: the lighting's 80x45x64 R32_UINT volume, read as R9G9B9E5, was made
   // from title memory while it was 2D-only, and missed what the GPU wrote (run 1203-0957).
   if (!relaxed || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || d.SampleDesc.Count > 1 ||
@@ -595,6 +588,18 @@ ID3D12Resource* host_texture_like(uint64_t width, uint32_t height, uint32_t form
     }
   }
   return nullptr;
+}
+
+bool relaxed_format_casting(ID3D12Device* device) {
+  static const bool relaxed = [device] {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12{};
+    const bool on = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof o12)) && o12.RelaxedFormatCastingSupported;
+    ComPtr<ID3D12Device10> d10;
+    const bool has10 = SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d10)));
+    logf("gpu: relaxed format casting %s, ID3D12Device10 %s", on ? "supported" : "not supported", has10 ? "present" : "absent");
+    return on && has10;
+  }();
+  return relaxed;
 }
 
 bool host_texture_castable(ID3D12Resource* texture, uint32_t format) {

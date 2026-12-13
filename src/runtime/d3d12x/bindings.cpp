@@ -206,10 +206,7 @@ void Bindings::forget() {
   retired.clear();
   upload_pool.clear();
   upload_pool_bytes = 0;
-  staging_pool.clear();
-  staging_pool_bytes = 0;
   upload_ring = {};
-  staging_ring = {};
   version_uploads.clear();
   version_done = table_version;
   evicted.clear();
@@ -408,6 +405,7 @@ void Bindings::reclaim() {
   std::vector<ComPtr<ID3D12Resource>> dead;
   std::erase_if(retired, [this, gpu, &dead](Retired& r) {
     if (r.fence == kPending || !gpu->done(r.fence)) return false;
+    for (const uint32_t view : r.views) release_unused_view_slot(view);  // (no native heap copies helper slots)
     if (r.ring) {
       r.resource.Reset();  // placed: no memory of its own
       ring_done(*r.ring, r.ring_heap.Get(), r.ring_end);
@@ -680,8 +678,9 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   size_t deferred = 0;
   // And at most kUploadPerSubmission of them in one upkeep: each is read and detiled on the CPU
   // under the lock, and the submission waits for it.
-  // On the GPU (gpu_uploads_on) the CPU only takes checksums: kGpuUploadPerSubmission.
-  uint64_t this_upkeep = 0, staging_end = 0, cpu_end = 0;
+  // On the GPU (gpu_uploads_on) the CPU reads nothing: kGpuUploadPerSubmission.
+  uint64_t this_upkeep = 0, cpu_end = 0;
+  bool any_gpu = false;
   size_t uploaded = 0;
   std::vector<Upload> uploads;
   const bool on_gpu = gpu_uploads_on() && table;
@@ -692,8 +691,9 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   // up to 528 MiB in flight, RAM at 0.2 GiB free), as nearly every upload goes on the CPU.
   uint64_t this_upkeep_cpu = 0;
   // Memory the GPU does not see as the CPU does: copied as it lies by the CPU (into the upkeep's
-  // upload buffer), detiled on the GPU (Upload::staged). Thick 3D textures are detiled on the CPU.
-  const bool staging_ok = on_gpu && upload_staged_pipeline() != nullptr;
+  // upload buffer), detiled on the GPU (Upload::staged). Thick 3D textures are detiled on the CPU,
+  // and so is a texture the upload program cannot write (title_texture_writable).
+  const bool staged_ok = on_gpu && upload_staged_pipeline() != nullptr;
   for (const uint32_t k : dirty) {
     Texture& tex = textures[k];
     if (!tex.dirty || !tex.resource) continue;
@@ -708,13 +708,13 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     }
     // The GPU path reads title memory through the page table; the CPU reads 3D textures (thick
     // layouts) and memory the GPU does not see as the CPU does (lazy-pool copies, not mapped).
-    bool sees = on_gpu && !tex.layout.thick && gpu_sees(tex.address, tex.size);
+    const bool writable = on_gpu && !tex.layout.thick && (tex.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    bool sees = writable && gpu_sees(tex.address, tex.size);
     // Lazy-pool memory: on the GPU too, its pages' copies brought up to date first (memory-plan
     // step 3; the copies are recorded below, ahead of the uploads).
     LARGE_INTEGER l0{}, l1{};
     if (timed) QueryPerformanceCounter(&l0);
-    const bool lazy_now = on_gpu && !sees && !tex.layout.thick && gpu_maps(tex.address, tex.size) &&
-                          lazy_copies_for_upload(tex.address, tex.size);
+    const bool lazy_now = writable && !sees && gpu_maps(tex.address, tex.size) && lazy_copies_for_upload(tex.address, tex.size);
     if (timed) {
       QueryPerformanceCounter(&l1);
       lazy_ticks += static_cast<uint64_t>(l1.QuadPart - l0.QuadPart);
@@ -724,10 +724,10 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       ++deferred;
       continue;
     }
-    const bool staged = staging_ok && !sees && !tex.layout.thick;
+    const bool staged = staged_ok && writable && !sees;
     Upload& up = uploads.emplace_back();
-    const uint64_t staging_before = staging_end, cpu_before = cpu_end;
-    if (!begin_upload(tex, up, sees || staged, &staging_end, &cpu_end, staged)) {
+    const uint64_t cpu_before = cpu_end;
+    if (!begin_upload(tex, up, sees || staged, &cpu_end, staged)) {
       uploads.pop_back();
       tex.mark_whole();  // (no upload buffer): tried again at the next upkeep
       continue;
@@ -744,7 +744,8 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     path_bytes[path] += tex.size;
     this_upkeep += tex.size;
     if (!up.gpu || up.staged) this_upkeep_cpu += tex.size;
-    in_flight += (staging_end - staging_before) + (cpu_end - cpu_before);
+    in_flight += cpu_end - cpu_before;
+    any_gpu = any_gpu || (up.gpu && !up.which.empty());
     ++uploaded;
     why_uploads[tex.why] += 1;
     why_bytes[tex.why] += tex.size;
@@ -766,7 +767,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   uint64_t shared_end = 0;
   if (cpu_end) {
     uint8_t* mapped = nullptr;
-    shared = ring_buffer(upload_ring, cpu_end, true, shared_heap, shared_end);
+    shared = ring_buffer(upload_ring, cpu_end, shared_heap, shared_end);
     if (!shared || FAILED(shared->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
       shared.Reset();
       for (Upload& each : uploads) {
@@ -788,20 +789,11 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   fill_uploads(uploads);
   if (traced) QueryPerformanceCounter(&u1);
   if (timed) QueryPerformanceCounter(&filled);
-  if (staging_end) {
-    ComPtr<ID3D12Heap> staging_heap;
-    uint64_t staging_span_end = 0;
-    ComPtr<ID3D12Resource> staging = ring_buffer(staging_ring, staging_end, false, staging_heap, staging_span_end);
-    if (staging) {
-      record_gpu_uploads(list, uploads, staging.Get(), shared.Get());
-      const uint64_t bytes = staging->GetDesc().Width;
-      retired.push_back({kPending, recording, std::move(staging), bytes, &staging_ring, std::move(staging_heap), staging_span_end});
-    } else {
-      for (Upload& each : uploads) {
-        if (!each.gpu) continue;
-        each.t->mark_whole();  // tried again at the next upkeep
-        if (each.first) each.t->uploaded = false;
-      }
+  if (any_gpu && !record_gpu_uploads(list, uploads, shared.Get())) {
+    for (Upload& each : uploads) {
+      if (!each.gpu) continue;
+      each.t->mark_whole();  // tried again at the next upkeep
+      if (each.first) each.t->uploaded = false;
     }
   }
   for (Upload& each : uploads) end_upload(list, each);

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -528,99 +529,172 @@ TEST_CASE(d3d12x_swizzle_patterns) {
   CHECK(texture_layout(v, vl) && vl.thick && overlapping_elements(vl) == 0);
 }
 
-// The upload program detiles as texture_element_offset does: a texture's bytes (a value per byte)
-// as the raw copy of a staged upload, each subresource read by the program into rows, compared.
+// The upload program detiles as texture_element_offset does. A texture's bytes (a value per byte)
+// are the raw copy of a staged upload; the program writes every subresource into a texture made as
+// the runtime makes title textures (unordered access, castable to texel_write_format), which is
+// read back and compared, for elements of 1, 2, 4, 8 and 16 bytes (BC1 and BC7 blocks).
 TEST_CASE(d3d12x_upload_program_detiles_as_the_cpu) {
   using namespace am;
   using namespace am::rt::d3d12x;
   rt::present::HostGpu* gpu = rt::present::host_gpu();
-  if (!gpu || !binding::upload_staged_pipeline()) return;
-  D3D12_RESOURCE_DESC d{};
-  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-  d.Width = 300;
-  d.Height = 200;
-  d.DepthOrArraySize = 2;
-  d.MipLevels = 9;
-  d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-  d.SampleDesc.Count = 1;
+  if (!gpu || !binding::upload_staged_pipeline() || !relaxed_format_casting(gpu->device.Get())) return;
+  Microsoft::WRL::ComPtr<ID3D12Device10> d10;
+  CHECK(SUCCEEDED(gpu->device.As(&d10)));
+  if (!d10) return;
   int wrong = 0, checked = 0;
-  for (const uint32_t mode : {2u, 5u, 10u, 21u, 25u, 27u}) {
-    d.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | mode);
-    TextureLayout l;
-    if (!texture_layout(d, l)) {
-      ++wrong;
-      continue;
-    }
-    const uint64_t out_pitch = 2048, out_size = out_pitch * 256;
-    D3D12_HEAP_PROPERTIES up_heap{}, gpu_heap{}, back_heap{};
-    up_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  for (const DXGI_FORMAT format : {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
+                                   DXGI_FORMAT_BC7_UNORM}) {
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = 300;
+    d.Height = 200;
+    d.DepthOrArraySize = 2;
+    d.MipLevels = 9;
+    d.Format = format;
+    d.SampleDesc.Count = 1;
+    std::vector<DXGI_FORMAT> casts;
+    CHECK(binding::title_texture_writable(gpu->device.Get(), format, &casts));
+    // The host texture, and where each subresource lies in its readback.
+    D3D12_RESOURCE_DESC hd = d;
+    const UINT subresources = d.MipLevels * d.DepthOrArraySize;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(subresources);
+    std::vector<UINT> host_rows(subresources);
+    std::vector<UINT64> row_bytes(subresources);
+    UINT64 back_size = 0;
+    gpu->device->GetCopyableFootprints(&hd, 0, subresources, 0, fp.data(), host_rows.data(), row_bytes.data(), &back_size);
+    hd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const D3D12_RESOURCE_DESC1 hd1{hd.Dimension, hd.Alignment, hd.Width, hd.Height, hd.DepthOrArraySize, hd.MipLevels, hd.Format,
+                                   hd.SampleDesc, hd.Layout, hd.Flags, {}};
+    D3D12_HEAP_PROPERTIES gpu_heap{}, back_heap{};
     gpu_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     back_heap.Type = D3D12_HEAP_TYPE_READBACK;
+    Microsoft::WRL::ComPtr<ID3D12Resource> texture, back;
+    CHECK(SUCCEEDED(d10->CreateCommittedResource3(&gpu_heap, D3D12_HEAP_FLAG_NONE, &hd1, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr,
+                                                  static_cast<UINT32>(casts.size()), casts.empty() ? nullptr : casts.data(),
+                                                  IID_PPV_ARGS(&texture))));
     D3D12_RESOURCE_DESC bd{};
     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = l.size;
+    bd.Width = back_size;
     bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
     bd.SampleDesc.Count = 1;
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    Microsoft::WRL::ComPtr<ID3D12Resource> raw, out, back;
-    CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&up_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                         IID_PPV_ARGS(&raw))));
-    bd.Width = out_size;
-    bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&gpu_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                         IID_PPV_ARGS(&out))));
-    bd.Flags = D3D12_RESOURCE_FLAG_NONE;
     CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&back_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                          IID_PPV_ARGS(&back))));
-    if (!raw || !out || !back) return;
-    uint8_t* bytes = nullptr;
-    CHECK(SUCCEEDED(raw->Map(0, nullptr, reinterpret_cast<void**>(&bytes))));
-    for (uint64_t i = 0; i < l.size; ++i) bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13);
-    // Layer 1's mip 1 (an array slice the XOR modes' patterns take as z) and its mip 7 (in the tail).
-    for (const uint32_t k : {1u + l.mips, 7u + l.mips}) {
-      if (k >= l.subresources.size()) continue;
-      const SubresourceLayout& s = l.subresources[k];
-      const uint32_t eb = l.element_bytes, lg = 2, layer = (k / l.mips) % l.layers;
-      const uint32_t pattern = subresource_tiled(l, k) ? swizzle_pattern_index(mode, lg) : UINT32_MAX;
-      const uint32_t mode_arg = pattern != UINT32_MAX ? 2 + pattern : 1;
-      const uint32_t pitch = s.in_tail ? l.block_width : s.row_pitch / eb;
-      const uint32_t corner = s.in_tail ? ((s.tail_x & 0xFF) | ((s.tail_y & 0xFF) << 8) | (layer << 16)) : (layer << 16);
-      const uint32_t width = s.width_elements, rows = s.rows, row_dwords = width;  // 4-byte elements
-      const uint32_t user[12] = {static_cast<uint32_t>(s.offset), 0, 0, static_cast<uint32_t>(out_pitch), width, rows,
-                                 eb | (lg << 8) | (mode_arg << 16), pitch, corner, 0, 0, row_dwords};
+    D3D12_DESCRIPTOR_HEAP_DESC vd{};
+    vd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    vd.NumDescriptors = subresources;
+    vd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> views;
+    CHECK(SUCCEEDED(gpu->device->CreateDescriptorHeap(&vd, IID_PPV_ARGS(&views))));
+    if (!texture || !back || !views) return;
+    const UINT view_step = gpu->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    for (const uint32_t mode : {2u, 5u, 10u, 21u, 25u, 27u}) {
+      d.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | mode);
+      TextureLayout l;
+      if (!texture_layout(d, l)) {
+        std::printf("  format %u mode %u: no layout\n", format, mode);
+        ++wrong;
+        continue;
+      }
+      D3D12_HEAP_PROPERTIES up_heap{};
+      up_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+      bd.Width = l.size;
+      Microsoft::WRL::ComPtr<ID3D12Resource> raw;
+      CHECK(SUCCEEDED(gpu->device->CreateCommittedResource(&up_heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                           IID_PPV_ARGS(&raw))));
+      if (!raw) return;
+      uint8_t* bytes = nullptr;
+      CHECK(SUCCEEDED(raw->Map(0, nullptr, reinterpret_cast<void**>(&bytes))));
+      if (!bytes) return;
+      for (uint64_t i = 0; i < l.size; ++i) bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13);
       Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
       Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
       gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
       gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
-      list->SetComputeRootSignature(binding::upload_staged_root());
-      list->SetComputeRootShaderResourceView(1, raw->GetGPUVirtualAddress());
-      list->SetComputeRootUnorderedAccessView(2, out->GetGPUVirtualAddress());
-      list->SetPipelineState(binding::upload_staged_pipeline());
-      list->SetComputeRoot32BitConstants(0, 12, user, 0);
-      list->Dispatch((row_dwords + 63) / 64, rows, 1);
       D3D12_RESOURCE_BARRIER b{};
       b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      b.Transition = {out.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+      b.Transition = {texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
       list->ResourceBarrier(1, &b);
-      list->CopyResource(back.Get(), out.Get());
+      ID3D12DescriptorHeap* heaps[] = {views.Get()};
+      list->SetDescriptorHeaps(1, heaps);
+      list->SetComputeRootSignature(binding::upload_staged_root());
+      list->SetComputeRootShaderResourceView(1, raw->GetGPUVirtualAddress());
+      list->SetPipelineState(binding::upload_staged_pipeline());
+      // Each subresource's constants as record_gpu_uploads sets them for a staged upload.
+      std::vector<uint32_t> widths(subresources), rows(subresources);
+      for (UINT k = 0; k < subresources && k < l.subresources.size(); ++k) {
+        const SubresourceLayout& s = l.subresources[k];
+        const uint32_t eb = s.element_bytes ? s.element_bytes : l.element_bytes;
+        const uint32_t lg = static_cast<uint32_t>(std::countr_zero(eb));
+        const uint32_t pattern = subresource_tiled(l, k) ? swizzle_pattern_index(l.swizzle_mode, lg) : UINT32_MAX;
+        const uint32_t layer = l.layers > 1 ? (k / l.mips) % l.layers : 0;
+        const uint32_t host_width = static_cast<uint32_t>(row_bytes[k] / eb);
+        uint32_t m = 0, pitch = 0, corner = 0;
+        if (s.in_tail) {
+          m = pattern != UINT32_MAX ? 2 + pattern : 1;
+          widths[k] = std::min<uint32_t>(s.width_elements, host_width);
+          pitch = s.block_width ? s.block_width : l.block_width;
+          corner = (s.tail_x & 0xFF) | ((s.tail_y & 0xFF) << 8) | (layer << 16);
+        } else if (pattern != UINT32_MAX) {
+          m = 2 + pattern;
+          widths[k] = std::min<uint32_t>(s.width_elements, host_width);
+          pitch = s.row_pitch / eb;
+          corner = layer << 16;
+        } else {
+          widths[k] = static_cast<uint32_t>(std::min<uint64_t>(row_bytes[k], s.row_pitch) / eb);
+          pitch = s.row_pitch;
+        }
+        rows[k] = std::min<uint32_t>(host_rows[k], s.rows);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = binding::texel_write_format(format);
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        ud.Texture2DArray = {k % d.MipLevels, k / d.MipLevels, 1, 0};
+        D3D12_CPU_DESCRIPTOR_HANDLE slot = views->GetCPUDescriptorHandleForHeapStart();
+        slot.ptr += SIZE_T{k} * view_step;
+        gpu->device->CreateUnorderedAccessView(texture.Get(), nullptr, &ud, slot);
+        const uint32_t user[12] = {static_cast<uint32_t>(s.offset), 0, k, 0, widths[k], rows[k], eb | (lg << 8) | (m << 16), pitch, corner,
+                                   static_cast<uint32_t>(uint64_t{s.row_pitch} * s.padded_rows), 0, 0};
+        list->SetComputeRoot32BitConstants(0, 12, user, 0);
+        list->Dispatch((widths[k] + 7) / 8, (rows[k] + 7) / 8, 1);
+      }
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      list->ResourceBarrier(1, &b);
+      for (UINT k = 0; k < subresources; ++k) {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = texture.Get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.SubresourceIndex = k;
+        to.pResource = back.Get();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint = fp[k];
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+      }
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+      list->ResourceBarrier(1, &b);
       list->Close();
       ID3D12CommandList* lists[] = {list.Get()};
       gpu->wait(gpu->submit(1, lists));
       const uint8_t* got = nullptr;
       CHECK(SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&got)))));
-      int here = 0;
-      for (uint32_t y = 0; got && y < rows; ++y) {
-        for (uint32_t x = 0; x < width; ++x) {
-          const uint64_t at = texture_element_offset(l, k, x, y, 0);
-          here += std::memcmp(got + y * out_pitch + x * 4, bytes + at, 4) != 0;
-          ++checked;
+      for (UINT k = 0; got && k < subresources && k < l.subresources.size(); ++k) {
+        const SubresourceLayout& s = l.subresources[k];
+        const uint32_t eb = s.element_bytes ? s.element_bytes : l.element_bytes;
+        int here = 0;
+        for (uint32_t y = 0; y < rows[k]; ++y) {
+          for (uint32_t x = 0; x < widths[k]; ++x) {
+            const uint64_t at = texture_element_offset(l, k, x, y, 0);
+            here += std::memcmp(got + fp[k].Offset + uint64_t{y} * fp[k].Footprint.RowPitch + uint64_t{x} * eb, bytes + at, eb) != 0;
+            ++checked;
+          }
         }
+        if (here) std::printf("  format %u mode %u subresource %u: %d of %ux%u elements differ\n", format, mode, k, here, widths[k], rows[k]);
+        wrong += here;
       }
-      if (here) std::printf("  mode %u subresource %u: %d of %ux%u elements differ\n", mode, k, here, width, rows);
-      wrong += here;
       back->Unmap(0, nullptr);
+      raw->Unmap(0, nullptr);
     }
-    raw->Unmap(0, nullptr);
   }
   CHECK(SUCCEEDED(gpu->device->GetDeviceRemovedReason()));
   CHECK(checked > 0 && wrong == 0);

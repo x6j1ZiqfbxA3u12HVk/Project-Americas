@@ -541,7 +541,120 @@ bool levels_on_demand() {
   return on;
 }
 
+DXGI_FORMAT texel_write_format(DXGI_FORMAT f) {
+  switch (format_size(f).bytes) {
+    case 1: return DXGI_FORMAT_R8_UINT;
+    case 2: return DXGI_FORMAT_R16_UINT;
+    case 4: return DXGI_FORMAT_R32_UINT;
+    case 8: return DXGI_FORMAT_R32G32_UINT;
+    case 16: return DXGI_FORMAT_R32G32B32A32_UINT;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+
+bool title_texture_writable(ID3D12Device* device, DXGI_FORMAT f, std::vector<DXGI_FORMAT>* casts) {
+  const auto typeless = [](uint32_t n) {
+    switch (n) {
+      case 1: case 5: case 9: case 15: case 19: case 23: case 27: case 33: case 39: case 44: case 48: case 53: case 60: case 70:
+      case 73: case 76: case 79: case 82: case 90: case 92: case 94: case 97: return true;
+      default: return false;
+    }
+  };
+  // Depth formats and the depth-with-stencil families take no unordered access (their views are
+  // of planes).
+  const auto depth = [](uint32_t n) {
+    const uint32_t family = format_family(static_cast<DXGI_FORMAT>(n));
+    return n == DXGI_FORMAT_D32_FLOAT || n == DXGI_FORMAT_D16_UNORM || family == DXGI_FORMAT_R32G8X24_TYPELESS || family == DXGI_FORMAT_R24G8_TYPELESS;
+  };
+  // Formats of one element a texel (block-compressed: a block of 4x4); not the packed pairs
+  // (R8G8_B8G8, G8R8_G8B8) nor R1.
+  const FormatSize size = format_size(f);
+  const bool compressed = (f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM) || (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB);
+  const bool elements = compressed ? size.block == 4 : size.block == 1 && f != DXGI_FORMAT_R8G8_B8G8_UNORM && f != DXGI_FORMAT_G8R8_G8B8_UNORM;
+  const DXGI_FORMAT as = texel_write_format(f);
+  if (as == DXGI_FORMAT_UNKNOWN || !elements || f > DXGI_FORMAT_B4G4R4A4_UNORM || depth(f) || !relaxed_format_casting(device)) {
+    return false;
+  }
+  if (casts) {
+    casts->clear();
+    if (as != f) casts->push_back(as);
+    for (uint32_t n = 1; n <= DXGI_FORMAT_B4G4R4A4_UNORM; ++n) {
+      if (n == static_cast<uint32_t>(f) || n == static_cast<uint32_t>(as) || typeless(n) || depth(n)) continue;
+      if (format_family(static_cast<DXGI_FORMAT>(n)) == format_family(f)) casts->push_back(static_cast<DXGI_FORMAT>(n));
+    }
+  }
+  return true;
+}
+
 namespace {
+
+// How a title texture is made (make_texture).
+enum class Made { kPlaced, kReserved, kCommitted };
+
+// A title texture of `d`: placed at `offset` of `heap`, reserved, or committed in video memory.
+// One the upload program can write (title_texture_writable, and `writable`) is made with unordered
+// access and its castable list by ID3D12Device10's calls; if the device refuses that, as before
+// (uploaded on the CPU then). Its size and alignment: texture_allocation.
+HRESULT make_texture(ID3D12Device* device, Made how, D3D12_RESOURCE_DESC d, ID3D12Heap* heap, uint64_t offset, bool writable,
+                     ComPtr<ID3D12Resource>& out) {
+  d.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  std::vector<DXGI_FORMAT> casts;
+  ComPtr<ID3D12Device10> d10;
+  if (writable && title_texture_writable(device, d.Format, &casts) && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d10)))) {
+    D3D12_RESOURCE_DESC w = d;
+    w.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const D3D12_RESOURCE_DESC1 w1{w.Dimension, w.Alignment, w.Width, w.Height, w.DepthOrArraySize, w.MipLevels, w.Format, w.SampleDesc, w.Layout,
+                                  w.Flags, {}};
+    const UINT32 n = static_cast<UINT32>(casts.size());
+    const DXGI_FORMAT* list = casts.empty() ? nullptr : casts.data();
+    HRESULT hr = E_FAIL;
+    switch (how) {
+      case Made::kPlaced:
+        hr = d10->CreatePlacedResource2(heap, offset, &w1, D3D12_BARRIER_LAYOUT_COMMON, nullptr, n, list, IID_PPV_ARGS(&out));
+        break;
+      case Made::kReserved:
+        hr = d10->CreateReservedResource2(&w, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, n, list, IID_PPV_ARGS(&out));
+        break;
+      case Made::kCommitted: {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hr = d10->CreateCommittedResource3(&hp, D3D12_HEAP_FLAG_NONE, &w1, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, n, list, IID_PPV_ARGS(&out));
+        break;
+      }
+    }
+    if (SUCCEEDED(hr)) return hr;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      logf("gpu: a title texture %llux%u format %u not made for the upload program to write (0x%08lx): made as before, uploaded on the CPU",
+           static_cast<unsigned long long>(d.Width), d.Height, d.Format, static_cast<unsigned long>(hr));
+    }
+  }
+  switch (how) {
+    case Made::kPlaced: return device->CreatePlacedResource(heap, offset, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out));
+    case Made::kReserved: return device->CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out));
+    case Made::kCommitted: {
+      D3D12_HEAP_PROPERTIES hp{};
+      hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+      return device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out));
+    }
+  }
+  return E_FAIL;
+}
+
+// The size and alignment a title texture of `d` takes as make_texture makes it (with its castable
+// list, GetResourceAllocationInfo3, when the upload program can write it).
+D3D12_RESOURCE_ALLOCATION_INFO texture_allocation(ID3D12Device* device, const D3D12_RESOURCE_DESC& d) {
+  std::vector<DXGI_FORMAT> casts;
+  ComPtr<ID3D12Device12> d12;
+  if (title_texture_writable(device, d.Format, &casts) && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d12)))) {
+    const D3D12_RESOURCE_DESC1 w1{d.Dimension, d.Alignment, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format, d.SampleDesc, d.Layout,
+                                  d.Flags | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, {}};
+    const UINT32 n = static_cast<UINT32>(casts.size());
+    const DXGI_FORMAT* const lists[] = {casts.empty() ? nullptr : casts.data()};
+    return d12->GetResourceAllocationInfo3(0, 1, &w1, &n, lists, nullptr);
+  }
+  return device->GetResourceAllocationInfo(0, 1, &d);
+}
 
 // {3d1c4a7e-52b8-4f0e-8c61-9a2e7d0b5f13}: a reserved texture's heap, held by the texture.
 constexpr GUID kLevelsHeapGuid = {0x3d1c4a7e, 0x52b8, 0x4f0e, {0x8c, 0x61, 0x9a, 0x2e, 0x7d, 0x0b, 0x5f, 0x13}};
@@ -660,7 +773,7 @@ ComPtr<ID3D12Resource> make_from_level(ID3D12Device* device, const D3D12_RESOURC
   d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
   d.Alignment = 0;
   ComPtr<ID3D12Resource> r;
-  if (FAILED(device->CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)))) return nullptr;
+  if (FAILED(make_texture(device, Made::kReserved, d, nullptr, 0, true, r))) return nullptr;
   UINT tiles = 0;
   const std::vector<TileRegion> regions = tile_regions(device, r.Get(), first, d.MipLevels, true, tiles);
   if (!tiles) return nullptr;
@@ -731,9 +844,10 @@ size_t move_textures(Bindings* b, const std::vector<size_t>& ks) {
   for (const size_t k : ks) {
     Texture& t = b->textures[k];
     if (!is_movable(t)) continue;
+    // Made as the texture was: writable by the upload program if it is.
     const D3D12_RESOURCE_DESC d = t.resource->GetDesc();
     ComPtr<ID3D12Resource> twin;
-    if (FAILED(device->CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&twin)))) break;
+    if (FAILED(make_texture(device, Made::kReserved, d, nullptr, 0, (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0, twin))) break;
     UINT tiles = 0;
     std::vector<TileRegion> regions = tile_regions(device, twin.Get(), t.first_level, d.MipLevels, true, tiles);
     if (!tiles) continue;
@@ -844,7 +958,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
   hd.MipLevels = static_cast<UINT16>(mips);
   hd.Format = static_cast<DXGI_FORMAT>(title_texture_format(title_texture_plane(resource.Format, view.Format) == 1 ? 120u : resource.Format));
   hd.SampleDesc.Count = 1;
-  if (const uint64_t all = device->GetResourceAllocationInfo(0, 1, &hd).SizeInBytes; all != UINT64_MAX) m.full_bytes = all;
+  if (const uint64_t all = texture_allocation(device, hd).SizeInBytes; all != UINT64_MAX) m.full_bytes = all;
   // Levels on demand: memory only from the first level the title holds (the smallest level when
   // it holds none yet: made again when it does, end_upkeep).
   if (levels_on_demand() && !volume && !layered && mips > 1) {  // (held levels are one slice's)
@@ -856,7 +970,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
     }
   }
   const PoolGrow grow = urgent ? PoolGrow::kUrgent : PoolGrow::kYes;
-  const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &hd);
+  const D3D12_RESOURCE_ALLOCATION_INFO info = texture_allocation(device, hd);
   const bool tile_or_more =
       info.SizeInBytes != UINT64_MAX && info.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT && info.SizeInBytes >= info.Alignment;
   if (!m.resource && tile_or_more) {
@@ -868,8 +982,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
     std::vector<PoolRun> runs;
     const uint32_t tiles = static_cast<uint32_t>((info.SizeInBytes + info.Alignment - 1) / info.Alignment);
     if (const ComPtr<IUnknown> holder = pool_take(device, tiles, true, layered ? grow : PoolGrow::kNo, runs); holder && runs.size() == 1) {
-      if (SUCCEEDED(device->CreatePlacedResource(runs[0].heap, uint64_t{runs[0].first} * info.Alignment, &hd, D3D12_RESOURCE_STATE_COMMON,
-                                                 nullptr, IID_PPV_ARGS(&m.resource)))) {
+      if (SUCCEEDED(make_texture(device, Made::kPlaced, hd, runs[0].heap, uint64_t{runs[0].first} * info.Alignment, true, m.resource))) {
         m.resource->SetPrivateDataInterface(kLevelsHeapGuid, holder.Get());
         m.host_bytes = uint64_t{tiles} * info.Alignment;
         m.heaps = {runs[0].heap};
@@ -883,11 +996,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
     // the pool has no room for, or a format that cannot be tiled: committed, within the textures'
     // limit too.
     if (const TextureRoom room = texture_room(); room.limit && m.full_bytes > (urgent ? room.urgent_left() : room.left())) return {};
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &hd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&m.resource)))) {
-      return {};
-    }
+    if (FAILED(make_texture(device, Made::kCommitted, hd, nullptr, 0, true, m.resource))) return {};
     ledger_track(MemoryKind::Texture, m.resource.Get(), 0, address, "a title texture");
     m.host_bytes = m.full_bytes;
   }

@@ -235,7 +235,8 @@ least, in 256 KiB steps (measured on the RX 9060 XT: a 64 KiB texture took 256 K
 packed). Textures now take tiles of a pool of 64 MiB heaps (texture_pool.cpp): a placed texture
 one run of tiles, a reserved one (levels on demand) any tiles, given back when the resource goes.
 Upload and staging memory: one heap each, a ring (each upkeep's buffer placed in it, its span free
-when the fence passes; an aliasing barrier for the staging buffer), not a buffer an upkeep. The
+when the fence passes; an aliasing barrier for the staging buffer), not a buffer an upkeep (the
+staging ring went on 2026-12-13: memory-plan.md section 6, cut 1). The
 release thread runs at normal priority (below normal, it fell 2.1 GiB behind in run 55). The
 uploads' choice is timed in parts (levels grown, write watches, lazy-pool copies). Run 56 against
 run 55 at the same frames (1800-1830): not in the ledger 187-381 MiB (2.5-3.4 GiB), local video

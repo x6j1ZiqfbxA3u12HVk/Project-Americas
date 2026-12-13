@@ -329,6 +329,8 @@ bottom level rebuilt before it is walked again; the title does not rebuild them 
 top build a frame for four top levels). Run 190 with every whole build in a new place: 15
 minutes, no loss, the frame rate alike, structures 2.5 GiB against 1.4. Now: a whole build goes in
 its place only when nothing else holds it (the lease's use count is the structure's alone).
+That did not end them: e8f580d5 hung again in run 198 (the same day) and run 252 (2026-12-14,
+00:05:49, an ExecuteIndirect of 340 groups, DEVICE_HUNG, no page fault; memory-plan.md section 6).
 
 Sources: the GDKX pages (BuildRaytracingAccelerationStructure, rt-bvhbuilders) say nothing of a
 top level over a bottom level built again. ref\larp-main (rt.rs, header and `freed`) builds every

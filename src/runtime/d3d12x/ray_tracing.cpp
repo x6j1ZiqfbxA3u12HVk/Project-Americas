@@ -196,7 +196,12 @@ ID3D12Device5* dxr_device() {
 }
 
 // --- Buffers of a call (decoded inputs, scratch, uploads), handed out again once the GPU is past
-// the list that used them (the shared pointer's last holder is that list's allocator).
+// the list that used them (the shared pointer's last holder is that list's allocator). One no
+// call took again within kIdleMs is let go, as the bindings' upload pool does (kPoolIdleMs): the
+// pool kept every buffer any call had needed (run 251: 265 of them, 589 MiB of video memory and
+// commit; docs/notes/memory-plan.md section 6, cut 2).
+
+constexpr uint64_t kIdleMs = 1000;
 
 struct Pooled {
   ComPtr<ID3D12Resource> buffer;
@@ -204,12 +209,14 @@ struct Pooled {
   uint8_t* mapped = nullptr;  // an upload buffer's
   uint32_t generation = 0;
   bool upload = false;
+  uint64_t idle_since = 0;  // when it was given back
   D3D12_GPU_VIRTUAL_ADDRESS va() const { return buffer->GetGPUVirtualAddress(); }
 };
 
 struct Pool {
   std::mutex lock;
   std::vector<Pooled*> free;
+  uint64_t let_go = 0, let_go_bytes = 0;  // idle ones let go so far
 };
 Pool& pool() {
   static Pool p;
@@ -222,18 +229,40 @@ void give_back(Pooled* p) {
     delete p;
     return;
   }
+  p->idle_since = GetTickCount64();
   Pool& o = pool();
   std::lock_guard g(o.lock);
   o.free.push_back(p);
+}
+
+// Under the pool's lock: the buffers idle for kIdleMs, out of the pool (released by the caller,
+// after the lock).
+std::vector<std::unique_ptr<Pooled>> take_idle(Pool& o) {
+  std::vector<std::unique_ptr<Pooled>> idle;
+  const uint64_t now = GetTickCount64();
+  for (size_t k = 0; k < o.free.size();) {
+    if (now - o.free[k]->idle_since < kIdleMs) {
+      ++k;
+      continue;
+    }
+    ++o.let_go;
+    o.let_go_bytes += o.free[k]->size;
+    idle.emplace_back(o.free[k]);
+    o.free[k] = o.free.back();
+    o.free.pop_back();
+  }
+  return idle;
 }
 
 std::shared_ptr<Pooled> take_buffer(ID3D12Device* d, uint64_t bytes, bool upload) {
   uint64_t size = 65536;
   while (size < bytes) size <<= 1;
   const uint32_t generation = present::gpu_generation();
+  std::vector<std::unique_ptr<Pooled>> idle;  // released after the lock
   {
     Pool& o = pool();
     std::lock_guard g(o.lock);
+    idle = take_idle(o);
     for (size_t k = 0; k < o.free.size(); ++k) {
       Pooled* p = o.free[k];
       if (p->size == size && p->upload == upload && p->generation == generation) {
@@ -2043,6 +2072,17 @@ std::string rt_counts() {
   const auto ms = [](int kind) {
     return std::to_string(static_cast<uint64_t>(static_cast<double>(g_counts.cpu_ticks[kind].load(std::memory_order_relaxed)) / ticks_per_ms)) + " ms";
   };
+  // The calls' buffers waiting in the pool, and those let go idle (cut 2); the idle ones now go.
+  uint64_t pooled = 0, pooled_bytes = 0, let_go = 0, let_go_bytes = 0;
+  {
+    std::vector<std::unique_ptr<Pooled>> idle;  // released after the lock
+    Pool& o = pool();
+    std::lock_guard g(o.lock);
+    idle = take_idle(o);
+    for (const Pooled* p : o.free) ++pooled, pooled_bytes += p->size;
+    let_go = o.let_go;
+    let_go_bytes = o.let_go_bytes;
+  }
   uint64_t tops = 0, bottoms = 0, bytes = 0;
   uint32_t missing = 0, unnamed = 0;
   // Places no structure is at that pins still hold: those of the top levels alive, those of the top
@@ -2104,8 +2144,9 @@ std::string rt_counts() {
          ", naming no host structure " + std::to_string(missing) + ", naming none " + std::to_string(unnamed) + "; post-build sizes not shown " +
          n(g_counts.posts_unreached) + "; views: of host structures " + n(g_counts.views_host) + ", empty " + n(g_counts.views_empty) +
          ", made again " + n(g_counts.remade) + "; hit-triangle positions " + format_bytes(positions_used) + " in " + std::to_string(positions_ranges) +
-         " ranges (" + format_bytes(positions_mapped) + " mapped); CPU time in the calls: prebuild " + ms(0) + ", build " + ms(1) + ", rehydrate " + ms(2) +
-         ", copy " + ms(3);
+         " ranges (" + format_bytes(positions_mapped) + " mapped); the calls' buffers waiting in the pool " + std::to_string(pooled) + " (" +
+         format_bytes(pooled_bytes) + "), let go idle " + std::to_string(let_go) + " (" + format_bytes(let_go_bytes) + "); CPU time in the calls: prebuild " +
+         ms(0) + ", build " + ms(1) + ", rehydrate " + ms(2) + ", copy " + ms(3);
 }
 
 }  // namespace am::rt::d3d12x

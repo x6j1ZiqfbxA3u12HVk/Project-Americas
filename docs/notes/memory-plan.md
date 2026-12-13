@@ -567,6 +567,92 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
        0.75 MiB of uploads a storage request, against run 249's 0.97;
      - the staging ring grew to 1.5 GiB (peak 1.9 GiB; run 249: 1.2 GiB).
 
+6. *Run 251 and the copies we cut (2026-12-13; the user: "do both options ... including the real
+   fix").*
+   - **Run 251** (Chrome, Discord and Steam closed first: the cap 27.2 GiB at start, 26.6 GiB at
+     the end; no time limit). 225,000 storage requests and 14.5 GiB streamed, against run 250's
+     102,000. It ended as runs 247-250 did: at frame ~2700 the game's next 64 KiB passed the cap
+     and the title crashed (game+0x4e95730, a reserved page of a mapped view). At its last line:
+     - the game 7.7 GiB (pages 4.6, allocations 3.0; the Series S gives 7.8);
+     - ours on the card 13.0 GiB: textures 5.1 (40,455; the pool 81 chunks, **1.1 GiB of them
+       free tiles**), targets 2.2, lazy tiles 1.6, ray-tracing structures 0.55 and their call
+       buffers 0.59 (**scratch kind, 265 buffers**), other scratch 0.23, card pages 0.64, the
+       staging ring 0.14 (its peak 0.95), the driver's 1.1;
+     - in RAM: the driver's command memory 1.4 GiB (1,084 host lists, 1,210 allocators), heaps
+       3.1 GiB (ours 0.9).
+     - Frame rate while the world streamed: 4-7 a second.
+   - **Cut 1: the staging ring.** The GPU path detiles a texture's bytes into a buffer in video
+     memory and copies the buffer into the texture: a compute program cannot write a compressed
+     texture through a view of its own format. The ring is sized at twice the largest ask of
+     600 upkeeps, so a burst holds up to 1.9 GiB (run 250), and every byte uploaded is copied once
+     more on the GPU.
+     - *Sources.* GDK: on the console a texture is its memory and a descriptor; nothing is copied.
+       ref\larp detiles on the CPU into upload memory and copies that (larp-gpu texture.rs
+       `detile_into`). D3D12 (DirectX-Specs, VulkanOn12 "Format List Casting"): a compressed
+       resource may list uncompressed formats of its unit size, and a cast view of it has one level
+       and one slice. The spec does not say whether such a resource may take
+       ALLOW_UNORDERED_ACCESS, what size the view has, or what the flag costs.
+     - *The probe* (`am-probe --texel-uav`, RX 9060 XT). 16 formats (BC1-BC7 and sRGB, 8- to
+       128-bit, float and shared-exponent) on 4 shapes (2D, odd sizes at a small level, a slice of
+       an array, a level of a volume). Each is made placed and reserved, written by a program
+       through a view in R8/R16/R32/R32G32/R32G32B32A32_UINT, copied out and checked:
+       - all 64 cases have every element right;
+       - the view's size is in elements, blocks for a compressed format;
+       - size and tiles are the same with the flag as without;
+       - the debug layer is silent once the list also names the family's other format. Without
+         it, CreateShaderResourceView in the title's sRGB/UNORM sibling is refused and the device
+         removed: an explicit list must name every view format.
+     - *The design.*
+       - A title texture whose element (or block) is 1, 2, 4, 8 or 16 bytes, outside the depth
+         families, is made with ALLOW_UNORDERED_ACCESS and a castable list: the unsigned format of
+         that size and its family's other typed formats (`title_texture_writable`). All four places
+         that make one take ID3D12Device10's calls: placed in the pool, reserved, committed, and a
+         moved texture's twin.
+       - Any other texture, or a device without relaxed casting, is made as before and uploaded on
+         the CPU path (the upload ring and a copy).
+       - The upload program writes each element into the texture itself, one thread an element:
+         - its bytes come from title memory through the page table, or from the upkeep's upload
+           buffer when staged;
+         - they are stored through a view of the subresource in the unsigned format
+           (ResourceDescriptorHeap). Each subresource uploaded takes a helper slot of the
+           translated heap, given back once the GPU is past the upkeep (Retired).
+       - Gone: the staging ring, its copy pass, the staging pool and `staging_buffer` (unused
+         already), and the staged root signature's UAV.
+     - *Expected.* The ledger's buffer kind falls by the ring (0.14-1.9 GiB of video memory, and
+       the same commit). A copy of every GPU-path upload's bytes goes from the GPU.
+   - **Cut 2: the ray-tracing call buffers.** Each build call takes its decoded inputs, scratch
+     and uploads from a pool by power-of-2 size (ray_tracing.cpp `take_buffer`). A buffer is
+     given back once the GPU is past the call, and nothing lets it go: the pool keeps every
+     buffer any call ever needed (run 251: 265 of them, 589 MiB). Following the bindings' pools
+     (`kPoolIdleMs`), a buffer idle for a second is let go. The status line counts the idle ones.
+   - **Run 252** (2026-12-14, cuts 1 and 2; the same conditions as run 251: no time limit, the
+     cap 26.7 GiB). The unit test of the upload program now writes every subresource of a texture
+     made as the runtime makes them (1- to 16-byte elements, BC1 and BC7, six modes), read back
+     and compared: all right. In the run, at the same frames as run 251:
+
+     | frame | process commit | GPU local | ledger video memory | buffers (the ring) | scratch |
+     |---|---|---|---|---|---|
+     | ~1000 | - | - | - | 661 MiB (peak 784) -> 4 MiB | - |
+     | 2134 | 18.3 -> 15.5 GiB | 11.1 -> 8.7 GiB | 10.2 -> 7.7 GiB | - | - |
+     | 2400 | 20.8 -> 18.6 GiB | 13.1 -> 11.1 GiB | 12.0 -> 9.0 GiB | 4 MiB | 773 -> 223 MiB |
+
+     - Cut 2: 866 call buffers (1.5 GiB) let go idle in the run; the pool held 0-1 at a time.
+     - No upload-path message: every title texture was made writable or by the old calls, and no
+       upkeep was short of helper slots.
+     - It ended at frame ~2400 (00:05:49) on a GPU hang, not the commit cap. The hang was in
+       e8f580d5 (CS_RTDistantShadowTrace32_Tiled, an ExecuteIndirect of 340 groups), with no
+       page fault. This program walks rays and hung the same way in runs 172, 178, 189 and 198,
+       before these cuts (ray-tracing.md, "Walks into wild addresses"). Its three "structure not
+       built: no video memory" lines came after the GPU had stopped (the fence stood from
+       00:05:49), not before. So whether the cap still ends a run at run 251's point is not
+       measured yet.
+   - **Measured only, for after the run.**
+     - The pool's free tiles (1.1 GiB). A chunk goes back only when all of it is free. A texture
+       that holds a placed run cannot move, and is pinned while in use. How much could go is
+       measured before any rule.
+     - The host command lists (1,084) and the RAM the driver keeps for them.
+     - The lazy tiles (1.6 GiB).
+
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
 commit for video memory, so every GiB less on the card is a GiB less commit.

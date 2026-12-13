@@ -52,6 +52,9 @@ ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc);
 // Whether a host texture may be viewed in `format` (made castable to the formats of its texel
 // size, relaxed format casting).
 bool host_texture_castable(ID3D12Resource* texture, uint32_t format);
+// Whether the device casts formats relaxedly (D3D12_OPTIONS12) and has ID3D12Device10's calls that
+// make castable resources (asked once; said in the log).
+bool relaxed_format_casting(ID3D12Device* device);
 // (diagnosis) A host texture of a GPU-written console texture of that size and console format.
 ID3D12Resource* host_texture_like(uint64_t width, uint32_t height, uint32_t format);
 // The console resource of a host depth texture whose title memory holds `address` (its planes),

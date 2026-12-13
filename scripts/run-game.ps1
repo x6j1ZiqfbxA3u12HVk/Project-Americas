@@ -7,7 +7,7 @@
 #   powershell -NoProfile -File scripts\run-game.ps1 -Name stats -Minutes 20 -Set AMERICAS_PIPELINE_STATS=1,AMERICAS_DUMP_TARGETS=1
 param(
   [Parameter(Mandatory = $true)][string]$Name,  # what the run tests, a few words: names its log
-  [int]$Minutes = 15,                           # it ends itself after this (thread stacks in logs\hang.txt)
+  [int]$Minutes = 15,                           # it ends itself after this (thread stacks in logs\hang.txt); 0: no time limit
   [int]$MemoryMiB = 0,                          # the commit cap; 0: what Windows has free to commit at start
   [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too; a value may hold commas)
   [switch]$Menus,                               # no menu script: the game waits in its menus
@@ -38,6 +38,7 @@ if ($compiles.Count) {
   throw 'a compile (scripts\prebuild.ps1) is going: let it finish first (a run beside it would lose pipelines from the library)'
 }
 $root = 'C:\Project Americas'
+if ($MemoryTrace -and $Minutes -le 0) { throw '-MemoryTrace needs a time limit (-Minutes): its recorder records that long' }
 if ($MemoryTrace -and -not ($StopWhen -or $StopAtStorage -gt 0)) {
   throw '-MemoryTrace needs -StopWhen or -StopAtStorage: the trace is dumped when they end the run, while the game still runs'
 }
@@ -91,7 +92,7 @@ foreach ($item in $Set) {
     $lines += "set $s"
   }
 }
-$lines += "`"$root\build\release\bin\americas.exe`" --timeout $($Minutes * 60) --memory-limit $MemoryMiB"
+$lines += "`"$root\build\release\bin\americas.exe`"$(if ($Minutes -gt 0) { " --timeout $($Minutes * 60)" }) --memory-limit $MemoryMiB"
 $lines += 'set CODE=%ERRORLEVEL%'
 $lines += "copy /y `"$root\logs\run.log`" `"$keep`" >nul"
 $lines += 'echo.'
@@ -140,4 +141,4 @@ if ($StopWhen -or $StopAtStorage -gt 0) {
   if ($MemoryTrace) { $watch += @('-MemoryTrace', "`"$trace`"") }
   Start-Process -FilePath powershell.exe -ArgumentList $watch -WindowStyle Hidden
 }
-"started $stamp '$safe' ($Minutes min, $MemoryMiB MiB, switches: $($Set -join ',')); ends at: $(if ($StopWhen) { "$StopCount x '$StopWhen' or " })$(if ($StopAtStorage) { "$StopAtStorage storage requests or " })$Minutes min; log kept as $keep when it ends$(if ($MemoryTrace) { "; memory trace $trace" })"
+"started $stamp '$safe' ($(if ($Minutes -gt 0) { "$Minutes min" } else { 'no time limit' }), $MemoryMiB MiB, switches: $($Set -join ',')); ends at: $(if ($StopWhen) { "$StopCount x '$StopWhen' or " })$(if ($StopAtStorage) { "$StopAtStorage storage requests or " })$(if ($Minutes -gt 0) { "$Minutes min" } else { 'its window closed' }); log kept as $keep when it ends$(if ($MemoryTrace) { "; memory trace $trace" })"
