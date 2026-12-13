@@ -646,6 +646,24 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
        built: no video memory" lines came after the GPU had stopped (the fence stood from
        00:05:49), not before. So whether the cap still ends a run at run 251's point is not
        measured yet.
+   - **Run 253** (the same build and conditions, the cap 26.7 GiB). Past run 251's end: at frame
+     2700 the commit was 19.8 GiB (run 251: 21.0), at 3000 still 19.8. It ended as run 251 did, at
+     the cap, but at frame ~5170: 324,000 storage requests and 22.1 GiB streamed (run 251:
+     225,000 and 14.5 GiB), no GPU loss. The frame rate over the first 45 five-second spans: 10.4
+     a second (runs 251 and 252: 10.7 and 10.9).
+     - The commit near the end (frame ~4500, 21.0 GiB) by owner:
+       - video memory 12.5 GiB: ours in the ledger 11.4, the driver's 1.1;
+       - the driver's command memory in RAM 1.3 GiB (1,190 host lists, 1,317 allocators);
+       - the game's allocations 3.0 GiB;
+       - heaps 3.7 GiB: our C++ heap 1.3, the driver's and Windows' 2.4.
+     - The ledger at frame 5165: textures 5.1 GiB (82 chunks, **1.2 GiB of them free tiles**;
+       the safety net never set a chunk draining), targets 2.2, lazy tiles 1.6 (1.1 in use),
+       ray-tracing structures 1.6 with their hit-triangle positions 0.3, card pages 0.64,
+       scratch 0.55 (0.34 at frame 4500).
+     - In the last 10 s private memory grew 302 MiB (four 64 MiB blocks among 24 new
+       allocations), and the title's next 64 KiB passed the cap.
+     - Next, by size: the pool's free tiles (1.2 GiB), the driver's command memory (1.3 GiB), our
+       C++ heap (1.3 GiB), the lazy tiles not in use (0.5 GiB). Each is measured before any rule.
    - **Measured only, for after the run.**
      - The pool's free tiles (1.1 GiB). A chunk goes back only when all of it is free. A texture
        that holds a placed run cannot move, and is pinned while in use. How much could go is
