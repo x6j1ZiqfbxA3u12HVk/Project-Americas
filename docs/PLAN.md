@@ -349,10 +349,13 @@ The game does not use XAudio2 itself. Its engine drives the console audio hardwa
 * XApu command queues;
 * XDsp effects.
 
-We implement that hardware behaviour in software: our own XMA2 decoder, Opus through libopus,
-resampling, filters and the mixer. It runs on dedicated audio threads with SIMD and outputs
-through low-latency WASAPI. Bink (`Bink2Scarlett.dll`) uses host XAudio2 2.9 and Media Foundation
-calls go to the host, both directly.
+We implement that hardware behaviour in software (measured 2026-12-14, docs/notes/audio.md):
+the title mixes and outputs through the host's own WASAPI itself, and uses only the XMA contexts
+of the SHAPE blocks (no rate, EQ, filter or DMA contexts), the XAPU's Opus decoder and the
+XDSP's convolution. So we do: our own XMA2 decoder on a thread of its own, feeding the contexts'
+output rings; Opus through libopus with our own band-limited rate converter; the XDSP's
+convolution. Bink (`Bink2Scarlett.dll`) uses host XAudio2 2.9 and Media Foundation calls go to
+the host, both directly.
 
 ### 5.9 Input (`src/input`)
 
@@ -1181,6 +1184,9 @@ slots), then the GPU back end.
 | ReBarUEFI 0.3 (`ReBarDxe.ffs`, `ReBarState.exe`), UEFITool/UEFIPatch 0.28.0, UEFIExtract NE A77, ASUS PRIME Z270-P BIOS 2001 | github.com/xCuri0/ReBarUEFI, github.com/LongSoft/UEFITool, dlcdnets.asus.com (2026-12-12), in `tools\rebar` | Resizable BAR on the user's Z270 board (user, 2026-12-12): BIOS 2001 has Above 4G Decoding but no Re-Size BAR; the module goes into the DXE volume's free space, the two PciBus patches (BAR limit, 64-bit BARs) by UEFIPatch, only the PciBus file taken (UEFIPatch also rewrote the boot-block pad files) | MIT / BSD-2; the user's firmware only |
 | `fidelityfx-sdk-2.4.0` | AMD FidelityFX SDK v2.4.0, github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (`Kits\FidelityFX\signedbin`, `api\include`, `upscalers\include`) | `binmd_fidelityfx_upscaler_dx12.dll` serves the title's FidelityFX on the host GPU (hle/fidelityfx.cpp finds it there; `AMERICAS_FIDELITYFX_DIR` overrides, `off` turns it off); the headers only to read the API's layout | Its license.md: the binaries redistributable in binary form; our code declares its own structs |
 | `downloads\llvm-23.1.6-release\clang+llvm-23.1.6-x86_64-pc-windows-msvc\bin\opt.exe`, `llc.exe`, `llvm-as.exe`, `llvm-dis.exe` | LLVM 23.1.6 Windows release (`clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.zst`, 276 MB, github.com/llvm, 2026-12-12; only these four unpacked) | Lab only: upstream LLVM's passes on a lift's IR (`opt -passes=structurizecfg` on the faithful 24ea80d5: 49 s, 2,286 phis to 80,922; docs/notes/flatten.md) | No AMD GPU target, like the other release build; Apache 2.0 with LLVM exceptions; local tool only |
+| `downloads\opus\opus-1.5.2.tar.gz` | libopus 1.5.2, downloads.xiph.org (SHA-256 65c1d2f7...7ce1), 2026-12-14 | The XAPU's Opus decoder: CMake fetches the same archive at that hash and builds it into `americas_rt.dll`; the copy here is for reading | BSD |
+| `downloads\ffmpeg-src\` | FFmpeg master's `wmaprodec.c`, `wmaprodata.h`, `wma.c`, `wma_common.c`, `xma_parser.c`, `float_dsp.c`, `tx_template.c` and their headers, raw.githubusercontent.com/FFmpeg/FFmpeg, 2026-12-14 | Research for our XMA2 decoder (`src/audio/xma.cpp`); its code tables are converted from `wmaprodata.h` into `src/audio/xma_tables.h` | LGPL 2.1+ |
+| `downloads\ffmpeg-bin\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe` | BtbN FFmpeg-Builds, latest master win64 GPL, 2026-12-14 | Lab only: decodes the title's dumped XMA streams (`AMERICAS_XMA_DUMP`) as the reference our decoder is measured against | not used by the game |
 
 
 Next, in parallel:

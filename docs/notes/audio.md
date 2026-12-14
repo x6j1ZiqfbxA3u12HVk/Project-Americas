@@ -1,0 +1,127 @@
+# Audio: the console's decoders and DSP in software (2026-12-14)
+
+## What the title does (measured, run 285)
+
+- **Output works already.** The title opens the PC's default playback device itself, through
+  COM (`CoCreateInstance` of the MMDevice enumerator, then `ISpatialAudioClient` / `IAudioClient`;
+  the GUIDs are in `game_scarlett_master.exe` at 0x65f37a0-0x65f39d8). Windows shows an active
+  session for americas.exe, but its peak level is 0.0000 the whole time
+  (`scratchpad\audiosess\sessions.ps1`, a reading every 0.4 s): the title mixes silence.
+- **What it mixes comes from three console units, all silent in our runtime:**
+  - `xapu.dll` (Opus): one connection, `DecodeOpus`, 256 streams, 2 queued commands each,
+    1,040 KiB, `DisableFifoOrdering`. Process commands write zeros.
+  - `AcpHal.dll` (SHAPE): 350 XMA contexts, no other SHAPE units, no flowgraph. Commands seen:
+    2 (register messages), 5 (enable an XMA context), 7 (disable one). Enabled contexts never
+    decode, so their output rings never fill and the title never reads them (command 18 is not
+    seen).
+  - `chad.dll` (XDSP): convolution reverb, 128 streams, mono, 24 s of impulse response. Blocks
+    come back as zeros.
+- ref\larp's notes add, from their runs: music is Opus (their issue "music silent while voices and
+  effects play"); phone calls connect `DecodeConvertOpus` and `ConvertPCM` (their "missing voice
+  audio on phone calls"); the title uses the XMA contexts without flowgraphs.
+
+## Sources read
+
+- GDK: acp-overview, shape-overview, scarlett-audio, xapu-overview, the single-stream decode
+  walkthrough, xdsp-overview, the convolution walkthrough; reference pages `SHAPE_XMA_CONTEXT`,
+  `ACP_COMMAND_TYPE`, `XApuProcessType`, `XApuCommandType`, `XApuCommandOptions`,
+  `XApuConnectOptions`, `XApuStateOptions`, `XApuDecodeConvertActivateCommand`,
+  `XApuDecodeConvertCommand`, `XApuResult`, `XApuConnectInputParameters`, the XAPU errors.
+- ref\larp: `larp-hle\src\modules\audio.rs` (ACP, XMA voices), `apu.rs` (XAPU), `dsp.rs` (XDSP),
+  `larp-formats\src\xma.rs` (their XMA2 decoder, after FFmpeg's). ref\vodka: the same modules, with
+  libopus 1.5.2 in place of a Rust Opus decoder.
+- Research: FFmpeg's `libavcodec\wmaprodec.c`, `wmaprodata.h`, `xma_parser.c`
+  (`C:\Project Americas\tools\downloads\ffmpeg-src`, read only).
+
+## Design
+
+### 1. XAPU: Opus and the high-quality rate converter (`hle\audio_streams.cpp`)
+
+- Opus through libopus 1.5.2 (the codec's reference implementation; RFC 6716 is its source),
+  fetched by CMake at a pinned SHA-256 and linked statically. No encoder at run time.
+- Every command is done when it is queued, as now: results are ready at once, in command order.
+- `DecodeOpus`: one packet decoded into float PCM; `firstFrameIndex` and `frameCount` cut the
+  decoded frames; interleaved or deinterleaved output (left at 0, right at `outputFrameCount`).
+- `DecodeConvertOpus` and `ConvertPCM`: the decoded (or given) frames go into the stream's
+  converter, which gives out whole outputs of `maxFrameCountPerOutput` frames (all it has with
+  `Flush`). Deinterleaved output puts the right channel at `maxFrameCountPerOutput`.
+  `stateData` holds the four counts the result page names.
+- The converter is ours: a band-limited (windowed-sinc) interpolator with a cutoff that follows
+  the pitch, so a pitch above 1 does not alias. The pitch moves toward each command's target by
+  its ramp rate per output frame. ref\larp interpolates linearly, which aliases and dulls; the
+  console's is "high quality" (the GDK page), so ours is too.
+- `Reset` resets decoder and converter, or the decoder alone with `XApuCommandOptions::Decoder`.
+
+### 2. XMA: our XMA2 decoder and the SHAPE XMA contexts (`src\audio\xma.cpp`, `hle\audio.cpp`)
+
+- The decoder: XMA2 is WMA Pro restricted to at most two channels, 512-sample frames and
+  subframes of 512, 256 or 128 samples, packed in 2,048-byte packets. Written from FFmpeg's
+  decoder (research), our own code; its tables are the format's (Huffman codes, run/level
+  tables, band edges), converted from `wmaprodata.h`.
+- Contexts are decoded on one thread of ours. An enabled context's input buffers (2 KiB
+  packets, `validBuffer`, `currentBuffer`, `offsetRead` in bits) are walked frame by frame; the
+  samples (16-bit, channels interleaved) go to its output ring of 256-byte blocks at
+  `offsetWrite`, while `validWrite` is set, up to the title's read block
+  (`writeBufferOffsetRead`, which the title moves itself or with command 18). Loops
+  (`numLoops`, `loopStartOffset`, `loopEndOffset`, `loopSubframeEnd`, `loopSubframeSkip`) and the
+  start skip (`numSubframesToSkip`) as the context page describes them. When the input runs out:
+  `errorStatus` 4 and `errorSet`.
+- The overlap buffer (`ptrOverlapAdd`) is how a voice's next context goes on from this one: the
+  decoder's overlap state (half a frame per channel and the last block's length, larger than
+  the 256 or 512 bytes the title gives the hardware) is kept by us under the buffer's address
+  when the input runs out, and taken by the next context enabled with that buffer. ref\larp
+  writes a marker into the buffer instead, in case the title copies the buffer's bytes rather
+  than passing its address; the `audio:` line counts carries kept and gone on from, which tells
+  which the title does.
+- Commands run: 5 and 6 (enable), 7 and 8 (disable; it returns once the decoder is not on the
+  context, so the "command completed" message means what the page says), 18 (the title's read
+  block moves on, the ring is writable again). The decoder thread works at the hardware's audio
+  frame (128 samples at 48 kHz) and at once after those commands.
+- A frame may run on from the end of one input buffer into the other (the hardware's error 8
+  says it waits for that buffer), so the frame walker reads across both.
+- Measured against FFmpeg's decoder on the title's own streams (dumped by
+  `AMERICAS_XMA_DUMP=<dir>`), sample by sample.
+
+### 3. XDSP: convolution reverb (`hle\audio_streams.cpp`)
+
+- Uniformly partitioned frequency-domain convolution of each block with the stream's impulse
+  response, which the title hands over already in the frequency domain (the GDK's transform
+  tool's layout). Its layout is learned from ref\larp's `dsp\convolution.rs` and checked against
+  the title's buffers before code is written.
+
+### 4. Diagnostics
+
+- One `audio:` line every 5 s while voices play: XMA voices active and blocks written, Opus
+  packets decoded and refused, DSP blocks done, and the loudest sample of each.
+- The session level outside the process (`sessions.ps1`) is the end-to-end check: nonzero
+  peaks while the title plays sound.
+
+## Order of work
+
+1. XAPU (libopus, the converter), with tests: an Opus round trip through libopus's encoder in
+   the test only; the converter against a sine at pitches 0.5, 1, 2 (frequency and level).
+2. The XMA decoder and the contexts, with tests on dumped streams against FFmpeg.
+3. The DSP.
+
+## Measured
+
+- **Opus (run xma-audio, 2026-12-14):** the title's music decodes in real time from the first
+  menus: 250 packets and 240,000 frames per 5 s (48 kHz stereo), peaks 26,000-27,700, 19-21 ms
+  of decoding per 5 s.
+- **The XMA decoder against FFmpeg's** (`ffmpeg.exe` from the Local tools, the dumped buffer
+  wrapped in an XMA2 RIFF), on the title's own streams (three dumped by run xma-audio: mono,
+  32 kHz, 183-208 frames each): no bad frames; FFmpeg's samples equal ours 576 samples later
+  (FFmpeg drops its first frame and 64 samples more; the hardware does neither, the context's
+  start skip does it), 99.97 % identical, the rest one step apart (rounding), rms difference
+  0.02 of a 16-bit step against signals of rms 5,800-7,700. Run xma-audio-2 dumped 291 more
+  contexts (all mono 32 kHz: the title's XMA voices are mono); 24 of them (the 12 longest, 165 to
+  735 frames, and 12 across the rest) gave the same: no bad frames, at most one step apart,
+  99.93-99.98 % identical, rms difference 0.01-0.03 against signals of rms 3,000-10,000.
+- **In the game (run xma-audio-2):** from the first coprocessor commands (enable, read block
+  moved on, disable, all in the first second of the title's audio) the decoder ran up to
+  35,694 frames (134,590 blocks) per 5 s, 7,100 frames a second, with no bad frame, peaks to
+  28,600, in 682 ms of one thread per 5 s (14 %). No context ran out of input with an overlap
+  buffer, so no carry was kept. Opus grew to 23,885 packets per 5 s while the world loaded (the
+  title decodes many streams at once then), 1.05 s of decoding per 5 s.
+- **The inverse MDCT** equals the textbook transform's negative to 1e-12 (lab check): the sign
+  FFmpeg's decoder has, so ours matches it.

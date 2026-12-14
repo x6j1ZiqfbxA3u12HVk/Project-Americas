@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
-project(ProjectAmericas VERSION 0.1.0 LANGUAGES CXX)
+# C for the third-party libraries only (libopus); our code is C++.
+project(ProjectAmericas VERSION 0.1.0 LANGUAGES C CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR
@@ -33,11 +34,28 @@ target_compile_definitions(am_options INTERFACE
   NTDDI_VERSION=0x0A000008)
 target_link_options(am_options INTERFACE /DEBUG $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>)
 
+# Third-party libraries, fetched into the build tree at pinned hashes (never in the repository).
+# libopus: the Opus codec's reference implementation (RFC 6716), for the console's Opus decoder
+# (xapu.dll). Decoder only at run time; the encoder is used by tests. BSD licence.
+include(FetchContent)
+set(OPUS_BUILD_SHARED_LIBRARY OFF)
+set(OPUS_BUILD_TESTING OFF)
+set(OPUS_BUILD_PROGRAMS OFF)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF)
+FetchContent_Declare(opus
+  URL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
+  URL_HASH SHA256=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(opus)
+
 add_subdirectory(src/core)
 add_subdirectory(src/pe)
 add_subdirectory(src/host)
 add_subdirectory(src/x86)
 add_subdirectory(src/formats)
+add_subdirectory(src/audio)
 add_subdirectory(src/shader)
 add_subdirectory(src/loader)
 add_subdirectory(src/tls_carrier)

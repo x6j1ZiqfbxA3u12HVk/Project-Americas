@@ -81,7 +81,7 @@ add_library(am_runtime STATIC
   hle/system.cpp
   hle/xmem.cpp
   compile.cpp)
-target_link_libraries(am_runtime PUBLIC am_core am_pe am_loader am_x86 am_formats am_shader PRIVATE am_shader_build am_host ws2_32 winhttp d3d12 dxgi dxguid psapi gdi32)
+target_link_libraries(am_runtime PUBLIC am_core am_pe am_loader am_x86 am_formats am_shader PRIVATE am_audio opus am_shader_build am_host ws2_32 winhttp d3d12 dxgi dxguid psapi gdi32)
 
 # The runtime proper, loaded by americas.exe.
 # runtime_new.cpp: this DLL's operator new and delete, counted (memory/heap_counts.h).

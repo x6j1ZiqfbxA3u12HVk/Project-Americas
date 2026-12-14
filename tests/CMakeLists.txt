@@ -1,5 +1,6 @@
 add_executable(am_tests
   test_main.cpp
+  audio_tests.cpp
   core_tests.cpp
   cpu_emulation_tests.cpp
   cpu_tests.cpp
@@ -19,7 +20,7 @@ add_executable(am_tests
   storage_tests.cpp
   translate_tests.cpp
   x86_tests.cpp)
-target_link_libraries(am_tests PRIVATE am_core am_pe am_host am_loader am_x86 am_runtime am_formats am_shader d3d12 dxgi dxguid)
+target_link_libraries(am_tests PRIVATE am_core am_pe am_host am_loader am_x86 am_runtime am_formats am_audio opus am_shader d3d12 dxgi dxguid)
 
 add_test(NAME unit COMMAND am_tests)
 # The tools run on this machine: the probe finds a usable GPU, the inspector reads a PE we built.

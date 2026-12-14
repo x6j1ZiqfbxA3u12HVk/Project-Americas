@@ -1,25 +1,32 @@
 // The console's audio stream processors:
 //
-// * xapu.dll, the audio decoder: a title connects once for one kind of processing (Opus
-//   decoding), gets a block of memory for its packets and output, queues per-stream commands
-//   (activate, process, reset, deactivate, notify) and dequeues one result per command, in
-//   command order. Each command completes when it is queued.
+// * xapu.dll, the audio decoder: a title connects once for one kind of processing (Opus decoding,
+//   Opus decoding then rate conversion, or rate conversion of float PCM), gets a block of memory
+//   for its packets and output, queues per-stream commands (activate, process, reset, deactivate,
+//   notify) and dequeues one result per command, in command order. Each command is done when it
+//   is queued: Opus through libopus, rate conversion through audio::RateConverter.
 // * chad.dll, the audio DSP: block transforms (convolution reverb and others) on streams of
 //   float blocks. Activation hands back a status block the title polls (submitted, completed,
 //   result); a command completes when it is submitted.
 //
-// Not done yet: the Opus decoder and the DSP's transforms. Process commands and DSP blocks
-// write silence of the length asked for, so streams keep moving but play nothing.
+// Not done yet: the DSP's transforms. Its blocks are silence (docs/notes/audio.md, part 3).
 
 #include <windows.h>
 
+#include <opus.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 
+#include "audio/rate_converter.h"
+#include "runtime/hle/audio.h"
 #include "runtime/hle/registry.h"
 #include "runtime/log.h"
 
@@ -28,20 +35,22 @@ namespace {
 
 constexpr HRESULT kInvalidArg = static_cast<HRESULT>(0x80070057);
 constexpr HRESULT kOutOfMemory = static_cast<HRESULT>(0x8007000E);
-constexpr HRESULT kNotImplemented = static_cast<HRESULT>(0x80004001);
 constexpr HRESULT kPointer = static_cast<HRESULT>(0x80004003);
 constexpr HRESULT kQueueFull = static_cast<HRESULT>(0x8AC81000);
 constexpr HRESULT kPendingResults = static_cast<HRESULT>(0x8AC81001);
 constexpr HRESULT kInvalidCommand = static_cast<HRESULT>(0x8AC81002);
 constexpr HRESULT kInvalidStream = static_cast<HRESULT>(0x8AC81003);
 constexpr HRESULT kAlreadyActive = static_cast<HRESULT>(0x8AC81005);
+constexpr HRESULT kBadOpusPacket = static_cast<HRESULT>(0x8AC81008);
 
 // ---- the decoder (xapu) ----
 
-constexpr uint32_t kDecodeOpus = 1;
+constexpr uint32_t kDecodeOpus = 1, kDecodeConvertOpus = 2, kConvertPcm = 3;  // XApuProcessType
 constexpr uint32_t kActivate = 1, kDeactivate = 2, kProcess = 3, kNotify = 4, kReset = 5;
-constexpr uint32_t kSignalOption = 1;                                // command: signal the result event
-constexpr uint32_t kDeinterleavedOutput = 4, kResultEventOption = 8;  // connect
+constexpr uint32_t kSignalOption = 1, kFlushOption = 2, kDecoderOption = 4;  // XApuCommandOptions
+constexpr uint32_t kDeinterleavedInput = 2, kDeinterleavedOutput = 4, kResultEventOption = 8;  // XApuConnectOptions
+constexpr uint32_t kOutputReady = 1, kNeedMoreInput = 2, kMoreOutputAvailable = 4;  // XApuStateOptions
+constexpr int kMaxOpusFrames = 5760;  // 120 ms at 48 kHz: Opus's longest packet
 
 #pragma pack(push, 1)
 struct ConnectInput {
@@ -86,15 +95,27 @@ struct ApuResult {
 static_assert(sizeof(ApuResult) == 0x50);
 static_assert(sizeof(Process) == 64);
 
+struct OpusFree {
+  void operator()(OpusDecoder* d) const { opus_decoder_destroy(d); }
+};
+
+// An active stream: its Opus decoder (decoding kinds) and its converter (converting kinds).
+struct Stream {
+  uint32_t channels = 0;  // 0: not active
+  std::unique_ptr<OpusDecoder, OpusFree> opus;
+  std::unique_ptr<audio::RateConverter> converter;
+};
+
 struct Connection {
   std::vector<uint8_t> memory;
   HANDLE event = nullptr;
-  uint32_t options = 0, per_stream = 0;
+  uint32_t process = 0, chunk = 0, options = 0, per_stream = 0;
   std::mutex lock;
-  std::vector<uint32_t> channels;  // per stream; 0: not active
-  std::vector<uint32_t> queued;    // results not dequeued yet, per stream
+  std::vector<Stream> streams;
+  std::vector<uint32_t> queued;  // results not dequeued yet, per stream
   std::deque<ApuResult> results;
   uint32_t commands = 0, dequeued = 0;
+  std::vector<float> pcm, staging;  // a decoded packet; a converted output before it is copied out
 };
 
 HRESULT WINAPI my_XApuConnect(const ConnectInput* in, ConnectOutput* out, Connection** handle) {
@@ -102,17 +123,24 @@ HRESULT WINAPI my_XApuConnect(const ConnectInput* in, ConnectOutput* out, Connec
   if (in->streams < 1 || in->streams > 500 || in->commands_per_stream < 1 || in->commands_per_stream > 16 || !in->memory) {
     return kInvalidArg;
   }
-  logf("audio: decoder connect (process %u, %u streams, %u commands each, %u KiB, options 0x%x)", in->process, in->streams,
-       in->commands_per_stream, in->memory >> 10, in->options);
-  if (in->process != kDecodeOpus) return kNotImplemented;  // rate conversion: not done
-  if (in->frames_per_output) return kInvalidArg;
+  logf("audio: decoder connect (process %u, %u streams, %u commands each, %u KiB, %u frames per output, options 0x%x)",
+       in->process, in->streams, in->commands_per_stream, in->memory >> 10, in->frames_per_output, in->options);
+  // Converted outputs come in one of these sizes; decoding alone has none.
+  const uint32_t f = in->frames_per_output;
+  const bool sized = f == 256 || f == 480 || f == 512 || f == 960 || f == 1024;
+  if (in->process == kDecodeOpus ? f != 0 : (in->process != kDecodeConvertOpus && in->process != kConvertPcm) || !sized) {
+    return kInvalidArg;
+  }
   Connection* c = new (std::nothrow) Connection;
   if (!c) return kOutOfMemory;
-  c->memory.assign(in->memory + 16, 0);
+  c->memory.assign(size_t{in->memory} + 16, 0);
+  c->process = in->process;
+  c->chunk = f;
   c->options = in->options;
   c->per_stream = in->commands_per_stream;
-  c->channels.assign(in->streams, 0);
+  c->streams.resize(in->streams);
   c->queued.assign(in->streams, 0);
+  c->pcm.resize(size_t{kMaxOpusFrames} * 2);
   if (in->options & kResultEventOption) c->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   out->memory = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(c->memory.data()) + 15) & ~uintptr_t{15});
   out->result_event = c->event;
@@ -127,59 +155,200 @@ HRESULT WINAPI my_XApuDisconnect(Connection* c) {
   return S_OK;
 }
 
-// Silence for the frames the command asks for, as many as its output holds.
-void process_silence(uint32_t channels, uint32_t options, const Process& p, ApuResult& r) {
-  r.input = p.input;
-  r.input_length = p.input_length;
-  r.output = p.output;
-  if (!p.input || !p.output || !p.input_length) {
-    r.error = kInvalidArg;
+// The loudest of `n` samples, scaled to 16 bits.
+uint32_t peak_of(const float* s, size_t n) {
+  float m = 0;
+  for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs(s[i]));
+  return static_cast<uint32_t>(std::min(m, 4.0f) * 32767.0f);
+}
+
+// The first process commands of each kind, logged with what they asked for (pitch, ramp, frames):
+// what the title does, beside the GDK's pages.
+void note_first(uint32_t process, const Process& p) {
+  static std::atomic<uint32_t> logged[4] = {};
+  if (process > 3 || logged[process].fetch_add(1, std::memory_order_relaxed) >= 4) return;
+  logf("audio: decoder process %u, stream %u: input %u bytes, frames %u from %u, output %u bytes, pitch %g ramp %g, options 0x%x",
+       process, p.id.stream, p.input_length, p.frame_count, p.first_frame, p.output_length, double(p.target_pitch),
+       double(p.pitch_ramp), p.id.options);
+}
+
+// One Opus packet decoded into c.pcm: the frames kept (from `first_frame`, at most `frame_count`)
+// start at *kept. Returns the count, or -1 for a packet libopus refuses.
+int decode_packet(Connection& c, Stream& s, const Process& p, const float** kept) {
+  const int n = opus_decode_float(s.opus.get(), p.input, static_cast<opus_int32>(p.input_length), c.pcm.data(), kMaxOpusFrames, 0);
+  if (n < 0) return -1;
+  const uint32_t first = std::min<uint32_t>(p.first_frame, static_cast<uint32_t>(n));
+  const uint32_t count = std::min<uint32_t>(p.frame_count, static_cast<uint32_t>(n) - first);
+  *kept = c.pcm.data() + size_t{first} * s.channels;
+  return static_cast<int>(count);
+}
+
+// DecodeOpus: the packet's frames to the command's output.
+void decode(Connection& c, Stream& s, const Process& p, ApuResult& r) {
+  AudioCounters& counters = audio_counters();
+  const float* kept = nullptr;
+  const int count = decode_packet(c, s, p, &kept);
+  if (count < 0) {
+    r.error = kBadOpusPacket;
+    counters.opus_refused.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  const uint32_t frames = std::min<uint32_t>(p.frame_count, p.output_length / (4 * channels));
-  std::memset(p.output, 0, size_t{frames} * channels * 4);
-  (void)options;  // interleaved or not, silence looks the same
+  const uint32_t ch = s.channels;
+  const uint32_t frames = std::min<uint32_t>(static_cast<uint32_t>(count), p.output_length / (4 * ch));
+  if (frames < static_cast<uint32_t>(count)) counters.opus_cut.fetch_add(1, std::memory_order_relaxed);
+  if ((c.options & kDeinterleavedOutput) && ch == 2) {
+    // Left at 0, right at outputFrameCount (XApuDecodeConvertCommand::outputData).
+    for (uint32_t i = 0; i < frames; ++i) {
+      std::memcpy(p.output + size_t{i} * 4, kept + 2 * i, 4);
+      std::memcpy(p.output + (size_t{frames} + i) * 4, kept + 2 * i + 1, 4);
+    }
+  } else {
+    std::memcpy(p.output, kept, size_t{frames} * ch * 4);
+  }
   r.frames = frames;
-  r.output_length = frames * channels * 4;
+  r.output_length = frames * ch * 4;
+  counters.opus_packets.fetch_add(1, std::memory_order_relaxed);
+  counters.opus_frames.fetch_add(frames, std::memory_order_relaxed);
+  note_peak(counters.opus_peak, peak_of(kept, size_t{frames} * ch));
+}
+
+// DecodeConvertOpus and ConvertPCM: the command's frames into the converter, and a whole output of
+// converted frames out once there is one (what there is, with Flush).
+void convert(Connection& c, Stream& s, const Process& p, ApuResult& r) {
+  AudioCounters& counters = audio_counters();
+  audio::RateConverter& conv = *s.converter;
+  const uint32_t ch = s.channels;
+  if (p.input_length) {
+    if (s.opus) {
+      const float* kept = nullptr;
+      const int count = decode_packet(c, s, p, &kept);
+      if (count < 0) {
+        r.error = kBadOpusPacket;
+        counters.opus_refused.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      conv.push(kept, static_cast<size_t>(count));
+      counters.opus_packets.fetch_add(1, std::memory_order_relaxed);
+      counters.opus_frames.fetch_add(static_cast<uint32_t>(count), std::memory_order_relaxed);
+    } else {
+      const size_t frames = p.input_length / (4 * ch);
+      c.staging.resize(frames * ch);
+      if ((c.options & kDeinterleavedInput) && ch == 2) {
+        // The second channel starts half way through the input.
+        const uint8_t* right = p.input + p.input_length / 2;
+        for (size_t i = 0; i < frames; ++i) {
+          std::memcpy(&c.staging[2 * i], p.input + i * 4, 4);
+          std::memcpy(&c.staging[2 * i + 1], right + i * 4, 4);
+        }
+      } else {
+        std::memcpy(c.staging.data(), p.input, frames * ch * 4);
+      }
+      conv.push(c.staging.data(), frames);
+    }
+  }
+  const size_t used = conv.run(p.target_pitch, p.pitch_ramp);
+  const bool deinterleaved = (c.options & kDeinterleavedOutput) && ch == 2;
+  const size_t chunk = c.chunk;
+  const size_t ready = conv.pending_output();
+  size_t give = ready >= chunk ? chunk : (p.id.options & kFlushOption) ? ready : 0;
+  // Room in the output: a deinterleaved one has its second channel at `chunk`.
+  const size_t room = p.output_length / 4;
+  give = std::min(give, deinterleaved ? (room > chunk ? std::min(chunk, room - chunk) : 0) : room / ch);
+  if (give) {
+    c.staging.resize(deinterleaved ? chunk + give : give * ch);
+    conv.take(c.staging.data(), deinterleaved ? c.staging.data() + chunk : nullptr, give);
+    if (deinterleaved) {
+      std::memcpy(p.output, c.staging.data(), give * 4);
+      std::memcpy(p.output + chunk * 4, c.staging.data() + chunk, give * 4);
+      note_peak(counters.opus_peak, std::max(peak_of(c.staging.data(), give), peak_of(c.staging.data() + chunk, give)));
+    } else {
+      std::memcpy(p.output, c.staging.data(), give * ch * 4);
+      note_peak(counters.opus_peak, peak_of(c.staging.data(), give * ch));
+    }
+  }
+  const size_t left = conv.pending_output();
+  r.frames = static_cast<uint32_t>(give);
+  r.output_length = give == 0 ? 0 : static_cast<uint32_t>(deinterleaved ? (chunk + give) * 4 : give * ch * 4);
+  r.pitch = conv.pitch();
+  r.state = (give ? kOutputReady : 0) | (left >= chunk ? kMoreOutputAvailable : kNeedMoreInput);
+  // As four u16s: converted frames kept, input frames converted by this command, an internal
+  // value, input frames kept unconverted (XApuResult::stateData).
+  r.state_data = std::min<uint64_t>(left, 0xffff) | std::min<uint64_t>(used, 0xffff) << 16 |
+                 std::min<uint64_t>(conv.pending_input(), 0xffff) << 48;
+  counters.converted_frames.fetch_add(give, std::memory_order_relaxed);
 }
 
 HRESULT WINAPI my_XApuEnqueueCommand(Connection* c, const CommandId* command, UINT32* total) {
   if (!c || !command) return kInvalidArg;
   CommandId id;
   std::memcpy(&id, command, sizeof id);
-  std::lock_guard g(c->lock);
-  if (id.stream >= c->channels.size()) return kInvalidStream;
+  std::unique_lock g(c->lock);
+  if (id.stream >= c->streams.size()) return kInvalidStream;
   if (c->queued[id.stream] >= c->per_stream) return kQueueFull;
   ApuResult r{};
   r.id = id;
   r.pitch = 1.0f;
-  uint32_t& channels = c->channels[id.stream];
+  Stream& s = c->streams[id.stream];
   switch (id.kind) {
     case kActivate: {
       Activate a;
       std::memcpy(&a, command, sizeof a);
-      if (channels) r.error = kAlreadyActive;
-      else if (a.channels < 1 || a.channels > 2) r.error = kInvalidArg;
-      else channels = a.channels;
+      if (s.channels) {
+        r.error = kAlreadyActive;
+      } else if (a.channels < 1 || a.channels > 2) {
+        r.error = kInvalidArg;
+      } else {
+        int err = OPUS_OK;
+        if (c->process != kConvertPcm) s.opus.reset(opus_decoder_create(48000, static_cast<int>(a.channels), &err));
+        if (err != OPUS_OK || (c->process != kConvertPcm && !s.opus)) {
+          r.error = kOutOfMemory;
+        } else {
+          if (c->process != kDecodeOpus) s.converter = std::make_unique<audio::RateConverter>(a.channels, a.start_pitch);
+          s.channels = a.channels;
+        }
+      }
       break;
     }
-    case kDeactivate: channels = 0; break;
+    case kDeactivate:
+      s = Stream{};
+      break;
     case kReset:
-    case kNotify: break;
+      // The decoder and the converter back to as activated; with Decoder, the decoder only.
+      if (s.opus) opus_decoder_ctl(s.opus.get(), OPUS_RESET_STATE);
+      if (s.converter && !(id.options & kDecoderOption)) s.converter->reset();
+      break;
+    case kNotify:
+      break;
     case kProcess: {
       Process p;
       std::memcpy(&p, command, sizeof p);
-      if (!channels) r.error = kInvalidStream;
-      else process_silence(channels, c->options, p, r);
+      r.input = p.input;
+      r.input_length = p.input_length;
+      r.output = p.output;
+      note_first(c->process, p);
+      if (!s.channels) {
+        r.error = kInvalidStream;
+      } else if (!p.output || (p.input_length && !p.input) || (c->process == kDecodeOpus && !p.input_length)) {
+        r.error = kInvalidArg;
+      } else {
+        const uint64_t start = audio_usec_now();
+        if (c->process == kDecodeOpus) decode(*c, s, p, r);
+        else convert(*c, s, p, r);
+        r.usec = audio_usec_now() - start;
+        audio_counters().opus_usec.fetch_add(r.usec, std::memory_order_relaxed);
+      }
       break;
     }
-    default: return kInvalidCommand;
+    default:
+      return kInvalidCommand;
   }
   ++c->queued[id.stream];
   ++c->commands;
   c->results.push_back(r);
   if (total) *total = c->commands;
   if ((id.options & kSignalOption) && c->event) SetEvent(c->event);
+  g.unlock();
+  audio_report();
   return S_OK;
 }
 
