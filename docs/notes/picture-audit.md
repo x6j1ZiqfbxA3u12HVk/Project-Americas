@@ -1355,8 +1355,7 @@ texture of that kind before it is changed.
 It is the console's form of a present (the GDK's PresentX: a present is queued behind its queue's
 work and waits), and with it no present forced held work through (run queued-present-2: none in
 3,400 frames; play-hunt-6 had them every few frames). The ghost stayed: frame 2220 of that run held
-it, and its lab replay held it too, so it is not timing. Its cause is the depth of field's history:
-section 24. (It was taken out for a while as a suspect for the GPU losses; those were the view
+it, and its lab replay held it too, so it is not timing: section 24. (It was taken out for a while as a suspect for the GPU losses; those were the view
 cache and the slots made at the fill: descriptor-fills.md.)
 
 **The picture.** In cutscenes the picture often holds a second, blurred picture of another camera
@@ -1418,7 +1417,7 @@ and sharing one texture between same-shaped objects, built and run, never found 
 reader comes to name another texture than the writer is still open. Two diagnostics stay: the
 aliasing line with both shapes in full, and "a read at ... finds two host textures equally fit".
 
-## 24. Ghosts and trails: the depth of field's history is not rejected (run queued-present-2, 2026-12-14)
+## 24. Ghosts and trails in the depth of field's layer (run queued-present-2, 2026-12-14)
 
 **The picture.** Frame 2220: the cutscene's "sorry about that" shot holds a large dark head and a
 second row of ceiling lights from the shot before. Frame 3463: Lucia walks past the window and a
@@ -1431,13 +1430,16 @@ in the frame (u12). Its other input t76 (0xb73810000) shows only the windows. Th
 the frozen frame holds the ghost too (frame 2220): it comes from what the frame reads, not from the
 order work ran in.
 
-**Reading so far.** The trail sits where Lucia was a moment before, and at a camera cut the whole
-shot before stays: a temporal pass blending a history that is never rejected, by motion vectors that
-miss the character's own motion or by a cut that never resets it. 88a280d5 reads t130-t133 and t135
-(four 1280x720, one 640x360: the depth, and among the others the motion and the history) and writes
-u10-u13 and u16. Next: which is which; whether the motion target moves with a walking character
-(a skinned character's motion needs its previous frame's bones) or only with the camera; whether the
-cut's reset reaches 88a280d5's constants.
+**Not the history (frame 5733, 2026-12-15).** The history 88a280d5 reads, t131 (640x360 R32_UINT
+at 0x9da2c0000), is only read in the frame (zeroed in the lab, a whole replay leaves it zero). With
+it zeroed, the layer still holds the dark head-shaped shape behind Lucia; 0.5% of its pixels
+change, at her hair's edge. That shape is drawn from the frame's own inputs. In that frame it may be
+her real shadow (the lamp in front of her on the right, the shape on the wall behind her on the
+left). The cutscene's ghosts (2220, 2641: lights and a head of another shot) cannot be: next, in a
+frozen ghost frame, each of 88a280d5's inputs zeroed in turn (t130 colour 0x9d9b40000, t132
+0xb48de0000, t133 depth 0x122e00000, t135 0xb55e50000) to find the one that carries the other shot.
+(The dump labels' #ids name the title's resource objects, the texture story's our host textures: the
+two do not compare.)
 
 ## Not yet looked at
 
