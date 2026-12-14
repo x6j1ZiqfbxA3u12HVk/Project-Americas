@@ -12,15 +12,16 @@ namespace am::rt::hle {
 // count it as the game's).
 uint64_t apu_heap_bytes();
 
-// What the audio units did since the last report. Peaks are the loudest sample, scaled to 16 bits.
+// What the audio units did since the last report. Peaks are the loudest finite sample, scaled to
+// 16 bits; samples that are NaN or infinite are counted apart (the title's mix carries them on).
 struct AudioCounters {
   std::atomic<uint64_t> opus_packets{0}, opus_refused{0}, opus_frames{0}, opus_cut{0}, opus_usec{0};
-  std::atomic<uint64_t> converted_frames{0};
+  std::atomic<uint64_t> converted_frames{0}, opus_nonfinite{0};
   std::atomic<uint32_t> opus_peak{0};
   std::atomic<uint64_t> xma_frames{0}, xma_bad_frames{0}, xma_blocks{0}, xma_usec{0};
   std::atomic<uint64_t> xma_saved{0}, xma_resumed{0};  // carries kept in overlap buffers, gone on from
   std::atomic<uint32_t> xma_peak{0};
-  std::atomic<uint64_t> dsp_blocks{0}, dsp_usec{0};
+  std::atomic<uint64_t> dsp_blocks{0}, dsp_usec{0}, dsp_nonfinite{0};
   std::atomic<uint32_t> dsp_peak{0};
 };
 AudioCounters& audio_counters();

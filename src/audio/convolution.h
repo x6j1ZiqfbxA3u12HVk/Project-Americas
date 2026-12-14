@@ -20,9 +20,9 @@ namespace am::audio {
 
 class Convolver {
  public:
-  // `response`: `floats` floats as the title activates the stream with, read in place while the
-  // stream lives. Null for a block size the hardware does not take (512 or 1024) or a response
-  // without a block.
+  // `response`: `floats` floats as the title activates the stream with. Its blocks are copied: the
+  // title may free the response once XDspActivate returns (GDK, XDspActivate's remarks). Null for
+  // a block size the hardware does not take (512 or 1024) or a response without a block.
   static std::unique_ptr<Convolver> make(uint32_t frames, const float* response, uint32_t floats);
 
   // One command: `frames` samples in, `frames` out, the output scaled from `begin` at its first
@@ -36,7 +36,7 @@ class Convolver {
   Convolver(const Fft& fft, const float* response, uint32_t blocks, std::vector<uint32_t> bins);
 
   const Fft& fft_;
-  const float* response_;
+  std::vector<float> response_;  // the response's blocks, the reduction table not among them
   uint32_t blocks_;
   std::vector<uint32_t> bins_;  // per response block, the bins it uses
   std::vector<float> spectra_;  // the last `blocks_` input blocks' spectra, a ring

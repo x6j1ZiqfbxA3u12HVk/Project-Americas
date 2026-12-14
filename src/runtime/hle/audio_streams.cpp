@@ -159,10 +159,19 @@ HRESULT WINAPI my_XApuDisconnect(Connection* c) {
   return S_OK;
 }
 
-// The loudest of `n` samples, scaled to 16 bits.
-uint32_t peak_of(const float* s, size_t n) {
+// The loudest finite one of `n` samples, scaled to 16 bits; those that are not finite are added
+// to `nonfinite`.
+uint32_t peak_of(const float* s, size_t n, std::atomic<uint64_t>& nonfinite) {
   float m = 0;
-  for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs(s[i]));
+  uint64_t bad = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (std::isfinite(s[i])) {
+      m = std::max(m, std::fabs(s[i]));
+    } else {
+      ++bad;
+    }
+  }
+  if (bad) nonfinite.fetch_add(bad, std::memory_order_relaxed);
   return static_cast<uint32_t>(std::min(m, 4.0f) * 32767.0f);
 }
 
@@ -213,7 +222,7 @@ void decode(Connection& c, Stream& s, const Process& p, ApuResult& r) {
   r.output_length = frames * ch * 4;
   counters.opus_packets.fetch_add(1, std::memory_order_relaxed);
   counters.opus_frames.fetch_add(frames, std::memory_order_relaxed);
-  note_peak(counters.opus_peak, peak_of(kept, size_t{frames} * ch));
+  note_peak(counters.opus_peak, peak_of(kept, size_t{frames} * ch, counters.opus_nonfinite));
 }
 
 // DecodeConvertOpus and ConvertPCM: the command's frames into the converter, and a whole output of
@@ -264,10 +273,11 @@ void convert(Connection& c, Stream& s, const Process& p, ApuResult& r) {
     if (deinterleaved) {
       std::memcpy(p.output, c.staging.data(), give * 4);
       std::memcpy(p.output + chunk * 4, c.staging.data() + chunk, give * 4);
-      note_peak(counters.opus_peak, std::max(peak_of(c.staging.data(), give), peak_of(c.staging.data() + chunk, give)));
+      note_peak(counters.opus_peak, std::max(peak_of(c.staging.data(), give, counters.opus_nonfinite),
+                                             peak_of(c.staging.data() + chunk, give, counters.opus_nonfinite)));
     } else {
       std::memcpy(p.output, c.staging.data(), give * ch * 4);
-      note_peak(counters.opus_peak, peak_of(c.staging.data(), give * ch));
+      note_peak(counters.opus_peak, peak_of(c.staging.data(), give * ch, counters.opus_nonfinite));
     }
   }
   const size_t left = conv.pending_output();
@@ -526,7 +536,7 @@ HRESULT WINAPI my_XDspSubmitCommand(DspStream* s, const DspCommand* command, UIN
       s->convolver->process(command->input, command->output, command->gains[0], command->gains[1]);
       counters.dsp_usec.fetch_add(audio_usec_now() - start, std::memory_order_relaxed);
       counters.dsp_blocks.fetch_add(1, std::memory_order_relaxed);
-      note_peak(counters.dsp_peak, peak_of(command->output, samples));
+      note_peak(counters.dsp_peak, peak_of(command->output, samples, counters.dsp_nonfinite));
     } else {
       std::memset(command->output, 0, samples * sizeof(float));
     }

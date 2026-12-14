@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -605,6 +606,23 @@ TEST_CASE(convolution_ramps_its_output_from_begin_to_end) {
     worst = std::max(worst, std::fabs(y[n] * gain - r[n]));
   }
   CHECK(worst < 1e-5);
+}
+
+// The title may free the response once the stream is activated (GDK, XDspActivate's remarks): what
+// lands in that memory later changes nothing.
+TEST_CASE(convolution_keeps_the_response_it_was_activated_with) {
+  const uint32_t b = 512;
+  const std::vector<float> ir = response_of(noise_response(b * 4, 19), b);
+  std::vector<float> reused = ir;
+  auto kept = am::audio::Convolver::make(b, reused.data(), static_cast<uint32_t>(reused.size()));
+  auto reference = am::audio::Convolver::make(b, ir.data(), static_cast<uint32_t>(ir.size()));
+  CHECK(kept && reference);
+  std::fill(reused.begin(), reused.end(), std::numeric_limits<float>::quiet_NaN());
+  const std::vector<float> x = input_blocks(b, 6, 23);
+  const std::vector<float> a = convolve_blocks(*kept, x, b), r = convolve_blocks(*reference, x, b);
+  bool same = true;
+  for (size_t i = 0; i < a.size(); ++i) same = same && a[i] == r[i];
+  CHECK(same);
 }
 
 TEST_CASE(convolution_takes_the_hardwares_block_sizes_only) {

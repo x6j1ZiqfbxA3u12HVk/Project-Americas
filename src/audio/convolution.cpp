@@ -163,7 +163,7 @@ std::unique_ptr<Convolver> Convolver::make(uint32_t frames, const float* respons
 }
 
 Convolver::Convolver(const Fft& fft, const float* response, uint32_t blocks, std::vector<uint32_t> bins)
-    : fft_(fft), response_(response), blocks_(blocks), bins_(std::move(bins)),
+    : fft_(fft), response_(response, response + size_t{blocks} * 2 * fft.m), blocks_(blocks), bins_(std::move(bins)),
       spectra_(size_t{blocks} * 2 * fft.m, 0.0f), sum_(2 * size_t{fft.m}, 0.0f) {}
 
 void Convolver::process(const float* in, float* out, float begin, float end) {
@@ -176,7 +176,7 @@ void Convolver::process(const float* in, float* out, float begin, float end) {
   std::memset(sum_.data(), 0, per_block * sizeof(float));
   for (uint32_t p = 0; p < blocks_; ++p) {
     const uint32_t slot = (head_ + blocks_ - p) % blocks_;
-    multiply_add(sum_.data(), spectra_.data() + slot * per_block, response_ + p * per_block, bins_[p]);
+    multiply_add(sum_.data(), spectra_.data() + slot * per_block, response_.data() + p * per_block, bins_[p]);
   }
   head_ = (head_ + 1) % blocks_;
   fft_.inverse(sum_.data());

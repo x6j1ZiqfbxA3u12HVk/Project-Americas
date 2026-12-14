@@ -184,4 +184,20 @@ silence; the title asks for none of them.
   music at peaks 0.036-0.040 (rms 0.012); in the world peaks 0.21-0.24 (rms 0.01-0.045), with
   the reverb's blocks at peaks to 6,700. Structured sound, not noise (spectral flatness
   0.08-0.33). One 4 s window as the world loaded read peak 1.13, rms 0.76, past full scale:
-  open, to be recorded whole.
+  recorded whole in run 286 (below).
+- **The burst: the reverb read freed responses (runs 286-287, 2026-12-14).** Run 286's capture
+  (30 s pieces, `logs\audio-burst-286`): about 70 s after the start the output stepped to a
+  constant -1.0 on both channels, back to 0 after 4 s, again for 13 s, then for good (minutes,
+  through the lab's freeze). A thump at each step, and no game sound under it. The DSP's peaks
+  then were 8,283-8,972 (16 bits; before: 0-219).
+  - *Cause.* GDK, XDspActivate: "In case of convolution processing, the caller may free the
+    impulse response memory after this call returns." Our convolver kept a pointer into the
+    title's response and read it every block, so once the title freed and reused that memory,
+    the reverb multiplied by whatever lay there.
+  - *Fix.* The convolver copies the response's blocks at activation (`convolution_keeps_the_
+    response_it_was_activated_with` fails on the old code: the title's buffer filled with NaN
+    after activation). The 5 s line now gives the wall clock and counts samples that are not
+    finite out of Opus and the DSP (the peak skips them).
+  - *Run 287* (to 170,000 requests, 15:11:54-15:14:27, five 30 s pieces): no step, the largest
+    half-second mean 0.003, peaks 0.06-0.33. The DSP from 15:13:26 at peaks 0-176; no sample
+    not finite.

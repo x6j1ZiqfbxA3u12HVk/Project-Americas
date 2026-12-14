@@ -862,6 +862,7 @@ void audio_report() {
   const uint64_t packets = c.opus_packets.exchange(0), refused = c.opus_refused.exchange(0), frames = c.opus_frames.exchange(0);
   const uint64_t cut = c.opus_cut.exchange(0), opus_usec = c.opus_usec.exchange(0), converted = c.converted_frames.exchange(0);
   const uint32_t opus_peak = c.opus_peak.exchange(0);
+  const uint64_t opus_nonfinite = c.opus_nonfinite.exchange(0), dsp_nonfinite = c.dsp_nonfinite.exchange(0);
   const uint64_t xma_frames = c.xma_frames.exchange(0), xma_bad = c.xma_bad_frames.exchange(0), xma_blocks = c.xma_blocks.exchange(0);
   const uint64_t xma_usec = c.xma_usec.exchange(0), xma_saved = c.xma_saved.exchange(0), xma_resumed = c.xma_resumed.exchange(0);
   const uint32_t xma_peak = c.xma_peak.exchange(0);
@@ -869,16 +870,20 @@ void audio_report() {
   const uint32_t dsp_peak = c.dsp_peak.exchange(0);
   if (!packets && !refused && !xma_frames && !xma_bad && !dsp_blocks) return;
   const double seconds = double(now - was) / 1e6;
-  logf("audio: %.1f s: Opus %llu packets (%llu refused, %llu cut short), %llu frames, %llu converted, peak %u, %.1f ms; "
+  // The wall clock, to line the report up with a capture of the device's output.
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  logf("audio: %02u:%02u:%02u, %.1f s: Opus %llu packets (%llu refused, %llu cut short), %llu frames, %llu converted, peak %u, "
+       "%llu samples not finite, %.1f ms; "
        "XMA %llu frames (%llu bad), %llu blocks, peak %u, %.1f ms, carries %llu kept, %llu gone on from; "
-       "DSP %llu blocks, peak %u, %.1f ms",
-       seconds, static_cast<unsigned long long>(packets), static_cast<unsigned long long>(refused),
+       "DSP %llu blocks, peak %u, %llu samples not finite, %.1f ms",
+       t.wHour, t.wMinute, t.wSecond, seconds, static_cast<unsigned long long>(packets), static_cast<unsigned long long>(refused),
        static_cast<unsigned long long>(cut), static_cast<unsigned long long>(frames),
-       static_cast<unsigned long long>(converted), opus_peak, double(opus_usec) / 1000.0,
+       static_cast<unsigned long long>(converted), opus_peak, static_cast<unsigned long long>(opus_nonfinite), double(opus_usec) / 1000.0,
        static_cast<unsigned long long>(xma_frames), static_cast<unsigned long long>(xma_bad),
        static_cast<unsigned long long>(xma_blocks), xma_peak, double(xma_usec) / 1000.0,
        static_cast<unsigned long long>(xma_saved), static_cast<unsigned long long>(xma_resumed),
-       static_cast<unsigned long long>(dsp_blocks), dsp_peak, double(dsp_usec) / 1000.0);
+       static_cast<unsigned long long>(dsp_blocks), dsp_peak, static_cast<unsigned long long>(dsp_nonfinite), double(dsp_usec) / 1000.0);
 }
 
 void add_audio(std::vector<Function>& out) {
