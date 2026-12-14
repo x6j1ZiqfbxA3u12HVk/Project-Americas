@@ -1953,7 +1953,9 @@ struct Lifter {
           continue;
         }
       }
-      out.v[r] = !any || h == 'u' ? kNone : make(r, m.i32(), [&](const State& st) { return st.v[r]; });
+      // (A phi no path into the loop holds: an array element the loop fills, from undef;
+      // movrel_from_undef.)
+      out.v[r] = (!any && h != 'p') || h == 'u' ? kNone : make(r, m.i32(), [&](const State& st) { return st.v[r]; });
       // (The hardware's barycentrics into a loop that writes the register: lift_ps.cpp, joined.)
       if (p.stage == HwStage::Ps && out.v[r] != kNone) {
         std::vector<Value> incoming;
@@ -2120,6 +2122,10 @@ struct Lifter {
     // halves: its halves, hint 'h'. Only there: elsewhere such a register may be DXC's uint of an
     // f32tof16, whose phi is the uint's.)
     for (uint32_t r = 0; r < 256; ++r) {
+      if (!is_var.count(r) && hd.v[r] == kNone && movrel_from_undef(v[r])) {
+        learn(target, r, 'p');  // (an array element the loop fills: movrel_from_undef)
+        continue;
+      }
       if (is_var.count(r) || hd.v[r] == kNone || v[r] == hd.v[r]) continue;
       Value lo = kNone, hi = kNone, lo2 = kNone, hi2 = kNone;
       const bool carried = seen_packed && known_halves(v[r], lo, hi) && known_halves(hd.v[r], lo2, hi2);
@@ -5316,11 +5322,25 @@ struct Lifter {
   }
 
   // A local array the back end keeps in VGPRs (DXC's `float a[N]` indexed by a value): v_movrels
-  // vD, vS reads v[S + M0], v_movreld vD, x writes v[D + M0]. The array runs from its base to the
-  // next array's base (the arrays the program indexes, in register order); the last one as far
-  // as the others' stride, else over the registers written from its base. Per thread: a select
-  // over the elements (the read), each element a select of the value or what it held (the write).
+  // vD, vS reads v[S + M0], v_movreld vD, x writes v[D + M0]. Per thread: a select over the
+  // elements (the read), each element a select of the value or what it held (the write).
+  // The PC form: every register M0 can name, from the base to the program's last VGPR (the
+  // hardware's range; ref\larp's lowering of v_movrel* too). The array's own length is not in the
+  // code, and an index the program never makes selects nothing, so the wider range changes no
+  // result. The guesses below cut arrays short: CS_WriteRasterClassificationResults (9c0b80d5)
+  // keeps each lane's rank in 25 lists at v5 + M0, M0 the list; "the registers written from its
+  // base" made it v5-v8, lists 4-24 took list 0's rank, lanes wrote one slot and the sun shadow's
+  // tiles they lost were never drawn (docs/notes/picture-audit.md, section 18). Bases one apart
+  // (MS_VS_OctaSLOD's v18, v19, v20: one array read at three offsets) made arrays of one.
+  // The console form (the round trip to the game's code) keeps the guesses: the array DXC made
+  // is the length the code was compiled from. It runs from its base to the next array's base
+  // (the arrays the program indexes, in register order); the last one as far as the others'
+  // stride, else over the registers written from its base.
   uint32_t movrel_extent(uint32_t base, bool write) const {
+    if (form == LiftForm::Pc) {
+      const uint32_t top = p.vgprs ? std::min<uint32_t>(p.vgprs, 256) : 256;
+      return top > base ? top - base : (write ? 1u : 0u);
+    }
     const auto it = movrel_bases.upper_bound(base);
     if (it != movrel_bases.end()) return *it - base;
     uint32_t stride = 0, prev = kNone;
@@ -5355,13 +5375,60 @@ struct Lifter {
     }
     Value a[3];
     if (!vop_sources(x, a, 1)) return false;
-    const uint32_t base = x.field(Field::VDST), n = movrel_extent(base, true);
+    const uint32_t base = x.field(Field::VDST);
+    uint32_t n = movrel_extent(base, true);
+    if (hints) {  // (the array's end learned by an earlier attempt: movrel_hides)
+      const auto it = hints->lower_bound({last_here, kMovrelEndHint});
+      if (it != hints->end() && it->first.first == last_here && it->first.second < kMovrelEndHint + 0x10000) n = std::min(n, it->first.second - kMovrelEndHint);
+    }
     for (uint32_t k = 0; k < n; ++k) {
       Value& e = v[base + k];
-      e = mark(e == kNone ? a[0] : m.select(m.cmp(dxil::Pred::IEq, idx, m.u32(k)), a[0], e), false);
+      Value old = e;
+      // (The PC form: an element no path wrote yet holds undef, not this value: in a loop that
+      // fills the array an element at a time, the others keep theirs (movrel_from_undef).)
+      if (old == kNone && form == LiftForm::Pc) movrel_undefs.insert(old = m.undef(m.i32()));
+      e = mark(old == kNone ? a[0] : m.select(m.cmp(dxil::Pred::IEq, idx, m.u32(k)), a[0], old), false);
+      if (old != kNone && e != old && e != a[0]) movrel_wraps[e] = {last_here, k, old};
       vcopy.erase(base + k);
     }
     return true;
+  }
+  // A register a v_movreld wrote over undef (the element no path held), through its writes: a
+  // loop that fills the array carries it, though no path into the loop holds it (the latch
+  // learns 'p', enter_loop makes its phi from undef).
+  std::unordered_set<Value> movrel_undefs;
+  bool movrel_from_undef(Value x) const {
+    size_t steps = 0;
+    for (auto it = movrel_wraps.find(x); it != movrel_wraps.end() && ++steps <= 256; it = movrel_wraps.find(it->second.old)) {
+      if (movrel_undefs.contains(it->second.old)) return true;
+    }
+    return false;
+  }
+  // The PC form's v_movreld selects over every register past its base (movrel_extent): each such
+  // select by the write that made it, the element and what the register held. A register the code
+  // reads after the write as the value it held before (a value the walk must know again, as the
+  // lane index a WaveIsFirstLane compare reads) is not the array's: the compiler keeps a live value
+  // out of an indexed write's reach, so the array ends below it. That end is learned for the write
+  // (kMovrelEndHint + elements, by the write's place) and the program lifted again; reads of such
+  // a register in other uses are exact as they are (the select's other elements are never chosen).
+  static constexpr uint32_t kMovrelEndHint = 0xC0000;
+  struct MovrelWrap {
+    size_t at;
+    uint32_t k;
+    Value old;
+  };
+  std::unordered_map<Value, MovrelWrap> movrel_wraps;
+  bool movrel_hides(Value x, const std::unordered_set<Value>& wanted) {
+    if (!hints) return false;
+    std::vector<MovrelWrap> chain;
+    for (auto it = movrel_wraps.find(x); it != movrel_wraps.end() && chain.size() < 256; it = movrel_wraps.find(it->second.old)) {
+      chain.push_back(it->second);
+      if (!wanted.contains(it->second.old)) continue;
+      for (const MovrelWrap& w : chain) (*hints)[{w.at, kMovrelEndHint + w.k}] = 'm';
+      retry = true;
+      return true;
+    }
+    return false;
   }
 
   bool valu(const rd::Instruction& x, std::string_view name) {
@@ -6183,6 +6250,7 @@ struct Lifter {
         const uint32_t fs = k ? f1 : f0, fv = k ? f0 : f1;
         if (fs >= s.size() || s[fs].kind != SKind::FirstLane || x.form != rd::Form::Plain) continue;
         if (fv < 256 || !lane_ids.contains(v[fv - 256]) || (op != "eq" && op != "ne") || (type != "i32" && type != "u32")) {
+          if (fv >= 256 && movrel_hides(v[fv - 256], lane_ids)) return fail("a v_movreld's array past a live register (learned; lifted again)");
           return fail(std::string(name) + " of the first running lane");
         }
         Value bit = m.dx_call(110, "waveIsFirstLane", kNone, m.i1(), {}, dxil::Attr::None, {});

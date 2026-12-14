@@ -887,6 +887,291 @@ bound).
 - Frames a second in the world (the 5-second lines): 4-5, the longest frame 575-1037 ms, as run
   262 (3-5, 517-1355 ms). The game is CPU-bound, so the extra transitions cost nothing measurable.
 
+## 17. Faces of coloured blocks (runs 264-276)
+
+**What is seen.** In some runs one person's face carries scattered blocks of saturated colour:
+the waitress in the restaurant (runs 264, 266, 267, 269, 272) or an inmate in the yard (270).
+In other runs the same faces are whole (265, 271). Seen at 3840x2160 (run 272, 170k), the
+patches follow the face's texture mapping: slanted with the surface, stretched along the neck, all
+of one size in texture space. They are single blocks of a block-compressed texture with random
+endpoints, among correct blocks. Replays of a frame keep them, so the texture's contents are wrong,
+not the draw.
+
+**Where (lab bisects of the albedo, f29).**
+- Run 267 frame 1683: command 11367, a mesh draw of the skin (mesh program 40d280d59fffff03,
+  pixel program 106080d5cbaffe03, container 106d9aaf...), its fifth instance.
+- Run 269 frame 1814: command 11377, the first instance. The skin's tables are the same for every
+  draw. A person's textures come from the 39.8 MB descriptor heap by indices in a constant buffer
+  (`logs\describe\40d280d59fffff03@1-1`).
+- The pixel program samples with plain `image_sample` and samplers it builds from constants
+  (trilinear, MIN_LOD 0, MAX_LOD 12): nothing in it clamps a texture's mips.
+
+**Ruled out.**
+- Stale copies of title memory. The lab's `reupload` changed nothing in the face's region:
+  - run 269: 38,233 textures (4.3 GiB) uploaded again, means 0.578/0.360/0.380 before and
+    0.581/0.363/0.383 after;
+  - run 270: every lazy-pool page too (61,686), means 0.331/0.290/0.257 both times.
+- Our BCPack decoder: `AMERICAS_BCPACK_CHECK=1` decodes every stream again with the GDK's
+  `BCPack.dll` (`BCPackDecompress`) and compares. In run 271 all 5,994 streams were identical,
+  none failed (BC1 5,305, BC3 2, BC5 116, BC6 6, BC7 571). That run's faces were whole, though.
+- Our copies' GPU writes undone by a later upload from the CPU's side of a lazy-pool page:
+  - run 272 counted such pages (a flag per page set by our memory, texel and fill copies, checked
+    when a page is marked for upload);
+  - none in the whole run, with the blocks on the waitress's face.
+- The refused `D:\decorations\...` lookups: D: is a dev kit's scratch partition (GDK docs);
+  retail consoles have none.
+
+**The game's own block compression.** `AMERICAS_TRACE_TEXEL_COPIES=1` logs each copy (run 273):
+- 256 copies from 330x330 R32G32_UINT block textures (BC1), at frame 1863;
+- per person, two 256x256 and one 128x128 R32G32B32A32_UINT sources (1024 and 512 BC textures
+  of 16-byte blocks): frames 1874, 2115, 2127, 2216;
+- small ones (32x32, 1x1 mip tails) throughout.
+
+The destinations' layout is the mip tail first, mip 0 last, as `layout.h` models it.
+
+**The face's own textures (run 274, frame 1701).** The waitress's face was random blocks
+throughout (albedo region 0.32-0.40 x 0.16-0.40). With `AMERICAS_BCPACK_CHECK=1` on, about 4,000
+streams were decoded again and none differed. The face is the first skin draw (command 10114,
+instance 0: 48.8% of the region lit before it, 88.9% after).
+- `describe 40d280d59fffff03@0` logs root constants `p4: 0x0 0x3523350`.
+- The pixel program reads nine heap indices from `t36` (a raw buffer in the physical page pool)
+  at the byte offset in the second dword. They are 0x8bbe 0x2dab 0x2da7 0x8b93 0x8b86 0x20 0x8b94
+  0x8b91 0x8b71.
+- Five of the person's textures are 1024-wide BC1/BC5:
+  - BC1 at 0x79a595000;
+  - BC1 sRGB at 0x799595000 (the albedo);
+  - BC5 at 0x591490000;
+  - BC1 at 0x733d95000 and 0x739195000.
+
+  Each ends on a 64 KiB boundary: the mip tail comes first, mip 0 last.
+- No texel copy wrote them, so they are streamed.
+- None of their addresses has a CPU view. The title maps pool pages under them with
+  `CopyPageMappingsBatchX`, so `peek` reads nothing there.
+
+**Shop windows (run 275, frame 1898).** Outside the payday loan store, the windows show bands of
+garbage colour. They are drawn by indirect draws (pipeline 9feb62d6, programs 006680d5c605fe03 and
+5fd480d53133ff03). `upto` counts no ExecuteIndirect, so bisecting by it gave unstable numbers.
+
+**Reading what the GPU sees.**
+- The first `peek-gpu` read each page through `host_buffer_at`, which finds the mirror's segments.
+  The mirror maps only pages that views read (`want_va`), so 24 of 40 sampled page-mapped texture
+  pages read zeros while their pool pages held data.
+- The upload programs read title memory through the page-table entries (window and page). So
+  `peek-gpu` now reads each page by its entry (`host_page_entry_at`) and names what backs it: the
+  pool's page, or a lazy-pool page with its tile, dirty, home and GPU-written state.
+- The CPU's side of a mapped page is `peek` at the pool address that the mapping trace
+  (`AMERICAS_TRACE_MAPS=1`) logs for it.
+
+**Run 276 (lab, frame 2430: a cashier's face, whole).** The skin draw's textures were read both
+ways. All 56 pages are lazy-pool pages:
+- 28 have no tile and read zeros on the GPU, though their pool pages hold the data;
+- 12 are homed on the card;
+- 16 have tiles in video memory. That is by design for textures: tiles are given on demand
+(`tiles_on_demand`), only to pages a host view reads (`want_lazy` from `window_by_table`). A
+streamed texture is made from title memory as the CPU holds it (`gpu_bytes_at`, the staged path)
+or, once every page has a tile, from the lazy copies on the GPU (`take_lazy_for_upload`). The
+pages with tiles read the same on both sides.
+
+**A gap that this shows: our own GPU work through the page table.** Four helper programs read or
+write title memory through the page table, not through views:
+- the memory copy and fill (`record_memory_copy`, the title's `CopyBufferRegion` and fills);
+- the texel copy (`record_texel_copy`, the game's GPU block compression into its BC textures);
+- the UAV clear (`clear_uav`);
+- the indirect-argument copy (`copy_indirect_arguments`).
+
+`gpu_maps` asks only whether an entry exists, not whether a tile does, and none of them asks for
+tiles. A lazy page under one of them without a tile reads zeros and drops writes (an unmapped tile
+of a reserved buffer). So a copy into such a page is lost on both sides: the GPU dropped it and
+the CPU's side never had it. The texture over it is then made from what the pool page held
+before, often another texture's blocks.
+
+**Design.** Each of these helpers asks for tiles under the lazy pages of the ranges it reaches
+when it is recorded (`want_gpu_pages`, as `window_by_table` does for views). The submission's
+upkeep flushes the page table ahead of the title's lists. That flush maps the tiles and uploads
+the pages' bytes from the CPU's side before the helper runs (`update_tiles`, `mark_lazy` fresh).
+The textures over a destination are then uploaded again from the lazy copies, which hold the
+helper's writes (`notify_title_write`, the GPU path). The tiles are kept while the title maps the
+pages. The frame line counts the helper ranges that reached pages without a tile when recorded,
+so a run shows how often this happened.
+
+**Runs 277-278 (that fix).** The fix is real:
+- 121 helper ranges (175 pages) in run 277, and 141 (229 pages) in run 278, reached pages without a
+  tile. Before the fix those writes were dropped.
+- Frame rate after 140k storage: 3.51/s, against run 272's 3.6/s.
+
+It is not the face's cause, though: in run 278 the waitress's face was still random blocks
+(frames 1881 and ~1950).
+
+**Run 280 (lab at storage 125,000, frame 1964 in the restaurant).** Lucia's face in the albedo is
+dark and blocky; her neck is whole. A wall poster shows random blocks. The frame has four skin
+draws (ExecuteIndirect, so `upto` cannot split them; `describe @n` takes them one at a time).
+- Draw 0 is Lucia. Her albedo is 0x8b6f, BC1 sRGB 1024² at 0x791695000, its mip 0 the last
+  0x80000 bytes (0x7916c0000-0x791740000).
+- Her texture bytes are right on both sides. Detiled, 0x8b6f is a correct face and 0x8bc4 a correct
+  face mask, the same through the page table (`peek-gpu`) and on the CPU's side (`peek`).
+- No texel copy wrote them. The map trace shows the title streaming mip 0:
+  - frame 1844: 11 pages mapped;
+  - frame 1855: all 11 to null, then to pool pages 16475 on;
+  - frame 1936: the top 8 pages (mip 0) to null;
+  - frame 1943: those 8 to pool pages 53317 and 53139-53145.
+- `peek-gpu` named its pages: the first 3 (the mip tail and mips 1-2) are lazy-pool pages without
+  a tile; the 8 of mip 0 are homed on the card.
+- `reupload` made the face whole. That proves the host texture was stale while title memory was
+  right. The lab's `peek` of the pool pages had touched the card pages first, though. The fault
+  handler brought them back to RAM, so the reupload read them there.
+- Draw 1, an older man, has a face mask whose mip 0 lies under other textures (0x12496, BC5
+  512x1024 at 0x7d1a50000). At his distance the GPU samples mip 2 or smaller, so it is not seen.
+- Pitfall: describe folders keep heap snapshots from earlier runs. `facetex.py` now takes the heap
+  that `tables.txt` names.
+
+**The cause: a texture over card pages and untiled lazy pages has no side that holds all of it.**
+The upkeep chooses how to upload a texture:
+- *The GPU path through the page table* (`gpu_sees`) needs every page seen: not lazy, or homed on
+  the card.
+- *The GPU path from the lazy copies* (`take_lazy_for_upload`) needs a tile under every lazy page.
+- *Otherwise the staged path*, which copies title memory as the CPU holds it (`read_gpu`). There a
+  card-homed page has no RAM page and reads as zeros (`no_ram_page`). Its bytes are on the card
+  alone (memory plan 2a).
+
+Lucia's albedo fits none of the first two. Its untiled pages fail both GPU paths, so it goes
+staged, and mip 0 reads as zeros: black blocks (BC1 all-zero blocks). The memory plan's rule was
+that "the storage write that homed it notifies the texture, which is uploaded again through the
+page table". For this texture that second upload takes the staged path again. Nothing gives the
+untiled pages tiles either, because tiles come only when a host view reads a page. So the copy stays
+wrong until the title streams the texture again. The frame line's "upload reads on the CPU over pages
+with no RAM page (zeros)" was 2.3 GiB by frame 1958, 0.6 GiB of it after frame 1936.
+
+**Design.**
+- `take_lazy_for_upload` walks all of a texture's entries. If it finds untiled lazy pages and also a
+  card-homed page, it asks for tiles under the untiled pages (`want_lazy`). It then reports that
+  the tiles are coming.
+- The next submission's page-table flush maps those tiles and uploads their bytes (`update_tiles`,
+  fresh). It runs before that submission's upkeep, so the texture then takes the GPU path from the
+  lazy copies.
+- The tiles stay while the title maps the pages, as a view's do. Only textures over card pages ask
+  for them. Every other texture keeps the staged path, so video memory is not spent on the pages
+  of all streamed textures.
+- A texture that is not new waits one submission and keeps its old copy (deferred).
+- A new texture is uploaded now. Its non-card pages are right and its card pages zero. It is
+  marked whole again, so the next submission uploads it from the GPU path.
+- Measured in the frame line:
+  - the textures that waited, and the pages they asked tiles for;
+  - of the zeros read on the CPU's side, how many bytes were card pages. After the fix only new
+    textures should read any.
+- Pages our own GPU copies wrote since their upload (`gpu_wrote`) hold their bytes on the GPU alone
+  too. The staged path would read the CPU's stale side there, so they count as card pages do.
+
+**Run 281 (that fix, pictures at frames 1786-1844).** Lucia's face is whole in every picture.
+- 5,391 uploads waited for tiles, asking for 17,543 pages.
+- The waitress's face (frame 1844) is still random coloured blocks. That is not zeros, so it is
+  another fault.
+- But 1.8 GiB of the 2.0 GiB of zeros read on the CPU's side were still card pages.
+
+**Run 282 (lab at storage 125,000, frame 2509: Lucia in the car).** Two findings.
+- *The rest of the card-page zeros: levels on demand.* 10,819 textures were copies from a held
+  level. The upkeep judged their path over the whole texture. Their larger levels are the
+  title's to stream and often unmapped, so `gpu_maps` failed and every such copy went staged,
+  reading its card pages as zeros.
+  - Fix: the paths are judged over `copied_range`, the bytes the copy holds and the upload reads.
+- *Patches in triangle clusters on Lucia's face.* In the albedo there is a black wedge on the
+  forehead, a lighter area around it, black at the right temple and the ear, and a dark band on
+  the jaw. Their edges are straight, along the mesh.
+  - The albedo is right on the CPU's side (0x8dd9 detiled: a whole face). Its pages are all lazy
+    without a tile, so it goes staged from those bytes.
+  - `reupload` changed nothing.
+  - The four masks and the normal map read whole through the page table. The two 256² textures
+    are tiling detail.
+  - The mesh's own data (the root view at 0x59b190000, 16 tiled pages) is identical on both sides.
+  - `AMERICAS_SKIP_DRAWS` tells which draw makes them. Skipping the eye, teeth and hair-base
+    materials leaves the patches. Skipping the skin draw (40d280d5) removes them with the skin.
+    So the skin draw itself shades those clusters wrong. The cause is still open, in the mesh
+    program, its per-meshlet data or the buffers t291/t292 (26 and 52 MB at 0xb18240000 and
+    0xb15040000).
+
+**Run 283 (both fixes, pictures at frames 2143-2218).** Lucia is whole. Card-page zeros are
+807 MiB of 991 MiB by frame 2218, about half of before. The waitress is still noise.
+
+## 18. Lit only in squares: the sun shadow's tile lists lose tiles (run 284's lab, 2026-12-14)
+
+**The picture.** Run 283, frame 1955 (user's screenshot): Lucia in the prison yard at sunset is
+dark except for orange squares. The same in run 284's lab at storage 112,000, frame 1900: the
+foreground figure's shoulder is black but for a few lit 16x16 squares. The user pointed at
+ref\larp's issue 24 (a water mosaic: tiles take slots on a list, and the fake 64-lane waves
+wrote into each other's slots, so tiles that lost theirs were never painted). It is the same
+kind of fault, in another place.
+
+**Bisect (lab `upto`, commands in GPU order).**
+- The first command that lights the region in the lit target (#594c, 1280x720) is 35851, the
+  translucency material draw (PS 602480d5).
+- Its t71 (0xb25d60000, R8 1280x720) is the sun's screen-space shadow mask (white = lit). On the
+  shoulder it is black but for the same few white 16 px squares.
+- The first command writing the mask is 32865: CS_ShadowRenderTiledCascades (1c5d80d5) by
+  indirect dispatch. It works on 16x16 tiles from a list (u17 at 0xa0631fe00, entries
+  `x | y << 8 | flags << 16`), with each list's start and count in t242.
+
+**The lists (snapshot of the dispatch's views, `snapshots`).**
+- 25 lists, 2,006 entries, 852 distinct tiles.
+- Lists 0, 2 and 3 have no repeats. Every other list with entries has exact repeats: list 5
+  holds 643 entries but 141 tiles (one tile 28 times), and list 4 holds 352 entries but 90
+  tiles.
+- Most of the shoulder's tiles are in no list at all, so the mask there keeps its clear (dark).
+  The few that are listed come out lit.
+
+**The chain** (names from the GDK's dump, `cache\shaders\xdump\summary.tsv`):
+- CS_ShadowTileClassify (2a8b80d5) writes a flags word per tile;
+- CS_CalcRasterClassificationListCounts (b43380d5) counts each list;
+- CS_WriteRasterClassificationResults (9c0b80d5, 1,024 threads, wave64) writes the entries.
+
+**The cause: a local array cut to 4 elements by the lifter.** The list writer loops over the 25
+lists. In each, a lane's rank among its wave's lanes in that list (`v_mbcnt`) goes into
+`v[5 + M0]` (`v_movreld_b32 v5, v37`, M0 = the list). A second loop reads it back with
+`v_movrels_b32 v1, v5` to place the entry. So the array is v5-v29.
+- The lifter gave the array the registers written from its base before the loop, which were
+  v5-v8 (`movrel_extent`).
+- Lists 4-24 therefore read list 0's rank. Lanes of one wave wrote the same slot, the other
+  slots kept old entries (the repeats), and the tiles that lost their slot were never shaded.
+- CS_WriteRTClassificationResults (dce880d5) is its RT twin, with the same array.
+
+**What else the old sizing broke.** 37 console programs use v_movrel*, all lifted. The sizing
+guessed an array's length from the next array's base, else the other arrays' stride, else the
+registers already written.
+- Bases one apart are one array read at three offsets: MS_VS_OctaSLOD v18/v19/v20, SLODWind
+  v27/v28/v29, CS_RaytracingResolve v23/24/25 and v60/61/62. The guess made those arrays one
+  element long.
+- The array's real length is not in the code. The hardware indexes the program's whole VGPR
+  allocation, and ref\larp's lowering takes "the encoded register up to the program's VGPR
+  count".
+
+**Design (the PC form; the console form keeps its sizing for the round trip, whose local array
+must be the length the code was compiled from).**
+- An indexed read or write covers every register from its base to the program's last VGPR
+  (`p.vgprs`). Indexes the program never makes select nothing, so no result changes.
+- A write's select over a register outside the array hides that register's value. In
+  9c0b80d5 that is v38, the lane index a `v_cmpx_eq` (WaveIsFirstLane) reads right after the
+  write. A register the code reads after the write as the value it held is live across the
+  write, and the compiler keeps a live value out of an indexed write's reach. So the array ends
+  below it. That end is learned as a hint by the write's place (`kMovrelEndHint`, from
+  `movrel_hides`), and the program is lifted again.
+- An element no path held before a loop that fills the array (v9-v29 here) is a partial write
+  over undef. The loop carries it: the latch learns 'p' (`movrel_from_undef`), and `enter_loop`
+  makes its phi from undef. Before, such elements were set whole each iteration and held the
+  last list's rank.
+- The 37 programs were lifted again and installed (`cache\shaders\lift-movrel-1214`), then
+  prebuilt. 9c0b80d5 now keeps and reads the ranks of all 25 lists.
+- Size by DXIL bytes: the texture compressors grew 35-107% (not in frame 1900). In the frame,
+  GenerateDiffusionHierarchy_Downscale grew 63%, the bloom filters 31%, ShadowTileBalanceRTCost
+  16%, and the rest 0-9%. GPU time is measured in run 285 (`AMERICAS_GPU_TIMING`).
+- *Run 285 (the user played it, 2026-12-14, 12:00-12:31).* 9c0b80d5 takes 0.015-0.023 ms a
+  call (10-27 calls in 5 s), fd6280d5 0.016-0.023 ms. In the world the GPU is busy 2.3-3.2 s of
+  each 5 s at 5-8 frames a second. The prison's corridor and the cell are lit whole.
+  - After frame 7200 the device was lost (0x887a0006, hung): DRED stopped the list at its
+    53rd operation, an ExecuteIndirect dispatch (arguments 414 1 1) of the compute program
+    686180d54d11ff03 (blocks c890eff2b3fb910e). Every pipeline made after the loss was refused.
+    Before it, nothing was refused and no program was missing.
+  - The user saw two faults: a shifted copy of the right part of the picture with a strip of
+    another picture at the bottom (frame ~6110, the corridor; also in the cell), and faces
+    with coloured blocks on the head and neck (section 17's noise).
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.

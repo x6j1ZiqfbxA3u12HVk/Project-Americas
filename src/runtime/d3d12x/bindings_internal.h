@@ -76,8 +76,12 @@ inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 // texture_uploads.cpp
 bool read_guarded(const void* from, void* to, size_t size);
 bool read_gpu(uint64_t address, void* to, uint64_t size);
-// What read_gpu read as zeros, its pages holding no RAM page (TitleMemory::no_ram_page): bytes.
-inline std::atomic<uint64_t> g_read_no_ram_bytes{0};
+// What read_gpu read as zeros, its pages holding no RAM page (TitleMemory::no_ram_page): bytes;
+// of them on card pages (their bytes on the card alone: TitleMemory::card_homed).
+inline std::atomic<uint64_t> g_read_no_ram_bytes{0}, g_read_card_bytes{0};
+// Uploads that waited for tiles under their lazy-pool pages, being over card pages too
+// (lazy_copies_for_upload's tiles_wanted), and those pages.
+inline std::atomic<uint64_t> g_tile_waits{0}, g_tile_wait_pages{0};
 ID3D12PipelineState* upload_texels_pipeline();
 // The same program reading a raw copy of the bytes (Upload::staged) through its own root
 // signature: 12 root constants (b0), the upkeep's upload buffer (a root SRV, t0); the textures'
@@ -227,6 +231,9 @@ uint32_t first_held_level(uint64_t address, const TextureLayout& layout, uint64_
 // stream), by the page table, or the smallest of them committed; otherwise its whole memory,
 // mapped or committed.
 bool copy_held(const Texture& t);
+// The title bytes `t`'s copy holds, [from, to): with levels on demand, those of its levels from the
+// first held one on; else all of it (bindings.cpp).
+std::pair<uint64_t, uint64_t> copied_range(const Texture& t);
 // Textures whose title memory holds only their smaller levels are made as reserved textures with
 // memory from the first held level on (default; AMERICAS_LEVELS_ON_DEMAND=0: off).
 bool levels_on_demand();

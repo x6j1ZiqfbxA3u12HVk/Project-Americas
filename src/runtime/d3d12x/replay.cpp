@@ -38,6 +38,13 @@
 //                      card's budget, Windows then moves other memory out); "vram off" undoes it
 //   free <GiB>         the least recently used textures (none the frame uses) dropped until that
 //                      much video memory is freed: room for `vram` (replay once between)
+//   reupload           every texture copied from title memory marked written whole, and every
+//                      lazy-pool page's video memory copy (which uploads read) brought up to date
+//                      from CPU memory: the next replays' upkeeps upload them again (a few replays:
+//                      their upload budgets). A picture that changes after it had a copy that missed
+//                      a write of the title's; one that stays has title memory that holds it so
+//   peek <address> <bytes>  title memory's bytes there as the CPU sees them (hex address; zeros
+//                      where nothing is readable) written to logs\lab\peek-<address>.bin
 //   set NAME=VALUE     an environment switch (only those read at each use take it)
 //   profile [n]        n replays (10) with the lab's thread stopped every millisecond and its
 //                      frames unwound whole: the stacks, folded, in logs\lab\profile-<k>.txt
@@ -84,8 +91,10 @@
 #include <thread>
 #include <vector>
 
+#include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/d3d12x.h"
+#include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/log.h"
@@ -188,6 +197,82 @@ std::filesystem::path lab_dir() {
   return d;
 }
 
+// The lab's `peek`: title memory as the CPU reads it at `address`; false where it is not readable.
+bool read_title_bytes(uint64_t address, void* to, size_t size) {
+  __try {
+    std::memcpy(to, reinterpret_cast<const void*>(address), size);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    std::memset(to, 0, size);
+    return false;
+  }
+}
+
+// The lab's `peek-gpu`: what the GPU reads at a title address, which may have no CPU view at all
+// (the pool pages the title maps under textures with CopyPageMappingsBatchX). Each 64 KiB page is
+// copied from where its page-table entry points (host_page_entry_at: the pool's page or a lazy-pool
+// page, as the upload programs read it; the mirror maps only pages views read, so it can show zeros
+// where the entry's page holds the data), or without an entry from where host_buffer_at finds the
+// address, into a readback buffer written to `to`; `owners` gets a line a page naming that memory.
+// Pages the host has nothing for read as zeros. A summary is returned.
+std::string peek_gpu(uint64_t address, uint64_t bytes, const std::filesystem::path& to, const std::filesystem::path& owners) {
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu) return "no GPU";
+  using Microsoft::WRL::ComPtr;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC b{};
+  b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  b.Width = bytes;
+  b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+  b.SampleDesc.Count = 1;
+  b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ComPtr<ID3D12Resource> back;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&back))) ||
+      FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+      FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+    return "no readback buffer or list";
+  }
+  constexpr uint64_t kPage = uint64_t{64} << 10;
+  std::string lines;
+  uint64_t by_entry = 0, by_lookup = 0, none = 0;
+  for (uint64_t a = address; a < address + bytes;) {
+    const uint64_t n = std::min(kPage - a % kPage, address + bytes - a);
+    ID3D12Resource* r = nullptr;
+    uint64_t offset = 0;
+    std::string what;
+    char line[64];
+    std::snprintf(line, sizeof line, "0x%llx +%llu: ", static_cast<unsigned long long>(a), static_cast<unsigned long long>(n));
+    if (host_page_entry_at(a, &r, &offset, &what) && r) {
+      list->CopyBufferRegion(back.Get(), a - address, r, offset, n);  // the source from COMMON, promoted
+      lines += line + what + "\n";
+      by_entry += n;
+    } else if (host_buffer_at(a, n, &r, &offset) && r) {
+      list->CopyBufferRegion(back.Get(), a - address, r, offset, n);
+      lines += line + what + "; found by the host: " + host_memory_fault_owner(r->GetGPUVirtualAddress() + offset) + "\n";
+      by_lookup += n;
+    } else {
+      lines += line + what + "; none\n";
+      none += n;
+    }
+    a += n;
+  }
+  if (FAILED(list->Close())) return "the list did not close";
+  ID3D12CommandList* lists[] = {list.Get()};
+  gpu->wait(gpu->submit(1, lists));
+  uint8_t* p = nullptr;
+  if (FAILED(back->Map(0, nullptr, reinterpret_cast<void**>(&p)))) return "the readback did not map";
+  std::ofstream(to, std::ios::binary).write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(bytes));
+  back->Unmap(0, nullptr);
+  std::ofstream(owners, std::ios::binary).write(lines.data(), static_cast<std::streamsize>(lines.size()));
+  char text[200];
+  std::snprintf(text, sizeof text, "%llu bytes read through their page-table entries, %llu where the host finds them, %llu with neither (zeros)",
+                static_cast<unsigned long long>(by_entry), static_cast<unsigned long long>(by_lookup), static_cast<unsigned long long>(none));
+  return text;
+}
+
 // The command file's lines once it is written whole (its size unchanged for 250 ms); empty when
 // there is none. The file is deleted.
 std::vector<std::string> take_commands(const std::filesystem::path& file) {
@@ -269,7 +354,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, upto <k> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, profile [n], resume [n], count-live <texts> [n], quit",
+       "<name>, dump, stats <texts>, upto <k> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, reupload, peek <address> <bytes>, peek-gpu <address> <bytes>, set NAME=VALUE, profile [n], resume [n], count-live <texts> [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -510,6 +595,42 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
       } else if (what == "debug") {
         report_debug_buffer_now();
         logf("lab: debug buffer reported (AMERICAS_DEBUG_BUFFER=1 at the start makes it)");
+      } else if (what == "reupload") {
+        const uint64_t pages = lab_lazy_pool_all_written();
+        notify_storage_write(0, UINT64_MAX);
+        logf("lab: every texture from title memory marked written, and %llu lazy-pool pages: the next replays upload them again",
+             static_cast<unsigned long long>(pages));
+      } else if (what == "peek") {
+        std::string at_text;
+        uint64_t bytes = 0;
+        words >> at_text >> bytes;
+        const uint64_t at = std::strtoull(at_text.c_str(), nullptr, 16);
+        if (!at || !bytes || bytes > (uint64_t{1} << 30)) {
+          logf("lab: peek <hex address> <bytes (at most 1 GiB)>, not \"%s %llu\"", at_text.c_str(), static_cast<unsigned long long>(bytes));
+        } else {
+          std::vector<uint8_t> data(bytes);
+          uint64_t unreadable = 0;
+          for (uint64_t from = 0; from < bytes; from += 4096) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(4096, bytes - from));
+            if (!read_title_bytes(at + from, data.data() + from, n)) unreadable += n;
+          }
+          const std::filesystem::path peeked = lab_dir() / ("peek-" + at_text + ".bin");
+          std::ofstream(peeked, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+          logf("lab: peek 0x%llx: %llu bytes (%llu unreadable, zeros) in %s", static_cast<unsigned long long>(at),
+               static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(unreadable), peeked.string().c_str());
+        }
+      } else if (what == "peek-gpu") {
+        std::string at_text;
+        uint64_t bytes = 0;
+        words >> at_text >> bytes;
+        const uint64_t at = std::strtoull(at_text.c_str(), nullptr, 16);
+        if (!at || !bytes || bytes > (uint64_t{1} << 30)) {
+          logf("lab: peek-gpu <hex address> <bytes (at most 1 GiB)>, not \"%s %llu\"", at_text.c_str(), static_cast<unsigned long long>(bytes));
+        } else {
+          const std::filesystem::path to = lab_dir() / ("peek-gpu-" + at_text + ".bin"), owners = lab_dir() / ("peek-gpu-" + at_text + ".txt");
+          logf("lab: peek-gpu 0x%llx: %s; in %s, each page's memory in %s", static_cast<unsigned long long>(at),
+               peek_gpu(at, bytes, to, owners).c_str(), to.string().c_str(), owners.string().c_str());
+        }
       } else if (what == "free") {
         double gib = 0;
         words >> gib;

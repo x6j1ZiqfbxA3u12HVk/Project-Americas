@@ -255,6 +255,88 @@ const formats::bcpack::Tables* bcpack_tables() {
   return tables.get();
 }
 
+// AMERICAS_BCPACK_CHECK=1 (diagnosis): every BCPack stream decoded again by the GDK's own decoder
+// (BCPackDecompress in the GDK's devpctools BCPack.dll, under <root>\tools\gdkx-tools; or the DLL
+// the switch names) and the two results compared: the streams by BC format, those that differ, and
+// for the first 16 of them the first block that does. The GDK's decoder is the console's
+// (ref\larp compared its own with it byte for byte on the title's streams).
+using BcpackDecompress = HRESULT(__cdecl*)(size_t, void*, size_t, const void*, size_t);
+BcpackDecompress gdk_bcpack() {
+  static const BcpackDecompress fn = []() -> BcpackDecompress {
+    wchar_t text[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"AMERICAS_BCPACK_CHECK", text, MAX_PATH);
+    if (!n || n >= MAX_PATH || (n == 1 && text[0] == L'0')) return nullptr;
+    std::filesystem::path dll = text;
+    if (n == 1 && text[0] == L'1') {
+      dll.clear();
+      std::error_code e;
+      if (TitleProcess* p = process(); p && !p->cache_dir().empty()) {
+        for (const auto& version : std::filesystem::directory_iterator(p->cache_dir().parent_path() / "tools" / "gdkx-tools" / "Microsoft GDK", e)) {
+          const std::filesystem::path at = version.path() / "xbox" / "bin" / "devpctools" / "gen9" / "BCPack.dll";
+          if (std::filesystem::exists(at, e)) dll = at;
+        }
+      }
+    }
+    HMODULE m = dll.empty() ? nullptr : LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const auto f = m ? reinterpret_cast<BcpackDecompress>(GetProcAddress(m, "BCPackDecompress")) : nullptr;
+    logf("dstorage: BCPack check %s (%s)", f ? "on: each stream decoded by the GDK's BCPackDecompress too" : "off: no GDK decoder",
+         dll.empty() ? "no BCPack.dll found" : narrow(dll.wstring()).c_str());
+    return f;
+  }();
+  return fn;
+}
+
+struct BcpackCheck {
+  std::atomic<uint64_t> streams[8] = {}, differ[8] = {}, gdk_failed[8] = {}, ours_failed[8] = {};
+  std::atomic<uint64_t> told{0}, checked{0};
+};
+BcpackCheck& bcpack_check_counts() {
+  static BcpackCheck c;
+  return c;
+}
+
+// `ours`: our decoder's blocks (empty when it failed).
+void bcpack_check(int bc, std::span<const uint8_t> packed, std::span<const uint8_t> ours, size_t size, const char* source, uint64_t offset) {
+  const BcpackDecompress gdk = gdk_bcpack();
+  if (!gdk || bc < 1 || bc > 7) return;
+  BcpackCheck& c = bcpack_check_counts();
+  thread_local std::vector<uint8_t> theirs;
+  theirs.assign(size, 0);
+  const HRESULT hr = gdk(static_cast<size_t>(bc), theirs.data(), size, packed.data(), packed.size());
+  ++c.streams[bc];
+  const size_t block = bc == 1 || bc == 4 ? 8 : 16;
+  std::string what;
+  if (FAILED(hr)) {
+    ++c.gdk_failed[bc];
+    if (!ours.empty()) what = "the GDK's decoder failed (" + hex(static_cast<uint32_t>(hr)) + "), ours did not";
+  } else if (ours.empty()) {
+    ++c.ours_failed[bc];
+    what = "ours failed, the GDK's did not";
+  } else if (std::memcmp(ours.data(), theirs.data(), size) != 0) {
+    ++c.differ[bc];
+    size_t at = 0;
+    while (at < size && ours[at] == theirs[at]) ++at;
+    size_t blocks_differ = 0;
+    for (size_t b = 0; b + block <= size; b += block) blocks_differ += std::memcmp(ours.data() + b, theirs.data() + b, block) != 0;
+    const size_t first = at / block * block;
+    what = "blocks differ: " + std::to_string(blocks_differ) + " of " + std::to_string(size / block) + ", the first " +
+           std::to_string(at / block) + ": ours " + hex_bytes(ours.data() + first, block) + ", the GDK's " + hex_bytes(theirs.data() + first, block);
+  }
+  if (!what.empty() && c.told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("dstorage: BCPack check (BC%d, %zu -> %zu bytes, %s offset 0x%llx): %s", bc, packed.size(), size, source,
+         static_cast<unsigned long long>(offset), what.c_str());
+  }
+  if ((c.checked.fetch_add(1, std::memory_order_relaxed) + 1) % 2000 == 0) {
+    std::string line;
+    for (int k = 1; k <= 7; ++k) {
+      if (!c.streams[k]) continue;
+      line += " BC" + std::to_string(k) + " " + std::to_string(c.streams[k].load()) + " (differ " + std::to_string(c.differ[k].load()) +
+              ", the GDK's failed " + std::to_string(c.gdk_failed[k].load()) + ", ours failed " + std::to_string(c.ours_failed[k].load()) + ")";
+    }
+    logf("dstorage: BCPack check, streams so far:%s", line.c_str());
+  }
+}
+
 bool read_file(File* f, uint64_t offset, uint32_t size, std::vector<uint8_t>& out, HRESULT& hr) {
   out.resize(size);
   uint32_t done = 0;
@@ -363,6 +445,8 @@ HRESULT execute(const Request& r) {
   if (bc) {
     t_blocks.resize(r.destination_size);
     const formats::bcpack::Status st = formats::bcpack::decode(bc, data, t_blocks, *tables);
+    bcpack_check(bc, data, st == formats::bcpack::Status::Ok ? std::span<const uint8_t>(t_blocks) : std::span<const uint8_t>(), t_blocks.size(),
+                 (r.options & kMemorySource) ? "memory" : static_cast<const File*>(r.source)->name.c_str(), r.offset);
     if (st != formats::bcpack::Status::Ok) {
       static std::atomic<int> told{0};
       if (told.fetch_add(1) < 8) logf("dstorage: BCPack (BC%d) %s", bc, formats::bcpack::status_name(st));
@@ -453,8 +537,8 @@ HRESULT execute(const Request& r) {
          static_cast<unsigned long long>(r.offset), r.source_size, data.size(), static_cast<unsigned long long>(at),
          hex(r.options).c_str(), static_cast<unsigned long long>(v));
   }
-  // Textures over these bytes are uploaded again. (Page destinations are not reported yet:
-  // their pages' virtual addresses are not known here.)
+  // Textures over these bytes are uploaded again, lazy-pool copies of their pages too. (Page
+  // destinations above are reported by write_pages, through gpu_memory's storage_pages_written.)
   d3d12x::notify_title_write(reinterpret_cast<uint64_t>(r.destination), data.size());
   return S_OK;
 }

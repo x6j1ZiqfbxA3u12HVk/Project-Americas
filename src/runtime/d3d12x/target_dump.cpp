@@ -208,8 +208,14 @@ void force_target_dumps(bool on, const std::string& dir, const std::string& only
   g_forced = on;
 }
 
+std::atomic<uint64_t> g_unmade{0};  // targets noted with no host texture since the last dump
+
 void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::string& label) {
-  if (!dump_wanted() || !resource) return;
+  if (!dump_wanted()) return;
+  if (!resource) {
+    g_unmade.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   std::lock_guard g(g_lock);
   for (const Target& t : g_targets) {
     if (t.resource.Get() == resource) return;
@@ -316,9 +322,17 @@ void dump_frame_targets() {
   }
   present::HostGpu* gpu = present::host_gpu();
   TitleProcess* proc = process();
-  if (!gpu || !proc || targets.empty()) return;
+  const uint64_t unmade = g_unmade.exchange(0, std::memory_order_relaxed);
+  if (!gpu || !proc || targets.empty()) {
+    logf("targets: none read back (%s; %llu targets named had no host texture)",
+         !gpu ? "no GPU" : !proc ? "no title process" : "none noted", static_cast<unsigned long long>(unmade));
+    return;
+  }
   ComPtr<ID3D12CommandAllocator> allocator;
-  if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))) return;
+  if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))) {
+    logf("targets: none read back (no command allocator)");
+    return;
+  }
   logf("targets: reading back the %zu render targets of the world frame", targets.size());
   int n = 0;
   for (const Target& t : targets) {

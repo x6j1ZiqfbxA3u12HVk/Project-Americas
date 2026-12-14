@@ -196,6 +196,10 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
      - `read_gpu` reads a page with no RAM page as zeros, without touching it. Never touched, it
        holds zeros. On the card, the storage write that homed it notifies the texture, which is
        uploaded again through the page table.
+       - That second upload went staged again, and read zeros again, for a texture whose other
+         pages are lazy-pool pages without a tile (picture audit 17, run 280: Lucia's face).
+       - Such a texture now asks for tiles under those pages and takes the GPU path at the next
+         upkeep (`take_lazy_for_upload`).
    - *Run 216 (that batch).* Loading ran at full speed: 124,000 requests and 7.7 GiB by frame
      1560, where the commit limit stopped it. Run 214 had stopped at 110,000.
      - The game's code touched no card page.

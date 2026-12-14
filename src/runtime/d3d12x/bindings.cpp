@@ -708,18 +708,40 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     }
     // The GPU path reads title memory through the page table; the CPU reads 3D textures (thick
     // layouts) and memory the GPU does not see as the CPU does (lazy-pool copies, not mapped).
+    // Judged over the bytes the upload reads: with levels on demand, the held levels' (the larger
+    // ones are the title's to stream, often unmapped). Judged over the whole texture, an unmapped
+    // larger level sent every such copy to the staged path, which reads card pages as zeros: 10,819
+    // textures by run 282's frame 2509, 1.8 GiB of card pages read so (picture audit 17).
+    const auto [held_from, held_to] = copied_range(tex);
+    const uint64_t held_bytes = held_to - held_from;
     const bool writable = on_gpu && !tex.layout.thick && (tex.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    bool sees = writable && gpu_sees(tex.address, tex.size);
+    bool sees = writable && gpu_sees(held_from, held_bytes);
     // Lazy-pool memory: on the GPU too, its pages' copies brought up to date first (memory-plan
     // step 3; the copies are recorded below, ahead of the uploads).
     LARGE_INTEGER l0{}, l1{};
     if (timed) QueryPerformanceCounter(&l0);
-    const bool lazy_now = writable && !sees && gpu_maps(tex.address, tex.size) && lazy_copies_for_upload(tex.address, tex.size);
+    uint64_t tiles_wanted = 0;
+    const bool lazy_now =
+        writable && !sees && gpu_maps(held_from, held_bytes) && lazy_copies_for_upload(held_from, held_bytes, &tiles_wanted);
     if (timed) {
       QueryPerformanceCounter(&l1);
       lazy_ticks += static_cast<uint64_t>(l1.QuadPart - l0.QuadPart);
     }
     if (lazy_now) sees = true;
+    // Over pages whose bytes are on the GPU alone (card pages, or pages our GPU copies wrote) and
+    // lazy-pool pages without a tile (picture audit 17, run 280: Lucia's face): the staged path
+    // would read the first as zeros or stale, and nothing else gives the untiled pages tiles, so
+    // the texture stayed so. Those pages get theirs at the next flush; the
+    // texture waits for them with its old copy, or, new, is made now from its other pages and
+    // again then.
+    if (tiles_wanted) {
+      g_tile_waits.fetch_add(1, std::memory_order_relaxed);
+      g_tile_wait_pages.fetch_add(tiles_wanted, std::memory_order_relaxed);
+      if (!first) {
+        ++deferred;
+        continue;
+      }
+    }
     if (!first && on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission) {
       ++deferred;
       continue;
@@ -734,9 +756,10 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     }
     up.first = first;
     tex.uploaded = true;
+    if (tiles_wanted) tex.mark_whole();  // again once its pages have their tiles (above)
     first_uploads_past +=
         first && (in_flight >= budget || this_upkeep >= per_upkeep || (on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission));
-    const int path = up.staged ? (gpu_maps(tex.address, tex.size) ? kPathLazyCopy : kPathUnmapped)
+    const int path = up.staged ? (gpu_maps(held_from, held_bytes) ? kPathLazyCopy : kPathUnmapped)
                      : up.gpu  ? (lazy_now ? kPathGpuLazy : kPathGpu)
                      : !on_gpu ? kPathCpuOnly
                                : kPathThick;
@@ -1190,10 +1213,12 @@ std::string levels_line(const std::vector<Texture>& textures) {
   return "levels on demand: " + std::to_string(on_demand) + " textures made from a held level (" + format_bytes(saved) + " not made)";
 }
 
+}  // namespace
+
 // The title bytes a texture's copy holds, [from, to): with levels on demand, those of its levels from
 // the first held one on (the levels it has no copy of may hold other resources: run 249's census,
 // 56 textures inside the place of a 1024x1024 texture's missing levels); else all of it.
-std::pair<uint64_t, uint64_t> copied_range(const Texture& t) {
+std::pair<uint64_t, uint64_t> binding::copied_range(const Texture& t) {
   const TextureLayout& l = t.layout;
   if (!t.first_level || !l.mips || l.subresources.size() < l.mips) return {t.address, t.address + t.size};
   uint64_t lo = UINT64_MAX, hi = 0;
@@ -1206,6 +1231,8 @@ std::pair<uint64_t, uint64_t> copied_range(const Texture& t) {
   if (lo >= hi) return {t.address, t.address + t.size};
   return {t.address + lo, t.address + hi};
 }
+
+namespace {
 
 // What the textures' video memory is (2026-12-09: 9.4 GiB of textures in run 81, more than a Series S
 // gives the whole game): their host bytes by format (the largest five), and how much of the title
@@ -1393,11 +1420,15 @@ std::string host_memory_counts() {
     text = "textures alive " + std::to_string(bindings().textures.size()) + ", dropped " + std::to_string(bindings().evictions) +
            " (for the budget " + std::to_string(bindings().budget_drops) + ", of them still named in a title heap " +
            std::to_string(bindings().budget_drops_named) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
+           " (by cause: " + bindings().drop_line() + ")" + " (" + std::to_string(bindings().evicted.size()) + " not yet released)" +
            ", T#s over memory the title holds none of, not made: " + std::to_string(bindings().nothing_held) + " asks (" +
            format_bytes(bindings().nothing_held_bytes) + ")" +
            ", upload reads on the CPU over pages with no RAM page (zeros) " + format_bytes(g_read_no_ram_bytes.load()) +
-           " (by cause: " + bindings().drop_line() + ")" +
-           " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
+           " (of them card pages " + format_bytes(g_read_card_bytes.load()) + ")" +
+           ", uploads over pages on the GPU alone (card pages, GPU-written) that waited for tiles under their other lazy-pool pages " +
+           std::to_string(g_tile_waits.load()) +
+           " (" + std::to_string(g_tile_wait_pages.load()) + " pages asked)" +
+           ", uploads in flight " + format_bytes(in_flight) +
            " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + " (the safety net: " + std::to_string(bindings().chunks_drained) + " chunks set draining, " + std::to_string(bindings().moved_textures) + " textures in use moved out of them, " + format_bytes(bindings().moved_bytes) + "; " + pool_compaction_census(&bindings()) + "), " + texture_room_line() + ", buffers waiting for the release thread " +
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
            ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +

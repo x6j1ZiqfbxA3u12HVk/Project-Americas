@@ -20,7 +20,9 @@ bool read_guarded(const void* from, void* to, size_t size) {
 // cannot read are zero. A page with no RAM page (TitleMemory::no_ram_page) reads as zeros without
 // a touch: never touched, it is zeros; on the card, a storage write homed it after the upload
 // chose this path (the texture did not see it then), and that write's notice uploads the texture
-// again, through the page table. Touched, the first would be committed in RAM and the second
+// again on the GPU: through the page table, or from the lazy-pool copies once the texture's
+// untiled lazy pages have the tiles it asks for (lazy_copies_for_upload; a new texture is uploaded
+// here first and marked again). Touched, the first would be committed in RAM and the second
 // brought back from the card, 2 ms a page (run 215: 810 and 2,217 pages).
 bool read_gpu(uint64_t address, void* to, uint64_t size) {
   bool ok = true;
@@ -33,6 +35,7 @@ bool read_gpu(uint64_t address, void* to, uint64_t size) {
     if (from && tm.no_ram_page(reinterpret_cast<uint64_t>(from))) {
       std::memset(out, 0, n);
       g_read_no_ram_bytes.fetch_add(n, std::memory_order_relaxed);
+      if (tm.card_homed(reinterpret_cast<uint64_t>(from))) g_read_card_bytes.fetch_add(n, std::memory_order_relaxed);
     } else if (from) {
       ok = read_guarded(from, out, n) && ok;
     } else {

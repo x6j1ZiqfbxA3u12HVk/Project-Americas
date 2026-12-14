@@ -99,6 +99,11 @@ std::string host_lookup_report();
 // Where a page fault's GPU address lies against the windows, the mirror's segments, the translated
 // heap and the page table (in one, or just past one); for the loss report.
 std::string host_memory_fault_owner(uint64_t va);
+// The frame lab's `peek-gpu`: the buffer and offset the page-table entry of `address`'s page names,
+// which the upload programs read title memory through (the mirror maps only pages views read), and
+// in `what` what backs that page: the physical page pool, or a lazy-pool page with its tile, dirty,
+// home and GPU-written state. False without an entry (`what` says why).
+bool host_page_entry_at(uint64_t address, ID3D12Resource** resource, uint64_t* offset, std::string* what);
 // The texture views' CPU-only twins, kept with native heaps on (native_views.h): those heaps copy
 // views from them, as D3D12 copies descriptors only out of heaps shaders do not see. The twin of
 // slot `index` ({} without one), and making a slot's twin next to its own view.
@@ -156,6 +161,14 @@ bool gpu_sees(uint64_t address, uint64_t size);
 // in views of them): their video memory copies, where the GPU has them, are brought up to date
 // at the next page-table flush.
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count);
+// Pages our GPU copies and fills wrote (list.cpp), whose lazy-pool copies now hold what the CPU's
+// side does not (diagnosis: counted and logged when such a page is uploaded again from the CPU's
+// side, g_lazy_gpu_overwritten).
+void lazy_pool_gpu_wrote(uint64_t address, uint64_t size);
+// The frame lab's `reupload`: every lazy-pool page's video memory copy brought up to date from CPU
+// memory over the next page-table flushes. A value a GPU program left in a copy for the next frame
+// is replaced until it writes it again. Returns the pages marked.
+uint64_t lab_lazy_pool_all_written();
 // Pool pages a storage request wrote (title memory's pages-written listener): their lazy-pool
 // copies as above, and the textures at every GPU address that shows them uploaded again.
 void storage_pages_written(const int64_t* codes, uint64_t count);
@@ -168,11 +181,21 @@ void watch_gpu_output(uint64_t address, const char* what);
 // Whether the page table maps [address, address + size) for the GPU's own work, lazy-pool copies
 // included (gpu_sees leaves them out: their CPU side may be newer).
 bool gpu_maps(uint64_t address, uint64_t size);
+// Our own GPU work that reads or writes [address, address + size) through the page table (memory
+// copies and fills, texel copies, UAV clears, argument copies), recorded now: the lazy-pool pages
+// there get tiles at the next page-table flush, ahead of it, their bytes with them, as pages host
+// views read do. Without a tile a page reads zeros and drops writes. Returns how many had none.
+uint64_t want_gpu_pages(uint64_t address, uint64_t size);
 // A texture upload on the GPU path over lazy-pool memory (memory-plan step 3): true when every
 // 64 KiB page of [address, address + size) is a lazy-pool page with a copy in video memory (or
 // the committed pool); its copies' stale pages are then queued, and record_lazy_for_uploads
 // copies them into the upkeep's list ahead of the upload. AMERICAS_LAZY_GPU_UPLOADS=0: off.
-bool lazy_copies_for_upload(uint64_t address, uint64_t size);
+// `tiles_wanted` (when not null) gets how many lazy-pool pages without a tile were asked for one
+// because the range also holds pages whose bytes are on the GPU alone (card-homed, or written by
+// our GPU copies since their upload): no side holds all its bytes (the staged path reads a card
+// page as zeros, a GPU-written one as the CPU's stale side), so the untiled pages get tiles at the
+// next page-table flush, their bytes with them, and the texture takes this path at the next upkeep.
+bool lazy_copies_for_upload(uint64_t address, uint64_t size, uint64_t* tiles_wanted = nullptr);
 void record_lazy_for_uploads(ID3D12GraphicsCommandList* list);
 
 }  // namespace am::rt::d3d12x

@@ -36,6 +36,7 @@ namespace am::rt::d3d12x {
 namespace {
 
 std::atomic<uint64_t> g_storage_pages_reported{0};  // pages storage_pages_written reported to the textures
+std::atomic<uint64_t> g_lazy_gpu_overwritten{0};    // lazy pages uploaded from the CPU's side after the GPU wrote them
 
 // (AMERICAS_CPU_TIMING) Where buffer_at found the memory, for host_buffer_at's timing by path.
 enum FoundBy { kFoundNone, kFoundTitleWindow, kFoundOpened, kFoundPool, kFoundMirror, kFoundTable, kFoundKinds };
@@ -399,6 +400,10 @@ struct GpuMemory {
     // Per page: 1 homed on the card (its tile a card page, the page's only home: never uploaded
     // from RAM, never unmapped while homed).
     std::vector<uint8_t> home;
+    // Per page: 1 the GPU wrote it (our copies and fills on the GPU: lazy_pool_gpu_wrote) since it
+    // was last uploaded from the CPU's side, which has none of those writes (diagnosis: an upload
+    // of the whole page then puts back what the CPU's side held there, g_lazy_gpu_overwritten).
+    std::vector<uint8_t> gpu_wrote;
   };
   std::unordered_map<uint64_t, LazyChunk> lazy_chunks;
   std::unordered_map<uint32_t, uint64_t> lazy_by_window;  // window -> chunk
@@ -577,6 +582,16 @@ struct GpuMemory {
   // A page to upload: 1 written by the CPU since its upload, 2 just given a tile (take_lazy).
   void mark_lazy(LazyChunk& c, uint64_t chunk, uint64_t page, bool fresh = false) {
     if (page >= c.pages || c.dirty[page] >= (fresh ? 2 : 1) || c.home[page]) return;  // a card page is its own truth
+    if (c.gpu_wrote[page]) {
+      c.gpu_wrote[page] = 0;
+      const uint64_t n = g_lazy_gpu_overwritten.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 16 || (n & (n - 1)) == 0) {
+        logf("gpu memory: lazy pool page %llu (chunk %llu) uploaded again from the CPU's side after the GPU wrote it: the GPU's "
+             "writes there replaced (%llu pages so far)",
+             static_cast<unsigned long long>(chunk * kLazyChunkPages + page), static_cast<unsigned long long>(chunk),
+             static_cast<unsigned long long>(n));
+      }
+    }
     if (!c.dirty[page] && c.dirty_count++ == 0) dirty_chunks.push_back(chunk);
     c.dirty[page] = fresh ? 2 : 1;
   }
@@ -628,6 +643,7 @@ struct GpuMemory {
     c.dirty.assign(c.pages, 0);
     c.tile.assign(c.pages, -1);
     c.home.assign(c.pages, 0);
+    c.gpu_wrote.assign(c.pages, 0);
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 256) {
       logf("gpu memory: window %u over lazy pool chunk %llu (%llu chunks): GPU 0x%llx, view 0x%llx", c.window,
@@ -876,14 +892,33 @@ struct GpuMemory {
   // the planned copies are made (pages of other windows are title memory itself); if so, the
   // stale lazy-pool pages among them are planned (the pages' watches, storage writes and our own
   // copies mark them: every write to them is seen). Under lock.
-  bool take_lazy_for_upload(const uint32_t* entries, uint64_t count) {
+  // Pages without a tile among pages whose bytes are on the GPU alone (card-homed, or written by
+  // our GPU copies since their upload: gpu_wrote): no side holds all the texture's bytes (an
+  // untiled page's are in RAM alone), so those pages are asked for tiles (want_lazy, under
+  // pending_lock: after lock, as everywhere) and counted in `*wanted`.
+  uint64_t tile_waits_gpu_written = 0;  // of those asks, for GPU-written pages with no card page among them
+  bool take_lazy_for_upload(const uint32_t* entries, uint64_t count, uint64_t* wanted) {
+    std::vector<uint32_t> untiled;
+    bool homed = false, gpu_written = false;
     for (uint64_t k = 0; k < count; ++k) {
       if (!entries[k]) return false;
       const auto it = lazy_by_window.find(entries[k] >> 16);
       if (it == lazy_by_window.end()) continue;
       const auto c = lazy_chunks.find(it->second);
       const uint64_t page = entries[k] & 0xFFFF;
-      if (c == lazy_chunks.end() || !c->second.vram || page >= c->second.pages || c->second.tile[page] < 0) return false;  // no memory behind it yet
+      if (c == lazy_chunks.end() || !c->second.vram || page >= c->second.pages) return false;  // no memory behind it
+      if (c->second.home[page]) homed = true;
+      if (c->second.gpu_wrote[page]) gpu_written = true;
+      if (c->second.tile[page] < 0) untiled.push_back(entries[k]);  // none yet
+    }
+    if (!untiled.empty()) {
+      if ((homed || gpu_written) && wanted) {
+        std::lock_guard p(pending_lock);
+        for (const uint32_t e : untiled) want_lazy(e);
+        *wanted = untiled.size();
+        tile_waits_gpu_written += !homed;
+      }
+      return false;
     }
     for (uint64_t k = 0; k < count; ++k) {
       const auto it = lazy_by_window.find(entries[k] >> 16);
@@ -2253,6 +2288,45 @@ std::string host_memory_fault_owner(uint64_t va) {
   return out;
 }
 
+bool host_page_entry_at(uint64_t address, ID3D12Resource** resource, uint64_t* offset, std::string* what) {
+  *resource = nullptr;
+  *offset = 0;
+  what->clear();
+  if (address >> kAddressBits) return *what = "outside the title's addresses", false;
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  if (!ready()) return *what = "no GPU memory", false;
+  uint32_t e = 0;
+  {
+    std::lock_guard p(m.pending_lock);  // after m.lock, as everywhere
+    e = m.known_entry(address / kPage);
+  }
+  if (!e) return *what = "no page-table entry", false;
+  const uint32_t n = e >> 16, page = e & 0xFFFF;
+  *what = "entry 0x" + hex(e) + ": ";
+  if (n >= m.windows.size() || !m.windows[n].buffer) return *what += "window " + std::to_string(n) + " has no buffer", false;
+  *resource = m.windows[n].buffer.Get();
+  *offset = uint64_t{page} * kPage + address % kPage;
+  if (n == m.pool_window) return *what += "the physical page pool's page " + std::to_string(page), true;
+  const auto lazy = m.lazy_by_window.find(n);
+  if (lazy == m.lazy_by_window.end()) return *what += "window " + std::to_string(n) + " over 0x" + hex(m.windows[n].base), true;
+  const GpuMemory::LazyChunk& c = m.lazy_chunks.at(lazy->second);
+  *what += "lazy chunk " + std::to_string(lazy->second) + " page " + std::to_string(page);
+  if (page >= c.pages) return *what += " (past its " + std::to_string(c.pages) + " pages)", true;
+  const int32_t tile = c.tile[page];
+  if (tile < 0) {
+    *what += ", no tile (reads zeros)";
+  } else {
+    static const char* const kKinds[] = {"video memory", "system memory", "a card page"};
+    const uint32_t kind = m.tile_heaps[static_cast<uint32_t>(tile) / GpuMemory::kTilesPerHeap].kind;
+    *what += ", tile " + std::to_string(tile) + " in " + kKinds[kind < 3 ? kind : 0];
+  }
+  if (c.dirty[page]) *what += c.dirty[page] == 2 ? ", dirty (fresh)" : ", dirty";
+  if (c.home[page]) *what += ", homed on the card";
+  if (c.gpu_wrote[page]) *what += ", written by the GPU since its upload";
+  return true;
+}
+
 std::string host_unreachable_why(uint64_t address, uint64_t size) {
   std::lock_guard g(memory().lock);
   GpuMemory* m = ready();
@@ -2548,6 +2622,44 @@ void storage_pages_written(const int64_t* codes, uint64_t count) {
   }
 }
 
+uint64_t lab_lazy_pool_all_written() {
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  uint64_t marked = 0;
+  for (auto& [chunk, c] : m.lazy_chunks) {
+    if (c.window == UINT32_MAX) continue;
+    for (uint64_t page = 0; page < c.pages; ++page) {
+      const uint64_t before = c.dirty_count;
+      m.mark_lazy(c, chunk, page);
+      marked += c.dirty_count != before;
+    }
+  }
+  return marked;
+}
+
+void lazy_pool_gpu_wrote(uint64_t address, uint64_t size) {
+  if (!size || (address >> kAddressBits)) return;
+  {
+    GpuMemory& m = memory();
+    std::lock_guard g(m.lock);
+    if (m.lazy_chunks.empty()) return;
+  }
+  const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
+  if (last - first > 4096) return;
+  std::vector<int64_t> codes(last - first + 1);
+  mem::title_memory().gpu_pages_at(first * kPage, codes.size(), codes.data());
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  for (const int64_t code : codes) {
+    if (code > -2) continue;
+    const uint64_t index = static_cast<uint64_t>(-2 - code);
+    const auto it = m.lazy_chunks.find(index / GpuMemory::kLazyChunkPages);
+    if (it == m.lazy_chunks.end() || it->second.window == UINT32_MAX) continue;
+    const uint64_t page = index % GpuMemory::kLazyChunkPages;
+    if (page < it->second.gpu_wrote.size()) it->second.gpu_wrote[page] = 1;
+  }
+}
+
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count) {
   GpuMemory& m = memory();
   std::lock_guard g(m.lock);
@@ -2630,6 +2742,26 @@ bool gpu_sees(uint64_t address, uint64_t size) { return page_table_maps(address,
 // holds what earlier GPU work wrote there and title memory does not: a copy made on the CPU from
 // title memory instead put stale bytes over the GPU's results.
 bool gpu_maps(uint64_t address, uint64_t size) { return page_table_maps(address, size, true); }
+
+uint64_t want_gpu_pages(uint64_t address, uint64_t size) {
+  if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return 0;
+  GpuMemory& m = memory();
+  std::lock_guard g(m.lock);
+  if (m.lazy_chunks.empty()) return 0;
+  std::lock_guard p(m.pending_lock);  // after m.lock, as everywhere
+  uint64_t untiled = 0;
+  for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
+    const uint32_t e = m.known_entry(page);
+    if (!e || !m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) continue;
+    if (const auto w = m.lazy_by_window.find(e >> 16); w != m.lazy_by_window.end()) {
+      const auto c = m.lazy_chunks.find(w->second);
+      const uint32_t k = e & 0xFFFF;
+      untiled += c != m.lazy_chunks.end() && k < c->second.pages && c->second.tile[k] < 0;
+    }
+    m.want_lazy(e);
+  }
+  return untiled;
+}
 
 void page_table_submitted(uint64_t fence_value, const void* list) {
   std::lock_guard g(memory().lock);
@@ -2863,7 +2995,7 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   record_lazy_copies(list, plan);
 }
 
-bool lazy_copies_for_upload(uint64_t address, uint64_t size) {
+bool lazy_copies_for_upload(uint64_t address, uint64_t size, uint64_t* tiles_wanted) {
   static const bool on = [] {
     char text[8] = {};
     return !(GetEnvironmentVariableA("AMERICAS_LAZY_GPU_UPLOADS", text, sizeof text) && text[0] == '0');
@@ -2881,7 +3013,7 @@ bool lazy_copies_for_upload(uint64_t address, uint64_t size) {
     }
   }
   std::lock_guard g(m.lock);
-  return ready() && !m.lazy_chunks.empty() && m.take_lazy_for_upload(entries.data(), entries.size());
+  return ready() && !m.lazy_chunks.empty() && m.take_lazy_for_upload(entries.data(), entries.size(), tiles_wanted);
 }
 
 void record_lazy_for_uploads(ID3D12GraphicsCommandList* list) {
@@ -2988,7 +3120,8 @@ std::string gpu_memory_counts() {
          format_bytes(m.lazy_system_bytes) + "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
          "; title memory they open " + format_bytes(opened_bytes) + ", in RAM about " + format_bytes(opened_resident) + "; the pool's " +
          format_bytes(pool_size) + ", in RAM about " + format_bytes(pool_resident) + "); page table " + format_bytes(kTableEntries * 4) + "; lazy pages copied for GPU-path uploads " +
-         format_bytes(m.upload_plan_pages * kPage) + "; storage-written pages reported to the textures " +
+         format_bytes(m.upload_plan_pages * kPage) + " (uploads that waited for tiles over pages our GPU copies wrote, no card page among them, " +
+         std::to_string(m.tile_waits_gpu_written) + ")" + "; storage-written pages reported to the textures " +
          std::to_string(g_storage_pages_reported.load(std::memory_order_relaxed)) + " (mapped " +
          std::to_string(m.pool_page_names.size()) + " pool pages)";
 }

@@ -1427,6 +1427,21 @@ void am_fill(uint3 id : SV_DispatchThreadID) {
   });
 }
 
+// Our helpers' ranges in title memory through the page table, asked tiles for when recorded
+// (want_gpu_pages): those that reached lazy-pool pages without one, and the pages (the frame line).
+std::atomic<uint64_t> g_untiled_helpers{0}, g_untiled_helper_pages{0};
+void want_helper_pages(const char* what, uint64_t address, uint64_t size) {
+  const uint64_t untiled = want_gpu_pages(address, size);
+  if (!untiled) return;
+  g_untiled_helpers.fetch_add(1, std::memory_order_relaxed);
+  g_untiled_helper_pages.fetch_add(untiled, std::memory_order_relaxed);
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    logf("gpu: %s over 0x%llx + %llu bytes reaches %llu lazy-pool pages without a tile: they get theirs at the next flush, ahead of it", what,
+         static_cast<unsigned long long>(address), static_cast<unsigned long long>(size), static_cast<unsigned long long>(untiled));
+  }
+}
+
 void clear_uav(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Recording& r) {
   const auto skip = [](const char* why) {
     ++g_clears_skipped;
@@ -1465,6 +1480,7 @@ void clear_uav(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     list->SetComputeRootUnorderedAccessView(1, table);
     h.compute_bound = true;
   }
+  want_helper_pages("a UAV clear", base, bytes);
   const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(bytes / 4, 0xFFFFFFFFu));
   const uint32_t constants[4] = {static_cast<uint32_t>(base), static_cast<uint32_t>(base >> 32), count, values[0]};
   list->SetPipelineState(pso);
@@ -1564,34 +1580,50 @@ void count_end(ID3D12GraphicsCommandList* list, int i) {
                          uint64_t{DrawCounts::kMax} * 8 + uint64_t{k} * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
 }
 
-// AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): draws (mesh and others) of pipelines whose
-// description holds one of the texts are skipped (counted). Read again at most twice a second,
-// so the frame lab's `set AMERICAS_SKIP_DRAWS=...` bisects a frame's draws in its replays (the
-// spiky character: which pipeline draws it).
-bool skip_draws_of(const void* pipeline) {
-  static std::mutex lock;
-  static std::vector<std::string> texts;
-  static uint64_t read_at = 0;
-  std::vector<std::string> now;
-  {
-    std::lock_guard g(lock);
+// A diagnosis switch of comma-separated texts, read again at most twice a second, so the frame
+// lab's `set NAME=...` changes it between replays. Unset (every run but the lab's), a draw pays
+// one atomic load.
+class SwitchTexts {
+ public:
+  explicit SwitchTexts(const char* name) : name_(name) {}
+  std::vector<std::string> now() {
     const uint64_t tick = GetTickCount64();
-    if (!read_at || tick - read_at >= 500) {
-      read_at = tick;
-      texts.clear();
+    const uint64_t at = read_at_.load(std::memory_order_relaxed);
+    if (at && tick - at < 500 && !any_.load(std::memory_order_relaxed)) return {};
+    std::lock_guard g(lock_);
+    if (!read_at_.load(std::memory_order_relaxed) || tick - read_at_.load(std::memory_order_relaxed) >= 500) {
+      texts_.clear();
       char text[1024] = {};
-      const DWORD n = GetEnvironmentVariableA("AMERICAS_SKIP_DRAWS", text, sizeof text);
+      const DWORD n = GetEnvironmentVariableA(name_, text, sizeof text);
       const std::string all = n && n < sizeof text ? std::string(text, n) : std::string();
-      for (size_t at = 0; at < all.size();) {
-        size_t end = all.find(',', at);
+      for (size_t from = 0; from < all.size();) {
+        size_t end = all.find(',', from);
         if (end == std::string::npos) end = all.size();
-        if (end > at) texts.push_back(all.substr(at, end - at));
-        at = end + 1;
+        if (end > from) texts_.push_back(all.substr(from, end - from));
+        from = end + 1;
       }
+      any_.store(!texts_.empty(), std::memory_order_relaxed);
+      read_at_.store(tick, std::memory_order_relaxed);
     }
-    if (texts.empty()) return false;
-    now = texts;
+    return texts_;
   }
+
+ private:
+  const char* const name_;
+  std::mutex lock_;
+  std::vector<std::string> texts_;
+  std::atomic<uint64_t> read_at_{0};
+  std::atomic<bool> any_{false};
+};
+
+// AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): draws (mesh and others) of pipelines whose
+// description holds one of the texts are skipped (counted). The frame lab's `set
+// AMERICAS_SKIP_DRAWS=...` bisects a frame's draws in its replays (the spiky character: which
+// pipeline draws it).
+bool skip_draws_of(const void* pipeline) {
+  static SwitchTexts texts("AMERICAS_SKIP_DRAWS");
+  const std::vector<std::string> now = texts.now();
+  if (now.empty()) return false;
   const std::string described = describe_pipeline(pipeline);
   for (const std::string& t : now) {
     if (described.find(t) != std::string::npos) return true;
@@ -1603,26 +1635,20 @@ bool skip_draws_of(const void* pipeline) {
 // description holds one of the texts have their tables, the buffers those view and the title's
 // heaps written out (native_describe_tables), skipped by AMERICAS_SKIP_DRAWS or not. Lifted
 // dispatches too (`compute`: the compute arguments; a compute pipeline's description names its
-// program by the words of its marker, as "03ff6bba2f856100").
+// program by the words of its marker, as "03ff6bba2f856100"). A text "<text>@<n>" describes the
+// n-th and the next instead of the first two (0: the first; a frame's draws of one pipeline, in
+// the order recorded). The frame lab's `set AMERICAS_DESCRIBE_DRAWS=...` names them in a frozen
+// frame, then `frame` describes them.
 void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatureDesc& title_rs, const Command& c, bool compute) {
-  static const std::vector<std::string> texts = [] {
-    std::vector<std::string> out;
-    char text[1024] = {};
-    const DWORD n = GetEnvironmentVariableA("AMERICAS_DESCRIBE_DRAWS", text, sizeof text);
-    const std::string all = n && n < sizeof text ? std::string(text, n) : std::string();
-    for (size_t at = 0; at < all.size();) {
-      size_t end = all.find(',', at);
-      if (end == std::string::npos) end = all.size();
-      if (end > at) out.push_back(all.substr(at, end - at));
-      at = end + 1;
-    }
-    return out;
-  }();
+  static SwitchTexts switch_texts("AMERICAS_DESCRIBE_DRAWS");
+  const std::vector<std::string> texts = switch_texts.now();
   if (texts.empty()) return;
   // (A compute pipeline's description has no program marker: its own is added, as DRED names it.)
   const std::string d = describe_pipeline(h.pipeline) + (compute ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
   for (const std::string& t : texts) {
-    if (d.find(t) == std::string::npos) continue;
+    const size_t at = t.find('@');
+    const int first = at == std::string::npos ? 0 : std::atoi(t.c_str() + at + 1);
+    if (d.find(t.substr(0, at)) == std::string::npos) continue;
     static std::mutex lock;
     static std::map<std::string, int> seen;
     int k = 0;
@@ -1642,7 +1668,7 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
     const uint64_t* args = compute ? h.compute_args : h.args;
     const size_t count = std::min<size_t>(HostList::kParams, title_rs.parameters.size());
     std::vector<DescribedView> views;
-    if (k < 2) {
+    if (k >= first && k < first + 2) {
       logf("native: describing %s %d of %s: (%llu x %llu, from %llu, instance %llu)%s", compute ? "dispatch" : "draw", k, d.substr(0, 300).c_str(),
            static_cast<unsigned long long>(c.a[0] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[1] & 0xFFFFFFFF),
            static_cast<unsigned long long>(c.a[2] & 0xFFFFFFFF), static_cast<unsigned long long>(c.a[3] & 0xFFFFFFFF),
@@ -1927,6 +1953,8 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
   ID3D12PipelineState* copy = copy_arguments_pipeline();
   ID3D12RootSignature* split_root = translated_split_root_signature();
   if (!copy || !split_root || !to) return false;
+  want_helper_pages("an argument copy", source, uint64_t{dwords} * 4);
+  if (count_source) want_helper_pages("an argument count", count_source, 4);
   // On the GPU in the list's order: the title's barrier before an ExecuteIndirect orders the work
   // that wrote its arguments (the console's command processor reads them there), so a barrier of
   // our own only with one after each dispatch. The one after the copy is ours: it wrote them.
@@ -2068,6 +2096,8 @@ bool gpu_can_copy(uint64_t to, uint64_t from, uint64_t bytes, bool fill) {
 bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, uint64_t to, uint64_t from, uint64_t bytes,
                         bool fill, uint32_t value) {
   if (!table || !gpu_can_copy(to, from, bytes, fill)) return false;
+  want_helper_pages(fill ? "a fill" : "a memory copy", to, bytes);
+  if (!fill) want_helper_pages("a memory copy's source", from, bytes);
   ID3D12PipelineState* copy = copy_memory_pipeline();
   ID3D12RootSignature* split_root = translated_split_root_signature();
   D3D12_RESOURCE_BARRIER uav{};
@@ -2092,6 +2122,7 @@ bool record_memory_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRE
   list->Dispatch(groups, 1, 1);
   list->ResourceBarrier(1, &uav);  // before the work after it
   notify_title_write(to, bytes, true);  // textures over it: checked again once it has run
+  lazy_pool_gpu_wrote(to, bytes);
   native_shadows_stale(list);  // shadows read after it: copied again first
   ++g_gpu_copies;
   return true;
@@ -2348,6 +2379,7 @@ bool texel_copy_ok(const TexelCopy& t, uint64_t* bytes) {
 bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, const TexelCopy& t) {
   uint64_t bytes = 0;
   if (!table || !texel_copy_ok(t, &bytes)) return false;
+  want_helper_pages("a texel copy", t.to, bytes);
   uint32_t kind = 0;
   const uint32_t view = texel_view(t.source, t.mip, t.slice, t.plane, t.element_bytes, &kind);
   if (!view) return false;
@@ -2367,7 +2399,22 @@ bool record_texel_copy(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRES
   list->Dispatch((t.width + 7) / 8, (t.rows + 7) / 8, t.depth);
   list->ResourceBarrier(1, &uav);
   notify_title_write(t.notify_at, t.notify_bytes, true);  // the texture is uploaded again once this has run
+  lazy_pool_gpu_wrote(t.notify_at, t.notify_bytes);
   ++g_texel_copies;
+  // AMERICAS_TRACE_TEXEL_COPIES=1 (diagnosis; the lab's `set` too): every texel copy, what it
+  // copies from and the title memory it changes (the game's GPU-made textures: its block
+  // compression writes blocks as texels, then copies them into the compressed texture).
+  static SwitchTexts trace("AMERICAS_TRACE_TEXEL_COPIES");
+  if (!trace.now().empty()) {
+    const D3D12_RESOURCE_DESC s = t.source->GetDesc();
+    logf("gpu: texel copy (frame %llu) from a %llux%u format %d texture (mip %u, slice %u, plane %u), elements %u,%u + %ux%ux%u "
+         "of %u bytes, into 0x%llx (pattern %u, pitch %u, corner %u,%u, z %u; rows %llu, slices %llu): 0x%llx + %llu bytes",
+         static_cast<unsigned long long>(frames_presented()), static_cast<unsigned long long>(s.Width), s.Height,
+         static_cast<int>(s.Format), t.mip, t.slice, t.plane, t.x, t.y, t.width, t.rows, t.depth, t.element_bytes,
+         static_cast<unsigned long long>(t.to), t.pattern, t.pitch, t.corner_x, t.corner_y, t.pattern_z,
+         static_cast<unsigned long long>(t.row_pitch), static_cast<unsigned long long>(t.slice_pitch),
+         static_cast<unsigned long long>(t.notify_at), static_cast<unsigned long long>(t.notify_bytes));
+  }
   return true;
 }
 
@@ -5581,11 +5628,12 @@ void frame_present() {
     save_pipeline_cache();  // what this run compiled, for the next one
     logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), pipeline_cache_counts().c_str());
     logf("frame %llu: compute pipelines %s; copies done on the GPU %llu, in title memory %llu, not done %llu; UAV clears done %llu, "
-         "not done %llu",
+         "not done %llu; copies, clears and argument copies over lazy-pool pages without a tile when recorded %llu (%llu pages)",
          static_cast<unsigned long long>(f.frame), compute_pipeline_counts().c_str(),
          static_cast<unsigned long long>(g_gpu_copies.load() + g_texel_copies.load()),
          static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
-         static_cast<unsigned long long>(g_clears_skipped.load()));
+         static_cast<unsigned long long>(g_clears_skipped.load()), static_cast<unsigned long long>(g_untiled_helpers.load()),
+         static_cast<unsigned long long>(g_untiled_helper_pages.load()));
     logf("frame %llu: lifted pipelines: %s", static_cast<unsigned long long>(f.frame), lifted_pipeline_counts().c_str());
     logf("frame %llu: occlusion queries: begun %llu, counted in %llu segments (most open at once %llu), resolved %llu (%llu with samples)",
          static_cast<unsigned long long>(f.frame), static_cast<unsigned long long>(g_queries_begun.load()),

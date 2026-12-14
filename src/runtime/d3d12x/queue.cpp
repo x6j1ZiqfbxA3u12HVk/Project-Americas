@@ -678,7 +678,8 @@ HRESULT WINAPI queue_copy_page_mappings(Queue* self, UINT count, const PageBatch
       } else if (range.kind != 3) {
         static std::atomic<int> told{0};
         if (told.fetch_add(1, std::memory_order_relaxed) < (GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0) ? 1000000 : 16)) {
-          logf("d3d12x: page mapping kind %u, pool page %u, %u pages at 0x%s", range.kind, range.start, range.count, hex(at).c_str());
+          logf("d3d12x: page mapping kind %u, pool page %u (0x%s), %u pages at 0x%s", range.kind, range.start,
+               hex(pool + uint64_t{range.start} * kPage).c_str(), range.count, hex(at).c_str());
         }
         pages.assign(range.count, -1);
         if (range.kind == 0) memory.gpu_pages_at(pool + uint64_t{range.start} * kPage, range.count, pages.data());
