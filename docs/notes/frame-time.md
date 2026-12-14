@@ -325,3 +325,37 @@ In 5 s of the frozen lab the upkeeps uploaded:
 into about 6 submissions (runs 168-169), and each submission pays one upkeep. In the game the
 upkeep's cost is the streaming uploads (above); in the lab it is the per-submission walk and
 hashes, paid 112 times. To be measured in the game, not the lab, before it is changed.
+
+## Run 288: where a world frame goes today (2026-12-14, `frame-profile`)
+
+The user: 5-6 frames a second in the world, 30 at least wanted. Run 288: `AMERICAS_SAMPLE=10`,
+`AMERICAS_CPU_TIMING=1`, `AMERICAS_TRACE_FRAMES=fps:4`, to 364,000 storage requests (it ended on
+the memory limit at 15:23). With the sampling and timing on, the world ran at 2-10 frames a second
+(run 285 without them: 5-8).
+
+- **The GPU is not the bound.** Run 285 (`AMERICAS_GPU_TIMING`): 2.2-2.4 s of GPU time per 5 s
+  in the world, 237,000 calls (7,600 a frame), the call times summed. The heaviest single program
+  is CS_DefragHeap_ComputeRelocations (42be80d5: 10 ms a call, once a frame, 128 threads a group).
+  Everything runs on one host queue (`host_gpu.cpp`), so it holds up all else; the console runs
+  its async compute beside the graphics.
+- **The submission path: about 43 ms a submission, on one thread.** The last 10 s report in the
+  world: 87 submissions; the upkeep 24.2 ms each (page table 13.7, end_upkeep 7.6 of which choosing
+  uploads 5.1, levels grown 2.0, lazy-pool copies 1.8; shadows 2.4) and the descriptor scans before
+  each 19.2 ms. The frame trace (presents 1684-1686): 19 submissions with 1,022 ms of upkeep in
+  2,210 ms, presents 342 and 801 ms apart. At 3-6 submissions a frame that alone is 130-260 ms a
+  frame.
+- **Recording: 25.5 s of CPU in 10 s, on the title's five render threads.** ExecuteIndirect
+  92 us a call (77,517), the native tables' bind 49 us (106,987; `host_buffer_at`'s mutex is a
+  wait for all five threads), DispatchMesh 115 us, Dispatch 61 us, the indirect argument copy
+  17.5 us. The samples: those threads wait in the title's own job waits 55-60% of the time, so
+  their recording is the frame's other half.
+
+What must change for 30 a frame (33 ms): the submission path from ~43 ms per submission to a few,
+and the recording's per-command cost several times down. In order of size:
+1. the descriptor scans before each submission (19 ms);
+2. the page table's flush in the upkeep (14 ms);
+3. ExecuteIndirect and the native tables' bind (with its mutex);
+4. the uploads' choice (5 ms);
+5. on the GPU: the queues (async compute on a queue of its own) and the defrag program.
+Each is designed from the GDK and ref\larp's way before code, then measured in the same run
+setup as run 288.
