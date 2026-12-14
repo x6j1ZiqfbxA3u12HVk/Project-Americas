@@ -4,9 +4,16 @@
 
 - **Output works already.** The title opens the PC's default playback device itself, through
   COM (`CoCreateInstance` of the MMDevice enumerator, then `ISpatialAudioClient` / `IAudioClient`;
-  the GUIDs are in `game_scarlett_master.exe` at 0x65f37a0-0x65f39d8). Windows shows an active
-  session for americas.exe, but its peak level is 0.0000 the whole time
-  (`scratchpad\audiosess\sessions.ps1`, a reading every 0.4 s): the title mixes silence.
+  the GUIDs are in `game_scarlett_master.exe` at 0x65f37a0-0x65f39d8), in `aud_spatial_init_q`
+  (+0x1e7f580, hooked: `audio: the title's output:` names the device, and for a failed setup the
+  COM step that fails; ref\larp's notes: a failed setup leaves the title without sound).
+  Run audio-output: set up on the SSL 2 MKII's Output 1/2, stereo mix, 44.1 kHz.
+  - Windows' per-session peak meter does not see `ISpatialAudioClient` streams: it read 0 for a
+    lab program playing a tone through one (`scratchpad\spatialmeter`), while a loopback capture
+    of the device from another process found the tone at its level (0.00075 of 0.001 over the
+    window); a plain `IAudioClient` stream of the same tone read 0.001 on the meter. So the
+    0.0000 the game's session showed in run 285 says nothing; the device's output, captured from
+    another process, is the measure (`loopcap`).
 - **What it mixes comes from three console units, all silent in our runtime:**
   - `xapu.dll` (Opus): one connection, `DecodeOpus`, 256 streams, 2 queued commands each,
     1,040 KiB, `DisableFifoOrdering`. Process commands write zeros.
@@ -84,17 +91,64 @@
 
 ### 3. XDSP: convolution reverb (`hle\audio_streams.cpp`)
 
-- Uniformly partitioned frequency-domain convolution of each block with the stream's impulse
-  response, which the title hands over already in the frequency domain (the GDK's transform
-  tool's layout). Its layout is learned from ref\larp's `dsp\convolution.rs` and checked against
-  the title's buffers before code is written.
+**What the title asks for (runs 285, xma-audio-2).** One connection,
+`XDspConnectWithMaximumStreamLimit` (384 KiB, 24 s of impulse response, 128 streams, at most 1
+channel): mono streams only. It imports Connect, Disconnect, Activate, Deactivate and
+SubmitCommand, not SubmitCommandWithEnvelope.
+
+**The GDK (xdsp-overview, the convolution and enveloping walkthroughs, the IR reduction page,
+`XDspActivationParameters`, `XDspCommand`, `XDspStatus`).**
+- Convolution blocks are B = 512 or 1024 frames. The response arrives in the frequency domain,
+  made by the GDK's transform tool; `impulseResponseLengthInFloats / 2` complex values, B of
+  them per response block ("numFilterBlocks = irLengthInComplexes / blockFrameCount").
+- A reduction block may end the response: one response block that starts with 0xFFFFACE1 and up
+  to 15 (cut-off, block index) pairs of 16-bit values. From each entry's block on, only the
+  first cut-off bins of a block are used; blocks below 8 are never cut; an entry counts only if
+  its block index is above the one before.
+- `beginScale` / `endScale`: output frame i is scaled by begin + i·(end − begin)/B.
+- One response per command, in order; `lastProcessedCommandSequence` counts them.
+
+**ref\larp (`dsp.rs`, `dsp\convolution.rs`, `dsp\fft.rs`).** Mono B = 1024 only, else
+silence. A 2B-point real transform of the block with B zeros after it, bins 0 to B − 1 (no
+Nyquist bin, as in the title's blocks); a ring of past blocks' spectra; Y = Σ_p X(t−p)·H(p); the
+output is the inverse transform's second half, scaled by 2/(2B), times the command's ramp. A
+response whose last block starts with the reduction signature loses that block; its table is not
+applied.
+
+**Measured on the title's responses (run dsp-dump, 19 responses, `AMERICAS_DSP_DUMP`).**
+- Five stream shapes, all type 1 (convolution), options 0, 1024 frames, mono; responses of 19
+  to 95 blocks (0.41 to 2.03 s), each ending in a reduction table.
+- The layout is the overlapping one: block 0's first half is silent (1e-6 of its second half),
+  and each block's second half equals the next block's first half (relative difference 5e-4,
+  the dropped Nyquist bin). Block p is the transform of h[(p - 1)B, (p + 1)B); im[0] is 0 in
+  every block (no packed Nyquist bin). Larp's input form is exact for it.
+- The reduction tables cut from block 8 (or later) to 32 bins. The blocks they cut hold 0-4.6 %
+  of a response's energy, and where they hold any, 99 % of it lies in the bins kept: the
+  cut-off counts bins, as the GDK page has it.
+- The level: with the plain inverse transform (1/(2B)) the responses peak at 0.008-0.84, as
+  responses stored at full scale do; larp's 2/(2B) would put them at up to 1.68, past it. So the
+  convolution is exact, y = x * h, with energies 0.02-7.3 (rms gains 0.13-2.7).
+
+**Ours (`src\audio\convolution.cpp`).** The block with B zeros after it through a 2B-point real
+transform (a B-point complex one, split); a ring of the last blocks' spectra; the sum of their
+products with the response's blocks, each over the bins the reduction table leaves it (AVX2 and
+FMA, the response read in place); the inverse transform's second half, ramped from beginScale
+to endScale. The ramp always applies (the page says "if neither ... is 1.0"; read as "unless
+both are"). Other stream kinds, stereo streams, and block sizes the hardware refuses give
+silence; the title asks for none of them.
+- Tests: x * h exactly (to 1e-5 of the peak) for B = 512 and 1024 against direct time-domain
+  convolution, with responses made by a plain DFT in the title's layout and inputs with no
+  Nyquist content; the reduction table equals those bins zeroed; the ramp follows the
+  XDspCommand page's formula.
+- In the world (run dsp-reverb): ~2,100 blocks per 5 s (8 streams), output peaks 6,000-7,400
+  of 32,767, 160 ms of one thread per 5 s (0.077 ms a block).
 
 ### 4. Diagnostics
 
 - One `audio:` line every 5 s while voices play: XMA voices active and blocks written, Opus
   packets decoded and refused, DSP blocks done, and the loudest sample of each.
-- The session level outside the process (`sessions.ps1`) is the end-to-end check: nonzero
-  peaks while the title plays sound.
+- The end-to-end check is the device's output, captured from another process (a loopback
+  capture), against the device idle; the session meter is blind to spatial streams.
 
 ## Order of work
 
@@ -125,3 +179,9 @@
   title decodes many streams at once then), 1.05 s of decoding per 5 s.
 - **The inverse MDCT** equals the textbook transform's negative to 1e-12 (lab check): the sign
   FFmpeg's decoder has, so ours matches it.
+- **What reaches the device (run audio-level, a loopback capture of the SSL 2 MKII from another
+  process every ~6 s; the device idle before the start):** the intro to 0.30 peak; the menu
+  music at peaks 0.036-0.040 (rms 0.012); in the world peaks 0.21-0.24 (rms 0.01-0.045), with
+  the reverb's blocks at peaks to 6,700. Structured sound, not noise (spectral flatness
+  0.08-0.33). One 4 s window as the world loaded read peak 1.13, rms 0.76, past full scale:
+  open, to be recorded whole.

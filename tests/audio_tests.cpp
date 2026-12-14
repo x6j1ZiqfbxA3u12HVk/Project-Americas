@@ -1,17 +1,19 @@
 // The console's audio units in software: the XAPU's rate converter, Opus through xapu.dll's entry
-// points as the title drives them (connect, activate, process, dequeue), and XMA2's packets and
-// frames.
+// points as the title drives them (connect, activate, process, dequeue), XMA2's packets and
+// frames, and the XDSP's convolution.
 
 #include <windows.h>
 
 #include <opus.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <numbers>
 #include <vector>
 
+#include "audio/convolution.h"
 #include "audio/rate_converter.h"
 #include "audio/xma.h"
 #include "runtime/hle/registry.h"
@@ -472,4 +474,146 @@ TEST_CASE(xma_decodes_silent_frames_and_carries_across_decoders) {
   bool silent = true;
   for (int16_t v : out) silent &= v == 0;
   CHECK(silent);
+}
+
+// ---- the XDSP's convolution ----
+
+namespace {
+
+uint32_t next_random(uint32_t& state) {
+  state = state * 1664525u + 1013904223u;
+  return state >> 8;
+}
+
+// A response h in the title's layout (the GDK's transform tool's, measured): block p holds bins 0
+// to B - 1 of the 2B-point transform of h[(p - 1)B, (p + 1)B), by a plain DFT.
+std::vector<float> response_of(const std::vector<double>& h, uint32_t b) {
+  const uint32_t blocks = static_cast<uint32_t>((h.size() + b - 1) / b) + 1, n = 2 * b;
+  std::vector<double> c(n), s(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    c[i] = std::cos(2 * std::numbers::pi * i / n);
+    s[i] = -std::sin(2 * std::numbers::pi * i / n);
+  }
+  std::vector<float> out(size_t{blocks} * n);
+  for (uint32_t p = 0; p < blocks; ++p) {
+    for (uint32_t k = 0; k < b; ++k) {
+      double re = 0, im = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        const int64_t at = int64_t{p} * b - b + i;
+        if (at < 0 || at >= static_cast<int64_t>(h.size())) continue;
+        re += h[at] * c[(uint64_t{k} * i) % n];
+        im += h[at] * s[(uint64_t{k} * i) % n];
+      }
+      out[(size_t{p} * b + k) * 2] = static_cast<float>(re);
+      out[(size_t{p} * b + k) * 2 + 1] = static_cast<float>(im);
+    }
+  }
+  return out;
+}
+
+// A decaying noise response, and input blocks with no Nyquist content (each block's alternating
+// sum zero), so the bin the hardware's blocks drop changes nothing and x * h is exact.
+std::vector<double> noise_response(size_t length, uint32_t seed) {
+  std::vector<double> h(length);
+  for (size_t i = 0; i < length; ++i) h[i] = (double(next_random(seed) % 2001) / 1000.0 - 1.0) * std::exp(-3.0 * double(i) / double(length));
+  return h;
+}
+
+std::vector<float> input_blocks(uint32_t b, uint32_t blocks, uint32_t seed) {
+  std::vector<float> x(size_t{b} * blocks);
+  for (uint32_t t = 0; t < blocks; ++t) {
+    double alternating = 0;
+    for (uint32_t i = 0; i < b; ++i) {
+      x[size_t{t} * b + i] = float(next_random(seed) % 2001) / 1000.0f - 1.0f;
+      alternating += (i & 1 ? -1.0 : 1.0) * x[size_t{t} * b + i];
+    }
+    for (uint32_t i = 0; i < b; ++i) x[size_t{t} * b + i] -= float((i & 1 ? -1.0 : 1.0) * alternating / b);
+  }
+  return x;
+}
+
+std::vector<float> convolve_blocks(am::audio::Convolver& c, const std::vector<float>& x, uint32_t b, float begin = 1, float end = 1) {
+  std::vector<float> y(x.size());
+  for (size_t t = 0; t < x.size() / b; ++t) c.process(x.data() + t * b, y.data() + t * b, begin, end);
+  return y;
+}
+
+}  // namespace
+
+TEST_CASE(convolution_gives_the_response_convolved_with_the_input) {
+  for (uint32_t b : {512u, 1024u}) {
+    const std::vector<double> h = noise_response(b * 3 + b / 3, 7 + b);
+    const std::vector<float> ir = response_of(h, b);
+    auto c = am::audio::Convolver::make(b, ir.data(), static_cast<uint32_t>(ir.size()));
+    CHECK(c && c->blocks() == 5);
+    const std::vector<float> x = input_blocks(b, 7, 3);
+    const std::vector<float> y = convolve_blocks(*c, x, b);
+    double worst = 0, peak = 0;
+    for (size_t n = 0; n < y.size(); ++n) {
+      double expected = 0;
+      for (size_t k = 0; k < h.size() && k <= n; ++k) expected += h[k] * x[n - k];
+      worst = std::max(worst, std::fabs(expected - y[n]));
+      peak = std::max(peak, std::fabs(expected));
+    }
+    CHECK(peak > 1.0);
+    CHECK(worst < 1e-5 * peak);
+  }
+}
+
+TEST_CASE(convolution_reduction_table_keeps_the_first_bins_from_its_blocks_on) {
+  const uint32_t b = 512;
+  const std::vector<float> ir = response_of(noise_response(b * 11, 11), b);  // 12 blocks
+  // The table: from block 8 the first 64 bins, from block 10 the first 16; the rest repeats the
+  // last entry, so it does not count (the GDK's IR reduction page).
+  std::vector<float> reduced = ir;
+  reduced.resize(ir.size() + 2 * b, 0.0f);
+  uint32_t mark = 0xFFFFACE1u;
+  uint16_t entries[15][2] = {{64, 8}, {16, 10}};
+  for (int e = 2; e < 15; ++e) entries[e][0] = 16, entries[e][1] = 10;
+  unsigned char* table = reinterpret_cast<unsigned char*>(reduced.data() + ir.size());
+  std::memcpy(table, &mark, 4);
+  std::memcpy(table + 4, entries, sizeof entries);
+  // The same cut by zeroing those bins in the response itself.
+  std::vector<float> cut = ir;
+  for (uint32_t p = 8; p < 12; ++p)
+    for (uint32_t k = p < 10 ? 64 : 16; k < b; ++k) cut[(size_t{p} * b + k) * 2] = cut[(size_t{p} * b + k) * 2 + 1] = 0;
+  auto with_table = am::audio::Convolver::make(b, reduced.data(), static_cast<uint32_t>(reduced.size()));
+  auto zeroed = am::audio::Convolver::make(b, cut.data(), static_cast<uint32_t>(cut.size()));
+  auto whole = am::audio::Convolver::make(b, ir.data(), static_cast<uint32_t>(ir.size()));
+  CHECK(with_table && zeroed && whole && with_table->blocks() == 12);
+  const std::vector<float> x = input_blocks(b, 16, 5);
+  const std::vector<float> a = convolve_blocks(*with_table, x, b), z = convolve_blocks(*zeroed, x, b), w = convolve_blocks(*whole, x, b);
+  double same = 0, differs = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    same = std::max(same, double(std::fabs(a[i] - z[i])));
+    differs = std::max(differs, double(std::fabs(a[i] - w[i])));
+  }
+  CHECK(same < 1e-4);
+  CHECK(differs > 1e-2);
+}
+
+TEST_CASE(convolution_ramps_its_output_from_begin_to_end) {
+  const uint32_t b = 1024;
+  const std::vector<float> ir = response_of(noise_response(b + 100, 13), b);
+  auto plain = am::audio::Convolver::make(b, ir.data(), static_cast<uint32_t>(ir.size()));
+  auto ramped = am::audio::Convolver::make(b, ir.data(), static_cast<uint32_t>(ir.size()));
+  const std::vector<float> x = input_blocks(b, 3, 17);
+  const std::vector<float> y = convolve_blocks(*plain, x, b), r = convolve_blocks(*ramped, x, b, 0.25f, 0.75f);
+  double worst = 0;
+  for (size_t n = 0; n < y.size(); ++n) {
+    const double gain = 0.25 + 0.5 * double(n % b) / b;  // the XDspCommand page's formula
+    worst = std::max(worst, std::fabs(y[n] * gain - r[n]));
+  }
+  CHECK(worst < 1e-5);
+}
+
+TEST_CASE(convolution_takes_the_hardwares_block_sizes_only) {
+  std::vector<float> ir(4 * 1024, 0.0f);
+  CHECK(!am::audio::Convolver::make(256, ir.data(), 2 * 256));
+  CHECK(!am::audio::Convolver::make(512, nullptr, 2 * 512));
+  CHECK(!am::audio::Convolver::make(1024, ir.data(), 1024));  // less than a block
+  uint32_t mark = 0xFFFFACE1u;
+  std::memcpy(ir.data(), &mark, 4);
+  CHECK(!am::audio::Convolver::make(1024, ir.data(), 2 * 1024));  // a reduction table alone
+  CHECK(am::audio::Convolver::make(512, ir.data() + 2048, 2 * 512));
 }

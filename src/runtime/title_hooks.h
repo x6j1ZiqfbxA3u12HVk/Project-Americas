@@ -21,6 +21,8 @@
 //   the resource's Unmap (our slot 9), which reads the lock's range and mode (title_unlock_now);
 // - tex_bink_writeback_frame_planes (+0x532f140): a video frame was decoded into its planes,
 //   which the decoder writes through pointers of its own with no lock.
+// - aud_spatial_init_q (+0x1e7f580): the title set up its output device through the host's
+//   ISpatialAudioClient; logged with its result (hle::audio_output_set_up).
 
 #include <cstddef>
 #include <cstdint>

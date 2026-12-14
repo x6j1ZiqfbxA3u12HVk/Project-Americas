@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/hle/audio.h"
 #include "runtime/log.h"
 
 namespace am::rt {
@@ -50,6 +51,12 @@ Release g_release = nullptr;
 ReleaseMap g_release_map = nullptr;
 Unlock g_unlock = nullptr;
 Planes g_planes = nullptr;
+// aud_spatial_init_q(this, device, headphones, device_changed, config): 1 in the low byte when the
+// title's output is set up; and the title's force-stereo flag beside it.
+using SpatialInit = uint32_t (*)(void* self, void* device, uint32_t headphones, uint32_t device_changed, const void* config);
+SpatialInit g_spatial_init = nullptr;
+constexpr uint32_t kForceStereo = 0x9aea534;
+const volatile uint8_t* g_force_stereo = nullptr;
 
 // xmem_stream_free_single_chunk_q(address, size, is_physical): one chunk's range goes back to the
 // pager (free for the next hand-out at once). A physical chunk's bytes were what the GPU read.
@@ -105,6 +112,13 @@ uint64_t unlocking(const uint8_t* lock) {
 // has plane textures of its own, its state byte +0x1c4 is 9 while it plays (the only state that
 // decodes), +0x6c the set just decoded; the sets' planes from +0x70, 80 bytes a set (three), 16 a
 // plane (five): the plane's pointer (window A) at +0, present when its dword at +8 is not 0.
+uint32_t spatial_init(void* self, void* device, uint32_t headphones, uint32_t device_changed, const void* config) {
+  const uint32_t r = g_spatial_init(self, device, headphones, device_changed, config);
+  // (The flags are bytes: the title tests r8b and r9b.)
+  hle::audio_output_set_up((r & 0xFF) != 0, device, headphones & 0xFF, device_changed & 0xFF, g_force_stereo ? *g_force_stereo : 0);
+  return r;
+}
+
 uint64_t planes_written(const uint8_t* player) {
   const uint64_t r = g_planes(player);
   if (!player || player[0x198] != 0 || player[0x1C4] != 9) return r;
@@ -228,7 +242,9 @@ void install_title_hooks(uint8_t* base, size_t size) {
   static constexpr uint8_t kReleaseMapEntry[] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53};  // push r15, r14, rsi, rdi, rbx
   static constexpr uint8_t kUnlockEntry[] = {0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10};  // mov r8, rcx; mov rcx, [rcx+10h]
   static constexpr uint8_t kPlanesEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20};  // push rsi, rdi, rbx; sub rsp, 20h
+  static constexpr uint8_t kSpatialEntry[] = {0x55, 0x41, 0x57, 0x41, 0x56};  // push rbp, r15, r14
   g_windows = reinterpret_cast<const volatile uint64_t*>(base + kWindowA);
+  g_force_stereo = base + kForceStereo;
   static_assert(kWindowSize == kWindowA + 8 && kWindowB == kWindowA + 16, "the three globals in a row");
   const struct {
     TitleFunction f;
@@ -244,6 +260,8 @@ void install_title_hooks(uint8_t* base, size_t size) {
        "an Unmap takes the whole resource as written"},
       {{"tex_bink_writeback_frame_planes", 0x532f140, kPlanesEntry}, reinterpret_cast<const void*>(&planes_written),
        reinterpret_cast<void**>(&g_planes), "video frames are not uploaded"},
+      {{"aud_spatial_init_q", 0x1e7f580, kSpatialEntry}, reinterpret_cast<const void*>(&spatial_init),
+       reinterpret_cast<void**>(&g_spatial_init), "the title's output setup is not logged"},
   };
   for (const auto& h : hooks) {
     if (detour(base, size, h.f, h.hook, h.original)) {

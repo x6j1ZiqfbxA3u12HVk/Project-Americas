@@ -34,4 +34,8 @@ void audio_report();
 // Microseconds on the performance counter (for the units' time).
 uint64_t audio_usec_now();
 
+// The title set up its output device (aud_spatial_init_q, title_hooks.cpp): logged with the
+// device, and for a failed setup the COM step that fails on it (audio_output.cpp).
+void audio_output_set_up(bool succeeded, void* device, uint32_t headphones, uint32_t device_changed, uint32_t force_stereo);
+
 }  // namespace am::rt::hle

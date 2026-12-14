@@ -28,6 +28,7 @@ add_library(am_runtime STATIC
   memory/title_memory.cpp
   memory/write_watch.cpp
   hle/audio.cpp
+  hle/audio_output.cpp
   hle/malloc_trace.cpp
   hle/wait_trace.cpp
   hle/audio_streams.cpp

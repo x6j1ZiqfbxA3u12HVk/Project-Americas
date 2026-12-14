@@ -7,9 +7,8 @@
 //   is queued: Opus through libopus, rate conversion through audio::RateConverter.
 // * chad.dll, the audio DSP: block transforms (convolution reverb and others) on streams of
 //   float blocks. Activation hands back a status block the title polls (submitted, completed,
-//   result); a command completes when it is submitted.
-//
-// Not done yet: the DSP's transforms. Its blocks are silence (docs/notes/audio.md, part 3).
+//   result); a command completes when it is submitted. Mono convolution, all the title asks for
+//   (it connects for one channel), runs through audio::Convolver; other streams give silence.
 
 #include <windows.h>
 
@@ -19,12 +18,17 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
+#include <tuple>
 #include <vector>
 
+#include "audio/convolution.h"
 #include "audio/rate_converter.h"
 #include "runtime/hle/audio.h"
 #include "runtime/hle/registry.h"
@@ -398,6 +402,7 @@ struct DspStream {
   Dsp* dsp = nullptr;
   uint32_t frames = 0, channels = 0;
   DspStatus status{};
+  std::unique_ptr<audio::Convolver> convolver;  // a mono convolution stream's
 };
 
 constexpr uint32_t kConvolution = 1;
@@ -428,12 +433,63 @@ bool valid_stream(const StreamDesc& s) {
   return shape && (!(s.options & (2 | 8)) || s.channels == 2);  // those options need a stereo stream
 }
 
+// What the title activates: each stream shape once in the log, and with AMERICAS_DSP_DUMP=<dir>
+// each impulse response once (by address and length), its parameters then its floats, to measure
+// the response's layout and level (docs/notes/audio.md, part 3).
+class DspNotes {
+ public:
+  void activated(const StreamDesc& s) {
+    std::lock_guard g(lock_);
+    if (!read_) {
+      read_ = true;
+      char dir[MAX_PATH];
+      const DWORD n = GetEnvironmentVariableA("AMERICAS_DSP_DUMP", dir, sizeof dir);
+      if (n && n < sizeof dir) dump_dir_ = dir;
+    }
+    const uint32_t blocks = s.frames ? s.ir_floats / 2 / s.frames : 0;
+    const bool reduced = s.ir && blocks && reduction_at(s, blocks - 1);
+    if (shapes_.insert({s.kind, s.options, s.frames, s.channels, s.ir_floats}).second) {
+      logf("audio: DSP stream: type %u, options 0x%x, %u frames, %u channel(s), impulse response %u floats (%u blocks%s)",
+           s.kind, s.options, s.frames, s.channels, s.ir_floats, blocks, reduced ? ", the last a reduction table" : "");
+    }
+    if (dump_dir_.empty() || !s.ir || !s.ir_floats) return;
+    if (!dumped_.insert({reinterpret_cast<uintptr_t>(s.ir), s.ir_floats}).second) return;
+    const size_t floats = size_t{s.ir_floats} * ((s.options & 8) && s.channels == 2 ? 2 : 1);
+    char name[MAX_PATH];
+    std::snprintf(name, sizeof name, "%s\\dsp-%05zu.bin", dump_dir_.c_str(), dumped_.size());
+    FILE* f = nullptr;
+    if (fopen_s(&f, name, "wb") || !f) return;
+    std::fwrite(&s, sizeof s, 1, f);
+    std::fwrite(s.ir, sizeof(float), floats, f);
+    std::fclose(f);
+  }
+
+ private:
+  static bool reduction_at(const StreamDesc& s, uint32_t block) {
+    uint32_t first;
+    std::memcpy(&first, s.ir + size_t{block} * s.frames * 2, sizeof first);
+    return first == 0xFFFFACE1u;
+  }
+
+  std::mutex lock_;
+  bool read_ = false;
+  std::string dump_dir_;
+  std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> shapes_;
+  std::set<std::pair<uintptr_t, uint32_t>> dumped_;
+};
+
+DspNotes& dsp_notes() {
+  static DspNotes n;
+  return n;
+}
+
 HRESULT WINAPI my_XDspActivate(Dsp* d, const StreamDesc* desc, const DspStatus** status, DspStream** stream) {
   if (!status || !stream) return kPointer;
   if (!d || !desc) return kInvalidArg;
   StreamDesc s;
   std::memcpy(&s, desc, sizeof s);
   if (!valid_stream(s)) return kInvalidArg;
+  dsp_notes().activated(s);
   {
     std::lock_guard g(d->lock);
     if (d->active >= d->max_streams) return kOutOfMemory;
@@ -443,6 +499,7 @@ HRESULT WINAPI my_XDspActivate(Dsp* d, const StreamDesc* desc, const DspStatus**
   n->dsp = d;
   n->frames = s.frames;
   n->channels = s.channels;
+  if (s.kind == kConvolution && s.channels == 1) n->convolver = audio::Convolver::make(s.frames, s.ir, s.ir_floats);
   *status = &n->status;
   *stream = n;
   return S_OK;
@@ -458,10 +515,22 @@ HRESULT WINAPI my_XDspDeactivate(DspStream* s) {
   return S_OK;
 }
 
-// Completes at once; the block written is silence (no transform yet).
+// Completes at once: the output is written before the status says so.
 HRESULT WINAPI my_XDspSubmitCommand(DspStream* s, const DspCommand* command, UINT32* ticket) {
   if (!s || !command) return kInvalidArg;
-  if (command->output) std::memset(command->output, 0, size_t{s->frames} * s->channels * sizeof(float));
+  const size_t samples = size_t{s->frames} * s->channels;
+  if (command->output) {
+    AudioCounters& counters = audio_counters();
+    if (s->convolver && command->input) {
+      const uint64_t start = audio_usec_now();
+      s->convolver->process(command->input, command->output, command->gains[0], command->gains[1]);
+      counters.dsp_usec.fetch_add(audio_usec_now() - start, std::memory_order_relaxed);
+      counters.dsp_blocks.fetch_add(1, std::memory_order_relaxed);
+      note_peak(counters.dsp_peak, peak_of(command->output, samples));
+    } else {
+      std::memset(command->output, 0, samples * sizeof(float));
+    }
+  }
   const uint32_t next = s->status.submitted + 1;
   s->status.submitted = next;
   s->status.result = S_OK;

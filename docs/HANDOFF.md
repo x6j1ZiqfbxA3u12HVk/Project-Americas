@@ -129,6 +129,8 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_RT_VIEWS=empty` | every view of a ray-tracing structure shows the empty top level (an A/B of what the traces add) |
 | `AMERICAS_INDIRECT_TRACE=1` | each ExecuteIndirect's record as the GPU ran it; summaries every 5 s |
 | `AMERICAS_DEBUG_BUFFER=1` | 4 MiB at 0xFF00000000 the GPU sees; `debug: slot N:` lines (for probe variants) |
+| `AMERICAS_XMA_DUMP=<dir>` | each XMA context's input buffer 0 the title enables, once per address and size: `<n>-<context>.ctx` (its 16 words) and `.xma` (the packets), to decode beside FFmpeg (docs/notes/audio.md). A path without spaces (`C:\PROJEC~1\logs\...`) |
+| `AMERICAS_DSP_DUMP=<dir>` | each impulse response an XDSP stream is activated with, once per address and length: `dsp-<n>.bin`, the 28-byte activation parameters then the floats (docs/notes/audio.md, part 3) |
 | `AMERICAS_SKIP_DRAWS=<text>,...` | draws (mesh and others) of pipelines whose description holds a text are skipped; read again twice a second, so the lab's `set` bisects a frame's draws |
 | `AMERICAS_TRACE_TEXEL_COPIES=1` | every texel copy (the game's GPU block compression: blocks written as texels, then copied into the compressed texture's memory) with its frame, source and the memory it changes (`gpu: texel copy`); read again twice a second (the lab's `set`) |
 | `AMERICAS_BCPACK_CHECK=1` | every BCPack stream decoded again by the GDK's own `BCPack.dll` (devpctools\gen9) and compared with ours; the first 16 that differ named, counts by format every 2000 streams (`dstorage: BCPack check`) |
