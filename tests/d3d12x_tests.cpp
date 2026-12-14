@@ -318,6 +318,26 @@ TEST_CASE(d3d12x_texture_layouts) {
   CHECK(t.first_tail_mip == 3 && t.size == 1408 * 1024);
   CHECK(t.subresources[2].offset == 65536 && t.subresources[1].offset == 2 * 65536 && t.subresources[0].offset == 6 * 65536);
 
+  // A chain that stops before the tail: the inmates' cloth strips, 2048 x 128 BC7 of 6 mips in
+  // 4 KiB blocks (16 x 16 elements). Mip 5 is 16 x 1 elements, wider than the tail's 8, so no mip
+  // is in it; the mips still go smallest first from 0 (addrlib), mip 0 last, 0x5f000 in all: the
+  // title places these strips 0x5f000 apart. (They were placed again largest first after the
+  // chain's end, mip 0 at +0x5f000.)
+  ui.Width = 2048;
+  ui.Height = 128;
+  ui.MipLevels = 6;
+  ui.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100 | 5);
+  CHECK(texture_layout(ui, t));
+  CHECK(t.first_tail_mip == 6 && t.size == 0x5f000 && !t.subresources[5].in_tail);
+  CHECK(t.subresources[5].offset == 0 && t.subresources[4].offset == 0x1000 && t.subresources[1].offset == 0xf000 &&
+        t.subresources[0].offset == 0x1f000 && t.subresources[0].size == 0x40000);
+  // Its BC1 twin (8-byte elements, 32 x 16 blocks, a tail 16 wide): mip 5 is in the tail at 0,
+  // mips 4-1 after it, mip 0 last (as the lab read the title's).
+  ui.Format = DXGI_FORMAT_BC1_UNORM;
+  CHECK(texture_layout(ui, t));
+  CHECK(t.first_tail_mip == 5 && t.size == 0x30000 && t.subresources[0].offset == 0x10000 && t.subresources[4].offset == 0x1000 &&
+        t.subresources[5].in_tail);
+
   // 3D textures in SW_4KB_S are thick (addrlib's SW_4K_S3): the world's 33^3 RGBA16F volume, 8x8x8
   // blocks of 8-byte elements, one mip: 40 x 40 x 40 elements, 125 blocks.
   D3D12_RESOURCE_DESC v{};
@@ -1776,6 +1796,63 @@ TEST_CASE(d3d12x_cube_and_3d_views_keep_their_type) {
   tv.Texture3D.MipLevels = 1;
   bind_texture_view(t, tv, base, volume);
   CHECK((volume[3] >> 28) != 9u);
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
+// A view of a streamed texture's held levels: its T# names them as the console's does
+// (MostDetailedMip and MipLevels as BASE_LEVEL and LAST_LEVEL, ResourceMinLODClamp as MIN_LOD),
+// and the texture read back from it is the whole chain, viewed from those levels only. With the
+// whole chain named, the host view read the larger levels from the next textures' bytes (the
+// guard's face, run 1746).
+TEST_CASE(d3d12x_views_keep_their_levels_and_clamp) {
+  using namespace am;
+  auto* mem = static_cast<uint8_t*>(rt::mem::allocate_title_range(1 << 21, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d.Width = 1024;
+  d.Height = 1024;
+  d.DepthOrArraySize = 1;
+  d.MipLevels = 9;  // 1024 to 4 (the chain's 11 levels end in the mip tail)
+  d.Format = DXGI_FORMAT_BC1_UNORM_SRGB;
+  d.SampleDesc.Count = 1;
+  D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+  v.Format = d.Format;
+  v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  v.Texture2D.MipLevels = UINT_MAX;
+  // The whole chain: the words as before (BASE_LEVEL 0, LAST_LEVEL 8, MIN_LOD 0).
+  uint32_t whole[8] = {};
+  bind_texture_view(d, v, base, whole);
+  CHECK(((whole[3] >> 12) & 15) == 0u && ((whole[3] >> 16) & 15) == 8u && ((whole[1] >> 8) & 0xFFF) == 0u);
+  CHECK(binding::tsharp_first_level(whole, 9) == 0u);
+  // Clamped to level 3.5: MIN_LOD 3.5 in 4.8 fixed point; reads from level 3 on.
+  v.Texture2D.ResourceMinLODClamp = 3.5f;
+  uint32_t clamped[8] = {};
+  bind_texture_view(d, v, base, clamped);
+  CHECK(((clamped[1] >> 8) & 0xFFF) == 0x380u);
+  const binding::TSharpLevels c = binding::tsharp_levels(clamped, 9);
+  CHECK(c.base == 0u && c.count == 9u && c.min_lod == 3.5f);
+  CHECK(binding::tsharp_first_level(clamped, 9) == 3u);
+  CHECK(!std::equal(clamped, clamped + 8, whole));
+  // From level 2, four levels: BASE_LEVEL 2, LAST_LEVEL 5.
+  v.Texture2D.ResourceMinLODClamp = 0.0f;
+  v.Texture2D.MostDetailedMip = 2;
+  v.Texture2D.MipLevels = 4;
+  uint32_t later[8] = {};
+  bind_texture_view(d, v, base, later);
+  const binding::TSharpLevels l = binding::tsharp_levels(later, 9);
+  CHECK(l.base == 2u && l.count == 4u && l.min_lod == 0.0f);
+  CHECK(binding::tsharp_first_level(later, 9) == 2u);
+  // The texture from each T#: the same whole chain at the same place.
+  for (const uint32_t* w : {whole, clamped, later}) {
+    D3D12_RESOURCE_DESC got{};
+    uint64_t at = 0;
+    CHECK(binding::texture_from_descriptor(w, got, at));
+    CHECK(at == base && got.Width == 1024 && got.Height == 1024 && got.MipLevels == 9 && got.Format == DXGI_FORMAT_BC1_UNORM_SRGB);
+  }
   VirtualFree(mem, 0, MEM_RELEASE);
 }
 // What shaders queue as misses (a T# or S# the table lacks) is read back and added even when the

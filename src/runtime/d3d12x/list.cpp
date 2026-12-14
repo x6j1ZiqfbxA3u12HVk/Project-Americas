@@ -1619,14 +1619,24 @@ class SwitchTexts {
 // AMERICAS_SKIP_DRAWS=<text>,... (diagnosis): draws (mesh and others) of pipelines whose
 // description holds one of the texts are skipped (counted). The frame lab's `set
 // AMERICAS_SKIP_DRAWS=...` bisects a frame's draws in its replays (the spiky character: which
-// pipeline draws it).
-bool skip_draws_of(const void* pipeline) {
+// pipeline draws it). A text "<text>#<hex>" skips only those of its draws whose root constants
+// hold that value: one draw of a pipeline's many, named by the offset its describe logged ("root
+// constants p4: ..."), the same draw in every replay.
+bool skip_draws_of(const HostList& h) {
   static SwitchTexts texts("AMERICAS_SKIP_DRAWS");
   const std::vector<std::string> now = texts.now();
   if (now.empty()) return false;
-  const std::string described = describe_pipeline(pipeline);
+  const std::string described = describe_pipeline(h.pipeline);
   for (const std::string& t : now) {
-    if (described.find(t) != std::string::npos) return true;
+    const size_t hash = t.find('#');
+    if (described.find(t.substr(0, hash)) == std::string::npos) continue;
+    if (hash == std::string::npos) return true;
+    const uint32_t value = static_cast<uint32_t>(std::strtoul(t.c_str() + hash + 1, nullptr, 16));
+    for (size_t p = 0; p < HostList::kParams; ++p) {
+      for (const uint32_t v : h.constants[p]) {
+        if (v == value) return true;
+      }
+    }
   }
   return false;
 }
@@ -1686,7 +1696,7 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
 }
 
 void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
-  if (skip_draws_of(h.pipeline)) {
+  if (skip_draws_of(h)) {
     {  // AMERICAS_DESCRIBE_DRAWS: skipped draws are described too
       const void* rs_object = nullptr;
       ID3D12PipelineState* pso = host_pipeline(h.pipeline, &rs_object, h.targets, h.target_count, h.depth_format, h.rect_list);
@@ -1787,7 +1797,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   describe_if_asked(h, pso, *rs, c);  // AMERICAS_DESCRIBE_DRAWS: mesh draws too, skipped or not
   // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
   // elsewhere, and to bisect a frame's draws in the lab.
-  if (skip_draws_of(h.pipeline)) {
+  if (skip_draws_of(h)) {
     ++g_draws_skipped;
     note_skip("mesh draw: skipped by AMERICAS_SKIP_DRAWS");
     return;
@@ -1816,8 +1826,14 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   }
   list->SetPipelineState(pso);
   if (indirect) {
+    // The lab's "upto" and "count" take indirect mesh draws as they take the other draws: run
+    // past the limit, an indirect mesh draw read arguments the left-out dispatches before it
+    // had not written (run play-face-hunt-2: the bisect's numbers jumped and the GPU hung).
+    if (op_left_out(h.pipeline, "indirect mesh draw")) return;
     const int64_t timed = timing_begin(list, [&] { return "mesh (indirect) " + describe_pipeline(h.pipeline).substr(0, 100); });
+    const int counted = count_begin(list, h.pipeline, [] { return std::string("indirect mesh draw"); });
     record_indirect(h, list, indirect);
+    count_end(list, counted);
     timing_end(list, timed);
     ++g_draws_run;
     return;
@@ -6005,7 +6021,8 @@ void cpu_timing_report(bool now) {
                                                             "(page table: entries' upload)", "(page table: rebuilt copies)",
                                                             "(page table: lazy-pool copies)", "(lazy copies: upload buffer)",
                                                             "(lazy copies: views watched)", "(lazy copies: bytes copied)",
-                                                            "(lazy copies: GPU copies recorded)"};
+                                                            "(lazy copies: GPU copies recorded)", "(native tables: the look)",
+                                                            "(native tables: shadows)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

@@ -1234,6 +1234,121 @@ screen region that starts inside the window's title).
 The fault did not show with the camera still. Next time it is seen, the run log's storage count
 at that moment gives the `AMERICAS_REPLAY` point for a lab capture there.
 
+## 20. The guard's striped face: views of a streamed texture's held levels (run 1746, 2026-12-14)
+
+**The picture.** The user froze run 1746 with F9 at frame 2459 (the prison, a guard in front of
+cell B35). The guard's face has pink vertical stripes on the jaw and coloured blocks above the
+brow. His forearm and hand are coloured blocks, and so is the arm of the woman at the left edge.
+The albedo target (`dump-live\target-04`, f29) already holds them, so the skin draw's texture
+reads are wrong, not its lighting. The lab's `reupload` changed nothing, so no copy was stale.
+
+**The skin draws.** The frame has 7 skin draws (mesh program 40d280d59fffff03, ExecuteIndirect;
+commands 8152-8200). `describe 40d280d59fffff03@0, @2, @4, @6` gave each draw's root constants. The
+second one is the byte offset in t36 of the nine heap indices its pixel program reads, as in
+section 17. Six of the seven draws' textures are 16 KiB apart. Each person's BC1 albedo, BC5
+normal map and BC1 mask sits in a 16 KiB slot, and the next texture starts right after it.
+- The descriptor heap (39.8 MB, run 1746's `heap-33110000.bin`) names 27,288 texture addresses.
+  For six of the seven albedos the next one starts 0x4000 bytes later.
+- A 256x256 BC1 in SW_4KB_S needs 44 KiB: the tail (mips 2-6, 4 KiB), mip 1 (8 KiB), mip 0
+  (32 KiB). Only the tail and mip 1 fit in the 16 KiB. A 1024x1024 BC1 needs 684 KiB, and only its
+  levels from 3 on fit.
+- Read through the page table (`peek-gpu`), the larger levels' bytes are other textures':
+  - draw 3's 1024x1024 albedo at 0x6e32bc000: its mip 0 is a mosaic of other textures;
+  - draw 4's 256x256 albedo at 0x796284000: a normal map's bytes. As BC1 sRGB they read pink and
+    purple, the stripes on the face.
+
+So the title holds only these textures' smaller levels (its texture streamer's resident set).
+Its T# still names the whole chain: BASE_LEVEL 0, LAST_LEVEL 8, MIN_LOD 0. On the console nothing
+in the pixel program clamps its reads (plain `image_sample`, a sampler from the heap's slot 75),
+so the clamp must come with the view.
+
+**The cause: our T# drops the view's levels and clamp.** These T#s are ours, made in
+`bind_texture_view` when the title calls `CreateShaderResourceView`:
+- word 2 has bit 31 set;
+- word 5 holds only MAX_MIP;
+- words 6 and 7 are zero.
+
+For a texture in title memory, `bind_texture_view` wrote BASE_LEVEL 0 and LAST_LEVEL mips-1 and
+no MIN_LOD, whatever the view said. The GDK's `D3D12_TEX2D_SRV` (every dimension's SRV struct)
+has `MostDetailedMip`, `MipLevels` and `ResourceMinLODClamp` ("Specifying 3.0f means that you can
+access mipmap levels from 3.0f to MipCount - 1"). The RDNA 2 T# holds them as BASE_LEVEL and
+LAST_LEVEL (dword 3) and MIN_LOD (dword 1, bits 8-19, unsigned 4.8). Both ways of making the host
+view dropped them as well:
+- `host_view_desc` writes `{0, mips, plane, 0}`;
+- `texture_from_descriptor` refused a T# with a BASE_LEVEL past 0.
+
+ref\larp passes the title's view description whole to its host view (larp-gpu `descriptor.rs`,
+`normalize_placed_desc` keeps MostDetailedMip, MipLevels and ResourceMinLODClamp). Levels on
+demand (`first_held_level`) guessed the held levels from memory: a level counts as held when its
+pages are mapped and it ends before the next texture we know of. That guess fails when the next
+texture is not made yet, as for the BC7 at +0x4000 after draw 1's albedo. The texture is then
+made whole, and nothing makes it smaller later, because only growth is checked.
+
+**Design.**
+- `bind_texture_view` writes every levelled view's MostDetailedMip and MipLevels as BASE_LEVEL
+  and LAST_LEVEL, and its ResourceMinLODClamp as MIN_LOD. MAX_MIP stays the whole chain.
+  Before, this was done for GPU-written textures only.
+- `texture_from_descriptor` takes a T# of any BASE_LEVEL. The texture is the whole chain:
+  MAX_MIP or LAST_LEVEL, whichever is larger, plus 1, within the chain its size has.
+- `tsharp_levels(words, mips)` reads base, count and clamp back. `make_title_texture` and the
+  GPU-written path of `add_texture` make the host view from them (MostDetailedMip, MipLevels and
+  ResourceMinLODClamp, for 2D, arrays, cubes and 3D).
+- Levels on demand make no memory before `tsharp_first_level`: the view's base level, or its
+  clamp's whole level when that is later. This applies when a texture is made, in its budget
+  estimate (`copy_bytes`) and when it grows. The memory guess stays for the levels the title has
+  not streamed in yet.
+- A view of other levels has other words, so it gets its own copy. The old copy's slot is then
+  overwritten, and the budget drops copies no slot names first (`native_view_refs`).
+- A census (`note_title_levels`) logs the title's views that start past level 0, name fewer
+  levels or clamp: the first 24, then every 20,000th, with counts. It shows how the title asks.
+- Test: `d3d12x_views_keep_their_levels_and_clamp`.
+
+## 21. Shiny cell clothing: mips placed past the texture (run play-face-hunt-2, 2026-12-14)
+
+**The picture.** The user froze the play run with F9 at frame 2202 (a prison cell, Yolanda). The
+inmates' orange clothes shine like metal. In the G-buffer the clothes are black in the base
+colour target (04, f29) and orange in the specular target (06): the cloth draws wrote metalness 1.
+The lab's `reupload` changed nothing. The same shine shows in earlier captures (frozen-2459, s4),
+so it predates the upload rules of this session.
+
+**The cloth draws.** Pipeline b0d50d396a5c0c62: mesh program 777380d5f70dfe03 and pixel program
+78ce80d549cbff03, drawn by ExecuteIndirect. In the pixel program the metalness is the material's
+constant (t262 at cb4(space1).reg1.w + layer x 16 + 24) or a texture's z when flag bit 16 is set;
+for draws @0 and @1 every layer is the constant 0.0. That value is then blended toward t265.x by a
+weight read from t264 or t266. So metalness 1 can only come from t265 or the weight's texture.
+- t265 is a BC7 2048x128 of 6 mips at 0x5c5879000; t264 is its twin at 0x5c58d8000, 0x5f000
+  later. The lab's `save-texture` state line showed both copies made from level 5 only, though
+  their T#s name levels 0-5, and every level past the next copy (`x`): our layout put mip 0 at
+  +0x5f000, mip 1 at +0x9f000, up to mip 5 at +0xbd000. The texture's own size is 0x5f000.
+- A BC1 strip of the same shape at 0x5c5cf0000 was laid out right: levels 0-5, the tail first,
+  0x30000 in all.
+
+**The cause.** `texture_layout_one` places a tiled mipmapped chain with the tail model, smallest
+first: the tail (if any) at 0, then the mips upward, mip 0 last. A second loop, meant for the
+other layouts (linear, 3D, MSAA, 256-byte blocks), ran whenever `first_tail_mip == mips`, that is
+whenever no mip fits the tail. A 2048x128 BC7 has 16x16-element 4 KiB blocks; its mip 5 is 16x1
+elements, wider than the tail's 8, so no mip is in the tail. The second loop then placed the
+chain again, largest first, starting at the end of the first placement. Every level read
+0x5f000 bytes or more past the texture, from the next textures' bytes.
+
+addrlib (`ComputeSurfaceInfoMacroTiled` and the Gfx10 swizzle path) places the mips of a tiled
+chain smallest first whether or not a tail exists; ref\larp does the same (larp-formats
+`texture.rs`, `tiled`). The title agrees: it places these strips 0x5f000 apart, exactly the
+smallest-first size.
+
+**How many.** In frame 2202's heaps 920 of 25,274 distinct BC textures had this shape, mostly
+512x512 and 1024x1024 BC1/BC1-sRGB of 3 mips, 45 BC7 512x512 of 3 mips, and the 2048x128 strips.
+The waitress's "random coloured blocks" (section 17) may be the same cause: to be checked.
+
+**The fix.** The tail model's branch marks the chain placed, and the second loop runs only when
+it did not (`placed`). Test: `d3d12x_texture_layouts` checks the BC7 2048x128 chain (size
+0x5f000, mip 5 at 0, mip 4 at 0x1000, mip 1 at 0xf000, mip 0 at 0x1f000) and its BC1 twin (tail at
+0, mip 0 at 0x10000, 0x30000 in all). The user confirmed the fix in the lab run cloth-layout-fix.
+
+**Open.** larp also places linear and 256-byte-block mipmapped chains smallest first; our second
+loop places them largest first. No picture shows it wrong yet; to be checked against a title
+texture of that kind before it is changed.
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.

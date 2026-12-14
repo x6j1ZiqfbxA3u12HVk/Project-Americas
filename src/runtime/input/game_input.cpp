@@ -17,6 +17,9 @@
 // The stand-in pad's keys: A Enter / Space, B Escape / Backspace, X the X key, Y the Y key,
 // Menu Tab, View V, the d-pad the arrow keys, shoulders Q and E, stick clicks F and G, the left
 // stick W A S D, the right stick I J K L, triggers Z and C.
+//
+// F9 is ours, not the title's: the freeze key (the frame lab captures the next world frame and the
+// title stands still; F9 again, it goes on: d3d12x/replay.cpp).
 
 #include <windows.h>
 
@@ -30,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include "runtime/d3d12x/d3d12x.h"
 #include "runtime/hle/registry.h"
 #include "runtime/log.h"
 #include "runtime/script.h"
@@ -175,12 +179,24 @@ bool our_window_has_focus() {
   return pid == GetCurrentProcessId();
 }
 
+constexpr int kFreezeKey = VK_F9;
+
+// The freeze key went down since the last poll (focus as for the title's keys).
+bool freeze_key_pressed() {
+  static bool was_down = false;
+  const bool down = our_window_has_focus() && (GetAsyncKeyState(kFreezeKey) & 0x8000);
+  const bool pressed = down && !was_down;
+  was_down = down;
+  return pressed;
+}
+
 std::vector<KeyState> held_keys() {
   std::vector<KeyState> keys;
   if (!our_window_has_focus()) return keys;
   for (int vk = 8; vk < 255; ++vk) {
     if (!(GetAsyncKeyState(vk) & 0x8000)) continue;
     if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) continue;  // the left / right keys come too
+    if (vk == kFreezeKey) continue;                                      // ours (freeze_key_pressed)
     KeyState k;
     k.virtual_key = static_cast<uint8_t>(vk);
     k.scan_code = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC_EX);
@@ -428,6 +444,7 @@ class Hub {
         pads[i] = from_xinput(s.pad);
       }
     }
+    if (freeze_key_pressed()) d3d12x::replay_freeze_key();
     const std::vector<KeyState> keys = held_keys();
     now_connected[kStandIn] = !std::any_of(now_connected, now_connected + kPads, [](bool c) { return c; });
     pads[kStandIn] = stand_in(keys);

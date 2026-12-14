@@ -20,6 +20,7 @@
 #include <numeric>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -359,6 +360,9 @@ struct Native {
   // in all and the longest (microseconds; of it, waiting for the lock and comparing), chunks of a
   // heap they could not read.
   std::atomic<uint64_t> scans{0}, scan_made{0}, scan_us{0}, scan_longest_us{0}, scan_unreadable{0}, scan_wait_us{0}, scan_compare_us{0};
+  // The descriptor maker's passes (make_written in the background): how many, the marked slots they
+  // made, their time (microseconds).
+  std::atomic<uint64_t> maker_passes{0}, maker_made{0}, maker_us{0};
   // Time in image_of (the bindings' views of a T#, the texture made from title memory if new),
   // scans and tables alike (microseconds); of it asks that found or made views and asks that made
   // none, and how many of each.
@@ -376,6 +380,7 @@ struct Native {
   // Binds (native_make_tables) that only looked (every slot made as read, the lock shared) and
   // those that made slots or counted something (the lock alone).
   std::atomic<uint64_t> binds_looked{0}, binds_made{0}, binds_shared{0};
+  mutable std::atomic<uint64_t> slots_looked{0};  // slots the binds' looks read (tables_made)
   std::atomic<uint64_t> retyped_same{0}, retyped_new{0};  // (census) make_slot
   // (census, run 100) Why a bind took the lock alone: the first thing tables_made found (a
   // MadeCause), and of the slots it found made as another range type than the table reads, the
@@ -1356,13 +1361,17 @@ void take_released(Native& n) {
 }
 
 // What a slot a scan found changed is made as: a structure's or a typed buffer's as before (its
-// bind said so); a buffer view as the title made it; else what the slot was made as before (a
-// table's range type); else an SRV (what e7afa6cb declares for each of the 16 textures it picks by
+// bind said so), or its words unchanged since it was made; a buffer view as the title made it; else
+// what the slot was made as before (a table's range type); else an SRV (what e7afa6cb declares for each of the 16 textures it picks by
 // index). A table that reads it otherwise makes it so.
 uint32_t scan_type(const HostHeap& h, uint32_t i, const uint32_t* w) {
   if (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
   const Slot& s = h.slots[i];
-  if (const uint32_t made = s.made; made == kRangeStructure + 1 || made == kRangeTypedSrv + 1 || made == kRangeTypedUav + 1) return made - 1;
+  const uint32_t made = s.made;
+  if (made == kRangeStructure + 1 || made == kRangeTypedSrv + 1 || made == kRangeTypedUav + 1) return made - 1;
+  // Its words as it was made from: as it was made (a bind made them as the type its range reads; made
+  // over as the title's type, a list already recorded read it as a type its range does not have).
+  if (made && std::memcmp(h.words(i), w, h.size) == 0) return made - 1;
   BufferView b;
   if (buffer_of(w, &b)) return b.kind;
   return s.made ? s.made - 1 : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1540,6 +1549,8 @@ static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>
   n.heaps.erase(it);
 }
 
+static void start_descriptor_maker();
+
 void native_heap_made(uint64_t address, uint32_t count, uint32_t type) {
   if (!count || type > D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return;
   Native& n = native();
@@ -1552,6 +1563,7 @@ void native_heap_made(uint64_t address, uint32_t count, uint32_t type) {
   h->serial = n.next_heap_serial++;
   if (const auto it = n.heaps.find(address); it != n.heaps.end()) forget_heap(n, it);
   if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h->marked = descriptor_marks_heap(address, count);
+  if (h->marked) start_descriptor_maker();
   n.heaps[address] = std::move(h);
 }
 
@@ -1684,6 +1696,7 @@ static MadeCause tables_made(const Native& n, const RootSignatureDesc& rs, const
         }
         if (s.shadow) shadows.push_back(s.shadow - 1);
       }
+      n.slots_looked.fetch_add(r.count, std::memory_order_relaxed);
       at = start + r.count;
     }
   }
@@ -1777,11 +1790,15 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
     const uint64_t waited = cpu_timing_start();
     std::shared_lock r(n.lock);
     cpu_timing_stop(kCpuLockWait, waited);
+    uint64_t timed = cpu_timing_start();
     const MadeCause cause = tables_made(n, rs, args, params, stale);
+    cpu_timing_stop(kCpuTablesLook, timed);
     n.bind_causes[cause].fetch_add(1, std::memory_order_relaxed);
     if (cause == kAllMade) {
+      timed = cpu_timing_start();
       if (list) refresh_shadows(n, stale, list, keep);
       else mark_bound(n, stale);
+      cpu_timing_stop(kCpuTablesShadows, timed);
       n.binds_looked.fetch_add(1, std::memory_order_relaxed);
       return;
     }
@@ -2198,9 +2215,14 @@ void native_snapshot_views(ID3D12GraphicsCommandList* list, const std::string& t
   if (old && !keep) bindings_release_after_lists(std::move(old));
 }
 
-void native_make_written() {
+// The scan (native_make_written), or with `background` the descriptor maker's pass: the marked
+// heap's marks only (the compares, of heaps not marked or new and the once-a-second check, stay with
+// the scans before submissions), and none while a scan runs.
+static void make_written(bool background) {
   Native& n = native();
-  std::lock_guard one(n.scan_lock);
+  std::unique_lock one(n.scan_lock, std::defer_lock);
+  if (!background) one.lock();
+  else if (!one.try_lock()) return;
   const auto t0 = std::chrono::steady_clock::now();
   uint64_t made = 0, compare_us = 0, wait_us = 0;
   {
@@ -2242,11 +2264,12 @@ void native_make_written() {
   // title writes meanwhile is marked by the time the marks are taken.
   static uint64_t checked_at = 0;  // (under scan_lock)
   const uint64_t now = GetTickCount64();
-  const bool check = now - checked_at >= 1000;
+  const bool check = !background && now - checked_at >= 1000;
   if (check) checked_at = now;
   std::vector<std::vector<int64_t>> found(views.size());
   for (size_t k = 0; k < views.size(); ++k) {
     const HeapView& v = views[k];
+    if (background && (!v.marked || v.compare_all)) continue;  // (found[k] empty: nothing made)
     if (!v.marked) {
       found[k] = compare_heap(v, &compare_us);
       continue;
@@ -2327,7 +2350,7 @@ void native_make_written() {
         made += static_cast<uint64_t>(found[k][c]);
       }
       any_alone = any_alone || !alone[k].empty();
-      if (v.compare_all) v.heap->compare_all = false;  // (only scans touch it, one at a time)
+      if (v.compare_all && !background) v.heap->compare_all = false;  // (only scans touch it, one at a time)
     }
   }
   // Slots that need the lock alone (a shadow of an earlier device to give back): made with it.
@@ -2344,8 +2367,10 @@ void native_make_written() {
       }
     }
   }
+  // Texture slots of T#s not known yet: asked of the bindings on the upload workers by the scans
+  // only (the maker would hold the workers from a submission's uploads).
   std::vector<Native::Pending> pending;
-  {
+  if (!background) {
     std::lock_guard cache(n.cache_lock);  // (make_slot notes them under it)
     pending.swap(n.pending);
   }
@@ -2380,6 +2405,12 @@ void native_make_written() {
     }
   }
   const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+  if (background) {
+    n.maker_passes.fetch_add(1, std::memory_order_relaxed);
+    n.maker_made.fetch_add(made, std::memory_order_relaxed);
+    n.maker_us.fetch_add(us, std::memory_order_relaxed);
+    return;
+  }
   n.scan_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
   n.scan_compare_us.fetch_add(compare_us, std::memory_order_relaxed);
   n.scans.fetch_add(1, std::memory_order_relaxed);
@@ -2388,6 +2419,49 @@ void native_make_written() {
   uint64_t longest = n.scan_longest_us.load(std::memory_order_relaxed);
   while (us > longest && !n.scan_longest_us.compare_exchange_weak(longest, us, std::memory_order_relaxed)) {
   }
+}
+
+void native_make_written() { make_written(false); }
+
+// The descriptor maker (docs/notes/frame-time.md, "The serial step"): the slots of the marked heap
+// made as the title writes them, a pass every millisecond on a thread of its own, so the scan before
+// each submission (under the submission order lock, the title's submitting thread waiting on it)
+// finds only the last millisecond's. On the console a descriptor is memory the GPU reads when the
+// work runs, and the title overwrites one only once the GPU is done with it: a slot made at any time
+// after the title's write is as right as one made at the submission. Started with the first marked
+// heap.
+static void start_descriptor_maker() {
+  static std::once_flag started;
+  std::call_once(started, [] {
+    std::thread([] {
+      SetThreadDescription(GetCurrentThread(), L"americas descriptor maker");
+      // A millisecond is the timer's step (a high-resolution one; the plain one steps 15.6 ms).
+      HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+      if (!timer) logf("native: the descriptor maker has no high-resolution timer (%lu): it waits with Sleep", GetLastError());
+      // AMERICAS_DESCRIPTOR_MAKER=0 (a measurement): the maker pauses, the scans make every slot as
+      // before; read again twice a second, so a frame's cost is compared with and without it in one
+      // scene (the lab's `set`, or the environment at the start).
+      bool on = true;
+      uint64_t read_at = 0;
+      for (;;) {
+        if (const uint64_t now = GetTickCount64(); now - read_at >= 500) {
+          char v[8] = {};
+          on = !(GetEnvironmentVariableA("AMERICAS_DESCRIPTOR_MAKER", v, sizeof v) && v[0] == '0');
+          read_at = now;
+        }
+        if (timer) {
+          LARGE_INTEGER due;
+          due.QuadPart = -10000;  // 1 ms from now, in 100 ns
+          if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+        } else {
+          Sleep(1);
+        }
+        if (!on) continue;
+        present::GpuUse use;
+        if (use.ok()) make_written(true);
+      }
+    }).detach();
+  });
 }
 
 uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* out[2]) {
@@ -2607,6 +2681,12 @@ std::string native_counts() {
                   static_cast<double>(n.image_none_us.load(std::memory_order_relaxed)) / 1000.0,
                   n.scan_unreadable.load(std::memory_order_relaxed) ? (", chunks unreadable " + std::to_string(n.scan_unreadable.load())).c_str() : "");
     scans = line;
+    if (const uint64_t passes = n.maker_passes.load(std::memory_order_relaxed)) {
+      std::snprintf(line, sizeof line, "; the descriptor maker's passes %llu (%.1f ms in all), marked slots they made %llu",
+                    static_cast<unsigned long long>(passes), static_cast<double>(n.maker_us.load(std::memory_order_relaxed)) / 1000.0,
+                    static_cast<unsigned long long>(n.maker_made.load(std::memory_order_relaxed)));
+      scans += line;
+    }
   }
   std::string causes;
   for (int c = 1; c < 8; ++c) {
@@ -2676,7 +2756,8 @@ std::string native_counts() {
          " times before submissions and " + std::to_string(list_copies) + " in lists before their draws and dispatches (" +
          std::to_string(n.shadow_list_again.load(std::memory_order_relaxed)) + " of them again after a barrier in the same list)" +
          " (" + format_bytes(shadow_copied) + "); buffers placed for structured views " + std::to_string(host_aligned_buffers()) +
-         "; binds that only looked " + std::to_string(n.binds_looked.load(std::memory_order_relaxed)) + ", that made slots with the lock shared " +
+         "; binds that only looked " + std::to_string(n.binds_looked.load(std::memory_order_relaxed)) + " (slots read " +
+         std::to_string(n.slots_looked.load(std::memory_order_relaxed)) + "), that made slots with the lock shared " +
          std::to_string(n.binds_shared.load(std::memory_order_relaxed)) + ", with it alone " +
          std::to_string(n.binds_made.load(std::memory_order_relaxed)) + "; marked slots taken " +
          std::to_string(n.scan_marked.load(std::memory_order_relaxed)) + ", written without a mark " +

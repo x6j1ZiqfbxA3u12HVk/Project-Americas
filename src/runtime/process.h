@@ -86,7 +86,8 @@ class TitleProcess {
   void dump_threads();
   // AMERICAS_SAMPLE=<seconds> (diagnosis): every 4 ms each thread is stopped and where it is
   // noted (its first frames outside the system's modules); every <seconds> the most frequent
-  // places, by thread, are logged ("sample:" lines; names with scripts/symbolize.py).
+  // places, by thread, are logged ("sample:" lines; names with scripts/symbolize.py), and the
+  // running samples of all threads by function ("sample-running:"; scripts/analyze-run.py).
   void start_sampler(unsigned seconds);
 
  private:

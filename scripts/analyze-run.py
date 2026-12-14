@@ -282,10 +282,25 @@ def section_threads(lines, opt):
     window = re.compile(r'^sample: the last (\d+) s, threads by samples')
     thread = re.compile(r'^sample: (\S.*): (\d+) of (\d+) running$')
     place = re.compile(r'^sample:\s+([\d.]+)% (.*)$')
+    running_head = re.compile(r'^sample-running: the last \d+ s: (\d+) running samples of (\d+)')
+    running_line = re.compile(r'^sample-running: (\d+) (.*)$')
     windows, seconds = 0, 0
     groups = collections.OrderedDict()  # label -> stats
     current, seen = None, collections.Counter()
+    running = collections.Counter()  # function (and caller) -> running samples, all threads
+    running_total = rounds = 0       # rounds: samples of the thread sampled most in each window
+    window_rounds = 0
     for line in lines:
+        if line.startswith('sample-running:'):
+            m = running_head.match(line)
+            if m:
+                running_total += int(m.group(1))
+                rounds += window_rounds
+                continue
+            m = running_line.match(line)
+            if m:
+                running[m.group(2).strip()] += int(m.group(1))
+            continue
         if not line.startswith('sample:'):
             continue
         m = window.match(line)
@@ -294,6 +309,7 @@ def section_threads(lines, opt):
             seconds += int(m.group(1))
             seen = collections.Counter()
             current = None
+            window_rounds = 0
             continue
         m = place.match(line)
         if m and current is not None:
@@ -309,6 +325,7 @@ def section_threads(lines, opt):
             g['running'] += int(m.group(2))
             g['last_samples'] = int(m.group(3))
             g['instances'] = max(g['instances'], seen[label])
+            window_rounds = max(window_rounds, int(m.group(3)))
             current = g
     if not groups:
         return ['none']
@@ -345,6 +362,24 @@ def section_threads(lines, opt):
         for text, n in g['places'].most_common(3):
             rows.append('      %5.1f%% %s' % (100.0 * n / g['samples'], namer.place(text)))
     out += clip(rows, opt['top'] * 4, opt['full'], 'lines')
+
+    # The CPU's time: running samples of all threads by the function they ran in (builds from
+    # 2026-12-14 on: "sample-running:" lines). Cores: samples over the windows' sampling rounds.
+    if running_total and rounds:
+        def fn_name(part):
+            m = _FRAME.fullmatch(part.strip())
+            if not m:
+                return part.strip()
+            fn, off = namer.frame(int(m.group(1), 16))
+            return fn if off == 0 else '%s+0x%x' % (fn, off)
+        named = collections.Counter()
+        for key, n in running.items():
+            named[' < '.join(fn_name(p) for p in key.split(' < '))] += n
+        out.append('')
+        out.append('Where the CPU runs (all threads, by function; %.2f cores busy on average, %d running samples in %d rounds):'
+                   % (running_total / rounds, running_total, rounds))
+        rows = ['  %5.1f%%  %.3f cores  %s' % (100.0 * n / running_total, n / rounds, key) for key, n in named.most_common()]
+        out += clip(rows, opt['top'] * 4, opt['full'], 'functions')
 
     # Waits grouped by place: the first frame outside the system (where the thread called the wait).
     waits = collections.OrderedDict()
@@ -1030,7 +1065,8 @@ def main():
     jobs = {}
     with concurrent.futures.ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
         for path in args.logs:
-            beside = os.path.splitext(path)[0] + '.map'  # a copy of the run's own map (and .dll) next to its log wins
+            # a copy of the run's own map next to its log wins (run-game.ps1 keeps it as <log>.map)
+            beside = next((m for m in (path + '.map', os.path.splitext(path)[0] + '.map') if os.path.exists(m)), '')
             opt = {'map': args.map or (beside if os.path.exists(beside) else DEFAULT_MAP), 'from_frame': args.from_frame,
                    'top': args.top, 'full': args.full, 'log_time': os.path.getmtime(path)}
             for s in sections:

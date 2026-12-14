@@ -1023,6 +1023,15 @@ bool system_module(const std::string& where) {
   return false;
 }
 
+// A thread stopped at `pc` waits in a system call: the two bytes before are `syscall` (0F 05).
+bool in_system_call(uint64_t pc) {
+  __try {
+    return *reinterpret_cast<const uint16_t*>(pc - 2) == 0x050F;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
 }  // namespace
 
 int sample_thread_stack(HANDLE thread, uint64_t* frames, int max) {
@@ -1044,6 +1053,15 @@ void TitleProcess::start_sampler(unsigned seconds) {
       std::map<std::string, uint64_t> places;
     };
     std::map<DWORD, Seen> seen;
+    std::map<std::string, uint64_t> running_places;
+    uint64_t running_samples = 0, all_samples = 0;
+    // The start of the function `pc` is in (its unwind data's), named as describe_address names
+    // addresses; `pc` itself where there is none (a leaf function).
+    const auto function_of = [this](uint64_t pc) {
+      DWORD64 image_base = 0;
+      const PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(pc, &image_base, nullptr);
+      return describe_address(f ? image_base + f->BeginAddress : pc);
+    };
     std::vector<std::pair<DWORD, HANDLE>> threads;
     uint64_t last_list = 0, last_log = GetTickCount64();
     const DWORD self = GetCurrentThreadId();
@@ -1088,20 +1106,40 @@ void TitleProcess::start_sampler(unsigned seconds) {
         if (GetThreadContext(t, &ctx)) count = unwind_frames(ctx, frames, 64);
         ResumeThread(t);
         if (!count) continue;
-        // The leaf's module if it is the system's (a wait), then the first four frames outside it;
-        // when none of those is ours, the first two of ours further down ("<<<"), or else the
-        // thread's base (the last frame outside the system's).
-        std::string place;
+        // A wait is a thread stopped in a system call: its leaf follows a `syscall` instruction
+        // (0F 05) in a system module. A thread in the system's code anywhere else runs (memcpy,
+        // the heap, a lock's spin: until 2026-12-14 those counted as waits).
+        // The leaf's module if it waits, else the leaf itself when it is the system's; then the
+        // first four frames outside the system's; when none of those is ours, the first two of
+        // ours further down ("<<<"), or else the thread's base (the last frame outside the
+        // system's).
+        const std::string leaf = describe_address(frames[0]);
+        const bool leaf_system = system_module(leaf);
+        const bool in_call = leaf_system && in_system_call(frames[0]);
+        std::string place = in_call ? leaf.substr(0, leaf.find('+')) + " " : leaf_system ? leaf + " < " : "";
         int outside = 0, last = -1;
         for (int k = 0; k < count && outside < 4; ++k) {
-          std::string where = describe_address(frames[k]);
-          if (system_module(where)) {
-            if (k == 0) place = where.substr(0, where.find('+')) + " ";
-            continue;
-          }
+          std::string where = k ? describe_address(frames[k]) : leaf;
+          if (system_module(where)) continue;
           place += (outside ? " < " : "") + where;
           ++outside;
           last = k;
+        }
+        // Running: counted by the function it runs in (the start of the leaf's function as its
+        // unwind data names it), and for the system's code by the first function outside it that
+        // called it, over all threads ("sample-running:" lines).
+        if (!in_call) {
+          std::string fn = function_of(frames[0]);
+          if (leaf_system) {
+            for (int k = 1; k < count; ++k) {
+              if (std::string caller = function_of(frames[k]); !system_module(caller)) {
+                fn += " < " + caller;
+                break;
+              }
+            }
+          }
+          ++running_places[fn];
+          ++running_samples;
         }
         // (Not for the title's threads: their stacks are deep and theirs.)
         if (outside == 4 && place.find("americas_rt.dll") == std::string::npos && place.find("game_scarlett") == std::string::npos) {
@@ -1126,6 +1164,7 @@ void TitleProcess::start_sampler(unsigned seconds) {
         Seen& s = seen[id];
         ++s.samples;
         ++s.places[place];
+        ++all_samples;
       }
       if (now - last_log < uint64_t{seconds} * 1000) continue;
       last_log = now;
@@ -1151,6 +1190,20 @@ void TitleProcess::start_sampler(unsigned seconds) {
           logf("sample:     %5.1f%% %s", 100.0 * static_cast<double>(top[k].first) / static_cast<double>(s.samples), top[k].second.c_str());
         }
       }
+      // Where the running samples are, over all threads, by function (the CPU's time, not the
+      // waits).
+      logf("sample-running: the last %u s: %llu running samples of %llu, by function", seconds,
+           static_cast<unsigned long long>(running_samples), static_cast<unsigned long long>(all_samples));
+      {
+        std::vector<std::pair<uint64_t, std::string>> top;
+        for (auto& [fn, n] : running_places) top.emplace_back(n, fn);
+        std::sort(top.rbegin(), top.rend());
+        for (size_t k = 0; k < top.size() && k < 60; ++k) {
+          logf("sample-running: %llu %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
+        }
+      }
+      running_places.clear();
+      running_samples = all_samples = 0;
       for (auto& [id, s] : seen) {
         s.samples = 0;
         s.places.clear();

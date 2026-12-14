@@ -130,6 +130,9 @@ struct alignas(64) Texture {
   // first upload is never left for a later upkeep (end_upkeep). False again when it grows levels.
   bool uploaded = false;
   uint8_t why = 0;  // what last marked it dirty (kWhy*): the upload statistics
+  // Changed, but no slot of the title's heaps names it: its upload waits until one does
+  // (end_upkeep). Set at the first upkeep that leaves it so (the statistics count it once).
+  bool unnamed = false;
   // What of it changed since its upload, as bytes from its start: [dirty_lo, dirty_hi). Title
   // writes mark their range; everything else marks the whole. Only the subresources there are
   // uploaded again (on the GPU path).
@@ -196,6 +199,17 @@ struct TSharpSeen {
 inline std::mutex g_tsharps_lock;
 inline std::vector<TSharpSeen> g_tsharps;
 bool texture_from_descriptor(const uint32_t words[8], D3D12_RESOURCE_DESC& desc, uint64_t& address);
+// The levels a T# names of a texture of `mips` (BASE_LEVEL to LAST_LEVEL, dword 3) and the level
+// every read is clamped to (MIN_LOD, dword 1 bits 8-19, unsigned 4.8): the console's encoding of a
+// view's MostDetailedMip, MipLevels and ResourceMinLODClamp (bind_texture_view).
+struct TSharpLevels {
+  uint32_t base = 0, count = 1;
+  float min_lod = 0.0f;
+};
+TSharpLevels tsharp_levels(const uint32_t words[8], uint32_t mips);
+// The first level a T#'s view reads: its base level, or its clamp's when later. Levels on demand
+// give no memory to the levels before it.
+uint32_t tsharp_first_level(const uint32_t words[8], uint32_t mips);
 
 // Under the bindings' lock: drops the least recently used textures until `bytes` are freed (texture_make.cpp).
 size_t drop_least_used(Bindings* b, uint64_t bytes);
@@ -694,9 +708,8 @@ struct Bindings {
 
   // Reads the misses the GPU queued last time: samplers are added; unknown images are counted.
   // The T#s shaders used that no texture was made for (they read zeros): how many times each was
-  // seen missing. Every 5 s a census by kind (type, first mip, slices), with examples: only plain
-  // 2D textures of one slice from mip 0 are made from title memory (texture_from_descriptor);
-  // arrays, cubes, 3D textures and views from a later mip are not (the dark world, 2026-12-02).
+  // seen missing. Every 5 s a census by kind (type, first mip, slices), with examples (the dark
+  // world, 2026-12-02: arrays, cubes, 3D textures and views from a later mip were not made then).
   std::map<std::array<uint32_t, 8>, uint64_t> not_made;
   uint64_t not_made_logged_at = 0;
   int not_made_lines = 0;
@@ -788,6 +801,9 @@ struct Bindings {
                                                          "on the CPU (thick 3D)", "copied, detiled on the GPU (lazy-pool copy)",
                                                          "copied, detiled on the GPU (not mapped)"};
   uint64_t path_uploads[kPathCount] = {}, path_bytes[kPathCount] = {};
+  // Textures whose upload began to wait for a slot to name them (Texture::unnamed), since the
+  // last line: uploads not made while no program could read them.
+  uint64_t unnamed_waits = 0, unnamed_bytes = 0;
   uint64_t why_logged_at = 0;
   int why_lines = 0;
   void log_upload_reasons();

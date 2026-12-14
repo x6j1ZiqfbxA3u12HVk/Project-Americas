@@ -109,7 +109,8 @@ void Bindings::log_upload_reasons() {
     for (int k = 0; k < kPathCount; ++k) {
       if (path_uploads[k]) paths += std::string(paths.empty() ? "" : ", ") + kPathNames[k] + " " + std::to_string(path_uploads[k]) + " (" + format_bytes(path_bytes[k]) + ")";
     }
-    logf("bindings: uploads in 5 s by what marked them: %s; by path: %s; %zu textures", line.c_str(), paths.c_str(), textures.size());
+    logf("bindings: uploads in 5 s by what marked them: %s; by path: %s; %zu textures; changed but named by no slot, left to wait: %llu (%s)",
+         line.c_str(), paths.c_str(), textures.size(), static_cast<unsigned long long>(unnamed_waits), format_bytes(unnamed_bytes).c_str());
     std::vector<const Texture*> most;
     for (const Texture& t : textures) {
       if (t.uploads_lately >= 3) most.push_back(&t);
@@ -127,6 +128,7 @@ void Bindings::log_upload_reasons() {
   std::fill(std::begin(why_bytes), std::end(why_bytes), 0);
   std::fill(std::begin(path_uploads), std::end(path_uploads), 0);
   std::fill(std::begin(path_bytes), std::end(path_bytes), 0);
+  unnamed_waits = unnamed_bytes = 0;
 }
 
 void Bindings::apply_title_writes() {

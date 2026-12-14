@@ -20,6 +20,10 @@ HRESULT WINAPI create_device(void* adapter, const uint32_t* params, const GUID* 
 HRESULT create_queue(const void* desc, size_t desc_size, const GUID* riid, void** out, const char* how);
 HRESULT create_fence(uint64_t initial, uint32_t flags, const GUID* riid, void** out);
 
+// replay.cpp: the freeze key (F9) was pressed: the frame lab captures the next world frame and the
+// title stands still; pressed in the lab, the title goes on.
+void replay_freeze_key();
+
 struct Object;
 // dxgi.cpp: the device's DXGI view (IDXGIDevice, with its adapter and output).
 bool is_dxgi_device_iid(const GUID& iid);

@@ -6,8 +6,11 @@
 #include <windows.h>
 #include <process.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #include "runtime/console.h"
 #include "runtime/hle/registry.h"
@@ -59,20 +62,60 @@ LSTATUS WINAPI my_RegQueryValueExW(HKEY key, LPCWSTR name, LPDWORD reserved, LPD
 
 LSTATUS WINAPI my_RegCloseKey(HKEY key) { return key == oem_key() ? ERROR_SUCCESS : RegCloseKey(key); }
 
+// Thread placement (2026-12-14). On the console a title owns seven cores, fourteen processors, and
+// pins its threads to them (the GDK's "Floating threads" page: a thread that floats onto a
+// title-critical core stalls it); ref\larp (crates\larp-hle\src\modules\placement.rs) reads
+// the title's only placement call as SetThreadGroupAffinity over those fourteen numbers, the five
+// recording threads sharing 8-12, and the video library's SetThreadAffinityMask with one
+// processor. On a PC the processors are shared with the system, other programs and our own
+// threads (submissions, scans, uploads), and Windows numbers a core's two hardware threads next to
+// each other: a console mask pins a title thread to one hardware thread it cannot leave while ours
+// run there (ref\larp, kernel traces: the twin of a recording thread's processor busy 76-84% of
+// its running time), and masks past the PC's processors fail. So a title's mask is not passed on:
+// the thread keeps every processor the process has and Windows places it, as ref\larp does on a
+// host whose cores are all alike (its default). Each mask is logged once.
+void note_placement(const char* call, uint64_t mask) {
+  static std::mutex lock;
+  static std::vector<uint64_t> said;
+  std::lock_guard g(lock);
+  if (std::find(said.begin(), said.end(), mask) != said.end()) return;
+  said.push_back(mask);
+  logf("system: %s places a thread on console processors (mask 0x%llx): not passed on, Windows places it", call,
+       static_cast<unsigned long long>(mask));
+}
+
+DWORD_PTR WINAPI my_SetThreadAffinityMask(HANDLE thread, DWORD_PTR mask) {
+  if (!mask) return SetThreadAffinityMask(thread, mask);  // invalid as it is: the host's answer
+  note_placement("SetThreadAffinityMask", mask);
+  GROUP_AFFINITY now{};
+  if (!GetThreadGroupAffinity(thread, &now)) return 0;  // not a thread handle: the call's failure
+  return now.Mask;  // the mask it had, as the call would have answered
+}
+
+BOOL WINAPI my_SetThreadGroupAffinity(HANDLE thread, const GROUP_AFFINITY* affinity, PGROUP_AFFINITY previous) {
+  if (!affinity || !affinity->Mask) return SetThreadGroupAffinity(thread, affinity, previous);
+  note_placement("SetThreadGroupAffinity", affinity->Mask);
+  GROUP_AFFINITY now{};
+  if (!GetThreadGroupAffinity(thread, &now)) return FALSE;
+  if (previous) *previous = now;
+  return TRUE;
+}
+
 }  // namespace
 
 void add_system(std::vector<Function>& out) {
 #define AM_PASS(name) Function{nullptr, #name, reinterpret_cast<void*>(&::name), true}
   out.insert(out.end(), {
       AM_PASS(CreateThread), AM_PASS(ExitThread), AM_PASS(_beginthreadex), AM_PASS(_beginthread),
-      AM_PASS(_endthreadex), AM_PASS(SetThreadAffinityMask), AM_PASS(SetThreadGroupAffinity),
-      AM_PASS(GetThreadGroupAffinity), AM_PASS(SetThreadIdealProcessor), AM_PASS(SetThreadIdealProcessorEx),
+      AM_PASS(_endthreadex), AM_PASS(GetThreadGroupAffinity), AM_PASS(SetThreadIdealProcessor), AM_PASS(SetThreadIdealProcessorEx),
       AM_PASS(GetThreadIdealProcessorEx), AM_PASS(SetThreadSelectedCpuSets), AM_PASS(SetProcessAffinityMask),
       AM_PASS(GetProcessAffinityMask), AM_PASS(GlobalMemoryStatusEx), AM_PASS(GetLogicalProcessorInformation),
       AM_PASS(GetLogicalProcessorInformationEx), AM_PASS(GetSystemInfo), AM_PASS(GetNativeSystemInfo),
       AM_PASS(GetSystemCpuSetInformation), AM_PASS(GetActiveProcessorCount), AM_PASS(GetMaximumProcessorCount),
   });
 #undef AM_PASS
+  out.push_back(Function{nullptr, "SetThreadAffinityMask", reinterpret_cast<void*>(&my_SetThreadAffinityMask)});
+  out.push_back(Function{nullptr, "SetThreadGroupAffinity", reinterpret_cast<void*>(&my_SetThreadGroupAffinity)});
   out.push_back(Function{"advapi32.dll", "RegOpenKeyW", reinterpret_cast<void*>(&my_RegOpenKeyW)});
   out.push_back(Function{"advapi32.dll", "RegQueryValueExW", reinterpret_cast<void*>(&my_RegQueryValueExW)});
   out.push_back(Function{"advapi32.dll", "RegCloseKey", reinterpret_cast<void*>(&my_RegCloseKey)});

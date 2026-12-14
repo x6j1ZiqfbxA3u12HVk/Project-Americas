@@ -4,6 +4,7 @@
 #include "runtime/present/removal_watch.h"
 
 #include <chrono>
+#include <fstream>
 
 namespace am::rt::d3d12x {
 
@@ -599,7 +600,11 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     for (const uint32_t k : dirty) {
       const Texture& tex = textures[k];
       if (!tex.first_level) continue;
-      const uint32_t held = first_held_level(tex.address, tex.layout, next_texture_after(tex.address));
+      // Named by no slot: it grows when one names it again (its upload waits for that, below).
+      if (tex.uploaded && native_view_refs(tex.view) == 0) continue;
+      // (Not before the first level its T#'s view reads: those are the next texture's memory.)
+      const uint32_t held = std::max(first_held_level(tex.address, tex.layout, next_texture_after(tex.address)),
+                                     tsharp_first_level(tex.words, std::max<uint32_t>(tex.desc.MipLevels, 1)));
       if (held < tex.first_level) grows.push_back({k, held, tex.resource.Get(), tex.address, tex.first_level, tex.view_desc, 0, 0, false, {}});
     }
     ID3D12Device* const d = device.Get();
@@ -702,6 +707,22 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     // run 57 left first uploads for later 609 times, most at the world's entry, where it hung).
     // The allowances hold back uploads of textures that have their title's contents already.
     const bool first = !tex.uploaded;
+    // Changed since its upload, but named by no slot of the title's heaps (native_view_refs): no
+    // program reads it, so it waits, dirty, until a slot names it again. That slot is made at the
+    // title's bind or by this submission's scan, both before this upkeep (list.cpp submit_pieces:
+    // the scan, then the upkeep), so the texture is uploaded before any list that reads it runs.
+    // Copies of T#s the title no longer binds lie in memory its streaming threads write: run
+    // play-face-hunt-dred held 26,052 such textures (2.3 GiB) of 54,481, and uploaded 4.6 GiB in
+    // 5 s at 0.6 frames a second, the submissions waiting for the upkeep. First uploads are made
+    // still (their slot is made with them).
+    if (!first && native_view_refs(tex.view) == 0) {
+      if (!tex.unnamed) {
+        tex.unnamed = true;
+        ++unnamed_waits;
+        unnamed_bytes += tex.size;
+      }
+      continue;
+    }
     if (!first && (in_flight >= budget || this_upkeep >= per_upkeep)) {
       ++deferred;
       continue;
@@ -756,6 +777,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     }
     up.first = first;
     tex.uploaded = true;
+    tex.unnamed = false;
     if (tiles_wanted) tex.mark_whole();  // again once its pages have their tiles (above)
     first_uploads_past +=
         first && (in_flight >= budget || this_upkeep >= per_upkeep || (on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission));
@@ -1020,6 +1042,111 @@ std::string lab_free_textures(uint64_t bytes) {
   for (const Texture& t : b->textures) after += t.host_bytes ? t.host_bytes : t.size;
   return std::to_string(dropped) + " textures dropped, " + format_bytes(before - after) + " of video memory (" + format_bytes(after) +
          " in " + std::to_string(b->textures.size()) + " textures left)";
+}
+
+// The lab's `save-texture`: the host copies of the title texture at `address` (one a T# made
+// there), each level a copy has (from its first made level) read back as the GPU samples it: its
+// rows of blocks or texels without the footprint's padding, in <dir>\texture-<address>-<k>-m<level>.bin.
+// Beside the title's own bytes (peek, peek-gpu), a copy that differs from them shows where.
+std::string lab_save_texture(uint64_t address, const std::string& dir) {
+  struct Copy {
+    ComPtr<ID3D12Resource> resource;
+    uint32_t first = 0;
+    std::array<uint32_t, 8> words{};
+    std::string state;  // what levels on demand and the upkeep see of it now
+  };
+  std::vector<Copy> copies;
+  {
+    std::lock_guard g(bindings().lock);
+    Bindings* b = ready();
+    if (!b) return "no bindings";
+    for (auto [it, end] = b->by_address.equal_range(address); it != end; ++it) {
+      const Texture& t = b->textures[it->second];
+      if (!t.resource) continue;
+      Copy c{t.resource, t.first_level, {}, {}};
+      std::copy(t.words, t.words + 8, c.words.begin());
+      // The held levels as they would be judged now (first_held_level): each level's memory
+      // mapped (m) or committed (c), and past the next copy's start (x), at its offset.
+      const uint64_t next = b->next_texture_after(t.address);
+      std::string levels;
+      for (uint32_t m = 0; m < t.layout.mips && m < t.layout.subresources.size(); ++m) {
+        const SubresourceLayout& s = t.layout.subresources[m];
+        const uint64_t at = t.address + s.offset, size = s.in_tail ? t.layout.block_bytes : s.size;
+        levels += " " + std::to_string(m) + ":" + (gpu_maps(at, size) ? "m" : "-") + (title_committed(at, size) ? "c" : "-") +
+                  (at + size <= next ? "" : "x") + "@+0x" + hex(s.offset);
+      }
+      c.state = "held now from level " + std::to_string(first_held_level(t.address, t.layout, next)) + " (the next copy " +
+                (next == UINT64_MAX ? std::string("none") : "at +0x" + hex(next - t.address)) + "; levels" + levels + "), named by " +
+                std::to_string(native_view_refs(t.view)) + " slots, " + (t.dirty ? "dirty" : "clean") + (t.uploaded ? ", uploaded" : ", not uploaded") +
+                ", last marked by " + kWhyNames[t.why];
+      copies.push_back(std::move(c));
+    }
+  }
+  if (copies.empty()) return "no copy of a title texture there";
+  present::HostGpu* gpu = present::host_gpu();
+  if (!gpu) return "no GPU";
+  std::string out;
+  for (size_t k = 0; k < copies.size(); ++k) {
+    const Copy& c = copies[k];
+    // (Its footprints without its unordered access, as begin_upload's: with it, a compressed
+    // format's are refused.)
+    D3D12_RESOURCE_DESC d = c.resource->GetDesc();
+    d.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const UINT levels = std::max<UINT>(d.MipLevels, 1);
+    const UINT first = std::min<UINT>(c.first, levels - 1), n = levels - first;  // slice 0, plane 0
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(n);
+    std::vector<UINT> rows(n);
+    std::vector<UINT64> row_bytes(n);
+    UINT64 total = 0;
+    gpu->device->GetCopyableFootprints(&d, first, n, 0, fp.data(), rows.data(), row_bytes.data(), &total);
+    if (!total || total == UINT64_MAX) return out + "copy " + std::to_string(k) + ": no footprints of its levels";
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> back;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&back))) ||
+        FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+      return out + "copy " + std::to_string(k) + ": no readback";
+    }
+    for (UINT m = 0; m < n; ++m) {  // from COMMON (where the uploads leave textures), promoted
+      D3D12_TEXTURE_COPY_LOCATION src{c.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      src.SubresourceIndex = first + m;
+      D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+      dst.PlacedFootprint = fp[m];
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    if (FAILED(list->Close())) return out + "copy " + std::to_string(k) + ": the list did not close";
+    ID3D12CommandList* lists[] = {list.Get()};
+    if (!gpu->wait_for(gpu->submit(1, lists), 5000)) {
+      static std::vector<ComPtr<IUnknown>> kept;  // still the GPU's: kept for good
+      kept.push_back(back);
+      kept.push_back(list);
+      kept.push_back(allocator);
+      return out + "copy " + std::to_string(k) + ": the GPU has not reached the readback in 5 s";
+    }
+    const uint8_t* p = nullptr;
+    if (FAILED(back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p))))) return out + "copy " + std::to_string(k) + ": no map";
+    for (UINT m = 0; m < n; ++m) {
+      std::vector<uint8_t> packed(static_cast<size_t>(row_bytes[m]) * rows[m]);
+      for (UINT y = 0; y < rows[m]; ++y) {
+        std::memcpy(packed.data() + uint64_t{y} * row_bytes[m], p + fp[m].Offset + uint64_t{y} * fp[m].Footprint.RowPitch, static_cast<size_t>(row_bytes[m]));
+      }
+      std::ofstream(dir + "\\texture-" + hex(address) + "-" + std::to_string(k) + "-m" + std::to_string(first + m) + ".bin", std::ios::binary)
+          .write(reinterpret_cast<const char*>(packed.data()), static_cast<std::streamsize>(packed.size()));
+    }
+    back->Unmap(0, nullptr);
+    const TSharpLevels l = tsharp_levels(c.words.data(), levels);
+    char line[320];
+    std::snprintf(line, sizeof line, "%scopy %zu: %llux%u format %d, levels %u-%u made (its T# names %u-%u, clamp %.2f; words %08x %08x %08x %08x); ",
+                  out.empty() ? "" : "; ", k, static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format), first, levels - 1, l.base,
+                  l.base + l.count - 1, l.min_lod, c.words[0], c.words[1], c.words[2], c.words[3]);
+    out += line + c.state;
+  }
+  return out;
 }
 
 void flush_bindings(ID3D12GraphicsCommandList* list) {

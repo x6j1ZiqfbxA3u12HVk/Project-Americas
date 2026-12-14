@@ -45,6 +45,10 @@
 //                      a write of the title's; one that stays has title memory that holds it so
 //   peek <address> <bytes>  title memory's bytes there as the CPU sees them (hex address; zeros
 //                      where nothing is readable) written to logs\lab\peek-<address>.bin
+//   save-texture <address>  our host copies of the title texture there (hex address), each
+//                      level they have read back as the GPU samples it (rows packed) to
+//                      logs\lab\texture-<address>-<copy>-m<level>.bin: beside peek and peek-gpu,
+//                      a copy that differs from the title's bytes
 //   set NAME=VALUE     an environment switch (only those read at each use take it)
 //   profile [n]        n replays (10) with the lab's thread stopped every millisecond and its
 //                      frames unwound whole: the stacks, folded, in logs\lab\profile-<k>.txt
@@ -111,6 +115,7 @@ size_t forget_pipelines_of(const std::string& prefix);     // pipeline.cpp
 size_t set_lab_depth_always(const std::string& text);      // pipeline.cpp
 std::string lab_windows_in_vram(const std::string& which);  // gpu_memory.cpp
 std::string lab_free_textures(uint64_t bytes);                // bindings.cpp
+std::string lab_save_texture(uint64_t address, const std::string& dir);  // bindings.cpp
 void lab_timing_report();                                   // list.cpp
 
 namespace {
@@ -123,6 +128,9 @@ uint64_t g_commands = 0;
 std::atomic<bool> g_ran{false};  // the lab ran (again only after "resume <n>")
 std::atomic<uint64_t> g_again{UINT64_MAX};  // "resume <n>": the frame to capture next
 std::atomic<bool> g_count_live{false};        // "count-live": the armed counts are logged at the capture
+std::atomic<bool> g_in_lab{false};            // the title stands still in the lab now
+std::atomic<bool> g_key_resume{false};        // the freeze key, pressed while the title stood still
+std::atomic<bool> g_by_key{false};            // the frame to capture was asked for with the freeze key
 // Whether the frame being captured drew the world (its tiled lighting: list.cpp notes the light
 // tiles' draws). A frame without it (a menu, a fade, a loading screen) is let go and the next
 // one captured, so the lab never freezes on UI (user, 2026-12-02). AMERICAS_REPLAY_ANY=1 takes
@@ -147,8 +155,10 @@ uint64_t target_frame() {
     logf("lab: the frame lab is on (AMERICAS_REPLAY=%s)", text);
     return true;
   }();
-  if (!asked) return UINT64_MAX;
+  // "resume <n>" and the freeze key (F9) name the frame themselves, with or without
+  // AMERICAS_REPLAY.
   if (const uint64_t again = g_again.load(std::memory_order_relaxed); again != UINT64_MAX) return again;
+  if (!asked) return UINT64_MAX;
   // AMERICAS_REPLAY=storage:<N>: the first world frame once the game has made N storage requests
   // (the user: ~100,000-130,000 is in the world, past the opening credits; world+N frames
   // stopped in the credits, under UI). Or sooner, once the count has not moved for 30 s
@@ -319,6 +329,33 @@ void replay_note_world_draw() {
   if (capturing()) g_world_seen.store(true, std::memory_order_relaxed);
 }
 
+// The freeze key (F9, game_input.cpp): the next world frame is captured and the title stands still
+// in the lab, as AMERICAS_REPLAY does, while the player looks at something odd on screen (the user,
+// 2026-12-14); pressed again in the lab, the title goes on ("resume").
+void replay_freeze_key() {
+  if (g_in_lab.load()) {
+    g_key_resume = true;
+    return;
+  }
+  if (!g_ran.load() && g_again.load() != UINT64_MAX && g_again.load() > frames_presented()) {
+    logf("lab: the freeze key (F9): the lab already waits for frame %llu", static_cast<unsigned long long>(g_again.load()));
+    return;
+  }
+  {
+    std::lock_guard g(g_lock);
+    g_frame.clear();
+    g_steps.clear();
+    g_index.clear();
+    g_commands = 0;
+  }
+  g_world_seen = false;
+  g_by_key = true;
+  g_ran = false;
+  // The next frame, whole (this one may be half recorded already).
+  g_again = frames_presented() + 2;
+  logf("lab: the freeze key (F9): the lab captures the next world frame (from frame %llu)", static_cast<unsigned long long>(g_again.load()));
+}
+
 bool replay_lab_due() {
   if (!capturing()) return false;
   static const bool any = GetEnvironmentVariableA("AMERICAS_REPLAY_ANY", nullptr, 0) != 0;
@@ -358,6 +395,12 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
+  // Frozen by the key: the picture the player saw, as the title's own run of the frame drew it.
+  if (g_by_key.exchange(false)) {
+    const std::string shot = "lab/frozen-" + std::to_string(frames_presented() + 1);
+    show(shot.c_str());
+    logf("lab: the frozen picture saved as logs\\%s.bmp", shot.c_str());
+  }
   if (g_count_live.exchange(false)) {
     logf("lab: count-live: the draws counted in the title's own frames since, the last 400 in the order recorded:");
     report_draw_counts(true);
@@ -402,8 +445,16 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
     if (gpu) gpu->wait_idle();
     *all_ms = ms_since(t0);
   };
+  g_in_lab = true;
+  struct Leave {
+    ~Leave() { g_in_lab = false; }
+  } leave;
   for (;;) {
     Sleep(250);
+    if (g_key_resume.exchange(false)) {
+      logf("lab: the freeze key (F9): the title goes on");
+      return;
+    }
     for (const std::string& line : take_commands(file)) {
       std::istringstream words(line);
       std::string what;
@@ -631,6 +682,13 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
           logf("lab: peek-gpu 0x%llx: %s; in %s, each page's memory in %s", static_cast<unsigned long long>(at),
                peek_gpu(at, bytes, to, owners).c_str(), to.string().c_str(), owners.string().c_str());
         }
+      } else if (what == "save-texture") {
+        std::string at_text;
+        words >> at_text;
+        const uint64_t at = std::strtoull(at_text.c_str(), nullptr, 16);
+        if (gpu) gpu->wait_idle();
+        logf("lab: save-texture 0x%llx (in %s): %s", static_cast<unsigned long long>(at), lab_dir().string().c_str(),
+             at ? lab_save_texture(at, lab_dir().string()).c_str() : "save-texture <hex address>");
       } else if (what == "free") {
         double gib = 0;
         words >> gib;

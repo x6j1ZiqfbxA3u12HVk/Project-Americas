@@ -92,7 +92,8 @@ void native_shadows_stale(const ID3D12GraphicsCommandList* list);
 // something else than it was made from is made again. The title's root signatures index the
 // heaps directly (SM 6.6), and its programs pick slots by indices they read from memory (e7afa6cb:
 // 16 textures), which no table names. The title's memory at submission is what the console's GPU
-// would read.
+// would read. The marked heap's slots are made as the title writes them by the descriptor maker, a
+// thread of ours (a pass every millisecond): the scan finds the last millisecond's.
 void native_make_written();
 
 // The ray-tracing structure the title's descriptor `offset` of the table at `table` (a table's

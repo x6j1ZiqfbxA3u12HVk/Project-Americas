@@ -461,3 +461,126 @@ second with GPU timing on. It ended on the memory limit at frame ~4200 for anoth
 driver's, Windows' and free heap space" grew from 0.7 to 7.1 GiB in steady steps, 3,800-4,900 new
 allocations of about 64 KiB each 10 s (run 291: flat at 1.5 GiB). Its maker is not known yet: the
 next run names it (AMERICAS_REGION_SITES=1).
+
+## The frame waits, it does not compute (2026-12-14 evening, from run 290's samples)
+
+The user: 7 frames a second is far from ref\larp's 20-30 ("the processor is the limit", its
+recommended-settings.md); something costly is missed. This PC's processor is an i7-7700K: 4 cores,
+8 hardware threads (the console gives the title 7 cores, 14 processors).
+
+**What run 290's samples say** (`analyze-run.py --sections threads`, 890 s):
+- all threads together ran on about **2.2 of the 8 processors** on average: the processor is not
+  full. The frame is a chain of waits.
+- the title's five recording threads run 21-23% of the time; 60-63% they wait at game+0x43c421e,
+  which is the title's job workers' idle wait (a semaphore taken before the job queue at
+  0x149c3be58 is read). Thread 5976 (28% running) and fourteen more wait at game+0x221c3c2, the same
+  kind of wait (a job queue popped, then a semaphore). They are workers without work.
+- the per-frame CPU of ours, run 290's last 10 s at 7.2 frames a second, about 3.9 submissions a
+  frame: recording 308 ms of CPU a frame on the five threads (ExecuteIndirect 2,322 calls x 38.6 us,
+  the native tables' bind 4,218 x 17.5 us, Dispatch 1,486 x 27 us), and on one path under the
+  submission order lock the scans (7.5 ms) and the upkeep (1.6 ms) of each submission: ~36 ms a
+  frame in series. The GPU: 60-75 ms of each frame (run 291), idle half the time.
+- the scans' work, from the native census between frames 6600 and 6900: per frame about 30,700
+  buffer SRVs, 8,100 CBVs, 18,500 nulls and 3,000 texture SRVs made, 31,600 slots compared unchanged:
+  the title writes fresh descriptor tables for its draws every frame.
+
+**What was not seen, and why.** The sampler counted a thread in any system module as waiting
+(memcpy in vcruntime, the heap in ntdll, a lock's spin) and logged per thread only places of 2% or
+more: where the running threads spend their time was invisible.
+
+**The batch (one run measures it):**
+1. *Thread placement* (src\runtime\hle\system.cpp). The GDK's "Floating threads" page: a console
+   title pins its threads to its own cores, which nothing else runs on. ref\larp
+   (crates\larp-hle\src\modules\placement.rs): the title places its threads with
+   SetThreadGroupAffinity over the console's 14 processors (the five recording threads on 8-12), the
+   video library with SetThreadAffinityMask on one; on Windows the masks put the recording threads
+   on two and a half cores (a recording thread's twin hardware thread busy 76-84%, its kernel
+   traces), and on a host whose cores are all alike (this one) larp passes no mask on. Ours passed
+   every mask on: title threads pinned to single hardware threads of this 4-core PC, shared with our
+   submission, scan and upload threads; masks of processors 8-13 failed. Now no title mask is passed
+   on (each logged once), as ref\larp.
+2. *The sampler sees the CPU* (src\runtime\process.cpp): a wait is a thread stopped in a system call
+   (its leaf follows `syscall`, 0F 05); the running samples of all threads are counted by function
+   (the leaf's unwind-data start; a system function with its first caller outside the system) and
+   logged every window (`sample-running:`); `analyze-run.py` gives "Where the CPU runs" in cores.
+   analyze-run.py also found no run's own map before (it looked for run-x.map, run-game.ps1 keeps
+   run-x.txt.map): older runs were named through the newest build's map.
+3. *The bind split* (native_views.cpp): the native tables' bind timed as its look at the slots
+   (tables_made) and its shadows' copies (refresh_shadows); the slots the looks read are counted.
+4. *DRED's cost measured*: every run had DRED on (run-game.ps1's default), and with it every draw,
+   dispatch and ExecuteIndirect builds a name (the pipeline's description copied, snprintf, a list
+   lock). The next measuring run runs with `-NoDred` against run 290's numbers.
+
+**Run A** (`placement-sampler`, 17:36-17:48; AMERICAS_SAMPLE=10, AMERICAS_CPU_TIMING=1, DRED on: run
+290's switches). The title's placement calls, now logged: SetThreadGroupAffinity with 0xff,
+0x3fff, 0x1f00 (the recording threads, processors 8-12), 0x2000 and 0x3f00; SetThreadAffinityMask
+with 0x1, 0x3, 0x7 and 0xf. On this 8-processor PC every mask past processor 7 had failed (the
+recording threads were never pinned); what pinned were the SetThreadAffinityMask threads, on the
+first one to four hardware threads. So the placement fix is the GDK's and ref\larp's rule, but
+not the frame rate's lever: the world ran at 6-8.7 frames a second (run 290: 7.0-7.5), then
+15-27 for 25 s in another scene, then ended on the memory limit (23.7 GiB = process commit 18.6
++ the game's pages 4.6, 336,000 storage requests). The world's windows: 2.64 of 8 processors busy;
+the 60 functions logged a window hold 39% of the running samples, of which ours (americas_rt and
+the system code it calls) 0.73 processors, the video library 0.13, the driver 0.06: the rest is a
+long tail, mostly the title's own code over many functions.
+
+## The serial step: descriptor slots made under the submission lock (2026-12-14 night)
+
+**Measured (run A, frames 3000 on, `analyze-run.py --sections threads`).** The processor is not
+full (2.78 of 8 busy) and no function of ours holds more than 1% of it: the frame is a chain.
+The title's submitting thread (1280) waits 15% of its time in `submit_pieces` for the submission
+order lock, held by the other submitter (the held queues' thread, 1768) through its scan and
+upkeep. Per submission under that lock: the scan 10.3 ms (`native_make_written`: compare 0.12 ms,
+texture views ~0.9 ms, the rest making the ~10,000 slots the title wrote since the last one, ~0.8
+us each), the upkeep 3.4 ms; about 3.9 submissions a frame, so ~53 ms of every 140 ms frame in
+one line, while the GPU sits idle half the frame. The recording threads also wait 13-15% for compute
+pipelines still being made (`host_compute_pipeline_waiting`).
+
+**Why the slots wait for the submission.** The title fills each draw's tables with stores we mark
+(descriptor_marks.h); the scan takes the marks at the next submission and makes the slots. A bind
+that comes first makes its own (73% of binds made slots: 6.9 million of 9.4 million in run A). The
+title's semantics need neither moment: on the console a descriptor is memory the GPU reads when
+the work runs, and the title only overwrites one the GPU is done with (its rings are fenced), so a
+slot made any time after the title's write is as right as one made at the submission. ref\larp
+makes a view when the title makes it, on the calling thread (larp-gpu descriptor\stage.rs:
+"made once, when it makes the resource"), never in a serial pass.
+
+**The change: a descriptor maker.** A thread of ours takes the marks every millisecond (a
+high-resolution timer) and makes the marked slots, with the same code as the scan
+(`native_make_written`, its background form: the marked heap's marks only; the compares of
+unmarked and new heaps and the once-a-second check stay with the submissions). The scan at the
+submission then finds what was written in the last millisecond. Its cost moves to an idle
+processor and off the line; binds find more of their slots made (a look, not a make). Measured
+by the native census (background passes, their time and slots) and the cpu timing's
+`(submit: scans)` against run A.
+
+**And one type rule.** A scan made a marked slot as the type the title made its view (a constant
+buffer view) even where a bind had made the same words as another type since (the program reads
+it as a buffer SRV): 104,771 times in run A ("their words the same"), each one a slot of a list
+already recorded made over as a type its range does not read. The scan keeps the type a slot was
+made as when its words have not changed (`scan_type`).
+
+## Uploads no program reads (2026-12-14 night)
+
+**Measured.** Run play-face-hunt-dred (the user playing, DRED on) fell to 0.6-0.8 frames a second
+after ~15 minutes, the GPU idle: stacks showed the upload workers in `fill_uploads`, a thread in
+`end_upkeep` and the submitters waiting for the order lock behind it. The upkeep uploaded 15,000-
+20,000 textures (4-6 GiB) every 5 s, 15,957 of them marked by title copies, loads and CPU writes
+(streaming). The texture census at the same time: 54,481 textures alive, 26,052 of them (2.3 GiB)
+held but named by no slot of any title heap, 27,688 (2.9 GiB) named.
+
+**Why.** Every dirty texture was uploaded within the upkeep's budgets, read by a program or not.
+A copy made for a T# the title has stopped binding lies over memory the streaming threads go on
+writing (the title's pools are reused for other assets), so each write marks it, and the upkeep
+detiles it again for nothing. The console has no such step: a texture is its memory, read when a
+draw reads it. Only a read needs our copy current.
+
+**The rule.** A texture already uploaded once that no slot names (`native_view_refs` of its
+view, the count `set_source` keeps) stays dirty and is not uploaded or grown (levels on demand);
+it is uploaded at the first upkeep after a slot names it again. That slot is made at the title's
+bind or by the submission's scan (or the descriptor maker), and the scan runs before the upkeep
+under the order lock (list.cpp `submit_pieces`), so the upload is recorded ahead of every list
+that reads it: no draw reads a stale copy that would not have read one before. First uploads are
+unchanged (their slot is made with the texture). Title textures have one view index for srv and
+alt (add_texture), so the one count covers cubes too. Counted in the 5 s uploads line ("changed
+but named by no slot, left to wait"); measured against this run's 4-6 GiB per 5 s.

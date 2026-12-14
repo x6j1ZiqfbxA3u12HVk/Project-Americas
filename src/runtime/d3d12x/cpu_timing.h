@@ -38,6 +38,8 @@ enum CpuPart : size_t {
   kCpuLazyWatch,     // the pages' bytes copied (on the upload workers), the GPU's copies recorded
   kCpuLazyBytes,
   kCpuLazyRecord,
+  kCpuTablesLook,     // a bind's native tables: the look at its slots (tables_made), then the
+  kCpuTablesShadows,  // shadows' copies in the list (refresh_shadows)
   kCpuParts
 };
 

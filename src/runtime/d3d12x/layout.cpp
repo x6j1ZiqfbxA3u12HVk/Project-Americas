@@ -174,7 +174,15 @@ static bool texture_layout_one(const D3D12_RESOURCE_DESC& d, TextureLayout& out)
   std::vector<SubresourceLayout> chain(out.mips);
   out.first_tail_mip = out.mips;
   uint64_t at = 0;
+  // Placed by the tail model below, smallest first, also when no mip is small enough for the tail
+  // (addrlib's ComputeSurfaceInfoMacroTiled; ref\larp larp-formats texture.rs `tiled`). The loop
+  // after it is for the other layouts only: run after this one too (a chain whose smallest mip is
+  // wider than the tail: a 2048x128 BC7 of 6 mips), it placed the mips again largest first from
+  // this chain's end, past the texture into the next one's memory (run cloth-metal-lab: the
+  // inmates' cloth read its metalness from another texture's bytes).
+  bool placed = false;
   if (!linear && !is_3d && out.samples == 1 && out.mips > 1 && out.block_bytes >= k4K) {
+    placed = true;
     // With a mip tail (see layout.h).
     const uint32_t block_log2 = std::countr_zero(out.block_bytes);
     const uint32_t max_in_tail = block_log2 - 4;  // 8 for 4 KiB blocks, 12 for 64 KiB
@@ -229,7 +237,7 @@ static bool texture_layout_one(const D3D12_RESOURCE_DESC& d, TextureLayout& out)
       rows = std::max(rows >> 1, micro_h);
     }
   }
-  for (uint32_t m = 0; out.first_tail_mip == out.mips && m < out.mips; ++m) {
+  for (uint32_t m = 0; !placed && m < out.mips; ++m) {
     const uint64_t w = std::max<uint64_t>(d.Width >> m, 1), h = std::max<uint64_t>(d.Height >> m, 1);
     SubresourceLayout& s = chain[m];
     s.width_elements = static_cast<uint32_t>((w + f.block - 1) / f.block);

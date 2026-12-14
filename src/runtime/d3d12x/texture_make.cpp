@@ -31,17 +31,18 @@ bool depth_plane_format(DXGI_FORMAT format) {
   }
 }
 
-// The texture an RDNA 2 image descriptor (T#) describes, from its first mip: 2D of one slice; 3D
+// The texture an RDNA 2 image descriptor (T#) describes, its whole chain (its view's levels:
+// tsharp_levels): 2D of one slice; 3D
 // (depth in dword 4 minus 1; SW_4KB_S is thick, layout.cpp); a cube or 2D array (type 11 or 13) of
 // the slices up to its last (tsharp_slices). The census of textures not made (report_not_made)
 // found the world reading four volumes from title memory as zeros; cubes, arrays and 3D textures
 // in other modes were turned away until 2026-12-09, read as zeros and asked for again every scan.
 bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uint64_t& address) {
-  const uint32_t type = w[3] >> 28, base_level = (w[3] >> 12) & 15, last_level = (w[3] >> 16) & 15;
+  const uint32_t type = w[3] >> 28, last_level = (w[3] >> 16) & 15;
   const uint32_t image = (w[1] >> 20) & 0x1FF, mode = (w[3] >> 20) & 31, depth = w[4] & 0x1FFF;
   const bool volume = type == 10;
   const bool layered = type == 11 || type == 13;
-  if ((type != 9 && !volume && !layered) || base_level || (type == 9 && depth)) return false;
+  if ((type != 9 && !volume && !layered) || (type == 9 && depth)) return false;
   // Image format 0 is GFX10's IMG_FORMAT_INVALID: the console's fetch reads nothing, and so does a
   // T# we make no texture of. The search below took it for the first DXGI format without a console
   // code (R32G32B32A32_UINT) and made textures of whatever memory such words named (run 96's
@@ -95,11 +96,32 @@ bool texture_from_descriptor(const uint32_t w[8], D3D12_RESOURCE_DESC& desc, uin
   desc.Width = width;
   desc.Height = height;
   desc.DepthOrArraySize = static_cast<UINT16>(volume ? depth + 1 : layers);
-  desc.MipLevels = static_cast<UINT16>(last_level + 1);
+  // The texture's whole chain: MAX_MIP (dword 5, bits 4-7), of which the view names BASE_LEVEL to
+  // LAST_LEVEL (tsharp_levels), within the chain its size has. A view of the held levels of a
+  // streamed texture names a later base level than the chain's first, or clamps its reads
+  // (MIN_LOD); the texture is the same whatever the view names.
+  const uint32_t largest = std::max({width, height, volume ? depth + 1 : 1u});
+  uint32_t chain = 1;
+  while (chain < 16 && (largest >> chain)) ++chain;
+  desc.MipLevels = static_cast<UINT16>(std::min(std::max(last_level, (w[5] >> 4) & 15) + 1, chain));
   desc.Format = format;
   desc.SampleDesc.Count = 1;
   desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(kLayoutSwizzleFlag | mode);
   return true;
+}
+
+TSharpLevels tsharp_levels(const uint32_t w[8], uint32_t mips) {
+  const uint32_t top = std::max<uint32_t>(mips, 1) - 1;
+  TSharpLevels l;
+  l.base = std::min<uint32_t>((w[3] >> 12) & 15, top);
+  l.count = std::min<uint32_t>(std::max<uint32_t>((w[3] >> 16) & 15, l.base), top) - l.base + 1;
+  l.min_lod = static_cast<float>((w[1] >> 8) & 0xFFF) / 256.0f;
+  return l;
+}
+
+uint32_t tsharp_first_level(const uint32_t w[8], uint32_t mips) {
+  const TSharpLevels l = tsharp_levels(w, mips);
+  return std::min<uint32_t>(std::max<uint32_t>(l.base, static_cast<uint32_t>(l.min_lod)), std::max<uint32_t>(mips, 1) - 1);
 }
 
 namespace {
@@ -138,6 +160,34 @@ void layered_view(const uint32_t words[8], uint32_t slices, UINT mips, D3D12_SHA
   v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
   v.Texture2DArray = {first_mip, mips, s.first, s.count, plane, 0.0f};
   image_flags |= shader::kImageArray;
+}
+
+// A view's ResourceMinLODClamp: each levelled dimension of the GDK's D3D12_SHADER_RESOURCE_VIEW_DESC
+// has its own, at its own place in the union; others none (0).
+float view_min_lod_clamp(const D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+  switch (v.ViewDimension) {
+    case D3D12_SRV_DIMENSION_TEXTURE1D: return v.Texture1D.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: return v.Texture1DArray.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURE2D: return v.Texture2D.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: return v.Texture2DArray.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURE3D: return v.Texture3D.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE: return v.TextureCube.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: return v.TextureCubeArray.ResourceMinLODClamp;
+    default: return 0.0f;
+  }
+}
+
+void set_view_min_lod_clamp(D3D12_SHADER_RESOURCE_VIEW_DESC& v, float clamp) {
+  switch (v.ViewDimension) {
+    case D3D12_SRV_DIMENSION_TEXTURE1D: v.Texture1D.ResourceMinLODClamp = clamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: v.Texture1DArray.ResourceMinLODClamp = clamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURE2D: v.Texture2D.ResourceMinLODClamp = clamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: v.Texture2DArray.ResourceMinLODClamp = clamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURE3D: v.Texture3D.ResourceMinLODClamp = clamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE: v.TextureCube.ResourceMinLODClamp = clamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: v.TextureCubeArray.ResourceMinLODClamp = clamp; break;
+    default: break;
+  }
 }
 
 }  // namespace
@@ -583,12 +633,15 @@ bool copy_held(const Texture& t) {
 }
 
 // The video memory a texture's copy takes as add_texture makes it: from its first held level on
-// with levels on demand (a 2D texture of several levels), else all of it.
-uint64_t copy_bytes(const Bindings* b, const D3D12_RESOURCE_DESC& resource, uint64_t address, const TextureLayout& layout, uint32_t mips) {
+// with levels on demand (a 2D texture of several levels; none before the first its T#'s view
+// reads), else all of it.
+uint64_t copy_bytes(const Bindings* b, const D3D12_RESOURCE_DESC& resource, uint64_t address, const TextureLayout& layout, uint32_t mips,
+                    const uint32_t words[8]) {
   if (!levels_on_demand() || resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || mips <= 1 || layout.subresources.size() < mips) {
     return layout.size;
   }
-  const uint32_t first = std::min(first_held_level(address, layout, b->next_texture_after(address)), mips - 1);
+  const uint32_t first =
+      std::min(std::max(first_held_level(address, layout, b->next_texture_after(address)), tsharp_first_level(words, mips)), mips - 1);
   if (!first) return layout.size;
   uint64_t bytes = 0;
   bool tail = false;
@@ -1035,9 +1088,11 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
   hd.SampleDesc.Count = 1;
   if (const uint64_t all = texture_allocation(device, hd).SizeInBytes; all != UINT64_MAX) m.full_bytes = all;
   // Levels on demand: memory only from the first level the title holds (the smallest level when
-  // it holds none yet: made again when it does, end_upkeep).
+  // it holds none yet: made again when it does, end_upkeep), and none before the first its T#'s
+  // view reads (the held levels of a streamed texture: the larger ones' memory is the next
+  // texture's).
   if (levels_on_demand() && !volume && !layered && mips > 1) {  // (held levels are one slice's)
-    const uint32_t first = std::min(first_held_level(address, layout, next), mips - 1);
+    const uint32_t first = std::min(std::max(first_held_level(address, layout, next), tsharp_first_level(words, mips)), mips - 1);
     uint64_t bytes = 0;
     if (first && (m.resource = make_from_level(device, hd, first, urgent, bytes, &m.heaps))) {
       m.first_level = first;
@@ -1082,14 +1137,17 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
   if (!index) return {};
   D3D12_SHADER_RESOURCE_VIEW_DESC v = view;
   if (v.Format) v.Format = static_cast<DXGI_FORMAT>(title_texture_format(v.Format));  // as the texture's (title_texture_format)
-  if (!host_view_desc(device, hd.Format, words, v, mips, m.image_flags)) {
+  // The levels the T# names and the clamp of its reads (the title's view: tsharp_levels).
+  const TSharpLevels levels = tsharp_levels(words, mips);
+  if (!host_view_desc(device, hd.Format, words, v, levels.count, m.image_flags)) {
     release_unused_view_slot(index);
     return {};
   }
+  v.Texture2D.MostDetailedMip = levels.base;
   if (volume) {
     // The shaders read a 3D T# through a 3D view (translate.cpp's image helpers).
     v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-    v.Texture3D = {0, mips, 0.0f};
+    v.Texture3D = {levels.base, levels.count, 0.0f};
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
       logf("gpu: a 3D texture from title memory: %ux%ux%u, %u mips, format %u, mode %u, at 0x%s (%s, %ux%ux%u blocks)", width, height,
@@ -1097,7 +1155,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
            layout.block_height, layout.block_depth);
     }
   } else if (layered) {
-    layered_view(words, slices, mips, v, m.image_flags);
+    layered_view(words, slices, levels.count, v, m.image_flags, levels.base);
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
       const TSlices sl = tsharp_slices(words, slices);
@@ -1105,6 +1163,7 @@ MadeTexture make_title_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
            width, height, slices, sl.count, sl.first, mips, format, layout.swizzle_mode, hex(address).c_str());
     }
   }
+  set_view_min_lod_clamp(v, levels.min_lod);
   write_title_view(device, m.resource.Get(), v, m.first_level, index, slot);
   m.view = index;
   m.view_desc = v;
@@ -1266,6 +1325,8 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       v.TextureCubeArray = {base, view_mips, 0, slices / 6, 0.0f};
       image_flags |= shader::kImageArray;
     }
+    const float clamp = tsharp_levels(words, host_mips).min_lod;  // the view's ResourceMinLODClamp (bind_texture_view)
+    set_view_min_lod_clamp(v, clamp);
     b->device->CreateShaderResourceView(host, &v, slot);
     present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(host, &v); });
     twin_srv(index, host, &v);
@@ -1281,7 +1342,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       }
       D3D12_SHADER_RESOURCE_VIEW_DESC a = v;
       a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-      a.Texture2DArray = {base, view_mips, 0, slices, 0, 0.0f};
+      a.Texture2DArray = {base, view_mips, 0, slices, 0, clamp};
       b->device->CreateShaderResourceView(host, &a, alt_slot);
       present::check_removed(b->device, "CreateShaderResourceView", [&] { return present::describe_srv(host, &a); });
       twin_srv(alt, host, &a);
@@ -1510,7 +1571,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
     const bool over_budget = budget && used + layout.size > budget;
     // What its copy takes: from its first held level on with levels on demand (what is made
     // below), not the whole texture.
-    const uint64_t need = over_budget ? copy_bytes(b, resource, address, layout, mips) : layout.size;
+    const uint64_t need = over_budget ? copy_bytes(b, resource, address, layout, mips, words) : layout.size;
     if (over_budget && used + need > budget) {
       uint64_t leaving = 0;
       // What is on its way out, by why (1-2: reached only through the table; else named by lists)
@@ -1627,6 +1688,29 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       }
     }
     b->dropped_at.erase(d);
+  }
+  // (census) Another copy of a texture already made at its address: another T# of it (a view of
+  // other levels, the title's streamed textures; or of another format of the same texel size) made
+  // its own. How many, their video memory: the first 8, then every 1,000th.
+  for (auto [it, end] = b->by_address.equal_range(address); it != end; ++it) {
+    const Texture& o = b->textures[it->second];
+    const FormatSize a = format_size(o.desc.Format), c = format_size(resource.Format);
+    if (!o.resource || o.desc.Width != resource.Width || o.desc.Height != resource.Height || o.desc.DepthOrArraySize != resource.DepthOrArraySize ||
+        o.desc.MipLevels != resource.MipLevels || o.desc.Dimension != resource.Dimension || a.bytes != c.bytes || a.block != c.block) {
+      continue;
+    }
+    static std::atomic<uint64_t> copies{0}, bytes{0};
+    const uint64_t n = copies.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t all = bytes.fetch_add(t.host_bytes, std::memory_order_relaxed) + t.host_bytes;
+    if (n <= 8 || n % 1000 == 0) {
+      const TSharpLevels mine = tsharp_levels(words, mips), its = tsharp_levels(o.words, std::max<uint32_t>(o.desc.MipLevels, 1));
+      logf("bindings: a second copy of a texture made at its address (%llu so far, %s): %ux%u format %u (the other %u) at 0x%llx, levels %u-%u "
+           "(the other's T#: %u-%u), %s",
+           static_cast<unsigned long long>(n), format_bytes(all).c_str(), width, height, static_cast<uint32_t>(resource.Format),
+           static_cast<uint32_t>(o.desc.Format), static_cast<unsigned long long>(address), mine.base, mine.base + mine.count - 1, its.base,
+           its.base + its.count - 1, format_bytes(t.host_bytes).c_str());
+    }
+    break;
   }
   b->push_texture(std::move(t));
   b->table_dirty = true;
@@ -1778,6 +1862,26 @@ void note_title_mapping(const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint32_t fo
        static_cast<unsigned long long>(n));
 }
 
+// (census) The title's views of textures in its memory that name fewer levels than the chain or
+// clamp their reads: the first 24, then every 20,000th, with the count of each kind so far.
+void note_title_levels(uint32_t width, uint32_t height, uint32_t mips, uint32_t format, uint64_t address, uint32_t base, uint32_t last,
+                       float clamp) {
+  static std::atomic<uint64_t> views{0}, later{0}, fewer{0}, clamped{0};
+  const uint64_t n = views.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool is_later = base > 0, is_fewer = last + 1 < mips, is_clamped = clamp > 0.0f;
+  if (!is_later && !is_fewer && !is_clamped) return;
+  const uint64_t a = later.fetch_add(is_later, std::memory_order_relaxed) + is_later;
+  const uint64_t f = fewer.fetch_add(is_fewer, std::memory_order_relaxed) + is_fewer;
+  const uint64_t c = clamped.fetch_add(is_clamped, std::memory_order_relaxed) + is_clamped;
+  static std::atomic<uint64_t> told{0};
+  const uint64_t k = told.fetch_add(1, std::memory_order_relaxed);
+  if (k >= 24 && k % 20000) return;
+  logf("d3d12x: a view of levels %u-%u of %u, clamped to %.2f: %ux%u format %u at 0x%llx (title texture views so far %llu: from a later level %llu, "
+       "fewer levels %llu, clamped %llu)",
+       base, last, mips, clamp, width, height, format, static_cast<unsigned long long>(address), static_cast<unsigned long long>(n),
+       static_cast<unsigned long long>(a), static_cast<unsigned long long>(f), static_cast<unsigned long long>(c));
+}
+
 }  // namespace
 
 void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t address,
@@ -1814,21 +1918,31 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   // every view's mapping was dropped (XYZW, or ZYXW for B8G8R8A8).
   const uint32_t sel = tsharp_selects(format, view.Shader4ComponentMapping);
   note_title_mapping(view, format);
-  // The levels the view names, as the console's T# has them (BASE_LEVEL, LAST_LEVEL), for a
-  // texture the GPU writes: a view of one level (the bloom's chain: a UAV of each level, then an
-  // SRV of it) is a T# of its own, so views of its own (add_texture). Every texture kind's SRV
-  // starts with its first mip and count. Textures from title memory keep the whole chain here
-  // (a T# of theirs from a later level makes none: texture_from_descriptor).
+  // The levels the view names and the clamp of its reads, as the console's T# has them:
+  // MostDetailedMip and MipLevels as BASE_LEVEL and LAST_LEVEL, ResourceMinLODClamp as MIN_LOD
+  // (dword 1, bits 8-19, unsigned 4.8); MAX_MIP the texture's whole chain. Every texture kind's
+  // SRV starts with its first mip and count. A view of one level of a texture the GPU writes (the
+  // bloom's chain: a UAV of each level, then an SRV of it) is a T# of its own, so views of its
+  // own (add_texture). A streamed texture in title memory holds only its smaller levels (the
+  // larger levels' memory is the next texture's: 16 KiB apart in run 1746's frame 2459), and the
+  // title's view names those. Until 2026-12-14 its T# named the whole chain and the host view
+  // read the larger levels from the next textures' bytes: coloured blocks and stripes on faces
+  // and arms (picture-audit.md section 20).
   uint32_t base = 0, last = mips - 1;
   const bool levelled = view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1DARRAY ||
                         view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY ||
                         view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
                         view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-  if (host && levelled) {
+  float clamp = 0.0f;
+  if (levelled) {
     base = std::min<uint32_t>(view.Texture2D.MostDetailedMip, std::min<uint32_t>(mips - 1, 15));
     const uint32_t count = view.Texture2D.MipLevels;  // 0 or UINT(-1): the rest
     last = std::min<uint32_t>(count == 0 || count == UINT_MAX ? mips - 1 : base + count - 1, std::min<uint32_t>(mips - 1, 15));
+    clamp = view_min_lod_clamp(view);
+    if (!(clamp > 0.0f)) clamp = 0.0f;  // (and NaN)
+    words[1] |= (static_cast<uint32_t>(std::min(clamp, 15.99609375f) * 256.0f) & 0xFFF) << 8;
   }
+  if (!host) note_title_levels(width, height, mips, format, address, base, last, clamp);
   words[3] = sel | (base << 12) | ((last & 15) << 16) | ((layout.swizzle_mode & 31) << 20) | (type << 28);
   words[5] = ((mips - 1) & 15) << 4;
   const uint32_t slices = std::max<uint32_t>(resource.DepthOrArraySize, 1);
