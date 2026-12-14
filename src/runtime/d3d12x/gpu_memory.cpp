@@ -45,7 +45,8 @@ constexpr const char* kFoundNames[kFoundKinds] = {"none", "a title window open",
                                                   "the mirror", "the page table"};
 thread_local FoundBy t_found_by = kFoundNone;
 std::atomic<uint64_t> g_lookup_wait{0}, g_lookup_ticks[kFoundKinds] = {}, g_lookup_count[kFoundKinds] = {};
-std::atomic<uint64_t> g_lookup_exclusive{0};  // lookups the shared path could not answer (buffer_at_shared's kAsk)
+std::atomic<uint64_t> g_lookup_exclusive{0};
+std::atomic<uint64_t> g_lazy_copied_pages{0};  // lazy-pool pages copied to their tiles from the CPU's side (record_lazy_copies)  // lookups the shared path could not answer (buffer_at_shared's kAsk)
 uint64_t lookup_ticks() {
   LARGE_INTEGER t;
   QueryPerformanceCounter(&t);
@@ -425,9 +426,13 @@ struct GpuMemory {
     uint8_t kind = 0;
     ComPtr<ID3D12Resource> cpu_buffer;
     uint8_t* cpu = nullptr;
+    bool given_back = false;  // its place is free (update_tiles gave the heap back; grow_tiles takes it again)
   };
-  std::vector<TileHeap> tile_heaps;
+  std::vector<TileHeap> tile_heaps;  // a heap given back leaves its place null (grow_tiles takes it again)
   std::vector<int32_t> free_tiles;
+  std::vector<ComPtr<ID3D12Heap>> tiles_given_back_now;  // at this flush: kept until the queue passes it (tiles_retiring)
+  std::vector<std::pair<uint64_t, ComPtr<ID3D12Heap>>> tiles_retiring;  // (fence value, heap)
+  uint64_t tile_heaps_given_back = 0, tile_heaps_pinned = 0, tile_pages_moved = 0;
   uint64_t tiles_used[3] = {};  // by heap kind: video, system, card pages
   std::vector<uint32_t> unmap_next;  // pages no entry named at the last flush: unmapped at this one
   // Windows that are lazy-pool copies (by window number; read without the lock by gpu_sees): a
@@ -712,8 +717,17 @@ struct GpuMemory {
     h.heap->SetName(in_system ? L"lazy pool tiles (system memory)" : L"lazy pool tiles");
     ledger_track(MemoryKind::LazyTiles, h.heap.Get(), 0, 0, "tiles under the lazy pool");
     (in_system ? lazy_system_bytes : lazy_bytes) += bytes;
-    const int32_t base = static_cast<int32_t>(tile_heaps.size() * kTilesPerHeap);
-    tile_heaps.push_back(std::move(h));
+    // A place given back is taken again (its tiles' numbers name no page now).
+    size_t place = tile_heaps.size();
+    for (size_t k = 0; k < tile_heaps.size(); ++k) {
+      if (tile_heaps[k].given_back) {
+        place = k;
+        break;
+      }
+    }
+    const int32_t base = static_cast<int32_t>(place * kTilesPerHeap);
+    if (place == tile_heaps.size()) tile_heaps.push_back(std::move(h));
+    else tile_heaps[place] = std::move(h);
     for (int32_t k = kTilesPerHeap - 1; k >= 0; --k) free_tiles.push_back(base + k);
     return true;
   }
@@ -809,6 +823,62 @@ struct GpuMemory {
       g.at.push_back({page, 0, 0, 0});
       g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
       retiled.push_back(e);
+    }
+    // A heap of tiles given back once the free tiles hold a heap's worth besides its tiles in use
+    // (the heaps' own size: the step they grow by), the one with the fewest in use first, one a
+    // flush. Tiles were taken as views asked and freed as the title unmapped pages, never given
+    // back: run 288 held 2.0 GiB of tile heaps with 1.1-1.5 GiB of tiles in use. A page moves to a
+    // free tile of another heap and is copied there again from the CPU's side in this flush
+    // (take_lazy, after this); a page the GPU wrote since its upload has its only current bytes in
+    // its tile, so its heap stays. The heap goes once the host queue has passed this flush.
+    if (!full && free_tiles.size() >= 2 * size_t{kTilesPerHeap}) {
+      std::vector<uint32_t> free_in(tile_heaps.size(), 0);
+      for (const int32_t t : free_tiles) ++free_in[t / kTilesPerHeap];
+      std::vector<size_t> order;
+      for (size_t h = 0; h < tile_heaps.size(); ++h) {
+        if (tile_heaps[h].heap && tile_heaps[h].kind != 2) order.push_back(h);
+      }
+      std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return free_in[x] > free_in[y]; });
+      for (const size_t h : order) {
+        const uint32_t used = kTilesPerHeap - free_in[h];
+        if (free_tiles.size() - free_in[h] < size_t{used} + kTilesPerHeap) break;  // (the emptiest first: none later fits better)
+        // Its pages in use, and whether any holds bytes only its tile has.
+        std::vector<std::pair<uint64_t, uint32_t>> pages;  // (chunk, page)
+        bool pinned = false;
+        for (auto& [chunk, c] : lazy_chunks) {
+          for (uint32_t k = 0; k < c.pages && !pinned; ++k) {
+            if (c.tile[k] < 0 || static_cast<size_t>(c.tile[k] / kTilesPerHeap) != h) continue;
+            pinned = c.gpu_wrote[k] || c.home[k] || !c.vram || c.window == UINT32_MAX;
+            pages.emplace_back(chunk, k);
+          }
+          if (pinned) break;
+        }
+        if (pinned) {
+          ++tile_heaps_pinned;
+          continue;
+        }
+        std::erase_if(free_tiles, [&](int32_t t) { return static_cast<size_t>(t / kTilesPerHeap) == h; });
+        for (const auto& [chunk, k] : pages) {
+          LazyChunk& c = lazy_chunks[chunk];
+          const int32_t t = free_tiles.back();
+          free_tiles.pop_back();
+          --tiles_used[tile_heaps[h].kind];
+          ++tiles_used[tile_heaps[t / kTilesPerHeap].kind];
+          c.tile[k] = t;
+          Group& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+          g.at.push_back({k, 0, 0, 0});
+          g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
+          mark_lazy(c, chunk, k, true);
+          retiled.push_back((c.window << 16) | k);
+        }
+        (tile_heaps[h].kind == 1 ? lazy_system_bytes : lazy_bytes) -= uint64_t{kTilesPerHeap} * kPage;
+        tiles_given_back_now.push_back(std::move(tile_heaps[h].heap));
+        tile_heaps[h].heap.Reset();
+        tile_heaps[h].given_back = true;
+        ++tile_heaps_given_back;
+        tile_pages_moved += pages.size();
+        break;  // one a flush
+      }
     }
     std::vector<uint64_t> va_now;
     {
@@ -1139,6 +1209,8 @@ struct GpuMemory {
       t.cpu_buffer.Reset();
       t.cpu = nullptr;
     }
+    tiles_given_back_now.clear();  // the lost device's heaps
+    tiles_retiring.clear();
     // Card pages are lost with the device: the title's pages they held read zeros on the new one.
     // (Completing the reattach means replaying their storage requests: memory-plan 2a.)
     if (homes_now) {
@@ -1186,6 +1258,7 @@ struct GpuMemory {
     free_lifted.clear();
     if (!make_device_objects()) return false;
     for (TileHeap& t : tile_heaps) {
+      if (t.given_back) continue;
       D3D12_HEAP_DESC hd{};
       hd.SizeInBytes = uint64_t{kTilesPerHeap} * kPage;
       hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -1747,7 +1820,19 @@ struct GpuMemory {
     const uint64_t seg = va_segment_of(page);
     const uint32_t e = known_entry(page);
     if (e && (e >> 16) == pool_window) return kNotShown;
-    if (!e || !lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) || last >= va_segment_end(seg)) return kAsk;
+    if (!e) {
+      // No page-table entry for its first page: buffer_at's last two places are open (a title
+      // allocation not opened yet: committed private memory, VirtualQuery) and the table (which
+      // answers nothing without that entry). Memory that is not committed private is in neither:
+      // answered here, without the exclusive hold. Run 289: 237,301 such lookups (V#s over pages
+      // nothing maps) held the lock exclusively 16 us each, 3.9 s in which every other lookup waited.
+      MEMORY_BASIC_INFORMATION mb;
+      if (VirtualQuery(reinterpret_cast<void*>(address), &mb, sizeof mb) == sizeof mb && (mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE)) {
+        return kNotShown;
+      }
+      return kAsk;
+    }
+    if (!lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) || last >= va_segment_end(seg)) return kAsk;
     const auto s = va_segments.find(seg);
     if (s == va_segments.end() || !s->second || !va_used.count(seg)) return kAsk;
     if (reach) {
@@ -3041,6 +3126,8 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
     return;
   }
   const uint64_t bytes = plan.size() * kPage;
+  g_lazy_copied_pages.fetch_add(plan.size(), std::memory_order_relaxed);
+  uint64_t c0 = cpu_timing_start();
   D3D12_HEAP_PROPERTIES hp{};
   hp.Type = D3D12_HEAP_TYPE_UPLOAD;
   D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
@@ -3068,13 +3155,19 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   // hair and clothes, rewritten each frame) stayed as first copied, and those meshes stretched
   // into spikes (the reference's lesson: VIctory-Belobug-AMD watch.rs, "parts of moving vehicles
   // left behind and stretched": guard every view of a page). AMERICAS_LAZY_WATCH=0 turns it off.
+  cpu_timing_stop(kCpuLazyBuffer, c0);
+  c0 = cpu_timing_start();
   watch_lazy_views(plan);
+  cpu_timing_stop(kCpuLazyWatch, c0);
+  c0 = cpu_timing_start();
   constexpr size_t kBatch = 16;
   run_on_upload_workers((plan.size() + kBatch - 1) / kBatch, [&](size_t b) {
     for (size_t k = b * kBatch; k < std::min(plan.size(), (b + 1) * kBatch); ++k) {
       if (!GpuMemory::copy_guarded(p + k * kPage, plan[k].from, kPage)) std::memset(p + k * kPage, 0, kPage);
     }
   });
+  cpu_timing_stop(kCpuLazyBytes, c0);
+  c0 = cpu_timing_start();
   for (size_t k = 0; k < plan.size(); ++k) {
     const GpuMemory::LazyCopy& c = plan[k];
     if (c.vram.Get() != open) {
@@ -3104,6 +3197,7 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
     std::lock_guard p2(m->pending_lock);
     m->uploads.push_back({GpuMemory::kPending, list, std::move(upload)});
   }
+  cpu_timing_stop(kCpuLazyRecord, c0);
 }
 
 }  // namespace
@@ -3113,6 +3207,7 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   std::vector<GpuMemory::LazyCopy> plan, again;
   std::vector<int32_t> unmapped;
   std::vector<uint64_t> live;
+  std::vector<ComPtr<ID3D12Heap>> given_back;
   {
     uint64_t c0 = cpu_timing_start();
     std::lock_guard g(memory().lock);
@@ -3130,6 +3225,20 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
       cpu_timing_stop(kCpuTableUpload, c0);
       unmapped.swap(m->home_unmapped);
       live.swap(m->home_live_pages);
+      given_back.swap(m->tiles_given_back_now);
+      if (present::HostGpu* gpu = present::host_gpu()) {
+        std::erase_if(m->tiles_retiring, [gpu](const auto& r) { return gpu->done(r.first); });
+      }
+    }
+  }
+  // Tile heaps given back at this flush: released once the queue has passed it (the work before
+  // it read through their tiles).
+  if (!given_back.empty()) {
+    if (present::HostGpu* gpu = present::host_gpu()) {
+      const uint64_t after = gpu->signal();
+      GpuMemory& m = memory();
+      std::lock_guard g(m.lock);
+      for (auto& h : given_back) m.tiles_retiring.emplace_back(after, std::move(h));
     }
   }
   // Card pages unmapped just now: free once the queue has passed this point (the fence is signalled
@@ -3282,9 +3391,12 @@ std::string gpu_memory_counts() {
                                                  std::to_string(m.home_retiring.size()) + " waiting for the GPU, " + std::to_string(m.home_writes) +
                                                  " writes" + (m.homes_lost ? ", " + std::to_string(m.homes_lost) + " lost with a device" : "")
                                            : std::string("off")) +
-         "; lazy-pool copies: " + std::to_string(m.lazy_chunks.size()) + " chunks, tiles in use " + format_bytes(m.tiles_used[0] * kPage) +
+         "; lazy-pool copies: " + std::to_string(m.lazy_chunks.size()) + " chunks, pages copied from the CPU's side " +
+         std::to_string(g_lazy_copied_pages.load(std::memory_order_relaxed)) + ", tiles in use " + format_bytes(m.tiles_used[0] * kPage) +
          " in video memory (of " + format_bytes(m.lazy_bytes) + "), " + format_bytes(m.tiles_used[1] * kPage) + " in system memory (of " +
-         format_bytes(m.lazy_system_bytes) + "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
+         format_bytes(m.lazy_system_bytes) + "; heaps given back " + std::to_string(m.tile_heaps_given_back) + " (" +
+         std::to_string(m.tile_pages_moved) + " pages moved), passed over for a page the GPU wrote " + std::to_string(m.tile_heaps_pinned) +
+         "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
          "; title memory they open " + format_bytes(opened_bytes) + ", in RAM about " + format_bytes(opened_resident) + "; the pool's " +
          format_bytes(pool_size) + ", in RAM about " + format_bytes(pool_resident) + "); page table " + format_bytes(kTableEntries * 4) + "; lazy pages copied for GPU-path uploads " +
          format_bytes(m.upload_plan_pages * kPage) + " (uploads that waited for tiles over pages our GPU copies wrote, no card page among them, " +

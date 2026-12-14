@@ -413,3 +413,51 @@ exclusive holder (the flush, the "none" lookups' opens) is queued, and the binds
 lock. The page table's cost is the lazy pool's copies (record_lazy_copies: the views' write watch,
 the pages' copies, a new upload buffer each time). Next: those copies, and the bind's own time
 sampled in the world (the run must first reach it under the memory limit).
+
+**Unmapped addresses answered shared (after run 289).** Lookups whose first page has no
+page-table entry ask VirtualQuery in the shared path: memory that is not committed private is
+neither in a title allocation `open` could open nor in the table, so the answer is none without
+the exclusive hold (run 289: 237,301 such lookups held it 16 us each).
+
+**Run 290** (`lazy-copies-none-shared`, 15:55-16:10, the limit 25.8 GiB: the PC had room again;
+not reached in 15 minutes, frame ~6,900). The world at a steady **7.0-7.5 frames a second** (run
+288: 4-9, mostly 5-7). Its last 10 s against run 288's:
+
+| per call or submission | run 288 | run 290 |
+|---|---|---|
+| ExecuteIndirect | 91.6 us | 38.6 us |
+| the native tables' bind | 48.8 us | 17.5 us |
+| the argument copy | 17.5 us | 7.1 us |
+| the scans | 19.2 ms | 7.5 ms |
+| the upkeep | 24.2 ms | 1.6 ms |
+| of it the page table | 13.7 ms | 0.54 ms |
+| the lookups' lock wait | 2.42 us | 0.38 us |
+
+The lazy-pool copies cost 0.38 ms a submission in the world (34 of 280 upkeeps copied pages; the
+views' watch 2.8 ms each time it ran): run 288's 13.7 ms and run 289's 7-9 ms were the world's
+load. Over the run 449,714 pages were copied from the CPU's side.
+
+Now the samples: the title's five recording threads run 21-23% of the time and wait in the title's
+own job waits 60-63%; the submitting thread (submit_pieces) waits 14.6% on the submission order
+lock, held through each submission's scans and upkeep (~9 ms). Held console queue parts already
+go at once when a write of submitted work meets their wait (`pending_meets`, as ref\larp meets a
+title wait with a flight's bottom-of-pipe write): what stays held waits for work not yet
+submitted. Next measured: the GPU's time per frame (AMERICAS_GPU_TIMING) and a steady world
+frame's timeline.
+
+**Run 291** (`tile-giveback-gpu-timing`, 16:14-16:29; with AMERICAS_GPU_TIMING=1, which slows the
+world to 6.0-6.3 a second). The GPU's time: **1.76-2.39 s in each 5.2 s** (34-46%), 186,000-249,000
+calls; at 6 frames a second 60-75 ms of each 166 ms frame. The defrag program (42be80d5) is no
+longer among the longest; the longest is ca8f80d5 (112 ms in 5.2 s). So the GPU is still not the
+bound and a host compute queue still has nothing to win: the frame waits on the CPU's side (the
+title's job waits on its recording threads, the submission order lock, the console queues' order).
+It ended on the memory limit (25.0 GiB) at frame ~6000: ray-tracing slabs grew to 4.4 GiB used with
+490 MiB of structures alive (ray-tracing.md, "Places left by a top level a build behind").
+
+**Run 292** (`rt-retire-fix-gpu-timing`, 16:34-16:49, the same switches as run 291). The places
+left by top levels: none waiting (ray-tracing.md), slabs 12, 251 MiB. The game took another path
+(199,000 storage requests at the end against 364,000; half the bottom levels) and ran at 8-10 a
+second with GPU timing on. It ended on the memory limit at frame ~4200 for another reason: "the
+driver's, Windows' and free heap space" grew from 0.7 to 7.1 GiB in steady steps, 3,800-4,900 new
+allocations of about 64 KiB each 10 s (run 291: flat at 1.5 GiB). Its maker is not known yet: the
+next run names it (AMERICAS_REGION_SITES=1).

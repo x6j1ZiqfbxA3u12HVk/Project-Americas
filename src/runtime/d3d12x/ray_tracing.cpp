@@ -1171,8 +1171,17 @@ void take_queues(State& s) {
   for (auto& [at, weak] : built) {
     const auto it = s.structures.find(at);
     const std::shared_ptr<Lease> lease = weak.lock();
-    if (it == s.structures.end() || !lease || it->second.lease != lease || it->second.ready) continue;
-    it->second.ready = true;
+    if (it == s.structures.end() || !lease || it->second.ready) continue;
+    if (it->second.lease == lease) {
+      it->second.ready = true;
+    } else if (!it->second.top || it->second.ready_lease == lease) {
+      continue;
+    }
+    // (Else an earlier build of a top level that has moved on since, seen run: the nearest place
+    // built, shown until the latest's build is seen run. Skipped, a top level the title builds at
+    // a new place every frame while the GPU is a build behind never had its views made again, and
+    // the places it left waited for them for good: run 291, AMERICAS_GPU_TIMING slowing the GPU,
+    // 10,937 places and the bottom levels their pins held, 4.0 GiB at frame 6000.)
     if (it->second.ready_lease != lease) {
       retire(std::move(it->second.ready_lease));
       it->second.ready_lease = lease;

@@ -417,3 +417,19 @@ A lab run in the prison (four captures from storage 165,000), then free running.
 So the gap did not occur in this run: the fix was never needed, and the run says nothing yet about
 whether it was run 285's cause. If a ray-walking program hangs again with these counts at 0, the
 cause is elsewhere and the loss is read again from there.
+
+## Places left by a top level a build behind (run 291, 2026-12-14)
+
+Run 291 (AMERICAS_GPU_TIMING slowing the GPU) ended on the memory limit with the slabs at 4.4 GiB
+used and 490 MiB of structures alive: 10,937 places waited "for their views" (`retire_at`), holding
+with their pins the bottom levels they named, 4.0 GiB. A top level the title builds at a new place
+each frame leaves its old place to `retire_at` (views may show it) until its build is seen run
+(`take_queues`), which makes its views again and lets them go. With the GPU a build behind, the
+notice of a build arrived after the next build had moved the structure on; it was skipped (not
+the structure's place now), the views were never made again, and every place left stayed.
+
+Now an earlier build of a top level seen run makes its views again too: they show the empty top
+level until the latest build is seen run (views name only a place whose build has run, with that
+build's hit-triangle positions; the earlier place's positions are let go at the next build, so it
+is not shown), and the places left go once the lists begun before are done. Run 290 (no GPU timing,
+the GPU keeping up) never left a place so: the slabs stayed at 22.

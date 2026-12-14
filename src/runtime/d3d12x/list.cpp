@@ -6003,7 +6003,9 @@ void cpu_timing_report(bool now) {
                                                             "(indirect: setup)", "(indirect: argument copy)",
                                                             "(page table: lock wait)", "(page table: tiles)", "(page table: lazy pages taken)",
                                                             "(page table: entries' upload)", "(page table: rebuilt copies)",
-                                                            "(page table: lazy-pool copies)"};
+                                                            "(page table: lazy-pool copies)", "(lazy copies: upload buffer)",
+                                                            "(lazy copies: views watched)", "(lazy copies: bytes copied)",
+                                                            "(lazy copies: GPU copies recorded)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

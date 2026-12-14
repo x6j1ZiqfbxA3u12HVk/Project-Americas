@@ -34,6 +34,10 @@ enum CpuPart : size_t {
   kCpuTableUpload,
   kCpuTableRebuilt,
   kCpuTableLazyCopies,
+  kCpuLazyBuffer,    // the lazy-pool copies' phases: the upload buffer made, the views watched,
+  kCpuLazyWatch,     // the pages' bytes copied (on the upload workers), the GPU's copies recorded
+  kCpuLazyBytes,
+  kCpuLazyRecord,
   kCpuParts
 };
 

@@ -1304,3 +1304,18 @@ translator change (a recompile of all programs): ask the user first.
 - Victory (`ref\Xiaohu-Victory-Nvidia-v1.9.14`, `ref\victory-nvidia-8gb-main`): levels on demand,
   texture budget at 80-90 % of the card's, a page directory with faults read back each frame
   (`memory.rs`); they ask for 32 GB of RAM and run in 6.6-7.6 GB of VRAM.
+
+## Lazy tiles given back, the pool's pinned chunks (runs 290-291, 2026-12-14)
+
+- **Lazy-pool tile heaps given back** (gpu_memory.cpp `update_tiles`). Tiles were taken as views
+  asked and freed as the title unmapped pages, but no heap went back: run 290 held 1.8 GiB of tile
+  heaps for 1.2 GiB of tiles in use. Now, when the free tiles hold a heap's worth besides the
+  emptiest heap's tiles in use, those pages move to free tiles of other heaps, are copied there
+  again from the CPU's side in the same flush, and the heap goes once the host queue has passed
+  it (one a flush; a heap with a page the GPU wrote since its upload stays). Run 291: 21 heaps
+  given back (11,439 pages moved, none passed over), 1.2 GiB of heaps for 1.2 GiB in use.
+- **What pins the texture pool's chunks** (the census, run 291): every texture in use that
+  cannot move is a placed one, 16,667 of them, 1.5 GiB; no arrays or 3D. The free tiles inside
+  chunks they pin cannot go back while they stay placed. Next: what makes them placed (a texture
+  smaller than a tile, or a layout reserved textures do not take) and whether they can be
+  reserved ones (CopyTileMappings moves those) or packed into chunks of their own.
