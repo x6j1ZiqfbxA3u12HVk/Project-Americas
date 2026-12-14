@@ -2667,3 +2667,38 @@ TEST_CASE(d3d12x_mark_ranges_positions) {
   CHECK(m[3].positions == kPositionsArena && m[4].structure_register == 355 && m[5].structure_register == 356);
   CHECK(lifted->root != nullptr);
 }
+
+// A T#'s texture over a GPU-written texture at the same address reads that texture when D3D12 can
+// view it so: the same size and dimension, one sample, colour (a depth texture is read through its
+// twin), and the same format or uncompressed texels of one width (a cast or a copy, D3D12's
+// format casting rules); anything else stays a copy from title memory.
+TEST_CASE(d3d12x_gpu_texture_serves_by_shape) {
+  using am::rt::d3d12x::gpu_texture_serves;
+  const auto tex = [](UINT64 w, UINT h, DXGI_FORMAT f, D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_TEXTURE2D, UINT16 depth = 1) {
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = dim;
+    d.Width = w;
+    d.Height = h;
+    d.DepthOrArraySize = depth;
+    d.MipLevels = 1;
+    d.Format = f;
+    d.SampleDesc.Count = 1;
+    return d;
+  };
+  const D3D12_RESOURCE_DESC mask = tex(1280, 720, DXGI_FORMAT_R8_UNORM);
+  CHECK(gpu_texture_serves(mask, tex(1280, 720, DXGI_FORMAT_R8_UNORM)));
+  CHECK(gpu_texture_serves(mask, tex(1280, 720, DXGI_FORMAT_R8_UINT)));          // one byte a texel: a cast
+  CHECK(!gpu_texture_serves(mask, tex(640, 360, DXGI_FORMAT_R8_UNORM)));         // another size
+  CHECK(!gpu_texture_serves(mask, tex(1280, 720, DXGI_FORMAT_R32_FLOAT)));       // another texel width
+  CHECK(!gpu_texture_serves(tex(1024, 1024, DXGI_FORMAT_BC7_UNORM), tex(1024, 1024, DXGI_FORMAT_R32G32B32A32_UINT)));  // blocks
+  D3D12_RESOURCE_DESC depth = tex(1280, 720, DXGI_FORMAT_R32_TYPELESS);
+  depth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  CHECK(!gpu_texture_serves(depth, tex(1280, 720, DXGI_FORMAT_R32_FLOAT)));      // depth: through its twin
+  D3D12_RESOURCE_DESC msaa = mask;
+  msaa.SampleDesc.Count = 4;
+  CHECK(!gpu_texture_serves(msaa, mask));
+  const D3D12_RESOURCE_DESC volume = tex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_DIMENSION_TEXTURE3D, 64);
+  CHECK(gpu_texture_serves(volume, tex(64, 64, DXGI_FORMAT_R16G16B16A16_UINT, D3D12_RESOURCE_DIMENSION_TEXTURE3D, 64)));
+  CHECK(!gpu_texture_serves(volume, tex(64, 64, DXGI_FORMAT_R16G16B16A16_UINT, D3D12_RESOURCE_DIMENSION_TEXTURE3D, 32)));
+  CHECK(!gpu_texture_serves(volume, tex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT)));  // another dimension
+}

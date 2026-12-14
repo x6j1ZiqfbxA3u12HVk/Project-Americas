@@ -615,19 +615,43 @@ bool host_texture_castable(ID3D12Resource* texture, uint32_t format) {
   return false;
 }
 
-ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc) {
+bool gpu_texture_serves(const D3D12_RESOURCE_DESC& gpu, const D3D12_RESOURCE_DESC& t) {
+  if (gpu.Width != t.Width || gpu.Height != t.Height || gpu.SampleDesc.Count > 1 || (gpu.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+      gpu.Dimension != t.Dimension) {
+    return false;
+  }
+  if (gpu.Format == t.Format) return true;
+  if (gpu.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && gpu.DepthOrArraySize != t.DepthOrArraySize) return false;
+  const FormatSize a = format_size(gpu.Format), c = format_size(t.Format);
+  return a.bytes && a.bytes == c.bytes && a.block == 1 && c.block == 1;
+}
+
+ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc, const D3D12_RESOURCE_DESC* like) {
   Host& h = host();
   std::lock_guard g(h.lock);
+  // The rank of a texture there for `like`: 2 shaped as it, 1 its size, 0 another; the latest made
+  // of the best (the multimap keeps each address's entries in the order made).
+  ID3D12Resource* best = nullptr;
+  D3D12_RESOURCE_DESC best_desc{};
+  int best_rank = -1;
   for (auto [it, end] = h.at_address.equal_range(address); it != end; ++it) {
     const auto t = h.textures.find(it->second);
     uint64_t at = 0;
     D3D12_RESOURCE_DESC d{};
-    if (t != h.textures.end() && t->second && resource_memory(it->second, &d, &at) && at == address) {
-      if (desc) *desc = d;
-      return t->second.Get();
+    if (t == h.textures.end() || !t->second || !resource_memory(it->second, &d, &at) || at != address) continue;
+    int rank = 0;
+    if (like) {
+      const D3D12_RESOURCE_DESC hd = t->second->GetDesc();
+      rank = gpu_texture_serves(hd, *like) ? 2 : hd.Width == like->Width && hd.Height == like->Height ? 1 : 0;
+    }
+    if (rank >= best_rank) {
+      best = t->second.Get();
+      best_desc = d;
+      best_rank = rank;
     }
   }
-  return nullptr;
+  if (best && desc) *desc = best_desc;
+  return best;
 }
 
 void forget_host_texture(const void* console_resource) {

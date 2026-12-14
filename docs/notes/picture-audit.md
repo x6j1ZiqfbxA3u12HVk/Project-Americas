@@ -721,6 +721,123 @@ keeps the live frame (replay.cpp):
 A tile left from an earlier camera cut would look like this. Next: `texture b25d60000` and
 `resume 1` in a lab, so that dump-live holds the live mask beside #4bd4's squares.
 
+## 14. The squares: T#s of the GPU's transient textures read from title memory (2026-12-14)
+
+**The user's lead.** The game computes the pixels, then puts them in the wrong place within the
+squares. Not the pixels' layout: the squares are whole 16 px tiles of the lit image whose per-tile
+input is not what the GPU drew this frame.
+
+**What the logs show.**
+- Run 248's lab descriptions (`logs\describe\630380d51a67ff03-0\tables.txt`) decode the lighting's
+  t71 T# (`00d6250b 000010c0 3fc1b380 ac0fb091`): a 1280x720 8_UNORM texture at 0xb25d60000. Its
+  type is 2D, its swizzle mode 27.
+- The shadow-mask passes write other memory: 163680d5 and be0880d5 write 2048x1824 R8_UINT
+  textures at 0xb471e0000 and 0xb475e0000 (u43, u44). The 1280x720 R8 mask the lighting reads is
+  drawn by list 110 into a 1280x720 R8_UNORM target (#f140 in run 247b's commands:
+  ClearRenderTargetView, then an ExecuteIndirect of af0a80d5/cb5880d5 with the depth). In runs
+  245 and 247b, 163680d5 did not run at all.
+- Run 259 logged nine kinds of "a texture from title memory over GPU texture". All of them lie
+  inside the memory of a 1024x1024 R32G8X24 depth texture (#7890, at 0xb591b0000), where the
+  title also places UAV textures:
+  - 1280x720 R8_UNORM at 0xb595c0000 and 0xb5959c000;
+  - 1280x720 RGBA16F, 640x360 R32F, and a 64x64x64 RGBA16F volume at 0xb595c0000 and
+    0xb5962c000;
+  - a 1280x720 depth target at 0xb595c0000 ("our T# of a depth plane's view ... whose target's
+    view went").
+
+  This is the title's frame graph: a frame's transient textures placed over each other's memory.
+  Only 10 of its resources were released in the whole run, so the placed resources persist, and
+  the bytes at an address belong to whichever texture drew last.
+
+**The cause.** A T# is bound once, when first made, and kept by its words.
+- texture_make binds the GPU's own texture only if it has a host texture at that moment. A host
+  texture is made when the GPU first draws into or binds the target (or by the size-at-address
+  lookup, if the title's resource of that size is already placed).
+- A T# made before then is made from title memory and stays so. The GPU never writes title memory,
+  so it reads zeros, or whatever the memory held before.
+- `host_texture_at` took the first host texture at the address, whatever its shape. With several
+  aliased targets at one address, a T# of the R8 mask could be compared with the depth target or
+  the RGBA16F one, and fall back to title memory.
+
+The lighting samples its sun mask only in the tiles t380 marks as mixed. A mask read from title
+memory therefore shows as whole 16 px tiles: black where the memory holds zeros, white or shaped
+(the "2") where it holds earlier bytes.
+
+**What the reference does.** In `ref\larp` (resource.rs `TARGETS_AT`, `alias_of`, texture.rs
+`alias`), the title's GPU-written textures are kept in a table by address, the latest made there.
+A view the title placed in their memory is matched to them at each use, by the same size, levels,
+layers and texel width.
+
+**The fix (host_resources.cpp, texture_make.cpp).**
+- `host_texture_at(address, desc, like)` takes the host texture at the address shaped like the T#
+  (`gpu_texture_serves`: the same size, dimension and format, or texels of one width; one sample;
+  colour). The latest made wins a tie. Without `like`, the latest made (larp's `TARGETS_AT`).
+- Test `d3d12x_gpu_texture_serves_by_shape`.
+- Tried and removed: dropping, at each frame's end, the copies from title memory at the address of
+  a GPU texture just given its host texture. In run 260 it never fired: the size-at-address lookup
+  before the make (`gpu_texture_at_sized`) already gives the GPU's texture its host texture when a
+  T# comes first.
+- The "texture from title memory over GPU texture" line now gives the T#'s words.
+
+**Run 260 (run-1214-0220-run260-gpu-texture-aliases).**
+- Run 259's nine kinds inside the depth texture #7890 are gone: those T#s now bind the GPU's
+  textures. Three other kinds came: two 256x64 R16G16 T#s inside an 80x46x68 volume (at +0x4c700
+  and +0x4da00), and a 128x128 R9G9B9E5 volume T# of depth 1254 at 0xa17417000 over the GPU's
+  128x128x8 R32_UINT volume.
+- That volume T# (our own words: image format 256 + 67) cost the run its frame rate. It was made
+  from title memory, 78.5 MiB, and detiled on the CPU (thick 3D) every frame, because writes
+  anywhere in its 78.5 MiB marked it changed. From ~113k requests the run fell from 4-5 frames a
+  second (runs 258 and 259: 3-5) to 1. A depth of 1254 slices of 64 KiB is no texture the title
+  made. Larp notes that the title rewrites texture SRVs' level ranges itself
+  (`desc_rewrite_texture_srv_mip_range`), and that a volume's depth sits in the half-word such a
+  rewrite shifts. Next: the line's words tell which field holds 1253.
+- The squares remain (script-3 at 178k: the sunlit blocks on Lucia's shoulder, 16 px tiles of the
+  1280x720 lit image). So the T#s inside #7890 were not their cause.
+
+## 15. The squares are tiles the live lighting leaves undrawn (runs 261-262, 2026-12-14)
+
+**Run 261's lab (run-1214-0234-run261-lab-squares; frames 1534, 1536, 1538 live and replayed).**
+- Frame 1534: squares already in the G-buffer. 16 px tiles of dithered dark hair-like pixels on a
+  bald head (albedo f29, f28; the class plane f118 green), the depth clean. The hair's R32G32_UINT
+  visibility target holds noise over the whole head.
+- Frame 1536: black rectangles on the skirt in the lit image only; the G-buffer clean. Its replay
+  has no blocks on the skirt, but unresolved dithered hair on Lucia, smooth in the live frame.
+- Frame 1538 (a camera cut), live against its replay, target by target:
+  - G-buffer, depth, the class plane f118 and the masks differ in at most 1.2% of their texels;
+  - the lit target #0284 (f10) in 52.6%, the lighting's R32_UINT target #5900 (f42) in 61%, and
+    everything after them.
+
+  The live lit target holds, below row ~512 and in rectangles, the earlier camera's view (a white
+  building with a flag); the replay holds the prison yard. The lighting does not clear its
+  target, so the live tile draws left those tiles unwritten.
+- `set AMERICAS_DISPATCH_BARRIERS=1` and `resume 1`: frame 1538 again with the black lower part
+  and rectangles. Missing barriers between dispatches are not the cause.
+- Saved: `logs\lab\r261-dump-live-1534`, `-1536`, `-1538`, `r261-commands-1534/1536/1538.txt`,
+  `dump-1` (1538's replay).
+
+**Ruled out.**
+- Target copies: none made.
+- Lists' waits let go: none.
+- Waits forced at a present (run 262, run-1214-0248-run262-forced-waits, a counter in
+  `run_held_queues_for_present`): one in the whole run, at its end.
+- Two host targets of one shape at an address: only the R16 shadow atlases alias.
+- The lighting's 10x6 class textures (t85-t87, at 0xb47d60000, 0xb47d50000, 0xb47d40000): host
+  textures the GPU writes (a53080d5, a max of 8x8 tiles of e73780d5's 80x45 classes), not title
+  memory.
+
+**What the lighting reads that the targets do not show.** List 137: 180 ExecuteIndirect draws of
+at most one DrawInstanced each, two pixel programs per record. 90 records of 16 bytes at
+0x0-0x590 of the buffer object 0x16802ea8f00, which the GPU writes. The vertex program 7c7580d5
+(words 03fe3564417dfff7, two other vertex programs 47fc80d5 and 40b080d5) places one quad per
+instance. The stencil (the class plane) picks the pixels. A tile list or record one frame old
+would draw last frame's tiles of each class: the tiles whose class is new this frame stay
+unwritten. At a camera cut that is most of the picture, as in 1538. The hair's tile pipeline
+(list 77: 01ad80d5, f24180d5, 7e9380d5, then the ExecuteIndirect resolves with arguments at
+0x16802ea7740) would show the same thing in the G-buffer: hair resolved in last frame's tiles, as
+in 1534.
+
+Run 262's pictures (script-1..3, frames 1840, 1904, 1960) still have the blocks.
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.

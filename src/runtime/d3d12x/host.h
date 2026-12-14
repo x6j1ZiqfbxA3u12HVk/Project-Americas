@@ -47,8 +47,15 @@ std::string host_target_cover();
 // Drops a console resource's host texture and its views (the console resource is going away).
 void forget_host_texture(const void* console_resource);
 // The host texture of a GPU-written console resource whose memory starts at `address` (its
-// description in `desc`), or nullptr.
-ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc);
+// description in `desc`), or nullptr. The title places several there (a frame's transient targets
+// over each other's memory): with `like` (a T#'s texture, host formats), the one shaped as it
+// (gpu_texture_serves), the latest made of those; else the latest made.
+ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc, const D3D12_RESOURCE_DESC* like = nullptr);
+// Whether a T#'s texture `t` (host formats) over the memory of a GPU-written texture `gpu` (its host
+// texture's description) at the same address is read through that texture, as texture_make binds
+// it: the same size, one sample, not depth, and the same format and dimension, or texels of one
+// width (a view in another format, or a copy of a 2D target in it).
+bool gpu_texture_serves(const D3D12_RESOURCE_DESC& gpu, const D3D12_RESOURCE_DESC& t);
 // Whether a host texture may be viewed in `format` (made castable to the formats of its texel
 // size, relaxed format casting).
 bool host_texture_castable(ID3D12Resource* texture, uint32_t format);
