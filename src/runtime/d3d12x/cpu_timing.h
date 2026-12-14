@@ -28,6 +28,12 @@ enum CpuPart : size_t {
   kCpuBindRest,    // a bind: heaps and roots
   kCpuIndirectSetup,
   kCpuIndirectCopy,
+  kCpuTableLock,     // the page table's flush: waiting for the GPU memory's lock, then its phases
+  kCpuTableTiles,
+  kCpuTableTakeLazy,
+  kCpuTableUpload,
+  kCpuTableRebuilt,
+  kCpuTableLazyCopies,
   kCpuParts
 };
 

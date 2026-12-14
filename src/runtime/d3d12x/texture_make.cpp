@@ -355,6 +355,10 @@ struct Drained {
   size_t dropped = 0;       // of those, dropped
   size_t pinned = 0;        // chunks a texture in use that cannot move keeps
   uint64_t pinned_free = 0;  // their free bytes
+  // The textures in use that cannot move, by why (is_movable): placed, an array, 3D, another
+  // layout; with their video memory. What keeps the pool's free tiles from going back.
+  size_t unmovable[4] = {};
+  uint64_t unmovable_bytes[4] = {};
 };
 
 // Under the bindings' lock: pool chunks given back whole, as the reference's draining blocks do
@@ -385,6 +389,15 @@ Drained drain_chunks(Bindings* b, const std::vector<PoolChunk>& chunks, uint64_t
     if (t.heaps.empty() || !t.resource) continue;
     const bool used = in_use(t);
     const bool movable = used && is_movable(t);
+    if (used && !movable) {
+      const D3D12_RESOURCE_DESC rd = t.resource->GetDesc();
+      const int why = rd.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ? 0
+                      : rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D   ? 2
+                      : rd.DepthOrArraySize > 1                               ? 1
+                                                                              : 3;
+      ++d.unmovable[why];
+      d.unmovable_bytes[why] += t.host_bytes;
+    }
     for (const void* h : t.heaps) {
       Use& u = by_heap[h];
       u.textures.push_back(k);
@@ -444,7 +457,10 @@ std::string pool_compaction_census(Bindings* b) {
   const Drained d = drain_chunks(b, chunks, UINT64_MAX, kPoolChunkBytes, SIZE_MAX, true);
   return "the pool's free tiles kept to a chunk would give back " + std::to_string(d.chunks) + " chunks (" + format_bytes(d.bytes) +
          "), moving " + std::to_string(d.moving) + " textures in use (" + format_bytes(d.moving_bytes) + "), dropping " + std::to_string(d.going) +
-         " idle ones; chunks pinned by a texture in use that cannot move " + std::to_string(d.pinned) + " (" + format_bytes(d.pinned_free) + " free in them)";
+         " idle ones; chunks pinned by a texture in use that cannot move " + std::to_string(d.pinned) + " (" + format_bytes(d.pinned_free) +
+         " free in them; textures in use that cannot move: placed " + std::to_string(d.unmovable[0]) + " (" + format_bytes(d.unmovable_bytes[0]) +
+         "), arrays " + std::to_string(d.unmovable[1]) + " (" + format_bytes(d.unmovable_bytes[1]) + "), 3D " + std::to_string(d.unmovable[2]) +
+         " (" + format_bytes(d.unmovable_bytes[2]) + "), other " + std::to_string(d.unmovable[3]) + " (" + format_bytes(d.unmovable_bytes[3]) + "))";
 }
 
 // Under the bindings' lock, at each frame's end: the safety net, should our usage pass the limit

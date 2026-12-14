@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,6 +45,7 @@ constexpr const char* kFoundNames[kFoundKinds] = {"none", "a title window open",
                                                   "the mirror", "the page table"};
 thread_local FoundBy t_found_by = kFoundNone;
 std::atomic<uint64_t> g_lookup_wait{0}, g_lookup_ticks[kFoundKinds] = {}, g_lookup_count[kFoundKinds] = {};
+std::atomic<uint64_t> g_lookup_exclusive{0};  // lookups the shared path could not answer (buffer_at_shared's kAsk)
 uint64_t lookup_ticks() {
   LARGE_INTEGER t;
   QueryPerformanceCounter(&t);
@@ -72,7 +74,10 @@ struct Window {
 void forget_memory();  // at a reattach (GpuMemory::forget)
 
 struct GpuMemory {
-  std::mutex lock;
+  // Exclusive for every change; shared for the host lookups that change nothing (host_buffer_at
+  // and its kin: buffer_at_shared). Run 288: 89 million lookups behind one mutex waited 215.6 s in
+  // all, the descriptor scans' stripes and the title's five recording threads queued on each other.
+  std::shared_mutex lock;
   bool started = false, usable = false;
   ComPtr<ID3D12Device3> device;
   ComPtr<ID3D12DescriptorHeap> heap;
@@ -94,7 +99,7 @@ struct GpuMemory {
   std::vector<Window> windows;
   // Ranges of entries changed since the last flush, and their values. Its own lock: the title
   // memory's view listener adds to it while holding the title memory's lock.
-  std::mutex pending_lock;
+  std::shared_mutex pending_lock;  // shared only by buffer_at_shared
   std::vector<std::pair<uint64_t, std::vector<uint32_t>>> pending;
   // The page table as the CPU knows it (under pending_lock), 1024 entries a chunk: which pages
   // the GPU sees (gpu_sees).
@@ -1596,12 +1601,17 @@ struct GpuMemory {
   // the order changes no answer; asked first, every view of them queried its address (run 52: the
   // title's recording threads waited on the native lock behind make_buffer's queries, each slow
   // while the write watch's protection changes hold the process's address-space lock).
-  bool buffer_at(uint64_t address, uint64_t size, bool reach, ID3D12Resource** resource, uint64_t* offset) {
+  // `window`: the window whose buffer it is (0 for the mirror's segments, which are no window).
+  bool buffer_at(uint64_t address, uint64_t size, bool reach, ID3D12Resource** resource, uint64_t* offset, uint32_t* window = nullptr) {
+    uint32_t unused = 0;
+    if (!window) window = &unused;
+    *window = 0;
     const auto from_window = [&](uint32_t n) {
       const Window& w = windows[n];
       if (!w.buffer) return false;
       *resource = w.buffer.Get();
       *offset = address - w.base;
+      *window = n;
       return true;
     };
     // Open title windows first, then the pool's and the mirror's pages, and only then open asks
@@ -1636,6 +1646,7 @@ struct GpuMemory {
         if (last - first < count) {
           *resource = windows[pool_window].buffer.Get();
           *offset = (pool + (page - first)) * kPage + address % kPage;
+          *window = pool_window;
           t_found_by = kFoundPool;
           return true;
         }
@@ -1687,8 +1698,87 @@ struct GpuMemory {
     uint32_t n = 0;
     if (!window_by_table(address, size, reach, &n, offset)) return false;
     *resource = windows[n].buffer.Get();
+    *window = n;
     t_found_by = kFoundTable;
     return true;
+  }
+
+  // buffer_at's answer where it changes nothing, under a shared hold of lock (it takes
+  // pending_lock shared): kShown with the buffer, kNotShown where buffer_at gives none without
+  // changing anything, kAsk where it would change something (open a window, make a mirror segment,
+  // give pages new to views tiles or the mirror; the table's path): then buffer_at, exclusive. The
+  // same order as buffer_at's, so the same answer.
+  enum Shared { kShown, kNotShown, kAsk };
+  Shared buffer_at_shared(uint64_t address, uint64_t size, bool reach, ID3D12Resource** resource, uint64_t* offset, uint32_t* window) {
+    *window = 0;
+    if (!started || !usable || lost) return kAsk;  // (ready()'s start or rebuild)
+    t_found_by = kFoundNone;
+    if (const uint32_t n = title_window_over(address, size ? size : 1, reach)) {
+      if (!windows[n].buffer) return kNotShown;
+      *resource = windows[n].buffer.Get();
+      *offset = address - windows[n].base;
+      *window = n;
+      t_found_by = kFoundTitleWindow;
+      return kShown;
+    }
+    if (!pool_window || pool_window == UINT32_MAX) return kAsk;
+    std::shared_lock p(pending_lock);
+    const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
+    auto it = pool_views.upper_bound(page);
+    if (it != pool_views.begin()) {
+      --it;
+      const uint64_t first = it->first, pool = it->second.second;
+      uint64_t count = it->second.first;
+      if (page - first < count && windows[pool_window].buffer) {
+        for (auto next = std::next(it); last - first >= count && next != pool_views.end() && next->first == first + count &&
+                                        next->second.second == pool + count;
+             ++next) {
+          count += next->second.first;
+        }
+        if (last - first < count) {
+          *resource = windows[pool_window].buffer.Get();
+          *offset = (pool + (page - first)) * kPage + address % kPage;
+          *window = pool_window;
+          t_found_by = kFoundPool;
+          return kShown;
+        }
+      }
+    }
+    const uint64_t seg = va_segment_of(page);
+    const uint32_t e = known_entry(page);
+    if (e && (e >> 16) == pool_window) return kNotShown;
+    if (!e || !lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) || last >= va_segment_end(seg)) return kAsk;
+    const auto s = va_segments.find(seg);
+    if (s == va_segments.end() || !s->second || !va_used.count(seg)) return kAsk;
+    if (reach) {
+      if (!va_root.count(va_key(page, seg))) return kAsk;
+    } else {
+      for (uint64_t q = page; q <= last; ++q) {
+        if (!va_wanted.count(q)) return kAsk;
+      }
+    }
+    *resource = s->second.Get();
+    *offset = address - seg * kVaStride;
+    t_found_by = kFoundMirror;
+    return kShown;
+  }
+  // aligned_buffer_at's answer where its buffer is placed already (kAsk otherwise), as above.
+  Shared aligned_buffer_at_shared(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset) {
+    uint64_t start = 0, back = 0;
+    if (!aligned_start(address, size, element, &start, &back)) return kNotShown;
+    ID3D12Resource* shown = nullptr;
+    uint64_t at = 0;
+    uint32_t n = 0;
+    const Shared found = buffer_at_shared(start, back + size, false, &shown, &at, &n);
+    if (found != kShown) return found;
+    if (at % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT || !n || !windows[n].heap) return kNotShown;
+    const Window& w = windows[n];
+    const uint64_t end = std::min(w.size, (at + back + size + kViewPart - 1) / kViewPart * kViewPart);
+    const auto placed = w.aligned.find({at, end - at});
+    if (placed == w.aligned.end() || !placed->second) return kAsk;
+    *resource = placed->second.Get();
+    *offset = back;
+    return kShown;
   }
 
   // A buffer over title memory [address, address + size) in which `address` lies a whole number of
@@ -1701,7 +1791,9 @@ struct GpuMemory {
   // read an aligned copy refreshed only between submissions (not what the GPU wrote in between),
   // and a UAV was null (its writes lost). Title windows and the pool's (their buffers are placed at
   // offset 0 of a heap); a lazy-pool chunk's reserved copy has no heap to place on. Under lock.
-  bool aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset) {
+  // The 64 KiB boundary T at or below `address` with address - T a whole number of `element`s
+  // (aligned_buffer_at): T and address - T; false when there is none.
+  static bool aligned_start(uint64_t address, uint64_t size, uint32_t element, uint64_t* start, uint64_t* back_out) {
     constexpr uint64_t kPlace = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     if (!element || !size) return false;
     const uint64_t g = std::gcd(uint64_t{element}, kPlace), r = address % kPlace;
@@ -1713,18 +1805,19 @@ struct GpuMemory {
     for (int i = 0; i < 5; ++i) inverse *= 2 - odd * inverse;
     const uint64_t back = (r / g) * inverse % m * element;
     if (back > address) return false;
-    const uint64_t start = address - back;
+    *start = address - back;
+    *back_out = back;
+    return true;
+  }
+  bool aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, ID3D12Resource** resource, uint64_t* offset) {
+    constexpr uint64_t kPlace = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    uint64_t start = 0, back = 0;
+    if (!aligned_start(address, size, element, &start, &back)) return false;
     ID3D12Resource* shown = nullptr;
     uint64_t at = 0;
-    if (!buffer_at(start, back + size, false, &shown, &at) || at % kPlace) return false;
-    Window* w = nullptr;
-    for (Window& x : windows) {
-      if (x.buffer.Get() == shown && x.heap) {
-        w = &x;
-        break;
-      }
-    }
-    if (!w) return false;
+    uint32_t n = 0;
+    if (!buffer_at(start, back + size, false, &shown, &at, &n) || at % kPlace || !n || !windows[n].heap) return false;
+    Window* w = &windows[n];
     const uint64_t end = std::min(w->size, (at + back + size + kViewPart - 1) / kViewPart * kViewPart);
     ComPtr<ID3D12Resource>& placed = w->aligned[{at, end - at}];
     if (!placed) {
@@ -2157,34 +2250,40 @@ ID3D12DescriptorHeap* translated_shader_heap() {
   return h;
 }
 
-ID3D12Resource* feedback_buffer() {
-  std::lock_guard g(memory().lock);
+// `get(m)` under a shared hold of the GPU memory's lock when it is ready as it is (most calls),
+// else under the exclusive hold ready() needs to start or rebuild it. For the accessors the title's
+// recording threads call once a command or more (the argument copy's root signature: run 288,
+// 77,514 ExecuteIndirects each took the exclusive lock for it).
+template <typename Get>
+auto read_ready(Get get) -> decltype(get(memory())) {
+  GpuMemory& mem = memory();
+  {
+    std::shared_lock g(mem.lock);
+    if (mem.started && mem.usable && !mem.lost) return get(mem);
+  }
+  std::lock_guard g(mem.lock);
   GpuMemory* m = ready();
-  return m ? m->feedback.Get() : nullptr;
+  return m ? get(*m) : decltype(get(mem)){};
+}
+
+ID3D12Resource* feedback_buffer() {
+  return read_ready([](GpuMemory& m) -> ID3D12Resource* { return m.feedback.Get(); });
 }
 
 ID3D12RootSignature* translated_root_signature() {
-  std::lock_guard g(memory().lock);
-  GpuMemory* m = ready();
-  return m ? m->root.Get() : nullptr;
+  return read_ready([](GpuMemory& m) -> ID3D12RootSignature* { return m.root.Get(); });
 }
 
 ID3D12RootSignature* translated_graphics_root_signature() {
-  std::lock_guard g(memory().lock);
-  GpuMemory* m = ready();
-  return m ? m->graphics_root.Get() : nullptr;
+  return read_ready([](GpuMemory& m) -> ID3D12RootSignature* { return m.graphics_root.Get(); });
 }
 
 ID3D12RootSignature* translated_split_root_signature() {
-  std::lock_guard g(memory().lock);
-  GpuMemory* m = ready();
-  return m ? m->split_root.Get() : nullptr;
+  return read_ready([](GpuMemory& m) -> ID3D12RootSignature* { return m.split_root.Get(); });
 }
 
 ID3D12RootSignature* translated_mesh_root_signature() {
-  std::lock_guard g(memory().lock);
-  GpuMemory* m = ready();
-  return m ? m->mesh_root.Get() : nullptr;
+  return read_ready([](GpuMemory& m) -> ID3D12RootSignature* { return m.mesh_root.Get(); });
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size) {
@@ -2199,16 +2298,34 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   open_pool_if_ready();
   const uint64_t t0 = cpu_timing_start();
-  std::lock_guard g(memory().lock);
-  const uint64_t t1 = t0 ? lookup_ticks() : 0;
-  GpuMemory* m = ready();
-  t_found_by = kFoundNone;
-  const bool found = m && m->buffer_at(address, size, false, resource, offset);
+  GpuMemory& mem = memory();
+  uint64_t t1 = 0;
+  bool found = false, shared = false;
+  {
+    std::shared_lock g(mem.lock);
+    t1 = t0 ? lookup_ticks() : 0;
+    uint32_t window = 0;
+    const GpuMemory::Shared answer = mem.buffer_at_shared(address, size, false, resource, offset, &window);
+    shared = answer != GpuMemory::kAsk;
+    found = answer == GpuMemory::kShown;
+  }
+  if (!shared) {
+    *resource = nullptr;
+    *offset = 0;
+    const uint64_t w0 = t0 ? lookup_ticks() : 0;
+    std::lock_guard g(mem.lock);
+    if (t0) t1 += lookup_ticks() - w0;  // (the exclusive wait is a wait too; the shared lookup's work counts as work)
+    GpuMemory* m = ready();
+    t_found_by = kFoundNone;
+    found = m && m->buffer_at(address, size, false, resource, offset);
+  }
   if (t0) {
     const FoundBy by = found ? t_found_by : kFoundNone;
+    const uint64_t now = lookup_ticks();
     g_lookup_wait.fetch_add(t1 - t0, std::memory_order_relaxed);
-    g_lookup_ticks[by].fetch_add(lookup_ticks() - t1, std::memory_order_relaxed);
+    g_lookup_ticks[by].fetch_add(now - t1, std::memory_order_relaxed);
     g_lookup_count[by].fetch_add(1, std::memory_order_relaxed);
+    if (!shared) g_lookup_exclusive.fetch_add(1, std::memory_order_relaxed);
   }
   return found;
 }
@@ -2223,8 +2340,9 @@ std::string host_lookup_report() {
     return static_cast<double>(f.QuadPart) / 1000.0;
   }();
   char part[160];
-  std::snprintf(part, sizeof part, "host buffer lookups %llu: the memory's lock waited for %.1f ms; by where found:",
-                static_cast<unsigned long long>(calls), static_cast<double>(g_lookup_wait.load(std::memory_order_relaxed)) / ticks_per_ms);
+  std::snprintf(part, sizeof part, "host buffer lookups %llu (%llu exclusive): the memory's lock waited for %.1f ms; by where found:",
+                static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_lookup_exclusive.load(std::memory_order_relaxed)),
+                static_cast<double>(g_lookup_wait.load(std::memory_order_relaxed)) / ticks_per_ms);
   std::string text = part;
   for (int k = 0; k < kFoundKinds; ++k) {
     const uint64_t c = g_lookup_count[k].load(std::memory_order_relaxed);
@@ -2242,7 +2360,15 @@ bool host_aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, I
   *offset = 0;
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   open_pool_if_ready();
-  std::lock_guard g(memory().lock);
+  GpuMemory& mem = memory();
+  {
+    std::shared_lock g(mem.lock);
+    const GpuMemory::Shared answer = mem.aligned_buffer_at_shared(address, size, element, resource, offset);
+    if (answer != GpuMemory::kAsk) return answer == GpuMemory::kShown;
+  }
+  *resource = nullptr;
+  *offset = 0;
+  std::lock_guard g(mem.lock);
   GpuMemory* m = ready();
   return m && m->aligned_buffer_at(address, size, element, resource, offset);
 }
@@ -2257,7 +2383,16 @@ bool host_root_buffer_at(uint64_t address, ID3D12Resource** resource, uint64_t* 
   *offset = 0;
   if (address >> kAddressBits) return false;
   open_pool_if_ready();
-  std::lock_guard g(memory().lock);
+  GpuMemory& mem = memory();
+  {
+    std::shared_lock g(mem.lock);
+    uint32_t window = 0;
+    const GpuMemory::Shared answer = mem.buffer_at_shared(address, 1, true, resource, offset, &window);
+    if (answer != GpuMemory::kAsk) return answer == GpuMemory::kShown;
+  }
+  *resource = nullptr;
+  *offset = 0;
+  std::lock_guard g(mem.lock);
   GpuMemory* m = ready();
   return m && m->buffer_at(address, 1, true, resource, offset);
 }
@@ -2721,7 +2856,7 @@ namespace {
 bool page_table_maps(uint64_t address, uint64_t size, bool lazy_too) {
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   GpuMemory& m = memory();
-  std::lock_guard p(m.pending_lock);
+  std::shared_lock p(m.pending_lock);  // (reads only)
   for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last; ++page) {
     auto it = m.known.find(page >> 10);
     if (it == m.known.end() || !it->second || !it->second[page & 1023]) return false;
@@ -2746,6 +2881,26 @@ bool gpu_maps(uint64_t address, uint64_t size) { return page_table_maps(address,
 uint64_t want_gpu_pages(uint64_t address, uint64_t size) {
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return 0;
   GpuMemory& m = memory();
+  // Under a shared hold when every lazy page there is wanted already (the steady state: the
+  // title's argument copies read the same pages every frame); else as below, exclusive.
+  {
+    std::shared_lock g(m.lock);
+    if (m.lazy_chunks.empty()) return 0;
+    std::shared_lock p(m.pending_lock);
+    uint64_t untiled = 0;
+    bool asks = false;
+    for (uint64_t page = address / kPage, last = (address + size - 1) / kPage; page <= last && !asks; ++page) {
+      const uint32_t e = m.known_entry(page);
+      if (!e || !m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) continue;
+      if (const auto w = m.lazy_by_window.find(e >> 16); w != m.lazy_by_window.end()) {
+        const auto c = m.lazy_chunks.find(w->second);
+        const uint32_t k = e & 0xFFFF;
+        untiled += c != m.lazy_chunks.end() && k < c->second.pages && c->second.tile[k] < 0;
+      }
+      asks = GpuMemory::tiles_on_demand() && !m.lazy_wanted.count(e);
+    }
+    if (!asks) return untiled;
+  }
   std::lock_guard g(m.lock);
   if (m.lazy_chunks.empty()) return 0;
   std::lock_guard p(m.pending_lock);  // after m.lock, as everywhere
@@ -2959,12 +3114,20 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   std::vector<int32_t> unmapped;
   std::vector<uint64_t> live;
   {
+    uint64_t c0 = cpu_timing_start();
     std::lock_guard g(memory().lock);
+    cpu_timing_stop(kCpuTableLock, c0);
     if (GpuMemory* m = ready()) {
       again.swap(m->rebuild_plan);
+      c0 = cpu_timing_start();
       m->update_tiles();
+      cpu_timing_stop(kCpuTableTiles, c0);
+      c0 = cpu_timing_start();
       plan = m->take_lazy();
+      cpu_timing_stop(kCpuTableTakeLazy, c0);
+      c0 = cpu_timing_start();
       m->flush(list);
+      cpu_timing_stop(kCpuTableUpload, c0);
       unmapped.swap(m->home_unmapped);
       live.swap(m->home_live_pages);
     }
@@ -2991,8 +3154,12 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
       k += run;
     }
   }
+  uint64_t c0 = cpu_timing_start();
   upload_after_rebuild(again);  // submitted and done before `list`
+  cpu_timing_stop(kCpuTableRebuilt, c0);
+  c0 = cpu_timing_start();
   record_lazy_copies(list, plan);
+  cpu_timing_stop(kCpuTableLazyCopies, c0);
 }
 
 bool lazy_copies_for_upload(uint64_t address, uint64_t size, uint64_t* tiles_wanted) {
@@ -3006,7 +3173,7 @@ bool lazy_copies_for_upload(uint64_t address, uint64_t size, uint64_t* tiles_wan
   GpuMemory& m = memory();
   std::vector<uint32_t> entries(last - first + 1);
   {
-    std::lock_guard p(m.pending_lock);
+    std::shared_lock p(m.pending_lock);  // (reads only)
     for (uint64_t page = first; page <= last; ++page) {
       auto it = m.known.find(page >> 10);
       entries[page - first] = it == m.known.end() || !it->second ? 0u : it->second[page & 1023];

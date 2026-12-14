@@ -5989,7 +5989,7 @@ void cpu_timing_report(bool now) {
   if (top.empty()) return;
   std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
   std::string line;
-  for (size_t k = 0; k < top.size() && k < 28; ++k) {
+  for (size_t k = 0; k < top.size() && k < 40; ++k) {
     const size_t slot = top[k].second;
     static const char* const extra[CpuTiming::kExtra] = {"(host list closes)", "(lab: list resets)", "(lab: list closes)", "(lab: submissions)",
                                                             "(submit: copies)", "(submit: upkeep)", "(submit: ExecuteCommandLists)",
@@ -6000,7 +6000,10 @@ void cpu_timing_report(bool now) {
                                                             "(uploads: choose)", "(uploads: CPU reads)", "(uploads: GPU commands)",
                                                             "(uploads: levels grown)", "(uploads: lazy-pool copies)", "(dispatch: pipeline lookups)",
                                                             "(bind: native tables)", "(native tables: lock wait)", "(bind: heaps, roots)",
-                                                            "(indirect: setup)", "(indirect: argument copy)"};
+                                                            "(indirect: setup)", "(indirect: argument copy)",
+                                                            "(page table: lock wait)", "(page table: tiles)", "(page table: lazy pages taken)",
+                                                            "(page table: entries' upload)", "(page table: rebuilt copies)",
+                                                            "(page table: lazy-pool copies)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

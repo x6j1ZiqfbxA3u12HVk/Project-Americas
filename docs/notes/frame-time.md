@@ -359,3 +359,57 @@ and the recording's per-command cost several times down. In order of size:
 5. on the GPU: the queues (async compute on a queue of its own) and the defrag program.
 Each is designed from the GDK and ref\larp's way before code, then measured in the same run
 setup as run 288.
+
+## The batch after run 288 (2026-12-14): the GPU memory's lock shared, the flush timed
+
+**What run 288 measured.** 89.0 million host buffer lookups (`host_buffer_at`: the scans' slot
+making and every bind's root and table views) took the GPU memory's one mutex; their waits summed
+to 215.6 s, their own work to 81 s. The scans make slots on several stripes at once and the title
+records on five threads: all of them queued on that mutex, behind each other and behind the page
+table's flush, which holds it through its tiles, lazy pages and entries' upload. The argument copy
+of each ExecuteIndirect took it twice more, exclusively, to read two pointers (the split root
+signature; `want_gpu_pages` for pages already wanted).
+
+**The design.** Changing state stays exclusive; reading becomes shared (`std::shared_mutex`, an
+SRW lock on Windows; the same for the page-table lock `pending_lock`):
+- `GpuMemory::buffer_at_shared` answers as `buffer_at` does, in the same order, where the
+  answer changes nothing: a title window open, the pool's pages, the mirror's segment where the
+  segment is made and every page of the range is wanted already (a root view: its run is known).
+  Where `buffer_at` would change something (open a window, make a segment, want new pages, the
+  table's path, a start or rebuild) it says so, and the caller asks `buffer_at` exclusively. The
+  aligned lookup does the same over its placed buffers (`aligned_buffer_at_shared`).
+  `buffer_at` now says which window answered: the aligned lookup no longer searches every
+  window for the buffer.
+- The accessors the recording threads call per command (root signatures, the feedback buffer)
+  read under a shared hold when the memory is ready (`read_ready`); `want_gpu_pages` counts under
+  a shared hold when every lazy page in range is wanted already; `page_table_maps` (gpu_sees,
+  gpu_maps) and the uploads' entry reads take the page table's lock shared.
+- The page table's flush (13.7 ms a submission in run 288) is timed by phase: the lock's wait,
+  the tiles, the lazy pages taken, the entries' upload, the copies after a rebuild, the lazy-pool
+  copies. Its fix waits for those numbers (no part changed blind).
+
+**Not changed in this batch, and why** (the four principles: measured benefit first):
+- *Async compute on a host queue of its own.* Run 285's GPU time was 2.2-2.4 s per 5 s: the GPU
+  is idle half the time, waiting for the CPU's submissions. ref\larp runs the title's compute
+  queues on a second host queue (crates/larp-gpu/src/queues.rs) with cross-queue fence waits
+  placed by what both queues touch; that is a model of its own (every title fence, our upkeep's
+  copies, the texture copies back), worth building once the GPU is the bound.
+- *The defrag program* (42be80d5, 10 ms a frame): GPU time, so the same.
+
+**Run 289** (`shared-gpu-lock`, 15:42-15:58; the same switches as run 288). The memory limit was
+21.3 GiB this time (the PC had 2 GiB less free commit at start than for run 288), and the run
+reached it in the world's load at frame ~2250, before the world played: no steady-world frame rate
+to compare. What it does show, over its last 10 s reports:
+- the scans 16.3-16.7 ms a submission (run 288: 19.2);
+- the native tables' bind 52-54 us (48.8), ExecuteIndirect 104-118 us (91.6), the argument
+  copy 17.6-20.0 us (17.5): unchanged;
+- the lookups' lock wait 2.85 us a lookup (run 288: 2.42), 6% of lookups still exclusive (251,241
+  of 4.0 million), "none" answers 16 us each (open's queries, exclusive);
+- the page table 10.9-13.3 ms a submission, now split: **lazy-pool copies 7.4-8.8 ms**, tiles
+  1.6-2.4, the entries' upload 1.8-2.0, lazy pages taken 0.1-0.15, the lock's wait not among the
+  top parts.
+So the shared lock is not the lever measured in run 288's totals: the waits stay while any
+exclusive holder (the flush, the "none" lookups' opens) is queued, and the binds' time is not the
+lock. The page table's cost is the lazy pool's copies (record_lazy_copies: the views' write watch,
+the pages' copies, a new upload buffer each time). Next: those copies, and the bind's own time
+sampled in the world (the run must first reach it under the memory limit).
