@@ -44,6 +44,11 @@
 //                      ("<samples>\t<leaf>;<caller>;..."; scripts\profile.py names them through
 //                      the linker map and sums them by function)
 //   resume [n]         the title goes on; with n, for n frames, then the lab captures again
+//   count-live <texts> [n]  "count" over the title's own frames: the queries armed, the title
+//                      goes on for n frames (1), and at the capture (the GPU idle) the draws
+//                      recorded since are logged, the last 400 in the order recorded (the
+//                      captured frame's last): what the frame drew as it ran, beside a replay's
+//                      "count"
 //   stats <texts>      a replay, then the statistics of the targets whose label holds one of the
 //                      comma-separated texts (NaN / infinite / negative counts; 1x1 values), no pictures
 //   upto <k> <texts>   a replay of only the first k draws and dispatches, then "stats <texts>"
@@ -108,6 +113,7 @@ std::map<const Recording*, size_t> g_index;        // the list each recording la
 uint64_t g_commands = 0;
 std::atomic<bool> g_ran{false};  // the lab ran (again only after "resume <n>")
 std::atomic<uint64_t> g_again{UINT64_MAX};  // "resume <n>": the frame to capture next
+std::atomic<bool> g_count_live{false};        // "count-live": the armed counts are logged at the capture
 // Whether the frame being captured drew the world (its tiled lighting: list.cpp notes the light
 // tiles' draws). A frame without it (a menu, a fade, a loading screen) is let go and the next
 // one captured, so the lab never freezes on UI (user, 2026-12-02). AMERICAS_REPLAY_ANY=1 takes
@@ -263,10 +269,14 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, upto <k> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, profile [n], resume [n], quit",
+       "<name>, dump, stats <texts>, upto <k> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, set NAME=VALUE, profile [n], resume [n], count-live <texts> [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
+  if (g_count_live.exchange(false)) {
+    logf("lab: count-live: the draws counted in the title's own frames since, the last 400 in the order recorded:");
+    report_draw_counts(true);
+  }
   // What the frame does, in the GPU's order with "upto"'s numbers: which draw writes a target.
   const std::filesystem::path commands = dir / "commands.txt";
   logf("lab: the frame's commands (%zu lines) in %s", write_frame_commands(frame, steps, commands.string()), commands.string().c_str());
@@ -518,12 +528,24 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
           SetEnvironmentVariableA(pair.substr(0, eq).c_str(), pair.substr(eq + 1).c_str());
           logf("lab: %s set (switches read once keep their first value)", pair.c_str());
         }
-      } else if (what == "resume") {
+      } else if (what == "resume" || what == "count-live") {
         // "resume <n>": the title goes on for n frames, then the lab captures that frame and
         // stays in it again (a captured frame that shows nothing to measure, a fade or a cut,
         // costs a minute, not a run). Without n the lab does not come back.
+        // "count-live <texts> [n]": the same (n 1 by default) with the counts armed first.
         uint64_t n = 0;
-        words >> n;
+        if (what == "count-live") {
+          std::string text;
+          words >> text;
+          if (!(words >> n)) n = 1;
+          if (text.empty() || !arm_draw_counts(text)) {
+            logf("lab: count-live: %s", text.empty() ? "no texts" : "no query heaps");
+            continue;
+          }
+          g_count_live = true;
+        } else {
+          words >> n;
+        }
         if (n) {
           {
             std::lock_guard g(g_lock);

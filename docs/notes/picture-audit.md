@@ -838,11 +838,63 @@ in 1534.
 
 Run 262's pictures (script-1..3, frames 1840, 1904, 1960) still have the blocks.
 
+## 16. The squares: targets read through the heaps while still in their draw states (runs 263-265, fixed)
+
+**Run 263's lab (run-1214-0622-run263-lab-lighting-inputs).**
+- Frame 1600: the live lit image has pink checker blocks and black blocks on the shoulders. The
+  first replay has other squares, replays 2 and 3 none (they differ only where the hair moved).
+  - The lighting draw's buffer inputs (GPU snapshots, `AMERICAS_DESCRIBE_DRAWS`, live instance 144
+    against replay 146) are equal except t23 (73 bytes), t55 (24) and the b5 shadow (4).
+- Frame 1602: hair tile blocks live and in both replays, other ones each time. Between the
+  replays, depth (f20) and the hair's visibility target (f17) differ only along strand edges, the
+  albedo (f29) in whole 8-16 px blocks: what the hair's tile computes write, not what they read.
+- Frame 1604, a camera cut: the live lit image holds the old view in blocks, replays 2 and 4 the
+  prison yard. Replays pick the same tiles (class 630380d5: 152 primitives rasterized, 76 tiles).
+  The 10x6 class textures at the frame's end are equal live and replayed.
+- Saved: `logs\describe\r263-live-143/144`, `logs\lab\r263-dump-live-1602`, `-1604`,
+  `r263-commands-1602/1604.txt`.
+
+**Run 264's lab (run-1214-0640-run264-lab-count-live).** The lab's new `count-live <texts> [n]`
+arms the counts over the title's own frames. Frame 2111, the lighting's three vertex programs: 180
+draws, 170 without samples, live and replayed alike, but the tiles drawn differ by class (primitives
+rasterized, live against replay): 374f80d5 96/84, 31dd80d5 92/96, 37e180d5 8/12, b3aa80d5 16/20,
+375280d5 20/24, eb1b80d5 12/16. Live frames draw other tiles than their own replays: the
+classification reads something other than what its replay reads. Saved: `r264-dump-live-2111`,
+`r264-commands-2111.txt`. That frame's albedo (f29) also has a face of random-coloured 4x4 blocks.
+
+**The cause.** In our host lists a render target or depth stays in RENDER_TARGET or DEPTH_WRITE
+from its bind or clear until the next OMSetRenderTargets or the list's close. Lifted programs reach
+textures through the heaps, where the list assumes COMMON, and the title's barriers became one UAV
+barrier. D3D12 makes a target's writes visible to shaders only by a transition. On AMD a clear is
+a fast clear (metadata) until a transition resolves it, and draws stay compressed. So a compute
+that reads a target after the title's barrier read its memory as the frame before left it. In
+frame 1604, 14 lists clear a target and run a compute before any rebind. Among them is list 80:
+the 80x45 R8_UINT hair tile mask, cleared, then read by the 8 class computes. Replays come out
+clean because the memory there holds this frame's own results from the live frame.
+
+**The fix (list.cpp).** At each of the title's barriers and pipeline syncs, every texture the list
+moved out of COMMON returns to it (`states_to_common`, the list's close too). The bound targets
+return to their states before the next draw (`restate_targets`, from the targets `kSetRenderTargets`
+bound).
+- ref\larp (`crates/larp-gpu/src/barriers.rs`) passes the title's barrier groups themselves, with
+  their layouts.
+- Ours moves every texture the list left out of COMMON, named in the barrier or not.
+
+**Run 265 (run-1214-0648-run265-barrier-states; captures at 130k, 150k, 165k, 178k storage).**
+- No squares in any capture, the hair resolved (Lucia's at full size, two views).
+- The restaurant (150k) has whole faces where run 264 had the checkered one. Not proven the same
+  cause; watched for.
+- Frames a second in the world (the 5-second lines): 4-5, the longest frame 575-1037 ms, as run
+  262 (3-5, 517-1355 ms). The game is CPU-bound, so the extra transitions cost nothing measurable.
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.
 - sRGB images written through their UNORM twin (texture_make.cpp, the UAV of an sRGB view):
   whether the console converts on stores to sRGB images (GDK first).
+- Shadow edges dithered in coarse dots (run 265's 150k capture, the pink shirt's shaded half).
+- The lighting's t83: a 3D T# (160x90, depth 13) at 0xb48160000 over a 2D 160x90 R32_UINT host
+  texture, which `add_texture` views as 2D.
 
 ## Seen once
 

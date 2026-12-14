@@ -201,6 +201,10 @@ struct HostList {
   AllocatorLease lease;
   bool open = false, ready = false;  // recording; closed and waiting to be submitted
   std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> states;
+  // The render targets and depth the title bound last (kSetRenderTargets), in the states its draws
+  // need: a title barrier moves the list's textures to COMMON (states_to_common), the next draw
+  // moves these back (restate_targets).
+  std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> target_states;
   // Graphics state for draws: the console root signature and pipeline, each root parameter's
   // argument (an address) or constants.
   static constexpr size_t kParams = 64;
@@ -568,6 +572,7 @@ void host_renew(HostList& h) {
   h.open = h.ready = false;
   h.list.Reset();
   h.states.clear();
+  h.target_states.clear();
   h.stats_index = -1;
   h.segments.clear();
   h.segment = -1;
@@ -714,6 +719,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   }
   h.ready = false;
   h.states.clear();
+  h.target_states.clear();
   h.bound = false;
   h.mesh_bound = false;
   h.native_graphics_root = nullptr;
@@ -754,6 +760,32 @@ void host_use(HostList& h, ID3D12Resource* r, D3D12_RESOURCE_STATES state) {
   h.states.emplace_back(r, state);
 }
 
+// Every resource this list moved out of COMMON (targets bound or cleared, the ends of copies) back
+// to it: at the list's close, and at each of the title's barriers and pipeline syncs. Lifted
+// programs reach textures through the heaps, which the list does not follow: there a texture is in
+// COMMON. The title orders a shader's use of a target it drew or cleared, or of a copy's
+// destination, after a barrier; D3D12 makes those writes visible to it only by a transition (on
+// AMD: the colour and depth caches flushed, a fast clear resolved, compression undone), which the
+// barrier's UAV flush is not. Without one, a compute read a texture still in RENDER_TARGET after
+// its clear (run 263, frame 1604: 14 lists so).
+void states_to_common(HostList& h) {
+  std::vector<D3D12_RESOURCE_BARRIER> back;
+  for (auto& [r, s] : h.states) {
+    if (s == D3D12_RESOURCE_STATE_COMMON) continue;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, s, D3D12_RESOURCE_STATE_COMMON};
+    back.push_back(b);
+    s = D3D12_RESOURCE_STATE_COMMON;
+  }
+  if (!back.empty()) h.list->ResourceBarrier(static_cast<UINT>(back.size()), back.data());
+}
+
+// Before a draw: the bound targets in the states it needs (a barrier since moved them to COMMON).
+void restate_targets(HostList& h) {
+  for (const auto& [r, s] : h.target_states) host_use(h, r, s);
+}
+
 void host_close_now(HostList& h);
 uint64_t cpu_ticks();
 bool cpu_timing_on();
@@ -777,16 +809,9 @@ void host_close_now(HostList& h) {
     h.lease.drop();
     return;
   }
-  std::vector<D3D12_RESOURCE_BARRIER> back;
-  for (auto& [r, s] : h.states) {
-    if (s == D3D12_RESOURCE_STATE_COMMON) continue;
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, s, D3D12_RESOURCE_STATE_COMMON};
-    back.push_back(b);
-  }
-  if (!back.empty()) h.list->ResourceBarrier(static_cast<UINT>(back.size()), back.data());
+  states_to_common(h);
   h.states.clear();
+  h.target_states.clear();
   stats_end(h);
   segment_end(h, nullptr, 0);  // counted already where the list's commands end (queries_pause)
   for (const std::shared_ptr<QuerySegments>& s : h.segments) {
@@ -1664,6 +1689,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     }
     return;
   }
+  restate_targets(h);
   // The tables' slots are made as the draw binds (bind_lifted, by the pipeline's own root
   // signature).
   describe_if_asked(h, pso, *rs, c);
@@ -1731,6 +1757,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     }
     return;
   }
+  restate_targets(h);
   describe_if_asked(h, pso, *rs, c);  // AMERICAS_DESCRIBE_DRAWS: mesh draws too, skipped or not
   // AMERICAS_SKIP_DRAWS (diagnosis, skip_draws_of): to tell a fault in their programs from one
   // elsewhere, and to bisect a frame's draws in the lab.
@@ -3667,13 +3694,15 @@ void forward_command(CommandList* l, Command& c) {
       }
       D3D12_CPU_DESCRIPTOR_HANDLE views[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
       h.target_count = 0;
+      h.target_states.clear();
       for (UINT i = 0; i < count; ++i) {
         const uint64_t console = range ? handles[0] + uint64_t{i} * descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) : handles[i];
         views[i] = host_view(h, console, false);
         if (!views[i].ptr) return;  // a target we cannot show: the draws after it are skipped anyway
         ViewInfo v;
-        h.targets[i] = read_view(console, v) ? host_rtv_format(host_texture(reinterpret_cast<const void*>(v.resource)), v.format)
-                                             : DXGI_FORMAT_UNKNOWN;
+        ID3D12Resource* const target = read_view(console, v) ? host_texture(reinterpret_cast<const void*>(v.resource)) : nullptr;
+        h.targets[i] = target ? host_rtv_format(target, v.format) : DXGI_FORMAT_UNKNOWN;
+        if (target) h.target_states.emplace_back(target, D3D12_RESOURCE_STATE_RENDER_TARGET);
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 12) {
           D3D12_RESOURCE_DESC d{};
@@ -3694,6 +3723,7 @@ void forward_command(CommandList* l, Command& c) {
           h.depth_format = host_dsv_format(host_texture(console), v.format);
           // Its depth plane as shaders wrote it (through its twin), before the passes test it.
           if (ID3D12Resource* twin = host_depth_twin(console, false)) record_plane_pass(l, h, list, host_texture(console), twin, depth, h.depth_format);
+          if (ID3D12Resource* t = host_texture(console)) h.target_states.emplace_back(t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         }
       }
       list->OMSetRenderTargets(count, count ? views : nullptr, FALSE, depth.ptr ? &depth : nullptr);
@@ -3798,6 +3828,7 @@ void forward_command(CommandList* l, Command& c) {
       // The console's pipeline syncs (flushes, idles, cache writebacks and invalidations, by
       // their flags): on the host, all earlier work's memory writes seen by what follows.
       if (!c.a[0]) return;
+      states_to_common(h);
       native_shadows_stale(list);  // the shadows read after it: copied again, with those writes
       D3D12_RESOURCE_BARRIER b{};
       b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -3807,10 +3838,11 @@ void forward_command(CommandList* l, Command& c) {
     case kBarrier:
     case kResourceBarrier: {
       // The title's barriers (Barrier: groups of enhanced barriers; ResourceBarrier: D3D12's),
-      // by their count: one barrier on every shader write. Host textures move to the states
-      // their uses need on their own (transitions at each use), so only the order is taken,
-      // as jaxe does (`barrier_groups`). With a barrier after each dispatch they add nothing.
+      // by their count: one barrier on every shader write, and the list's textures out of
+      // COMMON back to it (states_to_common: a target drawn or cleared, then read or written
+      // through the heaps). The bound targets return to their states at the next draw.
       if (!c.a[0]) return;
+      states_to_common(h);
       native_shadows_stale(list);  // the shadows read after it: copied again, with the writes before it
       if (barrier_after_each_dispatch()) return;
       D3D12_RESOURCE_BARRIER b{};
@@ -5659,8 +5691,9 @@ std::string op_limit_report() {
          (g_op_last.empty() ? "-" : g_op_last) + "; the next: " + (g_op_next.empty() ? "-" : g_op_next);
 }
 
-// After a replay (the GPU idle): each counted draw's results, in the order drawn; disarms.
-void report_draw_counts() {
+// After a replay or a live capture (the GPU idle): each counted draw's results, in the order
+// recorded; disarms.
+void report_draw_counts(bool last) {
   DrawCounts& d = draw_counts();
   std::lock_guard g(d.lock);
   if (!d.armed) return;
@@ -5668,13 +5701,14 @@ void report_draw_counts() {
   const uint8_t* p = nullptr;
   if (!d.back || FAILED(d.back->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p))))) return;
   uint64_t none = 0;
+  const size_t from = last && d.names.size() > 400 ? d.names.size() - 400 : 0;
   for (size_t i = 0; i < d.names.size(); ++i) {
     uint64_t samples = 0;
     D3D12_QUERY_DATA_PIPELINE_STATISTICS s{};
     std::memcpy(&samples, p + i * 8, 8);
     std::memcpy(&s, p + uint64_t{DrawCounts::kMax} * 8 + i * sizeof s, sizeof s);
     none += samples == 0;
-    if (i < 400) {
+    if (i >= from && i < from + 400) {
       logf("lab count %zu: samples passed %llu, VS runs %llu, primitives %llu -> rasterized %llu, PS runs %llu: %s", i,
            static_cast<unsigned long long>(samples), static_cast<unsigned long long>(s.VSInvocations),
            static_cast<unsigned long long>(s.CInvocations), static_cast<unsigned long long>(s.CPrimitives),

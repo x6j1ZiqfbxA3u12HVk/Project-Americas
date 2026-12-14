@@ -194,7 +194,10 @@ bool arm_draw_counts(const std::string& text);
 // frame's command count, and names the last operation run and the next.
 void arm_op_limit(uint64_t k);
 std::string op_limit_report();
-void report_draw_counts();
+// The armed counts logged (the GPU idle), in the order the draws were recorded; disarms. `last`:
+// the last 400 (the lab's "count-live": the frames the title ran since, the captured one last),
+// else the first 400.
+void report_draw_counts(bool last = false);
 void replay_lab(const std::function<void(const char* shot)>& show);
 // AMERICAS_DUMP_TARGETS (target_dump.cpp): a render target of the world frame being described,
 // and, once that frame is presented, all of them read back and saved.
