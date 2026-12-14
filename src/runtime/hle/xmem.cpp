@@ -285,6 +285,19 @@ struct WorkingSetStatistics {
 };
 static_assert(sizeof(WorkingSetStatistics) == 0x50);
 
+}  // namespace
+
+uint64_t title_budget_used() {
+  return title_memory().physical_allocated() + title_memory().committed_bytes() + mem::heap_bytes(mem::HeapUser::Title);
+}
+
+uint64_t title_budget_left() {
+  const uint64_t limit = current_console().title_memory, used = title_budget_used();
+  return limit > used ? limit - used : 0;
+}
+
+namespace {
+
 // The console's title memory as the budget, and what the title holds of it: its physical pages,
 // the commit of its own allocations and its CRT heap's live bytes (the console takes all three
 // from title memory). Our process's commit is no part of it: it was before 2026-12-09, our video
@@ -299,7 +312,7 @@ BOOL WINAPI my_XMemGetWorkingSetStatistics(DWORD /*which*/, WorkingSetStatistics
   const ConsoleProfile& console = current_console();
   WorkingSetStatistics s{};
   s.title_limit = console.title_memory;
-  s.title_used = title_memory().stats().physical_allocated + title_memory().committed_bytes() + mem::heap_bytes(mem::HeapUser::Title);
+  s.title_used = title_budget_used();
   static std::atomic<uint64_t> asked{0};
   if (asked.fetch_add(1, std::memory_order_relaxed) % 1024 == 0) {
     logf("xmem: the title asked how much memory it uses: %s of %s (%llu times)", format_bytes(s.title_used).c_str(),

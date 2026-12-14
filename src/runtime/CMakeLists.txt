@@ -24,6 +24,7 @@ add_library(am_runtime STATIC
   storage/dstorage.cpp
   memory/default_alloc.cpp
   memory/heap_counts.cpp
+  memory/region_sites.cpp
   memory/title_memory.cpp
   memory/write_watch.cpp
   hle/audio.cpp
@@ -49,6 +50,7 @@ add_library(am_runtime STATIC
   d3d12x/formats.cpp
   d3d12x/frame.cpp
   d3d12x/gpu_memory.cpp
+  d3d12x/host_allocators.cpp
   d3d12x/host_pipeline.cpp
   d3d12x/host_resources.cpp
   d3d12x/layout.cpp

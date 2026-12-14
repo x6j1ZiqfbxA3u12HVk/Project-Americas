@@ -1398,7 +1398,7 @@ std::string host_memory_counts() {
            ", upload reads on the CPU over pages with no RAM page (zeros) " + format_bytes(g_read_no_ram_bytes.load()) +
            " (by cause: " + bindings().drop_line() + ")" +
            " (" + std::to_string(bindings().evicted.size()) + " not yet released), uploads in flight " + format_bytes(in_flight) +
-           " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + " (the safety net: " + std::to_string(bindings().chunks_drained) + " chunks set draining, " + std::to_string(bindings().moved_textures) + " textures in use moved out of them, " + format_bytes(bindings().moved_bytes) + "), " + texture_room_line() + ", buffers waiting for the release thread " +
+           " (deferred " + std::to_string(bindings().uploads_deferred) + " times; first uploads past the allowances " + std::to_string(bindings().first_uploads_past) + "), " + pool_line() + " (the safety net: " + std::to_string(bindings().chunks_drained) + " chunks set draining, " + std::to_string(bindings().moved_textures) + " textures in use moved out of them, " + format_bytes(bindings().moved_bytes) + "; " + pool_compaction_census(&bindings()) + "), " + texture_room_line() + ", buffers waiting for the release thread " +
            format_bytes(static_cast<uint64_t>(std::max<int64_t>(g_release_queued_bytes.load(), 0))) +
            ", objects let go waiting for held lists and the GPU " + std::to_string(bindings().let_go.size()) + " (" +
            std::to_string(g_later_count.load(std::memory_order_relaxed)) + " so far)" +

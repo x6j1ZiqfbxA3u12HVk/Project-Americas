@@ -33,8 +33,10 @@
 
 #include "core/text.h"
 #include "runtime/d3d12x/memory_ledger.h"
+#include "runtime/hle/audio.h"
 #include "runtime/log.h"
 #include "runtime/memory/heap_counts.h"
+#include "runtime/memory/region_sites.h"
 #include "runtime/memory/title_memory.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/process.h"
@@ -127,6 +129,7 @@ uint64_t minus(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 }  // namespace
 
 void log_memory_owners(const char* why) {
+  mem::region_sites_hook();  // modules loaded since (AMERICAS_REGION_SITES)
   const auto start = std::chrono::steady_clock::now();
   Walk w = walk();
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -156,7 +159,8 @@ void log_memory_owners(const char* why) {
   const bool ours_counted = mem::heap_counted(mem::HeapUser::Runtime);
   const uint64_t ours_heap = mem::heap_bytes(mem::HeapUser::Runtime);
   const uint64_t game_malloc = mem::heap_bytes(mem::HeapUser::Title);
-  const uint64_t counted = ours_heap + game_malloc + readback;
+  const uint64_t audio = hle::apu_heap_bytes();  // the game's APU heap, in our process's heap
+  const uint64_t counted = ours_heap + game_malloc + audio + readback;
   const uint64_t left = minus(w.rest, counted);
 
   const uint64_t seen = w.combined + w.title + w.images + w.stacks + w.rest;
@@ -195,7 +199,7 @@ void log_memory_owners(const char* why) {
   }
 
   const uint64_t outside = minus(commit, video) + ts.physical_committed;
-  const uint64_t game = ts.physical_committed + w.title + w.images + game_malloc;
+  const uint64_t game = ts.physical_committed + w.title + w.images + game_malloc + audio;
   const uint64_t ours = ours_heap + ours_ram;
   std::string text;
   auto add_text = [&text](const char* format, auto... args) {
@@ -210,10 +214,12 @@ void log_memory_owners(const char* why) {
   add_text(" + GPU memory in RAM %s (ours %s%s%s; the driver's %s: command memory and the like; %s)", bytes(gpu_ram).c_str(),
            bytes(ours_combined).c_str(), ours_ram_text.empty() ? "" : ": ", ours_ram_text.c_str(), bytes(minus(gpu_ram, ours_combined)).c_str(),
            host_command_counts().c_str());
-  add_text(" + the game's allocations %s + its images %s", bytes(w.title).c_str(), bytes(w.images).c_str());
-  add_text(" + heaps and the rest %s (our C++ heap %s, the game's malloc %s, our readback heaps %s; the driver's, Windows' and free "
-           "heap space %s%s; largest: %s)",
-           bytes(w.rest).c_str(), ours_counted ? bytes(ours_heap).c_str() : "not counted", bytes(game_malloc).c_str(), bytes(readback).c_str(),
+  add_text(" + the game's allocations %s (counted at its calls %s) + its images %s", bytes(w.title).c_str(),
+           bytes(mem::title_memory().committed_bytes()).c_str(), bytes(w.images).c_str());
+  add_text(" + heaps and the rest %s (our C++ heap %s, the game's malloc %s, the game's APU heap %s, our readback heaps %s; the driver's, "
+           "Windows' and free heap space %s%s; largest: %s)",
+           bytes(w.rest).c_str(), ours_counted ? bytes(ours_heap).c_str() : "not counted", bytes(game_malloc).c_str(), bytes(audio).c_str(),
+           bytes(readback).c_str(),
            bytes(left).c_str(), counted > w.rest ? " (the counts pass the rest: one drifted)" : "", largest.empty() ? "none" : largest.c_str());
   add_text(" + thread stacks %s (%llu) + not seen %s%s.", bytes(w.stacks).c_str(), static_cast<unsigned long long>(w.stack_count),
            unseen < 0 ? "-" : "", bytes(static_cast<uint64_t>(unseen < 0 ? -unseen : unseen)).c_str());
@@ -225,6 +231,8 @@ void log_memory_owners(const char* why) {
            bytes(outside).c_str(), bytes(game).c_str(), bytes(ours).c_str(), bytes(minus(outside, game + ours)).c_str(),
            bytes(uint64_t{7998} << 20).c_str(), bytes(uint64_t{13312} << 20).c_str());
   logf("%s", text.c_str());
+  if (mem::heap_sites_on()) logf("memory owners: %s", mem::heap_sites_line(20).c_str());
+  if (mem::region_sites_on()) logf("memory owners: %s", mem::region_sites_line(w.rests, 16).c_str());
 
   // What grew since the last walk (256 MiB or more): the allocations that grew most and how many
   // are new; their size and protection tell a driver's from ours.

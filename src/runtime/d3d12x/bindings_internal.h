@@ -202,6 +202,9 @@ void drop_given_away(Bindings* b);
 // title released (bindings_title_memory_released) that no view named since.
 void drop_released(Bindings* b);
 void look_at_room(Bindings* b);
+// For the memory line (texture_make.cpp): what keeping the pool's free tiles to one chunk would give
+// back now, and the chunks textures in use that cannot move keep.
+std::string pool_compaction_census(Bindings* b);
 // Under the bindings' lock: moves the textures `ks` (reserved ones: is_movable) out of the pool
 // chunks they lie in into tiles of the chunks that do not drain, on the GPU: a copy of each into a
 // twin over the new tiles, then the twin's mappings copied onto it, behind the copy and ahead of
@@ -249,6 +252,9 @@ bool map_more_levels(ID3D12Device* device, ID3D12Resource* resource, uint32_t fr
 // never from draining chunks: a texture moved out of them, move_textures). Null when it has not
 // the tiles and may not grow, or the device refuses a heap.
 enum class PoolGrow { kNo, kYes, kUrgent, kMove };
+// A chunk's tiles: the pool grows by them (64 MiB: the driver's 256 KiB granule is 0.4% of it).
+constexpr uint32_t kPoolChunkTiles = 1024;
+constexpr uint64_t kPoolChunkBytes = uint64_t{kPoolChunkTiles} * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
 struct PoolRun {
   ID3D12Heap* heap;       // held by the holder
   uint32_t first, count;  // tiles of the heap
@@ -279,6 +285,7 @@ struct TextureRoom {
   uint64_t used = 0, limit = 0;
   uint64_t budget = 0, card = 0, commit = 0;  // the three bounds (UINT64_MAX: none)
   uint64_t card_size = 0, card_resident = 0;  // the card's local segments, every process's resident bytes
+  uint64_t title_left = 0;  // the title's budget left (hle::title_budget_left), kept out of the commit room
   uint64_t left() const { return limit > used ? limit - used : 0; }
   // A texture dropped lately and asked for again is in use (a shader reads it now): it may take the
   // card's room past the limit (the frame's look then drops what is idle), never past the card.

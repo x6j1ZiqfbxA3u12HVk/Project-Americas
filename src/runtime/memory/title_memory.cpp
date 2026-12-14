@@ -130,12 +130,25 @@ uint64_t allocation_extent(uint64_t base) {
   return p - base;
 }
 
+// The committed bytes of [at, at + size).
+uint64_t committed_in(uint64_t at, uint64_t size) {
+  uint64_t bytes = 0;
+  const uint64_t end = at + size;
+  MEMORY_BASIC_INFORMATION mbi;
+  for (uint64_t p = at; p < end && VirtualQuery(ptr(p), &mbi, sizeof mbi) == sizeof mbi;) {
+    const uint64_t next = std::min(end, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+    if (mbi.State == MEM_COMMIT) bytes += next - p;
+    if (next <= p) break;
+    p = next;
+  }
+  return bytes;
+}
+
 void log_commit_failure(uint64_t bytes, DWORD error) {
   PERFORMANCE_INFORMATION perf{};
   perf.cb = sizeof perf;
   GetPerformanceInfo(&perf, sizeof perf);
-  logf("memory: cannot commit %s of physical pages (error %lu); system commit %s of %s. Close other programs or "
-       "enlarge the page file.",
+  logf("memory: cannot commit %s of physical pages (error %lu); system commit %s of %s",
        format_bytes(bytes).c_str(), error, format_bytes(uint64_t{perf.CommitTotal} * perf.PageSize).c_str(),
        format_bytes(uint64_t{perf.CommitLimit} * perf.PageSize).c_str());
 }
@@ -380,11 +393,20 @@ void* TitleMemory::allocate(const ConsoleRequest& request) {
     parameter.Pointer = &requirements;
     parameters = 1;
   }
+  // The commit this call adds to the title's own allocations (committed_bytes), measured over its
+  // whole pages before and after: part of them may be committed already.
+  const bool commits = (h.type & MEM_COMMIT) != 0;
+  const uint64_t lo = request.address & ~uint64_t{4095}, hi = (request.address + h.size + 4095) & ~uint64_t{4095};
+  const uint64_t before = commits && request.address ? committed_in(lo, hi - lo) : 0;
   void* p = placeholders().virtual_alloc2(GetCurrentProcess(), ptr(request.address), h.size, h.type, h.protect,
                           parameters ? &parameter : nullptr, parameters);
   if (!p) {
     ++refused_;
     return nullptr;
+  }
+  if (commits) {
+    const uint64_t after = request.address ? committed_in(lo, hi - lo) : committed_in(reinterpret_cast<uint64_t>(p), (h.size + 4095) & ~uint64_t{4095});
+    virtual_committed_.fetch_add(static_cast<int64_t>(after) - static_cast<int64_t>(before), std::memory_order_relaxed);
   }
   region.origin = reinterpret_cast<uint64_t>(p), region.origin_size = h.size;
   if (h.type & MEM_RESERVE) add_region(reinterpret_cast<uint64_t>(p), region);
@@ -395,7 +417,14 @@ bool TitleMemory::free(void* address, uint64_t size, uint32_t type) {
   const uint64_t a = reinterpret_cast<uint64_t>(address);
   std::unique_lock lock(mutex_);
   if (!(type & MEM_RELEASE) || (type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS))) {
-    return VirtualFree(address, size, type) != 0;
+    if (!(type & MEM_DECOMMIT)) return VirtualFree(address, size, type) != 0;
+    // A decommit: what it takes off the title's own allocations (committed_bytes). Size 0 is the
+    // whole allocation from its base.
+    const uint64_t lo = size ? a & ~uint64_t{4095} : a, hi = size ? (a + size + 4095) & ~uint64_t{4095} : a + allocation_extent(a);
+    const uint64_t before = committed_in(lo, hi - lo);
+    if (!VirtualFree(address, size, type)) return false;
+    virtual_committed_.fetch_sub(static_cast<int64_t>(before) - static_cast<int64_t>(committed_in(lo, hi - lo)), std::memory_order_relaxed);
+    return true;
   }
   if (auto it = regions_.find(a); it != regions_.end() && it->second.physical) {
     const uint64_t region_size = it->second.size;
@@ -408,7 +437,9 @@ bool TitleMemory::free(void* address, uint64_t size, uint32_t type) {
   }
   const uint64_t extent = allocation_extent(a);
   if (size && size == extent) size = 0;  // the console accepts the allocation's own size
+  const uint64_t held = committed_in(a, extent);
   if (!VirtualFree(address, size, type)) return false;
+  virtual_committed_.fetch_sub(static_cast<int64_t>(held), std::memory_order_relaxed);
   if (extent) cut_regions(a, extent);
   return true;
 }
@@ -1657,20 +1688,10 @@ void TitleMemory::allocation_ranges(std::vector<std::pair<uint64_t, uint64_t>>& 
   for (const auto& [base, r] : regions_) out.emplace_back(base, base + r.size);
 }
 
+uint64_t TitleMemory::physical_allocated() const { return allocated_count_.load(std::memory_order_relaxed) * kPage; }
+
 uint64_t TitleMemory::committed_bytes() const {
-  std::shared_lock lock(mutex_);
-  uint64_t bytes = 0;
-  for (const auto& [base, r] : regions_) {
-    if (r.physical) continue;
-    MEMORY_BASIC_INFORMATION m;
-    for (uint64_t at = base, end = base + r.size; at < end && VirtualQuery(ptr(at), &m, sizeof m) == sizeof m;) {
-      const uint64_t next = std::min(end, reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize);
-      if (m.State == MEM_COMMIT) bytes += next - at;
-      if (next <= at) break;
-      at = next;
-    }
-  }
-  return bytes;
+  return static_cast<uint64_t>(std::max<int64_t>(virtual_committed_.load(std::memory_order_relaxed), 0));
 }
 
 MemoryStats TitleMemory::stats() const {

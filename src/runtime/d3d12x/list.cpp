@@ -48,6 +48,7 @@
 #include "runtime/d3d12x/formats.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
+#include "runtime/d3d12x/host_allocators.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/host_patch.h"
 #include "runtime/process.h"
@@ -121,7 +122,7 @@ using Microsoft::WRL::ComPtr;
 // once the wait before it is met: holding the whole list instead deadlocks such a handshake.
 struct Part {
   ComPtr<ID3D12GraphicsCommandList> host;  // closed; null: nothing for the host GPU (or given)
-  std::atomic<uint64_t>* allocator_fence = nullptr;
+  AllocatorLease lease;  // of the allocator its host list recorded from, until submitted or dropped
   uint64_t epoch = 0;
   std::vector<std::string> dispatched;
   uint32_t from = 0, to = 0;   // its commands [from, to): their copies and value writes go with it
@@ -182,27 +183,22 @@ struct RecordingNames {
   std::vector<std::string> of[5];  // 0 Dispatch, 1 ExecuteIndirect, 2 DispatchMesh, 3 DrawInstanced, 4 DrawIndexedInstanced
 };
 
+// The host lists (one a console list) alive now, for host_command_counts.
+std::atomic<int64_t> g_host_lists_alive{0};
+template <std::atomic<int64_t>* Count>
+struct Alive {
+  Alive() { Count->fetch_add(1, std::memory_order_relaxed); }
+  Alive(const Alive&) : Alive() {}
+  Alive& operator=(const Alive&) { return *this; }
+  ~Alive() { Count->fetch_sub(1, std::memory_order_relaxed); }
+};
+
 struct HostList {
-  struct Allocator {
-    ComPtr<ID3D12CommandAllocator> allocator;
-    // Reusable once the host fence reaches this; UINT64_MAX while recording and until submitted.
-    // Set by whichever thread submits (a held queue's), hence atomic.
-    std::atomic<uint64_t> fence{0};
-    // ExecuteIndirect's arguments, copied from title memory on the GPU (indirect_arguments);
-    // reused from the start once the allocator is.
-    ComPtr<ID3D12Resource> indirect;
-    uint64_t indirect_used = 0;
-    std::vector<ComPtr<ID3D12Resource>> indirect_retired;  // outgrown, kept until reused
-    // The shadows its list used (native_make_tables): their places are not given to another
-    // shadow, nor their buffers let go, until the GPU is past this list.
-    std::vector<std::shared_ptr<void>> keep;
-  };
+  Alive<&g_host_lists_alive> alive;
   ComPtr<ID3D12GraphicsCommandList> list;
-  std::deque<Allocator> allocators;  // a deque: held work keeps pointers to its allocator
-  // Host lists a held queue's work took and has since submitted (or dropped), to record into
-  // again (g_spare_lock): D3D12 lets a list be reset once it has been executed.
-  std::vector<ComPtr<ID3D12GraphicsCommandList>> spare;
-  size_t current = 0;
+  // The allocator the open recording records from (host_allocators.h), held until its work is
+  // submitted or dropped; a part cut at a wait, or a held queue's work, takes it with the host list.
+  AllocatorLease lease;
   bool open = false, ready = false;  // recording; closed and waiting to be submitted
   std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> states;
   // Graphics state for draws: the console root signature and pipeline, each root parameter's
@@ -279,19 +275,6 @@ struct CommandList : Object {
   std::vector<std::shared_ptr<ListWork>> awaiting;
 };
 
-std::mutex g_spare_lock;  // every HostList's spare, and its generation
-
-// A host list executed (or never to be) goes back to its list's spares; one made on a device
-// since lost is let go.
-void give_spare(CommandList* l, ComPtr<ID3D12GraphicsCommandList>&& host, uint32_t generation) {
-  if (!host) return;
-  std::lock_guard g(g_spare_lock);
-  if (l && generation == l->host.generation) {
-    l->host.spare.push_back(std::move(host));
-  } else {
-    host.Reset();
-  }
-}
 
 }  // namespace
 
@@ -324,10 +307,10 @@ struct ListWork {
   ~ListWork() {
     for (size_t i = next; i < parts.size(); ++i) {
       Part& p = parts[i];
-      if (!p.host) continue;  // never submitted: its allocator is free again, its host list spare
+      if (!p.host) continue;  // never submitted: its allocator is given back, its host list spare
       release_epoch(p.epoch);
-      if (p.allocator_fence) p.allocator_fence->store(0);
-      give_spare(list, std::move(p.host), p.generation);
+      p.lease.drop();
+      give_host_list(std::move(p.host), p.generation);
     }
     if (list) release(list);
   }
@@ -575,39 +558,24 @@ void report_pipeline_stats() {
 namespace {
 
 // After a reattach (host_gpu.h): what a list made on the lost device is let go: its host list
-// (an open recording is dropped, its work lost with the device), spares, closed parts' host lists
-// and allocators. Held work keeps pointers to the allocators' fences, so the allocators' places
-// are kept (their host objects released).
-std::mutex g_retired_allocators_lock;
-std::vector<std::deque<HostList::Allocator>*> g_retired_allocators;
-
+// (an open recording is dropped, its work lost with the device), closed parts' host lists and
+// their allocators' leases (the allocators and free lists, the old device's, are let go as they
+// come back).
 void host_renew(HostList& h) {
   const uint32_t now = present::gpu_generation();
   if (h.generation == now) return;
-  {
-    std::lock_guard g(g_spare_lock);
-    h.generation = now;
-    h.spare.clear();
-  }
+  h.generation = now;
   h.open = h.ready = false;
   h.list.Reset();
   h.states.clear();
   h.stats_index = -1;
   h.segments.clear();
   h.segment = -1;
-  for (Part& part : h.parts) part.host.Reset();
-  if (!h.allocators.empty()) {
-    auto* old = new std::deque<HostList::Allocator>(std::move(h.allocators));
-    h.allocators.clear();
-    for (HostList::Allocator& a : *old) {
-      a.allocator.Reset();
-      a.indirect.Reset();
-      a.indirect_retired.clear();
-    }
-    std::lock_guard g(g_retired_allocators_lock);
-    g_retired_allocators.push_back(old);
+  for (Part& part : h.parts) {
+    part.host.Reset();
+    part.lease.drop();
   }
-  h.current = 0;
+  h.lease.drop();
 }
 
 // Occlusion queries (QuerySegments): what was counted, for the frame's summary.
@@ -674,7 +642,7 @@ void segment_begin(HostList& h) {
   if (h.segments.empty() || h.segments.back()->used == QuerySegments::kSlots) {
     std::shared_ptr<QuerySegments> s = take_segments();
     if (!s) return;
-    h.allocators[h.current].keep.push_back(s);  // the host queries, until the GPU is past the list
+    h.lease->keep.push_back(s);  // the host queries, until the GPU is past the list
     h.segments.push_back(std::move(s));
   }
   QuerySegments& s = *h.segments.back();
@@ -699,7 +667,7 @@ void segment_end(HostList& h, Recording* rec, uint32_t at) {
   g_query_segments.fetch_add(1, std::memory_order_relaxed);
 }
 
-std::atomic<uint64_t> g_host_lists_made{0}, g_host_allocators_made{0};
+std::atomic<uint64_t> g_host_lists_made{0};
 
 // Called in a GpuUse scope (forward).
 ID3D12GraphicsCommandList* host_begin(CommandList* l) {
@@ -709,42 +677,19 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   if (h.open) return h.list.Get();
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu) return nullptr;
-  size_t pick = h.allocators.size();
-  for (size_t i = 0; i < h.allocators.size(); ++i) {
-    // UINT64_MAX: recording or not yet submitted (a lost device reads every fence as done).
-    if (h.allocators[i].fence != UINT64_MAX && gpu->done(h.allocators[i].fence)) {
-      pick = i;
-      break;
-    }
-  }
-  if (pick == h.allocators.size()) {
-    HostList::Allocator& made = h.allocators.emplace_back();
-    if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&made.allocator)))) {
-      h.allocators.pop_back();
-      return nullptr;
-    }
-    g_host_allocators_made.fetch_add(1, std::memory_order_relaxed);
-  }
-  ID3D12CommandAllocator* a = h.allocators[pick].allocator.Get();
-  a->Reset();
-  if (!h.list) {  // its last one went with held work: a spare, or a new one (of this device's)
-    std::lock_guard g(g_spare_lock);
-    if (!h.spare.empty()) {
-      h.list = std::move(h.spare.back());
-      h.spare.pop_back();
-    }
-  }
+  // One of this thread's allocators for the frame (host_allocators.h); a list closed earlier may
+  // be reset onto it while its own last submission still runs.
+  AllocatorLease lease = take_host_allocator(gpu);
+  if (!lease) return nullptr;
+  ID3D12CommandAllocator* a = lease->allocator.Get();
+  if (!h.list) h.list = take_host_list(gpu->generation);  // a free one (host_allocators.h), else a new one
   if (!h.list) {
     if (FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, nullptr, IID_PPV_ARGS(&h.list)))) return nullptr;
     g_host_lists_made.fetch_add(1, std::memory_order_relaxed);
   } else if (FAILED(h.list->Reset(a, nullptr))) {
     return nullptr;
   }
-  h.allocators[pick].fence = UINT64_MAX;
-  h.allocators[pick].indirect_used = 0;
-  h.allocators[pick].indirect_retired.clear();
-  h.allocators[pick].keep.clear();
-  h.current = pick;
+  h.lease = std::move(lease);  // the last recording's: submitted, or dropped now (never to run)
   h.open = true;
   h.dispatched.clear();
   h.epoch = bindings_drop_epoch();
@@ -829,7 +774,7 @@ void host_close_now(HostList& h) {
     h.stats_index = -1;
     h.segments.clear();
     h.segment = -1;
-    if (h.current < h.allocators.size()) h.allocators[h.current].fence = 0;
+    h.lease.drop();
     return;
   }
   std::vector<D3D12_RESOURCE_BARRIER> back;
@@ -852,7 +797,8 @@ void host_close_now(HostList& h) {
   const bool ok = SUCCEEDED(hr);
   h.open = false;
   h.ready = ok;
-  if (!ok) h.allocators[h.current].fence = 0;
+  if (ok) h.lease.closed();
+  else h.lease.drop();
   // A list the host refuses is dropped whole, its draws with it: say so.
   static std::atomic<uint64_t> closed{0}, refused{0};
   ++closed;
@@ -967,8 +913,8 @@ std::atomic<uint64_t> g_draws_run{0}, g_draws_skipped{0}, g_dispatches_run{0}, g
 }  // namespace
 
 std::string host_command_counts() {
-  return "host command lists made " + std::to_string(g_host_lists_made.load(std::memory_order_relaxed)) + ", allocators " +
-         std::to_string(g_host_allocators_made.load(std::memory_order_relaxed));
+  return "host command lists made " + std::to_string(g_host_lists_made.load(std::memory_order_relaxed)) + ", console lists alive " +
+         std::to_string(g_host_lists_alive.load(std::memory_order_relaxed)) + "; " + host_allocator_counts();
 }
 
 // Work not done, by reason (note_skip): logged with each frame summary, so a run says what it
@@ -1032,7 +978,7 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
   const uint64_t* args = compute ? h.compute_args : h.args;
   const std::vector<uint32_t>* constants = compute ? h.compute_constants : h.constants;
   uint64_t timed = cpu_timing_start();
-  native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), list, &h.allocators[h.current].keep);
+  native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), list, &h.lease->keep);
   cpu_timing_stop(kCpuTables, timed);
   timed = cpu_timing_start();
   ID3D12DescriptorHeap* heaps[2] = {};
@@ -1683,7 +1629,7 @@ void describe_if_asked(HostList& h, ID3D12PipelineState* pso, const RootSignatur
     }
     // Every instance: what the GPU reads where it runs, copied before it (written at a device
     // loss: the draw a hang stopped in is a later instance than the two described).
-    native_snapshot_views(h.list.Get(), t, k, views, constants, &h.allocators[h.current].keep);
+    native_snapshot_views(h.list.Get(), t, k, views, constants, &h.lease->keep);
     return;
   }
 }
@@ -3095,13 +3041,13 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   present::HostGpu* gpu = present::host_gpu();
   if (!signature || !gpu) return skip("no host signature");
   // Room in the allocator's argument buffer (records, then the count), 256-byte aligned.
-  HostList::Allocator& a = h.allocators[h.current];
+  HostAllocator& a = *h.lease.get();
   const uint64_t need = (records + 4 + 255) & ~uint64_t{255};
   if (!a.indirect || a.indirect_used + need > a.indirect->GetDesc().Width) {
     const uint64_t size_now = a.indirect ? a.indirect->GetDesc().Width : 0;
-    // From 64 KiB (a buffer's placement size), doubling: each allocator of each host list keeps
-    // its own (run 1203-0755: 403 of them, 606 MiB of video memory at a 1 MiB start; most lists
-    // need a few KiB of arguments).
+    // From 64 KiB (a buffer's placement size), doubling: each allocator keeps its own, the lists
+    // recorded from it one after another (run 1203-0755, an allocator per host list: 403 of them,
+    // 606 MiB of video memory at a 1 MiB start; most lists need a few KiB of arguments).
     const uint64_t grow = std::max<uint64_t>({uint64_t{64} << 10, size_now * 2, need});
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -3270,7 +3216,7 @@ void cut_at_wait(CommandList* l) {
   if (h.open) host_close(h);
   if (h.ready) {
     p.host = std::move(h.list);
-    p.allocator_fence = &h.allocators[h.current].fence;
+    p.lease = std::move(h.lease);
     p.epoch = h.epoch;
     p.dispatched = std::move(h.dispatched);
     p.generation = h.generation;
@@ -3975,7 +3921,7 @@ void take_closed(CommandList* l, ListWork& w) {
     Part q;
     q.from = part.from, q.to = part.to, q.gate = part.gate;
     q.host = std::move(part.host);
-    q.allocator_fence = part.allocator_fence;
+    q.lease = std::move(part.lease);
     q.epoch = part.epoch;
     q.dispatched = std::move(part.dispatched);
     q.generation = part.generation;
@@ -3988,7 +3934,7 @@ void take_closed(CommandList* l, ListWork& w) {
   if (h.ready) {
     last.host = std::move(h.list);
     last.epoch = h.epoch;
-    last.allocator_fence = &h.allocators[h.current].fence;
+    last.lease = std::move(h.lease);
     last.dispatched = std::move(h.dispatched);
     last.generation = h.generation;
     h.ready = false;
@@ -4072,7 +4018,7 @@ HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeli
     ListNote& note = g_list_notes[self];
     note = ListNote{note.generation + 1};
   }
-  // A host list never submitted gives its allocator back, its parts' too.
+  // A host list never submitted gives its allocator and itself back, its parts' too.
   HostList& h = self->host;
   if (h.open) host_close(h);
   h.queries_open.clear();  // a recording dropped: its queries with it
@@ -4083,12 +4029,13 @@ HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeli
   for (auto& v : h.compute_constants) v.clear();
   std::fill(std::begin(h.args), std::end(h.args), 0);
   std::fill(std::begin(h.compute_args), std::end(h.compute_args), 0);
-  if (h.ready) h.allocators[h.current].fence = 0;
+  h.lease.drop();  // closed and never submitted: given back (nothing once submitted)
   h.ready = false;
+  give_host_list(std::move(h.list), h.generation);  // closed (host_close above)
   for (Part& part : h.parts) {
     if (!part.host) continue;
-    if (part.allocator_fence) part.allocator_fence->store(0);
-    give_spare(self, std::move(part.host), part.generation);
+    part.lease.drop();
+    give_host_list(std::move(part.host), part.generation);
   }
   h.parts.clear();
   h.part_from = 0;
@@ -4732,7 +4679,7 @@ bool record_host_step(
     textures.push_back(t);
   }
   const int64_t timed = timing_begin(host, [&] { return std::string(what); });
-  run(host, textures, h.allocators[h.current].keep);
+  run(host, textures, h.lease->keep);
   timing_end(host, timed);
   // What the step bound is not the list's: its root signatures and heaps are set again.
   h.bound = h.mesh_bound = h.heaps_set = h.compute_bound = false;
@@ -4777,18 +4724,18 @@ void frame_record(const Recording& r);
 struct Piece {
   const Recording* rec = nullptr;
   ID3D12GraphicsCommandList* host = nullptr;
-  std::atomic<uint64_t>* allocator_fence = nullptr;
+  AllocatorLease* lease = nullptr;  // given back with the submission's fence once sent
   const std::vector<std::string>* dispatched = nullptr;
   uint32_t from = 0, to = UINT32_MAX;  // its commands (a part of the list)
   bool counted = true;                 // the list's first piece: in the frame's summary
   uint32_t generation = 0;             // the device its host list was made on
 };
 
-Piece piece_of(const Recording& r, const Part& part, bool counted) {
+Piece piece_of(const Recording& r, Part& part, bool counted) {
   Piece p;
   p.rec = &r;
   p.host = part.host.Get();
-  p.allocator_fence = part.allocator_fence;
+  p.lease = &part.lease;
   p.dispatched = &part.dispatched;
   p.from = part.from;
   p.to = part.to;
@@ -4881,7 +4828,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
     note_submitted(done, std::move(programs));
   }
   for (const Piece* p : sent) {
-    if (p->allocator_fence) p->allocator_fence->store(done);
+    if (p->lease) p->lease->submitted(done);
   }
 }
 
@@ -4893,7 +4840,7 @@ void submit_lists(UINT count, void* const* lists) {
   const bool gpu = present::host_gpu() != nullptr;
   std::vector<Piece> pieces;
   std::vector<HostList*> owners;
-  std::vector<std::pair<CommandList*, Part*>> given;  // parts whose host lists go now
+  std::vector<Part*> given;  // parts whose host lists go now
   for (UINT i = 0; i < count; ++i) {
     Object* o = object_of_kind(lists[i], list_kind());
     if (!o) continue;
@@ -4908,7 +4855,7 @@ void submit_lists(UINT count, void* const* lists) {
     // Its parts before its waits (all met: queue.cpp holds a list whose waits are not), in order.
     for (Part& part : h.parts) {
       pieces.push_back(piece_of(l->rec, part, pieces.empty() || pieces.back().rec != &l->rec));
-      if (part.host) given.emplace_back(l, &part);
+      if (part.host) given.push_back(&part);
     }
     Piece p;
     p.rec = &l->rec;
@@ -4916,7 +4863,7 @@ void submit_lists(UINT count, void* const* lists) {
     p.counted = h.parts.empty();
     if (gpu && h.ready) {
       p.host = h.list.Get();
-      p.allocator_fence = &h.allocators[h.current].fence;
+      p.lease = &h.lease;
       p.dispatched = &h.dispatched;
       p.generation = h.generation;
       owners.push_back(&h);
@@ -4924,8 +4871,11 @@ void submit_lists(UINT count, void* const* lists) {
     pieces.push_back(p);
   }
   submit_pieces(pieces);
-  for (HostList* h : owners) h->ready = false;
-  for (auto& [l, part] : given) give_spare(l, std::move(part->host), part->generation);  // executed: recorded into again
+  for (HostList* h : owners) {  // executed: free to record into again
+    h->ready = false;
+    give_host_list(std::move(h->list), h->generation);
+  }
+  for (Part* part : given) give_host_list(std::move(part->host), part->generation);
 }
 
 uint64_t oldest_held_list_epoch() {
@@ -5011,7 +4961,7 @@ void flush_part_batch() {
     }
     if (part.host) {
       release_epoch(part.epoch);
-      give_spare(w.list, std::move(part.host), part.generation);  // executed: the list may record into it again
+      give_host_list(std::move(part.host), part.generation);  // executed: the list may record into it again
     }
   }
   t_part_batch->clear();  // the works it kept alive may go now
@@ -5050,7 +5000,7 @@ size_t submit_list_work_parts(const std::shared_ptr<ListWork>& work) {
     }
     if (part.host) {
       release_epoch(part.epoch);
-      give_spare(w.list, std::move(part.host), part.generation);  // executed: the list may record into it again
+      give_host_list(std::move(part.host), part.generation);  // executed: the list may record into it again
     }
     ++w.next;
     ++sent;
@@ -5904,7 +5854,7 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
       p.counted = h.parts.empty();
       if (gpu && h.ready) {
         p.host = h.list.Get();
-        p.allocator_fence = &h.allocators[h.current].fence;
+        p.lease = &h.lease;
         p.dispatched = &h.dispatched;
         p.generation = h.generation;
       }
@@ -5923,7 +5873,8 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
     for (const Part& part : h.parts) submit_part(i, part.from);
     submit_part(i, h.part_from);
     h.ready = false;
-    for (Part& part : h.parts) give_spare(l, std::move(part.host), part.generation);
+    give_host_list(std::move(h.list), h.generation);
+    for (Part& part : h.parts) give_host_list(std::move(part.host), part.generation);
   }
 }
 

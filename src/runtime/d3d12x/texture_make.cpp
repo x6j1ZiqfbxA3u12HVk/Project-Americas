@@ -1,6 +1,7 @@
 #include "runtime/d3d12x/bindings_internal.h"
 #include "runtime/present/removal_watch.h"
 #include "runtime/d3d12x/native_views.h"
+#include "runtime/hle/xmem.h"
 #include "runtime/memory/title_memory.h"
 
 #include <tuple>
@@ -264,8 +265,13 @@ TextureRoom texture_room() {
   }
   r.used = local.CurrentUsage;
   r.budget = local.Budget;
+  // The title's budget left is the title's (hle::title_budget_left): the commit it may still take
+  // is not ours to fill, or its next allocation is refused while our copies sit in that room
+  // (runs 247-253 ended so, the net never having fired).
+  r.title_left = hle::title_budget_left();
   const int64_t room = mem::title_memory().commit_room();
-  r.commit = room == INT64_MAX ? UINT64_MAX : static_cast<uint64_t>(std::max<int64_t>(static_cast<int64_t>(r.used) + room, 0));
+  r.commit = room == INT64_MAX ? UINT64_MAX
+                               : static_cast<uint64_t>(std::max<int64_t>(static_cast<int64_t>(r.used) + room - static_cast<int64_t>(r.title_left), 0));
   r.card = UINT64_MAX;
   if (present::card_memory(r.card_size, r.card_resident)) r.card = r.used + (r.card_size > r.card_resident ? r.card_size - r.card_resident : 0);
   r.limit = std::max<uint64_t>(std::min({r.budget, r.commit, r.card}), 1);
@@ -336,6 +342,111 @@ void drop_released(Bindings* b) {
   b->released_bytes += bytes;
 }
 
+namespace {
+
+// What drain_chunks gave back (or, dry, would).
+struct Drained {
+  size_t chunks = 0;        // set draining
+  uint64_t bytes = 0;       // their bytes
+  size_t moving = 0;        // their textures in use, to move
+  uint64_t moving_bytes = 0;
+  size_t moved = 0;         // of those, moved
+  size_t going = 0;         // their idle textures, to drop
+  size_t dropped = 0;       // of those, dropped
+  size_t pinned = 0;        // chunks a texture in use that cannot move keeps
+  uint64_t pinned_free = 0;  // their free bytes
+};
+
+// Under the bindings' lock: pool chunks given back whole, as the reference's draining blocks do
+// (ref\lobomfz--victory-xmem pool.rs, resource.rs `let_go_idle`), the emptiest first, until `need`
+// bytes of chunks or `most` chunks. A chunk qualifies when no texture in use pins it (one that
+// cannot move: a placed texture, an array) and its textures in use fit in the free tiles of the
+// chunks that stay with `slack` bytes of them still free. Those move there (move_textures), the
+// idle ones are dropped; the chunk goes once the GPU is past them (pool_drain). `dry`: counted only.
+Drained drain_chunks(Bindings* b, const std::vector<PoolChunk>& chunks, uint64_t need, uint64_t slack, size_t most, bool dry) {
+  Drained d;
+  // Each chunk's textures, and whether one of them is in use and cannot move (then the chunk
+  // stays); those in use that can move go to tiles of other chunks.
+  struct Use {
+    std::vector<size_t> textures;
+    bool pinned = false;  // a texture in use that cannot move
+    uint64_t moving = 0;  // the video memory of those in use that move
+  };
+  std::unordered_map<const void*, Use> by_heap;
+  const uint64_t now = GetTickCount64();
+  const auto in_use = [&](const Texture& t) {
+    // Named these frames, or named by a slot of the game's descriptor heaps (a shader may index it
+    // any time; last_use does not see reads through a slot that does not change: run 200 gave back
+    // chunks of textures idle 4 frames by last_use, and 96% of them were asked for again within 60 s).
+    return !droppable(b, t, now) || native_view_refs(t.view) != 0;
+  };
+  for (size_t k = 0; k < b->textures.size(); ++k) {
+    const Texture& t = b->textures[k];
+    if (t.heaps.empty() || !t.resource) continue;
+    const bool used = in_use(t);
+    const bool movable = used && is_movable(t);
+    for (const void* h : t.heaps) {
+      Use& u = by_heap[h];
+      u.textures.push_back(k);
+      u.pinned |= used && !movable;
+      u.moving += movable ? t.host_bytes : 0;
+    }
+  }
+  // Room to move into: the free tiles of the chunks that stay.
+  uint64_t room_left = 0;
+  std::vector<const PoolChunk*> order;
+  for (const PoolChunk& c : chunks) {
+    if (c.draining) continue;
+    room_left += c.free;
+    const auto it = by_heap.find(c.heap);
+    if (it == by_heap.end() || c.free >= c.bytes) continue;
+    if (it->second.pinned) {
+      ++d.pinned;
+      d.pinned_free += c.free;
+      continue;
+    }
+    order.push_back(&c);
+  }
+  std::sort(order.begin(), order.end(), [](const PoolChunk* x, const PoolChunk* y) { return x->bytes - x->free < y->bytes - y->free; });
+  std::vector<const void*> draining;
+  std::unordered_set<size_t> going, moving;
+  for (const PoolChunk* c : order) {
+    if (!need || draining.size() >= most) break;
+    const Use& u = by_heap[c->heap];
+    if (room_left < c->free + u.moving + slack) continue;  // its textures in use would not fit elsewhere
+    room_left -= c->free + u.moving;
+    draining.push_back(c->heap);
+    d.bytes += c->bytes;
+    for (const size_t k : u.textures) (in_use(b->textures[k]) ? moving : going).insert(k);
+    need = need > c->bytes ? need - c->bytes : 0;
+  }
+  d.chunks = draining.size();
+  d.moving = moving.size();
+  d.going = going.size();
+  for (const size_t k : moving) d.moving_bytes += b->textures[k].host_bytes;
+  if (dry || draining.empty()) return d;
+  pool_drain(draining);  // first: the moves take no tiles there
+  d.moved = move_textures(b, std::vector<size_t>(moving.begin(), moving.end()));
+  std::vector<std::pair<size_t, int>> picked;
+  for (const size_t k : going) picked.emplace_back(k, copy_held(b->textures[k]) ? 1 : 0);
+  std::sort(picked.begin(), picked.end());
+  d.dropped = drop_picked(b, picked);
+  return d;
+}
+
+}  // namespace
+
+// For the memory line: what keeping the pool's free tiles to one chunk would give back now (no rule
+// does yet: docs/notes/memory-plan.md section 7). A chunk goes back only whole, and textures dropped
+// elsewhere leave free tiles scattered over the chunks (run 253: 1.2 GiB of 5.1 GiB at its end).
+std::string pool_compaction_census(Bindings* b) {
+  const std::vector<PoolChunk> chunks = pool_chunks();
+  const Drained d = drain_chunks(b, chunks, UINT64_MAX, kPoolChunkBytes, SIZE_MAX, true);
+  return "the pool's free tiles kept to a chunk would give back " + std::to_string(d.chunks) + " chunks (" + format_bytes(d.bytes) +
+         "), moving " + std::to_string(d.moving) + " textures in use (" + format_bytes(d.moving_bytes) + "), dropping " + std::to_string(d.going) +
+         " idle ones; chunks pinned by a texture in use that cannot move " + std::to_string(d.pinned) + " (" + format_bytes(d.pinned_free) + " free in them)";
+}
+
 // Under the bindings' lock, at each frame's end: the safety net, should our usage pass the limit
 // (copies following the game keep it from firing; the memory line counts it as "the budget").
 // Usage is DXGI's, free tiles of the pool included: they are the card's memory as much as any, and
@@ -368,70 +479,17 @@ void look_at_room(Bindings* b) {
     for (const PoolChunk& c : chunks) coming_back += c.draining ? c.bytes : 0;
     uint64_t need = room.used - room.limit > coming_back ? room.used - room.limit - coming_back : 0;
     if (need) {
-      // Each chunk's textures, and whether one of them is in use and cannot move (then the chunk
-      // stays); those in use that can move go to tiles of other chunks (move_textures).
-      struct Use {
-        std::vector<size_t> textures;
-        bool pinned = false;     // a texture in use that cannot move (a placed one)
-        uint64_t moving = 0;     // the video memory of those in use that move
-      };
-      std::unordered_map<const void*, Use> by_heap;
-      const uint64_t now = GetTickCount64();
-      for (size_t k = 0; k < b->textures.size(); ++k) {
-        const Texture& t = b->textures[k];
-        if (t.heaps.empty() || !t.resource) continue;
-        // In use: named these frames, or named by a slot of the game's descriptor heaps (a shader
-        // may index it any time; last_use does not see reads through a slot that does not change:
-        // run 200 gave back chunks of textures idle 4 frames by last_use, and 96% of them were asked
-        // for again within 60 s).
-        const bool in_use = !droppable(b, t, now) || native_view_refs(t.view) != 0;
-        const bool movable = in_use && is_movable(t);
-        for (const void* h : t.heaps) {
-          Use& u = by_heap[h];
-          u.textures.push_back(k);
-          u.pinned |= in_use && !movable;
-          u.moving += movable ? t.host_bytes : 0;
-        }
-      }
-      // Room to move into: the free tiles of the chunks that stay.
-      uint64_t room_left = 0;
-      std::vector<const PoolChunk*> order;
-      for (const PoolChunk& c : chunks) {
-        if (c.draining) continue;
-        room_left += c.free;
-        const auto it = by_heap.find(c.heap);
-        if (c.free < c.bytes && it != by_heap.end() && !it->second.pinned) order.push_back(&c);
-      }
-      std::sort(order.begin(), order.end(), [](const PoolChunk* x, const PoolChunk* y) { return x->bytes - x->free < y->bytes - y->free; });
-      std::vector<const void*> draining;
-      std::unordered_set<size_t> going, moving;
-      for (const PoolChunk* c : order) {
-        if (!need) break;
-        const Use& u = by_heap[c->heap];
-        if (room_left < c->free + u.moving) continue;  // its textures in use would not fit elsewhere
-        room_left -= c->free + u.moving;
-        draining.push_back(c->heap);
-        for (const size_t k : u.textures) {
-          const Texture& t = b->textures[k];
-          ((!droppable(b, t, now) || native_view_refs(t.view) != 0) ? moving : going).insert(k);
-        }
-        need = need > c->bytes ? need - c->bytes : 0;
-      }
-      if (!draining.empty()) {
-        pool_drain(draining);  // first: the moves take no tiles there
-        const size_t moved = move_textures(b, std::vector<size_t>(moving.begin(), moving.end()));
-        std::vector<std::pair<size_t, int>> picked;
-        for (const size_t k : going) picked.emplace_back(k, copy_held(b->textures[k]) ? 1 : 0);
-        std::sort(picked.begin(), picked.end());
-        const size_t drop = drop_picked(b, picked);
-        b->budget_drops += drop;
-        b->chunks_drained += draining.size();
+      const Drained d = drain_chunks(b, chunks, need, 0, SIZE_MAX, false);
+      b->budget_drops += d.dropped;
+      b->chunks_drained += d.chunks;
+      if (d.chunks) {
         static std::atomic<int> told{0};
         if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
           logf("bindings: video memory %s of %s: %zu pool chunks given back whole (%zu textures in use in them moved of %zu, %zu idle ones dropped)",
-               format_bytes(room.used).c_str(), format_bytes(room.limit).c_str(), draining.size(), moved, moving.size(), drop);
+               format_bytes(room.used).c_str(), format_bytes(room.limit).c_str(), d.chunks, d.moved, d.moving, d.dropped);
         }
       }
+      need = need > d.bytes ? need - d.bytes : 0;
       lru = std::max(lru, need);
     }
   }
@@ -449,7 +507,8 @@ std::string texture_room_line() {
   if (!r.limit) return "the textures' limit not known";
   const auto bound = [](uint64_t v) { return v == UINT64_MAX ? std::string("none") : format_bytes(v); };
   return "the textures' limit " + format_bytes(r.limit) + " (the least of: DXGI's budget " + bound(r.budget) + ", the card's room " +
-         bound(r.card) + ", the commit room " + bound(r.commit) + "), our usage " + format_bytes(r.used) + "; the card " +
+         bound(r.card) + ", the commit room " + bound(r.commit) + " with the title's budget left " + format_bytes(r.title_left) +
+         " kept for it), our usage " + format_bytes(r.used) + "; the card " +
          format_bytes(r.card_resident) + " resident of " + format_bytes(r.card_size) + " for every process";
 }
 

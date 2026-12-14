@@ -19,6 +19,7 @@
 #include <map>
 #include <mutex>
 
+#include "runtime/hle/audio.h"
 #include "runtime/hle/registry.h"
 #include "runtime/log.h"
 
@@ -67,6 +68,7 @@ class ApuHeap {
     std::memset(p, 0, padded);
     const uintptr_t host = reinterpret_cast<uintptr_t>(p);
     blocks_[host] = {size, padded, at};
+    bytes_.fetch_add(padded, std::memory_order_relaxed);
     by_device_[at] = host;
     if (device) *device = at;
     return p;
@@ -80,8 +82,11 @@ class ApuHeap {
     blocks_.erase(it);
     by_device_.erase(b.device);
     give_back(b.device, b.device + b.padded);
+    bytes_.fetch_sub(b.padded, std::memory_order_relaxed);
     _aligned_free(p);
   }
+
+  uint64_t bytes() const { return bytes_.load(std::memory_order_relaxed); }
 
   // The device address of any byte of a block; 0 elsewhere.
   uint32_t device_of(const void* p) {
@@ -135,6 +140,7 @@ class ApuHeap {
 
   std::mutex lock_;
   bool created_ = false;
+  std::atomic<uint64_t> bytes_{0};  // the blocks' bytes (apu_heap_bytes)
   std::map<uintptr_t, Block> blocks_;     // by CPU address
   std::map<uint32_t, uintptr_t> by_device_;
   std::map<uint32_t, uint32_t> free_;     // free device ranges, begin -> end
@@ -367,6 +373,8 @@ HRESULT WINAPI my_AcpHalCreate(Coprocessor** out) {
 #define AM_ACPHAL(name) Function{"acphal.dll", #name, reinterpret_cast<void*>(&my_##name)}
 
 }  // namespace
+
+uint64_t apu_heap_bytes() { return heap().bytes(); }
 
 void add_audio(std::vector<Function>& out) {
   out.insert(out.end(), {

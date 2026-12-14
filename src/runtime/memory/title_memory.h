@@ -126,8 +126,13 @@ class TitleMemory {
   // ranges: whose memory an address is (the memory line's owners).
   void allocation_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) const;
   // The commit of the title's own allocations, physical-page reservations apart (their pages are
-  // stats()' physical_allocated): with those pages, what the console charges the title.
+  // stats()' physical_allocated): with those pages, what the console charges the title. Counted
+  // at the title's commits and frees (allocate, free), so asking costs nothing: run 257's textures
+  // asked it at each texture made (texture_room), and walking every allocation under the lock each
+  // time held the game to under a frame a second.
   uint64_t committed_bytes() const;
+  // stats()' physical_allocated without its lock and walk.
+  uint64_t physical_allocated() const;
 
   // The GPU's view of physical pages: the committed pool's section (null until pages exist),
   // its size in pages, and every mapping change of views: `pool_page` is the first page's index
@@ -273,6 +278,7 @@ class TitleMemory {
   uint64_t mirrored_count_ = 0;                  // pages mirrored (mirrored_), in all
   // Pages allocated and committed: atomic, commit_room reads them without the lock.
   std::atomic<uint64_t> allocated_count_{0}, committed_count_{0};
+  std::atomic<int64_t> virtual_committed_{0};  // committed_bytes(), kept by allocate and free
   uint64_t peak_ = 0, hint_ = 0;
   uint64_t map_calls_ = 0, refused_ = 0;
   // Every address a view ever covered lies in [views_low_, views_high_): a cheap test first.

@@ -7,9 +7,9 @@
 // What a title descriptor holds (views.cpp writes them):
 //   textures  the T# (the binding table's key, one per view); its host view comes from the
 //             bindings' image of that T# (texture_make.cpp), copied from the view's CPU twin
-//   buffers   the V# (words 0-3), then kNativeTag, the entry's index in the buffer views and its
-//             generation (words 4-6): the view as the title asked for it (kind, format, stride);
-//             a CBV only its V#, the other words zero (its address and size are all of it)
+//   buffers   the V# (words 0-3), then kNativeTag and the view as the title asked for it (words
+//             5-7: size, kind, raw, format, stride), so the descriptor is the whole view; a CBV
+//             only its V#, the other words zero (its address and size are all of it)
 //   samplers  views.cpp's record; its 8-byte field is the entry's index and
 //             generation in the samplers (the host description)
 // A slot of a host heap is made from the title's slot when a draw or dispatch that reads it
@@ -32,8 +32,8 @@ namespace am::rt::d3d12x {
 
 constexpr uint32_t kNativeTag = 0x564E4D41;  // "AMNV", word 4 of a buffer view's descriptor
 
-// A buffer view the title made (views.cpp, device.cpp): its entry's index and generation go to
-// words[4..6]. `kind`: D3D12_DESCRIPTOR_RANGE_TYPE (0 SRV, 1 UAV, 2 CBV).
+// A buffer view the title made (views.cpp, device.cpp), its V# in words[0..3] already: the rest of
+// it goes to words[4..7]. `kind`: D3D12_DESCRIPTOR_RANGE_TYPE (0 SRV, 1 UAV, 2 CBV).
 // `bytes`: the view's size from `address`; `format`: a typed view's DXGI format (0 otherwise);
 // `stride`: a structured view's; `raw`: a byte-address view.
 void native_note_buffer(uint32_t words[8], uint32_t kind, uint64_t address, uint64_t bytes, uint32_t format, uint32_t stride, bool raw);

@@ -9,7 +9,9 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace am::rt::mem {
 
@@ -32,5 +34,18 @@ uint64_t heap_bytes(HeapUser who);
 // Whether this user's calls are counted at all (the runtime's: only in americas_rt.dll).
 inline bool heap_counted(HeapUser who) { return g_heap_counted[static_cast<int>(who)].load(std::memory_order_relaxed); }
 inline void set_heap_counted(HeapUser who) { g_heap_counted[static_cast<int>(who)].store(true, std::memory_order_relaxed); }
+
+// Our C++ heap by where its blocks were allocated (AMERICAS_HEAP_SITES=1: for memory work, off by
+// default). The allocator (runtime_new.cpp) gives every block to heap_site_allocated and every free
+// to heap_site_freed. A block is sampled once about kHeapSitePeriod bytes have been allocated on
+// its thread since the last sample, so a site's sampled weight estimates its live bytes whatever
+// its block sizes. A sample keeps the address that called operator new and the three return
+// addresses above it, until the block is freed. heap_sites_line names the sites holding the most,
+// as americas_rt.dll+0x... (scripts\symbolize.py names them from the build's map).
+inline constexpr uint64_t kHeapSitePeriod = 64 * 1024;
+bool heap_sites_on();
+void heap_site_allocated(void* block, size_t bytes, void* caller);
+void heap_site_freed(void* block);
+std::string heap_sites_line(size_t top);
 
 }  // namespace am::rt::mem

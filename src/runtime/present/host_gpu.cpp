@@ -16,6 +16,7 @@
 
 #include "core/text.h"
 #include "runtime/log.h"
+#include "runtime/memory/region_sites.h"
 #include "runtime/present/removal_watch.h"
 
 namespace am::rt::present {
@@ -523,6 +524,7 @@ HostGpu* make(const HostGpu* old) {
       return nullptr;
     }
   }
+  mem::region_sites_hook();  // the driver's modules are loaded now (AMERICAS_REGION_SITES)
   if (debug) {
     ComPtr<ID3D12InfoQueue1> q;
     DWORD cookie = 0;

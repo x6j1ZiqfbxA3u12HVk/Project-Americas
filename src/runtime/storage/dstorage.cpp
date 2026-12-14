@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -224,7 +225,12 @@ void retire(Queue* q) {
 
 // ---- executing a request ----
 
+// A worker's buffers: the source's bytes, zlib's output, BCPack's. Kept from request to request
+// while it has work, and given back once it has had none for kIdleMs (the bindings' pools' rule,
+// kPoolIdleMs): run 254 found the workers holding 158 MiB in 12 such buffers long after the load,
+// where the console's queues decompress through the title's staging buffer (32 MiB here).
 thread_local std::vector<uint8_t> t_source, t_out, t_blocks;
+constexpr auto kIdleMs = std::chrono::milliseconds(1000);
 
 // BCPack's constant tables: not ours and not in the repository, read once from
 // <root>	oolscpack	ables.bin (AMERICAS_BCPACK_TABLES names another file). nullptr when there
@@ -473,7 +479,9 @@ void worker() {
       }
     }
     if (!c) {
-      s.work.wait(lock);
+      if (s.work.wait_for(lock, kIdleMs) == std::cv_status::timeout) {
+        for (std::vector<uint8_t>* v : {&t_source, &t_out, &t_blocks}) std::vector<uint8_t>().swap(*v);
+      }
       continue;
     }
     c->state = Command::Running;

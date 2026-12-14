@@ -33,7 +33,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr uint64_t kTile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
-constexpr uint32_t kChunkTiles = 1024;  // 64 MiB: the driver's 256 KiB granule is 0.4% of it
+constexpr uint32_t kChunkTiles = kPoolChunkTiles;
 
 struct Chunk {
   ComPtr<ID3D12Heap> heap;

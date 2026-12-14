@@ -89,12 +89,11 @@ struct BufferView {
   uint64_t address = 0, bytes = 0;
   uint32_t kind = 0, format = 0, stride = 0;
   bool raw = false;
-  uint32_t generation = 1;
   // A typed SRV's component mapping (a title V#'s selects: make_title_typed); views of ours the default.
   uint32_t mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 };
 
-struct BufferKey {
+struct BufferKey {  // a shadow's view (Native::shadow_index)
   uint64_t address, bytes;
   uint32_t kind, format, stride, raw;
   bool operator==(const BufferKey&) const = default;
@@ -106,6 +105,25 @@ struct BufferKeyHash {
     return static_cast<size_t>(h ^ (h >> 31));
   }
 };
+
+// A buffer view of ours in a title descriptor's words (native_note_buffer): the V#'s address
+// (words 0-1), then kNativeTag, the size (word 5, and bits 0-7 of word 6), the kind (bits 8-9),
+// raw (bit 10), the format (bits 16-31) and the stride (word 7). The descriptor is the whole view,
+// as the console's is: copied anywhere, it names the same view.
+constexpr uint64_t kBufferBytesLimit = uint64_t{1} << 40;
+
+bool buffer_of(const uint32_t* w, BufferView* out) {
+  if (w[4] != kNativeTag) return false;
+  BufferView b;
+  b.address = w[0] | (uint64_t{w[1] & 0xFFFFu} << 32);
+  b.bytes = w[5] | (uint64_t{w[6] & 0xFFu} << 32);
+  b.kind = (w[6] >> 8) & 3u;
+  b.raw = ((w[6] >> 10) & 1u) != 0;
+  b.format = w[6] >> 16;
+  b.stride = w[7];
+  *out = b;
+  return true;
+}
 
 using TKey = std::array<uint32_t, 8>;
 struct TKeyHash {
@@ -167,7 +185,7 @@ struct HostHeap {
 // Counts since the start (the frame summary's native line).
 enum Count {
   kMadeTextureSrv, kMadeTextureUav, kMadeBufferSrv, kMadeBufferUav, kMadeCbv, kMadeSampler, kMadeNull, kUnchanged,
-  kTextureMissing, kTextureOnCbv, kBufferUnknown, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
+  kTextureMissing, kTextureOnCbv, kBufferUnreachable, kRawMisaligned, kStructuredMisaligned, kTypedMisaligned,
   kCbvMisaligned, kCbvShort, kBufferPlain, kRecordView, kSamplerUnknown, kSamplerOther, kTableOutside, kTableUnset, kUnbounded,
   kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
   kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kNotTexture, kNullKept,
@@ -176,7 +194,7 @@ enum Count {
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
-    "texture without a host view", "texture in a CBV range", "buffer view unknown", "buffer not reachable", "raw view misaligned",
+    "texture without a host view", "texture in a CBV range", "buffer not reachable", "raw view misaligned",
     "structured view misaligned", "typed view misaligned", "CBV misaligned", "CBV under 256 bytes", "buffer view of no kind",
     "record without a view", "sampler unknown", "not a sampler", "table outside the heaps", "table not set", "unbounded range",
     "unreadable slot", "host heap not made", "slot past the host heap", "buffer descriptors the title wrote (counted again as made)",
@@ -221,12 +239,7 @@ struct Native {
   std::mutex cache_lock;
   std::mutex scan_lock;  // one scan at a time (a heap's `found` is the scan's between its compare and its making)
   uint64_t next_heap_serial = 1;
-  // The buffer views the title made (native_note_buffer), under their own lock: the title's
-  // threads make views while a scan holds `lock` (run 25: they waited on it up to half their time
-  // while the title loaded). Read by copy (buffer_at).
-  mutable std::mutex buffers_lock;
-  std::vector<BufferView> buffers = std::vector<BufferView>(1);  // index 0: none
-  std::unordered_map<BufferKey, uint32_t, BufferKeyHash> buffer_index;
+  std::atomic<uint64_t> buffer_views{0};  // buffer views the title made (native_note_buffer)
   std::vector<D3D12_SAMPLER_DESC> samplers = std::vector<D3D12_SAMPLER_DESC>(1);
   std::map<std::array<uint8_t, sizeof(D3D12_SAMPLER_DESC)>, uint32_t> sampler_index;
   std::map<uint64_t, std::unique_ptr<HostHeap>> heaps;  // by title address
@@ -377,14 +390,6 @@ struct Native {
 Native& native() {
   static Native* n = new Native;  // never destroyed: threads may still record at exit
   return *n;
-}
-
-// A copy of buffer view `index` (false: none).
-bool buffer_at(const Native& n, uint32_t index, BufferView* out) {
-  std::lock_guard g(n.buffers_lock);
-  if (!index || index >= n.buffers.size()) return false;
-  *out = n.buffers[index];
-  return true;
 }
 
 void count(Count c) { native().counts[c].fetch_add(1, std::memory_order_relaxed); }
@@ -1048,12 +1053,12 @@ struct MakeTimer {
 // it loads the root pointer at +48). The title names a structure this way with buffer views of its
 // records as well as with views of a structure (run 122: 686180d5's t355 a 64-byte view at
 // 0x58f412840). 0: none.
-uint64_t structure_address(const Native& n, const uint32_t* w) {
+uint64_t structure_address(const uint32_t* w) {
   uint64_t address = 0;
   BufferView b;
   if (w[0] == kRecordMagic && (w[1] & 0xFFFF) == kRecordStructure) {
     address = w[2] | (uint64_t{w[3]} << 32);
-  } else if (w[4] == kNativeTag && buffer_at(n, w[5], &b) && b.generation == w[6]) {
+  } else if (buffer_of(w, &b)) {
     address = b.address;
   } else if (w[0] != kRecordMagic && (w[3] >> 30) == 0 && !(w[4] | w[5] | w[6] | w[7])) {
     address = w[0] | (uint64_t{w[1] & 0xFFFFu} << 32);
@@ -1203,22 +1208,16 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     // (structure_address), else of the empty one, never the descriptor's own view (D3D12 walks
     // whatever the slot holds as a structure: a buffer view there faults).
     timer.kind = kMakeStructure;
-    made = rt_structure_view(&h, i, structure_address(n, w), h.cpu(i));
+    made = rt_structure_view(&h, i, structure_address(w), h.cpu(i));
     count(made ? kMadeStructure : kStructureLater);
   } else if (!(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
     timer.kind = kMakeNull;
-  } else if (w[4] == kNativeTag) {
+  } else if (BufferView ours; buffer_of(w, &ours)) {
     timer.kind = kMakeNative;
-    const uint32_t index = w[5], generation = w[6];
-    BufferView b;
-    if (buffer_at(n, index, &b) && b.generation == generation) {
-      if (typed && (b.raw || b.stride)) {
-        count(kTypedOfUntyped, [&] { return std::string(b.raw ? "raw" : "structured") + " view at 0x" + hex(b.address) + " +" + std::to_string(b.bytes); });
-      }
-      made = make_buffer(h, i, view_type, b);
-    } else {
-      count(kBufferUnknown);
+    if (typed && (ours.raw || ours.stride)) {
+      count(kTypedOfUntyped, [&] { return std::string(ours.raw ? "raw" : "structured") + " view at 0x" + hex(ours.address) + " +" + std::to_string(ours.bytes); });
     }
+    made = make_buffer(h, i, view_type, ours);
   } else if (w[0] == kRecordMagic) {
     timer.kind = kMakeRecord;
     if ((w[1] & 0xFFFF) != kRecordNull) count(kRecordView, [&] { return "kind " + std::to_string(w[1] & 0xFFFF) + " as range type " + std::to_string(type); });
@@ -1360,12 +1359,12 @@ void take_released(Native& n) {
 // bind said so); a buffer view as the title made it; else what the slot was made as before (a
 // table's range type); else an SRV (what e7afa6cb declares for each of the 16 textures it picks by
 // index). A table that reads it otherwise makes it so.
-uint32_t scan_type(const Native& n, const HostHeap& h, uint32_t i, const uint32_t* w) {
+uint32_t scan_type(const HostHeap& h, uint32_t i, const uint32_t* w) {
   if (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
   const Slot& s = h.slots[i];
   if (const uint32_t made = s.made; made == kRangeStructure + 1 || made == kRangeTypedSrv + 1 || made == kRangeTypedUav + 1) return made - 1;
   BufferView b;
-  if (w[4] == kNativeTag && buffer_at(n, w[5], &b)) return b.kind;
+  if (buffer_of(w, &b)) return b.kind;
   return s.made ? s.made - 1 : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 }
 
@@ -1451,7 +1450,7 @@ void make_found_shared(Native& n, HostHeap& h, const uint32_t* indices, uint32_t
     read_title(h.address + uint64_t{i} * h.size, w, h.size);
     std::lock_guard one(n.stripe_of(h, i));
     t_need_alone = false;
-    make_slot(n, h, i, scan_type(n, h, i, w), 2);
+    make_slot(n, h, i, scan_type(h, i, w), 2);
     if (t_need_alone) alone.push_back(i);
   }
 }
@@ -1460,26 +1459,19 @@ void make_found_shared(Native& n, HostHeap& h, const uint32_t* indices, uint32_t
 
 void native_note_buffer(uint32_t words[8], uint32_t kind, uint64_t address, uint64_t bytes, uint32_t format, uint32_t stride, bool raw) {
   Native& n = native();
-  const BufferKey key{address, bytes, kind, raw ? 0u : format, raw ? 0u : stride, raw ? 1u : 0u};
-  uint32_t index = 0;
-  {
-    std::lock_guard g(n.buffers_lock);
-    const auto [it, added] = n.buffer_index.emplace(key, static_cast<uint32_t>(n.buffers.size()));
-    if (added) {
-      BufferView b;
-      b.address = address;
-      b.bytes = bytes;
-      b.kind = kind;
-      b.format = key.format;
-      b.stride = key.stride;
-      b.raw = raw;
-      n.buffers.push_back(b);
+  n.buffer_views.fetch_add(1, std::memory_order_relaxed);
+  if (bytes >= kBufferBytesLimit) {  // more than any title memory holds
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+      logf("native: a buffer view of %llu bytes at 0x%s: made of the first 2^40", static_cast<unsigned long long>(bytes), hex(address).c_str());
     }
-    index = it->second;
+    bytes = kBufferBytesLimit - 1;
   }
+  // The V# (words 0-3, encode_buffer_descriptor) holds the address; the rest goes after the tag.
   words[4] = kNativeTag;
-  words[5] = index;
-  words[6] = 1;
+  words[5] = static_cast<uint32_t>(bytes);
+  words[6] = static_cast<uint32_t>(bytes >> 32) | (kind & 3u) << 8 | (raw ? 1u : 0u) << 10 | (raw ? 0u : format) << 16;
+  words[7] = raw ? 0u : stride;
 }
 
 uint64_t native_note_sampler(const D3D12_SAMPLER_DESC& desc) {
@@ -1979,7 +1971,7 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
         uint64_t address = 0, bytes = 0;
         uint32_t stride = 0;
         BufferView b;
-        if (h.type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && w[4] == kNativeTag && buffer_at(n, w[5], &b)) {
+        if (h.type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && buffer_of(w, &b)) {
           address = b.address, bytes = b.bytes, stride = b.stride;
           what = "buffer view 0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " stride " + std::to_string(b.stride) + " format " +
                  std::to_string(b.format) + (b.raw ? " raw" : "") + " kind " + std::to_string(b.kind);
@@ -2348,7 +2340,7 @@ void native_make_written() {
       for (const uint32_t i : alone[k]) {
         uint32_t w[8] = {};
         read_title(v.address + uint64_t{i} * v.size, w, v.size);
-        make_slot(n, *v.heap, i, scan_type(n, *v.heap, i, w), 2);
+        make_slot(n, *v.heap, i, scan_type(*v.heap, i, w), 2);
       }
     }
   }
@@ -2427,7 +2419,7 @@ uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* 
 uint64_t native_structure_at(uint64_t table, uint32_t offset) {
   uint32_t w[8] = {};  // a view descriptor's 32 bytes (native_heap_made: HostHeap::size)
   if (!table || !read_title(table + uint64_t{offset} * sizeof w, w, sizeof w)) return 0;
-  return structure_address(native(), w);
+  return structure_address(w);
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE native_gpu_handle(uint64_t title_handle) {
@@ -2586,10 +2578,7 @@ std::string native_counts() {
   uint64_t shadow_bytes = 0, shadow_copies = 0, shadow_copied = 0, shadows_freed = 0, list_copies = 0;
   {
     std::lock_guard g(n.lock);
-    {
-      std::lock_guard bl(n.buffers_lock);
-      buffers = n.buffers.size() - 1;
-    }
+    buffers = n.buffer_views.load(std::memory_order_relaxed);
     samplers = n.samplers.size() - 1;
     heaps = n.heaps.size();
     shadows = n.shadows.size() - n.free_shadows.size();
@@ -2681,8 +2670,8 @@ std::string native_counts() {
   if (!retyped.empty()) scans += "; slots made as one type and read as another: " + retyped;
   scans += "; slots made again as another range type, their words the same " + std::to_string(n.retyped_same.load(std::memory_order_relaxed)) +
            ", new " + std::to_string(n.retyped_new.load(std::memory_order_relaxed));
-  return "slots made: " + (text.empty() ? std::string("none") : text) + "; views known: " + std::to_string(buffers) + " buffers, " +
-         std::to_string(samplers) + " samplers; title heaps " + std::to_string(heaps) + "; aligned copies of views: " + std::to_string(shadows) +
+  return "slots made: " + (text.empty() ? std::string("none") : text) + "; buffer views the title made " + std::to_string(buffers) +
+         " (each in its descriptor), samplers known " + std::to_string(samplers) + "; title heaps " + std::to_string(heaps) + "; aligned copies of views: " + std::to_string(shadows) +
          " alive in " + format_bytes(shadow_bytes) + ", " + std::to_string(shadows_freed) + " given back, copied " + std::to_string(shadow_copies) +
          " times before submissions and " + std::to_string(list_copies) + " in lists before their draws and dispatches (" +
          std::to_string(n.shadow_list_again.load(std::memory_order_relaxed)) + " of them again after a barrier in the same list)" +

@@ -671,6 +671,184 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
      - The host command lists (1,084) and the RAM the driver keeps for them.
      - The lazy tiles (1.6 GiB).
 
+7. *Run 254 and the host command allocators (2026-12-14; the user: "do memory first", real RAM
+   only, near the console's 8 GB).*
+   - **Run 254** (the heap census, `AMERICAS_HEAP_SITES=1`; stopped as planned at 180,000
+     requests, frame ~1800, process commit 19.3 GiB):
+     - the title keeps 625 command lists alive; our host side holds 1,179 allocators for them,
+       every one made still alive; the driver's command memory in RAM is 1.2 GiB;
+     - our C++ heap, 767 MiB, by site (`scripts\symbolize.py` names them): the storage workers'
+       read buffers 158 MiB (12 blocks), the descriptor shadows' tables 104 MiB (3 blocks),
+       pipelines about 105 MiB, buffer views 72 MiB, the texture table 34 MiB, recordings 67 MiB;
+     - over its last 110 s the heap grew 290 MiB: buffer views +67, recordings +67, the storage
+       buffers +20, the texture table +12; the rest stayed flat;
+     - with the census on the frame rate fell to 4-5 a second (a stack capture every 64 KiB
+       allocated): a switch for measuring only.
+   - **The allocators.**
+     - *Now.* Each console list (`HostList`) keeps its own allocators for its whole life, and makes
+       one more whenever it records while its last is still in flight. An allocator's memory grows
+       with what is recorded from it and is kept at its reset (D3D12). AMD's driver keeps at least
+       a 1 MiB chunk in RAM per allocator (run 223's trace: 619 one-MiB chunks), so 1,179
+       allocators hold 1.2 GiB, though most lists record a few KiB.
+     - *GDK* (ID3D12CommandAllocator::Reset): the title resets an allocator once the GPU runs no
+       list recorded from it; any number of lists record from one allocator, one at a time.
+     - *ref\larp* (crates/larp-gpu/src/allocators.rs): a thread takes an allocator for the frame.
+       Every list it opens in that frame records from it while no other list is recording from it,
+       and a second open list takes a second allocator. Each list holds a lease until its work is
+       done or dropped. Once the frame has moved on and every lease is back, the allocator is reset
+       and goes back to its thread's free allocators: kept per thread, so a busy thread's
+       high-water mark does not spread to the others.
+     - *The design* (host_allocators.cpp):
+       - `HostAllocator`: the D3D12 allocator, plus what lives as long as the commands recorded
+         from it, moved from `HostList::Allocator`: the indirect argument buffers and the shadows
+         its lists keep. Its state: leases out, a list recording, taken by a thread for a frame,
+         the highest submission among its lists.
+       - A recording holds an `AllocatorLease` from `host_begin` until its work is submitted (it
+         gives the submission's fence) or dropped. Dropped means a reset, a lost device, a refused
+         Close, or the part or list destroyed. The lease is RAII: every path that freed an
+         allocator by storing fence 0 now drops the lease.
+       - *Taking*: the first of this thread's allocators for the present frame
+         (`frames_presented`) that no list is recording from; else one of this thread's free
+         ones; else a new one. While no frame is presented (loading), a thread's allocators take
+         its lists for a second at most: their memory grows with every list until their reset.
+       - *Giving back*: at a thread's first take in a new frame, its allocators stop being taken.
+         One that no lease and no recording holds is retired. It is reset once the GPU has passed
+         its highest submission (checked at takes), then goes back to its thread's free
+         allocators, or is let go if that thread has ended.
+       - Free allocators idle for a second (`kIdleMs`, the bindings' pools' rule) are let go.
+       - `HostList` keeps its D3D12 list: once closed and submitted, D3D12 lets it be reset onto
+         any allocator. The lists are not pooled; their count and the driver's memory for them
+         are measured first.
+     - *Expected*: allocators about recording threads × frames in flight, tens instead of 1,179.
+       Most of the driver's 1.2 GiB of command memory goes, and the indirect argument buffers
+       (the scratch kind) with it. The memory owners line counts the allocators: alive, taken,
+       waiting for the GPU, free, made, reset.
+   - **The buffer views.** Each distinct buffer view the title made (address, size, kind, format,
+     stride) got an entry in a table for the process's life: its descriptor carried the entry's
+     index (native_note_buffer). The title makes views at ever new addresses, so the table only
+     grew: 72 MiB at run 254's end, and 67 MiB more in 110 s. But the descriptor's 8 words have
+     room for the whole view: the V# (words 0-3) holds the address. Word 5 and the low byte of
+     word 6 hold the size, which is 40 bits. Word 6 also holds the kind, raw and the format, and
+     word 7 the stride. As on the console, the descriptor is now the view, and the table, its
+     index and its lock are gone (`buffer_of` reads the view back).
+   - **Run 255** (both; stopped as run 254 at 180,000 requests, frame 1962), against run 254 at the
+     same point:
+
+     | | run 254 | run 255 |
+     |---|---|---|
+     | process commit | 19.3 GiB | 17.3 GiB |
+     | the driver's in RAM (command memory) | 1.2 GiB | 658 MiB |
+     | the driver's on the card | 1,021 MiB | 647 MiB |
+     | scratch (indirect argument buffers) | 204 MiB | 80 MiB |
+     | our C++ heap | 767 MiB | 671 MiB |
+     | host allocators alive | 1,179 | 17 (203 made, 3,357 resets, 37,140 recordings) |
+
+     The frame rate was 10-25 a second; no GPU loss, no refused reset. The texture pool was
+     smaller too (3.5 against 4.9 GiB): the runs' scenes were not the same at that point.
+   - **The host lists.** In run 255, at frame 1500, 14 lists had been made, and the driver held
+     32 MiB. At its end 1,158 lists had been made, one or more for each console list, and the
+     driver held 658 MiB: about 0.57 MiB for each list. D3D12 lets a list be reset onto any
+     allocator once it has been executed, so a list is held only from its recording to its
+     submission (or its list's reset). The free ones are shared (`give_host_list`,
+     `take_host_list`: the last given back is taken first) and kept. HostList's spares are gone.
+   - **Run 256** (the shared lists, with a free one let go after a second; stopped at 180,000
+     requests): the driver's command memory fell to 133 MiB (from 658), process commit 17.1 GiB.
+     But 4,128 lists were made and 3,465 let go: the title records a list's worth of work in
+     bursts, so a list let go after a second was made again at the next burst. After frame ~1800
+     the frame rate fell to 2-4 a second, with 12 waits on new pipelines; the scene had more new
+     pipelines than run 255's (compute 952 against 867, mesh 621 against 438), so not all of the
+     fall is the lists. The idle rule is gone for lists (the best part is no part): a free list
+     keeps its share of the driver's memory, but the lists made are bounded by the most held at
+     once (recorded and not yet submitted), as the free ones are taken first; making them again
+     costs more than keeping them.
+   - **The pool census** (run 256, every memory line): of the pool's 49-53 chunks, every one is
+     pinned by a texture in use that cannot move (a placed texture, or an array). Compacting by
+     moving gives back nothing; it would take placed textures that can move (a new resource and
+     every view of it rewritten), which is not worth its parts while the chunks are this full.
+     No rule acts on the census; it stays in the memory line as the measure.
+   - **The title's budget, kept for the title.** Runs 247-253 ended at the PC's commit limit with
+     the safety net never having fired: the textures' commit room was the process's room, and
+     our copies filled what the title's next allocations needed. The commit room for textures now
+     leaves out the title's budget left (`hle::title_budget_left`: the console's title memory,
+     7,776 MiB on Series S, less what the title holds: physical pages, committed virtual memory
+     and its heap). The textures' limit line says how much is kept.
+   - **Run 257** (the lists kept, the reserve): the game crawled from 30,000 requests on, at
+     0.2-2.4 frames a second where runs 255 and 256 ran 18-28, with the GPU idle and the game on
+     about one core. The reserve asked the title's committed memory at each texture made
+     (`texture_room`), and `committed_bytes` walked every one of the title's allocations with
+     VirtualQuery under the title memory's lock, which the game's own allocations and faults
+     wait on. It is now counted at the title's commits and frees (`TitleMemory::allocate` and
+     `free` measure the pages they change), and the physical pages come from their atomic count:
+     asking costs nothing. The memory owners line shows the count beside the walk's figure. The
+     lists kept did their part: 12 host lists made in all (run 256: 4,128). The menus took 94
+     presses where runs 255 and 256 took 9.
+   - **Run 258** (the count; the region census on; stopped at 180,000 requests). Its frame rate is
+     runs 255's and 256's: 17-28 a second to 100,000 requests, then 3-4 in the world's load,
+     where all three slow alike. So run 256's late slowdown was the scene, not its lists. The
+     menus took 8 presses. Process commit 17.5 GiB at the end.
+     - The lists kept cost memory: 324 made, 232 of them free at the end, and the driver's
+       command memory 330 MiB, against run 256's 133 MiB with the one-second rule at the same
+       frame rate. The rule is back for lists.
+     - *The region census* (`AMERICAS_REGION_SITES=1`, memory/region_sites.cpp: every loaded
+       module's imported VirtualAlloc, VirtualFree and its heap calls for blocks of a MiB or more
+       go through ours, which keep each allocation's maker). The memory owners' "rest", 2.3 GiB:
+       - **the game's APU heap, 254 MiB** in two blocks (ApuAlloc). The title asks
+         ApuCreateHeap for 255 MiB cached and 2.2 MiB non-cached; the GDK says the console makes
+         that heap once, from the title's memory, for its wave assets and queues. It is the
+         game's, as on the console: counted as the game's now (`hle::apu_heap_bytes`);
+       - the storage workers' buffers, 83 MiB in 12 (the load never paused: their idle rule
+         had no chance);
+       - the native views' host-heap shadows, 104 MiB (ours, counted in our C++ heap);
+       - D3D12's command list objects, 25 MiB for 406 lists;
+       - the driver's own allocations, about 50 MiB;
+       - heap segments, 1.8 GiB in 178 allocations, "not seen": the process heap and the
+         driver's heaps, with their free space. Run 259 samples every module's heap blocks (one
+         each time a MiB is allocated on a thread) to split them by module.
+   - **Run 259** (the one-second rule back for lists; every module's heap blocks sampled; stopped at
+     180,000 requests, frame ~2050, process commit 17.3 GiB). Its frame rate is runs 256's and
+     258's: 26, then 19, then 3.4 a second in the world's load.
+     - *Lists*: 2,025 made, 1,737 let go idle, 284 free at the end; the driver's command memory
+       216 MiB (run 258, lists kept: 330 MiB; run 256: 133 MiB).
+     - *The heap blocks by maker* (one block sampled each time a MiB is allocated on a thread,
+       kept until it is freed; D3D12's frames named with Microsoft's public symbols, ours with
+       `scripts\symbolize.py`): 1.8 GiB.
+       - Ours, 838 MiB: the game's APU heap 254; the host heaps' shadows 104 (sized to the lifted
+         programs' 2^21 view slots, as the D3D12 heap must be: the title's heap has 1,245,184, so
+         42 MiB of them shadow slots the title cannot write; the size is the programs' interface,
+         changed only with a recompile); the console pipelines 66; the storage workers' buffers
+         47; recordings 34; the texture table 23.
+       - D3D12, 560 MiB: the runtime's object for each placed texture, 218 MiB (40,949 textures
+         alive: about 5.4 KiB each, CreatePlacedResource); for each reserved buffer, 120 MiB
+         (CreateReservedResource: the 25 one-GiB mirrors of the title's GPU addresses, every
+         address in two of them, and the lazy pool's chunks; about 300 bytes a 64 KiB tile);
+         pipelines 87 MiB (CreatePipelineState); DRED's breadcrumbs for its command lists 31 MiB.
+       - AMD's driver, 429 MiB (its largest site 152 MiB; no public symbols).
+     - So the C++ heaps follow what we keep on the card: a texture alive costs its D3D12 object
+       besides its copy, a mirror its tile table.
+   - **Where it stands** (run 259 at 180,000 requests: 17.3 GiB of process commit, and the game's
+     physical pages, 4.4 GiB touched, beside it in their section; 21.7 GiB in all):
+     - the game, 7.8 GiB: its physical pages, its allocations 3.0, its images 0.18, its APU heap
+       0.25. That is the console's Series S budget, all of it the game's;
+     - on the card, 10.1 GiB in the ledger: textures 4.9 (copies in the PC's layouts, 1.3 GiB of
+       them over bytes another texture's copy holds too), targets 2.2 (one copy: the title never
+       commits most of their memory on the CPU side), lazy tiles 1.2, ray-tracing structures 0.87,
+       card pages 0.77 (the one copy of the pages storage writes), scratch 0.18; the driver's 0.56;
+     - in RAM besides: the driver's and Windows' heaps 1.9 GiB, ours 0.9 GiB, uploads 0.32.
+
+     A D3D12 texture cannot be read in the console's layouts, so what the GPU samples is a second
+     copy of the title's bytes (memory-plan, "One copy per byte"). The textures and the lazy tiles,
+     6.1 GiB, are that second copy. Bringing them to one copy needs the programs to read title
+     memory in its own layouts: a GPU redesign, a prototype first, and the user's decision.
+   - **The storage workers' buffers.** Each worker kept its three buffers (the source, zlib's
+     output, BCPack's) at their largest until a request passed 64 MiB. A worker with no request
+     for a second now gives them back (the pools' rule). The console decompresses through the
+     title's staging buffer (32 MiB here).
+   - **The pool's free tiles, measured first.** The memory line now says what keeping the pool's
+     free tiles to one chunk (the pool's growth step) would give back: the chunks no texture in use
+     pins (one that cannot move: placed, arrays), the emptiest first, whose textures in use fit in
+     the others' free tiles. The safety net's draining is now one function (`drain_chunks`), which
+     both use. No rule acts yet.
+
 **What ReBAR changes.** The upkeeps' staging (512 MiB of RAM) and the upload ring (512 MiB) can
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
 commit for video memory, so every GiB less on the card is a GiB less commit.
