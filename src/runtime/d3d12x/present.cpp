@@ -16,13 +16,19 @@
 #include <d3d12.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
-#include <vector>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "core/text.h"
 #include "runtime/d3d12x/commands.h"
@@ -244,20 +250,112 @@ static bool show_planes(UINT plane_count, const PlaneParameters* planes, const c
   return shown;
 }
 
-HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* planes_in, const void* /*parameters*/) {
-  const auto* planes = static_cast<const PlaneParameters*>(planes_in);
-  trace(self, 32, "PresentX", plane_count, reinterpret_cast<uint64_t>(planes_in), 0);
-  trace_frame_event("present %llu begins", static_cast<unsigned long long>(frames_presented() + 1));
-  run_held_queues_for_present();  // the image is drawn by what the queues still hold
-  trace_frame_event("present: what the queues held is submitted");
-  const bool shown = show_planes(plane_count, planes, nullptr);
-  count_frame(shown);
-  // AMERICAS_REPLAY: at the frame captured, the title stands still here (its render thread holds
-  // the title's own lock) while the frame lab replays that frame on request.
-  if (replay_lab_due()) {
-    replay_lab([plane_count, planes](const char* shot) { show_planes(plane_count, planes, shot); });
+namespace {
+
+// A present's planes as queued: the title's parameters and what they point to, copied (the title
+// may fill its arrays again once PresentX returns).
+struct QueuedPresent {
+  std::vector<PlaneParameters> planes;
+  std::vector<std::vector<Object*>> resources;
+  std::vector<std::vector<D3D12_RECT>> rects;
+  std::vector<std::array<float, 4>> places;
+};
+
+std::shared_ptr<QueuedPresent> copy_planes(UINT plane_count, const PlaneParameters* planes) {
+  auto q = std::make_shared<QueuedPresent>();
+  if (!planes) plane_count = 0;
+  q->planes.assign(planes, planes + plane_count);
+  q->resources.resize(plane_count);
+  q->rects.resize(plane_count);
+  q->places.resize(plane_count);
+  for (UINT k = 0; k < plane_count; ++k) {
+    PlaneParameters& p = q->planes[k];
+    const uint32_t n = p.resources ? p.resource_count : 0;
+    q->resources[k].assign(p.resources, p.resources + n);
+    if (p.source_rects) q->rects[k].assign(p.source_rects, p.source_rects + n);
+    p.resources = q->resources[k].data();
+    p.source_rects = p.source_rects ? q->rects[k].data() : nullptr;
+    if (p.destination) {
+      std::memcpy(q->places[k].data(), p.destination, sizeof(float) * 4);  // D3D12XBOX_VIEW_RECT
+      p.destination = q->places[k].data();
+    }
   }
-  frame_present();
+  return q;
+}
+
+// The resources of the presents queued and not shown yet: PresentX waits while one of its own is
+// among them, as the console's does without D3D12XBOX_PRESENT_FLAG_DO_NOT_WAIT ("currently
+// displayed or queued for presentation"). That bounds how far the title runs ahead of its
+// presents: its swap resources.
+std::mutex g_queued_lock;
+std::condition_variable g_queued_changed;
+std::multiset<const Object*> g_queued;
+
+}  // namespace
+
+// PresentX (the GDK: the swap resources are "queued for presentation"): an op of the queue it is
+// called on, behind the queue's work and its waits (queue.cpp). The title's graphics lists wait
+// for a word its CPU's write-back job stores (the CPU gate, ref\larp queue.rs), and nothing on its
+// CPU waits for that job before the frame's PresentX; run at the call, the frame's work went past
+// the gate unmet on the previous frame's data (docs/notes/picture-audit.md 22: ghosts of the shot
+// before in the depth of field).
+HRESULT WINAPI queue_present_x(Object* self, UINT plane_count, const void* planes_in, const void* /*parameters*/) {
+  trace(self, 32, "PresentX", plane_count, reinterpret_cast<uint64_t>(planes_in), 0);
+  const std::shared_ptr<QueuedPresent> frame = copy_planes(plane_count, static_cast<const PlaneParameters*>(planes_in));
+  {
+    std::unique_lock g(g_queued_lock);
+    g_queued_changed.wait(g, [&] {
+      for (const auto& rs : frame->resources) {
+        for (const Object* r : rs) {
+          if (g_queued.count(r)) return false;
+        }
+      }
+      return true;
+    });
+    for (const auto& rs : frame->resources) g_queued.insert(rs.begin(), rs.end());
+  }
+  // The frame lab stops the title at the captured frame's present: near it, this thread waits for
+  // its present to run and then goes on as before (picture, frame counted, lab, frame ended).
+  const bool lab = replay_capture_soon();
+  struct Done {
+    std::mutex lock;
+    std::condition_variable changed;
+    bool done = false;
+  };
+  const auto done = std::make_shared<Done>();
+  trace_frame_event("present %llu queued", static_cast<unsigned long long>(frames_presented() + 1));
+  queue_present(self, [frame, lab, done] {
+    trace_frame_event("present %llu runs", static_cast<unsigned long long>(frames_presented() + 1));
+    const bool shown = show_planes(static_cast<UINT>(frame->planes.size()), frame->planes.data(), nullptr);
+    count_frame(shown);
+    if (!lab) frame_present();
+    {
+      std::lock_guard g(g_queued_lock);
+      for (const auto& rs : frame->resources) {
+        for (const Object* r : rs) {
+          if (const auto it = g_queued.find(r); it != g_queued.end()) g_queued.erase(it);
+        }
+      }
+    }
+    g_queued_changed.notify_all();
+    {
+      std::lock_guard g(done->lock);
+      done->done = true;
+    }
+    done->changed.notify_all();
+  });
+  if (lab) {
+    {
+      std::unique_lock g(done->lock);
+      done->changed.wait(g, [&] { return done->done; });
+    }
+    // AMERICAS_REPLAY: at the frame captured, the title stands still here (its render thread holds
+    // the title's own lock) while the frame lab replays that frame on request.
+    if (replay_lab_due()) {
+      replay_lab([frame](const char* shot) { show_planes(static_cast<UINT>(frame->planes.size()), frame->planes.data(), shot); });
+    }
+    frame_present();
+  }
   return S_OK;
 }
 

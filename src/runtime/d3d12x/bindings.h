@@ -133,5 +133,8 @@ bool bindings_image_views(const uint32_t words[8], uint32_t views[3], uint32_t* 
 
 // (Diagnosis) The T#s made so far whose memory starts in [at, at + size): logged.
 void bindings_report_views_in(uint64_t at, uint64_t size, const char* what);
+// (Diagnosis) What a view slot of the bindings shows: the texture of ours behind it, where it came
+// from (the GPU's own, made from title memory, a copy of a target) and how fresh it is.
+std::string bindings_view_story(uint32_t view);
 
 }  // namespace am::rt::d3d12x

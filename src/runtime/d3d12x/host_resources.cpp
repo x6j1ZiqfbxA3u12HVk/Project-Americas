@@ -270,6 +270,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   if (!resource_memory(console_resource, &d, &address)) return nullptr;
   if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !(d.Flags & kGpuWritten)) return nullptr;
   const bool depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+  const D3D12_RESOURCE_DESC raw = d;  // as the title made it (the aliasing line below)
   if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
     // A depth texture shaders may also write: the views its memory had before it came.
     D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(d);
@@ -329,13 +330,17 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
         D3D12_RESOURCE_DESC od{};
         uint64_t at = 0;
         if (other == console_resource || !texture || !resource_memory(other, &od, &at) || at != address) continue;
-        const std::string kind = std::to_string(d.Width) + "x" + std::to_string(d.Height) + "f" + std::to_string(d.Format) + "/" +
-                                 std::to_string(od.Width) + "x" + std::to_string(od.Height) + "f" + std::to_string(od.Format);
-        if (!told.insert(kind).second || told.size() > 64) continue;
-        logf("gpu: aliased host textures at 0x%llx: #%04llx %llux%u format %u flags 0x%x and #%04llx %llux%u format %u flags 0x%x",
-             static_cast<unsigned long long>(address), static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_resource) >> 4) & 0xFFFF),
-             static_cast<unsigned long long>(d.Width), d.Height, d.Format, d.Flags, static_cast<unsigned long long>((reinterpret_cast<uint64_t>(other) >> 4) & 0xFFFF),
-             static_cast<unsigned long long>(od.Width), od.Height, od.Format, od.Flags);
+        const auto shape_text = [](const D3D12_RESOURCE_DESC& x) {
+          char t[128];
+          std::snprintf(t, sizeof t, "%llux%u x%u, %u mips, %u samples, format %u, flags 0x%x", static_cast<unsigned long long>(x.Width), x.Height,
+                        x.DepthOrArraySize, x.MipLevels, x.SampleDesc.Count, x.Format, x.Flags);
+          return std::string(t);
+        };
+        const std::string a = shape_text(raw), b = shape_text(od);
+        if (!told.insert(a + "/" + b).second || told.size() > 64) continue;
+        logf("gpu: aliased host textures at 0x%llx: #%04llx %s and #%04llx %s", static_cast<unsigned long long>(address),
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(console_resource) >> 4) & 0xFFFF), a.c_str(),
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(other) >> 4) & 0xFFFF), b.c_str());
       }
     }
   }
@@ -632,6 +637,7 @@ ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc, con
   // The rank of a texture there for `like`: 2 shaped as it, 1 its size, 0 another; the latest made
   // of the best (the multimap keeps each address's entries in the order made).
   ID3D12Resource* best = nullptr;
+  const void* best_console = nullptr;
   D3D12_RESOURCE_DESC best_desc{};
   int best_rank = -1;
   for (auto [it, end] = h.at_address.equal_range(address); it != end; ++it) {
@@ -644,10 +650,24 @@ ID3D12Resource* host_texture_at(uint64_t address, D3D12_RESOURCE_DESC* desc, con
       const D3D12_RESOURCE_DESC hd = t->second->GetDesc();
       rank = gpu_texture_serves(hd, *like) ? 2 : hd.Width == like->Width && hd.Height == like->Height ? 1 : 0;
     }
+    if (best && best != t->second.Get() && rank == best_rank) {
+      // (diagnosis) Two textures of ours for one title address, equally fit: the read takes the
+      // latest made, and whatever writes through the other is never seen by it.
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
+        logf("gpu: a read at 0x%llx finds two host textures equally fit: #%04llx (console #%04llx, %llux%u format %u) and #%04llx (console #%04llx, "
+             "%llux%u format %u); the latter taken",
+             static_cast<unsigned long long>(address), static_cast<unsigned long long>((reinterpret_cast<uint64_t>(best) >> 4) & 0xFFFF),
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(best_console) >> 4) & 0xFFFF), static_cast<unsigned long long>(best_desc.Width),
+             best_desc.Height, best_desc.Format, static_cast<unsigned long long>((reinterpret_cast<uint64_t>(t->second.Get()) >> 4) & 0xFFFF),
+             static_cast<unsigned long long>((reinterpret_cast<uint64_t>(it->second) >> 4) & 0xFFFF), static_cast<unsigned long long>(d.Width), d.Height, d.Format);
+      }
+    }
     if (rank >= best_rank) {
       best = t->second.Get();
       best_desc = d;
       best_rank = rank;
+      best_console = it->second;
     }
   }
   if (best && desc) *desc = best_desc;

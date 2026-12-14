@@ -183,6 +183,9 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
 bool replay_lab_due();
 // The frame lab is capturing the frame being recorded; a draw of the world's tiled lighting in it.
 bool replay_capturing();
+// The lab captures one of the next few frames: PresentX then waits for its queued present to run,
+// so the lab stops the title at the captured frame's present (present.cpp).
+bool replay_capture_soon();
 void replay_note_world_draw();
 // The lab's "debug" (AMERICAS_DEBUG_BUFFER's slots now).
 void report_debug_buffer_now();
@@ -234,8 +237,10 @@ std::string describe_list_work(const ListWork& w);
 void after_submitted_work(void (*reach)(void* object, uint64_t value), void* object, uint64_t value);
 // queue.cpp: memory values or fences changed (a held queue may go on).
 void queue_values_changed();
-// queue.cpp: at a present, everything the queues hold runs now (waits not met are passed).
-void run_held_queues_for_present();
+// queue.cpp: PresentX's op on its queue (`queue`, the title's queue object): `present` runs once
+// the queue's work before it has gone to the host GPU, its waits met, on the title's thread at once
+// when the queue holds nothing, else on the held queues' thread.
+void queue_present(void* queue, std::function<void()> present);
 // AMERICAS_TRACE_FRAMES=<frame> (diagnosis): from that frame on, for 3 frames, what the queues,
 // the value writes, the fences and the presents do, each line with the milliseconds since the
 // trace began ("trace:" lines). frame_traced says whether a frame is being traced now.

@@ -90,6 +90,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -127,6 +128,8 @@ std::map<const Recording*, size_t> g_index;        // the list each recording la
 uint64_t g_commands = 0;
 std::atomic<bool> g_ran{false};  // the lab ran (again only after "resume <n>")
 std::atomic<uint64_t> g_again{UINT64_MAX};  // "resume <n>": the frame to capture next
+// The switches the lab's `set` changed, with their values before (none: unset); the lab's thread only.
+std::map<std::string, std::optional<std::string>> g_set_before;
 std::atomic<bool> g_count_live{false};        // "count-live": the armed counts are logged at the capture
 std::atomic<bool> g_in_lab{false};            // the title stands still in the lab now
 std::atomic<bool> g_key_resume{false};        // the freeze key, pressed while the title stood still
@@ -325,6 +328,13 @@ void replay_note_piece(const Recording& r, uint32_t from) {
 
 bool replay_capturing() { return capturing(); }
 
+bool replay_capture_soon() {
+  if (g_ran.load(std::memory_order_relaxed)) return false;
+  const uint64_t t = target_frame();
+  // A few: the presents the title may have queued (its swap resources) and this one.
+  return t != UINT64_MAX && t <= frames_presented() + 4;
+}
+
 void replay_note_world_draw() {
   if (capturing()) g_world_seen.store(true, std::memory_order_relaxed);
 }
@@ -449,9 +459,20 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   struct Leave {
     ~Leave() { g_in_lab = false; }
   } leave;
+  // The switches the lab set go back to their values before it when the title goes on for good
+  // (a describe or a skip left on slowed the title's binds fourfold for the rest of run
+  // play-hunt-5; run play-hunt-6 went on through F9 with its describe still set).
+  const auto give_back_switches = [] {
+    for (const auto& [name, before] : g_set_before) {
+      SetEnvironmentVariableA(name.c_str(), before ? before->c_str() : nullptr);
+      logf("lab: %s given back (%s)", name.c_str(), before ? before->c_str() : "unset");
+    }
+    g_set_before.clear();
+  };
   for (;;) {
     Sleep(250);
     if (g_key_resume.exchange(false)) {
+      give_back_switches();
       logf("lab: the freeze key (F9): the title goes on");
       return;
     }
@@ -704,8 +725,15 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         if (eq == std::string::npos) {
           logf("lab: set NAME=VALUE, not \"%s\"", pair.c_str());
         } else {
-          SetEnvironmentVariableA(pair.substr(0, eq).c_str(), pair.substr(eq + 1).c_str());
-          logf("lab: %s set (switches read once keep their first value)", pair.c_str());
+          const std::string name = pair.substr(0, eq);
+          if (!g_set_before.count(name)) {
+            // Its value before the lab's first `set` of it: given back when the title goes on.
+            char before[1024] = {};
+            const DWORD got = GetEnvironmentVariableA(name.c_str(), before, sizeof before);
+            g_set_before[name] = got && got < sizeof before ? std::optional<std::string>(before) : std::nullopt;
+          }
+          SetEnvironmentVariableA(name.c_str(), pair.substr(eq + 1).c_str());
+          logf("lab: %s set (switches read once keep their first value; given back at `resume`)", pair.c_str());
         }
       } else if (what == "resume" || what == "count-live") {
         // "resume <n>": the title goes on for n frames, then the lab captures that frame and
@@ -739,6 +767,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
                static_cast<unsigned long long>(g_again.load()));
           g_ran = false;
         } else {
+          give_back_switches();
           logf("lab: the title goes on");
         }
         return;

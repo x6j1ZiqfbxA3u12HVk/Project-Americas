@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <mmdeviceapi.h>
 #include <spatialaudioclient.h>
 // The device's name key, defined in this file.
@@ -90,6 +91,26 @@ std::string spatial_steps(IMMDevice* device) {
   return b;
 }
 
+// AMERICAS_MUTE=1 (test runs, scripts\run-game.ps1 -Mute): the process's audio session on the device
+// muted, the title's streams with it. Set either way at each setup, so a mute (which Windows keeps
+// for the program) never carries into a run without the switch.
+void set_mute(IMMDevice* device) {
+  char v[8] = {};
+  const bool mute = GetEnvironmentVariableA("AMERICAS_MUTE", v, sizeof v) && v[0] == '1';
+  IAudioSessionManager* sessions = nullptr;
+  HRESULT hr = device->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&sessions));
+  if (SUCCEEDED(hr) && sessions) {
+    ISimpleAudioVolume* volume = nullptr;
+    hr = sessions->GetSimpleAudioVolume(nullptr, FALSE, &volume);  // the process's default session
+    if (SUCCEEDED(hr) && volume) {
+      hr = volume->SetMute(mute, nullptr);
+      volume->Release();
+    }
+    sessions->Release();
+  }
+  if (mute || FAILED(hr)) logf("audio: the title's sound %s (0x%08lx)", mute ? "muted (AMERICAS_MUTE=1)" : "unmuted", hr);
+}
+
 }  // namespace
 
 void audio_output_set_up(bool succeeded, void* device, uint32_t headphones, uint32_t device_changed, uint32_t force_stereo) {
@@ -99,6 +120,7 @@ void audio_output_set_up(bool succeeded, void* device, uint32_t headphones, uint
   if (succeeded) {
     logf("audio: the title's output: %s (%s; headphones %u, device changed %u, force stereo %u)", name.c_str(), mix.c_str(), headphones,
          device_changed, force_stereo);
+    if (d) set_mute(d);
     return;
   }
   logf("audio: the title's output setup failed on %s (%s; headphones %u, device changed %u, force stereo %u): %s; the title runs "

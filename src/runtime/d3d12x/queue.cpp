@@ -7,7 +7,8 @@
 // 2 s is let go, and a queue's Wait in 10 s, both logged. A list executed before its Close holds
 // its queue until the Close, as the console's asynchronous execution does (its later work backs
 // up behind it). Held lists are kept as their work (take_list_work), so the title may Reset and
-// record a list again before its queue gets to it.
+// record a list again before its queue gets to it. A present (PresentX) is an op of its queue
+// too: it shows the frame once the queue's work before it has gone, waits and all (present.cpp).
 //
 // Slot numbers: D3D12's order where the game's calls agree with it (ID3D12Fence, the start of
 // ID3D12CommandQueue); the rest stay probes until the game shows what they are. Implemented slots
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -168,16 +170,16 @@ const Kind& fence_kind() {
 
 // ---- command queue ----
 
-// A queue's work in order: lists to submit, a signal, a wait.
+// A queue's work in order: lists to submit, a signal, a wait, a present.
 struct QueueOp {
-  enum Kind : uint8_t { kExecute, kSignal, kWait } kind = kExecute;
+  enum Kind : uint8_t { kExecute, kSignal, kWait, kPresent } kind = kExecute;
   std::vector<void*> lists;  // kExecute, run at once: still to submit
   std::vector<std::shared_ptr<ListWork>> works;  // kExecute, held: their work, still to submit
   Fence* fence = nullptr;    // kSignal, kWait (referenced while held)
   uint64_t value = 0;
   uint64_t held_since = 0;   // the tick its head list's waits were first not met
   uint64_t open_since = 0;   // the tick its head list was first found not closed
-  bool forced = false;       // kWait: let go at a present
+  std::function<void()> present;  // kPresent: shows the frame (present.cpp)
 };
 
 struct Queue : Object {
@@ -301,7 +303,7 @@ bool run_op(QueueOp& op) {
       issue_signal(op.fence, op.value);
       return true;
     case QueueOp::kWait: {
-      if (op.fence->issued.load() >= op.value || op.forced || batch_signal_meets(op.fence, op.value)) return true;  // the host queue's order does the rest
+      if (op.fence->issued.load() >= op.value || batch_signal_meets(op.fence, op.value)) return true;  // the host queue's order does the rest
       if (!op.held_since) op.held_since = now;
       if (now - op.held_since < 10000) return false;
       static std::atomic<int> told{0};
@@ -311,6 +313,11 @@ bool run_op(QueueOp& op) {
       }
       return true;
     }
+    case QueueOp::kPresent:
+      // After the work before it: the parts gathered so far go to the host GPU first.
+      if (part_batch_open()) flush_part_batch();
+      op.present();
+      return true;
     case QueueOp::kExecute: {
       if (!op.works.empty()) return run_held_lists(op, now);
       // Straight from the title: the lists that are closed and whose every wait is met go now;
@@ -359,6 +366,7 @@ std::string describe_held_queues(const Queue* holding) {
       switch (op.kind) {
         case QueueOp::kSignal: text += " [signal " + std::to_string(op.value) + "]"; break;
         case QueueOp::kWait: text += " [wait fence for " + std::to_string(op.value) + ", issued " + std::to_string(op.fence->issued.load()) + "]"; break;
+        case QueueOp::kPresent: text += " [present]"; break;
         case QueueOp::kExecute:
           text += " [execute " + std::to_string(op.works.size()) + " lists";
           if (!op.works.empty()) text += ": " + describe_list_work(*op.works.front());
@@ -432,101 +440,7 @@ void run_held_queues() {
   }
 }
 
-// AMERICAS_WAIT_FORCE=0 (diagnosis): a present does not run what queues hold.
-bool present_forces() {
-  static const bool on = [] {
-    char text[8] = {};
-    return !(GetEnvironmentVariableA("AMERICAS_WAIT_FORCE", text, sizeof text) && text[0] == '0');
-  }();
-  return on;
-}
-
-// Forces the front op of `q` past what it waits for (its queue's lock held): a fence wait is
-// passed, a list's memory-value wait let go. False if nothing could be (an open list).
-bool force_front(Queue* q) {
-  if (q->held.empty()) return false;
-  QueueOp& op = q->held.front();
-  if (op.kind == QueueOp::kWait) {
-    op.forced = true;
-    return true;
-  }
-  if (op.kind != QueueOp::kExecute || op.works.empty()) return false;
-  ListWork& w = *op.works.front();
-  if (!list_work_closed(w) || list_work_done(w)) return false;
-  let_go_list_work_wait(w);
-  op.held_since = 0;
-  return true;
-}
-
-// Runs the queues' held ops that can run, in each queue's order, until none moves; whether every
-// queue is empty after.
-bool run_held_once(const std::vector<Queue*>& queues) {
-  bool moved = true, empty = true;
-  while (moved) {
-    moved = false;
-    empty = true;
-    for (Queue* q : queues) {
-      std::lock_guard g(q->lock);
-      t_locked_queue = q;
-      intake_into_held(q);
-      begin_part_batch();
-      while (!q->held.empty() && run_op(q->held.front())) {
-        release_op(q->held.front(), true);
-        q->held.pop_front();
-        moved = true;
-      }
-      end_part_batch();
-      t_locked_queue = nullptr;
-      empty = empty && q->held.empty();
-    }
-  }
-  return empty;
-}
-
 }  // namespace
-
-// At a present, what the queues still hold runs now, whatever it waits for: a wait is not kept
-// across frames (the frame's image is drawn by that work, and the title's next frame does not
-// meet a wait of this one's). Each queue's work keeps its order; waits are forced one at a time
-// (the oldest queue's front first), so whatever a forced part writes meets the others' waits in
-// the normal way.
-void run_held_queues_for_present() {
-  if (!present_forces()) return;
-  std::vector<Queue*> queues;
-  {
-    std::lock_guard g(g_held_lock);
-    for (Queue* q : g_held) {
-      add_ref(q);
-      queues.push_back(q);
-    }
-  }
-  if (queues.empty()) return;
-  static std::atomic<uint64_t> forced_count{0};
-  uint64_t forced = 0;
-  for (int step = 0; step < 4096 && !run_held_once(queues); ++step) {
-    bool any = false;
-    for (Queue* q : queues) {
-      std::lock_guard g(q->lock);
-      if (force_front(q)) {
-        any = true;
-        ++forced;
-        break;
-      }
-    }
-    if (!any) break;  // only open lists left: their queues wait for the Close
-  }
-  if (forced) {
-    start_frame_trace_soon();  // AMERICAS_TRACE_FRAMES=auto
-    const uint64_t total = forced_count.fetch_add(forced, std::memory_order_relaxed) + forced;
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-      logf("d3d12x: a present ran what its queues held: %llu waits passed unmet (%llu so far)", static_cast<unsigned long long>(forced),
-           static_cast<unsigned long long>(total));
-    }
-  }
-  for (Queue* q : queues) release(q);
-  queue_values_changed();
-}
 
 namespace {
 
@@ -547,7 +461,10 @@ void queue_op(Queue* q, QueueOp op) {
   if (!g.owns_lock()) {
     // Busy: the op goes behind the queue's work through its intake, and the title goes on.
     trace_frame_event("queue %p (type %u): %s: into the intake (the queue is busy)", static_cast<void*>(q), q->desc[0],
-                      op.kind == QueueOp::kExecute ? "execute" : op.kind == QueueOp::kSignal ? "signal" : "wait");
+                      op.kind == QueueOp::kExecute  ? "execute"
+                      : op.kind == QueueOp::kSignal ? "signal"
+                      : op.kind == QueueOp::kWait   ? "wait"
+                                                    : "present");
     for (void* l : op.lists) op.works.push_back(take_list_work(l));
     op.lists.clear();
     if (op.fence) add_ref(op.fence);
@@ -570,7 +487,8 @@ void queue_op(Queue* q, QueueOp op) {
   trace_frame_event("queue %p (type %u): %s%s: %s", static_cast<void*>(q), q->desc[0],
                     kind == QueueOp::kExecute ? ("execute " + std::to_string(lists) + " lists").c_str()
                     : kind == QueueOp::kSignal ? ("signal " + std::to_string(value)).c_str()
-                                               : ("wait for fence value " + std::to_string(value)).c_str(),
+                    : kind == QueueOp::kWait   ? ("wait for fence value " + std::to_string(value)).c_str()
+                                               : "present",
                     "", ran ? "done now" : was_held ? ("held behind " + std::to_string(q->held.size()) + " ops").c_str() : "held (not ready)");
   if (ran) return;
   // Held: its lists' work is taken now (or at their Close), as the title may reset them.
@@ -606,6 +524,17 @@ HRESULT WINAPI queue_wait(Queue* self, Object* fence, UINT64 value) {
   queue_op(self, std::move(op));
   return S_OK;
 }
+
+}  // namespace
+
+void queue_present(void* queue, std::function<void()> present) {
+  QueueOp op;
+  op.kind = QueueOp::kPresent;
+  op.present = std::move(present);
+  queue_op(static_cast<Queue*>(queue), std::move(op));
+}
+
+namespace {
 
 HRESULT WINAPI queue_get_timestamp_frequency(Queue* self, UINT64* frequency) {
   trace(self, 18, "GetTimestampFrequency", reinterpret_cast<uint64_t>(frequency), 0, 0);

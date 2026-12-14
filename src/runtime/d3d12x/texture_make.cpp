@@ -2011,6 +2011,44 @@ void bindings_report_views_in(uint64_t at, uint64_t size, const char* what) {
   }
 }
 
+std::string bindings_view_story(uint32_t view) {
+  if (!view) return "no view";
+  Bindings& b = bindings();
+  // Asked under the native lock: the bindings' lock is tried, not waited for (whoever holds it may
+  // wait for the native lock).
+  std::unique_lock g(b.lock, std::defer_lock);
+  for (int k = 0; k < 50 && !g.try_lock(); ++k) Sleep(1);
+  if (!g.owns_lock()) return "view " + std::to_string(view) + " (the bindings busy)";
+  // d3dcommon.h's WKPDID_D3DDebugObjectNameW (where SetName keeps the name).
+  static constexpr GUID kName = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
+  const auto name_of = [](ID3D12Resource* r) -> std::string {
+    if (!r) return "none";
+    wchar_t w[160] = {};
+    UINT size = sizeof w - sizeof w[0];
+    std::string out = "#" + hex((reinterpret_cast<uint64_t>(r) >> 4) & 0xFFFF);
+    if (SUCCEEDED(r->GetPrivateData(kName, &size, w))) out += " \"" + narrow(w) + "\"";
+    return out;
+  };
+  std::string out = "view " + std::to_string(view);
+  for (const auto& c : b.target_copies) {
+    if (c.view == view) return out + ": a copy of render target " + name_of(c.target.Get()) + ", copied after each pass that draws into it";
+  }
+  if (const Texture* t = b.texture_of_view(view)) {
+    const auto hv = b.host_views.find(view);
+    const bool gpu_own = hv != b.host_views.end() && hv->second == t->resource.Get();
+    char line[320];
+    std::snprintf(line, sizeof line, ": %llux%u x%u format %u at 0x%llx, host %s, %s; levels from %u; last used %llu frames ago; %s%s",
+                  static_cast<unsigned long long>(t->desc.Width), t->desc.Height, t->desc.DepthOrArraySize, t->desc.Format,
+                  static_cast<unsigned long long>(t->address), name_of(t->resource.Get()).c_str(),
+                  gpu_own ? "the GPU's own" : "made from title memory", t->first_level,
+                  static_cast<unsigned long long>(b.frames - std::min(b.frames, t->last_use)), t->uploaded ? "uploaded" : "never uploaded",
+                  t->dirty ? ", changed since" : "");
+    return out + line;
+  }
+  if (const auto hv = b.host_views.find(view); hv != b.host_views.end()) return out + ": the GPU's own " + name_of(hv->second);
+  return out + ": no texture of ours names it";
+}
+
 // The targets that have copies, apart from the bindings' lock: lists ask at every change of
 // targets, and the upkeep holds that lock while it uploads textures. Copies are never removed.
 std::mutex g_copied_targets_lock;

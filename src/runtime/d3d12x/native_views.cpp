@@ -2001,6 +2001,19 @@ void native_describe_tables(const RootSignatureDesc& rs, const uint64_t* args, s
         std::snprintf(line, sizeof line, "  %s%u space %u: slot %u, made as %d: %s", range_name(r.type), r.base_register + j, r.space, slot,
                       static_cast<int>(made) - 1, what.c_str());
         index += line;
+        if (!address && h.type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && (r.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV || r.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)) {
+          // A texture's slot: the texture of ours its views show, and where that came from.
+          TKey key;
+          std::copy(w, w + 8, key.begin());
+          uint32_t view = 0;
+          {
+            std::lock_guard cache(n.cache_lock);
+            if (const auto image = n.images.find(key); image != n.images.end()) {
+              view = r.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? image->second.views[2] : image->second.views[0];
+            }
+          }
+          index += "; " + (view ? bindings_view_story(view) : std::string("no image of ours for these words"));
+        }
         const std::string host = address && bytes ? host_of(address, bytes, false) : std::string();
         index += host + "\n";
         if (address && bytes) {

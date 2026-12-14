@@ -140,7 +140,8 @@ needed). Timeline of the menus: the world's first frames come ~5 min after the s
 | `AMERICAS_HEAP_SITES=1` | our C++ heap by allocation site in the memory owners line (a stack capture every 64 KiB: the frame rate falls to about 5 a second); name the frames with `scripts\symbolize.py` |
 | `AMERICAS_REGION_SITES=1` | the memory owners' "rest" by who made it: every module's VirtualAlloc and heap calls go through ours (blocks of a MiB or more by maker, and one heap block sampled per MiB allocated, by module and site); `scripts\symbolize.py --system` names them |
 | `AMERICAS_CARD_HOMES=0` | card pages off: pages storage writes stay in RAM, with the lazy copies (the A/B for memory-plan 2a; on by default where the card has GPU upload heaps, i.e. Resizable BAR) (`card pages:`) |
-| `AMERICAS_LIST_WAIT_MS`, `AMERICAS_WAIT_FORCE=0` | list-wait let-go time; the present's forced run of held work off |
+| `AMERICAS_LIST_WAIT_MS` | list-wait let-go time (a present waits in its queue behind the waits; nothing is forced) |
+| `AMERICAS_MUTE=1` (`run-game.ps1 -Mute`) | the game's sound muted (its audio session; set either way at each start, so it never stays muted for a run without it). Test runs use it (user, 2026-12-14) |
 | `AMERICAS_OUTPUT_SIZE=WxH` | the window's swap chain size (default 1280x720; the game still renders 4K) |
 | `AMERICAS_TRACE_WAITS=<ms>` | the title's kernel waits over that long, who released them and what that thread waited for before (`wait:`) |
 | `AMERICAS_PIPELINE_WAIT_MS` | how long a draw waits for its pipeline being made (default 3000; 0: skipped at once, as before) |

@@ -1349,6 +1349,96 @@ it did not (`placed`). Test: `d3d12x_texture_layouts` checks the BC7 2048x128 ch
 loop places them largest first. No picture shows it wrong yet; to be checked against a title
 texture of that kind before it is changed.
 
+## 22. Ghosts of another shot: presents ran the frame past the title's CPU gate (runs play-hunt-3/4, 2026-12-14)
+
+**Status (later the same day): the queued present is kept, but it was not the ghost's cause.**
+It is the console's form of a present (the GDK's PresentX: a present is queued behind its queue's
+work and waits), and with it no present forced held work through (run queued-present-2: none in
+3,400 frames; play-hunt-6 had them every few frames). The ghost stayed: frame 2220 of that run held
+it, and its lab replay held it too, so it is not timing. Its cause is the depth of field's history:
+section 24. (It was taken out for a while as a suspect for the GPU losses; those were the view
+cache and the slots made at the fill: descriptor-fills.md.)
+
+**The picture.** In cutscenes the picture often holds a second, blurred picture of another camera
+shot: a giant dark head and shoulders over the cell, ceiling lights from another angle, the
+waitress twice (frame 1792), Lucia missing with blurred background in her place (frame 2202 of
+play-face-hunt-2), square cuts in her hair (2742). The G-buffer of those frames is clean.
+
+**Where.** The ghost comes in with the depth of field's half-size layer (640x360 RGBA16F, #2de4
+in frame 1792, target 44 in 2742). Frame 1792: the full-screen draw 33962 (programs
+e6d580d5/bb3380d5) writes it from t78, a 640x360 R32 texture at 0xb75a70000 that dispatch 33820
+(program 88a280d5, u12) writes earlier in the frame. In the live frame the layer held a close-up of
+the waitress from the shot before; in every replay of the same frame it held this shot. The
+pipelines were made long before, so nothing was skipped.
+
+**The cause.** At each present `run_held_queues_for_present` ran what the queues still held,
+passing unmet waits ("a present ran what its queues held"). The new log names them: every few
+frames one list on the graphics queue, part 1 of 2, held at a memory wait for the title's frame
+number (0x98437fe08, fe40, ff40: reference = frame + 3), and the value usually arrived a moment
+later ("now" equal to the reference in most lines). ref\larp's queue.rs describes the same wait:
+the title's CPU gate. A write-back job of the title stores the gate word; nothing on the title's
+CPU waits for that job before the present of the same frame is posted. The gated half of the
+list runs on data that job writes, so passed early it ran on the previous frame's: at a camera
+cut, the previous shot. larp keeps the same pass at a present and calls it a shortcut; it writes
+the faithful form: "a present held in the queue behind the wait and made by another thread once
+the queue reaches it".
+
+The GDK's PresentX page: "Returns S_OK if the specified swap resources have been successfully
+queued for presentation", and without D3D12XBOX_PRESENT_FLAG_DO_NOT_WAIT it waits while "one or
+more of the specified ppResources ... are currently displayed or queued for presentation". A
+present is an operation of its queue, behind the queue's work and its waits.
+
+**Design.**
+- A present is a queue op (`kPresent`) of the queue it is called on. The title's thread queues
+  it and returns; it runs at once when the queue holds nothing (as before), else on the held
+  queues' thread when the queue reaches it, after the parts gathered before it are submitted.
+- Its planes are copied when queued (parameters, resources, source rectangles, placement).
+- PresentX waits while a present still queued names one of its resources (the console's wait
+  without DO_NOT_WAIT). That bounds how far the title runs ahead: its swap resources.
+- Nothing is forced at a present any more (`run_held_queues_for_present`, `force_front`,
+  `AMERICAS_WAIT_FORCE` go). A wait never met is still let go by the queues' own timers (a list's
+  memory wait after 2 s, a fence wait after 10 s, both logged).
+- The frame lab stops the title in PresentX. While a capture is due, the title's thread waits for
+  its present to run, then enters the lab as before (the lab's order of steps is unchanged:
+  picture, frame counted, lab, frame ended).
+
+## 23. Two host textures for one title address (frozen frames 2482 and 2641, 2026-12-14)
+
+**Seen.** In frozen frame 2482 the depth of field's layer at 0xb7fcf0000 was drawn into host
+texture #e544 while the compute pass that reads it (76ba80d5c2fdff03, t80) read the same address
+through #f8b2; in frame 2641 again (#85d8 drawn, #19d8 read, at 0xb55780000). `host_texture` keys
+host textures by console resource object and `host_texture_at` takes the latest made at an
+address, so two objects over one placement would give two textures (ref\larp's `alias_of` in
+crates/larp-gpu/src/resource.rs keeps one per placement of a shape).
+
+**Not the ghost.** The lab's replay of frame 2641 reads #19d8 too and is clean (section 22). And
+no two objects of that shape were ever alive over the address at once: the aliasing line at a host
+texture's creation never named a 640x360 pair (only the shadow maps' atlases, shaped otherwise),
+and sharing one texture between same-shaped objects, built and run, never found a pair. How the
+reader comes to name another texture than the writer is still open. Two diagnostics stay: the
+aliasing line with both shapes in full, and "a read at ... finds two host textures equally fit".
+
+## 24. Ghosts and trails: the depth of field's history is not rejected (run queued-present-2, 2026-12-14)
+
+**The picture.** Frame 2220: the cutscene's "sorry about that" shot holds a large dark head and a
+second row of ceiling lights from the shot before. Frame 3463: Lucia walks past the window and a
+darker copy of her trails just behind her (the user: "traces behind Lucia").
+
+**Where.** In both, the depth of field's half-size layer (640x360 RGBA16F at 0xb55780000, drawn by
+pipeline 6a8bc52300d71e9d, programs e6d580d5/bb3380d5) already holds the second picture, and so
+does its input t78 (640x360 R32_UINT at 0xb75a70000), which compute 88a280d59c99fe03 writes earlier
+in the frame (u12). Its other input t76 (0xb73810000) shows only the windows. The lab's replay of
+the frozen frame holds the ghost too (frame 2220): it comes from what the frame reads, not from the
+order work ran in.
+
+**Reading so far.** The trail sits where Lucia was a moment before, and at a camera cut the whole
+shot before stays: a temporal pass blending a history that is never rejected, by motion vectors that
+miss the character's own motion or by a cut that never resets it. 88a280d5 reads t130-t133 and t135
+(four 1280x720, one 640x360: the depth, and among the others the motion and the history) and writes
+u10-u13 and u16. Next: which is which; whether the motion target moves with a walking character
+(a skinned character's motion needs its previous frame's bones) or only with the camera; whether the
+cut's reset reaches 88a280d5's constants.
+
 ## Not yet looked at
 
 - Render state: blend, depth and stencil states, render-target formats.

@@ -4840,9 +4840,15 @@ Piece piece_of(const Recording& r, Part& part, bool counted) {
 }
 
 void submit_pieces(const std::vector<Piece>& pieces) {
-  for (const Piece& p : pieces) {
-    if (p.rec) replay_note_piece(*p.rec, p.from);  // AMERICAS_REPLAY: the frame lab's capture (each part, in order)
-  }
+  // AMERICAS_REPLAY: the frame lab's capture (each part, in order), under the order lock below, so
+  // its order is the host queue's: noted before it, two threads' parts could be noted in one order
+  // and reach the GPU in the other (the lock is not first come, first served), and a replay then
+  // ran them in an order the frame never had.
+  const auto note_pieces = [&] {
+    for (const Piece& p : pieces) {
+      if (p.rec) replay_note_piece(*p.rec, p.from);
+    }
+  };
   // A lost device (until the reattach) runs nothing; host lists made on one since lost are
   // dropped: the copies and value writes still happen (on the host), so queues go on.
   present::GpuUse use;
@@ -4871,6 +4877,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   static std::mutex order;
   if (host_lists.empty()) {
     std::lock_guard in_order(order);
+    note_pieces();
     if (!writes.empty()) value_writer().add(0, std::move(writes));  // nothing runs on the host: in order, now
     return;
   }
@@ -4878,6 +4885,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   LARGE_INTEGER t0{}, t1{}, t2{}, t3{};
   if (traced) QueryPerformanceCounter(&t0);
   std::unique_lock in_order(order);
+  note_pieces();
   if (traced) QueryPerformanceCounter(&t1);
   const uint64_t u0 = c0 ? cpu_ticks() : 0;
   // The host heaps' slots the title changed since (slots read by heap index too),

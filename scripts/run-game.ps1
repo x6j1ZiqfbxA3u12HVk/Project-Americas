@@ -15,6 +15,7 @@ param(
                                                 # world loads (35,000 storage requests: dialogs such as "error loading" take
                                                 # another press), then nothing (user, 2026-12-03)
   [switch]$NoDred,                              # DRED off (it is on by default: a lost device names its work)
+  [switch]$Mute,                                # the game's sound muted (AMERICAS_MUTE=1; test runs, user 2026-12-14)
   [string]$StopWhen = '',                       # end the run once its log has this many lines matching (regex) ...
   [int]$StopCount = 1,                          # ... (scripts\stop-run-when.ps1)
   [int]$StopAtStorage = 130000,                 # or once this many storage requests were made (the world is in by then; 0: off)
@@ -84,6 +85,7 @@ if ($Start) {
 $trace = "$root\logs\rmv\run-$stamp-$safe.rmv"
 if ($MemoryTrace) { $lines += "set AMERICAS_RMV_TRACE=$trace" }
 if (-not $NoDred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
+if ($Mute) { $lines += 'set AMERICAS_MUTE=1' }
 foreach ($item in $Set) {
   foreach ($s in ($item -split ',(?=\s*AMERICAS_)')) {  # a value's own commas stay (AMERICAS_SKIP_DRAWS=a,b)
     $s = $s.Trim()
