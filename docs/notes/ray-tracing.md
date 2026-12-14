@@ -339,3 +339,81 @@ docs\RT-PARITY.md lists "replacement of a BLAS still referenced by an older TLAS
 to verify. Why whole builds and not updates: an update keeps a bottom level's layout (same shape,
 shape_of), a whole build need not, and a top level built before keeps what it took from the old
 layout. Updates stay in place.
+
+## Top levels that name a place not built yet (run 285, 2026-12-14)
+
+- **The loss.** Run 285 (the user's session) hung after frame 7200: DRED stopped at an
+  ExecuteIndirect (arguments 414 1 1) of 686180d54d11ff03 (CS_IrradianceCache_ShadowTrace_WithFar),
+  DEVICE_HUNG, no page fault. The fifth such loss in a ray-walking program since run 190 (198, 252,
+  285 among them).
+- **Not the program.** Its PC form (`cache\shaders\lifted\686180d54d11ff03...dxil`, dxc -dumpbin)
+  is two inline traces, flags 5 (FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH) on t355 and 37
+  (and CULL_FRONT_FACING) on t356, each `while (Proceed()) {}` then CommittedStatus only: no hit
+  getter, and a Proceed loop over opaque geometry always ends. A hang can only be the driver's walk
+  of bytes that are not a built structure.
+- **The counts before it** (frame 7200): bottom levels built 242,633 (227,814 updates in place),
+  moved 22,298 (a whole build in a new place: the old one is pinned by a top level), 4 top levels
+  alive, built about once a frame; refused none, instances naming no host structure 0.
+- **The gap.** A top level's build resolves its instances' bottom levels from the table made when
+  the title *records* the call (`s.structures` then, with this call's own builds). A whole build
+  recorded earlier into a new place sets that name's place at once. The GPU runs lists in the
+  order they are submitted, not recorded: the console queues' lists are held until their waits are
+  met (list.cpp), and the title records on many threads, so a list recorded later can run first.
+  A top level built in such a list names the new place before its build has run: the walk reads
+  whatever those bytes held (an older structure's, or nothing), and follows its pointers. On the
+  console the name is the place: a top level built before the rebuild runs names the old bytes,
+  which are still a structure.
+- **Sources.** GDK: BuildRaytracingAccelerationStructure and rt-bvhbuilders say nothing of the
+  order of builds in different lists. ref\larp (rt.rs, header and `live`) does not have the gap
+  for the structures the title allocates: its host buffers are the title's structure memory, a
+  structure's name is its card address, every build is in place, so a top level names the same
+  bytes whatever the order. Its prebuilt (rehydrated) bottom levels have places of their own and
+  the same record-time table (`Live`), moved only when a rehydrate does not fit. Our bottom levels
+  cannot be built in place under an older top level (runs 176-190 above), so the place a top
+  level names must be chosen when it runs.
+- **DXR** (functional spec 1.52, "Acceleration structure update constraints"). A top-level
+  update keeps only its instance count: "the definitions of each of the instances can be
+  completely redefined during an acceleration structure update, including which bottom-level
+  acceleration structure each instance points to". So an update may name the earlier place in
+  one call and the new one in the next. A bottom level that changes at an address a top level
+  points to makes that top level stale until it is built or updated again. The earlier place is
+  not given to another structure while a top level names it (its pins hold it); updates in place
+  write it, as the console's do, and the title builds its top levels again after them.
+
+### Design: a place is named only once its build has run (on the GPU)
+
+- **Stamps.** Each place (Lease) gets a token (a run-wide counter, never 0) and a 4-byte stamp in
+  the hit-triangle arena (taken from 64 KiB ranges, given back with the lease). After a whole build,
+  rehydrate or copy into the place has run, a pass of ours writes the token into the stamp, in the
+  list's order (after the builds' UAV barrier). Updates in place keep the place's bytes a structure,
+  and write nothing. A stamp read equal to the token: the place holds a built structure.
+- **The earlier place.** Each structure keeps its last place known built (`ready_lease`: its
+  ticket came back), held until a later place is known built, then let go after the lists begun.
+- **Rows** of the instances pass's table (40 bytes): name, place, positions, the place's stamp and
+  token, the earlier place. The stamp is checked only for a place not known built at the call
+  (not ready) and not built by this call itself (its builds run before the top levels, behind a
+  barrier); otherwise it is 0xFFFFFFFF, no check. On the GPU: the stamp differs from the token, so
+  the place's build has not run: the instance gets the earlier place (none: the empty bottom
+  level), counted (stats dword 2).
+- **Pins** of a top level hold the earlier places too.
+- **One call's builds over one place.** Builds in a call run without a barrier between them; a
+  job whose place or source is the place of an earlier job in the call gets a UAV barrier before
+  it (D3D12: builds between barriers must not write or read what another writes), counted.
+- **Measures.** The count of instances given their earlier place (if never above 0 over a long
+  run, the gap was not what hung, and the next loss is read again with this in place); the count
+  of barriers between one call's builds; the losses: none in a run as long as 285 (30 minutes).
+
+### Run 286 (the design as built, 2026-12-14, 14:41-15:00)
+
+A lab run in the prison (four captures from storage 165,000), then free running. It ended at frame
+6,730 on the memory limit (25.4 GiB), not on the GPU.
+- Built by then: bottom levels 269,057 (238,470 updates), top levels 19,120, moved 32,389,
+  compacted 4,419. Run 285 had built fewer before its loss (242,633 bottoms, 22,298 moved, frame
+  7200).
+- Instances given the earlier place 0; updates and copies from an unbuilt place 0; barriers
+  between one call's builds over one place 0; earlier places kept 2-6 (at most 3.3 MiB).
+- No device loss.
+
+So the gap did not occur in this run: the fix was never needed, and the run says nothing yet about
+whether it was run 285's cause. If a ray-walking program hangs again with these counts at 0, the
+cause is elsewhere and the loss is read again from there.

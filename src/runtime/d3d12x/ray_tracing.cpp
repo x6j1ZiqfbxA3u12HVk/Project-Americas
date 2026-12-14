@@ -24,6 +24,10 @@
 //   are made again (rt_take_remade).
 // - A structure ends when another is placed over its start or its memory is unmapped (or a
 //   reattach); its buffer range goes back once no list that may read it is left.
+// - The GPU runs lists in the order they are submitted, not recorded: a top level's instance names
+//   a bottom level's place only once that place's build has run on the GPU (its stamp reads its
+//   token), else the place it held before (docs/notes/ray-tracing.md, "Top levels that name a
+//   place not built yet").
 
 #include "runtime/d3d12x/ray_tracing.h"
 
@@ -144,6 +148,7 @@ struct Counts {
   std::atomic<uint64_t> views_host{0}, views_empty{0}, remade{0};
   std::atomic<uint64_t> instances{0}, posts_unreached{0};
   std::atomic<uint64_t> unnamed{0};  // descriptions of a batch naming no structure (destination 0): nothing to build
+  std::atomic<uint64_t> ordered{0};  // barriers between one call's builds: a build over the place of an earlier one in the call
   std::atomic<uint64_t> cpu_ticks[4]{};  // the title's threads' time in the calls (prebuild, build, rehydrate, copy), QPC ticks
   std::atomic<bool> called{false};
 } g_counts;
@@ -333,6 +338,12 @@ Slabs& slabs() {
 
 struct Lease;
 struct Range;
+// A place's stamp (docs/notes/ray-tracing.md, "Top levels that name a place not built yet"): a
+// word of the hit-triangle arena where the GPU writes the place's token once a build or copy into
+// it has run. kNoStamp: none (no arena), so never checked.
+constexpr uint32_t kNoStamp = 0xFFFFFFFFu;
+void give_back_stamp(uint32_t at, uint32_t generation);
+
 // A top level's build's pins: the places of the bottom levels it could name, and when it was built.
 struct Pins {
   std::vector<std::shared_ptr<Lease>> leases;
@@ -357,10 +368,14 @@ struct Lease {
   // given to something else hangs the GPU in its walk (run 128: 4 top builds, 611 bottom; 8e3480d5
   // never finished). Under State::lock.
   std::shared_ptr<Pins> pins;
+  // Its stamp and token (take_place): the stamp reads the token once its first build or copy has
+  // run on the GPU.
+  uint32_t stamp_at = kNoStamp, token = 0;
   ~Lease();
 };
 
 Lease::~Lease() {
+  give_back_stamp(stamp_at, generation);
   Slabs& s = slabs();
   std::lock_guard g(s.lock);
   if (generation != s.generation) {  // an older device's: abandoned with it
@@ -694,6 +709,67 @@ std::shared_ptr<Range> range_for(ID3D12Device* d, const std::shared_ptr<Range>& 
   return take_range(d, bytes);
 }
 
+// The places' stamps: words of arena ranges of kStampChunk, handed out one a place and given back
+// with it (after every list that may write it). A word taken again still holds the last token
+// written there, which is no later place's (tokens are unique).
+constexpr uint64_t kStampChunk = uint64_t{64} << 10;
+
+struct Stamps {
+  std::mutex lock;  // a leaf, apart from the arena's taken under it when an older device's chunks go
+  uint32_t generation = UINT32_MAX;
+  std::vector<std::shared_ptr<Range>> chunks;
+  std::vector<uint32_t> free;
+};
+Stamps& stamps() {
+  static Stamps t;
+  return t;
+}
+
+uint32_t take_stamp(ID3D12Device* d) {
+  const uint32_t generation = present::gpu_generation();
+  Stamps& t = stamps();
+  {
+    std::lock_guard g(t.lock);
+    if (t.generation != generation) {  // a new device: the older one's arena went with it
+      t.chunks.clear();
+      t.free.clear();
+      t.generation = generation;
+    }
+    if (!t.free.empty()) {
+      const uint32_t at = t.free.back();
+      t.free.pop_back();
+      return at;
+    }
+  }
+  std::shared_ptr<Range> chunk = take_range(d, kStampChunk);  // (the arena's lock: not under ours)
+  if (!chunk) return kNoStamp;
+  std::lock_guard g(t.lock);
+  if (t.generation != generation || chunk->generation != generation) return kNoStamp;
+  const uint32_t first = static_cast<uint32_t>(chunk->offset);
+  for (uint32_t k = static_cast<uint32_t>(kStampChunk / 4); k-- > 1;) t.free.push_back(first + 4 * k);
+  t.chunks.push_back(std::move(chunk));
+  return first;
+}
+
+void give_back_stamp(uint32_t at, uint32_t generation) {
+  if (at == kNoStamp) return;
+  Stamps& t = stamps();
+  std::lock_guard g(t.lock);
+  if (t.generation == generation) t.free.push_back(at);
+}
+
+// A new place for a structure: a lease with its stamp and a token no other place had.
+std::shared_ptr<Lease> take_place(ID3D12Device* d, uint64_t bytes) {
+  std::shared_ptr<Lease> lease = take_lease(d, bytes);
+  if (!lease) return nullptr;
+  static std::atomic<uint32_t> tokens{0};
+  uint32_t token = 0;
+  while (!token) token = tokens.fetch_add(1, std::memory_order_relaxed) + 1;  // never 0: what an unwritten word reads
+  lease->token = token;
+  lease->stamp_at = take_stamp(d);
+  return lease;
+}
+
 // --- The passes: packed indices, quantised positions, instances, hit-triangle positions.
 
 constexpr const char* kPassesHlsl = R"(
@@ -758,12 +834,14 @@ void positions(uint3 id : SV_DispatchThreadID) {
 
 // The title's instance descriptions (64 bytes; dword 13 the hit-group contribution and the flags
 // byte, dwords 14-15 the bottom level's title address) with the host structure's address from
-// the table (24-byte entries of title address, host address, the offset of its positions'
-// geometry table in the arena (0xFFFFFFFF: none) and a pad, sorted by title address; entry
-// `entries` the empty bottom level), the flags cut to D3D12's four. One naming no host structure
-// gets mask 0 (counted in stats: dword 0 a missing structure, dword 1 an instance naming none).
-// `dest_at` (0xFFFFFFFF: none): the top level's instance table in the arena, a uint per instance, its
-// bottom level's geometry-table offset.
+// the table, the flags cut to D3D12's four. The table: 40-byte entries sorted by title address,
+// entry `entries` the empty bottom level; each the title address, the host address, the offset of
+// its positions' geometry table in the arena (0xFFFFFFFF: none), the place's stamp in the arena
+// (0xFFFFFFFF: no check) and token, the earlier place's host address, a pad. A place whose stamp
+// does not read its token has not been built yet: the instance gets the earlier place (counted in
+// stats dword 2). One naming no host structure gets mask 0 (counted: dword 0 a missing structure,
+// dword 1 an instance naming none). `dest_at` (0xFFFFFFFF: none): the top level's instance table in
+// the arena, a uint per instance, its bottom level's geometry-table offset.
 [numthreads(64, 1, 1)]
 void instances(uint3 id : SV_DispatchThreadID) {
   uint i = id.x;
@@ -773,18 +851,22 @@ void instances(uint3 id : SV_DispatchThreadID) {
   uint lo = 0u, hi = entries;
   while (lo < hi) {
     uint mid = (lo + hi) >> 1;
-    uint2 t = table.Load2(24u * mid);
+    uint2 t = table.Load2(40u * mid);
     if (t.y < d.w || (t.y == d.w && t.x < d.z)) lo = mid + 1u; else hi = mid;
   }
-  uint4 e = table.Load4(24u * lo);
-  uint positions = table.Load(24u * lo + 16u);
+  uint4 e = table.Load4(40u * lo);
+  uint3 p = table.Load3(40u * lo + 16u);  // positions, stamp, token
+  uint positions = p.x;
   bool found = lo < entries && e.x == d.z && e.y == d.w;
+  uint ignored;
   if (!found) {
-    e.zw = table.Load2(24u * entries + 8u);
+    e.zw = table.Load2(40u * entries + 8u);
     positions = 0xFFFFFFFFu;
     d.x &= 0x00FFFFFFu;
-    uint ignored;
     stats.InterlockedAdd((d.z | d.w) != 0u ? 0u : 4u, 1u, ignored);
+  } else if (p.y != 0xFFFFFFFFu && arena.Load(p.y) != p.z) {
+    e.zw = table.Load2(40u * lo + 28u);
+    stats.InterlockedAdd(8u, 1u, ignored);
   }
   d.y = (d.y & 0x00FFFFFFu) | ((d.y >> 24) & 0x0Fu) << 24;
   dst.Store4(at, src.Load4(at));
@@ -846,6 +928,22 @@ void triangles(uint3 id : SV_DispatchThreadID) {
     arena.Store3(dest_at + 36u * p + 12u * k, asuint(float3(dot(m0, v), dot(m1, v), dot(m2, v))));
   }
 }
+
+// Places' stamps: `count` pairs at src (a stamp's offset in the arena, a token). flags bit 0 clear:
+// each token written to its stamp, after the builds into those places (behind a barrier). Set: an
+// update's source checked before the builds; a stamp not reading its token (its place's build has
+// not run) counted in stats dword 3.
+[numthreads(64, 1, 1)]
+void stamps(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= count) return;
+  uint2 s = src.Load2(8u * id.x);
+  if ((flags & 1u) == 0u) {
+    arena.Store(s.x, s.y);
+  } else if (arena.Load(s.x) != s.y) {
+    uint ignored;
+    stats.InterlockedAdd(12u, 1u, ignored);
+  }
+}
 )";
 
 struct Passes {
@@ -854,6 +952,7 @@ struct Passes {
   ID3D12PipelineState* positions = nullptr;
   ID3D12PipelineState* instances = nullptr;
   ID3D12PipelineState* triangles = nullptr;
+  ID3D12PipelineState* stamps = nullptr;
 };
 
 // The passes' root constants (cbuffer C).
@@ -908,7 +1007,8 @@ Passes passes() {
     p.positions = make("positions");
     p.instances = make("instances");
     p.triangles = make("triangles");
-    if (!p.indices || !p.positions || !p.instances || !p.triangles) return Passes{};
+    p.stamps = make("stamps");
+    if (!p.indices || !p.positions || !p.instances || !p.triangles || !p.stamps) return Passes{};
     return p;
   });
 }
@@ -928,6 +1028,10 @@ struct Structure {
   uint64_t title_size = 1;  // its range from its name: the size the title was told (1: not known)
   uint64_t shape = 0;       // what an update of it must keep (shape_of)
   bool ready = false;       // its build at this place has run on the GPU
+  // Its last place known built (a ticket came back): what a top level's instance gets while the
+  // build at `lease` has not run when the top level's does (a list recorded later can run first).
+  // Held until a later place is known built.
+  std::shared_ptr<Lease> ready_lease;
   // A rehydrated bottom level's inputs, built again after a reattach.
   Inputs inputs{};
   std::vector<Geometry> geometries;
@@ -935,6 +1039,12 @@ struct Structure {
   // and triangles, a top level's instance table. Null: none.
   std::shared_ptr<Range> positions;
 };
+
+// Whether nothing but its record holds the place of `st` (no top level's pins, no list, no copy):
+// a whole build or a copy may then go in that place.
+bool held_by_record_only(const Structure& st) {
+  return st.lease && st.lease.use_count() == 1 + (st.ready_lease == st.lease ? 1 : 0);
+}
 
 // A range no structure holds any more: back once no list begun until now is left.
 void let_go(std::shared_ptr<Range> r) {
@@ -1012,6 +1122,7 @@ void end_structure(State& s, std::map<uint64_t, Structure>::iterator it) {
   const uint64_t at = it->first;
   const bool top = it->second.top;
   leave(s, at, top, std::move(it->second.lease));
+  retire(std::move(it->second.ready_lease));
   let_go(std::move(it->second.positions));
   s.structures.erase(it);
   if (top) remake_views(s, at);
@@ -1062,6 +1173,10 @@ void take_queues(State& s) {
     const std::shared_ptr<Lease> lease = weak.lock();
     if (it == s.structures.end() || !lease || it->second.lease != lease || it->second.ready) continue;
     it->second.ready = true;
+    if (it->second.ready_lease != lease) {
+      retire(std::move(it->second.ready_lease));
+      it->second.ready_lease = lease;
+    }
     if (it->second.top) remake_views(s, at);
   }
 }
@@ -1075,6 +1190,7 @@ void forget_ray_tracing() {
   for (auto& [at, st] : s.structures) {
     if (st.top || st.geometries.empty()) continue;
     st.lease.reset();
+    st.ready_lease.reset();
     st.positions.reset();
     s.rebuild.emplace_back(at, std::move(st));
   }
@@ -1209,6 +1325,10 @@ struct Job {
   std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC> host_posts;
   std::shared_ptr<Lease> lease, from;  // its place; an update's source
   bool update = false;
+  // An update whose source place is not known built (no ticket back) and not built earlier in the
+  // call: its stamp is checked on the GPU before the builds (counted), and a top level of the call
+  // checks it as it checks a place not known built.
+  bool check_source = false;
   uint64_t title_size = 1;  // its title range from `dest` (Structure::title_size)
   bool sized = false;  // its compacted size is written to its lease's slot
   uint64_t scratch = 0;  // in the call's scratch buffer
@@ -1524,6 +1644,7 @@ void record(void* list, std::vector<Job>& jobs) {
   // Plan: the host's inputs and sizes, an update or a build, the place.
   ComPtr<ID3D12Resource> sizes_gpu, sizes_readback;
   bool any_top = false;
+  std::unordered_set<const Lease*> built_here;  // places this call's earlier jobs build whole or copy into
   for (Job& j : jobs) {
     if (!host_inputs(j)) {
       j.refused = true;
@@ -1549,6 +1670,7 @@ void record(void* list, std::vector<Job>& jobs) {
         j.from = src->second.lease;
         j.title_size = src->second.title_size;
         j.desc.SourceAccelerationStructureData = j.from->va;
+        j.check_source = !src->second.ready && !built_here.count(j.from.get()) && j.from->stamp_at != kNoStamp;
         if (src->first == j.dest) j.lease = j.from;  // in place
       } else {
         in.Flags &= ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;  // no host structure to update: built
@@ -1577,13 +1699,14 @@ void record(void* list, std::vector<Job>& jobs) {
       // list's ticket or copy. Runs 176-189 walked such structures into wild addresses (RGD: a
       // page fault at 0xbae0000000, past every buffer of ours) and hung every 5-6 minutes; run 190,
       // every whole build in a new place: 15 minutes without a loss, the frame rate alike.
-      if (at != s.structures.end() && at->second.lease && at->second.lease.use_count() == 1 && at->second.lease != j.from &&
-          at->second.top == j.top && at->second.lease->size >= need) {
+      if (at != s.structures.end() && held_by_record_only(at->second) && at->second.lease != j.from && at->second.top == j.top &&
+          at->second.lease->size >= need) {
         j.lease = at->second.lease;  // built again in its place
       } else {
-        j.lease = take_lease(d, need);
+        j.lease = take_place(d, need);
       }
     }
+    if (j.lease && j.lease != j.from) built_here.insert(j.lease.get());
     if (!j.update) j.title_size = j.rehydrate ? 1 : j.sizes.ResultDataMaxSizeInBytes;
     if (!j.lease) {
       refuse(kNoMemory);
@@ -1608,33 +1731,56 @@ void record(void* list, std::vector<Job>& jobs) {
   uint32_t entries = 0;
   std::shared_ptr<Pins> pins;
   if (any_top) {
-    const auto positions = [](const std::shared_ptr<Range>& r) -> uint64_t { return r ? r->offset : kNoPositions; };
-    std::map<uint64_t, std::array<uint64_t, 2>> bottoms;  // title address -> host address, positions
+    // A row of the instances pass's table (40 bytes, the pass's comment): the place's host address;
+    // for a place not known built, its stamp, token and the earlier place (the structure's last
+    // place known built, else the empty bottom level).
+    struct Bottom {
+      D3D12_GPU_VIRTUAL_ADDRESS va = 0, earlier = 0;
+      uint32_t positions = kNoPositions, stamp = kNoStamp, token = 0;
+    };
+    const auto offset_of = [](const std::shared_ptr<Range>& r) -> uint32_t { return r ? static_cast<uint32_t>(r->offset) : kNoPositions; };
+    std::map<uint64_t, Bottom> bottoms;    // by title address
     auto held = std::make_shared<Pins>();  // their places: the top levels' pins
+    const auto add = [&](uint64_t at, const std::shared_ptr<Lease>& lease, const std::shared_ptr<Range>& positions, bool check, const std::shared_ptr<Lease>& earlier) {
+      Bottom& b = bottoms[at];
+      b = Bottom{lease->va, lease->va, offset_of(positions)};
+      held->leases.push_back(lease);
+      if (positions) held->ranges.push_back(positions);
+      if (check && lease->stamp_at != kNoStamp && earlier != lease) {
+        b.stamp = lease->stamp_at;
+        b.token = lease->token;
+        b.earlier = earlier ? earlier->va : s.empty_bottom->va;
+        if (earlier) held->leases.push_back(earlier);
+      }
+    };
     for (const auto& [at, st] : s.structures) {
-      if (st.top || !st.lease) continue;
-      bottoms[at] = {st.lease->va, positions(st.positions)};
-      held->leases.push_back(st.lease);
-      if (st.positions) held->ranges.push_back(st.positions);
+      if (!st.top && st.lease) add(at, st.lease, st.positions, !st.ready, st.ready_lease);
     }
+    // This call's own: built before its top levels (behind a barrier), but for an update in place
+    // of a place not known built.
     for (const Job& j : jobs) {
       if (j.refused || j.top) continue;
-      bottoms[j.dest] = {j.lease->va, positions(j.positions)};
-      held->leases.push_back(j.lease);
-      if (j.positions) held->ranges.push_back(j.positions);
+      const auto st = s.structures.find(j.dest);
+      add(j.dest, j.lease, j.positions, j.check_source && j.lease == j.from, st != s.structures.end() ? st->second.ready_lease : nullptr);
     }
     pins = std::move(held);
-    std::vector<std::array<uint64_t, 3>> rows;  // 24 bytes: the instances pass's table
+    std::vector<std::array<uint32_t, 10>> rows;
     rows.reserve(bottoms.size() + 1);
-    for (const auto& [at, b] : bottoms) rows.push_back({at, b[0], b[1]});
-    rows.push_back({0, s.empty_bottom->va, kNoPositions});
-    static_assert(sizeof(rows[0]) == 24);
-    table = take_buffer(d, rows.size() * 24, true);
+    const auto row = [](uint64_t at, const Bottom& b) {
+      return std::array<uint32_t, 10>{static_cast<uint32_t>(at),        static_cast<uint32_t>(at >> 32),        static_cast<uint32_t>(b.va),
+                                       static_cast<uint32_t>(b.va >> 32), b.positions,                            b.stamp,
+                                       b.token,                           static_cast<uint32_t>(b.earlier),       static_cast<uint32_t>(b.earlier >> 32),
+                                       0};
+    };
+    for (const auto& [at, b] : bottoms) rows.push_back(row(at, b));
+    rows.push_back(row(0, Bottom{s.empty_bottom->va, s.empty_bottom->va}));
+    static_assert(sizeof(rows[0]) == 40);
+    table = take_buffer(d, rows.size() * 40, true);
     if (!table) {
       refuse(kNoMemory, jobs.size());
       return;
     }
-    std::memcpy(table->mapped, rows.data(), rows.size() * 24);
+    std::memcpy(table->mapped, rows.data(), rows.size() * 40);
     entries = static_cast<uint32_t>(rows.size() - 1);
   }
 
@@ -1646,6 +1792,16 @@ void record(void* list, std::vector<Job>& jobs) {
   }
   const size_t count = static_cast<size_t>(std::count_if(jobs.begin(), jobs.end(), [](const Job& j) { return !j.refused; }));
   if (!count) return;
+  // The places' stamps: written after the builds into new places (a whole build, a rehydrate, an
+  // update into another place); checked before the builds for updates of a place not known built.
+  std::vector<std::array<uint32_t, 2>> stamped, checked;
+  for (const Job& j : jobs) {
+    if (j.refused) continue;
+    if (j.lease != j.from && j.lease->stamp_at != kNoStamp) stamped.push_back({j.lease->stamp_at, j.lease->token});
+    if (j.check_source) checked.push_back({j.from->stamp_at, j.from->token});
+  }
+  const uint64_t stamped_at = stamped.empty() ? 0 : take(c.uploads, stamped.size() * 8);
+  const uint64_t checked_at = checked.empty() ? 0 : take(c.uploads, checked.size() * 8);
   std::shared_ptr<Pooled> inputs = c.inputs ? take_buffer(d, c.inputs, false) : nullptr;
   std::shared_ptr<Pooled> scratch = take_buffer(d, std::max(c.scratch, kAlign), false);
   std::shared_ptr<Pooled> uploads = c.uploads ? take_buffer(d, c.uploads, true) : nullptr;
@@ -1656,6 +1812,8 @@ void record(void* list, std::vector<Job>& jobs) {
   for (auto& [field, at] : c.in_inputs) *field = inputs->va() + at;
   for (auto& [field, at] : c.in_uploads) *field = uploads->va() + at;
   for (const auto& [at, m] : c.transforms) std::memcpy(uploads->mapped + at, m.data(), sizeof m);
+  if (!stamped.empty()) std::memcpy(uploads->mapped + stamped_at, stamped.data(), stamped.size() * 8);
+  if (!checked.empty()) std::memcpy(uploads->mapped + checked_at, checked.data(), checked.size() * 8);
   for (Decode& dc : c.decodes) dc.out += inputs->va();
   for (Job& j : jobs) {
     if (!j.refused) j.desc.ScratchAccelerationStructureData = scratch->va() + j.scratch;
@@ -1671,7 +1829,7 @@ void record(void* list, std::vector<Job>& jobs) {
   }
   const ComPtr<ID3D12Resource> stats = s.stats, stats_readback = s.stats_readback;
   const std::shared_ptr<Lease> empty_bottom = s.empty_bottom;
-  const D3D12_GPU_VIRTUAL_ADDRESS arena_va = c.triangles.empty() && !c.instances ? 0 : rt_positions_arena();
+  const D3D12_GPU_VIRTUAL_ADDRESS arena_va = c.triangles.empty() && !c.instances && stamped.empty() && checked.empty() ? 0 : rt_positions_arena();
   g.unlock();
 
   const bool recorded = record_host_step(
@@ -1679,7 +1837,22 @@ void record(void* list, std::vector<Job>& jobs) {
         ComPtr<ID3D12GraphicsCommandList4> l4;
         if (FAILED(l->QueryInterface(IID_PPV_ARGS(&l4)))) return;
         barrier_uav(l);  // what wrote the inputs, and earlier builds, before these
-        if (!c.decodes.empty() || !c.triangles.empty()) l->SetComputeRootSignature(p.root);
+        if (!c.decodes.empty() || !c.triangles.empty() || !stamped.empty() || !checked.empty()) l->SetComputeRootSignature(p.root);
+        // The pairs of the stamps pass at `at` in the uploads: written (flags 0) or checked (1).
+        const auto stamps_pass = [&](uint64_t at, size_t n, uint32_t flags) {
+          l->SetComputeRootSignature(p.root);  // (after the builds too: what they leave bound is not ours to rely on)
+          l->SetPipelineState(p.stamps);
+          PassConstants k;
+          k.count = static_cast<uint32_t>(n), k.flags = flags;
+          l->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
+          l->SetComputeRootShaderResourceView(1, uploads->va() + at);
+          l->SetComputeRootShaderResourceView(2, uploads->va() + at);
+          l->SetComputeRootUnorderedAccessView(3, arena_va);
+          l->SetComputeRootUnorderedAccessView(4, stats->GetGPUVirtualAddress());
+          l->SetComputeRootUnorderedAccessView(5, arena_va);
+          l->Dispatch(static_cast<UINT>((n + 63) / 64), 1, 1);
+        };
+        if (!checked.empty() && arena_va) stamps_pass(checked_at, checked.size(), 1);
         if (!c.decodes.empty()) {
           for (const Decode& dc : c.decodes) {
             const uint32_t threads = dc.pass == &Passes::indices ? (dc.count + 1) / 2 : dc.count;
@@ -1718,13 +1891,23 @@ void record(void* list, std::vector<Job>& jobs) {
             l->Dispatch(std::max<uint32_t>((k.count + 63) / 64, 1), 1, 1);  // (thread 0 writes the geometry's table entry)
           }
         }
-        // Bottom levels, then top levels (which read them).
+        // Bottom levels, then top levels (which read them). Builds between barriers may run at once:
+        // one over a place an earlier one in the call writes (its destination, or an update's
+        // source) waits for it.
         bool sized = false;
         for (const bool top : {false, true}) {
           bool any = false;
+          std::vector<const Lease*> written;
           for (Job& j : jobs) {
             if (j.refused || j.top != top) continue;
+            const auto wrote = [&](const std::shared_ptr<Lease>& p) { return p && std::find(written.begin(), written.end(), p.get()) != written.end(); };
+            if (wrote(j.lease) || wrote(j.from)) {
+              barrier_uav(l);
+              written.clear();
+              g_counts.ordered.fetch_add(1, std::memory_order_relaxed);
+            }
             l4->BuildRaytracingAccelerationStructure(&j.desc, static_cast<UINT>(j.host_posts.size()), j.host_posts.empty() ? nullptr : j.host_posts.data());
+            written.push_back(j.lease.get());
             sized = sized || j.sized;
             any = true;
             keep.push_back(j.lease);
@@ -1732,6 +1915,8 @@ void record(void* list, std::vector<Job>& jobs) {
           }
           if (any) barrier_uav(l);  // built before what reads them
         }
+        // The new places' stamps, now that their builds have run (the barrier above).
+        if (!stamped.empty() && arena_va) stamps_pass(stamped_at, stamped.size(), 0);
         if (sized) {
           transition(l, sizes_gpu.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
           for (const Job& j : jobs) {
@@ -1901,6 +2086,7 @@ void rt_copy(void* list, uint64_t dest, uint64_t source, uint32_t mode) {
     return;
   }
   const bool compact = mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
+  const Passes p = passes();  // (made at the first call: compiled outside the lock)
   State& s = state();
   std::unique_lock g(s.lock);
   begin(s);
@@ -1910,7 +2096,9 @@ void rt_copy(void* list, uint64_t dest, uint64_t source, uint32_t mode) {
     return;
   }
   Structure copied = src->second;  // (its lease set below)
+  copied.ready_lease.reset();      // (the destination's own, below)
   std::shared_ptr<Lease> from = src->second.lease, lease;
+  const bool check_source = !src->second.ready && from->stamp_at != kNoStamp;
   uint64_t size = from->size;
   if (compact) {
     const uint64_t compacted = compacted_size(*from);
@@ -1918,10 +2106,12 @@ void rt_copy(void* list, uint64_t dest, uint64_t source, uint32_t mode) {
     else g_counts.compacted_full.fetch_add(1, std::memory_order_relaxed);  // its size not read back: the full size
     copied.title_size = compacted ? compacted : 1;  // (not known: its range is not judged)
   }
-  if (const auto at = s.structures.find(dest); at != s.structures.end() && at->second.lease && at->second.lease->size >= size && at->second.lease != from) {
+  // Into the destination's place only when nothing else holds it, as a whole build (record).
+  if (const auto at = s.structures.find(dest); at != s.structures.end() && held_by_record_only(at->second) && at->second.lease->size >= size &&
+                                               at->second.lease != from && at->second.top == copied.top) {
     lease = at->second.lease;
   } else {
-    lease = take_lease(d, size);
+    lease = take_place(d, size);
   }
   if (!lease) {
     refuse(kNoMemory);
@@ -1929,16 +2119,40 @@ void rt_copy(void* list, uint64_t dest, uint64_t source, uint32_t mode) {
   }
   auto ticket = std::make_shared<Ticket>();
   ticket->built.emplace_back(dest, lease);
+  // Its stamp written after the copy; its source's checked before it (counted, as for updates).
+  const std::array<uint32_t, 4> pairs{lease->stamp_at, lease->token, from->stamp_at, from->token};
+  const bool stamp = lease->stamp_at != kNoStamp && p.stamps;
+  const D3D12_GPU_VIRTUAL_ADDRESS arena_va = stamp || (check_source && p.stamps) ? rt_positions_arena() : 0;
+  const ComPtr<ID3D12Resource> stats = s.stats;
+  std::shared_ptr<Pooled> upload = arena_va ? take_buffer(d, sizeof pairs, true) : nullptr;
+  if (upload) std::memcpy(upload->mapped, pairs.data(), sizeof pairs);
   g.unlock();
   const bool recorded = record_host_step(list, "ray tracing: a copy", {}, [&](ID3D12GraphicsCommandList* l, const std::vector<ID3D12Resource*>&, std::vector<std::shared_ptr<void>>& keep) {
     ComPtr<ID3D12GraphicsCommandList4> l4;
     if (FAILED(l->QueryInterface(IID_PPV_ARGS(&l4)))) return;
+    const auto stamps_pass = [&](uint64_t at, uint32_t flags, D3D12_GPU_VIRTUAL_ADDRESS counts) {
+      l->SetComputeRootSignature(p.root);
+      l->SetPipelineState(p.stamps);
+      PassConstants k;
+      k.count = 1, k.flags = flags;
+      l->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
+      l->SetComputeRootShaderResourceView(1, upload->va() + at);
+      l->SetComputeRootShaderResourceView(2, upload->va() + at);
+      l->SetComputeRootUnorderedAccessView(3, arena_va);
+      l->SetComputeRootUnorderedAccessView(4, counts);
+      l->SetComputeRootUnorderedAccessView(5, arena_va);
+      l->Dispatch(1, 1, 1);
+    };
     barrier_uav(l);
+    if (upload && check_source && stats) stamps_pass(8, 1, stats->GetGPUVirtualAddress());
     l4->CopyRaytracingAccelerationStructure(lease->va, from->va, static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
     barrier_uav(l);
+    if (upload && stamp) stamps_pass(0, 0, arena_va);  // (writes no count)
     keep.push_back(lease);
     keep.push_back(from);
     keep.push_back(ticket);
+    if (upload) keep.push_back(upload);
+    if (stats) keep.push_back(held(stats));
   });
   g.lock();
   begin(s);
@@ -1951,6 +2165,9 @@ void rt_copy(void* list, uint64_t dest, uint64_t source, uint32_t mode) {
   if (st.lease != lease) leave(s, dest, st.top, std::move(st.lease));
   copied.lease = lease;
   copied.ready = false;
+  // The destination's last place known built stays its earlier place until the copy has run.
+  if (st.top == copied.top) copied.ready_lease = std::move(st.ready_lease);
+  else retire(std::move(st.ready_lease));
   if (st.positions != copied.positions) let_go(std::move(st.positions));  // (a copy shares its source's)
   if (copied.positions) copied.positions->shared = true;
   if (copied.top && lease->pins != from->pins) {  // a top level's copy names what its source names
@@ -2084,10 +2301,11 @@ std::string rt_counts() {
     let_go_bytes = o.let_go_bytes;
   }
   uint64_t tops = 0, bottoms = 0, bytes = 0;
-  uint32_t missing = 0, unnamed = 0;
+  uint32_t missing = 0, unnamed = 0, unbuilt = 0, unbuilt_sources = 0;
   // Places no structure is at that pins still hold: those of the top levels alive, those of the top
   // levels' places waiting for their views (retire_at), and the oldest top level alive's age.
   uint64_t pinned = 0, pinned_bytes = 0, retired = 0, retired_bytes = 0, oldest_ms = 0;
+  uint64_t earlier = 0, earlier_bytes = 0;  // structures' earlier places (built, while a later one's build has not been seen run)
   {
     State& s = state();
     std::lock_guard g(s.lock);
@@ -2095,6 +2313,9 @@ std::string rt_counts() {
     for (const auto& [at, st] : s.structures) {
       (st.top ? tops : bottoms) += 1;
       if (st.lease) bytes += st.lease->size, alive.insert(st.lease.get());
+    }
+    for (const auto& [at, st] : s.structures) {
+      if (st.ready_lease && alive.insert(st.ready_lease.get()).second) ++earlier, earlier_bytes += st.ready_lease->size;
     }
     const uint64_t now = GetTickCount64();
     const auto count = [&](const std::shared_ptr<Pins>& p, uint64_t& n, uint64_t& b) {
@@ -2114,7 +2335,7 @@ std::string rt_counts() {
         count(l->pins, retired, retired_bytes);
       }
     }
-    if (s.stats_mapped) missing = s.stats_mapped[0], unnamed = s.stats_mapped[1];
+    if (s.stats_mapped) missing = s.stats_mapped[0], unnamed = s.stats_mapped[1], unbuilt = s.stats_mapped[2], unbuilt_sources = s.stats_mapped[3];
   }
   uint64_t slab_count = 0, slab_used = 0, own = 0, own_count = 0;
   {
@@ -2139,9 +2360,13 @@ std::string rt_counts() {
          "; refused: " + (refused.empty() ? std::string("none") : refused) + "; alive: " + std::to_string(bottoms) + " bottom, " +
          std::to_string(tops) + " top in " + format_bytes(bytes) + " (slabs " + std::to_string(slab_count) + " of " + format_bytes(kSlabBytes) +
          ", " + format_bytes(slab_used) + " used; " + std::to_string(own_count) + " in buffers of their own, " + format_bytes(own) +
+         "; earlier places kept until a later one is seen built " + std::to_string(earlier) + " (" + format_bytes(earlier_bytes) + ")" +
          "; places of no structure held by the top levels' pins " + std::to_string(pinned) + " (" + format_bytes(pinned_bytes) + "), by top levels' places waiting for their views " +
          std::to_string(retired) + " (" + format_bytes(retired_bytes) + "), the oldest top level built " + std::to_string(oldest_ms / 1000) + " s ago); ended: placed over " + n(g_counts.ended_over) + ", unmapped " + n(g_counts.ended_unmapped) + "; instances " + n(g_counts.instances) +
-         ", naming no host structure " + std::to_string(missing) + ", naming none " + std::to_string(unnamed) + "; post-build sizes not shown " +
+         ", naming no host structure " + std::to_string(missing) + ", naming none " + std::to_string(unnamed) +
+         ", naming a place whose build had not run (given the earlier one) " + std::to_string(unbuilt) +
+         "; updates and copies from a place whose build had not run " + std::to_string(unbuilt_sources) +
+         "; barriers between one call's builds over one place " + n(g_counts.ordered) + "; post-build sizes not shown " +
          n(g_counts.posts_unreached) + "; views: of host structures " + n(g_counts.views_host) + ", empty " + n(g_counts.views_empty) +
          ", made again " + n(g_counts.remade) + "; hit-triangle positions " + format_bytes(positions_used) + " in " + std::to_string(positions_ranges) +
          " ranges (" + format_bytes(positions_mapped) + " mapped); the calls' buffers waiting in the pool " + std::to_string(pooled) + " (" +

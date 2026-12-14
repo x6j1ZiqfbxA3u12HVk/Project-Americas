@@ -1168,9 +1168,71 @@ must be the length the code was compiled from).**
     53rd operation, an ExecuteIndirect dispatch (arguments 414 1 1) of the compute program
     686180d54d11ff03 (blocks c890eff2b3fb910e). Every pipeline made after the loss was refused.
     Before it, nothing was refused and no program was missing.
-  - The user saw two faults: a shifted copy of the right part of the picture with a strip of
-    another picture at the bottom (frame ~6110, the corridor; also in the cell), and faces
-    with coloured blocks on the head and neck (section 17's noise).
+  - The user saw two faults: a copy-like right part of the picture (frame ~6110, the corridor;
+    also in the cell; section 19), and faces with coloured blocks on the head and neck
+    (section 17's noise).
+
+## 19. The right part of the picture as another view (run 285, the user's screenshot)
+
+**The picture.** Frame 6110, the corridor (the user's screenshot, a 1821x1097 capture of a
+screen region that starts inside the window's title).
+- *The right sixth.* A vertical edge runs from the ceiling to the floor at x 1540 of the
+  1819-pixel client area (0.847 of the width). Left of it, an even fog hides the corridor.
+  Right of it, a ceiling light, a cell's bars and a person's head are drawn sharply under
+  little fog. Brightened, the edge is straight and the same at every height, which no part of
+  the scene makes.
+- *A bright strip below the picture.* Its 22 bottom rows have a mean of 79-94, against 10-14
+  just above. A 1-pixel grey line runs the full width between them, as a window's edge does,
+  and the capture also cuts off the left of the window's title. So the strip is the screen
+  beneath the window, not ours.
+  - Our side cannot draw one: the swap chain is the plane's size, stretched to the client area
+    (DXGI_SCALING_STRETCH). The composite clears black and draws both planes over the whole
+    display (run 285: plane 0 1920x1080 and plane 1 3840x2160, both at 0 0 1 1).
+- Run 285's lab pictures are not the same fault. In r285-b (frame 2958, Lucia at a window),
+  the right third is blurred over near geometry, as depth of field does. r285-2268 and
+  r285-2358 have a cutscene's 120-row bars at the top and bottom, and no such edge.
+
+**What can draw a straight edge at a fixed column (to tell apart in a lab capture).**
+- The fog's volume or its scattering pass not reaching the right columns: a dispatch, or a
+  tile list (as in section 18), short of the screen's width. The scene behind would show
+  unfogged there. The transmission volumetrics are tiled (names from the GDK's dump), and all
+  four programs are lifted as wave64 (`WaveSize=64` in their DXIL):
+  - CS_TransmissionVolumetrics_GenerateTiles (0da280d5) appends tiles a wave at a time:
+    `s_bcnt1` of a ballot, one lane's `buffer_atomic_add`, `v_mbcnt` for each lane's slot;
+  - CS_TransmissionVolumetrics_ClearTiles (ad7680d5);
+  - CS_TransmissionVolumetrics_Tiled (880880d5) does heavy cross-lane work: 84 DPP operands,
+    62 `v_readlane`, 28 `v_permlanex16`;
+  - CS_TransmissionVolumetricsTemporal_Tiled (d55480d5) blends with the last frame. It is
+    followed by PS_FogCompositeTemporal (867280d5).
+- A temporal pass (the fog's accumulation, or the upscaler's history) that keeps the right
+  part from an older frame. That would be an older camera, which the user's "duplicates the
+  image" fits.
+- Run 285's views counters list T#s the bindings made no view of: 3D 22,133 and cube 1,007,439
+  (null views). In run 10, most such T#s were 1x1 3D and cube ones, which no texture is made of
+  yet (`no_image` in `native_views.cpp`); run 285's are not broken down. A fog volume among them would read zeros, but the fog would
+  then be missing everywhere, not on one side.
+
+**Procedure.** A lab capture where it shows (the cell, `AMERICAS_REPLAY=storage:165000`):
+- `shot`;
+- `region 0.86 0 1 1` against `region 0.6 0 0.84 1`, and `stats` on the final targets;
+- then `upto` over the commands, for the first one after which the two regions differ: the
+  pass that leaves the right part as it was.
+- The user said it shows "sometimes", so a capture may miss it; the frame is checked first.
+
+**Run 286 (lab at storage 165,000, then `resume` steps).** Four captures, the camera still:
+- frame 1434 (a cutscene) and frame 1835 (Lucia at the window over the yard): out-of-focus near
+  geometry on the right, no edge;
+- frame 2435 (a red-lit cell block): a light shaft that looked cut off when brightened. Its
+  column profile falls smoothly (R 32.1 to 28.2 over x 1860-2660), with no step;
+- frame 3335 (a dark corridor): no column steps the same way down the picture. The last 6
+  columns differ from their neighbours in 89% of rows (the picture's right border).
+- Small steps every 128 columns (mean 0.3 levels at x = 84 mod 128, median 0.06) are a tile
+  seam, far below what the user saw.
+- Horizontal smears left of Lucia's shoulder at frame 3335 are a history smear (seen in the
+  replay too).
+
+The fault did not show with the camera still. Next time it is seen, the run log's storage count
+at that moment gives the `AMERICAS_REPLAY` point for a lab capture there.
 
 ## Not yet looked at
 
