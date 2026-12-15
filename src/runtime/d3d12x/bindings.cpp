@@ -1,6 +1,8 @@
 #include "runtime/d3d12x/bindings_internal.h"
 #include "runtime/d3d12x/cpu_timing.h"
+#include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/native_views.h"
+#include "runtime/memory/title_memory.h"
 #include "runtime/present/removal_watch.h"
 
 #include <chrono>
@@ -1524,6 +1526,23 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
   text += "); by state:";
   for (int k = 0; k < kStates; ++k) {
     text += std::string(k ? "," : "") + " " + kStateNames[k] + " " + std::to_string(state_count[k]) + " (" + format_bytes(state_host[k]) + ")";
+  }
+  {
+    // The bytes of whole, current copies (uploaded, nothing changed since), merged: the one-copy
+    // census (TitleMemory::staging_census).
+    std::vector<std::pair<uint64_t, uint64_t>> copied, whole;
+    for (const Texture* t : order) {
+      if (t->uploaded && !t->dirty && t->resource) copied.push_back(copied_range(*t));
+    }
+    std::sort(copied.begin(), copied.end());
+    for (const auto& [lo, hi] : copied) {
+      if (!whole.empty() && lo <= whole.back().second) whole.back().second = std::max(whole.back().second, hi);
+      else whole.emplace_back(lo, hi);
+    }
+    std::vector<uint64_t> pages;
+    if (lazy_pages_under(whole, pages)) {
+      if (const std::string pc = mem::title_memory().staging_census(pages); !pc.empty()) text += "; " + pc;
+    }
   }
   text += " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - census_start).count()) +
           " ms, under the bindings' lock)";

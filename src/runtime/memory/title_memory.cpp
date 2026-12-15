@@ -1612,6 +1612,37 @@ bool TitleMemory::census_fault(uint64_t slot, uint64_t kind, uint64_t rip) {
   return true;
 }
 
+std::string TitleMemory::staging_census(const std::vector<uint64_t>& indices) const {
+  if (!lazy_pages_) return {};
+  std::vector<uint64_t> covered((lazy_pages_ + 63) / 64, 0);
+  uint64_t pages = 0;
+  for (const uint64_t s : indices) {
+    if (s >= lazy_pages_ || !test_bit(committed_, s) || test_bit(homed_, s) || test_bit(covered, s)) continue;
+    set_bit(covered, s);
+    ++pages;
+  }
+  uint64_t in_ram = 0;
+  for (uint64_t s = 0; s < lazy_pages_; ++s) in_ram += test_bit(committed_, s) && !test_bit(homed_, s);
+  // Whole chunks: every slot covered or without a RAM page, one covered at least.
+  const auto chunks = [&](uint64_t n) {
+    uint64_t given = 0;
+    for (uint64_t c = 0; c + n <= lazy_pages_; c += n) {
+      uint64_t k = 0, cov = 0;
+      for (; k < n; ++k) {
+        const uint64_t s = c + k;
+        if (test_bit(covered, s)) ++cov;
+        else if (test_bit(committed_, s) && !test_bit(homed_, s)) break;
+      }
+      if (k == n) given += cov;
+    }
+    return given;
+  };
+  const uint64_t by16 = chunks(16), by32 = chunks(32);
+  return "the PC's way (a texture's RAM bytes its staging): of the lazy pool's " + format_bytes(in_ram * kPage) +
+         " in RAM, pages holding only bytes of whole, current texture copies " + format_bytes(pages * kPage) + "; in whole 1 MiB chunks " +
+         format_bytes(by16 * kPage) + ", 2 MiB chunks " + format_bytes(by32 * kPage);
+}
+
 std::string TitleMemory::census_line() const {
   if (census_guard_.empty()) return {};
   uint64_t guarded_now = 0;

@@ -884,6 +884,21 @@ commit for video memory, so every GiB less on the card is a GiB less commit.
        and a way back for a CPU access (the texture tiled back into the console's layout, copy.cpp
        `aim_at_pattern`) where the PC form is lossless.
      Both are large; the user decides after the numbers.
+   - **The user's answer: the PC release's way** (2026-12-15: "How does AAA games and how would
+     rockstar handle this for a pc release? That's the way we wanna do it"). The GDK's D3D12 pages
+     (d3d12_heap_type: a discrete adapter's textures in the pool with the most GPU bandwidth, no
+     CPU access; WriteToSubresource: textures cannot reside in local video memory that way, use
+     the upload heap and CopyTextureRegion) say it: a texture lives once, in video memory; its
+     bytes pass through upload memory, staging only. For us the title page storage writes a
+     texture into is that staging: (B).
+   - **The census (run pc-staging-census-2, frames 1500-2100; TitleMemory::staging_census, in the
+     texture memory line).** Of the lazy pool's 3.1-3.3 GiB in RAM, the pages whose every byte lies
+     under textures whose copy is whole and current: 182-591 MiB; in whole 1 MiB chunks 125-234
+     MiB, 2 MiB chunks 102-160 MiB. Our copies hold the levels in use only (levels on demand: 7.5
+     GiB of levels not made), so most texture bytes in RAM have no copy to be their home; the rest
+     share pages with what the CPU builds. (B) would give back at most ~0.2-0.6 GiB, for the pool
+     rebuilt in small sections and a way back for CPU touches: not worth its parts. The census
+     stays in the memory line.
 
 ## The plan (2026-12-11; replaces the steps further down, which are kept as history)
 

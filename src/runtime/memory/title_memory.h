@@ -105,6 +105,12 @@ class TitleMemory {
   // first access after it is counted (by the game's code or ours, read or write) and the views are
   // given back their protection. Says whether the pages the GPU reads could live on the card alone.
   std::string census_line() const;
+  // The one-copy census (memory-plan.md, 9: the PC's way, a texture's bytes in RAM only as its
+  // staging). Of the lazy pool's pages in RAM (committed, not on the card), those in `pages` (lazy
+  // pool indices: the pages wholly under textures whose copy is whole and current), counted alone
+  // and in aligned chunks of 16 and 32 pages where every page is one of them or has no RAM page.
+  // Says how much commit the PC's way gives back, and at which section size. Without the lock.
+  std::string staging_census(const std::vector<uint64_t>& pages) const;
   // Commits the physical pages under [address, address + size) now. False (last error
   // ERROR_COMMITMENT_LIMIT) when that would pass the memory limit.
   bool commit_range(const void* address, uint64_t size);

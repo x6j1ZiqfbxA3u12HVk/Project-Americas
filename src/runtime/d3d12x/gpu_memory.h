@@ -104,6 +104,11 @@ std::string host_memory_fault_owner(uint64_t va);
 // in `what` what backs that page: the physical page pool, or a lazy-pool page with its tile, dirty,
 // home and GPU-written state. False without an entry (`what` says why).
 bool host_page_entry_at(uint64_t address, ID3D12Resource** resource, uint64_t* offset, std::string* what);
+// The lazy-pool pages (their indices, TitleMemory's slots) the page table shows under every whole
+// 64 KiB page of `ranges` (title GPU addresses): the one-copy census (TitleMemory::staging_census).
+// False, `out` untouched, when the page table's lock is busy (it is asked under the bindings' lock,
+// so it never waits).
+bool lazy_pages_under(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, std::vector<uint64_t>& out);
 // The texture views' CPU-only twins, kept with native heaps on (native_views.h): those heaps copy
 // views from them, as D3D12 copies descriptors only out of heaps shaders do not see. The twin of
 // slot `index` ({} without one), and making a slot's twin next to its own view.

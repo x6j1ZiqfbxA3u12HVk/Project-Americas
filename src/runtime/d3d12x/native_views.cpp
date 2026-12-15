@@ -62,6 +62,32 @@ uint64_t cpu_ticks() {
 constexpr uint32_t kRefBlock = 1u << 16;
 std::atomic<std::atomic<uint32_t>*> g_view_refs[(uint64_t{1} << 32) / kRefBlock];
 
+// Per texture view, its generation: one on each time its number is released (take_released).
+std::atomic<std::atomic<uint32_t>*> g_view_gens[(uint64_t{1} << 32) / kRefBlock];
+
+std::atomic<uint32_t>* view_block_entry(std::atomic<std::atomic<uint32_t>*>* blocks, uint32_t view, bool make) {
+  std::atomic<std::atomic<uint32_t>*>& block = blocks[view / kRefBlock];
+  std::atomic<uint32_t>* p = block.load(std::memory_order_acquire);
+  if (!p && make) {
+    auto* fresh = new std::atomic<uint32_t>[kRefBlock]();
+    if (block.compare_exchange_strong(p, fresh, std::memory_order_acq_rel)) p = fresh;
+    else delete[] fresh;  // another thread made it: `p` is theirs
+  }
+  return p ? &p[view % kRefBlock] : nullptr;
+}
+
+// Per shadow index, its generation: one on each time the index is freed (shadow_free).
+std::atomic<std::atomic<uint32_t>*> g_shadow_gens[(uint64_t{1} << 32) / kRefBlock];
+uint32_t shadow_gen(uint32_t shadow) {  // Slot::shadow (index + 1)
+  const std::atomic<uint32_t>* g = view_block_entry(g_shadow_gens, shadow, false);
+  return g ? g->load(std::memory_order_acquire) : 0;
+}
+
+uint32_t view_gen(uint32_t view) {
+  const std::atomic<uint32_t>* g = view_block_entry(g_view_gens, view, false);
+  return g ? g->load(std::memory_order_acquire) : 0;
+}
+
 std::atomic<uint32_t>* view_refs(uint32_t view, bool make) {
   std::atomic<std::atomic<uint32_t>*>& block = g_view_refs[view / kRefBlock];
   std::atomic<uint32_t>* p = block.load(std::memory_order_acquire);
@@ -142,6 +168,11 @@ struct TKeyHash {
 struct Slot {
   std::atomic<uint32_t> made;    // 0: not made (or made null since); else the range type it was made as + 1
   std::atomic<uint32_t> source;  // the texture view it was copied from (allocate_view_slot's number); 0: none
+  // The view's generation when it was copied (view_gen): a view released and its number given to
+  // another texture since is a generation on, and the slot then holds a view of a texture gone (a
+  // fill's slot is in no users list: copy_slot): not made for any bind that reads it (made_for).
+  std::atomic<uint32_t> source_gen;
+  std::atomic<uint32_t> shadow_gen;  // the same for its shadow (shadow_gen: one on at each shadow_free)
   std::atomic<uint32_t> shadow;  // the shadow (Native::shadows) its buffer view was made on + 1; 0: none
   // The null view the host slot holds: its range type + 1 (a sampler heap's: the sampler type +
   // 1); 0: a view. A slot made null again as the same null is not written again (make_null): the
@@ -584,12 +615,25 @@ void note_heap_place(const HostHeap& h) {
                          h.heap.Get()};
 }
 
-// Slot `s` copies texture view `view` now (0: none): the views' counts follow.
-void set_source(Slot& s, uint32_t view) {
-  if (s.source == view) return;
-  if (s.source) view_refs(s.source, true)->fetch_sub(1, std::memory_order_relaxed);
+// The slot's texture view and shadow, if any, are the ones their numbers name now.
+bool source_current(const Slot& s) {
+  const uint32_t v = s.source, sh = s.shadow;
+  return (!v || s.source_gen == view_gen(v)) && (!sh || s.shadow_gen == shadow_gen(sh));
+}
+
+// Slot `s` copies texture view `view` now (0: none), of generation `gen` (kGenNow: the view's
+// now; a slot put back as it was keeps its own): the views' counts follow, which count only the
+// slots holding a view's current generation (take_released sets a released view's count to 0).
+constexpr uint32_t kGenNow = UINT32_MAX;
+void set_source(Slot& s, uint32_t view, uint32_t gen = kGenNow) {
+  const uint32_t old = s.source;
+  const uint32_t now = view ? view_gen(view) : 0;
+  if (gen == kGenNow) gen = now;
+  if (old == view && s.source_gen == gen) return;
+  if (old && s.source_gen == view_gen(old)) view_refs(old, true)->fetch_sub(1, std::memory_order_relaxed);
   s.source = view;
-  if (view) view_refs(view, true)->fetch_add(1, std::memory_order_relaxed);
+  s.source_gen = view ? gen : 0;
+  if (view && gen == now) view_refs(view, true)->fetch_add(1, std::memory_order_relaxed);
 }
 
 // A host heap's slots let go of their views (the heap forgotten or made again).
@@ -807,6 +851,8 @@ bool shadow_place(Native& n, Native::Shadow& sh, uint64_t bytes, uint64_t align)
 void shadow_free(Native& n, uint32_t index, uint64_t fence) {
   std::unique_ptr<Native::Shadow>& sh = n.shadows[index];
   if (!sh) return;
+  // A generation on: slots still made on it and in no users list (fills') are stale (made_for).
+  view_block_entry(g_shadow_gens, index + 1, true)->fetch_add(1, std::memory_order_acq_rel);
   for (const auto& [heap, slot] : sh->slots) {
     Slot& s = heap->slots[slot];
     if (s.shadow != index + 1 || !heap->live()) continue;
@@ -877,6 +923,7 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   sh.used = true;
   sh.last_use = GetTickCount64();
   h.slots[i].shadow = index + 1;
+  h.slots[i].shadow_gen = shadow_gen(index + 1);
   add_user(sh.slots, &h, i, [index](const Slot& s) { return s.shadow == index + 1; });
   if (cbv) {
     const D3D12_CONSTANT_BUFFER_VIEW_DESC c{sh.dst->GetGPUVirtualAddress() + sh.dst_offset, static_cast<UINT>(view_bytes)};
@@ -1244,7 +1291,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   // Made (s.made) once its view is written: a bind with the lock shared that finds it made takes
   // the view as written (one finding it unmade waits for this make at its stripe lock).
   s.made = 0;
-  const uint32_t old_source = s.source, old_shadow = s.shadow;  // kept if the slot is left for later (defer)
+  const uint32_t old_source = s.source, old_gen = s.source_gen, old_shadow = s.shadow, old_shadow_gen = s.shadow_gen;  // kept if the slot is left for later (defer)
   set_source(s, 0);
   s.shadow = 0;
   ID3D12Device* d = device();
@@ -1343,8 +1390,9 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
       // it is found changed by the scan before the submission and made then.
       std::memset(h.words(i), 0, h.size);
       if (h.marked) descriptors_written(h.address + uint64_t{i} * h.size, h.size);
-      set_source(s, old_source);
+      set_source(s, old_source, old_gen);
       s.shadow = old_shadow;
+      s.shadow_gen = old_shadow_gen;
       s.made = type + 1;
       if (defer == 2) n.pending.push_back({&h, h.address, i, type, key});
       return;
@@ -1370,8 +1418,9 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   }
   if (t_need_alone) {  // left for the native lock alone (make_shadowed): unmade
     std::memset(h.words(i), 0, h.size);
-    set_source(s, old_source);
+    set_source(s, old_source, old_gen);
     s.shadow = old_shadow;
+    s.shadow_gen = old_shadow_gen;
     return;
   }
   if (made) {
@@ -1430,6 +1479,10 @@ void take_released(Native& n) {
     ~Done() { g_release_done.store(pass, std::memory_order_release); }
   } done{pass};
   for (const uint32_t index : released) {
+    // A generation on: every slot still holding the view, listed or not (fills list none), is
+    // stale from now (made_for), and no longer counted.
+    view_block_entry(g_view_gens, index, true)->fetch_add(1, std::memory_order_acq_rel);
+    if (std::atomic<uint32_t>* r = view_refs(index, false)) r->store(0, std::memory_order_relaxed);
     if (const auto it = n.copies.find(index); it != n.copies.end()) {
       for (const auto& [heap, slot] : it->second) {
         Slot& s = heap->slots[slot];
@@ -1779,6 +1832,7 @@ void make_ready(Native& n, uint64_t address) {
 bool made_for(const HostHeap& h, uint32_t i, uint32_t want) {
   const Slot& s = h.slots[i];
   const uint32_t made = s.made;
+  if (!source_current(s)) return false;
   if (made == want + 1) return true;
   if (!made || s.null) return false;
   const uint32_t m = made - 1;
@@ -1799,7 +1853,7 @@ uint32_t make_type_of(const uint32_t* w, uint32_t type) {
 bool holds(const HostHeap& from, uint32_t r, const uint32_t* w, int cls) {
   const Slot& s = from.slots[r];
   const uint32_t made = s.made;
-  if (!made || made == kRangeStructure + 1) return false;
+  if (!made || made == kRangeStructure + 1 || !source_current(s)) return false;
   if (cls >= 0 && range_view_type(made - 1) != static_cast<uint32_t>(cls)) return false;
   return std::memcmp(from.words(r), w, from.size) == 0;
 }
@@ -1807,23 +1861,41 @@ bool holds(const HostHeap& from, uint32_t r, const uint32_t* w, int cls) {
 // Slot i of `to` takes slot r of `from`'s view: the twin's descriptor copied (the PC's
 // CopyDescriptorsSimple from a CPU-only heap) and shown, and what the slot was made from with it
 // (its words, range type, null, texture view and shadow, whose users it joins). Both slots' stripes
-// held, the native lock shared.
-void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32_t r) {
+// held, the native lock shared. `listed`: the slot joins its texture view's users, which a release
+// makes null (a copy's: persistent tables, read by ranges no bind looks at whole). A fill's slot does
+// not (the PC's way: a table filled for the draw after it, its texture alive while lists that read
+// it are; noting each cost 6.7 us under the cache lock, run fill-timers): should the view be released
+// and the table bound again unfilled, its generation is stale and no bind takes it as made.
+void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32_t r, bool listed) {
   ID3D12Device* d = device();
   if (!d) return;
   Slot& t = to.slots[i];
   const Slot& f = from.slots[r];
   t.made = 0;  // (made again below: a look meanwhile finds it unmade)
+  const uint64_t copies = cpu_timing_start();
   d->CopyDescriptorsSimple(1, to.cpu(i), from.cpu(r), static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(to.type));
   publish(to, i);
+  cpu_timing_stop(kCpuFillCopies, copies);
   std::memcpy(to.words(i), from.words(r), to.size);
   t.null = f.null.load();
-  const uint32_t view = f.source, shadow = f.shadow;
-  if (view || shadow || t.source || t.shadow) {
+  const uint32_t view = f.source, gen = f.source_gen, shadow = f.shadow;
+  if (!listed) {
+    // A fill's slot: in no users list, its generations say (made_for); the bind after the fill
+    // marks its shadow used and keeps it for its list (refresh_shadows).
+    set_source(t, view, gen);
+    t.shadow = shadow;
+    t.shadow_gen = f.shadow_gen.load();
+  } else if (view || t.source || shadow || t.shadow) {
+    const uint64_t users = cpu_timing_start();
+    struct Stop {
+      uint64_t t0;
+      ~Stop() { cpu_timing_stop(kCpuFillUsers, t0); }
+    } stop{users};
     std::lock_guard cache(n.cache_lock);
-    set_source(t, view);
+    set_source(t, view, gen);
     if (view) add_user(n.copies[view], &to, i, [view](const Slot& slot) { return slot.source == view; });
     t.shadow = shadow;
+    t.shadow_gen = f.shadow_gen.load();
     if (shadow && shadow <= n.shadows.size() && n.shadows[shadow - 1]) {
       Native::Shadow& sh = *n.shadows[shadow - 1];
       sh.used = true;
@@ -1915,7 +1987,7 @@ void native_views_copied(uint64_t dest, uint64_t src, uint32_t count, uint32_t h
         if (from && from->type == to->type && usable(*from, generation)) {
           const TwoStripes held(n.stripe_of(*to, i), n.stripe_of(*from, j));
           if (holds(*from, j, w, -1)) {
-            copy_slot(n, *to, i, *from, j);
+            copy_slot(n, *to, i, *from, j, true);
             n.copies_copied.fetch_add(1, std::memory_order_relaxed);
             continue;
           }
@@ -1965,7 +2037,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
       if (from && from->type == h->type && type != kRangeStructure && usable(*from, generation) && !(from == h && j == i)) {
         const TwoStripes held(n.stripe_of(*h, i), n.stripe_of(*from, j));
         if (holds(*from, j, w, static_cast<int>(cls))) {
-          copy_slot(n, *h, i, *from, j);
+          copy_slot(n, *h, i, *from, j, false);
           ++copied;
           continue;
         }
@@ -1976,7 +2048,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
         if (!made || range_view_type(made - 1) == cls) {
           make_shared_slot(n, *from, j, cls);
           if (holds(*from, j, w, static_cast<int>(cls))) {
-            copy_slot(n, *h, i, *from, j);
+            copy_slot(n, *h, i, *from, j, false);
             ++record_made;
             continue;
           }

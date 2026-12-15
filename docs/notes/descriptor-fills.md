@@ -248,3 +248,23 @@ commit was lower at the same frames: 16.0 against 18.9 GiB at frame 1800). No de
   unmade heaps 0.
 - Cost: a fill 2.5-3.9 us (the hook's whole work, the copies included); a bind's look 1-2 us.
 - The benchmark over frames 2400-3000 waits for runs that reach the world.
+
+### The fills' cost, measured and cut (2026-12-15, runs fill-timers, fills-unlisted, -2)
+
+World frames 2000-2500 (every run stopped at the commit cap soon after, 21.8-22.8 GiB at start):
+- A slot's two D3D12 copies (twin, then shown): 0.09-0.11 us, the PC's cost.
+- Noting the slot among its texture view's and shadow's users, under the global cache lock:
+  6.7 us a slot (2.2 million of 7.6 million copies), 15 of 26.5 s of fills; a fill 29.8 us.
+- So a fill's slot is in no users list (the PC's way: a table filled for the draw after it, its
+  texture alive while the lists that read it are; the bind after the fill marks its shadow used and
+  keeps it for its list). A view's release, and a shadow's free, move its generation on; a slot
+  holds the generations it was copied with, and made_for takes a slot whose view or shadow is of
+  an older generation as not made. The views' counts count current generations only (a released
+  view's is set to 0). Copies into persistent tables (CopyDescriptors) stay listed: a release makes
+  them null, as ranges no bind looks at whole may read them.
+- After: a fill 14.3 us (8.1 slots: 0.09 us of copies each, ~1.6 us of lookups, stripes and
+  bookkeeping each); the bind 13.9 us, of which its shadows' refresh 11.3 us (the aligned copies
+  of the buffer views the bound slots are made on, copied again in each epoch of the list: 85% of
+  binds now look only, and every one of them refreshes its slots' shadows; before, 72% left their
+  slots to the maker); scans before a submission 7.5 ms (binds-leave-5: 17.2 ms).
+- Next: the shadows' refresh (11.3 us a bind) and the fills' per-slot bookkeeping (1.6 us).

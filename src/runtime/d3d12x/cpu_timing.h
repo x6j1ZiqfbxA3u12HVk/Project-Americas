@@ -46,6 +46,8 @@ enum CpuPart : size_t {
   kCpuAloneSamplers,
   kCpuAloneBind,
   kCpuTableFills,     // the title's table fills: their slots copied or made (native_table_filled)
+  kCpuFillCopies,     // of them: the D3D12 copies of one slot (twin, then shown)
+  kCpuFillUsers,      // of them: one slot's sources and users noted (copy_slot, under the cache lock)
   kCpuParts
 };
 

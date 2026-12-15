@@ -2508,6 +2508,22 @@ std::string host_memory_fault_owner(uint64_t va) {
   return out;
 }
 
+bool lazy_pages_under(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, std::vector<uint64_t>& out) {
+  GpuMemory& m = memory();
+  std::shared_lock p(m.pending_lock, std::try_to_lock);
+  if (!p.owns_lock()) return false;
+  for (const auto& [lo, hi] : ranges) {
+    for (uint64_t page = (lo + kPage - 1) / kPage; (page + 1) * kPage <= hi && page < kTableEntries; ++page) {
+      const uint32_t e = m.known_entry(page);
+      if (!e) continue;
+      if (const uint32_t c1 = m.lazy_chunk_of[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) {
+        out.push_back(uint64_t{c1 - 1} * GpuMemory::kLazyChunkPages + (e & 0xFFFF));
+      }
+    }
+  }
+  return true;
+}
+
 bool host_page_entry_at(uint64_t address, ID3D12Resource** resource, uint64_t* offset, std::string* what) {
   *resource = nullptr;
   *offset = 0;
