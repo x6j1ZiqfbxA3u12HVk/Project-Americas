@@ -23,6 +23,10 @@
 //   which the decoder writes through pointers of its own with no lock.
 // - aud_spatial_init_q (+0x1e7f580): the title set up its output device through the host's
 //   ISpatialAudioClient; logged with its result (hle::audio_output_set_up).
+// - descriptor_table_fill (+0x4d9efd0) and cctx_descriptor_table_fill_impl (+0x4eec8e0): a draw's
+//   or dispatch's table filled from its bindings' records; after the title's stores each slot is
+//   copied on the host from its record's view (d3d12x::native_table_filled;
+//   docs/notes/descriptor-fills.md, "The PC build's way").
 
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +57,9 @@ bool detour(uint8_t* base, size_t size, const TitleFunction& f, const void* hook
 // The hooks above, in the executable at `base` (not yet run), each when its bytes are this
 // build's.
 void install_title_hooks(uint8_t* base, size_t size);
+
+// Both table fills hooked (install_title_hooks): their six stores need no marks.
+bool title_table_fills_hooked();
 
 // The streaming pager's two windows over the same physical pages (the title's globals): an
 // address in window A (the CPU's, which the pager's functions name) as the same byte in window B

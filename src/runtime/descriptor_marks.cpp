@@ -11,6 +11,7 @@
 #include <string>
 
 #include "runtime/d3d12x/native_views.h"
+#include "runtime/title_hooks.h"
 #include "runtime/log.h"
 #include "runtime/title_hooks.h"
 
@@ -364,7 +365,10 @@ void install_descriptor_marks(uint8_t* base, size_t size) {
     logf("descriptor marks: the frame allocator's 128-byte table copy is not what build 1.0.2.1 has; the heap is compared at each submission");
     return;
   }
-  if (!patch_descriptor_stores(stores, 6)) {
+  // The fills hooked (title_hooks.h): their slots are copied on the host after each fill, so their
+  // stores need no mark.
+  const bool fills = title_table_fills_hooked();
+  if (!fills && !patch_descriptor_stores(stores, 6)) {
     logf("descriptor marks: the table fillers' stores could not be patched; the heap is compared at each submission");
     return;
   }
@@ -374,9 +378,9 @@ void install_descriptor_marks(uint8_t* base, size_t size) {
     logf("descriptor marks: the frame allocator's 128-byte table copy could not be patched; the heap is compared at each submission");
     return;
   }
-  logf("descriptor marks: the title's six table-filling stores, the frame allocator's 128-byte table copy, the runtime's memcpy, memmove and "
-       "memset, and the device's view and copy calls (the title's inlined ones among them) mark the slots they write "
-       "(AMERICAS_DESCRIPTOR_MARKS=0: compared instead)");
+  logf("descriptor marks: %sthe frame allocator's 128-byte table copy and the runtime's memcpy, memmove and memset mark the slots they write "
+       "(the device's view and copy calls make theirs at the call%s; AMERICAS_DESCRIPTOR_MARKS=0: compared instead)",
+       fills ? "" : "the title's six table-filling stores, ", fills ? ", the fills theirs after the fill" : "");
 }
 
 void* descriptor_marks_import(std::string_view dll, std::string_view name, void* address) {

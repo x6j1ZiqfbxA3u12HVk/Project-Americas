@@ -10,12 +10,12 @@
 //
 // Each draw's and dispatch's tables are filled by the title's own code, one 32-byte record at a
 // time: two functions of build 1.0.2.1 (+0x4d9efd0 graphics, +0x4eec8e0 compute), three loops each,
-// `and reg, 7FE0h ; vmovups ymm0, [record] ; vmovups [table + reg], ymm0`. Each of those six stores
-// goes to a stub of ours that does the store, then marks the slot (a byte a slot) and its 4 KiB
-// chunk (a byte a chunk) when the address lies in the marked heap, and jumps back; registers and
-// flags are kept. The scan takes the marks instead of comparing. The stores and the method are
-// described by ref\lobomfz--victory-xmem, crates\victory-loader\src\descriptor_sites.rs; the sites
-// here were found again in this build with llvm-objdump, their bytes checked before any is changed.
+// `and reg, 7FE0h ; vmovups ymm0, [record] ; vmovups [table + reg], ymm0`. Those two functions are
+// hooked whole (title_hooks.cpp, 2026-12-15): the hook copies each filled slot's host view from the
+// record's own, the PC build's way (docs/notes/descriptor-fills.md), so the six stores are left as
+// they are. Only when the hooks could not be placed does each of the six go to a stub of ours that
+// does the store, then marks the slot (a byte a slot) and its 4 KiB chunk (a byte a chunk) when the
+// address lies in the marked heap; registers and flags are kept, and the scan takes the marks.
 //
 // The frame allocator also copies whole tables in (run 84 found ~2,900 slots a second written
 // without a mark, and lost the device on slots made from what they held before): +0x4d9f200 copies
@@ -30,8 +30,8 @@
 // ref\lobomfz--victory-xmem, crates\victory-gpu\src\port_descriptors.rs (`import`).
 //
 // d3d12_x.h's CreateConstantBufferView and CopyDescriptorsSimple, inlined at 11 sites, come to the
-// device (its byte +0x18, device.cpp), whose view and copy calls mark through descriptors_written
-// (docs/notes/descriptor-writes.md). A compare of the whole heap still runs once a second and counts
+// device (its byte +0x18, device.cpp), whose view and copy calls make or copy the host views there
+// and then (native_views.h: native_view_written, native_views_copied). A compare of the whole heap still runs once a second and counts
 // the slots it finds written without a mark (the native line), so a writer the marks miss shows.
 
 #include <cstddef>
@@ -81,12 +81,5 @@ void descriptor_writers_trap(uint64_t address);
 // since the last check that wrote one of them name its writer (the first table of the report).
 void descriptor_writers_found(const uint64_t* addresses, size_t count, uint32_t size);
 void descriptor_writers_report();
-
-// descriptors_written for [address, address + bytes) as it goes out of scope (a view call's every
-// return).
-struct DescriptorsWritten {
-  uint64_t address, bytes;
-  ~DescriptorsWritten() { descriptors_written(address, bytes); }
-};
 
 }  // namespace am::rt

@@ -175,3 +175,76 @@ to the maker, the maker's time and the scans' time a submission (that the maker 
 No device loss, no page fault in the five runs. The scans grew 3-4 ms a submission: they now make
 the slots binds left that the maker had not reached. Next on the CPU: ExecuteIndirect (24 us,
 ~3.3 s a window) and the scans (~1.9 s a window).
+
+## The PC build's way: views made when the title makes them, tables filled by copies (2026-12-15)
+
+The user: build it the way Rockstar's PC release would (the plan agreed before: the table in the
+same slots as the title's ring, a record's host view made at the title's creation call, the fill
+copying, the bind only setting the table, freeing by fence and list order), throw the old ways out,
+then measure.
+
+**What a PC build does** (GDK, d3d12x-differences-from-pc): views are made once in CPU-only heaps
+(Create*View into a CPU descriptor handle), then copied into the shader-visible ring with
+CopyDescriptors(Simple), the shader-visible heap never being a copy's source. On the console the
+copy is the title's 32-byte store from the record into the table.
+
+**The title's fill, read again (1.0.2.1).** `descriptor_table_fill` (+0x4d9efd0) and
+`cctx_descriptor_table_fill_impl` (+0x4eec8e0), `fn(block rcx, layout rdx, table r8)`, three runs
+(SRV, UAV, CBV; counts at layout +0xb, +0xd, +0xf; entries from +0x18). For entry `word`:
+binding `b = word & 0x7FF`, table slot `(word >> 16) & 0x3FF`. The record is a pointer kept in the
+binding's object: graphics SRV `[[block - 0x12740 + 8b] + 0x18]`, UAV `[[block - 0xedc0 + 8b] +
+0x18]`, CBV `[[block - 0xd240 + 8b] + 0x38]`; compute SRV `-0x122c0`, UAV `-0xe940`, CBV `-0xcdc0`.
+An object rebuilt first when its dirty word (SRV `-0xc580`/`-0xc100`, CBV `-0xb6c0`/`-0xb240`) is
+set; after the fill the arrays hold the objects it used. An empty binding's record is the image's
+null record: SRV `[+0x75e7540 + 8i]`, UAV `[+0x75e7570 + 8i]` with `i = word < 0 (bit 15) ? 4 :
+(word >> 12) & 3`; CBV `[+0x75e7598]`.
+
+**Where the records' views come from.** Our device's view calls (create_srv/uav/cbv, the X forms
+70 and 71, samplers) write the console words at the title's handle; the title's heaps are known
+from CreateDescriptorHeap: the shader-visible view heap (1,245,184) and CPU-only ones (3,128 views
+each, and others).
+
+**The design.**
+1. **Every view heap of the title has a host heap slot for slot**, the PC's pair:
+   - a CPU-only host heap (the twin), where every view is written (Create*View, null, copies);
+   - for the shader-visible heap also the shader-visible host heap, the twin's slot copied into it
+     after each write (`publish`). The twin is the copy source the shader-visible heap cannot be.
+   CPU-only title heaps get only the twin. Their slots keep what they were made from (words, range
+   type, shadow, texture view), as the shader-visible heap's do.
+2. **At the title's view call** (the device's Create*View and the X forms into a mirrored heap):
+   the slot is made at once, on the title's thread, as the call's kind (SRV, UAV, CBV; a
+   ray-tracing structure's record as a structure; a texture's view not known yet left to the scan,
+   as now). No mark, no maker.
+3. **At the title's CopyDescriptors(Simple)** into a mirrored heap: each slot is copied from the
+   source's twin when the source slot is in a mirrored heap and still holds what it was made from
+   (its words compared); else made from its words.
+4. **At the title's fill** (the two functions detoured, after the title's own stores): each entry's
+   record (as above) is found; when it lies in a mirrored heap and its slot still holds what it was
+   made from as the run's class, the twin's view is copied into the table's slot (twin and
+   shader-visible); else the table's slot is made from the words as the run's class. The six fill
+   stores are no longer marked (the hook replaces them).
+5. **The bind only looks.** A slot made as the run's class satisfies a typed range of the same
+   class when the view does not depend on it (our records: their view is made as the title described
+   it). A slot found otherwise is left to the maker (Slot::want), as now: a fallback, counted.
+6. **Freeing**: as now. Ring slots are rewritten by the title only once the GPU is past them;
+   texture views released null their copies (take_released), shadows are held by their slots and by
+   the lists that used them (fence and list order).
+
+What stays for other writers: the marks of the title's memcpy/memmove/memset and the frame
+allocator's 128-byte copy, the maker for those marks, the scan before a submission and its compare
+once a second (writers no mark names).
+
+Counted: records by where they lie (a mirrored heap: copied, or made since stale/other type/unmade;
+the image's null records; elsewhere), fills and their time, view calls made at the call.
+
+### First runs of the PC build's way (2026-12-15, pc-way-1 and pc-way-2)
+
+Both stopped at the commit cap while the world loaded (frames 2074 and 1857; the cap, the free
+commit at start, was 22.2 and 23.2 GiB against binds-leave-5's 23.8 GiB; this build's process
+commit was lower at the same frames: 16.0 against 18.9 GiB at frame 1800). No device loss.
+- Fill census, pc-way-1 to frame 2074: 579,912 fills, 4,194,746 entries; copied from their
+  record's view 3,687,323 (88%); the image's null records made from their words 503,143 (now
+  looked up and copied as any record); records in no host heap 4,274; another class's 6; fills of
+  unmade heaps 0.
+- Cost: a fill 2.5-3.9 us (the hook's whole work, the copies included); a bind's look 1-2 us.
+- The benchmark over frames 2400-3000 waits for runs that reach the world.

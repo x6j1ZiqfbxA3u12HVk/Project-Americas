@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/hle/audio.h"
 #include "runtime/log.h"
 
@@ -57,6 +58,48 @@ using SpatialInit = uint32_t (*)(void* self, void* device, uint32_t headphones, 
 SpatialInit g_spatial_init = nullptr;
 constexpr uint32_t kForceStereo = 0x9aea534;
 const volatile uint8_t* g_force_stereo = nullptr;
+
+// descriptor_table_fill (graphics, and dispatches on a graphics context) and
+// cctx_descriptor_table_fill_impl (async compute), `fn(block, layout, table)`: three runs (SRV, UAV,
+// CBV; their counts at layout +0xb, +0xd, +0xf; entries from +0x18). Entry `word`: binding
+// `word & 0x7FF`, table slot `(word >> 16) & 0x3FF`; the record is a pointer in the binding's object
+// (SRVs and UAVs at +0x18, CBVs at +0x38), the objects in arrays before the block (the fills'
+// offsets below); an empty binding's is the image's null record (SRV and UAV: one of five by the
+// word, bit 15 set: the fifth, else bits 12-13; CBV: one). After the title's fill the arrays hold
+// the objects it read (it rebuilds a dirty one first and stores it there).
+using TableFill = void (*)(const uint8_t* block, const uint8_t* layout, uint64_t table);
+TableFill g_fills[2] = {};
+constexpr int32_t kFillArrays[2][3] = {{-0x12740, -0xedc0, -0xd240}, {-0x122c0, -0xe940, -0xcdc0}};
+constexpr uint32_t kNullRecords[3] = {0x75e7540, 0x75e7570, 0x75e7598};
+const uint8_t* g_image = nullptr;
+std::atomic<int> g_fills_hooked{0};
+
+template <int K>
+void table_filled(const uint8_t* block, const uint8_t* layout, uint64_t table) {
+  g_fills[K](block, layout, table);
+  thread_local d3d12x::FillEntry entries[3 * 255];
+  const uint8_t runs[3] = {layout[0xB], layout[0xD], layout[0xF]};
+  size_t count = 0;
+  for (uint8_t run = 0; run < 3; ++run) {
+    for (uint32_t k = 0; k < runs[run]; ++k, ++count) {
+      uint32_t word = 0;
+      std::memcpy(&word, layout + 0x18 + 4 * count, 4);
+      const uint32_t binding = word & 0x7FF;
+      uint64_t object = 0, record = 0;
+      std::memcpy(&object, block + kFillArrays[K][run] + 8 * int64_t{binding}, 8);
+      uint8_t image = 0;
+      if (object) {
+        std::memcpy(&record, reinterpret_cast<const uint8_t*>(object) + (run == 2 ? 0x38 : 0x18), 8);
+      } else {
+        const uint32_t which = run == 2 ? 0 : (word & 0x8000) ? 4 : (word >> 12) & 3;
+        std::memcpy(&record, g_image + kNullRecords[run] + 8 * which, 8);
+        image = 1;
+      }
+      entries[count] = {record, static_cast<uint16_t>((word >> 16) & 0x3FF), run, image};
+    }
+  }
+  d3d12x::native_table_filled(table, entries, count);
+}
 
 // xmem_stream_free_single_chunk_q(address, size, is_physical): one chunk's range goes back to the
 // pager (free for the next hand-out at once). A physical chunk's bytes were what the GPU read.
@@ -243,6 +286,8 @@ void install_title_hooks(uint8_t* base, size_t size) {
   static constexpr uint8_t kUnlockEntry[] = {0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10};  // mov r8, rcx; mov rcx, [rcx+10h]
   static constexpr uint8_t kPlanesEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20};  // push rsi, rdi, rbx; sub rsp, 20h
   static constexpr uint8_t kSpatialEntry[] = {0x55, 0x41, 0x57, 0x41, 0x56};  // push rbp, r15, r14
+  static constexpr uint8_t kFillEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55};  // push r15, r14, r13 (both fills)
+  g_image = base;
   g_windows = reinterpret_cast<const volatile uint64_t*>(base + kWindowA);
   g_force_stereo = base + kForceStereo;
   static_assert(kWindowSize == kWindowA + 8 && kWindowB == kWindowA + 16, "the three globals in a row");
@@ -262,9 +307,14 @@ void install_title_hooks(uint8_t* base, size_t size) {
        reinterpret_cast<void**>(&g_planes), "video frames are not uploaded"},
       {{"aud_spatial_init_q", 0x1e7f580, kSpatialEntry}, reinterpret_cast<const void*>(&spatial_init),
        reinterpret_cast<void**>(&g_spatial_init), "the title's output setup is not logged"},
+      {{"descriptor_table_fill", 0x4d9efd0, kFillEntry}, reinterpret_cast<const void*>(&table_filled<0>),
+       reinterpret_cast<void**>(&g_fills[0]), "graphics tables' slots are made by the maker from the stores' marks"},
+      {{"cctx_descriptor_table_fill_impl", 0x4eec8e0, kFillEntry}, reinterpret_cast<const void*>(&table_filled<1>),
+       reinterpret_cast<void**>(&g_fills[1]), "async compute tables' slots are made by the maker from the stores' marks"},
   };
   for (const auto& h : hooks) {
     if (detour(base, size, h.f, h.hook, h.original)) {
+      if (h.original == reinterpret_cast<void**>(&g_fills[0]) || h.original == reinterpret_cast<void**>(&g_fills[1])) g_fills_hooked.fetch_add(1);
       logf("title hooks: %s at +0x%x", h.f.name, h.f.rva);
     } else {
       logf("title hooks: %s not hooked: %s", h.f.name, h.without);
@@ -286,5 +336,7 @@ uint64_t title_gpu_address(uint64_t cpu) {
 }
 
 const TitleUnlock* title_unlock_now() { return t_in_unlock ? &t_unlock : nullptr; }
+
+bool title_table_fills_hooked() { return g_fills_hooked.load() == 2; }
 
 }  // namespace am::rt

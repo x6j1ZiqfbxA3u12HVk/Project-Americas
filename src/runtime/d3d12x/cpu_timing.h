@@ -45,6 +45,7 @@ enum CpuPart : size_t {
   kCpuAloneHeaps,     // noted, a bind's tables
   kCpuAloneSamplers,
   kCpuAloneBind,
+  kCpuTableFills,     // the title's table fills: their slots copied or made (native_table_filled)
   kCpuParts
 };
 

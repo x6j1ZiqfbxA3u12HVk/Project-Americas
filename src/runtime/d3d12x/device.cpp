@@ -17,7 +17,6 @@
 #include "runtime/d3d12x/root_signature.h"
 #include "core/text.h"
 #include "runtime/d3d12x/formats.h"
-#include "runtime/descriptor_marks.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 
@@ -193,7 +192,7 @@ HRESULT WINAPI create_placed_resource_x(Device* self, uint64_t address, const D3
 // Slot 70: the console's view creation from a description: (resource description, view
 // description followed by the resource's GPU address at +40, destination descriptor).
 void WINAPI create_view_x(Device*, const D3D12_RESOURCE_DESC* resource, const uint8_t* view, uint64_t dest) {
-  const DescriptorsWritten written{dest, 32};  // (a shader-visible heap's slots marked: descriptor_marks.h)
+  const ViewWritten written{dest, D3D12_DESCRIPTOR_RANGE_TYPE_SRV};  // (made on the host at the call: native_views.h)
   if (!view || !dest) return;
   D3D12_SHADER_RESOURCE_VIEW_DESC v{};
   std::memcpy(&v, view, sizeof v);
@@ -206,7 +205,7 @@ void WINAPI create_view_x(Device*, const D3D12_RESOURCE_DESC* resource, const ui
 // by the resource's GPU address at +40, destination descriptor). Buffers get a V# over the
 // address range (raw views in dwords); a texture gets the T# of a view over its memory.
 void WINAPI create_uav_x(Device*, const D3D12_RESOURCE_DESC* resource, const uint8_t* view, uint64_t dest) {
-  const DescriptorsWritten written{dest, 32};
+  const ViewWritten written{dest, D3D12_DESCRIPTOR_RANGE_TYPE_UAV};
   if (!view || !dest) return;
   D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
   std::memcpy(&u, view, sizeof u);

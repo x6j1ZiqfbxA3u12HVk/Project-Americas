@@ -161,7 +161,15 @@ struct HostHeap {
   // refused that (1,000,000 views, 2,048 samplers); slots past it are counted, never made.
   uint32_t host_count = 0;
   uint32_t size = 32;            // bytes per title descriptor
-  ComPtr<ID3D12DescriptorHeap> heap;
+  // The title's heap is shader-visible (a host heap the GPU reads behind it, and the twin) or
+  // CPU-only (the twin alone): the PC's pair, views made in a CPU-only heap and copied into the
+  // shader-visible one (descriptor-fills.md, "The PC build's way").
+  bool visible = true;
+  ComPtr<ID3D12DescriptorHeap> heap;  // shader-visible (visible heaps only)
+  // CPU-only, the title's count of slots: where every view is written (cpu), then copied into
+  // `heap` (publish); the source of copies into other slots (a shader-visible heap cannot be one).
+  ComPtr<ID3D12DescriptorHeap> twin;
+  SIZE_T twin_start = 0, shown_start = 0;
   uint32_t generation = 0;  // the device it was made on (present::gpu_generation)
   uint64_t serial = 0;      // never reused (a heap's address is): a scan's heap still the one it compared
   bool failed = false;
@@ -181,11 +189,12 @@ struct HostHeap {
   // A scan's slots found changed, each chunk in its own part (host_count entries).
   std::shared_ptr<uint32_t[]> found;
   uint32_t* words(uint32_t i) const { return shadow.get() + size_t{i} * (size / 4); }
-  D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const {
-    D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
-    h.ptr += SIZE_T{i} * step;
-    return h;
-  }
+  // Where slot i's view is written: the twin.
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const { return {twin_start + SIZE_T{i} * step}; }
+  // Slot i in the shader-visible heap.
+  D3D12_CPU_DESCRIPTOR_HANDLE shown(uint32_t i) const { return {shown_start + SIZE_T{i} * step}; }
+  // Made on the current device's (generation checked apart).
+  bool live() const { return visible ? heap != nullptr : twin != nullptr; }
 };
 
 // Counts since the start (the frame summary's native line).
@@ -387,6 +396,15 @@ struct Native {
   std::atomic<uint64_t> binds_looked{0}, binds_made{0}, binds_shared{0};
   // Slots binds left to the maker (Slot::want): noted and marked, not made on the binding thread.
   std::atomic<uint64_t> slots_left{0};
+  // The title's fills (native_table_filled): fills, entries; entries copied from their record's
+  // twin, of them after the record's slot was made (new or stale); made from their words: the
+  // record of another class, the image's null record, a record in no host heap; fills of a
+  // table whose host heap was not made (left to the marks).
+  std::atomic<uint64_t> fills{0}, fill_entries{0}, fill_copied{0}, fill_record_made{0}, fill_other_class{0}, fill_image{0},
+      fill_elsewhere{0}, fill_unready{0};
+  // The title's view calls made at the call (native_view_written), its copies (native_views_copied):
+  // slots copied from the source's twin, made from their words.
+  std::atomic<uint64_t> view_calls{0}, copies_copied{0}, copies_made{0};
   mutable std::atomic<uint64_t> slots_looked{0};  // slots the binds' looks read (tables_made)
   std::atomic<uint64_t> retyped_same{0}, retyped_new{0};  // (census) make_slot
   // (census, run 100) Why a bind took the lock alone: the first thing tables_made found (a
@@ -503,13 +521,27 @@ bool fill_null(ID3D12Device* d, HostHeap& h) {
     present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(n, at(filled), start, type); });
     filled += n;
   }
-  for (uint32_t done = 0; done < h.host_count;) {
-    const uint32_t n = std::min(bd.NumDescriptors, h.host_count - done);
-    d->CopyDescriptorsSimple(n, h.cpu(done), start, type);
-    present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(n, h.cpu(done), start, type); });
-    done += n;
-  }
+  const auto fill = [&](SIZE_T to, uint32_t count) {
+    for (uint32_t done = 0; done < count;) {
+      const uint32_t n = std::min(bd.NumDescriptors, count - done);
+      const D3D12_CPU_DESCRIPTOR_HANDLE at{to + SIZE_T{done} * h.step};
+      d->CopyDescriptorsSimple(n, at, start, type);
+      present::check_removed(d, "CopyDescriptorsSimple", [&] { return present::describe_copy(n, at, start, type); });
+      done += n;
+    }
+  };
+  fill(h.twin_start, h.count);
+  if (h.visible) fill(h.shown_start, h.host_count);
   return true;
+}
+
+// Slot i's view, written in the twin, copied into the shader-visible heap (the PC's
+// CopyDescriptorsSimple from a CPU-only heap).
+void publish(const HostHeap& h, uint32_t i) {
+  if (!h.visible || i >= h.count) return;
+  ID3D12Device* d = device();
+  if (!d) return;
+  d->CopyDescriptorsSimple(1, h.shown(i), h.cpu(i), static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(h.type));
 }
 
 // The host heaps' GPU ranges, apart from the heaps' lock: a lost device is often reported by a
@@ -569,58 +601,79 @@ void drop_sources(HostHeap& h) {
 // The host heap behind `h`, made (again after a reattach) on first use.
 bool ready(HostHeap& h) {
   const uint32_t generation = present::gpu_generation();
-  if (h.heap && h.generation == generation) return true;
+  if (h.live() && h.generation == generation) return true;
   if (h.failed && h.generation == generation) return false;
   h.heap.Reset();
+  h.twin.Reset();
   h.generation = generation;
   note_heap_place(h);  // (none until made again)
   ID3D12Device* d = device();
   if (!d) return false;
-  D3D12_DESCRIPTOR_HEAP_DESC hd{};
-  hd.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(h.type);
-  // At least the lifted programs' heap size (shader/lift.h): they clamp heap indices from data to
-  // its last slot, null like every slot past the title's.
   const bool sampler = h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-  hd.NumDescriptors = std::max(h.count, sampler ? shader::kLiftSamplerHeapSlots : shader::kLiftViewHeapSlots);
-  hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-  HRESULT made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
-  // The driver's refusal is what it reports of its largest heap (the SDK here has no query for
-  // it): once more at D3D12's documented size (the reference falls back the same way).
-  const uint32_t documented = sampler ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 1000000u;
-  if (FAILED(made) && hd.NumDescriptors > documented) {
-    logf("native: the driver refused a host heap of %u %s descriptors (0x%08lx): made with %u, slots past it counted; lifted "
-         "programs' clamped heap indices now read past it",
-         hd.NumDescriptors, h.type ? "sampler" : "view", static_cast<unsigned long>(made), documented);
-    hd.NumDescriptors = documented;
-    made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
-  }
-  if (FAILED(made)) {
+  const auto refused = [&](const char* what, HRESULT made) {
     h.failed = true;
     h.heap.Reset();
+    h.twin.Reset();
     note_heap_place(h);
     count(kHeapFailed);
-    logf("native: no host heap of %u %s descriptors behind the title's at 0x%s (0x%08lx)", h.count, h.type ? "sampler" : "view",
+    logf("native: no %s host heap of %u %s descriptors behind the title's at 0x%s (0x%08lx)", what, h.count, sampler ? "sampler" : "view",
          hex(h.address).c_str(), static_cast<unsigned long>(made));
     return false;
+  };
+  if (h.visible) {
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(h.type);
+    // At least the lifted programs' heap size (shader/lift.h): they clamp heap indices from data to
+    // its last slot, null like every slot past the title's.
+    hd.NumDescriptors = std::max(h.count, sampler ? shader::kLiftSamplerHeapSlots : shader::kLiftViewHeapSlots);
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    HRESULT made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
+    // The driver's refusal is what it reports of its largest heap (the SDK here has no query for
+    // it): once more at D3D12's documented size (the reference falls back the same way).
+    const uint32_t documented = sampler ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 1000000u;
+    if (FAILED(made) && hd.NumDescriptors > documented) {
+      logf("native: the driver refused a host heap of %u %s descriptors (0x%08lx): made with %u, slots past it counted; lifted "
+           "programs' clamped heap indices now read past it",
+           hd.NumDescriptors, sampler ? "sampler" : "view", static_cast<unsigned long>(made), documented);
+      hd.NumDescriptors = documented;
+      made = d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h.heap));
+    }
+    if (FAILED(made)) return refused("shader-visible", made);
+    h.host_count = hd.NumDescriptors;
+    h.shown_start = h.heap->GetCPUDescriptorHandleForHeapStart().ptr;
+  } else {
+    h.host_count = h.count;
+  }
+  {
+    // The twin: CPU-only, the title's count (slots past it are never written: null in the shader-
+    // visible heap from the start).
+    D3D12_DESCRIPTOR_HEAP_DESC td{};
+    td.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(h.type);
+    td.NumDescriptors = std::min(h.count, h.host_count);
+    td.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    const HRESULT made = d->CreateDescriptorHeap(&td, IID_PPV_ARGS(&h.twin));
+    if (FAILED(made)) return refused("CPU-only", made);
+    h.twin->SetName(L"native: the twin of a title heap (CPU-only, the copies' source)");
+    h.twin_start = h.twin->GetCPUDescriptorHandleForHeapStart().ptr;
   }
   h.failed = false;
-  h.host_count = hd.NumDescriptors;
-  h.step = d->GetDescriptorHandleIncrementSize(hd.Type);
+  h.step = d->GetDescriptorHandleIncrementSize(static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(h.type));
   drop_sources(h);  // (a reattach: the old heap's copies are gone)
   h.slots.reset(new Slot[h.host_count]());
   h.shadow = std::make_shared<uint32_t[]>(size_t{h.host_count} * (h.size / 4));
-  h.found = std::make_shared<uint32_t[]>(h.host_count);
+  if (h.visible) h.found = std::make_shared<uint32_t[]>(h.host_count);
   h.compare_all = true;
   const bool null = fill_null(d, h);
   if (null) {
-    const uint32_t kind = (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : D3D12_DESCRIPTOR_RANGE_TYPE_SRV) + 1;
+    const uint32_t kind = (sampler ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : D3D12_DESCRIPTOR_RANGE_TYPE_SRV) + 1;
     for (uint32_t i = 0; i < h.host_count; ++i) h.slots[i].null = kind;
   }
+  if (!h.visible) return true;
   const uint64_t gpu_at = h.heap->GetGPUDescriptorHandleForHeapStart().ptr;
   note_heap_range(h.address, gpu_at, gpu_at + uint64_t{h.host_count} * h.step, h.host_count, h.step);
   note_heap_place(h);
   logf("native: host heap of %u %s descriptors behind the title's %u at 0x%s, at GPU 0x%s-0x%s (%u bytes a descriptor)%s", h.host_count,
-       h.type ? "sampler" : "view", h.count, hex(h.address).c_str(), hex(gpu_at).c_str(), hex(gpu_at + uint64_t{h.host_count} * h.step).c_str(),
+       sampler ? "sampler" : "view", h.count, hex(h.address).c_str(), hex(gpu_at).c_str(), hex(gpu_at + uint64_t{h.host_count} * h.step).c_str(),
        h.step, null ? ", every slot null" : "; its slots NOT made null");
   return true;
 }
@@ -634,6 +687,7 @@ bool make_null(HostHeap& h, uint32_t i, uint32_t type) {
   ID3D12Device* d = device();
   if (!d) return false;
   write_null(d, h.type, type, h.cpu(i));
+  publish(h, i);
   s.null = null;
   return true;
 }
@@ -646,7 +700,7 @@ template <class Still>
 void add_user(std::vector<std::pair<HostHeap*, uint32_t>>& users, HostHeap* h, uint32_t i, Still&& still) {
   if (!users.empty() && users.size() == users.capacity()) {
     std::erase_if(users, [&](const std::pair<HostHeap*, uint32_t>& u) {
-      return !u.first->heap || u.second >= u.first->host_count || !still(u.first->slots[u.second]);
+      return !u.first->live() || u.second >= u.first->host_count || !still(u.first->slots[u.second]);
     });
     std::sort(users.begin(), users.end());
     users.erase(std::unique(users.begin(), users.end()), users.end());
@@ -755,7 +809,7 @@ void shadow_free(Native& n, uint32_t index, uint64_t fence) {
   if (!sh) return;
   for (const auto& [heap, slot] : sh->slots) {
     Slot& s = heap->slots[slot];
-    if (s.shadow != index + 1 || !heap->heap) continue;
+    if (s.shadow != index + 1 || !heap->live()) continue;
     make_null(*heap, slot, s.made ? s.made - 1 : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
     s.made = 0;
     s.shadow = 0;
@@ -1322,6 +1376,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   }
   if (made) {
     s.null = 0;
+    publish(h, i);
   } else {
     count(make_null(h, i, type) ? kMadeNull : kNullKept);
   }
@@ -1378,7 +1433,7 @@ void take_released(Native& n) {
     if (const auto it = n.copies.find(index); it != n.copies.end()) {
       for (const auto& [heap, slot] : it->second) {
         Slot& s = heap->slots[slot];
-        if (s.source != index || !heap->heap) continue;
+        if (s.source != index || !heap->live()) continue;
         make_null(*heap, slot, s.made ? s.made - 1 : 0);
         s.made = 0;
         set_source(s, 0);
@@ -1586,18 +1641,20 @@ static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>
 
 static void start_descriptor_maker();
 
-void native_heap_made(uint64_t address, uint32_t count, uint32_t type) {
+void native_heap_made(uint64_t address, uint32_t count, uint32_t type, bool visible) {
   if (!count || type > D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return;
+  if (!visible && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;  // (CPU-only samplers: made from their words where copied)
   Native& n = native();
   auto h = std::make_unique<HostHeap>();
   h->address = address;
   h->count = count;
   h->type = type;
+  h->visible = visible;
   h->size = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 16 : 32;
   std::lock_guard g(n.lock);
   h->serial = n.next_heap_serial++;
   if (const auto it = n.heaps.find(address); it != n.heaps.end()) forget_heap(n, it);
-  if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h->marked = descriptor_marks_heap(address, count);
+  if (visible && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h->marked = descriptor_marks_heap(address, count);
   if (h->marked) start_descriptor_maker();
   n.heaps[address] = std::move(h);
 }
@@ -1693,6 +1750,256 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
   }
 }
 
+namespace {
+
+// The host heap holding title address `at` (a whole slot), its slot in `*slot`; null when none.
+HostHeap* heap_at(Native& n, uint64_t at, uint32_t* slot) {
+  const auto it = n.heaps.upper_bound(at);
+  if (it == n.heaps.begin()) return nullptr;
+  HostHeap& h = *std::prev(it)->second;
+  const uint64_t off = at - h.address;
+  if (off >= uint64_t{h.count} * h.size || off % h.size) return nullptr;
+  *slot = static_cast<uint32_t>(off / h.size);
+  return &h;
+}
+
+bool usable(const HostHeap& h, uint32_t generation) { return h.live() && h.generation == generation && h.slots; }
+
+// Host heap `h` made on this device: with the native lock alone, only when it is not (its first
+// use, a reattach). The caller holds no hold of the lock.
+void make_ready(Native& n, uint64_t address) {
+  Alone g(n, kCpuAloneHeaps);
+  uint32_t slot = 0;
+  if (HostHeap* h = heap_at(n, address, &slot)) ready(*h);
+}
+
+// Slot i of `h` as `want` reads it: made so, or made as the same class of view where the view
+// does not depend on the range's typing (our buffer views are made as the title described them,
+// typed or not: a typed range of the class reads the same view).
+bool made_for(const HostHeap& h, uint32_t i, uint32_t want) {
+  const Slot& s = h.slots[i];
+  const uint32_t made = s.made;
+  if (made == want + 1) return true;
+  if (!made || s.null) return false;
+  const uint32_t m = made - 1;
+  const bool srv = (m == D3D12_DESCRIPTOR_RANGE_TYPE_SRV || m == kRangeTypedSrv) && (want == D3D12_DESCRIPTOR_RANGE_TYPE_SRV || want == kRangeTypedSrv);
+  const bool uav = (m == D3D12_DESCRIPTOR_RANGE_TYPE_UAV || m == kRangeTypedUav) && (want == D3D12_DESCRIPTOR_RANGE_TYPE_UAV || want == kRangeTypedUav);
+  return (srv || uav) && h.words(i)[4] == kNativeTag;
+}
+
+// The range type a slot of class `type` is made as from its words: a structure's record as a
+// structure (its view follows the builds: rt_structure_view), else `type`.
+uint32_t make_type_of(const uint32_t* w, uint32_t type) {
+  return type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && w[0] == kRecordMagic && (w[1] & 0xFFFF) == kRecordStructure ? kRangeStructure : type;
+}
+
+// Slot r of `from` holds the view of title words `w` (it was made from them on this device), as a
+// view of class `cls` (-1: any): its twin may be copied. Not a structure's (each slot of those is
+// remade as the builds move: rt_structure_view).
+bool holds(const HostHeap& from, uint32_t r, const uint32_t* w, int cls) {
+  const Slot& s = from.slots[r];
+  const uint32_t made = s.made;
+  if (!made || made == kRangeStructure + 1) return false;
+  if (cls >= 0 && range_view_type(made - 1) != static_cast<uint32_t>(cls)) return false;
+  return std::memcmp(from.words(r), w, from.size) == 0;
+}
+
+// Slot i of `to` takes slot r of `from`'s view: the twin's descriptor copied (the PC's
+// CopyDescriptorsSimple from a CPU-only heap) and shown, and what the slot was made from with it
+// (its words, range type, null, texture view and shadow, whose users it joins). Both slots' stripes
+// held, the native lock shared.
+void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32_t r) {
+  ID3D12Device* d = device();
+  if (!d) return;
+  Slot& t = to.slots[i];
+  const Slot& f = from.slots[r];
+  t.made = 0;  // (made again below: a look meanwhile finds it unmade)
+  d->CopyDescriptorsSimple(1, to.cpu(i), from.cpu(r), static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(to.type));
+  publish(to, i);
+  std::memcpy(to.words(i), from.words(r), to.size);
+  t.null = f.null.load();
+  const uint32_t view = f.source, shadow = f.shadow;
+  if (view || shadow || t.source || t.shadow) {
+    std::lock_guard cache(n.cache_lock);
+    set_source(t, view);
+    if (view) add_user(n.copies[view], &to, i, [view](const Slot& slot) { return slot.source == view; });
+    t.shadow = shadow;
+    if (shadow && shadow <= n.shadows.size() && n.shadows[shadow - 1]) {
+      Native::Shadow& sh = *n.shadows[shadow - 1];
+      sh.used = true;
+      sh.last_use = GetTickCount64();
+      add_user(sh.slots, &to, i, [shadow](const Slot& slot) { return slot.shadow == shadow; });
+    }
+  }
+  t.want = 0;
+  t.made = f.made.load();
+}
+
+// Two slots' stripes, held together (one when they share it).
+struct TwoStripes {
+  std::unique_lock<std::mutex> a, b;
+  TwoStripes(std::mutex& x, std::mutex& y) {
+    if (&x == &y) {
+      a = std::unique_lock(x);
+    } else {
+      std::lock(x, y);
+      a = std::unique_lock(x, std::adopt_lock);
+      b = std::unique_lock(y, std::adopt_lock);
+    }
+  }
+};
+
+// Slot i of `h` made as `type` with the native lock shared, under its stripe (held by the caller);
+// left to the maker or the scan when it needs the lock alone (a shadow of an earlier device).
+void make_shared_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type) {
+  t_need_alone = false;
+  make_slot(n, h, i, type, 1);
+  if (t_need_alone && h.marked) descriptors_written(h.address + uint64_t{i} * h.size, h.size);
+  t_need_alone = false;
+}
+
+struct SharedMake {
+  SharedMake() { t_shared_make = true; }
+  ~SharedMake() { t_shared_make = false, t_need_alone = false; }
+};
+
+}  // namespace
+
+void native_view_written(uint64_t dest, uint32_t type) {
+  if (!dest) return;
+  Native& n = native();
+  const uint32_t generation = present::gpu_generation();
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    {
+      std::shared_lock r(n.lock);
+      uint32_t i = 0;
+      HostHeap* h = heap_at(n, dest, &i);
+      if (!h) return;
+      if (usable(*h, generation)) {
+        uint32_t w[8] = {};
+        if (!read_title(dest, w, h->size)) return;
+        const SharedMake shared;
+        std::lock_guard one(n.stripe_of(*h, i));
+        make_shared_slot(n, *h, i, h->type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : make_type_of(w, type));
+        n.view_calls.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      if (h->failed && h->generation == generation) return;
+    }
+    if (!device()) return;
+    make_ready(n, dest);
+  }
+}
+
+void native_views_copied(uint64_t dest, uint64_t src, uint32_t count, uint32_t heap_type) {
+  if (!dest || !src || !count) return;
+  Native& n = native();
+  const uint32_t generation = present::gpu_generation();
+  const uint32_t size = heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 16 : 32;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool unready = false;
+    {
+      std::shared_lock r(n.lock);
+      const SharedMake shared;
+      for (uint32_t k = 0; k < count; ++k) {
+        uint32_t i = 0, j = 0;
+        HostHeap* to = heap_at(n, dest + uint64_t{k} * size, &i);
+        if (!to || to->size != size) continue;
+        if (!usable(*to, generation)) {
+          unready = !(to->failed && to->generation == generation);
+          break;
+        }
+        uint32_t w[8] = {};
+        if (!read_title(dest + uint64_t{k} * size, w, size)) continue;
+        HostHeap* from = heap_at(n, src + uint64_t{k} * size, &j);
+        if (from && from->type == to->type && usable(*from, generation)) {
+          const TwoStripes held(n.stripe_of(*to, i), n.stripe_of(*from, j));
+          if (holds(*from, j, w, -1)) {
+            copy_slot(n, *to, i, *from, j);
+            n.copies_copied.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          const uint32_t made = from->slots[j].made;
+          make_shared_slot(n, *to, i, made ? made - 1 : scan_type(*to, i, w));
+          n.copies_made.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        std::lock_guard one(n.stripe_of(*to, i));
+        make_shared_slot(n, *to, i, scan_type(*to, i, w));
+        n.copies_made.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (!unready || !device()) return;
+    make_ready(n, dest);
+  }
+}
+
+void native_table_filled(uint64_t table, const FillEntry* entries, size_t count) {
+  if (!count) return;
+  Native& n = native();
+  const uint64_t timed = cpu_timing_start();
+  const uint32_t generation = present::gpu_generation();
+  static constexpr uint32_t kClass[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE_TYPE_CBV};
+  uint64_t copied = 0, record_made = 0, other = 0, image = 0, elsewhere = 0;
+  {
+    std::shared_lock r(n.lock);
+    uint32_t first = 0;
+    HostHeap* h = heap_at(n, table, &first);
+    if (!h || !h->visible || h->type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !usable(*h, generation)) {
+      // Not made yet (the first frames, a reattach): the slots marked, made by the maker or the scan.
+      for (size_t k = 0; k < count; ++k) descriptors_written(table + uint64_t{entries[k].slot} * 32, 32);
+      n.fill_unready.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    const SharedMake shared;
+    for (size_t k = 0; k < count; ++k) {
+      const FillEntry& e = entries[k];
+      const uint32_t i = first + e.slot;
+      if (i >= h->count || e.run > 2) continue;
+      const uint32_t cls = kClass[e.run];
+      uint32_t w[8] = {};
+      if (!read_title(h->address + uint64_t{i} * 32, w, 32)) continue;
+      const uint32_t type = make_type_of(w, cls);
+      uint32_t j = 0;
+      HostHeap* from = heap_at(n, e.record, &j);  // (the image's null records too: copied when their view was made)
+      if (from && from->type == h->type && type != kRangeStructure && usable(*from, generation) && !(from == h && j == i)) {
+        const TwoStripes held(n.stripe_of(*h, i), n.stripe_of(*from, j));
+        if (holds(*from, j, w, static_cast<int>(cls))) {
+          copy_slot(n, *h, i, *from, j);
+          ++copied;
+          continue;
+        }
+        // The record's slot not made from these words (new, or written since by a store no call
+        // names): made now as the run's class, then copied. One made as another class (a view read
+        // both ways) is left as it is; the table's slot made from the words.
+        const uint32_t made = from->slots[j].made;
+        if (!made || range_view_type(made - 1) == cls) {
+          make_shared_slot(n, *from, j, cls);
+          if (holds(*from, j, w, static_cast<int>(cls))) {
+            copy_slot(n, *h, i, *from, j);
+            ++record_made;
+            continue;
+          }
+        }
+        make_shared_slot(n, *h, i, type);
+        ++other;
+        continue;
+      }
+      std::lock_guard one(n.stripe_of(*h, i));
+      make_shared_slot(n, *h, i, type);
+      ++(e.image ? image : elsewhere);
+    }
+  }
+  n.fills.fetch_add(1, std::memory_order_relaxed);
+  n.fill_entries.fetch_add(count, std::memory_order_relaxed);
+  n.fill_copied.fetch_add(copied, std::memory_order_relaxed);
+  n.fill_record_made.fetch_add(record_made, std::memory_order_relaxed);
+  n.fill_other_class.fetch_add(other, std::memory_order_relaxed);
+  n.fill_image.fetch_add(image, std::memory_order_relaxed);
+  n.fill_elsewhere.fetch_add(elsewhere, std::memory_order_relaxed);
+  cpu_timing_stop(kCpuTableFills, timed);
+}
+
 // A bind's tables, looked at only: true when every slot they read is made as they read it, in a
 // host heap made on this device, with the shadows those slots are made on in `shadows`; false at
 // the first that is not, or at a table unset, outside the heaps, past its host heap or unbounded
@@ -1724,7 +2031,7 @@ static MadeCause tables_made(const Native& n, const RootSignatureDesc& rs, const
         if (slot >= h.count) break;
         if (slot >= h.host_count) return kCausePast;
         const Slot& s = h.slots[slot];
-        if (const uint32_t want = range_make_type(r, j); s.made != want + 1) {
+        if (const uint32_t want = range_make_type(r, j); !made_for(h, static_cast<uint32_t>(slot), want)) {
           if (h.marked && s.want == want + 1) continue;  // left to the maker by a bind as this type (no shadow yet)
           if (!s.made) return kCauseNever;
           if (s.made <= 4 && want < 4) n.bind_retyped[s.made - 1][want].fetch_add(1, std::memory_order_relaxed);
@@ -1800,10 +2107,10 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
         if (slot >= h.count) break;
         const uint32_t i = static_cast<uint32_t>(slot);
         const uint32_t type = range_make_type(r, j);
-        if (h.slots[i].made != type + 1 && !(h.marked && h.slots[i].want == type + 1)) {
+        if (!made_for(h, i, type) && !(h.marked && h.slots[i].want == type + 1)) {
           std::lock_guard one(n.stripe_of(h, i));
           Slot& s = h.slots[i];
-          if (s.made != type + 1 && h.marked) {
+          if (!made_for(h, i, type) && h.marked) {
             // Left to the maker (or the scan before the submission): noted as the type this range
             // reads and marked. A make here costs a host buffer lookup on the title's recording
             // thread (descriptor-fills.md, "The binds leave their slots to the maker").
@@ -1814,7 +2121,7 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
             }
             continue;
           }
-          if (s.made != type + 1) make_slot(n, h, i, type, 1);
+          if (!made_for(h, i, type)) make_slot(n, h, i, type, 1);
           if (t_need_alone) return false;
         }
         if (const uint32_t sh = h.slots[i].shadow) shadows.push_back(sh - 1);
@@ -1921,7 +2228,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
         // changed); a table says how its slots are read: one made as another range type, or
         // never, is made here. Reading and comparing every bound slot at every draw (run 54:
         // 2.4 million unchanged in 5 frames, under this lock) told nothing the scan did not.
-        if (const uint32_t type = range_make_type(r, j); h.slots[slot].made != type + 1) make_slot(n, h, static_cast<uint32_t>(slot), type, n.defer);
+        if (const uint32_t type = range_make_type(r, j); !made_for(h, static_cast<uint32_t>(slot), type)) make_slot(n, h, static_cast<uint32_t>(slot), type, n.defer);
         note_shadow(h, static_cast<uint32_t>(slot));
       }
       at = start + r.count;
@@ -2714,7 +3021,7 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
   uint64_t fence = 0;  // one for all given back now: the work submitted until now
   const auto has_slots = [&](const Native::Shadow& sh, uint32_t k) {
     for (const auto& [heap, slot] : sh.slots) {
-      if (heap->heap && slot < heap->host_count && heap->slots[slot].shadow == k + 1) return true;
+      if (heap->live() && slot < heap->host_count && heap->slots[slot].shadow == k + 1) return true;
     }
     return false;
   };
@@ -2784,6 +3091,24 @@ std::string native_counts() {
                     static_cast<unsigned long long>(n.maker_made.load(std::memory_order_relaxed)));
       scans += line;
     }
+  }
+  if (const uint64_t fills = n.fills.load(std::memory_order_relaxed); fills || n.view_calls.load(std::memory_order_relaxed)) {
+    char line[520];
+    std::snprintf(line, sizeof line,
+                  "; the title's fills %llu (entries %llu: copied from their record's view %llu, of them after making the record's %llu; made from "
+                  "their words: another class's record %llu, the image's null records %llu, records in no host heap %llu), fills of unmade heaps %llu; "
+                  "view calls made at the call %llu, copies copied %llu, made %llu",
+                  static_cast<unsigned long long>(fills), static_cast<unsigned long long>(n.fill_entries.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.fill_copied.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.fill_record_made.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.fill_other_class.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.fill_image.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.fill_elsewhere.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.fill_unready.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.view_calls.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.copies_copied.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.copies_made.load(std::memory_order_relaxed)));
+    scans += line;
   }
   std::string causes;
   for (int c = 1; c < 8; ++c) {

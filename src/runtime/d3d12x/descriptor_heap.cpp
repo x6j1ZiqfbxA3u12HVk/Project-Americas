@@ -43,7 +43,7 @@ struct DescriptorHeap : Object {
   DescriptorHeap(const DescriptorHeap&) = delete;
   DescriptorHeap& operator=(const DescriptorHeap&) = delete;
   ~DescriptorHeap() {
-    if (desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) native_heap_gone(desc.address);
+    native_heap_gone(desc.address);
     if (owned) VirtualFree(owned, 0, MEM_RELEASE);
   }
 };
@@ -156,7 +156,7 @@ HRESULT create_descriptor_heap(const void* desc_in, const GUID* riid, void** out
   }
   h->desc = d;
   // A host heap behind it, slot for slot (native_views.h).
-  if (d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) native_heap_made(d.address, d.count, d.type);
+  native_heap_made(d.address, d.count, d.type, (d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1) < 16) {
     logf("d3d12x: CreateDescriptorHeap(type %u, %u descriptors, flags %u, memory 0x%llx%s, %llu bytes, iid %s)", d.type, d.count,

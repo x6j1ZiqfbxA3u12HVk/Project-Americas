@@ -857,6 +857,34 @@ all, the game 8.1 of it (Series S: 7.8); ours on the card 8.7 (textures 4.1, tar
 be written straight into video memory: one copy instead of RAM + card. Commit: Windows charges
 commit for video memory, so every GiB less on the card is a GiB less commit.
 
+8. *The three asks of 2026-12-15* (the user: "do all 3 things", after runs pc-way-1 and pc-way-2
+   stopped at the commit cap, frames 2074 and 1857; the cap was the free commit at start, 22.2 and
+   23.2 GiB, against run binds-leave-5's 23.8 GiB, which reached the world with the same profile:
+   process commit 18.9 GiB at frame 1800 plus 4.4 GiB of the title's touched pages).
+   - **Ray-tracing structures with ray tracing off** (pc-way-2, frame 1857): 2,522 bottom levels
+     and 4 top levels in 572 MiB (slabs of 32 MiB, 93% used), and the hit-triangle positions,
+     162 MiB. They are read: the title's lighting (screen probes, irradiance cache), distant and
+     laser-light shadows trace rays with no setting of their own (lifted-runtime.md, runs 61-66);
+     45,476 views of host structures were made. Nothing to cut.
+   - **Textures over bytes another texture's copy holds** (the same frame): 24,463 textures,
+     2.3 GiB on the card, but that is the whole size of each overlapping texture; the title bytes
+     held twice are 390 MiB. Of the overlaps only 249 (15.8 MiB) lie at a level or slice of the
+     other in its shape, the one case a D3D12 subresource view could share; the rest are other
+     shapes over the same bytes (formats, sizes, offsets), which a D3D12 texture cannot share,
+     and run 205 measured that such copies are read together. Nothing worth building.
+   - **One copy, the title's GPU memory in video memory**: not possible as said. Section 1 found
+     it: nothing in user mode maps video memory at an address we choose, and the title's CPU
+     address is its GPU address. The ways to one copy that remain:
+     - (A) the programs read title memory in the console's layouts (the tiled-memory redesign,
+       prototype only): texture units cannot sample those layouts, so a sample becomes the
+       program's own addressing, decode and filtering, over PCIe for bytes in RAM;
+     - (B) the card copy becomes the bytes' one home and the RAM page's commit goes back: today
+       impossible, since a page-file-backed SEC_RESERVE section cannot decommit a page (section
+       1's probe); it needs the pool in sections small enough to close one (a page, or a few),
+       and a way back for a CPU access (the texture tiled back into the console's layout, copy.cpp
+       `aim_at_pattern`) where the PC form is lossless.
+     Both are large; the user decides after the numbers.
+
 ## The plan (2026-12-11; replaces the steps further down, which are kept as history)
 
 Asked by the user: one clear plan for video memory instead of rules tuned run by run.

@@ -42,9 +42,38 @@ uint64_t native_note_sampler(const D3D12_SAMPLER_DESC& desc);
 // D3D12's description of a console sampler description (D3D12XBOX_SAMPLER_DESC, 27 dwords).
 D3D12_SAMPLER_DESC sampler_desc_from_x(const uint32_t* x);
 
-// The title's shader-visible descriptor heaps (descriptor_heap.cpp): a host heap behind each.
-void native_heap_made(uint64_t address, uint32_t count, uint32_t type);
+// The title's descriptor heaps (descriptor_heap.cpp): a host heap behind each shader-visible one
+// (and its CPU-only twin, where views are written), a CPU-only host heap behind each CPU-only view
+// heap (descriptor-fills.md, "The PC build's way").
+void native_heap_made(uint64_t address, uint32_t count, uint32_t type, bool visible);
 void native_heap_gone(uint64_t address);
+
+// The title's view call wrote slot `dest` (Create*View, the X forms, CreateSampler): made on the
+// host now, as `type` (D3D12_DESCRIPTOR_RANGE_TYPE; kRangeStructure for a structure's), when it
+// lies in a host heap. From the device's calls (views.cpp, device.cpp), after the title's words.
+void native_view_written(uint64_t dest, uint32_t type);
+// The same, at the end of a view call's scope (after its words are written).
+struct ViewWritten {
+  uint64_t dest;
+  uint32_t type;
+  ~ViewWritten() { native_view_written(dest, type); }
+};
+// The title's CopyDescriptors(Simple) wrote `count` slots at `dest` from `src` (`type`: the heap
+// type): each copied from the source's twin where it still holds what it was made from, else made
+// from its words.
+void native_views_copied(uint64_t dest, uint64_t src, uint32_t count, uint32_t heap_type);
+
+// The title filled a draw's or dispatch's table at `table` (title_hooks.cpp, after the title's own
+// stores): each entry's table slot, the record it was copied from, and its run (0 SRV, 1 UAV,
+// 2 CBV). Each slot copied from the record's twin where that holds what it was made from as the
+// run's class, else made from its words.
+struct FillEntry {
+  uint64_t record;   // the 32 bytes the title copied (a title address)
+  uint16_t slot;     // in the table
+  uint8_t run;       // 0 SRV, 1 UAV, 2 CBV
+  uint8_t image;     // 1: the record is the image's null record for an empty binding
+};
+void native_table_filled(uint64_t table, const FillEntry* entries, size_t count);
 
 // A view slot of the translated heap is given back (gpu_memory.cpp, before it is): host slots
 // made from its view are made null, by a later pass than the number returned.
