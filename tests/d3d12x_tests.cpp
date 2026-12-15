@@ -1855,6 +1855,86 @@ TEST_CASE(d3d12x_views_keep_their_levels_and_clamp) {
   }
   VirtualFree(mem, 0, MEM_RELEASE);
 }
+// Other T#s of one texture (its whole chain, a clamp, other levels: the same memory, description and
+// format) view one copy (docs/notes/memory-plan.md section 10): one texture at the address, with a
+// view of it for each other T#, each its own image; dropped, the copy takes their views with it.
+TEST_CASE(d3d12x_tsharps_of_one_texture_share_its_copy) {
+  using namespace am;
+  using namespace am::rt::d3d12x;
+  if (!rt::present::host_gpu()) return;
+  auto* mem = static_cast<uint8_t*>(rt::mem::allocate_title_range(1 << 21, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  for (size_t k = 0; k < (1u << 21); ++k) mem[k] = static_cast<uint8_t>(k * 131u + 7u);
+  const uint64_t base = reinterpret_cast<uint64_t>(mem);
+  {  // Copies other tests left at this address (the title range's start is given out again) go first.
+    binding::Bindings& b = binding::bindings();
+    std::lock_guard g(b.lock);
+    std::vector<std::pair<size_t, int>> left;
+    for (auto [it, end] = b.by_address.equal_range(base); it != end; ++it) left.emplace_back(it->second, 0);
+    std::sort(left.begin(), left.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+    for (const auto& one : left) binding::drop_picked(&b, {one});
+  }
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  d.Width = 1024;
+  d.Height = 1024;
+  d.DepthOrArraySize = 1;
+  d.MipLevels = 9;
+  d.Format = DXGI_FORMAT_BC1_UNORM;
+  d.SampleDesc.Count = 1;
+  D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+  v.Format = d.Format;
+  v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  v.Texture2D.MipLevels = UINT_MAX;
+  uint32_t whole[8] = {}, clamped[8] = {}, later[8] = {}, srgb[8] = {};
+  bind_texture_view(d, v, base, whole);
+  v.Texture2D.ResourceMinLODClamp = 3.5f;
+  bind_texture_view(d, v, base, clamped);
+  v.Texture2D.ResourceMinLODClamp = 0.0f;
+  v.Texture2D.MostDetailedMip = 2;
+  v.Texture2D.MipLevels = 4;
+  bind_texture_view(d, v, base, later);
+  // The same bytes read as sRGB: a format the copy casts to (where the device casts formats).
+  D3D12_RESOURCE_DESC ds = d;
+  ds.Format = DXGI_FORMAT_BC1_UNORM_SRGB;
+  v.Format = ds.Format;
+  v.Texture2D.MostDetailedMip = 0;
+  v.Texture2D.MipLevels = UINT_MAX;
+  bind_texture_view(ds, v, base, srgb);
+  uint32_t views[4][3] = {};
+  CHECK(rt::d3d12x::bindings_image_views(whole, views[0], nullptr));
+  CHECK(rt::d3d12x::bindings_image_views(clamped, views[1], nullptr));
+  CHECK(rt::d3d12x::bindings_image_views(later, views[2], nullptr));
+  const bool cast = rt::d3d12x::bindings_image_views(srgb, views[3], nullptr);
+  CHECK(views[0][0] && views[1][0] && views[2][0]);
+  CHECK(views[0][0] != views[1][0] && views[0][0] != views[2][0] && views[1][0] != views[2][0]);
+  {
+    binding::Bindings& b = binding::bindings();
+    std::lock_guard g(b.lock);
+    size_t at_base = 0, shared = 0;
+    const binding::Texture* t = nullptr;
+    for (auto [it, end] = b.by_address.equal_range(base); it != end; ++it) {
+      ++at_base;
+      t = &b.textures[it->second];
+      shared += t->shared.size();
+    }
+    CHECK(at_base == 1u);
+    CHECK(shared == 3u);  // clamped, later, and srgb (the copy is made castable to its family)
+    if (t) {
+      for (int k = 0; k < 3; ++k) CHECK(b.texture_of_view(views[k][0]) == t);
+      CHECK(cast && views[3][0] && b.texture_of_view(views[3][0]) == t);
+      // Dropped: its views and images go with it.
+      const uint32_t k = b.by_view.at(views[0][0]);
+      CHECK(binding::drop_picked(&b, {{k, 0}}) == 1u);
+      for (int n = 0; n < 4; ++n) CHECK(b.texture_of_view(views[n][0]) == nullptr);
+      CHECK(b.images.find(whole) == nullptr && b.images.find(clamped) == nullptr && b.images.find(later) == nullptr);
+    }
+  }
+  VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 // What shaders queue as misses (a T# or S# the table lacks) is read back and added even when the
 // table changes at every upkeep, as it does while the game loads. (Read only when it had not
 // changed, the misses were never read with one upkeep a submission: the UI's text went missing.)

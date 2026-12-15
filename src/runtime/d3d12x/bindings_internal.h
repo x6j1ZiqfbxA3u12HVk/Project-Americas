@@ -175,6 +175,17 @@ struct alignas(64) Texture {
   // screen): the budget does not drop it before this tick (GetTickCount64). As the reference's
   // `slot_evict` (ref\Xiaohu-Victory-Nvidia-v1.9.14, resource.rs PROTECT_MS).
   uint64_t protect_until = 0;
+  // Other T#s of this copy (the same host description, layout and bytes, read in its format or one
+  // it casts to: add_texture's share_copy): a view of it each, no copy of their own
+  // (docs/notes/memory-plan.md section 10). Run live-commit made 72,000 second copies so, 816 MiB
+  // of them alive at frame 3300. Every path of the texture handles them with `view`.
+  struct SharedView {
+    uint32_t words[8] = {};
+    uint32_t view = 0;
+    uint32_t flags = 0;                            // its image's (shader::kImage*)
+    D3D12_SHADER_RESOURCE_VIEW_DESC view_desc{};  // before the first level's clamp
+  };
+  std::vector<SharedView> shared;
 };
 #pragma warning(pop)
 static_assert(offsetof(Texture, named_event) + sizeof(uint64_t) <= 64, "the walked fields in one cache line");
@@ -213,6 +224,9 @@ uint32_t tsharp_first_level(const uint32_t words[8], uint32_t mips);
 
 // Under the bindings' lock: drops the least recently used textures until `bytes` are freed (texture_make.cpp).
 size_t drop_least_used(Bindings* b, uint64_t bytes);
+// Under the bindings' lock: drops the textures `picked` (index, rank: why, as the drops above rank
+// them), each with all its views (texture_make.cpp). The count dropped.
+size_t drop_picked(Bindings* b, const std::vector<std::pair<size_t, int>>& picked);
 // Under the bindings' lock, at each frame's end (texture_make.cpp): the copies of textures the game
 // let go, and the safety net (drops while over the limit).
 void drop_given_away(Bindings* b);
@@ -317,6 +331,16 @@ struct TextureRoom {
 };
 TextureRoom texture_room();
 std::string texture_room_line();  // for the memory line
+// The host description a title-memory T# is made with (make_title_texture), and its view of a
+// texture of that description (before the first level's clamp) with the image's flags; false: no
+// view the host takes. `address` and `layout`: what the first ones say.
+D3D12_RESOURCE_DESC title_host_desc(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, const uint32_t words[8]);
+bool title_view_desc(ID3D12Device* device, const D3D12_RESOURCE_DESC& hd, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, const uint32_t words[8],
+                     uint64_t address, const TextureLayout& layout, D3D12_SHADER_RESOURCE_VIEW_DESC* v, uint32_t* image_flags);
+// The slots of the title's heaps that name a texture by any of its views (native_view_refs).
+uint32_t named_slots(const Texture& t);
+// The first level any T# of a texture reads (tsharp_first_level of each).
+uint32_t first_read_level(const Texture& t);
 // A title texture's view `v` (before the first level's clamp) of `resource`, from level
 // `first_level` on, written into view slot `index` at `slot` and its twin.
 void write_title_view(ID3D12Device* device, ID3D12Resource* resource, D3D12_SHADER_RESOURCE_VIEW_DESC v, uint32_t first_level, uint32_t index,
@@ -468,8 +492,11 @@ struct Bindings {
     const auto it = by_view.find(view);
     return it == by_view.end() ? nullptr : &textures[it->second];
   }
-  // A dropped texture's image out of `images`: its T#'s entry (found by the words), else by its view.
+  // A dropped texture's images out of `images`: its T#'s entry (found by the words), else by its
+  // view; and its shared views' (Texture::shared).
   void erase_image_of(const Texture& t);
+  // Views of copies other T#s share (Texture::shared): made so far (the memory line).
+  uint64_t shared_views_made = 0;
   // Copies of render targets in another format (see target_has_copies).
   struct TargetCopy {
     ComPtr<ID3D12Resource> target, copy;

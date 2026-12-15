@@ -4,6 +4,7 @@
 //   am-probe [--json <file>]
 //   am-probe --upload-tiles   (reserved-buffer tiles in CPU-writable video memory: upload_tiles.cpp)
 //   am-probe --texel-uav      (texture elements written by the GPU through a view of their size: texel_uav.cpp)
+//   am-probe --discard-home   (a pool page's RAM given back while its bytes live on the card: discard_home.cpp)
 
 #include <cstdio>
 #include <fstream>
@@ -20,6 +21,7 @@
 namespace am::probe {
 int probe_upload_tiles();
 int probe_texel_uav();
+int probe_discard_home();
 }
 
 namespace {
@@ -40,7 +42,7 @@ std::string vendor_name(uint32_t id) {
 }
 
 int usage() {
-  std::fprintf(stderr, "usage: am-probe [--json <file>] | --upload-tiles | --texel-uav\n");
+  std::fprintf(stderr, "usage: am-probe [--json <file>] | --upload-tiles | --texel-uav | --discard-home\n");
   return 2;
 }
 
@@ -54,6 +56,8 @@ int wmain(int argc, wchar_t** argv) {
       return am::probe::probe_upload_tiles();
     } else if (arg == L"--texel-uav") {
       return am::probe::probe_texel_uav();
+    } else if (arg == L"--discard-home") {
+      return am::probe::probe_discard_home();
     } else if (arg == L"--json" && i + 1 < argc) {
       json_path = argv[++i];
     } else {

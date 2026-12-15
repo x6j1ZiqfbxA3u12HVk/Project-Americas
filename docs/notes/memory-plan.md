@@ -928,6 +928,113 @@ commit for video memory, so every GiB less on the card is a GiB less commit.
      video memory 11.9 GiB of the 14.3 GiB budget (3.1 GiB shared), RAM 4.7 GiB free; outside
      video memory 10.8 GiB (the game 7.9, ours 0.84, the driver's and Windows' 2.1).
 
+10. *One copy per texture, a view per T# (2026-12-15; the user: "the overlapping texture copies").*
+   - **What the census missed** (section 8 looked only at textures inside a larger one). Run
+     live-commit, frame 3300: 5,562 copies (816 MiB) lie over the very range of another copy in
+     its format, and 2,566 (194 MiB) over its range in another format. The log names them: 72,000
+     "second copy of a texture made at its address" by frame 3300 (7.3 GiB made), each the same
+     description, levels and texel size as a copy there, its T# naming other levels (e.g. levels
+     5-5, the other's 0-5). Copies are keyed by the T#'s words (`images.find(words)`), so every
+     other T# of one texture made a copy of its own.
+   - **Sources.** GDK: a texture is its memory and a descriptor; any number of descriptors name
+     one memory. `ref\larp` (formatviews.rs, resource.rs `cast_at`): one host copy per title
+     resource, and the views placed at its memory are views of that copy, in another format where
+     the copy is made castable. D3D12: a shader resource view names its levels
+     (MostDetailedMip, MipLevels), its clamp and a format the resource casts to; any number of
+     views of one resource.
+   - **The design.** A title-memory T# with no image of its own (add_texture, before the room
+     check: a view costs no video memory) looks at the copies at its address (`by_address`). One
+     serves when its host description equals the one this T# would make (`title_host_desc`:
+     dimension, size, slices, levels), its layout is the same (size, swizzle mode, element size,
+     levels, slices, planes, thickness), and the T#'s view format is the copy's format or one it
+     casts to (`host_texture_castable`; neither format converted by title_texture_format, so the
+     bytes are the same bytes). Then the T# gets a view of that copy (`title_view_desc`, the
+     view make_title_texture makes, and write_title_view's clamp at the copy's first level),
+     kept in the texture's `shared` views, indexed in `by_view`, and an image of its own.
+   - **Every path of a texture handles all its views:** erase_image_of and drop_picked (their
+     images and slots go with the copy, released after the GPU as the first view's), the growth
+     of levels (each view made again from the new first level; the levels wanted are the least
+     any of its T#s reads, `first_read_level`), a refused growth, erase_texture's index, the
+     slots that name it (`named_slots`, for the upload wait, the drops and the census), and the
+     feedback marks. Moves keep the resource (CopyTileMappings onto it), so views stay.
+   - **Expected.** The 816 MiB and part of the 194 MiB go from the card (and from commit), and
+     the uploads and detiles of those second copies with them. The memory line counts the views.
+   - **A cast needs the copy's own list.** `host_texture_castable` reads a mark only the GPU's own
+     textures carry; a title copy is castable when make_texture gave it title_texture_writable's
+     list (it then has unordered access), so share_copy asks that list. The unit test
+     (d3d12x_tsharps_of_one_texture_share_its_copy: the whole chain, a clamp, levels 2-5 and the
+     sRGB T# of one BC1 texture view one copy; dropped, all four views go) found it.
+   - **Run shared-views** (2026-12-15, the same profile and stop as run live-commit, frame 3300):
+
+     | at frame 3300 | live-commit | shared-views |
+     |---|---|---|
+     | textures alive | 61,619 | 38,950 (and 25,287 T#s viewing them) |
+     | the texture pool | 93 chunks, 5.8 GiB | 71 chunks, 4.4 GiB |
+     | texture memory on the card | 5.0 GiB | 3.7 GiB |
+     | GPU local | 11.9 GiB | 10.2 GiB |
+     | process commit | 18.3 GiB | 16.2 GiB |
+     | over the same range and format / another format | 5,562 / 2,566 | 0 / 583 |
+     | second copies made in the run | 72,000 | 8 (formats the copy does not cast to) |
+     | frames a second, frames 2400-3000 | 5.38 | 7.47 |
+     | the upkeep a submission | 11.4 ms | 7.2 ms |
+
+     Uploads by frame 3300: 23.3 GiB against 22.1 (a view made marks the copy to read again, as a
+     view made again always did). No GPU fault, loss or crash.
+
+11. *One home for streamed data (2026-12-15; the user: "One home for streamed data").*
+   - **What is held twice now** (run live-commit, frame 3300): the lazy tiles, 1.0-1.4 GiB of video
+     memory, are copies of lazy-pool pages whose bytes stay in RAM; and page-number storage writes
+     over pages already committed (run 219: 24,427 pages, 1.5 GiB) are written to RAM, then copied
+     to a tile. Card pages (2a) are one home already, but only for pages never committed.
+   - **Why not the earlier ways.** A window reading the lazy pool in place commits and pins whole
+     64 MiB chunks (the shared budget ran out, gpu_memory.cpp); decommitting a section page is
+     impossible (the probe: error 87), so (B) needed the pool in per-page sections, a rewrite of
+     every mapping of the game's memory.
+   - **The way: discard, not decommit.** The goal is RAM (the user: real RAM only). The probe found
+     DiscardVirtualMemory gives a section page's RAM back (its commit stays, which the live commit
+     check sees). A page whose bytes live on the card (a home tile, CPU-visible video memory) can
+     give its RAM back: discarded, and every CPU view of it made PAGE_NOACCESS (views_of_pages),
+     as the write watch protects views. A CPU touch faults; the handler (commit_on_fault's path)
+     reads the card page back into RAM, restores the views' protection, and the page leaves its
+     card home, counted by who touched it.
+   - **Which pages.** Only pages the CPU is not using: those storage writes by page number (the
+     game never touched such pages in runs 213-219) and pages whose last writer was the GPU path,
+     not the CPU's address writes (run 215: the CPU builds objects in those pages; each fault-back
+     costs ~2 ms, a 64 KiB read of uncached video memory). The lazy tile of such a page becomes
+     its home tile (a tile in a home heap, as card pages are), so the GPU reads the one copy.
+   - **Steps, each measured.** (1) A probe (am-probe): DiscardVirtualMemory on a view of a
+     SEC_RESERVE section page, then NOACCESS on its views, the fault, the read-back from a GPU
+     upload heap: correct bytes, cost per page, RAM given back (working set). (2) Page-number
+     writes over a committed page: discard instead of writing RAM, write the card page. (3) Lazy
+     tiles of pages only the GPU path wrote: moved into home tiles, the RAM page discarded.
+     Each with the census in the memory line: pages given back, fault-backs by who, RAM.
+   - **The probe (am-probe --discard-home, 2026-12-15; 2,048 pages, our view and two title views
+     of a SEC_RESERVE section, the home a GPU upload heap):**
+     - the round trip is right: every page faulted back once, 0 words wrong through either view;
+     - a page resident in any view stays in RAM whatever the others do: given back only once every
+       view drops it (VirtualUnlock on memory not locked takes a range out of the working set);
+     - VirtualUnlock on every view, then MEM_RESET through ours: 31 us a page one at a time, 19 us
+       in runs of 16; the RAM all goes back (112-114 MiB of 128 more available). DiscardVirtualMemory
+       does the same at 578 us a call (25 us a page over 2,048 at once): MEM_RESET it is;
+     - NOACCESS on two views: 2.7 us a page; the copy to the card 12 us a page;
+     - a fault back: 1.9-2.1 ms a page (the CPU reading 64 KiB of video memory), so only pages the
+       CPU does not use are given back;
+     - the commit stays (section commit), as expected.
+   - **A committed page is moved, not protected** (read 2026-12-15: title_memory.cpp
+     write_card_page, commit_on_fault, fill_from_card). Card homes today rely on the RAM page
+     being uncommitted: every access faults by itself, whatever any protection says. A committed
+     page given back with MEM_RESET would rely on NOACCESS alone, and three things change view
+     protection (the title's protect(), the write watch, the census guards): any of them would
+     make a reset page readable, and the CPU would read garbage. So such a page's views are
+     remapped onto a slot never committed (the lazy pages get a slot indirection, as the committed
+     pool's pages have: slot_of_), which faults by itself; the old slot is MEM_RESET (no title view
+     maps it any more: VirtualUnlock on our view, then the reset gives its RAM back) and is the
+     next slot a first commit takes, so commit does not grow. fill_from_card and every check of
+     homed_ then work unchanged.
+   - **Expected.** RAM down by the pages given back (up to the 1.5 GiB of run 219 and the lazy
+     tiles' 1.0-1.4 GiB, less what the CPU brings back); video memory about the same (a home tile
+     replaces the lazy tile); commit the same.
+
 ## The plan (2026-12-11; replaces the steps further down, which are kept as history)
 
 Asked by the user: one clear plan for video memory instead of rules tuned run by run.

@@ -100,7 +100,7 @@ struct GpuMemory {
   std::vector<Window> windows;
   // Ranges of entries changed since the last flush, and their values. Its own lock: the title
   // memory's view listener adds to it while holding the title memory's lock.
-  std::shared_mutex pending_lock;  // shared only by buffer_at_shared
+  std::shared_mutex pending_lock;  // shared only by buffer_at_shared and host_unreachable_cause
   std::vector<std::pair<uint64_t, std::vector<uint32_t>>> pending;
   // The page table as the CPU knows it (under pending_lock), 1024 entries a chunk: which pages
   // the GPU sees (gpu_sees).
@@ -2572,8 +2572,11 @@ std::string host_unreachable_why(uint64_t address, uint64_t size) {
 UnreachableCause host_unreachable_cause(uint64_t address, uint64_t size) {
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return kUnreachableOutside;
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);          // (pool_window)
-  std::lock_guard p(m.pending_lock);  // (the page table as the CPU knows it)
+  // Shared, as buffer_at_shared reads the same: it changes nothing. Asked after every failed
+  // lookup; held exclusive (run live-commit: 2.07 million views of pages mapped by nothing, on the
+  // title's threads at its view calls), every other lookup waited behind it (36.8 s in all).
+  std::shared_lock g(m.lock);          // (pool_window)
+  std::shared_lock p(m.pending_lock);  // (the page table as the CPU knows it)
   const uint32_t first = m.known_entry(address / kPage), last = m.known_entry((address + size - 1) / kPage);
   if (!first || !last) return kUnreachableUnmapped;
   const auto kind = [&](uint32_t e) { return (e >> 16) == m.pool_window ? 1 : m.lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) ? 2 : 3; };
@@ -2618,13 +2621,16 @@ D3D12_GPU_VIRTUAL_ADDRESS host_root_address(uint64_t address) {
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE view_slot_twin(uint32_t index) {
-  std::lock_guard g(memory().lock);
-  GpuMemory* m = ready();
-  if (m && index >= kViewSlots) return m->lifted_handle(index);  // a lifted view's slot is its only one
-  if (!m || !m->twins || !index || index >= kHeapSize) return {};
-  D3D12_CPU_DESCRIPTOR_HANDLE h = m->twins->GetCPUDescriptorHandleForHeapStart();
-  h.ptr += SIZE_T{index} * m->step;
-  return h;
+  // Read only: shared (read_ready). Asked for every texture slot made, on the title's threads at
+  // its view calls (run live-commit: 11.4 million), where an exclusive hold queued every buffer
+  // lookup behind it.
+  return read_ready([index](GpuMemory& m) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    if (index >= kViewSlots) return m.lifted_handle(index);  // a lifted view's slot is its only one
+    if (!m.twins || !index || index >= kHeapSize) return {};
+    D3D12_CPU_DESCRIPTOR_HANDLE h = m.twins->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += SIZE_T{index} * m.step;
+    return h;
+  });
 }
 
 void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* view) {
@@ -3042,7 +3048,9 @@ void watch_lazy_views(const std::vector<GpuMemory::LazyCopy>& plan) {
   std::sort(indices.begin(), indices.end());
   indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
   std::vector<std::pair<uint64_t, uint64_t>> views;
+  const uint64_t found = cpu_timing_start();
   mem::title_memory().views_of_pages(indices, views);
+  cpu_timing_stop(kCpuLazyViewsFound, found);
   for (const auto& [first, end] : views) mem::watch_view_writes(first, end - first);
 }
 

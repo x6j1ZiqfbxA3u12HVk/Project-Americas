@@ -5235,9 +5235,10 @@ void log_memory(uint64_t frame) {
   MEMORYSTATUSEX ram{};  // the PC's RAM: shared GPU memory and our working set come out of it
   ram.dwLength = sizeof ram;
   GlobalMemoryStatusEx(&ram);
-  logf("frame %llu: memory: process commit %s, working set %s; title physical pages %s in use, %s touched; %s; RAM %s free of %s; made: %s",
+  logf("frame %llu: memory: process commit %s, working set %s; title physical pages %s in use, %s touched, in %llu views; %s; RAM %s free of %s; made: %s",
        static_cast<unsigned long long>(frame), format_bytes(pm.PrivateUsage).c_str(), format_bytes(pm.WorkingSetSize).c_str(),
-       format_bytes(ts.physical_allocated).c_str(), format_bytes(ts.physical_committed).c_str(), gpu_text.c_str(),
+       format_bytes(ts.physical_allocated).c_str(), format_bytes(ts.physical_committed).c_str(), static_cast<unsigned long long>(ts.views),
+       gpu_text.c_str(),
        format_bytes(ram.ullAvailPhys).c_str(), format_bytes(ram.ullTotalPhys).c_str(), host_memory_counts().c_str());
   if (const std::string census = mem::title_memory().census_line(); !census.empty()) {
     logf("frame %llu: %s", static_cast<unsigned long long>(frame), census.c_str());
@@ -6078,7 +6079,8 @@ void cpu_timing_report(bool now) {
                                                             "(native lock alone: samplers)", "(native lock alone: a bind)",
                                                             "(table fills: slots copied or made)", "(table fills: a slot's users noted)",
                                                             "(indirect: pages wanted)", "(indirect: DRED names)", "(table fills: lock wait)",
-                                                            "(uploads: dirty walk)", "(uploads: held levels found)", "(native tables: shadows' copies)"};
+                                                            "(uploads: dirty walk)", "(uploads: held levels found)", "(native tables: shadows' copies)",
+                                                            "(lazy copies: views found)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

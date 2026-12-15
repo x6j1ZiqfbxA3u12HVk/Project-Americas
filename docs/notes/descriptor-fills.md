@@ -297,3 +297,27 @@ World frames 2000-2500 (every run stopped at the commit cap soon after, 21.8-22.
   slots apart; the bind is ~2.6 us dearer, its shadows' refresh most of it. The fills' copies
   are 0.1 us a slot; the rest is our per-slot bookkeeping (made_for, the stripe, the source and
   shadow generations), which the PC's tables do not have: their slot is the copy.
+
+### The GPU memory's lock at the title's view calls (2026-12-15, from run live-commit's log)
+
+- **What the log shows.** Buffer lookups (host_buffer_at) waited for the GPU memory's lock
+  36.8 s in all (14.9 million lookups), against 7.0 s for 69.8 million in binds-leave-5. The
+  failed ones took 10.6 us each (2.07 million, 22.0 s) against 2.4 us. Slots made by kind: a
+  title V# 10.2 us, a buffer view of ours 5.1 us; of the buffer views, finding the host buffer
+  took 65.9 s and D3D12's view calls 3.6 s.
+- **Why.** The views are now made at the title's view calls, on its recording threads, and two
+  calls there held that lock (and the page table's) exclusive although they change nothing:
+  - host_unreachable_cause, asked after every failed lookup (for the census of null views by
+    cause; 2.07 million of them were views of pages mapped by nothing). Each one held both locks
+    alone, so every other thread's lookup queued behind it.
+  - view_slot_twin, asked for every texture slot made (11.4 million T#s): a read of the twin heap's
+    handle.
+  In the old design the submitting thread made the slots, so one thread queued on itself.
+- **The cut.** Both now hold the locks shared. host_unreachable_cause reads the same as
+  buffer_at_shared (known_entry under pending_lock shared, pool_window, lazy_ids). view_slot_twin
+  goes through read_ready, which is exclusive only to start or rebuild. What is made does not
+  change. The A/B runs measure it.
+- **Measured (run shared-views): no gain.** Lookups waited 53.7 s for 21.1 million, the failed ones
+  15 us each (3.0 million, 45.3 s): the exclusive holds were not what made them slow. A failed
+  lookup of a page with no page-table entry asks VirtualQuery (buffer_at_shared), and the address
+  space is busy (56,923 title views, the write watch's protection changes): next to measure.

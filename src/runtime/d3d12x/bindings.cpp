@@ -77,6 +77,7 @@ void Bindings::push_texture(Texture&& t) {
   const uint32_t k = static_cast<uint32_t>(textures.size());
   by_address.emplace(t.address, k);
   by_view[t.view] = k;
+  for (const Texture::SharedView& v : t.shared) by_view[v.view] = k;
   const auto [first, last] = blocks_of(t, kBlockShift);
   for (uint64_t b = first; b <= last; ++b) by_block[b].push_back({t.address, t.address + t.size, k});
   textures.push_back(std::move(t));
@@ -92,6 +93,9 @@ void Bindings::erase_texture(size_t k) {
       }
     }
     if (const auto v = by_view.find(t.view); v != by_view.end() && v->second == at) by_view.erase(v);
+    for (const Texture::SharedView& sv : t.shared) {
+      if (const auto v = by_view.find(sv.view); v != by_view.end() && v->second == at) by_view.erase(v);
+    }
     const auto [first, last] = blocks_of(t, kBlockShift);
     for (uint64_t b = first; b <= last; ++b) {
       const auto it = by_block.find(b);
@@ -117,6 +121,9 @@ void Bindings::erase_texture(size_t k) {
       }
     }
     if (const auto v = by_view.find(moved.view); v != by_view.end() && v->second == last) v->second = static_cast<uint32_t>(k);
+    for (const Texture::SharedView& sv : moved.shared) {
+      if (const auto v = by_view.find(sv.view); v != by_view.end() && v->second == last) v->second = static_cast<uint32_t>(k);
+    }
     const auto [first, last_block] = blocks_of(moved, kBlockShift);
     for (uint64_t b = first; b <= last_block; ++b) {
       const auto it = by_block.find(b);
@@ -143,10 +150,26 @@ void Bindings::clear_textures() {
 void Bindings::erase_image_of(const Texture& t) {
   if (const shader::ImageBinding* it = images.find(t.words); it && it->srv == t.view) {
     images.erase(it);
-    return;
+  } else {
+    const uint32_t view = t.view;
+    images.erase_if([view](const shader::ImageBinding& i) { return i.srv == view; });
   }
-  const uint32_t view = t.view;
-  images.erase_if([view](const shader::ImageBinding& i) { return i.srv == view; });
+  for (const Texture::SharedView& v : t.shared) {
+    if (const shader::ImageBinding* it = images.find(v.words); it && it->srv == v.view) images.erase(it);
+  }
+}
+
+uint32_t named_slots(const Texture& t) {
+  uint32_t n = native_view_refs(t.view);
+  for (const Texture::SharedView& v : t.shared) n += native_view_refs(v.view);
+  return n;
+}
+
+uint32_t first_read_level(const Texture& t) {
+  const uint32_t mips = std::max<uint32_t>(t.desc.MipLevels, 1);
+  uint32_t first = tsharp_first_level(t.words, mips);
+  for (const Texture::SharedView& v : t.shared) first = std::min(first, tsharp_first_level(v.words, mips));
+  return first;
 }
 
 std::string Bindings::drop_line() const {
@@ -606,10 +629,9 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       const Texture& tex = textures[k];
       if (!tex.first_level) continue;
       // Named by no slot: it grows when one names it again (its upload waits for that, below).
-      if (tex.uploaded && native_view_refs(tex.view) == 0) continue;
+      if (tex.uploaded && named_slots(tex) == 0) continue;
       // (Not before the first level its T#'s view reads: those are the next texture's memory.)
-      const uint32_t held = std::max(first_held_level(tex.address, tex.layout, next_texture_after(tex.address)),
-                                     tsharp_first_level(tex.words, std::max<uint32_t>(tex.desc.MipLevels, 1)));
+      const uint32_t held = std::max(first_held_level(tex.address, tex.layout, next_texture_after(tex.address)), first_read_level(tex));
       if (held < tex.first_level) grows.push_back({k, held, tex.resource.Get(), tex.address, tex.first_level, tex.view_desc, 0, 0, false, {}});
     }
     cpu_timing_stop(kCpuLevelsHeld, held_timed);
@@ -647,6 +669,28 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       ib.srv = ib.alt = g.view;
       ib.flags = flags;
       images.push_back(ib);
+      // Its other T#s' views (Texture::shared), made again from the new first level as the first
+      // one was; one that gets no slot goes (its T# is made again when a shader asks).
+      for (size_t v = 0; v < tex.shared.size();) {
+        Texture::SharedView& sv = tex.shared[v];
+        evicted.push_back({frames, 0, g_drop_epoch.load(), nullptr, sv.view, version_without(), tex.address, 1, 0});
+        if (const auto at = by_view.find(sv.view); at != by_view.end() && at->second == g.k) by_view.erase(at);
+        D3D12_CPU_DESCRIPTOR_HANDLE slot{};
+        const uint32_t now = allocate_view_slot(&slot);
+        if (!now) {
+          tex.shared.erase(tex.shared.begin() + static_cast<std::ptrdiff_t>(v));
+          continue;
+        }
+        write_title_view(d, g.resource, sv.view_desc, g.from, now, slot);
+        sv.view = now;
+        by_view[now] = static_cast<uint32_t>(g.k);
+        shader::ImageBinding sib;
+        std::copy(sv.words, sv.words + 8, sib.words);
+        sib.srv = sib.alt = now;
+        sib.flags = sv.flags;
+        images.push_back(sib);
+        ++v;
+      }
       tex.first_level = g.from;
       tex.host_bytes += g.bytes;
       for (const void* h : g.heaps) {
@@ -669,6 +713,9 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       erase_image_of(tex);
       note_gone(tex.address, kDropLevels);
       evicted.push_back({frames, 0, g_drop_epoch.load(), std::move(tex.resource), tex.view, version_without(), tex.address, 1, tex.host_bytes});
+      for (const Texture::SharedView& sv : tex.shared) {
+        evicted.push_back({frames, 0, g_drop_epoch.load(), nullptr, sv.view, version_without(), tex.address, 1, 0});
+      }
       ++g_drop_epoch;
       ++evictions;
       ++remade;
@@ -721,7 +768,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     // play-face-hunt-dred held 26,052 such textures (2.3 GiB) of 54,481, and uploaded 4.6 GiB in
     // 5 s at 0.6 frames a second, the submissions waiting for the upkeep. First uploads are made
     // still (their slot is made with them).
-    if (!first && native_view_refs(tex.view) == 0) {
+    if (!first && named_slots(tex) == 0) {
       if (!tex.unnamed) {
         tex.unnamed = true;
         ++unnamed_waits;
@@ -1083,7 +1130,7 @@ std::string lab_save_texture(uint64_t address, const std::string& dir) {
       }
       c.state = "held now from level " + std::to_string(first_held_level(t.address, t.layout, next)) + " (the next copy " +
                 (next == UINT64_MAX ? std::string("none") : "at +0x" + hex(next - t.address)) + "; levels" + levels + "), named by " +
-                std::to_string(native_view_refs(t.view)) + " slots, " + (t.dirty ? "dirty" : "clean") + (t.uploaded ? ", uploaded" : ", not uploaded") +
+                std::to_string(named_slots(t)) + " slots, " + (t.dirty ? "dirty" : "clean") + (t.uploaded ? ", uploaded" : ", not uploaded") +
                 ", last marked by " + kWhyNames[t.why];
       copies.push_back(std::move(c));
     }
@@ -1401,7 +1448,7 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
   std::vector<uint8_t> state(order.size());  // by place in `order`
   for (size_t k = 0; k < order.size(); ++k) {
     const Texture* t = order[k];
-    state[k] = static_cast<uint8_t>(!copy_held(*t) ? kNotHeld : native_view_refs(t->view) == 0 ? kNotNamed : kNamed);
+    state[k] = static_cast<uint8_t>(!copy_held(*t) ? kNotHeld : named_slots(*t) == 0 ? kNotNamed : kNamed);
     state_host[state[k]] += t->host_bytes;
     ++state_count[state[k]];
   }
@@ -1609,7 +1656,10 @@ std::string host_memory_counts() {
     std::lock_guard g(bindings().lock);
     uint64_t in_flight = 0;
     for (const auto& r : bindings().retired) in_flight += r.bytes;
-    text = "textures alive " + std::to_string(bindings().textures.size()) + ", dropped " + std::to_string(bindings().evictions) +
+    size_t shared = 0;
+    for (const Texture& t : bindings().textures) shared += t.shared.size();
+    text = "textures alive " + std::to_string(bindings().textures.size()) + " (other T#s viewing their copies " + std::to_string(shared) +
+           ", made " + std::to_string(bindings().shared_views_made) + ")" + ", dropped " + std::to_string(bindings().evictions) +
            " (for the budget " + std::to_string(bindings().budget_drops) + ", of them still named in a title heap " +
            std::to_string(bindings().budget_drops_named) + ", not made for it " + std::to_string(bindings().budget_refusals) + ")" +
            " (by cause: " + bindings().drop_line() + ")" + " (" + std::to_string(bindings().evicted.size()) + " not yet released)" +

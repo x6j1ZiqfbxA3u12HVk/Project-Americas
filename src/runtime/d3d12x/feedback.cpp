@@ -97,7 +97,9 @@ void Bindings::feedback_take() {
   };
   // Texture marks: the frame (plus one) a program last looked each view slot up.
   for (Texture& t : textures) {
-    const uint32_t mark = word(kReadMarks + uint64_t{t.view & 0xFFFFu} * 4);
+    // The latest of its views' (its other T#s' too: Texture::shared).
+    uint32_t mark = word(kReadMarks + uint64_t{t.view & 0xFFFFu} * 4);
+    for (const Texture::SharedView& v : t.shared) mark = std::max(mark, word(kReadMarks + uint64_t{v.view & 0xFFFFu} * 4));
     if (mark == 0) continue;
     const uint64_t frame = mark - 1;
     if (frame > t.last_use && frame <= frames) {

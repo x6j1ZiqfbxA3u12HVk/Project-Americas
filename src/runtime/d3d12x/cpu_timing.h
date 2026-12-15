@@ -53,6 +53,7 @@ enum CpuPart : size_t {
   kCpuDirtyWalk,      // the upkeep: the walk over every texture for the dirty ones (inside levels grown)
   kCpuLevelsHeld,     // the upkeep: the dirty textures' held levels found (inside levels grown)
   kCpuShadowCopies,   // a bind's shadows refreshed: the copies (the cache lock, then the list's copies and barriers)
+  kCpuLazyViewsFound, // of the views watched: the pages' views found (TitleMemory::views_of_pages, a walk of every view)
   kCpuParts
 };
 
