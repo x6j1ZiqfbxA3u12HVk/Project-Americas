@@ -884,19 +884,27 @@ void TitleMemory::place_fresh(uint64_t address, const std::vector<uint64_t>& ind
   }
 }
 
-bool TitleMemory::commit_allowed(uint64_t first, uint64_t pages) {
-  if (!options_.commit_cap) return true;
-  uint64_t fresh = 0;
-  for (uint64_t i = first; i < first + pages; ++i) fresh += !test_bit(committed_, i);
-  return commit_room_for(fresh);
-}
-
 bool TitleMemory::commit_room_for(uint64_t fresh) {
-  if (!options_.commit_cap || !fresh) return true;
-  const uint64_t total = private_commit() + (committed_count_ + fresh) * kPage;
-  if (total <= options_.commit_cap) return true;
-  logf("memory: committing %s more would pass the memory limit of %s", format_bytes(fresh * kPage).c_str(),
-       format_bytes(options_.commit_cap).c_str());
+  if (!fresh) return true;
+  // What Windows has left to commit now (its commit limit less what every process committed, a
+  // job's limit included), read at each commit: a limit taken at start goes stale as other
+  // programs commit and let go (run 1215-1335 was refused at its start's 20.0 GiB with 23.7 GiB
+  // free soon after and 5.8 GiB of RAM unused: video memory is charged to commit, not RAM). The
+  // check only says so first (the log, the memory thread's breakdown, a memory trace): Windows
+  // refuses the same commit itself.
+  const uint64_t need = fresh * kPage;
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof status;
+  const bool windows = !GlobalMemoryStatusEx(&status) || need <= status.ullAvailPageFile;
+  const bool cap = !options_.commit_cap || private_commit() + (committed_count_ + fresh) * kPage <= options_.commit_cap;
+  if (windows && cap) return true;
+  if (!windows) {
+    logf("memory: committing %s more would pass what Windows has left to commit, %s", format_bytes(need).c_str(),
+         format_bytes(status.ullAvailPageFile).c_str());
+  } else {
+    logf("memory: committing %s more would pass the memory limit of %s", format_bytes(need).c_str(),
+         format_bytes(options_.commit_cap).c_str());
+  }
   SetEvent(memory_limit_event());
   dump_memory_trace_at_limit();
   SetLastError(ERROR_COMMITMENT_LIMIT);
@@ -1612,8 +1620,24 @@ bool TitleMemory::census_fault(uint64_t slot, uint64_t kind, uint64_t rip) {
   return true;
 }
 
-std::string TitleMemory::staging_census(const std::vector<uint64_t>& indices) const {
+std::string TitleMemory::staging_census(const std::vector<uint64_t>& indices, const std::vector<uint64_t>& any,
+                                        const std::vector<uint64_t>& all) const {
   if (!lazy_pages_) return {};
+  // Pages (unique) of a list: all of them, and those in RAM (committed, not on the card).
+  const auto count = [&](const std::vector<uint64_t>& list, uint64_t* in_ram) {
+    std::vector<uint64_t> seen((lazy_pages_ + 63) / 64, 0);
+    uint64_t pages = 0;
+    *in_ram = 0;
+    for (const uint64_t s : list) {
+      if (s >= lazy_pages_ || test_bit(seen, s)) continue;
+      set_bit(seen, s);
+      ++pages;
+      *in_ram += test_bit(committed_, s) && !test_bit(homed_, s);
+    }
+    return pages;
+  };
+  uint64_t any_ram = 0, all_ram = 0;
+  const uint64_t any_pages = count(any, &any_ram), all_pages = count(all, &all_ram);
   std::vector<uint64_t> covered((lazy_pages_ + 63) / 64, 0);
   uint64_t pages = 0;
   for (const uint64_t s : indices) {
@@ -1640,7 +1664,9 @@ std::string TitleMemory::staging_census(const std::vector<uint64_t>& indices) co
   const uint64_t by16 = chunks(16), by32 = chunks(32);
   return "the PC's way (a texture's RAM bytes its staging): of the lazy pool's " + format_bytes(in_ram * kPage) +
          " in RAM, pages holding only bytes of whole, current texture copies " + format_bytes(pages * kPage) + "; in whole 1 MiB chunks " +
-         format_bytes(by16 * kPage) + ", 2 MiB chunks " + format_bytes(by32 * kPage);
+         format_bytes(by16 * kPage) + ", 2 MiB chunks " + format_bytes(by32 * kPage) + "; whole pages under any texture's copied levels " +
+         format_bytes(any_pages * kPage) + " (in RAM " + format_bytes(any_ram * kPage) + "), under any texture " + format_bytes(all_pages * kPage) +
+         " (in RAM " + format_bytes(all_ram * kPage) + ")";
 }
 
 std::string TitleMemory::census_line() const {

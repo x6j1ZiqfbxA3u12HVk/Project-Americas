@@ -1530,18 +1530,60 @@ std::string texture_memory_line(const std::vector<Texture>& textures, uint64_t f
   {
     // The bytes of whole, current copies (uploaded, nothing changed since), merged: the one-copy
     // census (TitleMemory::staging_census).
-    std::vector<std::pair<uint64_t, uint64_t>> copied, whole;
+    // Also every texture's copied bytes, whatever its state, and the whole title range of each:
+    // which test leaves the most out.
+    std::vector<std::pair<uint64_t, uint64_t>> copied, any, full;
+    uint64_t not_uploaded = 0, dirty = 0;
     for (const Texture* t : order) {
-      if (t->uploaded && !t->dirty && t->resource) copied.push_back(copied_range(*t));
+      if (!t->resource) continue;
+      any.push_back(copied_range(*t));
+      full.emplace_back(t->address, t->address + t->size);
+      if (!t->uploaded) ++not_uploaded;
+      else if (t->dirty) ++dirty;
+      else copied.push_back(copied_range(*t));
     }
-    std::sort(copied.begin(), copied.end());
-    for (const auto& [lo, hi] : copied) {
-      if (!whole.empty() && lo <= whole.back().second) whole.back().second = std::max(whole.back().second, hi);
-      else whole.emplace_back(lo, hi);
-    }
-    std::vector<uint64_t> pages;
-    if (lazy_pages_under(whole, pages)) {
-      if (const std::string pc = mem::title_memory().staging_census(pages); !pc.empty()) text += "; " + pc;
+    const auto merged = [](std::vector<std::pair<uint64_t, uint64_t>>& v) {
+      std::sort(v.begin(), v.end());
+      std::vector<std::pair<uint64_t, uint64_t>> out;
+      for (const auto& [lo, hi] : v) {
+        if (!out.empty() && lo <= out.back().second) out.back().second = std::max(out.back().second, hi);
+        else out.emplace_back(lo, hi);
+      }
+      return out;
+    };
+    const auto whole = merged(copied), any_copy = merged(any), all = merged(full);
+    uint64_t whole_bytes = 0, all_bytes = 0;
+    for (const auto& [lo, hi] : whole) whole_bytes += hi - lo;
+    for (const auto& [lo, hi] : all) all_bytes += hi - lo;
+    // Where those bytes lie on the CPU's side: committed private memory (the title's allocations,
+    // which can be decommitted a page at a time), committed mapped views (the physical pages'
+    // sections), or nothing committed.
+    const auto kinds = [](const std::vector<std::pair<uint64_t, uint64_t>>& v, uint64_t out[3]) {
+      out[0] = out[1] = out[2] = 0;
+      for (const auto& [lo, hi] : v) {
+        for (uint64_t at = lo; at < hi;) {
+          MEMORY_BASIC_INFORMATION mbi{};
+          if (!VirtualQuery(reinterpret_cast<const void*>(at), &mbi, sizeof mbi)) {
+            out[2] += hi - at;
+            break;
+          }
+          const uint64_t end = std::min(hi, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+          out[mbi.State != MEM_COMMIT ? 2 : mbi.Type == MEM_PRIVATE ? 0 : 1] += end - at;
+          at = end;
+        }
+      }
+    };
+    uint64_t whole_kinds[3], all_kinds[3];
+    kinds(whole, whole_kinds);
+    kinds(all, all_kinds);
+    std::vector<uint64_t> pages, pages_any, pages_all;
+    if (lazy_pages_under(whole, pages) && lazy_pages_under(any_copy, pages_any) && lazy_pages_under(all, pages_all)) {
+      if (const std::string pc = mem::title_memory().staging_census(pages, pages_any, pages_all); !pc.empty()) {
+        text += "; " + pc + " (textures not uploaded yet " + std::to_string(not_uploaded) + ", changed since " + std::to_string(dirty) +
+                "; title bytes under whole, current copies " + format_bytes(whole_bytes) + " (private " + format_bytes(whole_kinds[0]) + ", mapped " +
+                format_bytes(whole_kinds[1]) + ", not committed " + format_bytes(whole_kinds[2]) + "), under any texture " + format_bytes(all_bytes) +
+                " (private " + format_bytes(all_kinds[0]) + ", mapped " + format_bytes(all_kinds[1]) + ", not committed " + format_bytes(all_kinds[2]) + "))";
+      }
     }
   }
   text += " (" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - census_start).count()) +

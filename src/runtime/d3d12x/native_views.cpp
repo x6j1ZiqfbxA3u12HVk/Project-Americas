@@ -357,9 +357,13 @@ struct Native {
   // once a list, a shadow missed what the list's own dispatches wrote before a later read: the
   // list's barriers (native_shadows_stale) start a new epoch, and a shadow copied in an earlier one
   // is copied again at its next read.
+  // Only the thread recording the list touches its entry (D3D12: one at a time), so binds ask it
+  // without a lock (list_shadows); fresh_lock guards the map, whose entries are never erased (a
+  // list begun again clears its own; the host's lists are few and reused).
   struct ListShadows {
     uint32_t epoch = 0;                             // the list's barriers and memory copies so far
-    std::unordered_map<uint64_t, uint32_t> copied;  // shadow serial -> the epoch it was last copied in
+    // (shadow generation << 32 | index) -> the epoch it was last copied in
+    std::unordered_map<uint64_t, uint32_t> copied;
   };
   std::mutex fresh_lock;  // taken inside `lock` where both are
   std::unordered_map<const ID3D12GraphicsCommandList*, ListShadows> fresh;
@@ -1763,27 +1767,54 @@ uint64_t native_view_slot_released(uint32_t index) {
 // The shadows `stale` (indices) refreshed in `list` before its draw or dispatch: those not copied
 // in it since its last barrier or memory copy, copied now, in the list's order (the title's bytes
 // as the GPU has them when it reaches this draw or dispatch). Under the native lock, shared or alone.
+// The shadow state of `list`, which the calling thread records: its entry, found under
+// fresh_lock once per list the thread turns to, then kept by the thread (entries are never erased).
+static Native::ListShadows& list_shadows(Native& n, const ID3D12GraphicsCommandList* list) {
+  thread_local const ID3D12GraphicsCommandList* t_list = nullptr;
+  thread_local Native::ListShadows* t_fresh = nullptr;
+  if (t_list != list || !t_fresh) {
+    std::lock_guard f(n.fresh_lock);
+    t_fresh = &n.fresh[list];
+    t_list = list;
+  }
+  return *t_fresh;
+}
+
 static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D12GraphicsCommandList* list,
                             std::vector<std::shared_ptr<void>>* keep) {
   if (stale.empty()) return;
+  // Those copied in this list since its last barrier are skipped without a lock: nearly all (run
+  // fills-unlisted-2: 134,142 copies in lists for ~540,000 refreshes in the world, each 11.3 us,
+  // most of it waiting for the cache lock and fresh_lock).
+  Native::ListShadows& fresh = list_shadows(n, list);
+  thread_local std::vector<std::pair<uint32_t, uint32_t>> due;  // index, generation
+  due.clear();
+  uint64_t again = 0;
+  for (const uint32_t k : stale) {
+    const uint32_t gen = shadow_gen(k + 1);
+    const auto [at, first] = fresh.copied.try_emplace(uint64_t{gen} << 32 | k, fresh.epoch);
+    if (!first) {
+      if (at->second == fresh.epoch) continue;  // copied since the list's last barrier
+      at->second = fresh.epoch;
+      ++again;
+    }
+    due.emplace_back(k, gen);
+  }
+  if (due.empty()) return;
+  if (again) n.shadow_list_again.fetch_add(again, std::memory_order_relaxed);
   const uint32_t generation = present::gpu_generation();
   std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
   std::lock_guard cache(n.cache_lock);  // (binds with the lock shared make shadows)
   {
-    std::lock_guard f(n.fresh_lock);
-    Native::ListShadows& fresh = n.fresh[list];
     const uint64_t now = GetTickCount64();
-    for (const uint32_t k : stale) {
+    for (const auto& [k, gen] : due) {
       Native::Shadow* sh = k < n.shadows.size() ? n.shadows[k].get() : nullptr;
-      if (!sh || !sh->dst || !sh->src || sh->generation != generation) continue;
+      if (!sh || !sh->dst || !sh->src || sh->generation != generation || shadow_gen(k + 1) != gen) {
+        fresh.copied.erase(uint64_t{gen} << 32 | k);  // not copied: asked again at its next read
+        continue;
+      }
       sh->used = true;  // bound (native_record_shadows gives back those not bound for a while)
       sh->last_use = now;
-      const auto [at, first] = fresh.copied.try_emplace(sh->serial, fresh.epoch);
-      if (!first) {
-        if (at->second == fresh.epoch) continue;  // copied since the list's last barrier
-        at->second = fresh.epoch;
-        ++n.shadow_list_again;
-      }
       if (keep) keep->push_back(sh->users);  // its place outlives this list
       sh->copied = true;  // (here, under cache_lock: native_record_shadows reads it with the lock shared)
       auto it = std::find_if(by_dst.begin(), by_dst.end(), [&](const auto& e) { return e.first == sh->dst; });
@@ -2310,17 +2341,15 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
 }
 
 void native_list_begun(const ID3D12GraphicsCommandList* list) {
-  Native& n = native();
-  std::lock_guard f(n.fresh_lock);
-  n.fresh.erase(list);
+  Native::ListShadows& fresh = list_shadows(native(), list);
+  fresh.copied.clear();
+  fresh.epoch = 0;
 }
 
 void native_shadows_stale(const ID3D12GraphicsCommandList* list) {
-  Native& n = native();
-  std::lock_guard f(n.fresh_lock);
   // Every shadow copied again at its next use in this list (not only those over the bytes written:
   // which views a dispatch wrote through, the heap's included, is not known here).
-  if (const auto it = n.fresh.find(list); it != n.fresh.end()) ++it->second.epoch;
+  ++list_shadows(native(), list).epoch;
 }
 
 namespace {

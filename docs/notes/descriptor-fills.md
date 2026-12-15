@@ -268,3 +268,32 @@ World frames 2000-2500 (every run stopped at the commit cap soon after, 21.8-22.
   binds now look only, and every one of them refreshes its slots' shadows; before, 72% left their
   slots to the maker); scans before a submission 7.5 ms (binds-leave-5: 17.2 ms).
 - Next: the shadows' refresh (11.3 us a bind) and the fills' per-slot bookkeeping (1.6 us).
+
+### The shadows' refresh cut; the world benchmark (2026-12-15, runs shadows-unlocked, live-commit)
+
+- **The refresh without locks.** Only the thread recording a list touches its shadow state (D3D12:
+  one thread a list), so a bind finds its list's entry in a per-thread pointer (the map under
+  fresh_lock only when the thread turns to another list; entries never erased, a list begun again
+  clears its own), skips the shadows copied in the list's current epoch with no lock, and takes
+  the cache lock only for the ones it copies. A shadow given back moves its generation on, and the
+  entries are keyed by generation, so a new shadow in the same index is never taken as copied.
+- **A per-thread last heap in heap_at** (a fill's records lie in few heaps): fills 14.3 us before,
+  15.7 us after, over the same frames: no gain measured, so it was taken out again.
+- **World frames 2000-2450** (run live-commit, the first to pass the load since the redesign;
+  before it, fills-unlisted-2 and binds-leave-5, the old design):
+
+  | per call | binds-leave-5 (old) | fills-unlisted-2 | live-commit |
+  |---|---|---|---|
+  | bind, native tables | 5.91 us | 13.87 us | 8.48 us |
+  | of it the shadows' refresh | 1.63 us | 11.29 us | 6.33 us |
+  | a fill (title's thread) | none | 14.25 us | 15.74 us |
+  | scans before a submission | 17.2 ms | 7.5 ms | 8.3 ms |
+  | frames a second | 5.92 | 4.77 | 4.99 |
+
+  Frames 2400-3000: live-commit 5.38 fps against binds-leave-5's 5.95; the fills there 8.3 us
+  (7.97 million, 66 s of the title's threads' time), the shadows 5.86 us, scans 4.9 ms.
+- So the PC build's way is behind the old design still: its fills put ~8-16 us each on the
+  title's recording threads, where the old design's stores cost nothing and the scans made the
+  slots apart; the bind is ~2.6 us dearer, its shadows' refresh most of it. The fills' copies
+  are 0.1 us a slot; the rest is our per-slot bookkeeping (made_for, the stripe, the source and
+  shadow generations), which the PC's tables do not have: their slot is the copy.

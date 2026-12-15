@@ -899,6 +899,34 @@ commit for video memory, so every GiB less on the card is a GiB less commit.
      share pages with what the CPU builds. (B) would give back at most ~0.2-0.6 GiB, for the pool
      rebuilt in small sections and a way back for CPU touches: not worth its parts. The census
      stays in the memory line.
+9. *Plenty of RAM free at the refusal* (the user, 2026-12-15: "there are plenty of ram left? over
+   4gb"). Run census-kinds was refused at frame 1595 with 5.8 GiB of RAM free and a working set of
+   11.9 GiB. The limit was commit, not RAM: process commit 15.0 GiB, of it video memory 9.3 GiB
+   (Windows charges a process's video memory to its commit, so it can move it into RAM), plus
+   the title's 4.3 GiB of touched pages, against the cap run-game.ps1 took at start, the free
+   commit then (20.0 GiB). Other programs commit more than they touch, so free commit and free RAM
+   differ by gigabytes; Windows itself would have refused within ~0.7 GiB more. The cap was also
+   stale: 23.7 GiB was free minutes later (Chrome closed). Now no cap by default: the title's
+   commits check what Windows has left to commit at each commit (`commit_room_for`,
+   GlobalMemoryStatusEx's ullAvailPageFile), as the textures' room already did; `-MemoryMiB` sets
+   a cap of our own only when asked.
+   - **Where the commit goes** (the memory owners line at the refusal): outside video memory
+     10.5 GiB, which is the RAM really used: the game 7.8 GiB (its touched pages 4.4, its
+     allocations 3.0, images 0.18, APU heap 0.25: the Series S budget for CPU and GPU together),
+     ours 0.97 GiB, the driver's, Windows' and stacks 1.8 GiB. Video memory 9.3 GiB: textures
+     3.9 (copies of title bytes), render targets 2.2 (title memory the CPU side never committed:
+     one copy), lazy tiles 1.2 (copies of lazy-pool pages in RAM), card pages 0.77 (one copy),
+     ray tracing 0.47, the rest pipelines, descriptor heaps and the driver's. So "3x the Series S"
+     is commit: 7.8 (the console's whole budget, in RAM) + 9.3 (what the GPU reads, in video
+     memory) + 2.8 (ours and the driver's). In RAM alone it is 10.5 GiB against the console's 7.8.
+   - **Held twice** (the same frame): the texture copies' bytes in RAM ~1.0 GiB (lazy-pool pages
+     under textures), the lazy tiles 1.2 GiB, and textures whose bytes the title moved on from
+     (named in no title heap 1.2 GiB, its memory held by nothing 0.19 GiB) still on the card:
+     with no texture over the budget, nothing drops them until the room runs out.
+   - **Run live-commit** (the live check, 21.8 GiB free to commit at start): past the load with no
+     commit refused, stopped at frame 3300. There: process commit 18.3 GiB, working set 15.3 GiB,
+     video memory 11.9 GiB of the 14.3 GiB budget (3.1 GiB shared), RAM 4.7 GiB free; outside
+     video memory 10.8 GiB (the game 7.9, ours 0.84, the driver's and Windows' 2.1).
 
 ## The plan (2026-12-11; replaces the steps further down, which are kept as history)
 

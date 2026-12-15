@@ -8,7 +8,8 @@
 param(
   [Parameter(Mandatory = $true)][string]$Name,  # what the run tests, a few words: names its log
   [int]$Minutes = 15,                           # it ends itself after this (thread stacks in logs\hang.txt); 0: no time limit
-  [int]$MemoryMiB = 0,                          # the commit cap; 0: what Windows has free to commit at start
+  [int]$MemoryMiB = 0,                          # a commit cap (--memory-limit), e.g. to stand for a smaller PC; 0: none,
+                                                # the runtime reads what Windows has left to commit at each commit
   [string[]]$Set = @(),                         # AMERICAS_* switches, NAME=value (comma-separated works too; a value may hold commas)
   [switch]$Menus,                               # no menu script: the game waits in its menus
   [switch]$Start,                               # A (Enter) pressed until the intro video draws, then every 3 s until the
@@ -43,14 +44,10 @@ if ($MemoryTrace -and $Minutes -le 0) { throw '-MemoryTrace needs a time limit (
 if ($MemoryTrace -and -not ($StopWhen -or $StopAtStorage -gt 0)) {
   throw '-MemoryTrace needs -StopWhen or -StopAtStorage: the trace is dumped when they end the run, while the game still runs'
 }
-# The commit cap as the system reports it (HANDOFF rule 4: no invented caps): the commit Windows
-# has free now (its commit limit less what everything running has committed), so the game may
-# use all of it and nothing other programs hold. (Before 2026-12-03: a fixed 32 GiB, half the
-# PC's limit: run 1203-0108 met it 254 times, its title pages refused.)
-if ($MemoryMiB -le 0) {
-  $os = Get-CimInstance Win32_OperatingSystem
-  $MemoryMiB = [int][math]::Floor($os.FreeVirtualMemory / 1024)
-}
+# No commit cap of our own by default (HANDOFF rule 4: no invented caps): the runtime reads what
+# Windows has left to commit at each of the title's commits (TitleMemory::commit_room_for). A cap
+# taken here at start went stale as other programs committed and let go: run 1215-1335 was refused
+# at its start's 20.0 GiB with 23.7 GiB free soon after. (Before 2026-12-03: a fixed 32 GiB.)
 $stamp = Get-Date -Format 'MMdd-HHmm'
 $safe = ($Name -replace '[^A-Za-z0-9_-]', '-')
 $keep = "$root\logs\run-$stamp-$safe.txt"
@@ -94,7 +91,7 @@ foreach ($item in $Set) {
     $lines += "set $s"
   }
 }
-$lines += "`"$root\build\release\bin\americas.exe`"$(if ($Minutes -gt 0) { " --timeout $($Minutes * 60)" }) --memory-limit $MemoryMiB"
+$lines += "`"$root\build\release\bin\americas.exe`"$(if ($Minutes -gt 0) { " --timeout $($Minutes * 60)" })$(if ($MemoryMiB -gt 0) { " --memory-limit $MemoryMiB" })"
 $lines += 'set CODE=%ERRORLEVEL%'
 $lines += "copy /y `"$root\logs\run.log`" `"$keep`" >nul"
 $lines += 'echo.'

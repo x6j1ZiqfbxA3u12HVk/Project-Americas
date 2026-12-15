@@ -32,8 +32,9 @@ namespace am::rt::mem {
 
 struct MemoryOptions {
   uint64_t physical_bytes = 0;  // size of the physical page pool
-  uint64_t commit_cap = 0;      // 0: none; else the pool's commit plus the process's private
-                                // commit stays below it (a job's limit counts only the latter)
+  uint64_t commit_cap = 0;      // --memory-limit (0: none, Windows' own commit left decides); else the
+                                // pool's commit plus the process's private commit stays below it (a
+                                // job's limit counts only the latter)
   // Of it, the part committed up front, which the GPU can open in place (a section committed on
   // touch cannot be): pages allocated without flag 0x100 come from it while it has room.
   uint64_t gpu_pool_bytes = 1ull << 30;
@@ -110,7 +111,8 @@ class TitleMemory {
   // pool indices: the pages wholly under textures whose copy is whole and current), counted alone
   // and in aligned chunks of 16 and 32 pages where every page is one of them or has no RAM page.
   // Says how much commit the PC's way gives back, and at which section size. Without the lock.
-  std::string staging_census(const std::vector<uint64_t>& pages) const;
+  // `any`: the pages under any texture's copied levels; `all`: under any texture's whole range.
+  std::string staging_census(const std::vector<uint64_t>& pages, const std::vector<uint64_t>& any, const std::vector<uint64_t>& all) const;
   // Commits the physical pages under [address, address + size) now. False (last error
   // ERROR_COMMITMENT_LIMIT) when that would pass the memory limit.
   bool commit_range(const void* address, uint64_t size);
@@ -224,8 +226,7 @@ class TitleMemory {
   uint32_t view_protection(uint64_t at) const;
   void unmap(uint64_t base, uint64_t size);
   bool release_physical(uint64_t base, uint64_t size);
-  bool commit_allowed(uint64_t first, uint64_t pages);
-  bool commit_room_for(uint64_t fresh);  // `fresh` more pages stay within the memory limit
+  bool commit_room_for(uint64_t fresh);  // `fresh` more pages fit what Windows has left to commit (and a --memory-limit)
   // Our own view of the section a slot lies in, at the slot's page (write_pages writes there).
   uint8_t* host_view_of(uint64_t slot) const;
   // A page's slot in its section: the lazy pool's pages are their own slots; the committed
