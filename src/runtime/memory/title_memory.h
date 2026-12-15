@@ -118,6 +118,10 @@ class TitleMemory {
   bool commit_range(const void* address, uint64_t size);
   // Whether `address` is in a view of physical pages, and the protection its pages get.
   bool in_physical_view(const void* address, uint32_t* protection = nullptr) const;
+  // Whether `address` lies in a physical-page reservation (mapped or not), without the lock: such
+  // memory is never private (allocate refuses commits there), so the GPU side's failed lookups
+  // know it holds nothing to open without asking Windows (VirtualQuery).
+  bool in_physical_reservation(uint64_t address) const;
   // Every address at which the title sees the pool pages `indices` (sorted, unique), as
   // [first, end) ranges, consecutive pages merged: all the views of each page (the title may
   // write a page through any of them).
@@ -178,6 +182,12 @@ class TitleMemory {
     // the title freed it). `views`: the title's CPU-only views of it, as [first, end) ranges (one
     // page each): their page-table entries follow. Under the title memory's lock.
     void (*moved)(int64_t code, bool homed, const std::vector<std::pair<uint64_t, uint64_t>>& views);
+    // One home (memory-plan.md 11, the move): a page in RAM (`from`) goes to the card as `to`, a slot
+    // never committed. `to`'s card page gets `bytes` (the whole page), every page-table entry naming
+    // `from` names `to`, and `from`'s marks end. False, nothing changed, when it cannot: no card page
+    // for it, copies being recorded read `from`, or `from`'s copy holds GPU writes RAM has not and
+    // the storage write leaves part of the page (`whole` false). Under the title memory's lock (alone).
+    bool (*move)(int64_t from, int64_t to, const uint8_t* bytes, bool whole);
   };
   void set_card_homes(const CardHomes* homes) { homes_.store(homes, std::memory_order_release); }
   // Whether the page a title view shows at `address` lives on the card. Without the lock.
@@ -229,7 +239,8 @@ class TitleMemory {
   bool commit_room_for(uint64_t fresh);  // `fresh` more pages fit what Windows has left to commit (and a --memory-limit)
   // Our own view of the section a slot lies in, at the slot's page (write_pages writes there).
   uint8_t* host_view_of(uint64_t slot) const;
-  // A page's slot in its section: the lazy pool's pages are their own slots; the committed
+  // A page's slot in its section: the lazy pool's are their own until a move gives a page another
+  // (lazy_slot_: a page moved to the card swaps with a free page); the committed
   // pool's are permuted, so that an allocation the title maps out of its order (its 185 MiB
   // descriptor heap and indirect buffer) still lies in one run of the pool, where the GPU
   // reaches it through the pool window. Only pages never mapped or written move.
@@ -302,6 +313,10 @@ class TitleMemory {
   std::unique_ptr<std::atomic<uint64_t>[]> view_slots_made_;  // kTableEntries / kTablePageEntries bits
   uint64_t view_slot_at(uint64_t address) const;
   void note_view_slots(uint64_t at, uint64_t pages, uint64_t first, bool mapped);
+  // The physical-page reservations as a bit per 64 KiB page of the title's 40-bit address range
+  // (in_physical_reservation), changed with regions_ (under the lock alone), read without it.
+  std::unique_ptr<std::atomic<uint64_t>[]> physical_bits_;
+  void note_physical(uint64_t base, uint64_t size, bool on);
   // The page census (census_line): slots guarded (a bit each), and the counts.
   // Card homes: the GPU side's calls, the pages living on the card (a bit by slot, atomic bit
   // operations; set and cleared under the lock, shared or alone), and the faults that brought
@@ -322,6 +337,24 @@ class TitleMemory {
   // Under the lock (shared): bytes [within, within + n) of the page at `slot` to its card page,
   // if it lives on the card or, never committed and `may_home`, can; false leaves them to RAM.
   bool write_card_page(const CardHomes* homes, uint64_t slot, uint64_t within, const uint8_t* data, uint64_t n, bool may_home);
+  // One home (memory-plan.md 11, the move). A lazy page's slot (slot(): lazy_slot_).
+  std::vector<uint32_t> lazy_slot_;
+  // Each slot's views: the address of the slot's page in each (map_view and unmap keep them), so a
+  // page's views are found without walking every view.
+  std::vector<std::vector<uint64_t>> slot_views_;
+  uint64_t spare_hint_ = 0;
+  bool spare_none_ = false;  // the last search found no free page with a fresh slot (free_pages clears it)
+  // Under the lock alone: a free lazy page whose slot was never committed, is not on the card and is
+  // in no view (UINT64_MAX: none).
+  uint64_t free_page_with_fresh_slot();
+  // Under the lock alone: a storage write by page number into lazy page `index`, committed in RAM:
+  // the page swaps slots with a free page whose slot was never committed, its bytes (the RAM page's,
+  // the write's over them) go to that slot's card page, its views are mapped from the new slot, and
+  // the old slot's RAM is given back. False when the page stays in RAM. `*slot`: the page's slot.
+  bool move_to_card(const CardHomes* homes, uint64_t index, uint64_t within, const uint8_t* data, uint64_t n, uint64_t* slot_now);
+  // Under the lock (shared): a storage write's RAM page committed through our view if it is not.
+  bool commit_slot(uint64_t slot);
+  std::atomic<uint64_t> moves_{0}, moves_no_slot_{0}, moves_refused_{0};
   // Code addresses (ours: the first frame outside the C runtime and ntdll, whose memcpy the access
   // is usually in, and the frame that called it) and how often each was seen.
   struct Sites {

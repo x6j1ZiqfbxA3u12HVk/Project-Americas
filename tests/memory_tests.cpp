@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <cstring>
+#include <map>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -393,4 +395,113 @@ TEST_CASE(write_watch_lets_simultaneous_writers_through) {
   }
   CHECK(rounds_reported == kRounds);
   VirtualFree(page, 0, MEM_RELEASE);
+}
+
+namespace {
+
+// A card in RAM for the card pages' calls (TitleMemory::CardHomes): pages by code.
+struct FakeCard {
+  std::map<int64_t, std::vector<uint8_t>> pages;
+  int homed = 0, unhomed = 0, moves = 0;
+};
+FakeCard g_card;
+
+bool fake_card_write(int64_t code, uint64_t offset, const uint8_t* data, uint64_t size) {
+  std::vector<uint8_t>& p = g_card.pages[code];
+  if (p.empty()) p.assign(kPage64K, 0);
+  std::memcpy(p.data() + offset, data, size);
+  return true;
+}
+void fake_card_read(int64_t code, uint8_t* to) {
+  const auto it = g_card.pages.find(code);
+  if (it == g_card.pages.end()) std::memset(to, 0, kPage64K);
+  else std::memcpy(to, it->second.data(), kPage64K);
+}
+void fake_card_moved(int64_t, bool homed, const std::vector<std::pair<uint64_t, uint64_t>>&) { ++(homed ? g_card.homed : g_card.unhomed); }
+bool fake_card_move(int64_t, int64_t to, const uint8_t* bytes, bool) {
+  g_card.pages[to].assign(bytes, bytes + kPage64K);
+  ++g_card.moves;
+  return true;
+}
+const TitleMemory::CardHomes kFakeCard{&fake_card_write, &fake_card_read, &fake_card_moved, &fake_card_move};
+
+}  // namespace
+
+// One home (memory-plan.md 11, the move): a storage write by page number over a lazy page in RAM
+// takes the page to the card. Its RAM is given back, its views fault and come back from the card
+// with the right bytes, and the commit does not grow until the CPU brings the page back.
+TEST_CASE(memory_storage_writes_move_pages_in_ram_to_the_card) {
+  g_card = FakeCard{};
+  TitleMemory memory({16 * kPage64K, 0});
+  void* a = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
+  uint64_t pages[4] = {};
+  CHECK(a && memory.allocate_pages(0x380, 4, pages));  // the lazy pool's
+  CHECK(memory.map_pages(a, 4, pages) == a);
+  // Pages 1 and 2 in RAM (the CPU wrote them), page 3 never touched.
+  std::memset(at(a, kPage64K), 0x11, kPage64K);
+  *at(a, kPage64K + 40000) = 0x22;
+  std::memset(at(a, 2 * kPage64K), 0x44, kPage64K);
+  memory.set_card_homes(&kFakeCard);
+  const uint64_t committed = memory.stats().physical_committed;
+  const uint64_t views = memory.stats().views;
+
+  // A write of part of page 1: moved, the rest of the page kept.
+  std::vector<uint8_t> part(16 * kKiB, 0x33);
+  CHECK(memory.write_pages(pages + 1, 1, 100, part.data(), part.size()));
+  CHECK(g_card.moves == 1 && memory.card_homed(addr(at(a, kPage64K))));
+  CHECK(memory.no_ram_page(addr(at(a, kPage64K))));
+  CHECK(state(at(a, kPage64K)) == MEM_RESERVE);  // its view now shows a slot never committed
+  CHECK(memory.stats().physical_committed == committed);
+  CHECK(memory.stats().views == views + 2);  // the view cut around it
+  // A write of all of page 2: moved without reading RAM.
+  std::vector<uint8_t> whole(kPage64K);
+  for (uint64_t k = 0; k < whole.size(); ++k) whole[k] = static_cast<uint8_t>(k * 7);
+  CHECK(memory.write_pages(pages + 2, 1, 0, whole.data(), whole.size()));
+  CHECK(g_card.moves == 2 && memory.card_homed(addr(at(a, 2 * kPage64K))));
+  // A page never touched goes to the card as before (no move).
+  CHECK(memory.write_pages(pages + 3, 1, 0, whole.data(), 64));
+  CHECK(g_card.moves == 2 && memory.card_homed(addr(at(a, 3 * kPage64K))));
+  CHECK(memory.stats().physical_committed == committed);
+  CHECK(memory.card_homes_line().find("moved from RAM to the card by storage writes over them (memory-plan 11) 2") != std::string::npos);
+
+  // The CPU reads page 1: it comes back from the card, the write over the old bytes.
+  CHECK(*at(a, kPage64K) == 0x11 && *at(a, kPage64K + 99) == 0x11 && *at(a, kPage64K + 100) == 0x33);
+  CHECK(*at(a, kPage64K + 100 + 16 * kKiB - 1) == 0x33 && *at(a, kPage64K + 100 + 16 * kKiB) == 0x11);
+  CHECK(*at(a, kPage64K + 40000) == 0x22);
+  CHECK(!memory.card_homed(addr(at(a, kPage64K))) && g_card.unhomed == 1);
+  CHECK(memory.stats().physical_committed == committed + kPage64K);  // its new slot's
+  bool same = true;
+  for (uint64_t k = 0; k < kPage64K; ++k) same = same && *at(a, 2 * kPage64K + k) == whole[k];
+  CHECK(same);
+  // Another view of page 2 shows the same bytes.
+  void* b = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
+  CHECK(b && memory.map_pages(b, 1, pages + 2) == b);
+  CHECK(*at(b, 1) == whole[1] && *at(b, kPage64K - 1) == whole[kPage64K - 1]);
+
+  // The free pages that took the old slots work as any page: mapped, written, read.
+  uint64_t more[12] = {};
+  CHECK(memory.allocate_pages(0x380, 12, more));
+  CHECK(memory.map_pages(at(b, kPage64K), 12, more) == at(b, kPage64K));
+  for (int k = 0; k < 12; ++k) *at(b, (k + 1) * kPage64K + 5) = static_cast<uint8_t>(k + 1);
+  for (int k = 0; k < 12; ++k) CHECK(*at(b, (k + 1) * kPage64K + 5) == static_cast<uint8_t>(k + 1));
+  CHECK(*at(a, kPage64K + 40000) == 0x22 && *at(a, 2 * kPage64K + 3) == whole[3]);
+
+  memory.set_card_homes(nullptr);
+  CHECK(memory.free(a, 0, MEM_RELEASE) && memory.free(b, 0, MEM_RELEASE));
+  CHECK(memory.free_pages(4, pages) && memory.free_pages(12, more));
+}
+
+// Physical-page reservations are known without the lock (the GPU side's failed lookups ask), and
+// only they: plain allocations, freed reservations and the memory past them are not.
+TEST_CASE(memory_physical_reservations_known_without_the_lock) {
+  TitleMemory memory({16 * kPage64K, 0});
+  void* a = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
+  void* p = memory.allocate(request(0, kMiB, MEM_RESERVE | MEM_COMMIT, 0x21, PAGE_READWRITE));
+  CHECK(a && p);
+  CHECK(memory.in_physical_reservation(addr(a)) && memory.in_physical_reservation(addr(at(a, kMiB - 1))));
+  CHECK(!memory.in_physical_reservation(addr(at(a, kMiB))));
+  CHECK(!memory.in_physical_reservation(addr(p)));
+  CHECK(memory.free(a, 0, MEM_RELEASE));
+  CHECK(!memory.in_physical_reservation(addr(a)) && !memory.in_physical_reservation(addr(at(a, kMiB - 1))));
+  CHECK(memory.free(p, 0, MEM_RELEASE));
 }

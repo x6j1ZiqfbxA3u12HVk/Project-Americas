@@ -1034,6 +1034,69 @@ commit for video memory, so every GiB less on the card is a GiB less commit.
    - **Expected.** RAM down by the pages given back (up to the 1.5 GiB of run 219 and the lazy
      tiles' 1.0-1.4 GiB, less what the CPU brings back); video memory about the same (a home tile
      replaces the lazy tile); commit the same.
+   - **Who keeps them in RAM (run shared-views, frame 3300).** 4.5 GiB of the 4.6 GiB of physical
+     pages are committed, the lazy pool's 3.5 GiB of it; the working set is 15.3 GiB. Pages first
+     committed by our code: 39,821, all but one by storage writes to addresses (dstorage `execute`,
+     `guarded_store`); storage writes by page number that found a lazy page in RAM: 79,938 over
+     pages our code committed, 20,960 the kernel's, 15,112 the game's. So the streaming heap's
+     pages carry address-written (CPU) data first, then are written by page number (the GPU's,
+     never touched by the game's code): those writes are the moves. Views are small: 56,370 views
+     for 75,000 pages, so remapping a page's views is cheap.
+   - **The move, as built (read 2026-12-15: title_memory.cpp, gpu_memory.cpp card pages, lazy
+     chunks, update_tiles, take_lazy, record_lazy_copies, map_gpu_pages, queue.cpp's page
+     mappings).**
+     - *Slots for lazy pages.* A lazy page has a slot (lazy_slot_, at first its own index), as
+       the committed pool's pages have. All slots stay in [0, lazy pages): the GPU side's chunks,
+       windows and codes are unchanged. Each slot keeps the addresses of its page in every view
+       (slot_views_, at map_view and unmap): a page's views are found without walking all views.
+     - *When.* A storage write by page number (write_pages) over a lazy page committed in RAM and
+       not on the card, with card pages on. Writes to addresses keep the RAM rule (run 215).
+     - *The partner.* A free lazy page whose slot was never committed, is not on the card, and is
+       in no view (a rotating search over the free pages). The two pages swap slots: the written
+       page takes the never-committed slot, the free page the RAM slot. Commit does not grow: the
+       RAM slot stays committed and serves the free page when the title takes it again.
+     - *The card page.* The GPU side (CardHomes::move, under its lock) writes the whole page into
+       the new slot's card page: the RAM page's bytes with the request's over them (a whole-page
+       write needs no read). Every page-table entry naming the old slot (pool_page_names: the
+       title's GPU page mappings, queue.cpp copies them by slot) names the new one, so the GPU
+       reads the card page from the next flush on, as for any card page. The old slot's upload
+       marks end, and its page leaves our mirror view's working set.
+     - *Refused, the page stays in RAM as before:* no free never-committed slot; no card page
+       (room); the old slot in a copy plan being recorded (record_lazy_copies reads its mirror
+       without the lock: reset under it, it would upload zeros), in the texture uploads' plan or
+       the rebuild's; or its copy holds GPU writes RAM has not (gpu_wrote) and the write leaves
+       part of the page.
+     - *The views.* Under title memory's lock (alone: views change), every view of the old slot
+       is cut around the page and the page mapped from the new slot (unmap, map_view): the new
+       slot is never committed, so every CPU access faults by itself, whatever any protection
+       says, and fill_from_card brings it back (counted). The CPU views' entries follow
+       (CardHomes::moved), as for a new card page.
+     - *RAM back.* The old slot leaves our view's working set (VirtualUnlock) and is reset
+       (MEM_RESET): its RAM goes, the commit stays (the probe: 31 us a page).
+     - *Counted* in the card pages' line: pages moved, RAM given back, refusals by cause.
+     - *Not in this step:* the lazy tiles of pages written by address (meshes the CPU built):
+       measured after the moves.
+   - **Measured (2026-12-15: runs one-home, play-one-home, slot-views; frames counted from
+     the world's load at frame 900 in each).**
+     - *RAM:* 30,808 pages moved by frame 3600 (1.9 GiB of RAM given back), 501 refused by the
+       GPU side, none for want of a slot. At an equal point after the load, RAM free 5.2 GiB
+       against 3.1 GiB in run shared-views; the working set 9.3 GiB against 15.3 GiB.
+     - *Commit, the limit that ends runs now:* a move frees RAM, not commit (MEM_RESET keeps it,
+       and the card page is video memory, which Windows charges to our commit too). The play run
+       (the user, sound on) ended at frame ~9000 with "bad allocation": Windows' commit (37.8 GiB)
+       full: our process 20.0 GiB (video memory 12.2 GiB of it), the title's touched physical
+       pages 6.9 GiB, everything else on the PC ~15-17 GiB; three large lifted compute pipelines
+       the library did not have were compiled in the run then (4-6 s each, an 18.6 s frame) and
+       one was refused (0x8007000e) just before. Test run slot-views had 1.1 GiB of commit left at
+       frame 3000 and was ended by hand. The frame's memory line now says Windows' commit free.
+     - *Time:* the moves made "lazy copies: views found" 3.7 -> 10-13 ms a call. Walking every
+       view was not the cause: with each slot's own views (slot_views_) the call still took
+       11.9 ms (run slot-views, frames 2400-3000, 2236 calls) against 13.3 ms (run one-home): the
+       moves hold title memory's lock exclusively over their unmaps and maps, and the call waits
+       for it. Next: the move's view changes out of the exclusive lock, or fewer views per page.
+     - *Lookups with no page-table entry:* the physical reservations' bitmap answers 315,102 of
+       2,018,552 (16%) without VirtualQuery; the rest are outside them (22.99 s for 2.0M against
+       24.56 s for 2.35M: 11.4 against 10.5 us each, no gain per lookup).
 
 ## The plan (2026-12-11; replaces the steps further down, which are kept as history)
 

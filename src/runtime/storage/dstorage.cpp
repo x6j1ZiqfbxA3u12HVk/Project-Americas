@@ -150,6 +150,7 @@ struct Command {
   File* file = nullptr;          // referenced while the command lives
   StatusArray* array = nullptr;  // referenced while the command lives
   uint32_t index = 0;
+  std::chrono::steady_clock::time_point at{};  // when submitted (the timing below)
 };
 
 struct Queue : Object {
@@ -197,6 +198,20 @@ struct Flow {
 };
 Flow g_flow;
 
+// How long the title's reads take, since the previous progress line (under the scheduler's lock):
+// from submit to a worker starting the request, the request itself, and from submit to its status
+// entry being written (what the title sees: its loads wait on these); the time the title was held
+// in EnqueueRequest by a full queue. Tells reads slow on our side from loads paced by the frame.
+struct Timing {
+  std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+  uint64_t requests = 0, waited_us = 0, waited_max_us = 0, ran_us = 0, ran_max_us = 0;
+  uint64_t statuses = 0, status_us = 0, status_max_us = 0, held = 0, held_us = 0;
+};
+Timing g_timing;
+uint64_t micros(std::chrono::steady_clock::duration d) {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+}
+
 Scheduler& scheduler();
 
 void drop(Command& c) {
@@ -214,6 +229,10 @@ void retire(Queue* q) {
     if (c.status) {
       c.array->entries[c.index].store(q->failure, std::memory_order_release);
       q->failure = S_OK;
+      const uint64_t us = micros(std::chrono::steady_clock::now() - c.at);
+      ++g_timing.statuses;
+      g_timing.status_us += us;
+      g_timing.status_max_us = std::max(g_timing.status_max_us, us);
     } else {
       if (c.state != Command::Done) break;
       if (FAILED(c.result) && q->failure == S_OK) q->failure = c.result;
@@ -571,6 +590,12 @@ void worker() {
     c->state = Command::Running;
     ++q->running;
     const Request request = c->request;
+    const auto started = std::chrono::steady_clock::now();
+    {
+      const uint64_t us = micros(started - c->at);
+      g_timing.waited_us += us;
+      g_timing.waited_max_us = std::max(g_timing.waited_max_us, us);
+    }
     lock.unlock();
     HRESULT hr;
     try {
@@ -588,7 +613,8 @@ void worker() {
       if (v->capacity() > (64u << 20)) std::vector<uint8_t>().swap(*v);
     }
     // Progress, for telling a slow load from a stalled one.
-    if (const uint64_t n = g_requests.fetch_add(1, std::memory_order_relaxed) + 1; n % 1000 == 0) {
+    const uint64_t n = g_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n % 1000 == 0) {
       logf("dstorage: %llu requests so far, %llu MiB, %llu failed (last %s); written to physical pages by number %llu MiB, to "
            "addresses in their views %llu MiB (to card pages %llu), elsewhere %llu MiB; read from memory %llu MiB (in physical pages' views %llu, on "
            "card pages %llu)",
@@ -609,11 +635,35 @@ void worker() {
            request.intermediate_size, request.destination);
     }
     lock.lock();
+    {
+      const uint64_t us = micros(std::chrono::steady_clock::now() - started);
+      ++g_timing.requests;
+      g_timing.ran_us += us;
+      g_timing.ran_max_us = std::max(g_timing.ran_max_us, us);
+    }
     c->state = Command::Done;  // deque elements stay put: only the front is ever removed
     c->result = hr;
     --q->running;
     retire(q);
     s.finished.notify_all();
+    if (n % 1000 == 0) {
+      const Timing t = g_timing;
+      g_timing = Timing{};
+      size_t waiting = 0;
+      for (const Queue* x : s.queues) {
+        for (const Command& y : x->commands) waiting += !y.status && y.state == Command::Waiting;
+      }
+      const double over = std::chrono::duration<double>(g_timing.since - t.since).count();
+      const auto avg = [](uint64_t sum, uint64_t count) { return count ? sum / 1000.0 / count : 0.0; };
+      logf("dstorage: the last %llu requests in %.1f s (%u workers busy %.0f%%): waited for a worker %.1f ms on average (the "
+           "longest %.1f), ran %.2f ms (the longest %.1f); %llu status entries written %.1f ms after their submit on average "
+           "(the longest %.1f); the title held by a full queue %llu times, %.1f ms; %zu waiting now",
+           static_cast<unsigned long long>(t.requests), over, static_cast<unsigned>(s.workers.size()),
+           over > 0 && !s.workers.empty() ? t.ran_us / 1e4 / over / s.workers.size() : 0.0, avg(t.waited_us, t.requests),
+           t.waited_max_us / 1000.0, avg(t.ran_us, t.requests), t.ran_max_us / 1000.0,
+           static_cast<unsigned long long>(t.statuses), avg(t.status_us, t.statuses), t.status_max_us / 1000.0,
+           static_cast<unsigned long long>(t.held), t.held_us / 1000.0, waiting);
+    }
   }
 }
 
@@ -634,7 +684,10 @@ Scheduler& scheduler() {
 // ---- queue methods ----
 
 void submit_locked(Scheduler& s, Queue* q) {
-  for (Command& c : q->commands) c.submitted = true;
+  const auto now = std::chrono::steady_clock::now();
+  for (Command& c : q->commands) {
+    if (!c.submitted) c.submitted = true, c.at = now;
+  }
   retire(q);
   s.work.notify_all();
   s.finished.notify_all();
@@ -644,7 +697,13 @@ void enqueue(Queue* q, Command c) {
   Scheduler& s = scheduler();
   std::unique_lock<std::mutex> lock(s.lock);
   // One slot stays free, as the console's count of empty slots says.
-  s.finished.wait(lock, [&] { return q->closed || q->commands.size() + 1 < std::max<uint32_t>(q->capacity, 2); });
+  const auto room = [&] { return q->closed || q->commands.size() + 1 < std::max<uint32_t>(q->capacity, 2); };
+  if (!room()) {
+    const auto held = std::chrono::steady_clock::now();
+    s.finished.wait(lock, room);
+    ++g_timing.held;
+    g_timing.held_us += micros(std::chrono::steady_clock::now() - held);
+  }
   if (q->closed) {
     drop(c);
     return;

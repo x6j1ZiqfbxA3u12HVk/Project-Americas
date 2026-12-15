@@ -5235,11 +5235,15 @@ void log_memory(uint64_t frame) {
   MEMORYSTATUSEX ram{};  // the PC's RAM: shared GPU memory and our working set come out of it
   ram.dwLength = sizeof ram;
   GlobalMemoryStatusEx(&ram);
-  logf("frame %llu: memory: process commit %s, working set %s; title physical pages %s in use, %s touched, in %llu views; %s; RAM %s free of %s; made: %s",
+  // Windows' commit across every process, with its limit: a run ends with "bad allocation" when
+  // it runs out (play-one-home, frame 9000), whatever RAM is free.
+  logf("frame %llu: memory: process commit %s, working set %s; title physical pages %s in use, %s touched, in %llu views; %s; RAM %s free of %s; "
+       "Windows' commit %s free of %s; made: %s",
        static_cast<unsigned long long>(frame), format_bytes(pm.PrivateUsage).c_str(), format_bytes(pm.WorkingSetSize).c_str(),
        format_bytes(ts.physical_allocated).c_str(), format_bytes(ts.physical_committed).c_str(), static_cast<unsigned long long>(ts.views),
        gpu_text.c_str(),
-       format_bytes(ram.ullAvailPhys).c_str(), format_bytes(ram.ullTotalPhys).c_str(), host_memory_counts().c_str());
+       format_bytes(ram.ullAvailPhys).c_str(), format_bytes(ram.ullTotalPhys).c_str(), format_bytes(ram.ullAvailPageFile).c_str(),
+       format_bytes(ram.ullTotalPageFile).c_str(), host_memory_counts().c_str());
   if (const std::string census = mem::title_memory().census_line(); !census.empty()) {
     logf("frame %llu: %s", static_cast<unsigned long long>(frame), census.c_str());
   }
