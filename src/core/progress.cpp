@@ -47,8 +47,8 @@ struct Progress::State {
   Sink sink = &to_stdout;
   bool dashboard = false;
   struct Count {
-    // done = compiled + before + failed.
-    size_t total = 0, done = 0, compiled = 0, before = 0, failed = 0, fresh = 0;
+    // done = compiled + before + failed + lost.
+    size_t total = 0, done = 0, compiled = 0, before = 0, failed = 0, lost = 0, fresh = 0;
     std::deque<Clock::time_point> recent;  // when items finished (the last two minutes)
   };
   Count kinds[kKinds];
@@ -188,6 +188,9 @@ void Progress::end(uint64_t id, Result result, const std::string& why) {
     } else if (result == kBuiltBefore) {
       ++c.before;
       how = " built before";
+    } else if (result == kLost) {
+      ++c.lost;
+      how = " not made (device lost)";
     } else {
       ++c.failed;
       how = " FAILED";
@@ -314,11 +317,14 @@ void Progress::report(bool force) {
       const double t = seconds_left(c.recent, left, now, st.started);
       if (t < 0) unknown = true;
       else worst += t;
-      char one[160];
-      const size_t from_library = c.done > c.compiled + c.failed ? c.done - c.compiled - c.failed : 0;
-      std::snprintf(one, sizeof one, " %s %zu of %zu (%zu from the library, %zu compiled now, %zu failed);", kind_name(static_cast<Kind>(k)), c.done,
+      char one[192];
+      const size_t other = c.compiled + c.failed + c.lost;
+      const size_t from_library = c.done > other ? c.done - other : 0;
+      std::snprintf(one, sizeof one, " %s %zu of %zu (%zu from the library, %zu compiled now, %zu failed", kind_name(static_cast<Kind>(k)), c.done,
                     c.total, from_library, c.compiled, c.failed);
       text += one;
+      if (c.lost) text += ", " + std::to_string(c.lost) + " not made: device lost";
+      text += ");";
     }
     text += " now: " + now_text(st.running, now, 2);
     text += unknown ? " | time left not known yet" : " | about " + duration_text(worst) + " left";

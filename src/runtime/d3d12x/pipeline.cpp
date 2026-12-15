@@ -39,6 +39,7 @@
 #include "core/progress.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/d3d12x.h"
+#include "runtime/d3d12x/formats.h"
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
@@ -111,6 +112,7 @@ struct StreamHost {
   std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
   std::vector<std::string> names;
   bool rect_list = false;
+  bool depth16 = false;  // the title named the console's 16-bit depth with stencil (118): D24S8 in `desc`
   std::mutex lock;
   bool done = false;  // made, or never can be (a program not lifted, a stage we do not make, stages that do not link)
 };
@@ -541,7 +543,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
 
 // How the pipeline just made on this thread came out, for the progress view.
 core::Progress::Result progress_result(const void* pso) {
-  if (!pso) return core::Progress::kFailed;
+  if (!pso) return last_pipeline_result().outcome == PipelineOutcome::kDeviceLost ? core::Progress::kLost : core::Progress::kFailed;
   return last_pipeline_result().outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore : core::Progress::kCompiled;
 }
 
@@ -564,6 +566,7 @@ void queue_host_compute(PipelineState* p, bool front) {
     const PipelineResult r = last_pipeline_result();
     core::Progress::get().end(item, r.outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore
                                    : r.outcome == PipelineOutcome::kCompiled  ? core::Progress::kCompiled
+                                   : r.outcome == PipelineOutcome::kDeviceLost ? core::Progress::kLost
                                                                               : core::Progress::kFailed,
                               pipeline_result_text(r));
   }, front);
@@ -768,6 +771,18 @@ std::string describe_depth_state(const void* object) {
 // A stream pipeline's host pipeline from its kept description (p->stream->lock held): its lifted
 // programs (installed before the run: with one missing it is not made) with the title's root
 // signature. A mesh program makes it a mesh pipeline.
+namespace {
+// Why a stream pipeline was not made: each pipeline once (its programs name it), every one.
+void stream_not_made(const PipelineState* p, const std::string& why) {
+  static std::mutex lock;
+  static std::set<std::string> told;
+  std::string programs;
+  for (const Shader& sh : p->shaders) programs += " " + program_marker(sh.bytecode, sh.stage);
+  std::lock_guard g(lock);
+  if (told.insert(programs).second) logf("gpu: a stream pipeline not made: %s; programs%s", why.c_str(), programs.c_str());
+}
+}  // namespace
+
 void make_stream_host(PipelineState* p) {
   StreamHost& s = *p->stream;
   if (s.done) return;
@@ -776,6 +791,11 @@ void make_stream_host(PipelineState* p) {
   present::GpuUse use;
   if (!use.ok()) return;
   D3D12_GRAPHICS_PIPELINE_STATE_DESC host = s.desc;
+  if (s.depth16) {
+    // The console's 16-bit depth is 24-bit here: its bias units (2^-16) are 256 of ours (2^-24),
+    // as rasterizer_of scales a console pipeline's (here, as a derived pipeline may set the state).
+    host.RasterizerState.DepthBias = static_cast<INT>(std::clamp<int64_t>(int64_t{host.RasterizerState.DepthBias} * 256, INT32_MIN, INT32_MAX));
+  }
   std::vector<std::vector<uint8_t>> dxil;
   bool all = !p->shaders.empty();
   std::string vs_marker, ps_marker, ms_marker;
@@ -786,6 +806,7 @@ void make_stream_host(PipelineState* p) {
     mesh = mesh || sh.stage == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
     if (!vs && !pixel && sh.stage != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) {
       all = false;
+      stream_not_made(p, "a stage we do not make (subobject type " + std::to_string(sh.stage) + ")");
       break;
     }
     const std::string marker = program_marker(sh.bytecode, sh.stage);
@@ -807,14 +828,27 @@ void make_stream_host(PipelineState* p) {
   if (mesh) {
     // A mesh pipeline: the mesh and pixel programs with the title's root signature, as a console
     // pipeline's (make_host_mesh_pipeline); none with a vertex program beside them.
-    if (ms.empty() || host.VS.pShaderBytecode) return;
+    if (ms.empty() || host.VS.pShaderBytecode) {
+      stream_not_made(p, "a vertex and a mesh program together");
+      return;
+    }
     const auto* q = static_cast<const uint8_t*>(host.PS.pShaderBytecode);
     const std::vector<uint8_t> ps = q ? std::vector<uint8_t>(q, q + host.PS.BytecodeLength) : std::vector<uint8_t>{};
+    // The mesh program's pair lift with this pixel program where there is one, as a console
+    // pipeline takes it (console_host_pipeline).
+    if (!ps_marker.empty()) {
+      std::vector<uint8_t> code;
+      if (load_lifted_pair(ms_marker + "." + ps_marker, code)) ms = std::move(code);
+    }
     std::vector<std::string> markers = {ms_marker};
     if (!ps_marker.empty()) markers.push_back(ps_marker);
     HRESULT hr = E_FAIL;
     p->host.Attach(make_host_mesh_pipeline(ms, ps, host, &hr, p->root_signature, markers));
-    if (p->host) note_lifted_made(markers, "mesh");
+    if (p->host) {
+      note_lifted_made(markers, "mesh");
+    } else if (last_pipeline_result().outcome != PipelineOutcome::kDeviceLost) {  // (made again after the reattach)
+      stream_not_made(p, "mesh: " + pipeline_result_text(last_pipeline_result()));
+    }
     return;
   }
   std::vector<uint8_t> gs;
@@ -827,12 +861,19 @@ void make_stream_host(PipelineState* p) {
     };
     gs = geometry_shader(bytes(host.VS), bytes(host.PS), s.rect_list, failed);
     if (!gs.empty()) host.GS = {gs.data(), gs.size()};
-    if (failed) return;
+    if (failed) {
+      stream_not_made(p, s.rect_list ? "a rect list's geometry shader could not be made" : "its stages do not link, and no geometry shader links them");
+      return;
+    }
   }
   for (size_t k = 0; k < s.elements.size(); ++k) s.elements[k].SemanticName = s.names[k].c_str();
   host.InputLayout = {s.elements.empty() ? nullptr : s.elements.data(), static_cast<UINT>(s.elements.size())};
   p->host.Attach(make_lifted_graphics_pipeline(host, p->root_signature, {vs_marker, ps_marker}, "a stream pipeline"));
-  if (p->host) note_lifted_made({vs_marker, ps_marker}, "graphics");
+  if (p->host) {
+    note_lifted_made({vs_marker, ps_marker}, "graphics");
+  } else if (last_pipeline_result().outcome != PipelineOutcome::kDeviceLost) {
+    stream_not_made(p, "graphics: " + pipeline_result_text(last_pipeline_result()));
+  }
 }
 
 std::string pipeline_wait_reason(const void* object) {
@@ -1106,6 +1147,13 @@ HRESULT create_pipeline_from_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc
     }
     at += size;
   }
+  // The console's own formats as the host's (host_format), as its targets' views are made: D3D12
+  // refuses a pipeline naming one, and a pipeline must name the formats bound. Run play
+  // (2026-12-15): 18 stream pipelines refused with no reason logged; their programs make
+  // pipelines offline (d3d12x_mesh_pipeline_from_files), and nothing else made them differ.
+  const bool depth16 = host.DSVFormat == 118;
+  for (UINT k = 0; k < host.NumRenderTargets; ++k) host.RTVFormats[k] = static_cast<DXGI_FORMAT>(host_format(host.RTVFormats[k]));
+  host.DSVFormat = static_cast<DXGI_FORMAT>(host_format(host.DSVFormat));
   // The console's rect-list topology type (19; draws use topology 17): triangles, each made a
   // rectangle by a geometry shader.
   constexpr uint32_t kRectListType = 19;
@@ -1123,6 +1171,7 @@ HRESULT create_pipeline_from_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc
   p->stream->elements = std::move(elements);
   p->stream->names = std::move(names);
   p->stream->rect_list = rect_list;
+  p->stream->depth16 = depth16;
   {
     std::lock_guard g(p->stream->lock);
     make_stream_host(p);
@@ -2133,16 +2182,23 @@ ID3D12PipelineState* console_mesh_pipeline(PipelineState* owner, ConsolePipeline
     pso.Attach(make_host_mesh_pipeline(job->ms, job->ps, job->states, &hr, root_object, job->markers));  // from the library, or compiled
     if (pso) note_lifted_made(job->markers, "mesh");
     core::Progress::get().end(item, progress_result(pso.Get()), pipeline_result_text(last_pipeline_result()));
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
-      // Its programs, for d3d12x_mesh_pipeline_from_files (which says D3D12's reason).
+    // Made: the first few. Refused: each program pair once, every one (scripts/ms-pair.py takes
+    // these lines; d3d12x_mesh_pipeline_from_files says D3D12's reason).
+    static std::atomic<int> told_made{0};
+    if (pso && told_made.fetch_add(1, std::memory_order_relaxed) < 16) logf("gpu: host pipeline for a mesh pipeline: made");
+    if (!pso && last_pipeline_result().outcome != PipelineOutcome::kDeviceLost) {
       std::string programs;
       {
         std::lock_guard g(cp->lock);
         for (const std::string& m : cp->markers) programs += " " + m;
       }
-      logf("gpu: host pipeline for a mesh pipeline: %s (0x%08x)%s%s", pso ? "made" : "FAILED", static_cast<unsigned>(hr), pso ? "" : ", programs",
-           pso ? "" : programs.c_str());
+      static std::mutex told_lock;
+      static std::set<std::string> told;
+      std::lock_guard told_guard(told_lock);
+      if (told.insert(programs).second) {
+        logf("gpu: host pipeline for a mesh pipeline: FAILED (0x%08x: %s), programs%s", static_cast<unsigned>(hr),
+             pipeline_result_text(last_pipeline_result()).c_str(), programs.c_str());
+      }
     }
     {
       std::lock_guard g(cp->lock);
@@ -2468,6 +2524,7 @@ HRESULT create_derived_pipeline(const void* base, UINT count, const void* desc, 
     p->stream->elements = bs.elements;
     p->stream->names = bs.names;
     p->stream->rect_list = bs.rect_list;
+    p->stream->depth16 = bs.depth16;
   } else {
     p->host = b->host;
   }

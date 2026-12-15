@@ -60,7 +60,9 @@ void add_to_skip_list(const std::filesystem::path& cache, const std::string& nam
 void set_after_compiler_crash(void (*after)());
 
 // What the last cached_*_pipeline call on this thread did: for the compile's progress view.
-enum class PipelineOutcome { kNone, kBuiltBefore, kCompiled, kOnCrashList, kCrashed, kFailed };
+// kDeviceLost: not made because the device was lost (every creation fails then): not the driver
+// refusing the pipeline, and made again on the new device after a reattach.
+enum class PipelineOutcome { kNone, kBuiltBefore, kCompiled, kOnCrashList, kCrashed, kFailed, kDeviceLost };
 struct PipelineResult {
   PipelineOutcome outcome = PipelineOutcome::kNone;
   HRESULT hr = S_OK;

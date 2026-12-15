@@ -449,9 +449,11 @@ def new_game():
 def take_game_line(s, l):
     if l.startswith("pipelines being made: "):
         made = {}
-        for kind, done, asked, lib, now_, failed in re.findall(
-                r"(compute|graphics|mesh) pipelines (\d+) of (\d+) \((\d+) from the library, (\d+) compiled now, (\d+) failed\)", l):
-            made[kind] = tuple(int(x) for x in (done, asked, lib, now_, failed))
+        # "N not made: device lost": creations after the device was lost (every one fails then), no refusal.
+        for kind, done, asked, lib, now_, failed, lost in re.findall(
+                r"(compute|graphics|mesh) pipelines (\d+) of (\d+) \((\d+) from the library, (\d+) compiled now, (\d+) failed"
+                r"(?:, (\d+) not made: device lost)?\)", l):
+            made[kind] = tuple(int(x or 0) for x in (done, asked, lib, now_, failed, lost))
         if made:
             s["made"] = made
             m = re.search(r"; now: (.*)$", l)
@@ -702,20 +704,24 @@ class Dashboard:
             out.append(f"   frame {number(g['frame'])}, {number(g['storage'])} files loaded{crash}")
             red = lambda n: f"{RED if n else GREY}{number(n)}{RESET}"
             if g["made"]:
-                parts, comp, fail = [], [], []
+                parts, comp, fail, lost_ = [], [], [], []
                 for kind in ("compute", "graphics", "mesh"):
                     if kind not in g["made"]:
                         continue
-                    done, asked, lib, now_, failed = g["made"][kind]
+                    done, asked, lib, now_, failed, lost = g["made"][kind]
                     parts.append(f"{GREEN}{number(done)}{RESET} of {number(asked)} {kind}")
                     comp.append(f"{number(now_)} {kind}")
                     fail.append(f"{red(failed)} {kind}")
+                    if lost:
+                        lost_.append(f"{number(lost)} {kind}")
                 libs = sum(v[2] for v in g["made"].values())
                 out.append("   Pipelines made:            " + ", ".join(parts))
                 out.append("   Compiled by the driver:    " + ", ".join(comp) + f"   {GREY}(this run; {number(libs)} came from the library){RESET}")
                 if g["now"] and running:
                     out.append(f"   Compiling now:             {YELLOW}{g['now'][:110]}{RESET}")
                 out.append("   Refused by the driver:     " + ", ".join(fail))
+                if lost_:
+                    out.append(f"   Not made, device lost:     {YELLOW}" + ", ".join(lost_) + f"{RESET}")
             else:
                 made_g = g["graphics"][0] if g["graphics"] else g["made_lines"][0]
                 refused_g = g["graphics"][1] if g["graphics"] else g["made_lines"][1]

@@ -45,7 +45,8 @@ class Progress {
   // The kinds, in their display order.
   enum Kind { kShaders, kCompute, kGraphics, kMesh, kKinds };
   static const char* kind_name(Kind k);
-  enum Result { kCompiled, kBuiltBefore, kFailed };
+  // kLost: not made because the GPU device was lost (no failure of the item: counted apart).
+  enum Result { kCompiled, kBuiltBefore, kFailed, kLost };
 
   void set_sink(Sink sink);
   // How many items a kind has in all (it may grow while the job runs: add_total).

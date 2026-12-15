@@ -336,7 +336,7 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
       const uint64_t item = progress.begin(core::Progress::kCompute, "lifted CS " + m.substr(0, 16), code.size());
       ID3D12PipelineState* pso = cached_compute_pipeline(d, r->blob);
       const PipelineResult res = last_pipeline_result();
-      progress.end(item, !pso ? core::Progress::kFailed : res.outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore : core::Progress::kCompiled,
+      progress.end(item, !pso ? (res.outcome == PipelineOutcome::kDeviceLost ? core::Progress::kLost : core::Progress::kFailed) : res.outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore : core::Progress::kCompiled,
                    pipeline_result_text(res));
       logf("prebuild: %s: %s in %.1f s", what.c_str(), pso ? (res.outcome == PipelineOutcome::kBuiltBefore ? "in the library" : "built") : "FAILED",
            (GetTickCount64() - t0) / 1000.0);

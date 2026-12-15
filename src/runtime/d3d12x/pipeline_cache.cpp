@@ -204,6 +204,14 @@ ID3D12PipelineState* guarded_make(Make& make, bool* crashed) {
 thread_local PipelineResult t_last;
 // Sets this thread's last result and passes the pipeline on.
 ID3D12PipelineState* outcome(ID3D12PipelineState* pso, PipelineOutcome o, HRESULT hr = S_OK) {
+  if (!pso && o == PipelineOutcome::kFailed) {
+    // On a lost device every creation fails: that is no refusal (run play, 2026-12-15: 499
+    // graphics and 594 mesh pipelines counted refused after the device hung, 0 and 4 before).
+    present::HostGpu* gpu = present::host_gpu();
+    const bool lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET ||
+                      (gpu && gpu->device && FAILED(gpu->device->GetDeviceRemovedReason()));
+    if (lost) o = PipelineOutcome::kDeviceLost;
+  }
   t_last = {o, hr};
   return pso;
 }
@@ -616,6 +624,7 @@ std::string pipeline_result_text(const PipelineResult& r) {
     case PipelineOutcome::kOnCrashList: return "not tried: AMD's compiler crashed on it before (cache\\d3d12\\compiler-crashes.txt)";
     case PipelineOutcome::kCrashed: return "AMD's compiler crashed on it now (added to compiler-crashes.txt)";
     case PipelineOutcome::kFailed: return std::string("D3D12 refused it (") + hr + ")";
+    case PipelineOutcome::kDeviceLost: return std::string("not made: the device was lost (") + hr + ")";
     default: return "not built (its programs are missing)";
   }
 }

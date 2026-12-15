@@ -2252,22 +2252,41 @@ TEST_CASE(d3d12x_stream_takes_the_consoles_mesh_numbering) {
   CHECK(text.find(" MS") != std::string::npos && text.find(" PS") != std::string::npos && text.find(" AS") == std::string::npos);
 }
 
-// Not a test: AM_PIPELINE_MS=<ms.dxil> AM_PIPELINE_PS=<ps.dxil> (programs a game run's log names
+// Not a test: AM_PIPELINE_MS=<ms.dxil> [AM_PIPELINE_PS=<ps.dxil>] (programs a game run's log names
 // for a mesh pipeline it could not make) makes the mesh pipeline as the runtime does, with one
-// R8G8B8A8 target; with AMERICAS_D3D12_DEBUG=1 the debug layer says why D3D12 refuses it.
+// R8G8B8A8 target; with AMERICAS_D3D12_DEBUG=1 the debug layer says why D3D12 refuses it. Lifted
+// programs (a <program>.rs beside each .dxil) take their own root signatures merged, as
+// make_host_mesh_pipeline does (the title's slots left out: its root view types may differ).
 TEST_CASE(d3d12x_mesh_pipeline_from_files) {
   using namespace am;
   char ms_path[1024] = {}, ps_path[1024] = {};
-  if (!GetEnvironmentVariableA("AM_PIPELINE_MS", ms_path, sizeof ms_path) || !GetEnvironmentVariableA("AM_PIPELINE_PS", ps_path, sizeof ps_path)) {
-    return;
-  }
+  if (!GetEnvironmentVariableA("AM_PIPELINE_MS", ms_path, sizeof ms_path)) return;
+  GetEnvironmentVariableA("AM_PIPELINE_PS", ps_path, sizeof ps_path);  // none: a mesh program alone (a depth pass)
   rt::present::HostGpu* gpu = rt::present::host_gpu();
   if (!gpu) return;
   const auto read = [](const char* p) {
     std::ifstream in(p, std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   };
-  const std::vector<uint8_t> ms = read(ms_path), ps = read(ps_path);
+  const std::vector<uint8_t> ms = read(ms_path), ps = ps_path[0] ? read(ps_path) : std::vector<uint8_t>{};
+  ID3D12RootSignature* root = translated_mesh_root_signature();
+  {
+    std::vector<rt::d3d12x::RootSignatureDesc> programs;
+    for (const auto& [path, code] : {std::pair{std::string(ms_path), &ms}, std::pair{std::string(ps_path), &ps}}) {
+      if (path.empty()) continue;
+      const std::string rs_path = path.substr(0, path.size() - (path.ends_with(".dxil") ? 5 : 0)) + ".rs";
+      const std::vector<uint8_t> blob = read(rs_path.c_str());
+      rt::d3d12x::RootSignatureDesc d;
+      if (blob.empty() || !rt::d3d12x::parse_root_signature(blob.data(), blob.size(), d)) break;
+      rt::d3d12x::mark_ranges(d, *code, rs_path);
+      programs.push_back(std::move(d));
+    }
+    if (programs.size() == (ps.empty() ? 1u : 2u)) {
+      const rt::d3d12x::LiftedRoot* lifted = rt::d3d12x::lifted_root_signature_of(nullptr, programs);
+      std::printf("    the programs' own root signatures merged: %s\n", lifted && lifted->root ? "made" : "refused");
+      if (lifted && lifted->root) root = lifted->root;
+    }
+  }
   struct alignas(void*) Root { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE; ID3D12RootSignature* value; };
   struct alignas(void*) Ms { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS; D3D12_SHADER_BYTECODE value; };
   struct alignas(void*) Ps { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS; D3D12_SHADER_BYTECODE value; };
@@ -2280,9 +2299,9 @@ TEST_CASE(d3d12x_mesh_pipeline_from_files) {
     Raster raster;
     Targets targets;
   } s{};
-  s.root.value = translated_mesh_root_signature();
+  s.root.value = root;
   s.ms.value = {ms.data(), ms.size()};
-  s.ps.value = {ps.data(), ps.size()};
+  s.ps.value = ps.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{ps.data(), ps.size()};
   s.raster.value = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
   s.targets.value.NumRenderTargets = 1;
   s.targets.value.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
