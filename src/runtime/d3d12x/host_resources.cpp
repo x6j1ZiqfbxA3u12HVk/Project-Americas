@@ -22,6 +22,7 @@
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/memory_ledger.h"
+#include "runtime/d3d12x/copy_back.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 #include "runtime/present/removal_watch.h"
@@ -240,6 +241,7 @@ Host& host() {
 void forget_host_targets() {
   Host& h = host();
   std::lock_guard g(h.lock);
+  copy_back_forget_all();
   h.textures.clear();
   h.depths.clear();
   h.address_of.clear();
@@ -319,6 +321,7 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
          FAILED(hr) ? (" failed: 0x" + std::to_string(static_cast<unsigned long>(hr))).c_str() : "");
   }
   h.textures[console_resource] = t;  // a failure is remembered too: not tried every frame
+  if (t) copy_back_note(console_resource, t.Get(), raw, address);  // read by the title's CPU when linear (copy_back.h)
   if (depth) h.depths.insert(console_resource);
   h.index(console_resource, address);
   {
@@ -699,6 +702,7 @@ void forget_host_texture(const void* console_resource) {
     }
   }
   gone = std::move(it->second);
+  copy_back_forget(gone.Get());
   h.textures.erase(it);
   h.depths.erase(console_resource);
   h.unindex(console_resource);

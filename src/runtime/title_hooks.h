@@ -27,6 +27,9 @@
 //   or dispatch's table filled from its bindings' records; after the title's stores each slot is
 //   copied on the host from its record's view (d3d12x::native_table_filled;
 //   docs/notes/descriptor-fills.md, "The PC build's way").
+// - tex_cpu_address_of_q (+0x4fd2940): the CPU's address of a texture's memory; the resource's
+//   CPU reads are copied back from its host texture (d3d12x copy_back.h; vodka apps/larp
+//   copyback.rs names it, read again in our disassembly).
 
 #include <cstddef>
 #include <cstdint>
@@ -39,8 +42,8 @@ namespace am::rt {
 uint8_t* alloc_near(uint64_t lowest, uint64_t highest, size_t bytes);
 
 // A function of the title's to detour: its offset in the image, its first whole instructions
-// (five bytes or more, at most 19; none a relative branch, none a branch's target), and the
-// offsets in them of the 32-bit displacements of RIP-relative operands.
+// (five bytes or more, at most 19; no relative jump, none a branch's target), and the offsets in
+// them of the 32-bit displacements of RIP-relative operands and relative calls.
 struct TitleFunction {
   const char* name;
   uint32_t rva;

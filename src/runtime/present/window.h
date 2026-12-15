@@ -13,5 +13,7 @@ namespace am::rt::present {
 HWND game_window();
 // Replaces the text after the window's name in its title bar.
 void set_window_status(const std::wstring& status);
+// The mouse look has the cursor (input/game_input.cpp): hidden over the client area while true.
+void set_cursor_hidden(bool hidden);
 
 }  // namespace am::rt::present

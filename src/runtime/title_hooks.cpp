@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/copy_back.h"
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/hle/audio.h"
 #include "runtime/log.h"
@@ -52,6 +53,15 @@ Release g_release = nullptr;
 ReleaseMap g_release_map = nullptr;
 Unlock g_unlock = nullptr;
 Planes g_planes = nullptr;
+// tex_cpu_address_of_q(memory, resource): the address the title's CPU reads a texture's memory at
+// (the resource's GPU address, from the pager's window B moved into window A). Every CPU view of a
+// texture's memory comes from it: the resource's CPU reads are copied back (d3d12x copy_back.h).
+using CpuAddressOf = uint64_t (*)(uint64_t memory, uint64_t resource);
+CpuAddressOf g_cpu_address_of = nullptr;
+uint64_t cpu_address_taken(uint64_t memory, uint64_t resource) {
+  if (resource) d3d12x::copy_back_cpu_reads(reinterpret_cast<const void*>(resource));
+  return g_cpu_address_of(memory, resource);
+}
 // aud_spatial_init_q(this, device, headphones, device_changed, config): 1 in the low byte when the
 // title's output is set up; and the title's force-stereo flag beside it.
 using SpatialInit = uint32_t (*)(void* self, void* device, uint32_t headphones, uint32_t device_changed, const void* config);
@@ -287,6 +297,8 @@ void install_title_hooks(uint8_t* base, size_t size) {
   static constexpr uint8_t kPlanesEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20};  // push rsi, rdi, rbx; sub rsp, 20h
   static constexpr uint8_t kSpatialEntry[] = {0x55, 0x41, 0x57, 0x41, 0x56};  // push rbp, r15, r14
   static constexpr uint8_t kFillEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55};  // push r15, r14, r13 (both fills)
+  static constexpr uint8_t kCpuAddressEntry[] = {0x48, 0x83, 0xEC, 0x28, 0xE8, 0x37, 0x00, 0x00, 0x00};  // sub rsp, 28h; call rel32
+  static constexpr uint8_t kCpuAddressCall[] = {5};  // the call's displacement, moved with it
   g_image = base;
   g_windows = reinterpret_cast<const volatile uint64_t*>(base + kWindowA);
   g_force_stereo = base + kForceStereo;
@@ -311,6 +323,8 @@ void install_title_hooks(uint8_t* base, size_t size) {
        reinterpret_cast<void**>(&g_fills[0]), "graphics tables' slots are made by the maker from the stores' marks"},
       {{"cctx_descriptor_table_fill_impl", 0x4eec8e0, kFillEntry}, reinterpret_cast<const void*>(&table_filled<1>),
        reinterpret_cast<void**>(&g_fills[1]), "async compute tables' slots are made by the maker from the stores' marks"},
+      {{"tex_cpu_address_of_q", 0x4fd2940, kCpuAddressEntry, kCpuAddressCall}, reinterpret_cast<const void*>(&cpu_address_taken),
+       reinterpret_cast<void**>(&g_cpu_address_of), "GPU-written textures the CPU reads are not copied back to title memory"},
   };
   for (const auto& h : hooks) {
     if (detour(base, size, h.f, h.hook, h.original)) {

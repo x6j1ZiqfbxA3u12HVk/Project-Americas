@@ -1,0 +1,112 @@
+# Textures the GPU writes and the title's CPU reads (2026-12-15)
+
+## The problem
+
+The sea has no water near the shore, and a boat falls to the seabed. Frozen frame 3596 shows
+distant water, and no draw is skipped. The title's CPU reads what its GPU wrote into some textures:
+- the water's height fields and query targets, which give the CPU the surface the boat floats on;
+- the ocean region maps;
+- the exposure targets, the trail map's byte grids and the 1k block, which it Maps to read.
+
+Here the GPU writes our host texture (the PC copy on the card), and the texture's title memory
+keeps whatever it held before. The CPU reads zeros and finds no water.
+
+## The sources
+
+- **GDK** (graphics-memory-overview.md): one address space for the CPU and GPU. A texture is its
+  memory; what the GPU writes there is what the CPU reads, once the title's fence says the work
+  ran.
+- **vodka** (crates/larp-gpu/src/copyback.rs, copyback/buffers.rs, read in full):
+  - Every one of these textures is one level in the console's plain (linear) layout. Its rows are
+    aligned to 256 bytes, as a copy's rows into a buffer are.
+  - vodka copies each one into a readback buffer behind every submission that wrote it. It then
+    points the title at that buffer: it replaces the water functions and answers read Maps with
+    the buffer's address.
+  - A read never waits. The title's own rule keeps a reader off a copy that has not run: a ring
+    slot is read two ticks after its write, a Mapped target a frame later.
+  - The title sees its submissions as run only once the copies behind them have run.
+- **The standard PC way** (user, 2026-12-15: "Yeah just do it like that then"): the GPU copies the
+  texture to memory the CPU reads, behind the work that wrote it, with no stall.
+
+## The design
+
+One address, as on the console: the copy lands in the texture's own title memory. No title
+function is replaced, and no pointer is redirected.
+
+- **Which textures.** A host texture of a GPU-written console resource whose console layout is
+  linear (swizzle mode 0, layout.h `swizzle_mode_of`). On the console the GPU's own textures are
+  swizzled; linear is chosen for what the CPU reads. Noted when its host texture is made
+  (host_resources.cpp), forgotten with it, and all forgotten at a reattach.
+- **When.** Behind each title submission, in one host list of ours after the title's lists, in the
+  same ExecuteCommandLists on the one host queue. The title's value writes (its fences) land only
+  once that whole submission has run (submit_pieces: value_writer at `done`). Copied are:
+  - the noted textures that the submission's lists moved into a write state (host_use: render
+    target, depth write, unordered access, copy or resolve destination); and
+  - the noted textures that allow unordered access, whenever the submission runs shaders. Lifted
+    programs write through the heaps, which the lists do not follow (list.cpp `states_to_common`).
+- **How.** D3D12's CopyTextureRegion, from each subresource into a placed footprint over the
+  texture's title memory (gpu_memory.h `host_buffer_at`: a window of its allocation or of the
+  committed pool, both the title's RAM). The footprint's row pitch is the console's linear pitch,
+  a multiple of 256 as D3D12 requires, so the bytes land exactly where the console keeps them.
+  The texture goes to COPY_SOURCE and back to COMMON around the copies. Not copied, and counted
+  for each reason:
+  - a subresource whose bytes in a row differ from the console's (a host format of another size);
+  - an offset that is not a multiple of 512 (D3D12's footprint placement);
+  - memory with no host buffer.
+- **Changes to title memory.** The copy changes title memory as a texel copy does: textures made
+  from that memory are marked (notify_title_write, live), and lazy-pool copies are marked as
+  written by the GPU (lazy_pool_gpu_wrote).
+
+## Run copy-back-controls (2026-12-15): what was measured
+
+- **Water physics:** boats float again (the user: "the physics work"); before, they sank to the
+  seabed. The water is still not drawn near the shore, which is a separate cause: frozen frame 6404
+  shows the sea ending at a straight edge in front of the boat.
+- **The textures:** 109 linear GPU-written textures, all one level, from 4 KiB to 2 MiB.
+  - Most are 256x256 and 64x64 targets; there are also 4096x64 and 2048x128 ones, and one
+    32x32x36 array.
+  - Nearly all allow both render-target and unordered access (flags 0x300005).
+  - 105 are in an allocation's own pages (RAM), 2 in the lazy pool.
+  - Nothing was refused (row size, placement, memory, shape).
+- **The title's read Maps:** 5,640 by frame 6000, all of linear textures, never a swizzled one.
+- **The cost:** every texture that shaders may write was copied behind every submission. That
+  was 2.6 million copies by frame 6000, 551.6 GiB (about 22 MiB a submission, 4 submissions a
+  frame), most of it for textures the CPU never reads.
+
+**Only what the CPU reads: a first try that failed (run copy-back-cpu-reads).** After a texture's
+first copy, its title pages were made no-access so the CPU's first touch would fault. Two things
+went wrong:
+- No touch was ever seen (54 watched, 0 touched, despite 24 read Maps): the CPU reads these
+  textures through the pager's window A, not at the GPU's address in window B.
+- D3D12 opens title memory for the GPU only when all of its pages are read-write: 4,646 copies
+  found no buffer, and the GPU lost memory next to the watched textures.
+
+The run was stopped and the watch removed.
+
+**What is built: the title says which ones.** Every CPU view of a texture's memory comes from
+`tex_cpu_address_of_q(memory, resource)` (+0x4fd2940; named in vodka apps/larp copyback.rs and
+read again in our disassembly). It is `sub rsp, 28h; call` (the GPU address), then the move from
+window B into window A through the pager's globals at +0x9e1dac8/+0x9e1dad0. A title hook
+(title_hooks.cpp) marks the resource on each call, as does a read Unmap. The marks are kept by
+console resource: the title takes a water target's address when it makes it, before its first
+use makes the host texture. Only linear GPU-written textures that are marked are copied. The copy
+lands at the GPU's address, window B, which shows the same physical pages as window A.
+
+## What the run must show (measured, not assumed)
+
+- Linear GPU-written textures: how many, their bytes, their flags, and where their memory lies:
+  - window or committed pool (RAM: the CPU sees the copy);
+  - a lazy-pool page with a card tile (the copy lands on the card, so the CPU does not see it);
+  - nothing the GPU reaches.
+- Copies per frame and their bytes; submissions with copies.
+- Read Maps of GPU-written textures that are not linear (the CPU reads a layout we do not copy).
+- The picture: water near the shore and boats that float (frame lab at the harbour).
+
+## Not chosen
+
+- **Rendering straight into title memory** (row-major cross-adapter textures over the windows):
+  it would need no copy, but every pixel of every pass would be written and read over PCIe, the
+  formats and flags are limited, and it only works on window pages.
+- **vodka's pointer redirection**: it needs hooks in the title's water functions and its
+  texture-lock path, and it gives two addresses for one texture. Landing at the texture's own
+  address serves every reader, including those we have not found.

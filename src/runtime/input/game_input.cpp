@@ -14,9 +14,21 @@
 // AMERICAS_PRESS (testing without hands): "A:45,MENU:60" presses those stand-in pad buttons
 // for 200 ms at those seconds after input starts (A B X Y MENU VIEW UP DOWN LEFT RIGHT).
 //
-// The stand-in pad's keys: A Enter / Space, B Escape / Backspace, X the X key, Y the Y key,
-// Menu Tab, View V, the d-pad the arrow keys, shoulders Q and E, stick clicks F and G, the left
-// stick W A S D, the right stick I J K L, triggers Z and C.
+// The stand-in pad is driven as GTA V's PC controls are laid out (user, 2026-12-15: "the gta 5
+// pc controls should be used"; which pad button each key presses as in the reference, ref\vodka
+// mnk.rs's stock bindings): W A S D the left stick, the mouse's motion the right stick (I J K L
+// too), the left mouse button RT (shoot), the right one LT (aim), Shift and Enter A (sprint,
+// confirm), R and Backspace B (reload, back), Space and X X (jump), F Y (enter a vehicle), Tab LB
+// (the weapon wheel: while it is held the mouse points the right stick), Q and mouse button 5 RB
+// (cover), Ctrl the left stick's click (crouch), C and the middle button the right stick's
+// (look behind), Caps Lock and mouse button 4 both clicks (special), Escape Menu (pause), V View
+// (map), the arrow keys the d-pad (E its right too: interact). Not yet: driving on W and S
+// (needs the player's seat: a car, boat or aircraft) and the wheel's weapon switch.
+//
+// The mouse: while the window has the focus and the cursor was in its client area, the cursor is
+// hidden, held in the client area and put back at its centre each poll; its motion is a velocity
+// (filtered over ~20 ms, the stick released 40 ms after the motion stops) whose stick is lifted
+// past XInput's dead zone. AMERICAS_MOUSE_SENSITIVITY (1 by default) scales it.
 //
 // F9 is ours, not the title's: the freeze key (the frame lab captures the next world frame and the
 // title stands still; F9 again, it goes on: d3d12x/replay.cpp).
@@ -25,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +47,7 @@
 #include <vector>
 
 #include "runtime/d3d12x/d3d12x.h"
+#include "runtime/present/window.h"
 #include "runtime/hle/registry.h"
 #include "runtime/log.h"
 #include "runtime/script.h"
@@ -205,6 +219,104 @@ std::vector<KeyState> held_keys() {
   return keys;
 }
 
+// ---- the mouse ----
+
+struct MouseInput {
+  bool captured = false;
+  bool left = false, right = false, middle = false, x1 = false, x2 = false;
+  float stick_x = 0, stick_y = 0;
+};
+
+// The cursor's offset from the client area's centre, the cursor put back there and held in the
+// client area; false without the focus, or with the cursor outside the client area before the
+// look has it (a click on the title bar or a resize is not taken).
+bool recentre(HWND w, bool captured, int* dx, int* dy) {
+  RECT r{};
+  POINT top_left{0, 0}, cursor{};
+  if (!w || GetForegroundWindow() != w || !GetClientRect(w, &r) || r.right <= 0 || r.bottom <= 0) return false;
+  POINT bottom_right{r.right, r.bottom};
+  if (!ClientToScreen(w, &top_left) || !ClientToScreen(w, &bottom_right) || !GetCursorPos(&cursor)) return false;
+  if (!captured && (cursor.x < top_left.x || cursor.x >= bottom_right.x || cursor.y < top_left.y || cursor.y >= bottom_right.y)) {
+    return false;
+  }
+  const RECT clip{top_left.x, top_left.y, bottom_right.x, bottom_right.y};
+  ClipCursor(&clip);  // (Windows lets a clip go when the focus moves: set at each poll)
+  const POINT centre{(top_left.x + bottom_right.x) / 2, (top_left.y + bottom_right.y) / 2};
+  *dx = cursor.x - centre.x;
+  *dy = cursor.y - centre.y;
+  if (*dx || *dy) SetCursorPos(centre.x, centre.y);
+  return true;
+}
+
+// The mouse this poll: its buttons and its motion as the right stick; `wheel_stick` while the
+// weapon wheel is held: the motion points the stick, which stays where it points.
+MouseInput mouse_input(bool wheel_stick) {
+  static const float sensitivity = [] {
+    char text[32] = {};
+    const float v = GetEnvironmentVariableA("AMERICAS_MOUSE_SENSITIVITY", text, sizeof text) ? static_cast<float>(std::atof(text)) : 0.0f;
+    return v > 0 ? v : 1.0f;
+  }();
+  static bool captured = false;
+  static float vx = 0, vy = 0, px = 0, py = 0;
+  static uint64_t last_us = 0, moved_us = 0;
+  const uint64_t now = now_us();
+  MouseInput m;
+  int dx = 0, dy = 0;
+  if (!recentre(present::game_window(), captured, &dx, &dy)) {
+    if (captured) {
+      ClipCursor(nullptr);
+      present::set_cursor_hidden(false);
+      captured = false;
+    }
+    vx = vy = px = py = 0;
+    last_us = now;
+    return m;
+  }
+  if (!captured) {
+    captured = true;
+    present::set_cursor_hidden(true);
+    dx = dy = 0;  // where the cursor was is no motion
+  }
+  m.captured = true;
+  m.left = GetAsyncKeyState(VK_LBUTTON) & 0x8000;
+  m.right = GetAsyncKeyState(VK_RBUTTON) & 0x8000;
+  m.middle = GetAsyncKeyState(VK_MBUTTON) & 0x8000;
+  m.x1 = GetAsyncKeyState(VK_XBUTTON1) & 0x8000;
+  m.x2 = GetAsyncKeyState(VK_XBUTTON2) & 0x8000;
+  const float seconds = std::max(static_cast<float>(now - last_us) * 1e-6f, 0.001f);
+  last_us = now;
+  if (dx || dy) moved_us = now;
+  if (wheel_stick) {
+    // Pointing: the stick follows the motion and stays (a wheel's slice is chosen by direction).
+    px += dx * sensitivity * 0.004f;
+    py -= dy * sensitivity * 0.004f;
+    const float r = std::hypot(px, py);
+    if (r > 1) px /= r, py /= r;
+    m.stick_x = px;
+    m.stick_y = py;
+    vx = vy = 0;
+    return m;
+  }
+  px = py = 0;
+  if (now - moved_us > 40000) {
+    vx = vy = 0;
+    return m;
+  }
+  // Pixels a second to the stick: a full turn at about 1,000 pixels a second, filtered so a frame
+  // that comes late still sees the motion between polls.
+  const float weight = 1 - std::exp(-seconds / 0.020f);
+  vx += weight * (dx * sensitivity * 0.001f / seconds - vx);
+  vy += weight * (-dy * sensitivity * 0.001f / seconds - vy);
+  const float length = std::hypot(vx, vy);
+  if (length > 0.001f) {
+    // Past XInput's dead zone (0.24 of the stick), the direction kept.
+    const float lifted = 0.24f + 0.76f * std::min(length, 1.0f);
+    m.stick_x = vx / length * lifted;
+    m.stick_y = vy / length * lifted;
+  }
+  return m;
+}
+
 PadState stand_in(const std::vector<KeyState>& keys) {
   auto on = [&](int vk) { return std::any_of(keys.begin(), keys.end(), [vk](const KeyState& k) { return k.virtual_key == vk; }); };
   auto level = [&](int vk) { return on(vk) ? 1.0f : 0.0f; };
@@ -213,20 +325,27 @@ PadState stand_in(const std::vector<KeyState>& keys) {
     uint32_t button;
   };
   static const Key kMap[] = {
-      {VK_RETURN, kA}, {VK_SPACE, kA}, {VK_ESCAPE, kB}, {VK_BACK, kB},     {'X', kX},          {'Y', kY},
-      {VK_TAB, kMenu}, {'V', kView},   {VK_UP, kUp},    {VK_DOWN, kDown}, {VK_LEFT, kLeft},   {VK_RIGHT, kRight},
-      {'Q', kLeftShoulder}, {'E', kRightShoulder}, {'F', kLeftStick}, {'G', kRightStick},
+      {VK_LSHIFT, kA},       {VK_RSHIFT, kA},        {VK_RETURN, kA},       {'R', kB},
+      {VK_BACK, kB},         {VK_SPACE, kX},         {'X', kX},             {'F', kY},
+      {VK_TAB, kLeftShoulder}, {'Q', kRightShoulder}, {VK_LCONTROL, kLeftStick}, {VK_RCONTROL, kLeftStick},
+      {'C', kRightStick},    {VK_CAPITAL, kLeftStick | kRightStick}, {VK_ESCAPE, kMenu}, {'V', kView},
+      {VK_UP, kUp},          {VK_DOWN, kDown},       {VK_LEFT, kLeft},      {VK_RIGHT, kRight},
+      {'E', kRight},
   };
   PadState p;
   for (const Key& k : kMap) {
     if (on(k.vk)) p.buttons |= k.button;
   }
-  p.left_trigger = level('Z');
-  p.right_trigger = level('C');
+  const MouseInput m = mouse_input(on(VK_TAB));
+  if (m.middle) p.buttons |= kRightStick;
+  if (m.x1) p.buttons |= kLeftStick | kRightStick;
+  if (m.x2) p.buttons |= kRightShoulder;
+  p.right_trigger = m.left ? 1.0f : 0.0f;
+  p.left_trigger = m.right ? 1.0f : 0.0f;
   p.left_x = level('D') - level('A');
   p.left_y = level('W') - level('S');
-  p.right_x = level('L') - level('J');
-  p.right_y = level('I') - level('K');
+  p.right_x = std::clamp(m.stick_x + level('L') - level('J'), -1.0f, 1.0f);
+  p.right_y = std::clamp(m.stick_y + level('I') - level('K'), -1.0f, 1.0f);
   return p;
 }
 

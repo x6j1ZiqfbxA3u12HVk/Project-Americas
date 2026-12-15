@@ -19,6 +19,7 @@
 
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/copy_back.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/d3d12x/object.h"
@@ -71,6 +72,7 @@ struct Resource : Object {
   Object* device = nullptr;
 
   ~Resource() {
+    copy_back_forget_resource(this);
     forget_gpu_texture(this, address);
     forget_host_texture(this);
     if (owned && address) hle::xmem_free(reinterpret_cast<void*>(address), attributes);
@@ -106,7 +108,14 @@ void WINAPI unmap(Resource* self, UINT subresource, const D3D12_RANGE*) {
   if (self->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !self->address) return;
   const uint64_t first = self->address, end = self->size == UINT64_MAX ? first : first + self->size;
   if (const TitleUnlock* lock = title_unlock_now()) {
-    if (lock->mode == kLockRead) return;
+    if (lock->mode == kLockRead) {
+      // The CPU reads what the GPU wrote: copied back for linear textures (copy_back.h).
+      if (self->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        copy_back_read_map(self, self->desc, self->address);
+      }
+      return;
+    }
     const uint64_t at = title_gpu_address(lock->pointer);
     if (lock->size && at >= first && at < end) {
       notify_title_write(at, std::min(lock->size, end - at));

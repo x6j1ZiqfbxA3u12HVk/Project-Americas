@@ -1,6 +1,7 @@
 #include "runtime/present/window.h"
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 
 #include "runtime/log.h"
@@ -14,6 +15,7 @@ constexpr wchar_t kName[] = L"Project Americas";
 
 HWND g_window = nullptr;
 constexpr UINT kSetStatus = WM_APP + 1;
+std::atomic<bool> g_cursor_hidden{false};
 std::mutex g_status_lock;
 std::wstring g_status;
 
@@ -35,6 +37,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     }
     case WM_ERASEBKGND:
       return 1;  // the swap chain covers the client area
+    case WM_SETCURSOR:
+      if (LOWORD(l) == HTCLIENT && g_cursor_hidden.load(std::memory_order_relaxed)) {
+        SetCursor(nullptr);
+        return TRUE;
+      }
+      return DefWindowProcW(hwnd, message, w, l);
     default:
       return DefWindowProcW(hwnd, message, w, l);
   }
@@ -105,6 +113,13 @@ HWND game_window() {
     CloseHandle(start.ready);
   });
   return g_window;
+}
+
+void set_cursor_hidden(bool hidden) {
+  if (g_cursor_hidden.exchange(hidden) == hidden || !g_window) return;
+  // The cursor's shape is set again at its next move; nudged now so it changes at once.
+  POINT p;
+  if (GetCursorPos(&p)) SetCursorPos(p.x, p.y);
 }
 
 void set_window_status(const std::wstring& status) {

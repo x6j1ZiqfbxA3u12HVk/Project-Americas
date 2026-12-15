@@ -39,6 +39,7 @@ add_library(am_runtime STATIC
   d3d12x/native_views.cpp
   d3d12x/feedback.cpp
   d3d12x/copy.cpp
+  d3d12x/copy_back.cpp
   d3d12x/target_dump.cpp
   d3d12x/texture_make.cpp
   d3d12x/texture_pool.cpp

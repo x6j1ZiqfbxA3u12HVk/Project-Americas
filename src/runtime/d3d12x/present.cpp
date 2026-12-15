@@ -134,8 +134,8 @@ void count_frame(bool shown) {
   ++total;
   const double seconds = static_cast<double>(now.QuadPart - since.QuadPart) / static_cast<double>(frequency.QuadPart);
   if (seconds < 1.0) return;
-  wchar_t text[256];
-  std::swprintf(text, 256, L"%.0f fps, frame %llu%s   |   A Enter, B Esc, Menu Tab, d-pad arrows, sticks WASD / IJKL",
+  wchar_t text[320];
+  std::swprintf(text, 320, L"%.0f fps, frame %llu%s   |   WASD move, mouse look/shoot/aim, Shift sprint, Space jump, F vehicle, R reload, Tab weapons, Q cover, Esc pause",
                 frames / seconds, static_cast<unsigned long long>(total), shown ? L"" : L" (not shown: see run.log)");
   present::set_window_status(text);
   frames = 0;

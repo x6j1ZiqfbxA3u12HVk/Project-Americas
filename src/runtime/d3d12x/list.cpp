@@ -44,6 +44,7 @@
 #include "runtime/d3d12x/native_views.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/commands.h"
+#include "runtime/d3d12x/copy_back.h"
 #include "runtime/d3d12x/cpu_timing.h"
 #include "runtime/d3d12x/d3d12x.h"
 #include "runtime/d3d12x/formats.h"
@@ -126,6 +127,7 @@ struct Part {
   AllocatorLease lease;  // of the allocator its host list recorded from, until submitted or dropped
   uint64_t epoch = 0;
   std::vector<std::string> dispatched;
+  std::vector<ID3D12Resource*> wrote;  // host textures it moved into a write state (copy_back.h)
   uint32_t from = 0, to = 0;   // its commands [from, to): their copies and value writes go with it
   uint32_t gate = UINT32_MAX;  // the wait before it (a command), none for the first
   uint32_t generation = 0;     // the device its host list was made on (present::gpu_generation)
@@ -236,6 +238,9 @@ struct HostList {
   std::shared_ptr<RecordingNames> dred_names;  // with DRED: its operations' names (note_name)
   std::string dred_roots;     // with DRED: the root views the last lifted bind set (host address, bytes to its buffer's end)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
+  // The host textures it moved into a write state (host_use), while any texture is copied back to
+  // title memory (copy_back.h): those of them are copied behind its submission.
+  std::vector<ID3D12Resource*> wrote;
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
   uint32_t target_count = 0;
   // What this host list has been given (D3D12 lists inherit nothing from each other).
@@ -698,6 +703,7 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
   h.lease = std::move(lease);  // the last recording's: submitted, or dropped now (never to run)
   h.open = true;
   h.dispatched.clear();
+  h.wrote.clear();
   h.epoch = bindings_drop_epoch();
   native_list_begun(h.list.Get());  // its shadows refreshed anew (native_make_tables)
   if (present::dred_enabled()) {
@@ -741,6 +747,10 @@ ID3D12GraphicsCommandList* host_begin(CommandList* l) {
 
 // Moves `r` into `state` within the list.
 void host_use(HostList& h, ID3D12Resource* r, D3D12_RESOURCE_STATES state) {
+  constexpr D3D12_RESOURCE_STATES kWrites = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                                            D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_COPY_DEST |
+                                            D3D12_RESOURCE_STATE_RESOLVE_DEST;
+  if ((state & kWrites) && copy_back_any() && std::find(h.wrote.begin(), h.wrote.end(), r) == h.wrote.end()) h.wrote.push_back(r);
   for (auto& [res, s] : h.states) {
     if (res != r) continue;
     if (s != state) {
@@ -3322,6 +3332,7 @@ void cut_at_wait(CommandList* l) {
     p.lease = std::move(h.lease);
     p.epoch = h.epoch;
     p.dispatched = std::move(h.dispatched);
+    p.wrote = std::move(h.wrote);
     p.generation = h.generation;
     h.ready = false;
   }
@@ -4054,6 +4065,7 @@ void take_closed(CommandList* l, ListWork& w) {
     q.lease = std::move(part.lease);
     q.epoch = part.epoch;
     q.dispatched = std::move(part.dispatched);
+    q.wrote = std::move(part.wrote);
     q.generation = part.generation;
     w.parts.push_back(std::move(q));
   }
@@ -4066,6 +4078,7 @@ void take_closed(CommandList* l, ListWork& w) {
     last.epoch = h.epoch;
     last.lease = std::move(h.lease);
     last.dispatched = std::move(h.dispatched);
+    last.wrote = std::move(h.wrote);
     last.generation = h.generation;
     h.ready = false;
   }
@@ -4856,6 +4869,7 @@ struct Piece {
   ID3D12GraphicsCommandList* host = nullptr;
   AllocatorLease* lease = nullptr;  // given back with the submission's fence once sent
   const std::vector<std::string>* dispatched = nullptr;
+  const std::vector<ID3D12Resource*>* wrote = nullptr;  // the textures it moved into a write state
   uint32_t from = 0, to = UINT32_MAX;  // its commands (a part of the list)
   bool counted = true;                 // the list's first piece: in the frame's summary
   uint32_t generation = 0;             // the device its host list was made on
@@ -4867,6 +4881,7 @@ Piece piece_of(const Recording& r, Part& part, bool counted) {
   p.host = part.host.Get();
   p.lease = &part.lease;
   p.dispatched = &part.dispatched;
+  p.wrote = &part.wrote;
   p.from = part.from;
   p.to = part.to;
   p.counted = counted;
@@ -4929,11 +4944,20 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   const uint64_t scanned = c0 ? cpu_ticks() : 0;
   ID3D12CommandList* uploads = upkeep_for_submission();
   if (uploads) host_lists.insert(host_lists.begin(), uploads);
+  // Behind the title's lists: the textures they may have written that the title's CPU reads, copied
+  // into their title memory (copy_back.h); the title's value writes land after them.
+  CopyBackWork back;
+  {
+    std::vector<const std::vector<ID3D12Resource*>*> wrote;
+    for (const Piece* p : sent) wrote.push_back(p->wrote);
+    if (copy_back_record(wrote, true, back)) host_lists.push_back(back.list.Get());
+  }
   const uint64_t u1 = c0 ? cpu_ticks() : 0;
   if (c0) cpu_timing_add(kMaxSlots + 7 + kCpuScans, scanned - u0);  // (until 2026-12-09 counted in the upkeep's)
   if (c0) cpu_timing_add(kMaxSlots + 5, u1 - scanned);
   if (traced) QueryPerformanceCounter(&t2);
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
+  copy_back_submitted(back, done);
   if (c0) cpu_timing_add(kMaxSlots + 6, cpu_ticks() - u1);
   if (traced) {
     QueryPerformanceCounter(&t3);
@@ -5003,6 +5027,7 @@ void submit_lists(UINT count, void* const* lists) {
       p.host = h.list.Get();
       p.lease = &h.lease;
       p.dispatched = &h.dispatched;
+      p.wrote = &h.wrote;
       p.generation = h.generation;
       owners.push_back(&h);
     }
@@ -5699,6 +5724,7 @@ void frame_present() {
          static_cast<unsigned long long>(g_clears_skipped.load()), static_cast<unsigned long long>(g_untiled_helpers.load()),
          static_cast<unsigned long long>(g_untiled_helper_pages.load()));
     logf("frame %llu: lifted pipelines: %s", static_cast<unsigned long long>(f.frame), lifted_pipeline_counts().c_str());
+    logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), copy_back_report().c_str());
     logf("frame %llu: occlusion queries: begun %llu, counted in %llu segments (most open at once %llu), resolved %llu (%llu with samples)",
          static_cast<unsigned long long>(f.frame), static_cast<unsigned long long>(g_queries_begun.load()),
          static_cast<unsigned long long>(g_query_segments.load()), static_cast<unsigned long long>(g_queries_open_most.load()),
@@ -6002,6 +6028,7 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
         p.host = h.list.Get();
         p.lease = &h.lease;
         p.dispatched = &h.dispatched;
+        p.wrote = &h.wrote;
         p.generation = h.generation;
       }
       const uint64_t t0 = cpu_timing_on() ? cpu_ticks() : 0;
