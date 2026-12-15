@@ -101,3 +101,77 @@ Later, apart from this: root CBVs; buffer shifts in the lifted programs instead 
   clock in gpu_memory (only the cache used it) went with it.
 - Losses without a page fault came with each switched off too (no-cache-1, all-off): another
   cause, still open (play-hunt-5 and -6 lost the device before either existed).
+
+## The binds leave their slots to the maker (2026-12-15)
+
+The user: the bind (native tables) still costs ~200 ms a second; find what went wrong and fix it.
+
+**Run queued-present-2 (world, frame 7500, AMERICAS_CPU_TIMING)**, per 30 s window: the bind
+6.0-7.1 s over ~250,000 binds (24-29 us each), of it the native lock's wait 1.3-2.0 s (5-8 us), the
+look 0.6 us, the shadows 0.7 us; the rest (~17 us) is making slots. The census over the run:
+- binds that only looked 11.8 million, binds that made slots 36.5 million, all for "a slot made as
+  another range type" (36.4 million) or "never made" (44,000);
+- slots made again as another type: the same words 303,820, new words 154.8 million. Typed planes
+  (a CBV plane beside the SRV/UAV one) would spare only the first: rejected. The rest is the ring's
+  new words, which need a make whatever the slot's layout;
+- a make's cost is the host buffer lookup: of our buffer views' 395 s, 355 s finding the host
+  buffer (300 million lookups, 123 s of it waiting for the GPU memory's lock); D3D12's view calls 60 s.
+
+**Why the bind makes them at all.** The title fills a draw's table in its ring, then binds it in the
+same call. The descriptor maker (a pass every millisecond) has not seen those words yet. A bind
+whose slots were last made as the type it reads only looks and leaves the new words to the maker
+and to the scan before the submission. A bind whose slots were last made as another type (most,
+since the ring's slots move between tables) makes them on the title's recording thread, with a host
+buffer lookup each.
+
+**What the sources say.** GDK (d3d12x-differences-from-pc): on the console a descriptor is memory
+the GPU reads when the work runs. The title overwrites a ring slot only once the GPU is done with it,
+so a slot made any time between the title's write and the submission is as right as one made at
+the bind. ref\larp makes a record's view once (staged) and builds lists at the bind: cheap at the
+bind because the view is never made there again. Ours cannot be made cheaply at the bind (the
+lookup), so it is not made there.
+
+**The design.**
+1. A bind that finds a slot of a marked heap made as another range type, or never made, does not
+   make it. It notes the type its range reads (Slot::want, under the slot's stripe lock) and marks
+   the slot (descriptors_written). The maker, or else the scan before the submission, makes it as
+   that type (scan_type: a bind's want first). Any make clears the want. A later bind reading the
+   same type finds it wanted and only looks. Unmarked heaps (the samplers') make at the bind as before.
+2. The maker's passes take the native lock alone only when there is something for it: views
+   released (take_released) or ray-tracing structure slots to make again (rt_take_remade). Each pass
+   took it twice a millisecond, and every bind's shared hold queued behind it.
+
+What changes for a draw: a slot made after its bind has no shadow when the bind refreshes shadows
+in its list; the shadow is copied before the submission instead, as for every bind today whose slots
+were already of the type it reads (their new words are the maker's too).
+
+Measured against queued-present-2: the bind's us and lock wait, binds that only looked, slots left
+to the maker, the maker's time and the scans' time a submission (that the maker keeps up).
+
+**Measured (runs binds-leave-1 to -5, world, frames 2400-3000, per 30 s window).**
+
+| | queued-present-2 | binds-leave-1 (1) | binds-leave-5 (1-3) |
+|---|---|---|---|
+| bind (native tables) | 24-29 us | 8.6-14.3 us | 6.1-7.7 us |
+| of it, the lock wait | 5-8 us | 4.3-8.8 us | 1.0-1.5 us |
+| bind time a window | 6.0-7.1 s | 1.5-3.5 s | 1.3-1.9 s |
+| scan before a submission | 12-15 ms | 13-20 ms | 16-19 ms |
+| frames a second, frames 2400-3000 | 5.26 | | 5.99 |
+| aligned copies alive | 88-108 MiB | 41-67 MiB | 42-61 MiB |
+
+3. Timing every hold of the native lock alone, by its holder (`(native lock alone: ...)`), found the
+   rest of the wait: the shadows' idle pass in native_record_shadows held it 7-12 ms, 40-50 times a
+   window. The hold was mostly its request waiting for the scans' and the maker's shared holds,
+   with every bind queued behind the request; moving its checksums out (run 3) changed nothing.
+   It does not need the lock alone: shadows are made (make_shadowed) and refreshed
+   (refresh_shadows) under cache_lock, and one given back there has no slot made on it to write.
+   It now runs with the lock shared and cache_lock; only a new device's clear-out (which makes
+   slots null) takes it alone. Trying for the lock and leaving the pass for later when it is busy
+   (run 4) kept 240-270 MiB of shadows alive: rejected.
+4. The maker's pass takes the lock alone only if it is free at once (try). Otherwise a later pass,
+   or the scan before the submission (which still waits for it), takes the released views; marks
+   the pass took go back.
+
+No device loss, no page fault in the five runs. The scans grew 3-4 ms a submission: they now make
+the slots binds left that the maker had not reached. Next on the CPU: ExecuteIndirect (24 us,
+~3.3 s a window) and the scans (~1.9 s a window).

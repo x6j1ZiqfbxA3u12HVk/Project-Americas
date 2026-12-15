@@ -40,6 +40,11 @@ enum CpuPart : size_t {
   kCpuLazyRecord,
   kCpuTablesLook,     // a bind's native tables: the look at its slots (tables_made), then the
   kCpuTablesShadows,  // shadows' copies in the list (refresh_shadows)
+  kCpuAloneScan,      // the native lock held alone (asked until let go), by who: the scans and the
+  kCpuAloneShadows,   // maker, the shadows given back, heap lookups outside the places, samplers
+  kCpuAloneHeaps,     // noted, a bind's tables
+  kCpuAloneSamplers,
+  kCpuAloneBind,
   kCpuParts
 };
 

@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -147,6 +148,10 @@ struct Slot {
   // title rewrites constants among its descriptors every frame (run 54: 60% of the slots scans
   // made were such words, made null each time).
   std::atomic<uint32_t> null;
+  // The range type a bind read it as since its last make, + 1 (0: none): a bind finding it made as
+  // another type, or not made, leaves it to the maker or the scan, which make it so (scan_type;
+  // descriptor-fills.md, "The binds leave their slots to the maker"). Cleared by every make.
+  std::atomic<uint32_t> want;
 };
 
 struct HostHeap {
@@ -380,6 +385,8 @@ struct Native {
   // Binds (native_make_tables) that only looked (every slot made as read, the lock shared) and
   // those that made slots or counted something (the lock alone).
   std::atomic<uint64_t> binds_looked{0}, binds_made{0}, binds_shared{0};
+  // Slots binds left to the maker (Slot::want): noted and marked, not made on the binding thread.
+  std::atomic<uint64_t> slots_left{0};
   mutable std::atomic<uint64_t> slots_looked{0};  // slots the binds' looks read (tables_made)
   std::atomic<uint64_t> retyped_same{0}, retyped_new{0};  // (census) make_slot
   // (census, run 100) Why a bind took the lock alone: the first thing tables_made found (a
@@ -1170,6 +1177,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
         sh.last_use = GetTickCount64();
       }
     }
+    s.want = 0;
     count(kUnchanged);
     return;
   }
@@ -1318,6 +1326,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     count(make_null(h, i, type) ? kMadeNull : kNullKept);
   }
   s.made = type + 1;
+  s.want = 0;
 }
 
 // Translated slots given back since the last call: host slots copied from them made null (and
@@ -1326,6 +1335,31 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
 // the released views (under released_lock), and the last one done.
 uint64_t g_release_taken = 0;                // released_lock
 std::atomic<uint64_t> g_release_done{0};
+
+// The native lock held alone, timed from the ask to the release (AMERICAS_CPU_TIMING): every
+// bind's shared hold waits behind it.
+struct Alone {
+  CpuPart part;
+  uint64_t t0;
+  std::unique_lock<std::shared_mutex> g;
+  Alone(Native& n, CpuPart p) : part(p), t0(cpu_timing_start()), g(n.lock) {}
+  // Only if no one holds it now (housekeeping that can wait for a later pass): a request for it
+  // alone waits for the shared holds (a scan's or the maker's making, milliseconds), and every
+  // bind asking for it shared queues behind that request meanwhile (run binds-leave-3: 7-10 ms each).
+  Alone(Native& n, CpuPart p, std::try_to_lock_t) : part(p), t0(cpu_timing_start()), g(n.lock, std::try_to_lock) {}
+  bool held() const { return g.owns_lock(); }
+  ~Alone() {
+    if (!g.owns_lock()) return;
+    g.unlock();
+    cpu_timing_stop(part, t0);
+  }
+};
+
+// Whether views were released since the last take_released (taken by a later pass otherwise).
+bool released_waiting(Native& n) {
+  std::lock_guard g(n.released_lock);
+  return !n.released.empty();
+}
 
 void take_released(Native& n) {
   std::vector<uint32_t> released;
@@ -1367,6 +1401,7 @@ void take_released(Native& n) {
 uint32_t scan_type(const HostHeap& h, uint32_t i, const uint32_t* w) {
   if (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
   const Slot& s = h.slots[i];
+  if (const uint32_t want = s.want) return want - 1;  // as a bind read it since its last make
   const uint32_t made = s.made;
   if (made == kRangeStructure + 1 || made == kRangeTypedSrv + 1 || made == kRangeTypedUav + 1) return made - 1;
   // Its words as it was made from: as it was made (a bind made them as the type its range reads; made
@@ -1487,7 +1522,7 @@ uint64_t native_note_sampler(const D3D12_SAMPLER_DESC& desc) {
   Native& n = native();
   std::array<uint8_t, sizeof(D3D12_SAMPLER_DESC)> key{};
   std::memcpy(key.data(), &desc, sizeof desc);
-  std::lock_guard g(n.lock);
+  Alone g(n, kCpuAloneSamplers);
   const auto [it, added] = n.sampler_index.emplace(key, static_cast<uint32_t>(n.samplers.size()));
   if (added) n.samplers.push_back(desc);
   return uint64_t{it->second} | (uint64_t{1} << 32);
@@ -1690,6 +1725,7 @@ static MadeCause tables_made(const Native& n, const RootSignatureDesc& rs, const
         if (slot >= h.host_count) return kCausePast;
         const Slot& s = h.slots[slot];
         if (const uint32_t want = range_make_type(r, j); s.made != want + 1) {
+          if (h.marked && s.want == want + 1) continue;  // left to the maker by a bind as this type (no shadow yet)
           if (!s.made) return kCauseNever;
           if (s.made <= 4 && want < 4) n.bind_retyped[s.made - 1][want].fetch_add(1, std::memory_order_relaxed);
           return kCauseRetyped;
@@ -1764,9 +1800,21 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
         if (slot >= h.count) break;
         const uint32_t i = static_cast<uint32_t>(slot);
         const uint32_t type = range_make_type(r, j);
-        if (h.slots[i].made != type + 1) {
+        if (h.slots[i].made != type + 1 && !(h.marked && h.slots[i].want == type + 1)) {
           std::lock_guard one(n.stripe_of(h, i));
-          if (h.slots[i].made != type + 1) make_slot(n, h, i, type, 1);
+          Slot& s = h.slots[i];
+          if (s.made != type + 1 && h.marked) {
+            // Left to the maker (or the scan before the submission): noted as the type this range
+            // reads and marked. A make here costs a host buffer lookup on the title's recording
+            // thread (descriptor-fills.md, "The binds leave their slots to the maker").
+            if (s.want != type + 1) {
+              s.want = type + 1;
+              descriptors_written(h.address + uint64_t{i} * h.size, h.size);
+              n.slots_left.fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+          }
+          if (s.made != type + 1) make_slot(n, h, i, type, 1);
           if (t_need_alone) return false;
         }
         if (const uint32_t sh = h.slots[i].shadow) shadows.push_back(sh - 1);
@@ -1814,7 +1862,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
   }
   stale.clear();
   n.binds_made.fetch_add(1, std::memory_order_relaxed);
-  std::lock_guard g(n.lock);
+  Alone g(n, kCpuAloneBind);
   take_released(n);
   // Texture slots whose views are not known yet: left for the scan before the submission, which
   // asks the bindings apart from this lock (Native::defer).
@@ -2238,10 +2286,19 @@ static void make_written(bool background) {
   else if (!one.try_lock()) return;
   const auto t0 = std::chrono::steady_clock::now();
   uint64_t made = 0, compare_us = 0, wait_us = 0;
-  {
+  // The lock alone only when there is something for it: taken twice a millisecond by the maker's
+  // passes, every bind's shared hold queued behind it (run queued-present-2: 5-8 us a bind).
+  if (released_waiting(n) || rt_remade_waiting()) {
     // Views let go before the compare: their slots (made null, their words zeroed) made again by
-    // this scan, as before the compare was apart.
-    std::lock_guard g(n.lock);
+    // this scan, as before the compare was apart. The maker's pass only if the lock is free now
+    // (Alone's try): else a later pass, or the scan before the submission, takes them.
+    std::optional<Alone> alone_hold;
+    if (background) {
+      alone_hold.emplace(n, kCpuAloneScan, std::try_to_lock);
+      if (!alone_hold->held()) return;
+    } else {
+      alone_hold.emplace(n, kCpuAloneScan);
+    }
     wait_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     take_released(n);
     // Views of ray-tracing structures whose place changed (a build at a new place ran on the GPU,
@@ -2329,9 +2386,27 @@ static void make_written(bool background) {
     }
     found[k] = place_found(v, marked);
   }
-  {
-    // Views let go during the compare: taken before their slots are made again.
-    std::lock_guard g(n.lock);
+  if (released_waiting(n)) {
+    // Views let go during the compare: taken before their slots are made again (the maker's pass
+    // ends here when the lock is held: its marks go back, so a later pass finds those slots).
+    std::optional<Alone> alone_hold;
+    if (background) {
+      alone_hold.emplace(n, kCpuAloneScan, std::try_to_lock);
+    } else {
+      alone_hold.emplace(n, kCpuAloneScan);
+    }
+    if (!alone_hold->held()) {
+      for (size_t k = 0; k < views.size(); ++k) {
+        const HeapView& v = views[k];
+        if (!v.marked) continue;
+        for (size_t c = 0; c < found[k].size(); ++c) {
+          for (int64_t j = 0; j < found[k][c]; ++j) {
+            descriptors_written(v.address + uint64_t{v.found[c * kScanChunk + static_cast<size_t>(j)]} * v.size, v.size);
+          }
+        }
+      }
+      return;
+    }
     take_released(n);
   }
   // The making with the lock shared: each slot under its stripe lock, as binds make theirs. With
@@ -2368,7 +2443,7 @@ static void make_written(bool background) {
   }
   // Slots that need the lock alone (a shadow of an earlier device to give back): made with it.
   if (any_alone) {
-    std::lock_guard g(n.lock);
+    Alone g(n, kCpuAloneScan);
     const uint32_t generation = present::gpu_generation();
     for (size_t k = 0; k < views.size(); ++k) {
       const HeapView& v = views[k];
@@ -2405,7 +2480,7 @@ static void make_written(bool background) {
     run_on_upload_workers(keys.size(), [&](size_t k) { answered[k] = ask_image(n, keys[k], &images[k]); });
     n.image_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - a0).count()),
                          std::memory_order_relaxed);
-    std::lock_guard g(n.lock);
+    Alone g(n, kCpuAloneScan);
     // The answers first: views released meanwhile are taken back out by take_released after them.
     for (size_t k = 0; k < keys.size(); ++k) record_image(n, keys[k], images[k], answered[k] != 0);
     take_released(n);
@@ -2493,7 +2568,7 @@ uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* 
     if (all) return count;
   }
   Native& n = native();
-  std::lock_guard g(n.lock);
+  Alone g(n, kCpuAloneHeaps);
   uint32_t count = 0;
   for (int k = 0; k < 2; ++k) {
     const auto it = heap_address[k] ? n.heaps.find(heap_address[k]) : n.heaps.end();
@@ -2525,7 +2600,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE native_gpu_handle(uint64_t title_handle) {
     }
   }
   Native& n = native();
-  std::lock_guard g(n.lock);
+  Alone g(n, kCpuAloneHeaps);
   auto it = n.heaps.upper_bound(title_handle);
   if (!title_handle || it == n.heaps.begin()) return {};
   HostHeap& h = *std::prev(it)->second;
@@ -2586,8 +2661,8 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
   // Those bound since the last submission, copied when the title's bytes changed, with the lock
   // shared (binds mark and make shadows under cache_lock): alone, before each of the 13
   // submissions a world frame, the title's recording threads waited on it (run 105, 5.7 ms a
-  // frame; docs/notes/frame-time.md). Those not bound for kIdleMs are looked at with it alone
-  // (they may be given back, their slots made null), only when there are such.
+  // frame; docs/notes/frame-time.md). Those not bound for kIdleMs are looked at after, only when
+  // there are such (given back when no slot is made on them).
   constexpr uint64_t kIdleMs = 2000;
   const uint64_t now = GetTickCount64();
   std::vector<uint32_t> idle;
@@ -2607,10 +2682,12 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
       if (idle.empty()) return;
     }
   }
-  std::lock_guard g(n.lock);
-  free_gone(n, *gpu);
   if (generation != n.shadow_generation) {
-    // A new device: the old one's buffers and places go (views on them were made again by now).
+    // A new device: the old one's buffers and places go (views on them were made again by now),
+    // their slots made null: with the lock alone.
+    Alone g(n, kCpuAloneShadows);
+    if (generation == n.shadow_generation) return;  // done by another submission's pass meanwhile
+    free_gone(n, *gpu);
     for (uint32_t k = 0; k < n.shadows.size(); ++k) {
       if (n.shadows[k]) shadow_free(n, k, 0);
     }
@@ -2627,6 +2704,13 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
   // its constants (48 bytes off 256) as zeros where the GPU ran seconds behind at the world's
   // load, its count 0, and its firstbitlow(count) - 1 rounds ran ~4 billion times: the GPU hung
   // (runs 62, 65, 67, 2026-12-09).
+  // With the lock shared and cache_lock, as the bound ones above: shadows are made (make_shadowed)
+  // and refreshed (refresh_shadows) under cache_lock, and one given back here has no slot to
+  // write. With the lock alone, its request waited for the scans' and the maker's shared holds
+  // and every bind queued behind it: 7-12 ms, 40-50 times in 30 s (runs binds-leave-2 and -3).
+  std::shared_lock r(n.lock);
+  std::lock_guard cache(n.cache_lock);
+  free_gone(n, *gpu);
   uint64_t fence = 0;  // one for all given back now: the work submitted until now
   const auto has_slots = [&](const Native::Shadow& sh, uint32_t k) {
     for (const auto& [heap, slot] : sh.slots) {
@@ -2772,7 +2856,8 @@ std::string native_counts() {
          "; binds that only looked " + std::to_string(n.binds_looked.load(std::memory_order_relaxed)) + " (slots read " +
          std::to_string(n.slots_looked.load(std::memory_order_relaxed)) + "), that made slots with the lock shared " +
          std::to_string(n.binds_shared.load(std::memory_order_relaxed)) + ", with it alone " +
-         std::to_string(n.binds_made.load(std::memory_order_relaxed)) + "; marked slots taken " +
+         std::to_string(n.binds_made.load(std::memory_order_relaxed)) + ", slots they left to the maker " +
+         std::to_string(n.slots_left.load(std::memory_order_relaxed)) + "; marked slots taken " +
          std::to_string(n.scan_marked.load(std::memory_order_relaxed)) + ", written without a mark " +
          std::to_string(n.scan_unmarked.load(std::memory_order_relaxed)) + " in " + std::to_string(n.scan_checks.load(std::memory_order_relaxed)) +
          " checks" + scans;

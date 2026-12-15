@@ -2264,6 +2264,8 @@ D3D12_GPU_VIRTUAL_ADDRESS rt_positions_table(uint64_t title) {
   return offset == kNoPositions || empty_only ? a.none->GetGPUVirtualAddress() : a.buffer->GetGPUVirtualAddress() + offset;
 }
 
+bool rt_remade_waiting() { return state().pending.load(std::memory_order_acquire); }
+
 std::vector<std::pair<const void*, uint32_t>> rt_take_remade() {
   State& s = state();
   if (!s.pending.load(std::memory_order_acquire)) return {};

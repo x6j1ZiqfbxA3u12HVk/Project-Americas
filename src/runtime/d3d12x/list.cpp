@@ -6030,7 +6030,9 @@ void cpu_timing_report(bool now) {
                                                             "(page table: lazy-pool copies)", "(lazy copies: upload buffer)",
                                                             "(lazy copies: views watched)", "(lazy copies: bytes copied)",
                                                             "(lazy copies: GPU copies recorded)", "(native tables: the look)",
-                                                            "(native tables: shadows)"};
+                                                            "(native tables: shadows)", "(native lock alone: scans, maker)",
+                                                            "(native lock alone: shadows given back)", "(native lock alone: heap lookups)",
+                                                            "(native lock alone: samplers)", "(native lock alone: a bind)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];
