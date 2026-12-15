@@ -1880,6 +1880,7 @@ void record(void* list, std::vector<Job>& jobs) {
           l->SetComputeRootUnorderedAccessView(3, arena_va);
           l->SetComputeRootUnorderedAccessView(4, stats->GetGPUVirtualAddress());
           l->SetComputeRootUnorderedAccessView(5, arena_va);
+          note_helper_dispatch(l, "ray tracing: stamps pass, %zu pairs, flags %u", n, flags);
           l->Dispatch(static_cast<UINT>((n + 63) / 64), 1, 1);
         };
         if (!checked.empty() && arena_va) stamps_pass(checked_at, checked.size(), 1);
@@ -1896,6 +1897,7 @@ void record(void* list, std::vector<Job>& jobs) {
             l->SetComputeRootUnorderedAccessView(3, dc.out);
             l->SetComputeRootUnorderedAccessView(4, stats->GetGPUVirtualAddress());
             l->SetComputeRootUnorderedAccessView(5, arena_va ? arena_va : dc.out);
+            note_helper_dispatch(l, "ray tracing: decode of %u (stride %u) from 0x%llx", dc.count, dc.stride, static_cast<unsigned long long>(dc.src));
             l->Dispatch((threads + 63) / 64, 1, 1);
           }
           transition(l, inputs->buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1918,6 +1920,7 @@ void record(void* list, std::vector<Job>& jobs) {
             l->SetComputeRootUnorderedAccessView(3, arena_va);
             l->SetComputeRootUnorderedAccessView(4, stats->GetGPUVirtualAddress());
             l->SetComputeRootUnorderedAccessView(5, arena_va);
+            note_helper_dispatch(l, "ray tracing: hit-triangle positions, %u", k.count);
             l->Dispatch(std::max<uint32_t>((k.count + 63) / 64, 1), 1, 1);  // (thread 0 writes the geometry's table entry)
           }
         }
@@ -2171,6 +2174,7 @@ void rt_copy(void* list, uint64_t dest, uint64_t source, uint32_t mode) {
       l->SetComputeRootUnorderedAccessView(3, arena_va);
       l->SetComputeRootUnorderedAccessView(4, counts);
       l->SetComputeRootUnorderedAccessView(5, arena_va);
+      note_helper_dispatch(l, "ray tracing: a copy's stamps, flags %u", flags);
       l->Dispatch(1, 1, 1);
     };
     barrier_uav(l);

@@ -143,3 +143,23 @@ lands at the GPU's address, window B, which shows the same physical pages as win
 - Instead the lab's `taps <k,...> <texts>`: one replay of the whole frame, with the targets
   copied right after each command named, so the steps of a pass are read from the first replay
   (the reliable one) and none follows it.
+
+## The near water's last step (run lab-taps, frame 3183; read offline, 2026-12-15)
+
+- Replays are not used for it: in run lab-taps even the first replay hung the GPU early in the
+  frame (list 59, PS_DeferredTextured's indirect mesh draw), long before the first tap.
+- From dump-live (the frame as the title drew it): the water surface (#2ac8, PS_ResolveWaterSurface)
+  and the water's lit colour (#7da4, R11G11B10) cover the sea up to the boat; the scene colour
+  (#db8c) shows the seabed there. The water reaches the scene colour in the four water surface
+  draws PS_ResolveDeferred_0..3 (vertex program VS_WaterResolveTiled_Variant, container
+  a9311ec3...; vodka's code.rs names them so).
+- The vertex program (our lift, read with dxc -dumpbin): vertex v, block v / 6 over 128x128
+  screen blocks, ceil(width / 128) to a row; the corners from bits 1 and 0 of v (+2 for places
+  3..5), as vodka describes the console's (two triangles cover the block). A block is drawn only
+  if its bit is set in t341 (texel (bx >> 3, by >> 2), bit (by & 3) * 8 + (bx & 7)) and its bits
+  in t343 and t344 equal the cbuffer's words 1 and 2; else every vertex is -1 (culled).
+- So which blocks get water is decided by those three bit masks, written by CS_Classification_Water
+  (atomic ORs; our lift is not bit-identical to the console compile: different from dword 7 of
+  2240, as most lifted programs). Next: read the masks and the cbuffer as the title's own frames
+  had them, without a replay (AMERICAS_DESCRIBE_DRAWS on the vertex program's marker: the GPU-side
+  copies of what the described draws read), at a frame without the near water.

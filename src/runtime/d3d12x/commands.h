@@ -140,6 +140,10 @@ bool record_host_step(
     void* list, const char* what, const std::vector<std::pair<const void*, D3D12_RESOURCE_STATES>>& resources,
     const std::function<void(ID3D12GraphicsCommandList*, const std::vector<ID3D12Resource*>&, std::vector<std::shared_ptr<void>>& keep)>& run);
 
+// With DRED: a dispatch of ours recorded into a title list's host list `list` named (printf-style),
+// so DRED's count of the list's dispatches stays in step with the names (list.cpp).
+void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...);
+
 // queue.cpp's ExecuteCommandLists2X: submits the lists' host command lists, in order (their
 // memory-value waits already met, or let go).
 void submit_lists(unsigned count, void* const* lists);

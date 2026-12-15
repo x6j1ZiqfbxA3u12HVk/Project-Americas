@@ -481,9 +481,9 @@ void dump_frame_targets() {
       }
       logf("targets: %s: dim, its image is scaled to its peak %.6f (square root)", t.label.c_str(), peak_rgb);
     }
-    if (t.label.rfind("UAV ", 0) == 0 && uint64_t{w} * h <= 512) {
-      // A small texture shaders write: its raw values, a row a line (hex, 4 bytes at a time, or
-      // bytes for elements under 4 bytes).
+    if ((t.label.rfind("UAV ", 0) == 0 || t.label.rfind("texture 0x", 0) == 0) && uint64_t{w} * h <= 512) {
+      // A small texture shaders write (or the lab's `texture`): its raw values, a row a line (hex,
+      // 4 bytes at a time, or bytes for elements under 4 bytes): bit masks read as they are.
       for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* row = p + fp.Offset + uint64_t{y} * fp.Footprint.RowPitch;
         std::string text;

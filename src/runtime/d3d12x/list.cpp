@@ -398,7 +398,6 @@ void note_name(const std::shared_ptr<RecordingNames>& names, int kind, std::stri
 // recorded into it (copies, fills, stand-ins) are named too, and the names after them stay in
 // step with DRED's count of the list's dispatches. Returns the recording's names.
 std::shared_ptr<RecordingNames> note_list_recording(const ID3D12GraphicsCommandList* list, const std::string& name);
-void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...);
 
 // AMERICAS_PIPELINE_STATS=1 (diagnosis): each host list recorded while the world frame the
 // summary describes is recorded counts its GPU work (pipeline statistics: mesh threads and the
@@ -1176,6 +1175,8 @@ std::shared_ptr<RecordingNames> note_list_recording(const ID3D12GraphicsCommandL
   return names;
 }
 
+}  // namespace
+
 void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* format, ...) {
   if (!present::dred_enabled()) return;
   std::shared_ptr<RecordingNames> recording;
@@ -1192,6 +1193,8 @@ void note_helper_dispatch(const ID3D12GraphicsCommandList* list, const char* for
   va_end(args);
   note_name(recording, 0, std::string("ours: ") + text);
 }
+
+namespace {
 
 std::string name_of(const std::string& list, int kind, uint32_t nth) {
   std::shared_ptr<RecordingNames> names;
