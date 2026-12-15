@@ -42,6 +42,9 @@ bool rt_structure_view(const void* heap, uint32_t slot, uint64_t title, D3D12_CP
 std::vector<std::pair<const void*, uint32_t>> rt_take_remade();
 // Whether rt_take_remade has something to give (so the caller takes its lock only then).
 bool rt_remade_waiting();
+// Slots rt_take_remade gave that no longer show a structure (the title wrote another view there,
+// or their heap is gone): no longer made again when their structure moves.
+void rt_slots_not_shown(const std::vector<std::pair<const void*, uint32_t>>& slots);
 
 // Hit-triangle positions (docs/notes/ray-tracing.md, "Hit-triangle positions"): a lifted trace
 // program reads the committed triangle's three positions from buffers of ours, as the console's

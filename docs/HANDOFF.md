@@ -31,8 +31,8 @@ agent's preference.
    clear after one look, a fix did not work, or before any change to how the console's GPU,
    memory, queues, shaders or an API is modelled: first read the SDK docs' page on that feature
    (`tools\gdkx-docs`, `grep -rli "<feature>"`; e.g. mesh shaders are in
-   `features\graphics\newfeatures\ms\`), then how the references do it** (`ref\larp` first, then
-   `ref\vodka`, the only two; git-ignored; section 3 says where). The SDK says what the console does; the reference shows
+   `features\graphics\newfeatures\ms\`), then how the reference does it** (`ref\vodka`, the only
+   one since 2026-12-15; git-ignored; section 3 says where). The SDK says what the console does; the reference shows
    one working way to do it on PC; neither is always right, so judge both. When neither answers,
    search for it; only then work it out ourselves (CLAUDE.md, principle 4). Read the whole feature
    in each (every file of the reference, every site in the title's code, found by scanning the
@@ -186,19 +186,16 @@ are, never copied into a new note). History that no longer describes the code is
 (pipeline library, `used.txt`, `title-roots`, `prebuild-skip.txt`, `compiler-crashes.txt`), `tools\` (RGA,
 LLVM, zstd, the GDKX docs and headers), `americas.ini`.
 
-**The references** (`ref\`, git-ignored; read only): **`ref\larp` and `ref\vodka`, and only these
-two** (user, 2026-12-12; every earlier one is retired, and notes naming them are history). Both run
-this same game on PC, with one layout: `crates\larp-gpu` (D3D12 back end: queues, page tables,
+**The reference** (`ref\`, git-ignored; read only): **`ref\vodka` only** (user, 2026-12-15:
+"only use Vodka now as the reference"; `ref\larp` and every earlier one are retired, and notes
+naming them are history). It runs this same game on PC (begun as a fork of larp for NVIDIA cards:
+judge what is NVIDIA- or Linux-specific), with the layout: `crates\larp-gpu` (D3D12 back end: queues, page tables,
 resources, ray tracing in `rt.rs` and `bvh.rs`), `larp-shader` (RDNA to HLSL/DXIL), `larp-hle`
 (console libraries), `larp-pipeline` (PSOs), `larp-formats` (textures, tiling), `larp-loader`,
 `larp-game` (title-specific handling, the title's function addresses for 1.0.2.1 in `hooks.rs`),
 and `docs\` (`architecture.md`, `environment-variables.md`).
-1. **`ref\larp` (LarpCity)**: has an AMD build, so it matches this PC's card: look here first.
-2. **`ref\vodka`**: a fork of larp for NVIDIA cards only (frame rate, VRAM stability, setup); its
-   README says AMD cards crash in its shader compiler. Read it for its memory and frame-rate work,
-   and judge what is NVIDIA-specific.
-Start with `grep -rn "<concept>" ref\larp\crates` (for example `ExecuteIndirect`, `page table`,
-`pool`, `bvh`, `CopyPageMappings`), then the same in `ref\vodka\crates`.
+Start with `grep -rn "<concept>" ref\vodka\crates` (for example `ExecuteIndirect`, `page table`,
+`pool`, `bvh`, `CopyPageMappings`).
 
 **The console SDK docs** (`tools\gdkx-docs`, `gdkx-headers`): read to match behaviour; never copy;
 name the page you used. Its tools (the Xbox shader compiler, `newbe_xs`) may be run to understand

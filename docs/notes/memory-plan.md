@@ -1097,6 +1097,32 @@ commit for video memory, so every GiB less on the card is a GiB less commit.
      - *Lookups with no page-table entry:* the physical reservations' bitmap answers 315,102 of
        2,018,552 (16%) without VirtualQuery; the rest are outside them (22.99 s for 2.0M against
        24.56 s for 2.35M: 11.4 against 10.5 us each, no gain per lookup).
+   - **Measured (2026-12-15: runs move-trylock-sites, rt-slots-heaps).**
+     - *The slot index under its own lock* (title_memory.cpp `slot_views_lock_`, taken by
+       ensure_pool, map_view, unmap and views_of_pages, never with the exclusive lock waited
+       for): "views found" 11.9 ms -> about 25 us a call. Frames 2400-3000: 4.73 -> 8.46 fps,
+       the upkeep 16.0 -> 6.0 ms. ExecuteIndirect is now the largest CPU cost.
+     - *The GPU side tried, not waited for* (gpu_memory.cpp `card_home_move` takes the GPU
+       memory's lock with try_lock; a busy page is retried up to 4 times after `wait`, with no
+       lock held). What a move holds the lock for (17,264 moves, 13.5 s): views mapped again
+       9.2 s (530 us a move), RAM given back 3.2 s, the GPU side 1.1 s, the partner search 1 ms.
+       The views are the cost; next idea, not built: a page-protection fault in place of the
+       remap (the write watch and the census use protection too: a design first).
+     - *Storage reads on every CPU thread* (dstorage.cpp: hardware_concurrency workers, 8 here,
+       not 2): reads wait 30-2,200 ms in bursts while moves hold the lock and run 10-19 ms then.
+     - *The crashes at frame ~8100-9000 were not memory* (runs play-one-home, move-trylock-sites:
+       bad_alloc in ray_tracing.cpp's remake_views): each slot showing a structure was added to
+       that structure's list again at every new view and never left the list of the structure it
+       showed before, so "made again" reached 113-144 million slots. Now each slot is in one
+       list (`slot_shows`) and slots found showing nothing are let go (`rt_slots_not_shown`):
+       run rt-slots-heaps at frame 2400 made 354k again (7.5M before), 11,239 slots showing;
+       it passed frame 9000 and ran to ~10,900 (closed by the user), commit 17.1 GiB, 1.9 GiB
+       of Windows' commit free.
+     - *The unnamed RAM* (memory_owners.cpp now sums every Windows heap): the process heap holds
+       1.5 GiB in blocks with 173 MiB free in them: ours (~594 MiB), the APU's (254 MiB) and
+       ~650 MiB of other modules' (the driver's). Not fragmentation. vodka's command-allocator
+       growth (allocators kept, never reset) is not ours: our unnamed video memory stays near
+       0.9 GiB and idle allocators are let go (host_allocators.h).
 
 ## The plan (2026-12-11; replaces the steps further down, which are kept as history)
 

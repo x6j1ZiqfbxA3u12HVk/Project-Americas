@@ -169,7 +169,13 @@ void log_memory_owners(const char* why) {
   const mem::MemoryStats ts = mem::title_memory().stats();
 
   // The rest's largest allocations; a heap's first segment is named (its handle is its base).
+  DWORD heap_count = 0;
   std::unordered_set<uint64_t> heaps;
+  // Windows' own counts of every heap: committed, and in blocks (allocated); committed less
+  // allocated is free space a heap holds. Splits "the driver's, Windows' and free heap space",
+  // which grew 0.5 -> 2.6 GiB in run play-one-home with no name.
+  uint64_t heap_committed = 0, heap_allocated = 0, main_committed = 0, main_allocated = 0;
+  const uint64_t process_heap = reinterpret_cast<uint64_t>(GetProcessHeap());
   {
     std::vector<HANDLE> h(256);
     DWORD n = GetProcessHeaps(static_cast<DWORD>(h.size()), h.data());
@@ -177,9 +183,17 @@ void log_memory_owners(const char* why) {
       h.resize(n + 16);
       n = GetProcessHeaps(static_cast<DWORD>(h.size()), h.data());
     }
-    for (DWORD k = 0; k < n && k < h.size(); ++k) heaps.insert(reinterpret_cast<uint64_t>(h[k]));
+    for (DWORD k = 0; k < n && k < h.size(); ++k) {
+      heaps.insert(reinterpret_cast<uint64_t>(h[k]));
+      HEAP_SUMMARY sum{};
+      sum.cb = sizeof sum;
+      if (!HeapSummary(h[k], 0, &sum)) continue;
+      heap_committed += sum.cbCommitted;
+      heap_allocated += sum.cbAllocated;
+      if (reinterpret_cast<uint64_t>(h[k]) == process_heap) main_committed = sum.cbCommitted, main_allocated = sum.cbAllocated;
+    }
+    heap_count = n;
   }
-  const uint64_t process_heap = reinterpret_cast<uint64_t>(GetProcessHeap());
   const size_t shown = std::min<size_t>(w.rests.size(), 6);
   std::partial_sort(w.rests.begin(), w.rests.begin() + shown, w.rests.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
   std::string largest;
@@ -221,6 +235,10 @@ void log_memory_owners(const char* why) {
            bytes(w.rest).c_str(), ours_counted ? bytes(ours_heap).c_str() : "not counted", bytes(game_malloc).c_str(), bytes(audio).c_str(),
            bytes(readback).c_str(),
            bytes(left).c_str(), counted > w.rest ? " (the counts pass the rest: one drifted)" : "", largest.empty() ? "none" : largest.c_str());
+  add_text(" (Windows' %lu heaps: committed %s, in blocks %s, free in them %s; the process heap, ours and the C runtime's: committed %s, "
+           "in blocks %s)",
+           static_cast<unsigned long>(heap_count), bytes(heap_committed).c_str(), bytes(heap_allocated).c_str(),
+           bytes(minus(heap_committed, heap_allocated)).c_str(), bytes(main_committed).c_str(), bytes(main_allocated).c_str());
   add_text(" + thread stacks %s (%llu) + not seen %s%s.", bytes(w.stacks).c_str(), static_cast<unsigned long long>(w.stack_count),
            unseen < 0 ? "-" : "", bytes(static_cast<uint64_t>(unseen < 0 ? -unseen : unseen)).c_str());
   add_text(" Beside it: the game's physical pages %s touched (%s in use), windows over the game's memory %s (no memory of their own), "

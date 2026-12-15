@@ -145,7 +145,7 @@ struct Counts {
   std::atomic<uint64_t> compacted{0}, compacted_full{0}, cloned{0}, other_copies{0};
   std::atomic<uint64_t> ended_over{0}, ended_unmapped{0};
   std::atomic<uint64_t> refused[kRefusals]{};
-  std::atomic<uint64_t> views_host{0}, views_empty{0}, remade{0};
+  std::atomic<uint64_t> views_host{0}, views_empty{0}, remade{0}, not_shown{0};
   std::atomic<uint64_t> instances{0}, posts_unreached{0};
   std::atomic<uint64_t> unnamed{0};  // descriptions of a batch naming no structure (destination 0): nothing to build
   std::atomic<uint64_t> ordered{0};  // barriers between one call's builds: a build over the place of an earlier one in the call
@@ -1062,6 +1062,12 @@ struct State {
   std::mutex lock;
   std::map<uint64_t, Structure> structures;
   std::map<uint64_t, std::vector<std::pair<const void*, uint32_t>>> shown;  // the slots showing each address
+  // Which address each slot of `shown` shows: a slot is in one list at most, and leaves it when it
+  // shows another address or no structure (rt_slots_not_shown). Before, a slot stayed in every
+  // list it was ever in, and each move of a top level made all of them again: 113 million slots
+  // by frame 7500 (run move-trylock-sites), the list grown past what one allocation could get (the
+  // "bad allocation" in remake_views that ended runs play-one-home and move-trylock-sites).
+  std::map<std::pair<const void*, uint32_t>, uint64_t> slot_shows;
   std::vector<std::pair<const void*, uint32_t>> remade;                     // to make again
   // Places views of a top level may still show (it moved or ended), by its address: let go once
   // its views are queued to be made again (retire_now), when the next scan makes them.
@@ -1095,6 +1101,21 @@ Ticket::~Ticket() {
 
 void retire(std::shared_ptr<Lease> lease) {
   if (lease) bindings_release_after_lists(std::shared_ptr<void>(std::move(lease)));
+}
+
+// The slot leaves the list of the address it showed (under the lock).
+void slot_leaves(State& s, const std::pair<const void*, uint32_t>& key) {
+  const auto it = s.slot_shows.find(key);
+  if (it == s.slot_shows.end()) return;
+  if (const auto list = s.shown.find(it->second); list != s.shown.end()) {
+    std::vector<std::pair<const void*, uint32_t>>& slots = list->second;
+    if (const auto at = std::find(slots.begin(), slots.end(), key); at != slots.end()) {
+      *at = slots.back();
+      slots.pop_back();
+    }
+    if (slots.empty()) s.shown.erase(list);
+  }
+  s.slot_shows.erase(it);
 }
 
 // The views of the structure at `at` are to be made again: the places they showed before go once
@@ -2193,8 +2214,12 @@ bool rt_structure_view(const void* heap, uint32_t slot, uint64_t title, D3D12_CP
   State& s = state();
   std::lock_guard g(s.lock);
   begin(s);
-  std::vector<std::pair<const void*, uint32_t>>& slots = s.shown[title];
-  if (std::find(slots.begin(), slots.end(), std::make_pair(heap, slot)) == slots.end()) slots.emplace_back(heap, slot);
+  const std::pair<const void*, uint32_t> key(heap, slot);
+  if (const auto shows = s.slot_shows.find(key); shows == s.slot_shows.end() || shows->second != title) {
+    slot_leaves(s, key);
+    s.shown[title].push_back(key);
+    s.slot_shows.emplace(key, title);
+  }
   if (!s.empty_top) return false;  // made null: made again once the empty top level is built (ensure_empties)
   D3D12_GPU_VIRTUAL_ADDRESS va = s.empty_top->va;
   // AMERICAS_RT_VIEWS=empty (diagnosis): every view shows the empty top level, the structures
@@ -2266,6 +2291,14 @@ D3D12_GPU_VIRTUAL_ADDRESS rt_positions_table(uint64_t title) {
 
 bool rt_remade_waiting() { return state().pending.load(std::memory_order_acquire); }
 
+void rt_slots_not_shown(const std::vector<std::pair<const void*, uint32_t>>& slots) {
+  if (slots.empty()) return;
+  State& s = state();
+  std::lock_guard g(s.lock);
+  for (const auto& key : slots) slot_leaves(s, key);
+  g_counts.not_shown.fetch_add(slots.size(), std::memory_order_relaxed);
+}
+
 std::vector<std::pair<const void*, uint32_t>> rt_take_remade() {
   State& s = state();
   if (!s.pending.load(std::memory_order_acquire)) return {};
@@ -2317,9 +2350,11 @@ std::string rt_counts() {
   // levels' places waiting for their views (retire_at), and the oldest top level alive's age.
   uint64_t pinned = 0, pinned_bytes = 0, retired = 0, retired_bytes = 0, oldest_ms = 0;
   uint64_t earlier = 0, earlier_bytes = 0;  // structures' earlier places (built, while a later one's build has not been seen run)
+  uint64_t slots_showing = 0;
   {
     State& s = state();
     std::lock_guard g(s.lock);
+    slots_showing = s.slot_shows.size();
     std::unordered_set<const Lease*> alive, seen;
     for (const auto& [at, st] : s.structures) {
       (st.top ? tops : bottoms) += 1;
@@ -2379,7 +2414,8 @@ std::string rt_counts() {
          "; updates and copies from a place whose build had not run " + std::to_string(unbuilt_sources) +
          "; barriers between one call's builds over one place " + n(g_counts.ordered) + "; post-build sizes not shown " +
          n(g_counts.posts_unreached) + "; views: of host structures " + n(g_counts.views_host) + ", empty " + n(g_counts.views_empty) +
-         ", made again " + n(g_counts.remade) + "; hit-triangle positions " + format_bytes(positions_used) + " in " + std::to_string(positions_ranges) +
+         ", made again " + n(g_counts.remade) + " (slots found showing no structure any more, let go " + n(g_counts.not_shown) +
+         "; slots showing one now " + std::to_string(slots_showing) + "); hit-triangle positions " + format_bytes(positions_used) + " in " + std::to_string(positions_ranges) +
          " ranges (" + format_bytes(positions_mapped) + " mapped); the calls' buffers waiting in the pool " + std::to_string(pooled) + " (" +
          format_bytes(pooled_bytes) + "), let go idle " + std::to_string(let_go) + " (" + format_bytes(let_go_bytes) + "); CPU time in the calls: prebuild " +
          ms(0) + ", build " + ms(1) + ", rehydrate " + ms(2) + ", copy " + ms(3);

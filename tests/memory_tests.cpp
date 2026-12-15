@@ -418,12 +418,13 @@ void fake_card_read(int64_t code, uint8_t* to) {
   else std::memcpy(to, it->second.data(), kPage64K);
 }
 void fake_card_moved(int64_t, bool homed, const std::vector<std::pair<uint64_t, uint64_t>>&) { ++(homed ? g_card.homed : g_card.unhomed); }
-bool fake_card_move(int64_t, int64_t to, const uint8_t* bytes, bool) {
+int fake_card_move(int64_t, int64_t to, const uint8_t* bytes, bool) {
   g_card.pages[to].assign(bytes, bytes + kPage64K);
   ++g_card.moves;
-  return true;
+  return 1;
 }
-const TitleMemory::CardHomes kFakeCard{&fake_card_write, &fake_card_read, &fake_card_moved, &fake_card_move};
+void fake_card_wait() {}
+const TitleMemory::CardHomes kFakeCard{&fake_card_write, &fake_card_read, &fake_card_moved, &fake_card_move, &fake_card_wait};
 
 }  // namespace
 

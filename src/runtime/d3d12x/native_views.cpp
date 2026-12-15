@@ -2717,16 +2717,21 @@ static void make_written(bool background) {
     // Views of ray-tracing structures whose place changed (a build at a new place ran on the GPU,
     // the structure ended, the host's empty one was built): their words zeroed, so this scan makes
     // them again. A slot the title has written another view into since is left as it is.
+    std::vector<std::pair<const void*, uint32_t>> not_shown;
     for (const auto& [heap, slot] : rt_take_remade()) {
       HostHeap* h = nullptr;
       for (const auto& [address, held] : n.heaps) {
         if (held.get() == heap) h = held.get();
       }
-      if (!h || !h->heap || slot >= std::min(h->count, h->host_count)) continue;
-      if (h->slots[slot].made != kRangeStructure + 1) continue;  // made as something else since
+      // Gone, or made as something else since: it leaves its structure's list.
+      if (!h || !h->heap || slot >= std::min(h->count, h->host_count) || h->slots[slot].made != kRangeStructure + 1) {
+        not_shown.emplace_back(heap, slot);
+        continue;
+      }
       std::memset(h->words(slot), 0, h->size);  // (made stays: the scan makes it as a structure again)
       if (h->marked) descriptors_written(h->address + uint64_t{slot} * h->size, h->size);
     }
+    rt_slots_not_shown(not_shown);
   }
   // The compare without the lock, the making with it alone. Held alone for the whole scan (4-6 ms,
   // ~66 scans a second in the world), the title's recording threads waited on every scan (run 82:

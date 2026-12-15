@@ -2295,39 +2295,42 @@ void card_home_moved(int64_t code, bool homed, const std::vector<std::pair<uint6
 // `from` (the title's GPU page mappings, pool_page_names) names `to` from then on; `from`'s upload
 // marks end and its page leaves our mirror view's working set (title memory resets it next). Under
 // the title memory's lock (alone).
-bool card_home_move(int64_t from, int64_t to, const uint8_t* bytes, bool whole) {
-  if (from > -2 || to > -2) return false;
+int card_home_move(int64_t from, int64_t to, const uint8_t* bytes, bool whole) {
+  if (from > -2 || to > -2) return 0;
   GpuMemory& m = memory();
   const uint64_t fi = static_cast<uint64_t>(-2 - from), ti = static_cast<uint64_t>(-2 - to);
   const uint64_t fc = fi / GpuMemory::kLazyChunkPages, fp = fi % GpuMemory::kLazyChunkPages;
   const uint64_t tc = ti / GpuMemory::kLazyChunkPages, tp = ti % GpuMemory::kLazyChunkPages;
-  std::lock_guard g(m.lock);
+  // Not waited for under the title memory's lock (CardHomes::move): -1, and the caller waits with
+  // no lock held (card_home_wait).
+  std::unique_lock g(m.lock, std::try_to_lock);
+  if (!g.owns_lock()) return -1;
   GpuMemory* r = ready();
-  if (!r || !r->homes_on) return false;
+  if (!r || !r->homes_on) return 0;
   const auto from_chunk = [&]() -> GpuMemory::LazyChunk* {
     const auto it = r->lazy_chunks.find(fc);
     return it != r->lazy_chunks.end() && it->second.window != UINT32_MAX && fp < it->second.pages ? &it->second : nullptr;
   };
   if (GpuMemory::LazyChunk* c = from_chunk()) {
     // Its copy holds bytes the GPU wrote that RAM has not: kept where the write leaves them.
-    if (!whole && c->gpu_wrote[fp]) return ++r->moves_refused[0], false;
+    if (!whole && c->gpu_wrote[fp]) return ++r->moves_refused[0], 0;
   }
   // Copies being recorded read its mirror page without the lock; planned ones will.
-  if (r->lazy_reading.count(fi)) return ++r->moves_refused[1], false;
+  if (r->lazy_reading.count(fi)) return ++r->moves_refused[1], 0;
   const auto planned = [fi](const std::vector<GpuMemory::LazyCopy>& plan) {
     return std::any_of(plan.begin(), plan.end(), [fi](const GpuMemory::LazyCopy& c) { return c.index == fi; });
   };
-  if (planned(r->upload_plan) || planned(r->rebuild_plan)) return ++r->moves_refused[2], false;
+  if (planned(r->upload_plan) || planned(r->rebuild_plan)) return ++r->moves_refused[2], 0;
   // `to`'s card page (as card_home_write makes one: a card page it kept as its copy, else a new
   // one, any other copy it had given back).
-  if (r->lazy_window(tc) == UINT32_MAX) return ++r->moves_refused[3], false;
+  if (r->lazy_window(tc) == UINT32_MAX) return ++r->moves_refused[3], 0;
   GpuMemory::LazyChunk& ct = r->lazy_chunks[tc];
-  if (!ct.vram || tp >= ct.pages) return ++r->moves_refused[3], false;
+  if (!ct.vram || tp >= ct.pages) return ++r->moves_refused[3], 0;
   int32_t t = ct.tile[tp];
   if (!ct.home[tp]) {
     if (!(t >= 0 && r->home_cpu(t))) {
       const int32_t fresh = r->take_home_tile();
-      if (fresh < 0) return ++r->moves_refused[3], false;
+      if (fresh < 0) return ++r->moves_refused[3], 0;
       if (t >= 0) {
         --r->tiles_used[r->tile_heaps[t / GpuMemory::kTilesPerHeap].kind];
         r->free_tiles.push_back(t);
@@ -2365,10 +2368,12 @@ bool card_home_move(int64_t from, int64_t to, const uint8_t* bytes, bool whole) 
     c->gpu_wrote[fp] = 0;
     if (c->mirror) VirtualUnlock(const_cast<uint8_t*>(c->mirror) + fp * kPage, kPage);
   }
-  return true;
+  return 1;
 }
 
-const mem::TitleMemory::CardHomes kCardHomes{&card_home_write, &card_home_read, &card_home_moved, &card_home_move};
+void card_home_wait() { std::lock_guard g(memory().lock); }
+
+const mem::TitleMemory::CardHomes kCardHomes{&card_home_write, &card_home_read, &card_home_moved, &card_home_move, &card_home_wait};
 
 // Opens the pool once it exists (the title makes it when it first asks for pages). The section
 // is asked for before the GPU memory's lock is taken: the title memory's lock comes first.

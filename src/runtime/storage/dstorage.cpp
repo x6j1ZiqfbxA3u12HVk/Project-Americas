@@ -670,7 +670,10 @@ void worker() {
 Scheduler& scheduler() {
   static Scheduler* const s = [] {
     auto* sch = new Scheduler;
-    const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
+    // A worker per hardware thread (no cap of our own): requests come in bursts, and with half as
+    // many a burst's requests waited 30-700 ms for a worker on average while the workers were
+    // busy 7-26% of the time (run slot-views, the timing line below).
+    const unsigned n = std::max(std::thread::hardware_concurrency(), 2u);
     for (unsigned i = 0; i < n; ++i) {
       sch->workers.emplace_back(&worker);
       SetThreadDescription(sch->workers.back().native_handle(), L"americas dstorage");

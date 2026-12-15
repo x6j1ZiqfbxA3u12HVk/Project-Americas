@@ -187,7 +187,11 @@ class TitleMemory {
     // `from` names `to`, and `from`'s marks end. False, nothing changed, when it cannot: no card page
     // for it, copies being recorded read `from`, or `from`'s copy holds GPU writes RAM has not and
     // the storage write leaves part of the page (`whole` false). Under the title memory's lock (alone).
-    bool (*move)(int64_t from, int64_t to, const uint8_t* bytes, bool whole);
+    // 1 moved, 0 refused, -1 the GPU side's lock was held (it is not waited for under the title
+    // memory's lock: the upkeep holds it for milliseconds, and the move held everything with it,
+    // 2 ms a move in run index-lock-8workers); `wait` then waits for it with no lock held.
+    int (*move)(int64_t from, int64_t to, const uint8_t* bytes, bool whole);
+    void (*wait)();
   };
   void set_card_homes(const CardHomes* homes) { homes_.store(homes, std::memory_order_release); }
   // Whether the page a title view shows at `address` lives on the card. Without the lock.
@@ -340,8 +344,11 @@ class TitleMemory {
   // One home (memory-plan.md 11, the move). A lazy page's slot (slot(): lazy_slot_).
   std::vector<uint32_t> lazy_slot_;
   // Each slot's views: the address of the slot's page in each (map_view and unmap keep them), so a
-  // page's views are found without walking every view.
+  // page's views are found without walking every view. Written under mutex_ (exclusive) and
+  // slot_views_lock_; views_of_pages reads it under slot_views_lock_ alone, so it does not wait for
+  // the moves, which hold mutex_ over their unmaps and maps.
   std::vector<std::vector<uint64_t>> slot_views_;
+  mutable std::mutex slot_views_lock_;
   uint64_t spare_hint_ = 0;
   bool spare_none_ = false;  // the last search found no free page with a fresh slot (free_pages clears it)
   // Under the lock alone: a free lazy page whose slot was never committed, is not on the card and is
@@ -351,10 +358,16 @@ class TitleMemory {
   // the page swaps slots with a free page whose slot was never committed, its bytes (the RAM page's,
   // the write's over them) go to that slot's card page, its views are mapped from the new slot, and
   // the old slot's RAM is given back. False when the page stays in RAM. `*slot`: the page's slot.
-  bool move_to_card(const CardHomes* homes, uint64_t index, uint64_t within, const uint8_t* data, uint64_t n, uint64_t* slot_now);
+  // 1 on the card, 0 in RAM, -1 the GPU side busy (nothing changed: try again once it is free).
+  int move_to_card(const CardHomes* homes, uint64_t index, uint64_t within, const uint8_t* data, uint64_t n, uint64_t* slot_now);
   // Under the lock (shared): a storage write's RAM page committed through our view if it is not.
   bool commit_slot(uint64_t slot);
   std::atomic<uint64_t> moves_{0}, moves_no_slot_{0}, moves_refused_{0};
+  std::atomic<uint64_t> moves_held_us_{0}, move_batches_{0};  // the moves' time under mutex_ (exclusive)
+  std::atomic<uint64_t> moves_busy_{0}, moves_busy_gave_up_{0};  // the GPU side busy: tried again, left in RAM
+  // A move's parts under mutex_, in microseconds: the partner's search, the GPU side, the views
+  // mapped again, the old page's RAM given back (atomic: the memory line reads them without it).
+  std::atomic<uint64_t> move_part_us_[4] = {};
   // Code addresses (ours: the first frame outside the C runtime and ntdll, whose memcpy the access
   // is usually in, and the frame that called it) and how often each was seen.
   struct Sites {

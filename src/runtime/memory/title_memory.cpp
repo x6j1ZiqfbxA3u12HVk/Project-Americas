@@ -11,6 +11,7 @@
 #include <iterator>
 #include <bit>
 #include <cstdio>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <shared_mutex>
@@ -601,7 +602,10 @@ bool TitleMemory::ensure_pool() {
   mirrored_.assign((capacity_ + 63) / 64, 0);
   lazy_slot_.resize(lazy_pages_);
   for (uint64_t i = 0; i < lazy_pages_; ++i) lazy_slot_[i] = static_cast<uint32_t>(i);
-  slot_views_.assign(slot_end(), {});
+  {
+    std::lock_guard index(slot_views_lock_);
+    slot_views_.assign(slot_end(), {});
+  }
   slot_of_.resize(capacity_ - lazy_pages_);
   owner_of_.resize(capacity_ - lazy_pages_);
   for (uint64_t k = 0; k < capacity_ - lazy_pages_; ++k) slot_of_[k] = owner_of_[k] = static_cast<uint32_t>(k);
@@ -950,7 +954,10 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first) {
     return false;
   }
   views_[at] = View{len, first};
-  for (uint64_t k = 0; k < pages && first + k < slot_views_.size(); ++k) slot_views_[first + k].push_back(at + k * kPage);
+  {
+    std::lock_guard index(slot_views_lock_);
+    for (uint64_t k = 0; k < pages && first + k < slot_views_.size(); ++k) slot_views_[first + k].push_back(at + k * kPage);
+  }
   note_view_slots(at, pages, first, true);
   if (listener_) listener_(at, pages, pool_page_code(first), slot_kind(first) == 2);
   uint64_t low = views_low_.load(), high = views_high_.load();
@@ -1073,7 +1080,9 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip,
 void TitleMemory::views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const {
   out.clear();
   if (indices.empty()) return;
-  std::shared_lock lock(mutex_);
+  // Not mutex_: the moves hold it over their unmaps and maps, and with it this call took 11.9 ms
+  // (run slot-views). lazy_pages_ and capacity_ are set once, before any view.
+  std::unique_lock index(slot_views_lock_);
   // The lazy section's pages as slots: its own are theirs, those after them mirrored slots (the
   // order stays sorted).
   std::vector<uint64_t> slots(indices);
@@ -1086,6 +1095,7 @@ void TitleMemory::views_of_pages(const std::vector<uint64_t>& indices, std::vect
   for (const uint64_t s : slots) {
     if (s < slot_views_.size()) at.insert(at.end(), slot_views_[s].begin(), slot_views_[s].end());
   }
+  index.unlock();
   std::sort(at.begin(), at.end());
   for (const uint64_t from : at) {
     if (!out.empty() && out.back().second == from) {
@@ -1150,11 +1160,14 @@ void TitleMemory::unmap(uint64_t base, uint64_t size) {
   for (; it != views_.end() && it->first < end; ++it) hit.push_back(*it);
   for (const auto& [at, v] : hit) {
     views_.erase(at);
-    for (uint64_t k = 0; k < v.size / kPage && v.first + k < slot_views_.size(); ++k) {
-      std::vector<uint64_t>& l = slot_views_[v.first + k];
-      if (const auto found = std::find(l.begin(), l.end(), at + k * kPage); found != l.end()) {
-        *found = l.back();
-        l.pop_back();
+    {
+      std::lock_guard index(slot_views_lock_);
+      for (uint64_t k = 0; k < v.size / kPage && v.first + k < slot_views_.size(); ++k) {
+        std::vector<uint64_t>& l = slot_views_[v.first + k];
+        if (const auto found = std::find(l.begin(), l.end(), at + k * kPage); found != l.end()) {
+          *found = l.back();
+          l.pop_back();
+        }
       }
     }
     note_view_slots(at, v.size / kPage, v.first, false);
@@ -1306,14 +1319,32 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
     }
     // One home (memory-plan.md 11, the move): a lazy page in RAM goes to the card, under the lock
     // alone (its views change), all of this write's at once.
-    if (!in_ram.empty()) {
-      std::unique_lock lock(mutex_);
-      for (const size_t k : in_ram) {
-        uint64_t within = 0, done = 0;
-        const uint64_t n = part(k, &within, &done);
-        card[k] = move_to_card(homes, page[k], within, data + done, n, &index[k]);
-        codes[k] = pool_page_code(index[k]);
+    // The GPU side busy (its lock held by the upkeep): the lock let go, waited for with none held,
+    // and tried again; past a few tries the page stays in RAM this time.
+    for (int tries = 0; !in_ram.empty(); ++tries) {
+      std::vector<size_t> busy;
+      {
+        std::unique_lock lock(mutex_);
+        const auto held = std::chrono::steady_clock::now();
+        for (const size_t k : in_ram) {
+          uint64_t within = 0, done = 0;
+          const uint64_t n = part(k, &within, &done);
+          const int moved = move_to_card(homes, page[k], within, data + done, n, &index[k]);
+          if (moved < 0) busy.push_back(k);
+          card[k] = moved > 0;
+          codes[k] = pool_page_code(index[k]);
+        }
+        moves_held_us_ += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - held).count());
+        ++move_batches_;
       }
+      moves_busy_ += busy.size();
+      if (busy.empty() || tries == 3) {
+        moves_busy_gave_up_ += busy.size();
+        break;
+      }
+      homes->wait();
+      in_ram = std::move(busy);
     }
   }
   std::vector<uint64_t> ram;
@@ -1415,14 +1446,21 @@ uint64_t TitleMemory::free_page_with_fresh_slot() {
   return UINT64_MAX;
 }
 
-bool TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t within, const uint8_t* data, uint64_t n, uint64_t* slot_now) {
+int TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t within, const uint8_t* data, uint64_t n, uint64_t* slot_now) {
   // Where the page is now: another storage thread's move may have taken it to the card already
   // (then this write goes there), or the title freed it meanwhile (its bytes go to RAM, as before).
   if (index >= lazy_pages_ || !test_bit(allocated_, index)) return false;
   const uint64_t from = lazy_slot_[index];
   *slot_now = from;
   if (test_bit(homed_, from) || !test_bit(committed_, from)) return write_card_page(homes, from, within, data, n, true);
+  using clock = std::chrono::steady_clock;
+  const auto us = [](clock::time_point a, clock::time_point b) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+  };
+  const auto t0 = clock::now();
   const uint64_t j = free_page_with_fresh_slot();
+  const auto t1 = clock::now();
+  move_part_us_[0] += us(t0, t1);
   if (j == UINT64_MAX) {
     ++moves_no_slot_;
     return false;
@@ -1438,9 +1476,12 @@ bool TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t 
     std::memcpy(bytes.get() + within, data, n);
     page_bytes = bytes.get();
   }
-  if (!homes->move(pool_page_code(from), pool_page_code(to), page_bytes, whole)) {
-    ++moves_refused_;
-    return false;
+  const int moved = homes->move(pool_page_code(from), pool_page_code(to), page_bytes, whole);
+  const auto t2 = clock::now();
+  move_part_us_[1] += us(t1, t2);
+  if (moved <= 0) {
+    if (moved == 0) ++moves_refused_;
+    return moved;
   }
   set_bit(homed_, to);
   ++homed_count_;
@@ -1463,12 +1504,15 @@ bool TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t 
     end = at + kPage;
   }
   homes->moved(pool_page_code(to), true, views);
+  const auto t3 = clock::now();
+  move_part_us_[2] += us(t2, t3);
   // The old slot's RAM given back (the probe: VirtualUnlock on every view of it, then MEM_RESET; the
   // title's views of it are gone, the GPU side let its mirror's page go): its commit stays, for the
   // free page that now has it.
   uint8_t* old_page = host_view_of(from);
   VirtualUnlock(old_page, kPage);
   VirtualAlloc(old_page, kPage, MEM_RESET, PAGE_READWRITE);
+  move_part_us_[3] += us(t3, clock::now());
   ++moves_;
   return true;
 }
@@ -1686,7 +1730,11 @@ std::string TitleMemory::card_homes_line() const {
          ", the game " + n(ram_writes_by_[kByGame]) + ", us " + n(ram_writes_by_[kByUs]) + ", storage " + n(ram_writes_by_[kByStorage]) +
          ", kernel calls " + n(ram_writes_by_[kByKernel]) + ", fills " + n(ram_writes_by_[kByFill]) +
          "; moved from RAM to the card by storage writes over them (memory-plan 11) " + n(moves_) + " (" + format_bytes(moves_.load() * kPage) +
-         " of RAM given back), not moved for want of a free fresh slot " + n(moves_no_slot_) + ", refused by the GPU side " + n(moves_refused_);
+         " of RAM given back; " + n(move_batches_) + " batches held the lock " + std::to_string(moves_held_us_.load() / 1000) +
+         " ms: the partner's search " + std::to_string(move_part_us_[0].load() / 1000) + " ms, the GPU side " + std::to_string(move_part_us_[1].load() / 1000) +
+         " ms, views mapped again " + std::to_string(move_part_us_[2].load() / 1000) + " ms, RAM given back " + std::to_string(move_part_us_[3].load() / 1000) +
+         " ms; the GPU side busy " + n(moves_busy_) + " times, left in RAM after tries " + n(moves_busy_gave_up_) +
+         "), not moved for want of a free fresh slot " + n(moves_no_slot_) + ", refused by the GPU side " + n(moves_refused_);
 }
 
 
