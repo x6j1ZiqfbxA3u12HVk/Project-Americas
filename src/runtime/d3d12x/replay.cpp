@@ -62,6 +62,10 @@
 //                      "count"
 //   stats <texts>      a replay, then the statistics of the targets whose label holds one of the
 //                      comma-separated texts (NaN / infinite / negative counts; 1x1 values), no pictures
+//   taps <k,...> <texts> one replay of the whole frame, the targets whose label holds one of
+//                      the texts copied right after each command named (numbered as "upto"
+//                      counts), their statistics and pictures in logs\lab\taps, labelled
+//                      "tap <k>: ..."; several steps of a pass from one replay
 //   upto <k> <texts>   a replay of only the first k draws and dispatches, then "stats <texts>"
 //                      with the named targets' pictures in logs\lab\upto-<k>; names the k-th and
 //                      the next (bisect which operation writes a target)
@@ -401,7 +405,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, upto <k> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, reupload, peek <address> <bytes>, peek-gpu <address> <bytes>, set NAME=VALUE, profile [n], resume [n], count-live <texts> [n], quit",
+       "<name>, dump, stats <texts>, upto <k> <texts>, taps <k,...> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, reupload, peek <address> <bytes>, peek-gpu <address> <bytes>, set NAME=VALUE, profile [n], resume [n], count-live <texts> [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -639,6 +643,58 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         force_target_dumps(false);
         show(nullptr);
         logf("lab: upto %llu (%zu targets zeroed first): %s", static_cast<unsigned long long>(k), cleared, op_limit_report().c_str());
+      } else if (what == "taps") {
+        // One replay of the whole frame, with the targets whose label holds one of the texts
+        // copied right after each of the commands named (numbered as "upto" counts): what each
+        // step of a pass did to them, from one replay (a frame's later replays start from what
+        // the earlier ones left in its buffers: counters, appended lists).
+        std::string at, only;
+        words >> at >> only;
+        std::vector<uint64_t> ranks;
+        for (size_t from = 0; from < at.size();) {
+          const size_t end = std::min(at.find(',', from), at.size());
+          if (end > from) ranks.push_back(std::strtoull(at.substr(from, end - from).c_str(), nullptr, 10));
+          from = end + 1;
+        }
+        const std::filesystem::path to = dir / "taps";
+        std::filesystem::remove_all(to, e);  // (the last taps': other places, other targets)
+        std::filesystem::create_directories(to, e);
+        force_target_dumps(true, to.string(), "tap ", true);
+        note_targets();
+        const auto found = noted_targets(only.empty() ? std::string("0x") : only);
+        std::vector<ReplayTap> taps;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> copies;
+        std::vector<std::pair<DXGI_FORMAT, std::string>> labels;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        for (const uint64_t k : ranks) {
+          for (const auto& [from, view, label] : found) {
+            const D3D12_RESOURCE_DESC d = from->GetDesc();
+            Microsoft::WRL::ComPtr<ID3D12Resource> copy;
+            if (!gpu || FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&copy)))) {
+              logf("lab: taps: no copy of %s could be made", label.c_str());
+              continue;
+            }
+            taps.push_back({k, from, copy.Get()});
+            copies.push_back(copy);
+            labels.emplace_back(view, "tap " + std::to_string(k) + ": " + label);
+          }
+        }
+        if (taps.empty()) {
+          force_target_dumps(false);
+          logf("lab: taps: no target of the frame's labels holds \"%s\", or no places named", only.c_str());
+        } else {
+          arm_replay_taps(taps);
+          double cpu = 0, all = 0;
+          replay(&cpu, &all);
+          const size_t taken = replay_taps_taken();
+          for (size_t i = 0; i < copies.size(); ++i) note_frame_target(copies[i].Get(), labels[i].first, labels[i].second);
+          dump_frame_targets();
+          force_target_dumps(false);
+          show(nullptr);
+          logf("lab: taps: %zu targets at %zu places, %zu copies taken of %zu (a place whose command is in no host list takes none), pictures in %s",
+               found.size(), ranks.size(), taken, taps.size(), to.string().c_str());
+        }
       } else if (what == "reload") {
         std::string prefix;
         words >> prefix;

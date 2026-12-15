@@ -18,6 +18,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "runtime/d3d12x/commands.h"
@@ -221,6 +222,17 @@ void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::st
     if (t.resource.Get() == resource) return;
   }
   g_targets.push_back({resource, view, label});  // every one the frame binds (read back one at a time)
+}
+
+bool label_matches(const std::string& label, const std::string& only);
+
+std::vector<std::tuple<ID3D12Resource*, DXGI_FORMAT, std::string>> noted_targets(const std::string& only) {
+  std::vector<std::tuple<ID3D12Resource*, DXGI_FORMAT, std::string>> out;
+  std::lock_guard g(g_lock);
+  for (const Target& t : g_targets) {
+    if (label_matches(t.label, only)) out.emplace_back(t.resource.Get(), t.view, t.label);
+  }
+  return out;
 }
 
 std::vector<Target> g_uavs;  // small UAV textures: read back with every dump

@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace am::rt::d3d12x {
@@ -197,6 +198,16 @@ bool arm_draw_counts(const std::string& text);
 // frame's command count, and names the last operation run and the next.
 void arm_op_limit(uint64_t k);
 std::string op_limit_report();
+// Frame lab "taps": during the next replay, right after the command at each tap's place in the
+// GPU's order (numbered as "upto" counts), `from` (a target) copied into `to` (a texture of the
+// lab's, made like it, left in COMMON); replay_taps_taken disarms and says how many were copied.
+struct ReplayTap {
+  uint64_t rank;
+  ID3D12Resource* from;
+  ID3D12Resource* to;
+};
+void arm_replay_taps(std::vector<ReplayTap> taps);
+size_t replay_taps_taken();
 // The armed counts logged (the GPU idle), in the order the draws were recorded; disarms. `last`:
 // the last 400 (the lab's "count-live": the frames the title ran since, the captured one last),
 // else the first 400.
@@ -208,6 +219,9 @@ void note_frame_target(ID3D12Resource* resource, DXGI_FORMAT view, const std::st
 // AMERICAS_DUMP_TARGETS: a small texture shaders write, read back with every dump (its values logged).
 void note_uav_texture(ID3D12Resource* resource, DXGI_FORMAT format, const std::string& label);
 void dump_frame_targets();
+// The frame lab: the targets noted for the next dump whose label holds one of the comma-separated
+// texts (all with none): resource, the format the title draws it as, label.
+std::vector<std::tuple<ID3D12Resource*, DXGI_FORMAT, std::string>> noted_targets(const std::string& only);
 // The frame lab: the targets of the last dump whose label holds one of the comma-separated texts
 // zeroed (CopyResource from a zeroed twin), done before it returns; how many.
 size_t clear_dumped_targets(const std::string& only);

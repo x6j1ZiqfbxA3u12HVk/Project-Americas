@@ -110,3 +110,36 @@ lands at the GPU's address, window B, which shows the same physical pages as win
 - **vodka's pointer redirection**: it needs hooks in the title's water functions and its
   texture-lock path, and it gives two addresses for one texture. Landing at the texture's own
   address serves every reader, including those we have not found.
+
+## The near water (run lab-snapshot2, 2026-12-15): what the lab showed
+
+- The user: the water near the player "sometimes spawns ... and other times don't, like it
+  flicker". Frozen frame 4749 has none; its replay draws the frame the same way (no water). So
+  the commands are the same each time; what changes is data the frame reads.
+- The frame's water chain (names from `cache\shaders\xdump\summary.tsv`, commands numbered as in
+  `logs\lab\commands.txt`): CS_ClearWaterPatches (19532), CS_GenerateWaterPatchWritingJobs_
+  WithLODStitching (19538, 628 groups), CS_ExecuteWaterPatchWritingJobs_WithLODStitching
+  (19549, indirect), CS_ClearWaterPatches (19550), CS_CullWaterPatchesUsingCalmingInfo (19559,
+  indirect), then PS_RasterizeWaterIndirectHW_MeshBased_NoOffset (7 draws, 19576-19594) and
+  PS_RasterizeWaterIndirectHW_DepthOffset (indirect, 19601) into targets #2b4c (f57), #1d2c
+  (f34) and depth #298c. Every Barrier with a count is a full UAV barrier on the host, so the
+  chain has no missing barrier.
+- The frame as the title ran it left #2b4c covering the whole sea up to the boat (92.6% of
+  pixels), and no other command of the frame binds #2b4c as a target (only 19569): the water
+  surface is rasterized near the shore, and the gap comes later (the water's
+  resolve: CS_Classification_Water, CS_Tiling_Generate_Water, CS_ResolveGBuffer_Water,
+  PS_ResolveWaterSurface, the upscale and temporal resolves). Next: stats of the water resolve's
+  targets at their commands, in one capture.
+- vodka keeps CS_CullWaterPatchesUsingCalmingInfo in its list of programs whose idle lanes read
+  LDS (`crates/larp-shader/src/emit/by_hash/idle_lds_reads.rs`): a fault of its translator's
+  flattened form; our lift keeps the console's branches.
+- A start snapshot for the lab (what shaders may write copied at the capture and put back before
+  each replay) was built and removed. The title's CPU threads keep running in the lab, and the
+  buffer views reach CPU data: many V#s give the most records a count holds, and the host buffer
+  under them is a window over a whole pool of title memory. Putting the snapshot back rolled the
+  CPU's objects back: the title crashed at +0x4da9515 (an object found by an index it keeps,
+  through 0x4da95c0, came back null) right after the restore, twice (runs lab-water, lab-water2;
+  never in a lab session without it). Title memory is never written back while the title runs.
+- Instead the lab's `taps <k,...> <texts>`: one replay of the whole frame, with the targets
+  copied right after each command named, so the steps of a pass are read from the first replay
+  (the reliable one) and none follows it.

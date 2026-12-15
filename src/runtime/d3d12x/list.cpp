@@ -1540,6 +1540,25 @@ uint64_t g_ops_seen = 0, g_ops_ran = 0, g_op_commands = 0;  // (under g_op_lock)
 uint64_t g_op_last_rank = 0, g_op_next_rank = UINT64_MAX;
 std::string g_op_last, g_op_next;
 thread_local uint64_t t_op_rank = UINT64_MAX;  // the command being recorded: its place in the GPU's order
+// Frame lab "taps" (arm_replay_taps): the copies the next replay makes, by place (under g_op_lock
+// while armed; the replay reads them on its own thread).
+std::vector<ReplayTap> g_taps;
+size_t g_taps_taken = 0;
+// After the command at `rank` was translated into `h`: its taps' targets copied as they are now.
+// The target goes to COPY_SOURCE in the list's states (the next draw or barrier moves it on); the
+// copy, promoted from COMMON, is put back there for the dump's readback.
+void take_taps(HostList& h, uint64_t rank) {
+  for (const ReplayTap& t : g_taps) {
+    if (t.rank != rank || !h.open || !h.list) continue;
+    host_use(h, t.from, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    h.list->CopyResource(t.to, t.from);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {t.to, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+    h.list->ResourceBarrier(1, &b);
+    ++g_taps_taken;
+  }
+}
 // Counts an operation; true when it is past the limit (left out).
 bool op_left_out(const void* pipeline, const char* kind) {
   const uint64_t limit = g_op_limit.load(std::memory_order_relaxed);
@@ -5821,6 +5840,18 @@ void arm_op_limit(uint64_t k) {
   g_op_limit = k;
 }
 
+void arm_replay_taps(std::vector<ReplayTap> taps) {
+  std::lock_guard g(g_op_lock);
+  g_taps = std::move(taps);
+  g_taps_taken = 0;
+}
+
+size_t replay_taps_taken() {
+  std::lock_guard g(g_op_lock);
+  g_taps.clear();
+  return g_taps_taken;
+}
+
 std::string op_limit_report() {
   const uint64_t limit = g_op_limit.exchange(UINT64_MAX);
   std::lock_guard g(g_op_lock);
@@ -5977,7 +6008,12 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
                        std::vector<void*>& lists) {
   // "upto": each command's place in the GPU's order (gpu_order).
   std::vector<std::vector<uint64_t>> rank;
-  if (g_op_limit.load(std::memory_order_relaxed) != UINT64_MAX) {
+  bool taps = false;
+  {
+    std::lock_guard g(g_op_lock);
+    taps = !g_taps.empty();
+  }
+  if (taps || g_op_limit.load(std::memory_order_relaxed) != UINT64_MAX) {
     uint64_t total = 0;
     rank = gpu_order(recordings, steps, &total);
     std::lock_guard g(g_op_lock);
@@ -5997,6 +6033,7 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
       l->rec.commands.push_back(r.commands[c]);
       if (!rank.empty()) t_op_rank = rank[i][c];
       forward(l, l->rec.commands.back());
+      if (taps) take_taps(l->host, rank[i][c]);
     }
     t_op_rank = UINT64_MAX;
     t0 = timed ? cpu_ticks() : 0;
