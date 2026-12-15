@@ -1,6 +1,7 @@
 #include "runtime/d3d12x/native_views.h"
 #include "core/tally.h"
 #include "runtime/d3d12x/cpu_timing.h"
+#include "runtime/d3d12x/copy_back.h"
 
 #include <wrl/client.h>
 
@@ -2240,8 +2241,60 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
   return true;
 }
 
+// The textures a bind's UAV slots hold, into `out` (copy_back.h CopyBackWrites); unknown where
+// they cannot all be told: a resource heap the programs index directly, an unbounded UAV range, a
+// UAV slot not made as one (left to the maker or the scan before the submission, which make it
+// after this bind). Buffers' slots hold no texture. Under the native lock (shared or alone), after
+// the tables' slots are made.
+static void note_uav_writes(const Native& n, const RootSignatureDesc& rs, const uint64_t* args, size_t params, CopyBackWrites* out) {
+  if (!out) return;
+  bool told = (rs.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) == 0;
+  for (size_t k = 0; k < params && told; ++k) {
+    const RootParameter& p = rs.parameters[k];
+    if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || p.ranges.empty() || !args[k]) continue;
+    const auto it = n.heaps.upper_bound(args[k]);
+    if (it == n.heaps.begin()) continue;
+    const HostHeap& h = *std::prev(it)->second;
+    if (args[k] - h.address >= uint64_t{h.count} * h.size) continue;  // (not bound: the bind is skipped)
+    const uint32_t first = static_cast<uint32_t>((args[k] - h.address) / h.size);
+    uint32_t at = 0;
+    for (const RootRange& r : p.ranges) {
+      const uint32_t start = r.table_offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? at : r.table_offset;
+      at = start + r.count;
+      if (r.type != D3D12_DESCRIPTOR_RANGE_TYPE_UAV) continue;
+      if (r.count == UINT32_MAX) {
+        told = false;
+        break;
+      }
+      for (uint32_t j = 0; j < r.count; ++j) {
+        const uint64_t slot = uint64_t{first} + start + j;
+        if (slot >= h.count || slot >= h.host_count) break;
+        const uint32_t want = range_make_type(r, j);
+        if (want == kRangeTypedUav) continue;  // a typed buffer's
+        if (!made_for(h, static_cast<uint32_t>(slot), want)) {
+          told = false;
+          break;
+        }
+        if (const uint32_t view = h.slots[slot].source) {
+          // A slot deferred to the scan (its T# not known yet: make_slot) keeps its old view, its
+          // words zeroed: the view it will hold is not known.
+          const uint32_t* w = h.words(static_cast<uint32_t>(slot));
+          if (h.size >= 32 && !(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
+            told = false;
+            break;
+          }
+          if (ID3D12Resource* t = copy_back_view_texture(view)) out->add(t);
+        }
+      }
+      if (!told) break;
+    }
+  }
+  if (!told) out->unknown = true;
+  copy_back_count_bind(told);
+}
+
 void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args, ID3D12GraphicsCommandList* list,
-                        std::vector<std::shared_ptr<void>>* keep) {
+                        std::vector<std::shared_ptr<void>>* keep, CopyBackWrites* wrote) {
   Native& n = native();
   const size_t params = std::min(rs.parameters.size(), count_args);
   // Most binds find every slot their tables read made (the scans before submissions make what the
@@ -2261,6 +2314,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
       timed = cpu_timing_start();
       if (list) refresh_shadows(n, stale, list, keep);
       else mark_bound(n, stale);
+      note_uav_writes(n, rs, args, params, wrote);
       cpu_timing_stop(kCpuTablesShadows, timed);
       n.binds_looked.fetch_add(1, std::memory_order_relaxed);
       return;
@@ -2270,6 +2324,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
       if (make_tables_shared(n, rs, args, params, stale)) {
         if (list) refresh_shadows(n, stale, list, keep);
         else mark_bound(n, stale);
+        note_uav_writes(n, rs, args, params, wrote);
         n.binds_shared.fetch_add(1, std::memory_order_relaxed);
         return;
       }
@@ -2343,6 +2398,7 @@ void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_
     }
   }
   if (list) refresh_shadows(n, stale, list, keep);
+  note_uav_writes(n, rs, args, params, wrote);
 }
 
 void native_list_begun(const ID3D12GraphicsCommandList* list) {

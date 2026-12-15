@@ -27,6 +27,8 @@
 
 namespace am::rt::d3d12x {
 
+struct CopyBackWrites;  // copy_back.h
+
 // The game runs lifted programs only, bound as a PC title binds (user, 2026-12-08): the host
 // heaps behind the title's, the title's root signatures made on the host.
 
@@ -107,8 +109,10 @@ std::string native_fault_owner(uint64_t va);
 // submission).
 // `keep` (the list's allocator's) takes a hold on each shadow the list uses, so its place is not
 // given to another shadow, nor its buffer let go, before the GPU is past the list.
+// `wrote` (while textures are copied back): the textures the tables' UAV slots hold are added,
+// or it is marked unknown where they cannot all be told (copy_back.h CopyBackWrites).
 void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count, ID3D12GraphicsCommandList* list = nullptr,
-                        std::vector<std::shared_ptr<void>>* keep = nullptr);
+                        std::vector<std::shared_ptr<void>>* keep = nullptr, CopyBackWrites* wrote = nullptr);
 // A host list begins recording: none of the shadows is refreshed in it yet.
 void native_list_begun(const ID3D12GraphicsCommandList* list);
 // From here on in `list`, the title's memory may hold what the GPU wrote: at a title barrier or

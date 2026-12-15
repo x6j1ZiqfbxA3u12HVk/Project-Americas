@@ -127,7 +127,7 @@ struct Part {
   AllocatorLease lease;  // of the allocator its host list recorded from, until submitted or dropped
   uint64_t epoch = 0;
   std::vector<std::string> dispatched;
-  std::vector<ID3D12Resource*> wrote;  // host textures it moved into a write state (copy_back.h)
+  CopyBackWrites wrote;  // what it may have written of the copied-back textures (copy_back.h)
   uint32_t from = 0, to = 0;   // its commands [from, to): their copies and value writes go with it
   uint32_t gate = UINT32_MAX;  // the wait before it (a command), none for the first
   uint32_t generation = 0;     // the device its host list was made on (present::gpu_generation)
@@ -238,9 +238,10 @@ struct HostList {
   std::shared_ptr<RecordingNames> dred_names;  // with DRED: its operations' names (note_name)
   std::string dred_roots;     // with DRED: the root views the last lifted bind set (host address, bytes to its buffer's end)
   std::vector<std::string> dispatched;  // the compute programs it runs (markers), for slow-GPU reports
-  // The host textures it moved into a write state (host_use), while any texture is copied back to
-  // title memory (copy_back.h): those of them are copied behind its submission.
-  std::vector<ID3D12Resource*> wrote;
+  // The host textures it moved into a write state (host_use) and those its lifted binds' UAV slots
+  // hold (bind_lifted), while any texture is copied back to title memory (copy_back.h): those of
+  // them are copied behind its submission.
+  CopyBackWrites wrote;
   DXGI_FORMAT targets[8] = {};  // the bound render targets' view formats
   uint32_t target_count = 0;
   // What this host list has been given (D3D12 lists inherit nothing from each other).
@@ -749,7 +750,7 @@ void host_use(HostList& h, ID3D12Resource* r, D3D12_RESOURCE_STATES state) {
   constexpr D3D12_RESOURCE_STATES kWrites = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
                                             D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_COPY_DEST |
                                             D3D12_RESOURCE_STATE_RESOLVE_DEST;
-  if ((state & kWrites) && copy_back_any() && std::find(h.wrote.begin(), h.wrote.end(), r) == h.wrote.end()) h.wrote.push_back(r);
+  if ((state & kWrites) && copy_back_any()) h.wrote.add(r);
   for (auto& [res, s] : h.states) {
     if (res != r) continue;
     if (s != state) {
@@ -1016,7 +1017,8 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
   const uint64_t* args = compute ? h.compute_args : h.args;
   const std::vector<uint32_t>* constants = compute ? h.compute_constants : h.constants;
   uint64_t timed = cpu_timing_start();
-  native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), list, &h.lease->keep);
+  native_make_tables(rs, args, std::min<size_t>(HostList::kParams, title_rs.parameters.size()), list, &h.lease->keep,
+                     copy_back_any() ? &h.wrote : nullptr);
   cpu_timing_stop(kCpuTables, timed);
   timed = cpu_timing_start();
   ID3D12DescriptorHeap* heaps[2] = {};
@@ -4891,7 +4893,7 @@ struct Piece {
   ID3D12GraphicsCommandList* host = nullptr;
   AllocatorLease* lease = nullptr;  // given back with the submission's fence once sent
   const std::vector<std::string>* dispatched = nullptr;
-  const std::vector<ID3D12Resource*>* wrote = nullptr;  // the textures it moved into a write state
+  const CopyBackWrites* wrote = nullptr;  // what it may have written of the copied-back textures
   uint32_t from = 0, to = UINT32_MAX;  // its commands (a part of the list)
   bool counted = true;                 // the list's first piece: in the frame's summary
   uint32_t generation = 0;             // the device its host list was made on
@@ -4970,9 +4972,9 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   // into their title memory (copy_back.h); the title's value writes land after them.
   CopyBackWork back;
   {
-    std::vector<const std::vector<ID3D12Resource*>*> wrote;
+    std::vector<const CopyBackWrites*> wrote;
     for (const Piece* p : sent) wrote.push_back(p->wrote);
-    if (copy_back_record(wrote, true, back)) host_lists.push_back(back.list.Get());
+    if (copy_back_record(wrote, back)) host_lists.push_back(back.list.Get());
   }
   const uint64_t u1 = c0 ? cpu_ticks() : 0;
   if (c0) cpu_timing_add(kMaxSlots + 7 + kCpuScans, scanned - u0);  // (until 2026-12-09 counted in the upkeep's)

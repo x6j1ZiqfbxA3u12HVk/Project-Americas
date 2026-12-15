@@ -92,6 +92,18 @@ console resource: the title takes a water target's address when it makes it, bef
 use makes the host texture. Only linear GPU-written textures that are marked are copied. The copy
 lands at the GPU's address, window B, which shows the same physical pages as window A.
 
+**Copies only behind the submissions that write them (2026-12-16).** Run play (frames 1,800 to
+13,500) made about 400 copies a frame, about 80 MiB, flat through the run: the 54 textures the
+CPU reads, all allowing unordered access, copied behind every submission, since every submission
+runs shaders. (Not the cause of that run's fall from 20-27 to 4-9 frames a second: the copies
+stayed flat while it fell.) Lifted programs write textures only through UAV slots of the host
+heaps, and every bind's tables are walked by native_make_tables, which knows each slot's view.
+So each bind notes the textures its UAV slots hold (the view's resource, kept by view number when
+the bindings make a texture's UAV) among the list's written textures, as host_use notes targets.
+Where a bind cannot tell, its piece is marked unknown and that submission copies as before: a
+UAV slot not made yet (left to the maker or the scan before the submission), an unbounded UAV
+range, a directly indexed resource heap. The report counts the binds each way.
+
 ## What the run must show (measured, not assumed)
 
 - Linear GPU-written textures: how many, their bytes, their flags, and where their memory lies:

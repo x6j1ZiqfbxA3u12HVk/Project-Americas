@@ -1,6 +1,7 @@
 #include "runtime/d3d12x/bindings_internal.h"
 #include "runtime/present/removal_watch.h"
 #include "runtime/d3d12x/native_views.h"
+#include "runtime/d3d12x/copy_back.h"
 #include "runtime/hle/xmem.h"
 #include "runtime/memory/title_memory.h"
 
@@ -1495,6 +1496,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
           b->device->CreateUnorderedAccessView(host, nullptr, &u, uav_slot);
           present::check_removed(b->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(host, nullptr, &u); });
           twin_uav(uav, host, &u);
+          copy_back_uav_view(uav, host);  // a bind's UAV slots holding it write `host` (copy_back.h)
           ib.uav = uav;
           ib.flags |= shader::kImageHasUav;
         }

@@ -21,6 +21,7 @@
 
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/copy_back.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/d3d12x/ray_tracing.h"
 #include "runtime/d3d12x/native_views.h"
@@ -2785,12 +2786,14 @@ uint32_t allocate_helper_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
 void release_view_slot(uint32_t index) {
   if (!index) return;
   native_view_slot_released(index);  // host slots copied from its view: made null at their next use
+  copy_back_view_released(index);
   std::lock_guard g(memory().lock);
   if (GpuMemory* m = ready()) m->release_view(index);
 }
 
 void release_unused_view_slot(uint32_t index) {
   if (!index) return;
+  copy_back_view_released(index);
   std::lock_guard g(memory().lock);
   if (GpuMemory* m = ready()) m->release_view(index);
 }

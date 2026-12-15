@@ -10,6 +10,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -33,16 +34,40 @@ void copy_back_forget_all();
 // Whether any texture is kept: list.cpp notes written textures only then.
 bool copy_back_any();
 
+// What a host list's work may have written: the host textures it moved into a write state
+// (host_use) and those its binds' UAV slots hold (native_make_tables). `unknown`: a bind whose
+// UAV slots could not all be told (a slot not made yet, an unbounded UAV range, a directly indexed
+// resource heap): its submission copies every kept texture shaders may write.
+struct CopyBackWrites {
+  std::vector<ID3D12Resource*> textures;
+  bool unknown = false;
+  void clear() {
+    textures.clear();
+    unknown = false;
+  }
+  void add(ID3D12Resource* t) {
+    if (std::find(textures.begin(), textures.end(), t) == textures.end()) textures.push_back(t);
+  }
+};
+// A texture's UAV view (the bindings' view number, as heap slots name their source) is made, or
+// its number given back: which texture a UAV slot holds, for a bind's writes.
+void copy_back_uav_view(uint32_t view, ID3D12Resource* texture);
+void copy_back_view_released(uint32_t view);
+// The texture of a UAV view; nullptr for none (a buffer's or a released view).
+ID3D12Resource* copy_back_view_texture(uint32_t view);
+// A bind's UAV slots told (each held texture noted) or not (CopyBackWrites::unknown): counted.
+void copy_back_count_bind(bool told);
+
 // The copies behind one submission, in a host list of their own.
 struct CopyBackWork {
   AllocatorLease lease;
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
   uint32_t generation = 0;
 };
-// Records into `work` the copies of the kept textures the CPU reads among `written` (moved into a
-// write state by the submission's lists), and of every such texture shaders may write when
-// `shaders_ran`. False when there is nothing to copy (or no list could be had).
-bool copy_back_record(const std::vector<const std::vector<ID3D12Resource*>*>& written, bool shaders_ran, CopyBackWork& work);
+// Records into `work` the copies of the kept textures the CPU reads among `written` (the
+// submission's lists' writes), and of every such texture shaders may write when one of them is
+// `unknown`. False when there is nothing to copy (or no list could be had).
+bool copy_back_record(const std::vector<const CopyBackWrites*>& written, CopyBackWork& work);
 // The submission with `work`'s list went to the GPU at fence `done` (0: it did not go).
 void copy_back_submitted(CopyBackWork& work, uint64_t done);
 

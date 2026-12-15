@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -67,6 +68,11 @@ struct State {
   // first use makes the host texture.
   std::unordered_set<const void*> cpu_read;
   std::atomic<uint64_t> marks{0};
+  // Every texture UAV view's texture by view number (copy_back_uav_view): a bind's UAV slots name
+  // their view, not their texture.
+  std::shared_mutex views_lock;
+  std::unordered_map<uint32_t, ID3D12Resource*> uav_views;
+  std::atomic<uint64_t> binds_told{0}, binds_unknown{0}, submissions_full{0};
 };
 
 State& state() {
@@ -166,14 +172,18 @@ void copy_back_forget(ID3D12Resource* texture) {
 
 void copy_back_forget_all() {
   State& s = state();
-  std::lock_guard g(s.lock);
-  s.kept.clear();
-  s.count.store(0, std::memory_order_release);
+  {
+    std::lock_guard g(s.lock);
+    s.kept.clear();
+    s.count.store(0, std::memory_order_release);
+  }
+  std::unique_lock g(s.views_lock);  // a reattach makes every view again
+  s.uav_views.clear();
 }
 
 bool copy_back_any() { return state().count.load(std::memory_order_acquire) != 0; }
 
-bool copy_back_record(const std::vector<const std::vector<ID3D12Resource*>*>& written, bool shaders_ran, CopyBackWork& work) {
+bool copy_back_record(const std::vector<const CopyBackWrites*>& written, CopyBackWork& work) {
   State& s = state();
   if (!s.count.load(std::memory_order_acquire)) return false;
   present::HostGpu* gpu = present::host_gpu();
@@ -195,13 +205,16 @@ bool copy_back_record(const std::vector<const std::vector<ID3D12Resource*>*>& wr
       }
       copies.push_back({k.texture, k.subs});
     };
-    for (const std::vector<ID3D12Resource*>* list : written) {
-      if (!list) continue;
-      for (ID3D12Resource* t : *list) {
+    bool unknown = false;
+    for (const CopyBackWrites* w : written) {
+      if (!w) continue;
+      unknown = unknown || w->unknown;
+      for (ID3D12Resource* t : w->textures) {
         if (auto it = s.kept.find(t); it != s.kept.end()) take(it->second);
       }
     }
-    if (shaders_ran) {
+    if (unknown) {
+      s.submissions_full.fetch_add(1, std::memory_order_relaxed);
       for (auto& [t, k] : s.kept) {
         if (k.shaders_write) take(k);
       }
@@ -289,6 +302,28 @@ void copy_back_submitted(CopyBackWork& work, uint64_t done) {
   give_host_list(std::move(work.list), work.generation);
 }
 
+void copy_back_uav_view(uint32_t view, ID3D12Resource* texture) {
+  if (!view || !texture) return;
+  State& s = state();
+  std::unique_lock g(s.views_lock);
+  s.uav_views[view] = texture;
+}
+
+void copy_back_view_released(uint32_t view) {
+  State& s = state();
+  std::unique_lock g(s.views_lock);
+  s.uav_views.erase(view);
+}
+
+ID3D12Resource* copy_back_view_texture(uint32_t view) {
+  State& s = state();
+  std::shared_lock g(s.views_lock);
+  const auto it = s.uav_views.find(view);
+  return it == s.uav_views.end() ? nullptr : it->second;
+}
+
+void copy_back_count_bind(bool told) { (told ? state().binds_told : state().binds_unknown).fetch_add(1, std::memory_order_relaxed); }
+
 void copy_back_cpu_reads(const void* console_resource) {
   if (!console_resource) return;
   State& s = state();
@@ -348,6 +383,10 @@ std::string copy_back_report() {
   for (int k = 0; k < kSkips; ++k) out += std::string(k ? ", " : " ") + kSkipNames[k] + " " + std::to_string(s.skipped[k].load());
   std::snprintf(t, sizeof t, "; the title's read Maps of GPU-written textures: linear %llu, swizzled %llu",
                 static_cast<unsigned long long>(s.read_maps_linear.load()), static_cast<unsigned long long>(s.read_maps_other.load()));
+  out += t;
+  std::snprintf(t, sizeof t, "; binds' UAV slots told %llu, not told %llu (submissions copying every texture shaders may write: %llu)",
+                static_cast<unsigned long long>(s.binds_told.load()), static_cast<unsigned long long>(s.binds_unknown.load()),
+                static_cast<unsigned long long>(s.submissions_full.load()));
   return out + t;
 }
 
