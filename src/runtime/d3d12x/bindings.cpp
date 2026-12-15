@@ -579,10 +579,12 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   // walked all ~64,000 world textures, 3-4 walks a submission with the live pick's; run 106).
   std::vector<uint32_t> dirty;
   const auto find_dirty = [&] {
+    const uint64_t walked = cpu_timing_start();
     dirty.clear();
     for (size_t k = 0; k < textures.size(); ++k) {
       if (textures[k].dirty && textures[k].resource) dirty.push_back(static_cast<uint32_t>(k));
     }
+    cpu_timing_stop(kCpuDirtyWalk, walked);
   };
   find_dirty();
   if (levels_on_demand()) {
@@ -599,6 +601,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       std::vector<const void*> heaps;  // the pool chunks the new levels' tiles lie in
     };
     std::vector<Grow> grows;
+    const uint64_t held_timed = cpu_timing_start();
     for (const uint32_t k : dirty) {
       const Texture& tex = textures[k];
       if (!tex.first_level) continue;
@@ -609,6 +612,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
                                      tsharp_first_level(tex.words, std::max<uint32_t>(tex.desc.MipLevels, 1)));
       if (held < tex.first_level) grows.push_back({k, held, tex.resource.Get(), tex.address, tex.first_level, tex.view_desc, 0, 0, false, {}});
     }
+    cpu_timing_stop(kCpuLevelsHeld, held_timed);
     ID3D12Device* const d = device.Get();
     run_on_upload_workers(grows.size(), [&grows, d](size_t n) {
       Grow& g = grows[n];

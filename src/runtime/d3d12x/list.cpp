@@ -37,6 +37,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "core/tally.h"
 #include "core/text.h"
 #include "host/dxc_compile.h"
 #include "shader/translate.h"
@@ -933,7 +934,10 @@ bool track(HostList& h, const Recording& r, const Command& c) {
   }
 }
 
-std::atomic<uint64_t> g_draws_run{0}, g_draws_skipped{0}, g_dispatches_run{0}, g_dispatches_skipped{0};
+// Statistics every recording thread adds to (Tally: a cell per processor, not one shared line).
+Tally g_draws_run, g_draws_skipped, g_dispatches_run, g_dispatches_skipped;
+// Draws and dispatches this thread recorded: an indirect call ran its work when it moved.
+thread_local uint64_t t_work_run = 0;
 
 }  // namespace
 
@@ -1268,7 +1272,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
       list->ResourceBarrier(1, &b);
     }
     timing_end(list, timed);
-    ++g_dispatches_run;
+    ++g_dispatches_run, ++t_work_run;
     return;
   }
   uint64_t gx = static_cast<uint32_t>(c.a[0]), gy = static_cast<uint32_t>(c.a[1]), gz = static_cast<uint32_t>(c.a[2]);
@@ -1309,7 +1313,7 @@ void lifted_dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command
     list->ResourceBarrier(1, &b);
   }
   timing_end(list, timed);
-  ++g_dispatches_run;
+  ++g_dispatches_run, ++t_work_run;
 }
 
 void dispatch(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const Indirect* indirect = nullptr) {
@@ -1746,7 +1750,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
     record_indirect(h, list, indirect);
     count_end(list, counted);
     timing_end(list, timed);
-    ++g_draws_run;
+    ++g_draws_run, ++t_work_run;
     return;
   }
   script_on_draw(h.pipeline, [&] { return describe_pipeline(h.pipeline); }, c.a[0] | (c.a[1] << 32));  // a scripted step may wait for it
@@ -1765,7 +1769,7 @@ void draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, const 
   }
   count_end(list, counted);
   timing_end(list, timed);
-  ++g_draws_run;
+  ++g_draws_run, ++t_work_run;
 }
 
 // DispatchMesh (list slot 129): a mesh pipeline's draw. The mesh root signature, the mesh stage's
@@ -1835,7 +1839,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
     record_indirect(h, list, indirect);
     count_end(list, counted);
     timing_end(list, timed);
-    ++g_draws_run;
+    ++g_draws_run, ++t_work_run;
     return;
   }
   static std::atomic<int> told{0};
@@ -1859,7 +1863,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
   list6->DispatchMesh(static_cast<UINT>(groups), 1, 1);
   count_end(list, counted);
   timing_end(list, timed);
-  ++g_draws_run;
+  ++g_draws_run, ++t_work_run;
 }
 
 // ExecuteIndirect (slot 61): (signature, max count, argument buffer, offset, count buffer,
@@ -1869,7 +1873,7 @@ void mesh_draw(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, c
 // count) on the GPU, in list order, into a buffer of the list's, which the host's
 // ExecuteIndirect then reads with a host signature of the same stride. The draw or dispatch is
 // set up as a direct one would be.
-std::atomic<uint64_t> g_indirect_run{0}, g_indirect_skipped{0};
+Tally g_indirect_run, g_indirect_skipped;
 
 ID3D12PipelineState* copy_arguments_pipeline() {
   static present::OncePerDevice<ID3D12PipelineState*> once;
@@ -1969,8 +1973,10 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
   ID3D12PipelineState* copy = copy_arguments_pipeline();
   ID3D12RootSignature* split_root = translated_split_root_signature();
   if (!copy || !split_root || !to) return false;
+  const uint64_t paged = cpu_timing_start();
   want_helper_pages("an argument copy", source, uint64_t{dwords} * 4);
   if (count_source) want_helper_pages("an argument count", count_source, 4);
+  cpu_timing_stop(kCpuIndirectPages, paged);
   // On the GPU in the list's order: the title's barrier before an ExecuteIndirect orders the work
   // that wrote its arguments (the console's command processor reads them there), so a barrier of
   // our own only with one after each dispatch. The one after the copy is ours: it wrote them.
@@ -1993,8 +1999,10 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
                              per, kind, widest, 0};
   list->SetComputeRoot32BitConstants(0, 12, user, 0);
   list->SetPipelineState(copy);
+  const uint64_t named = cpu_timing_start();
   note_helper_dispatch(list, "argument copy from 0x%llx, %u dwords, count at 0x%llx, max %u", static_cast<unsigned long long>(source), dwords,
                        static_cast<unsigned long long>(count_source), max);
+  cpu_timing_stop(kCpuIndirectNames, named);
   list->Dispatch(std::max<UINT>(1, (dwords / per + 63) / 64), 1, 1);
   list->ResourceBarrier(1, &uav);
   return true;
@@ -3212,6 +3220,11 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     static std::atomic<int> watched{0};
     const bool watching = !watch.empty() && watched.load(std::memory_order_relaxed) < 48 && describe_pipeline(h.pipeline).find(watch) != std::string::npos;
     if (present::dred_enabled() || tell || watching) {
+      const uint64_t named = cpu_timing_start();
+      struct Stop {
+        uint64_t t0;
+        ~Stop() { cpu_timing_stop(kCpuIndirectNames, t0); }
+      } stop{named};
       uint32_t words[8] = {};
       guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
       char text[256];
@@ -3234,13 +3247,13 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
       }
     }
   }
-  const uint64_t before = g_draws_run.load() + g_dispatches_run.load();
+  const uint64_t before = t_work_run;
   if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) dispatch(h, list, c, &ind);
   else if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) mesh_draw(h, list, c, &ind);
   else draw(h, list, c, &ind);
   std::swap(to_args.Transition.StateBefore, to_args.Transition.StateAfter);
   list->ResourceBarrier(1, &to_args);
-  if (g_draws_run.load() + g_dispatches_run.load() != before) ++g_indirect_run;
+  if (t_work_run != before) ++g_indirect_run;
   else ++g_indirect_skipped;  // its pipeline is not there yet (counted with the draws and dispatches)
 }
 
@@ -3533,13 +3546,34 @@ struct CpuTiming {
   // closes as a whole, submissions; in each submission: the title's copies and value writes on
   // the host, the upkeep, the host queue's ExecuteCommandLists.
   static constexpr size_t kExtra = 7 + kCpuParts;  // the submissions' and the lab's, then the parts (cpu_timing.h)
-  std::atomic<uint64_t> ticks[kMaxSlots + kExtra] = {}, calls[kMaxSlots + kExtra] = {};
+  static constexpr size_t kSlots = kMaxSlots + kExtra;
+  // Each thread adds to a block of its own, summed by the report: shared counters were cache lines
+  // every timing thread took in turn at each add (two adds a timer, one for the switch's check, on
+  // the recording threads at every bind, fill slot and command).
+  struct Block {
+    std::atomic<uint64_t> ticks[kSlots] = {}, calls[kSlots] = {};
+  };
+  std::mutex blocks_lock;
+  std::vector<std::unique_ptr<Block>> blocks;  // never let go: a thread's sums outlive it
   std::atomic<uint64_t> since{0};
+  Block& mine() {
+    thread_local Block* b = nullptr;
+    if (!b) {
+      auto made = std::make_unique<Block>();
+      b = made.get();
+      std::lock_guard g(blocks_lock);
+      blocks.push_back(std::move(made));
+    }
+    return *b;
+  }
 };
 CpuTiming g_cpu_timing;
-std::atomic<uint32_t> g_cpu_timing_on{0}, g_cpu_timing_check{0};
+std::atomic<uint32_t> g_cpu_timing_on{0};
 bool cpu_timing_on() {
-  if ((g_cpu_timing_check.fetch_add(1, std::memory_order_relaxed) & 4095u) == 0) {
+  // The switch read again every 4,096 calls of each thread (a counter of its own: one shared by
+  // all was a contended add at every command, timing on or off).
+  thread_local uint32_t calls = 0;
+  if ((calls++ & 4095u) == 0) {
     char v[4] = {};
     g_cpu_timing_on.store(GetEnvironmentVariableA("AMERICAS_CPU_TIMING", v, sizeof v) == 1 && v[0] == '1', std::memory_order_relaxed);
   }
@@ -3551,8 +3585,9 @@ uint64_t cpu_ticks() {
   return static_cast<uint64_t>(t.QuadPart);
 }
 void cpu_timing_add(size_t slot, uint64_t ticks) {
-  g_cpu_timing.ticks[slot].fetch_add(ticks, std::memory_order_relaxed);
-  g_cpu_timing.calls[slot].fetch_add(1, std::memory_order_relaxed);
+  CpuTiming::Block& b = g_cpu_timing.mine();
+  b.ticks[slot].fetch_add(ticks, std::memory_order_relaxed);
+  b.calls[slot].fetch_add(1, std::memory_order_relaxed);
 }
 void cpu_timing_report(bool now);
 
@@ -6001,10 +6036,18 @@ void cpu_timing_report(bool now) {
   std::vector<std::pair<double, size_t>> top;
   double all = 0;
   uint64_t calls = 0;
-  std::vector<uint64_t> n(kMaxSlots + CpuTiming::kExtra);
-  for (size_t k = 0; k < kMaxSlots + CpuTiming::kExtra; ++k) {
-    const double ms = static_cast<double>(g_cpu_timing.ticks[k].exchange(0, std::memory_order_relaxed)) / per_ms;
-    n[k] = g_cpu_timing.calls[k].exchange(0, std::memory_order_relaxed);
+  std::vector<uint64_t> n(CpuTiming::kSlots), ticks(CpuTiming::kSlots);
+  {
+    std::lock_guard g(g_cpu_timing.blocks_lock);
+    for (const auto& b : g_cpu_timing.blocks) {
+      for (size_t k = 0; k < CpuTiming::kSlots; ++k) {
+        ticks[k] += b->ticks[k].exchange(0, std::memory_order_relaxed);
+        n[k] += b->calls[k].exchange(0, std::memory_order_relaxed);
+      }
+    }
+  }
+  for (size_t k = 0; k < CpuTiming::kSlots; ++k) {
+    const double ms = static_cast<double>(ticks[k]) / per_ms;
     if (!n[k]) continue;
     all += ms;
     calls += n[k];
@@ -6033,7 +6076,9 @@ void cpu_timing_report(bool now) {
                                                             "(native tables: shadows)", "(native lock alone: scans, maker)",
                                                             "(native lock alone: shadows given back)", "(native lock alone: heap lookups)",
                                                             "(native lock alone: samplers)", "(native lock alone: a bind)",
-                                                            "(table fills: slots copied or made)", "(table fills: a slot's D3D12 copies)", "(table fills: a slot's users noted)"};
+                                                            "(table fills: slots copied or made)", "(table fills: a slot's users noted)",
+                                                            "(indirect: pages wanted)", "(indirect: DRED names)", "(table fills: lock wait)",
+                                                            "(uploads: dirty walk)", "(uploads: held levels found)", "(native tables: shadows' copies)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

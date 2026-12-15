@@ -1,4 +1,5 @@
 #include "runtime/d3d12x/native_views.h"
+#include "core/tally.h"
 #include "runtime/d3d12x/cpu_timing.h"
 
 #include <wrl/client.h>
@@ -367,8 +368,8 @@ struct Native {
   };
   std::mutex fresh_lock;  // taken inside `lock` where both are
   std::unordered_map<const ID3D12GraphicsCommandList*, ListShadows> fresh;
-  std::atomic<uint64_t> shadow_list_copies{0};
-  std::atomic<uint64_t> shadow_list_again{0};  // of those, copied again after a barrier in the same list
+  Tally shadow_list_copies;
+  Tally shadow_list_again;  // of those, copied again after a barrier in the same list
   std::vector<std::unique_ptr<Shadow>> shadows;  // by index (Slot::shadow - 1); null: free index
   std::vector<uint32_t> free_shadows;
   std::unordered_map<BufferKey, uint32_t, BufferKeyHash> shadow_index;
@@ -398,8 +399,8 @@ struct Native {
   std::vector<ShadowGone> shadows_gone;
   uint32_t shadow_generation = 0;
   uint64_t shadow_bytes = 0, shadow_copies = 0, shadows_freed = 0;
-  std::atomic<uint64_t> shadow_copied_bytes{0};
-  std::atomic<uint64_t> counts[kCounts] = {};
+  Tally shadow_copied_bytes;
+  Tally counts[kCounts];
   std::atomic<int> told[kCounts] = {};
   // Translated slots given back, taken under `lock` at the next call (their release runs under
   // the bindings' and GPU memory's locks, which `lock` is taken outside of).
@@ -419,7 +420,7 @@ struct Native {
   // AMERICAS_CPU_TIMING: slots made (not unchanged) by what their words are (MakeKind), and the
   // time (ticks) in make_slot for each; of the buffer views' time, finding their host buffer
   // (host_buffer_at: the GPU memory's lock and its lookup) and D3D12's view calls.
-  std::atomic<uint64_t> make_count[10] = {}, make_ticks[10] = {}, lookup_ticks{0}, view_call_ticks{0};
+  Tally make_count[10], make_ticks[10], lookup_ticks, view_call_ticks;
   // (census) Buffer views made null for want of a host buffer over their memory, by cause
   // (UnreachableCause) and range type (SRV, UAV, CBV); and the distinct committed-pool buffers among
   // them (address, bytes; their pages out of the pool's order), under unreachable_lock.
@@ -428,24 +429,23 @@ struct Native {
   std::unordered_map<uint64_t, uint64_t> unreachable_pool;
   // Binds (native_make_tables) that only looked (every slot made as read, the lock shared) and
   // those that made slots or counted something (the lock alone).
-  std::atomic<uint64_t> binds_looked{0}, binds_made{0}, binds_shared{0};
+  Tally binds_looked, binds_made, binds_shared;
   // Slots binds left to the maker (Slot::want): noted and marked, not made on the binding thread.
-  std::atomic<uint64_t> slots_left{0};
+  Tally slots_left;
   // The title's fills (native_table_filled): fills, entries; entries copied from their record's
   // twin, of them after the record's slot was made (new or stale); made from their words: the
   // record of another class, the image's null record, a record in no host heap; fills of a
   // table whose host heap was not made (left to the marks).
-  std::atomic<uint64_t> fills{0}, fill_entries{0}, fill_copied{0}, fill_record_made{0}, fill_other_class{0}, fill_image{0},
-      fill_elsewhere{0}, fill_unready{0};
+  Tally fills, fill_entries, fill_copied, fill_record_made, fill_other_class, fill_image, fill_elsewhere, fill_unready;
   // The title's view calls made at the call (native_view_written), its copies (native_views_copied):
   // slots copied from the source's twin, made from their words.
-  std::atomic<uint64_t> view_calls{0}, copies_copied{0}, copies_made{0};
-  mutable std::atomic<uint64_t> slots_looked{0};  // slots the binds' looks read (tables_made)
-  std::atomic<uint64_t> retyped_same{0}, retyped_new{0};  // (census) make_slot
+  Tally view_calls, copies_copied, copies_made;
+  mutable Tally slots_looked;  // slots the binds' looks read (tables_made)
+  Tally retyped_same, retyped_new;  // (census) make_slot
   // (census, run 100) Why a bind took the lock alone: the first thing tables_made found (a
   // MadeCause), and of the slots it found made as another range type than the table reads, the
   // type made by the type read (SRV, UAV, CBV, sampler).
-  std::atomic<uint64_t> bind_causes[8] = {};
+  Tally bind_causes[8];
   mutable std::atomic<uint64_t> bind_retyped[4][4] = {};
   // The marked heap's slots the scans took from the marks, and those the checks (a compare once a
   // second) found written without a mark.
@@ -1802,6 +1802,11 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
   }
   if (due.empty()) return;
   if (again) n.shadow_list_again.fetch_add(again, std::memory_order_relaxed);
+  const uint64_t timed = cpu_timing_start();
+  struct Stop {
+    uint64_t t0;
+    ~Stop() { cpu_timing_stop(kCpuShadowCopies, t0); }
+  } stop{timed};
   const uint32_t generation = present::gpu_generation();
   std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
   std::lock_guard cache(n.cache_lock);  // (binds with the lock shared make shadows)
@@ -1903,10 +1908,8 @@ void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32
   Slot& t = to.slots[i];
   const Slot& f = from.slots[r];
   t.made = 0;  // (made again below: a look meanwhile finds it unmade)
-  const uint64_t copies = cpu_timing_start();
   d->CopyDescriptorsSimple(1, to.cpu(i), from.cpu(r), static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(to.type));
   publish(to, i);
-  cpu_timing_stop(kCpuFillCopies, copies);
   std::memcpy(to.words(i), from.words(r), to.size);
   t.null = f.null.load();
   const uint32_t view = f.source, gen = f.source_gen, shadow = f.shadow;
@@ -2045,7 +2048,9 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
   static constexpr uint32_t kClass[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE_TYPE_CBV};
   uint64_t copied = 0, record_made = 0, other = 0, image = 0, elsewhere = 0;
   {
+    const uint64_t waited = cpu_timing_start();
     std::shared_lock r(n.lock);
+    cpu_timing_stop(kCpuFillLockWait, waited);
     uint32_t first = 0;
     HostHeap* h = heap_at(n, table, &first);
     if (!h || !h->visible || h->type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !usable(*h, generation)) {

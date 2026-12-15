@@ -46,8 +46,13 @@ enum CpuPart : size_t {
   kCpuAloneSamplers,
   kCpuAloneBind,
   kCpuTableFills,     // the title's table fills: their slots copied or made (native_table_filled)
-  kCpuFillCopies,     // of them: the D3D12 copies of one slot (twin, then shown)
   kCpuFillUsers,      // of them: one slot's sources and users noted (copy_slot, under the cache lock)
+  kCpuIndirectPages,  // an indirect call's argument copy: its pages wanted (want_helper_pages, the GPU memory's lock)
+  kCpuIndirectNames,  // an indirect call's names for DRED (its text, the dispatch names' lock)
+  kCpuFillLockWait,   // a table fill's wait for the native lock
+  kCpuDirtyWalk,      // the upkeep: the walk over every texture for the dirty ones (inside levels grown)
+  kCpuLevelsHeld,     // the upkeep: the dirty textures' held levels found (inside levels grown)
+  kCpuShadowCopies,   // a bind's shadows refreshed: the copies (the cache lock, then the list's copies and barriers)
   kCpuParts
 };
 
