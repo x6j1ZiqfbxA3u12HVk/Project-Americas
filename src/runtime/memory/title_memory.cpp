@@ -965,6 +965,8 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first, bool sam
   // Make [at, at + len) a placeholder of its own; fails harmlessly when it already is one.
   auto t0 = std::chrono::steady_clock::now();
   VirtualFree(ptr(at), len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+  add_us(remap_us_[kRemapSplit], t0);
+  t0 = std::chrono::steady_clock::now();
   uint64_t offset = 0;
   HANDLE section = section_of(first, &offset);
   void* view = placeholders().map_view(section, GetCurrentProcess(), ptr(at), offset, len, MEM_REPLACE_PLACEHOLDER,
@@ -1281,6 +1283,7 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
     ~Held() { add_us(us, t0); }
   } held{pages ? title_maps_us_ : title_unmaps_us_};
   (pages ? title_map_pages_ : title_unmap_pages_) += count;
+  ++(pages ? title_map_calls_ : title_unmap_calls_);
   if (GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0)) {
     logf("memory: map %s %llu pages at 0x%s", pages ? "in" : "out", static_cast<unsigned long long>(count), hex(a).c_str());
   }
@@ -1948,11 +1951,11 @@ std::string TitleMemory::card_homes_line() const {
          n(refills_no_slot_) + ", refused by the GPU side " + n(refills_refused_) + "; the fills' parts: the slot's search " +
          std::to_string(refill_us_[0].load() / 1000) + " ms, bytes and the GPU side " + std::to_string(refill_us_[1].load() / 1000) +
          " ms, views " + std::to_string(refill_us_[2].load() / 1000) + " ms; every remap's parts: Windows' unmaps " +
-         std::to_string(remap_us_[kRemapUnmap].load() / 1000) + " ms (" + n(remap_cuts_) + " cut a larger view, its rest mapped again in " + n(remap_blocks_) + " aligned blocks), maps " +
+         std::to_string(remap_us_[kRemapUnmap].load() / 1000) + " ms (" + n(remap_cuts_) + " cut a larger view, its rest mapped again in " + n(remap_blocks_) + " aligned blocks), placeholder splits " + std::to_string(remap_us_[kRemapSplit].load() / 1000) + " ms, maps " +
          std::to_string(remap_us_[kRemapMap].load() / 1000) + " ms, the listener " + std::to_string(remap_us_[kRemapListener].load() / 1000) +
          " ms, protection " + std::to_string(remap_us_[kRemapProtect].load() / 1000) + " ms; the title's calls held the lock alone: maps " +
-         std::to_string(title_maps_us_.load() / 1000) + " ms (" + n(title_map_pages_) + " pages), unmaps " + std::to_string(title_unmaps_us_.load() / 1000) +
-         " ms (" + n(title_unmap_pages_) + " pages)";
+         std::to_string(title_maps_us_.load() / 1000) + " ms (" + n(title_map_calls_) + " calls, " + n(title_map_pages_) + " pages), unmaps " +
+         std::to_string(title_unmaps_us_.load() / 1000) + " ms (" + n(title_unmap_calls_) + " calls, " + n(title_unmap_pages_) + " pages)";
 }
 
 

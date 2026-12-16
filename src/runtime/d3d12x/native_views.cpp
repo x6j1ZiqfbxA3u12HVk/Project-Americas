@@ -2276,7 +2276,8 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
 // the tables' slots are made.
 static void note_uav_writes(const Native& n, const RootSignatureDesc& rs, const uint64_t* args, size_t params, CopyBackWrites* out) {
   if (!out) return;
-  bool told = (rs.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) == 0;
+  CopyBackBind why = (rs.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) ? kBindHeapIndexed : kBindTold;
+  bool told = why == kBindTold;
   for (size_t k = 0; k < params && told; ++k) {
     const RootParameter& p = rs.parameters[k];
     if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || p.ranges.empty() || !args[k]) continue;
@@ -2292,6 +2293,7 @@ static void note_uav_writes(const Native& n, const RootSignatureDesc& rs, const 
       if (r.type != D3D12_DESCRIPTOR_RANGE_TYPE_UAV) continue;
       if (r.count == UINT32_MAX) {
         told = false;
+        why = kBindUnbounded;
         break;
       }
       for (uint32_t j = 0; j < r.count; ++j) {
@@ -2301,6 +2303,7 @@ static void note_uav_writes(const Native& n, const RootSignatureDesc& rs, const 
         if (want == kRangeTypedUav) continue;  // a typed buffer's
         if (!made_for(h, static_cast<uint32_t>(slot), want)) {
           told = false;
+          why = kBindNotMade;
           break;
         }
         if (const uint32_t view = h.slots[slot].source) {
@@ -2309,6 +2312,7 @@ static void note_uav_writes(const Native& n, const RootSignatureDesc& rs, const 
           const uint32_t* w = h.words(static_cast<uint32_t>(slot));
           if (h.size >= 32 && !(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
             told = false;
+            why = kBindDeferred;
             break;
           }
           if (ID3D12Resource* t = copy_back_view_texture(view)) out->add(t);
@@ -2318,7 +2322,7 @@ static void note_uav_writes(const Native& n, const RootSignatureDesc& rs, const 
     }
   }
   if (!told) out->unknown = true;
-  copy_back_count_bind(told);
+  copy_back_count_bind(why);
 }
 
 void native_make_tables(const RootSignatureDesc& rs, const uint64_t* args, size_t count_args, ID3D12GraphicsCommandList* list,

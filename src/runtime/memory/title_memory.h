@@ -395,9 +395,10 @@ class TitleMemory {
   // Windows' unmaps and maps, the view listener, the protection put back on committed pages; and
   // the cuts of a larger view (its parts outside the range mapped again). The fills' own parts: the
   // idle slot's search, the bytes and the GPU side, the views mapped again.
-  enum : int { kRemapUnmap, kRemapMap, kRemapListener, kRemapProtect, kRemapParts };
+  enum : int { kRemapUnmap, kRemapMap, kRemapListener, kRemapProtect, kRemapSplit, kRemapParts };
   std::atomic<uint64_t> remap_us_[kRemapParts] = {}, remap_cuts_{0}, remap_blocks_{0}, refill_us_[3] = {};
-  std::atomic<uint64_t> title_maps_us_{0}, title_unmaps_us_{0}, title_map_pages_{0}, title_unmap_pages_{0};  // map_pages: the title's calls
+  std::atomic<uint64_t> title_maps_us_{0}, title_unmaps_us_{0}, title_map_pages_{0}, title_unmap_pages_{0};
+  std::atomic<uint64_t> title_map_calls_{0}, title_unmap_calls_{0};  // map_pages: the title's calls
   // Card pages' writes by lazy slot (write_card_page, the moves), so bytes read before the lock is
   // had alone are known to be the page's still (fill_into_idle_slot: a CPU read of the card is about
   // 2 ms, which with the lock alone held stopped every thread's memory calls).

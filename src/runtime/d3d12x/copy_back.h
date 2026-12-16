@@ -56,7 +56,9 @@ void copy_back_view_released(uint32_t view);
 // The texture of a UAV view; nullptr for none (a buffer's or a released view).
 ID3D12Resource* copy_back_view_texture(uint32_t view);
 // A bind's UAV slots told (each held texture noted) or not (CopyBackWrites::unknown): counted.
-void copy_back_count_bind(bool told);
+// Why: kBindTold, or the first thing that kept it from being told.
+enum CopyBackBind { kBindTold, kBindHeapIndexed, kBindUnbounded, kBindNotMade, kBindDeferred, kBindKinds };
+void copy_back_count_bind(CopyBackBind why);
 
 // The copies behind one submission, in a host list of their own.
 struct CopyBackWork {

@@ -75,7 +75,7 @@ struct State {
   std::shared_mutex views_lock;
   std::unordered_map<uint32_t, ID3D12Resource*> uav_views;
   std::unordered_map<ID3D12Resource*, std::vector<uint32_t>> texture_views;  // uav_views the other way
-  std::atomic<uint64_t> binds_told{0}, binds_unknown{0}, submissions_full{0};
+  std::atomic<uint64_t> binds[kBindKinds] = {}, submissions_full{0};
   // Behind submissions with an untold bind: the kept textures copied because a live UAV slot holds
   // one of their views, and those left (none does).
   std::atomic<uint64_t> unknown_copied{0}, unknown_left{0};
@@ -369,7 +369,7 @@ ID3D12Resource* copy_back_view_texture(uint32_t view) {
   return it == s.uav_views.end() ? nullptr : it->second;
 }
 
-void copy_back_count_bind(bool told) { (told ? state().binds_told : state().binds_unknown).fetch_add(1, std::memory_order_relaxed); }
+void copy_back_count_bind(CopyBackBind why) { state().binds[why].fetch_add(1, std::memory_order_relaxed); }
 
 void copy_back_cpu_reads(const void* console_resource) {
   if (!console_resource) return;
@@ -431,9 +431,13 @@ std::string copy_back_report() {
   std::snprintf(t, sizeof t, "; the title's read Maps of GPU-written textures: linear %llu, swizzled %llu",
                 static_cast<unsigned long long>(s.read_maps_linear.load()), static_cast<unsigned long long>(s.read_maps_other.load()));
   out += t;
-  std::snprintf(t, sizeof t, "; binds' UAV slots told %llu, not told %llu (submissions with one: %llu; their textures shaders may write copied as a live UAV slot holds a view of them %llu, "
+  const uint64_t untold = s.binds[kBindHeapIndexed] + s.binds[kBindUnbounded] + s.binds[kBindNotMade] + s.binds[kBindDeferred];
+  std::snprintf(t, sizeof t, "; binds' UAV slots told %llu, not told %llu (a heap indexed directly %llu, an unbounded UAV range %llu, a slot not made as a UAV %llu, "
+                "a slot left to the scan %llu; submissions with one: %llu; their textures shaders may write copied as a live UAV slot holds a view of them %llu, "
                 "left %llu)",
-                static_cast<unsigned long long>(s.binds_told.load()), static_cast<unsigned long long>(s.binds_unknown.load()),
+                static_cast<unsigned long long>(s.binds[kBindTold].load()), static_cast<unsigned long long>(untold),
+                static_cast<unsigned long long>(s.binds[kBindHeapIndexed].load()), static_cast<unsigned long long>(s.binds[kBindUnbounded].load()),
+                static_cast<unsigned long long>(s.binds[kBindNotMade].load()), static_cast<unsigned long long>(s.binds[kBindDeferred].load()),
                 static_cast<unsigned long long>(s.submissions_full.load()), static_cast<unsigned long long>(s.unknown_copied.load()),
                 static_cast<unsigned long long>(s.unknown_left.load()));
   return out + t;
