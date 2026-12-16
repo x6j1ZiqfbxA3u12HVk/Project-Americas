@@ -259,12 +259,16 @@ void queue_values_changed();
 // the queue's work before it has gone to the host GPU, its waits met, on the title's thread at once
 // when the queue holds nothing, else on the held queues' thread.
 void queue_present(void* queue, std::function<void()> present);
-// AMERICAS_TRACE_FRAMES=<frame> (diagnosis): from that frame on, for 3 frames, what the queues,
-// the value writes, the fences and the presents do, each line with the milliseconds since the
-// trace began ("trace:" lines). frame_traced says whether a frame is being traced now.
 // The frame lab set or gave back switches (SetEnvironmentVariable): switches read per call keep
 // their value until then.
 void lab_switches_changed();
+// AMERICAS_GPU_TIMING (list.cpp): a timed call's start and end in a list, its name made only when
+// timing is on; -1 without timing. Names of our own work (not the title's) begin "ours: ".
+int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name);
+void timing_end(ID3D12GraphicsCommandList* list, int64_t n);
+// AMERICAS_TRACE_FRAMES=<frame> (diagnosis): from that frame on, for 3 frames, what the queues,
+// the value writes, the fences and the presents do, each line with the milliseconds since the
+// trace began ("trace:" lines). frame_traced says whether a frame is being traced now.
 bool frame_traced();
 void trace_frame_event(_Printf_format_string_ const char* format, ...);
 uint64_t frames_presented();
@@ -274,7 +278,8 @@ void start_frame_trace_soon();  // AMERICAS_TRACE_FRAMES=auto: 20 frames from no
 // `max`), into `to` (a UAV buffer) at `at`, on the GPU in `list`'s order. `kind` (1 draw, 2 indexed
 // draw, 3 dispatch, 4 mesh dispatch; 0 copied as it is): a record whose counts cannot be the
 // title's (all ones: one it has not filled) runs empty. `table`: the binding table. It binds the
-// split root signature. False without the copy program.
+// split root signature. False without the copy program. No barrier after it: the caller's
+// transition of `to` out of UNORDERED_ACCESS orders the copy before what reads it.
 bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
                              uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max, uint32_t stride = 4,
                              uint32_t kind = 0);

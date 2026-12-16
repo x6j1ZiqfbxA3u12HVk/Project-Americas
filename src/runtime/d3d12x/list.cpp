@@ -1262,10 +1262,6 @@ bool barrier_after_each_dispatch() {
   return on.load(std::memory_order_relaxed);
 }
 
-// AMERICAS_GPU_TIMING (below): a timed call's start and end in a list; -1 without timing.
-int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name);
-void timing_end(ID3D12GraphicsCommandList* list, int64_t n);
-
 bool op_left_out(const void* pipeline, const char* kind);  // the frame lab's "upto" (below)
 
 // A lifted program's dispatch (bind_lifted): its groups as the translated dispatch counts them
@@ -2052,7 +2048,10 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
                        static_cast<unsigned long long>(count_source), max);
   cpu_timing_stop(kCpuIndirectNames, named);
   list->Dispatch(std::max<UINT>(1, (dwords / per + 63) / 64), 1, 1);
-  list->ResourceBarrier(1, &uav);
+  // (No barrier of its own after it: the caller's transition of `to` from UAV to indirect
+  // arguments waits for the copy's writes and makes them visible to the call, D3D12's rule for a
+  // transition out of UNORDERED_ACCESS; a UAV barrier there was a second drain of the GPU at every
+  // indirect call, 3,300 a frame in the world.)
   return true;
 }
 
@@ -2890,6 +2889,8 @@ GpuTiming* gpu_timing() {
   return present::gpu_generation() == 0 ? made : nullptr;  // diagnosis: the first device only
 }
 
+}  // namespace
+
 // Opens a timed call in `list` (its name made only when timing is on); -1 without timing.
 int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name) {
   GpuTiming* t = gpu_timing();
@@ -2915,6 +2916,8 @@ void timing_end(ID3D12GraphicsCommandList* list, int64_t n) {
   list->ResolveQueryData(t->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * at, 2, t->readback.Get(), uint64_t{at} * 16);
 }
 
+namespace {
+
 // At a frame's end: the calls the GPU has run since, totalled by name; the report every 5 s
 // (`now`: at once, the lab's replays).
 void timing_frame(bool report_now) {
@@ -2937,15 +2940,24 @@ void timing_frame(bool report_now) {
   if ((!report_now && now - t->since < 5000) || t->totals.empty()) return;
   std::vector<std::pair<std::string, GpuTiming::Total>> top(t->totals.begin(), t->totals.end());
   std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.second.ms > y.second.ms; });
-  double all = 0;
-  uint64_t calls = 0;
+  double all = 0, ours = 0;
+  uint64_t calls = 0, our_calls = 0;
   for (const auto& [name, total] : top) {
     all += total.ms;
     calls += total.calls;
+    if (name.rfind("ours: ", 0) == 0) ours += total.ms, our_calls += total.calls;
   }
-  logf("gpu timing: %.0f ms of GPU time in %llu calls over the last %.1f s (%llu not timed: ring full); the longest:", all,
-       static_cast<unsigned long long>(calls), static_cast<double>(now - t->since) / 1000.0, static_cast<unsigned long long>(t->lost));
+  logf("gpu timing: %.0f ms of GPU time in %llu calls over the last %.1f s (%llu not timed: ring full); the title's %.0f ms in %llu calls, "
+       "ours %.0f ms in %llu; the longest:",
+       all, static_cast<unsigned long long>(calls), static_cast<double>(now - t->since) / 1000.0, static_cast<unsigned long long>(t->lost),
+       all - ours, static_cast<unsigned long long>(calls - our_calls), ours, static_cast<unsigned long long>(our_calls));
+  for (const auto& [name, total] : top) {  // ours, each
+    if (name.rfind("ours: ", 0) == 0) {
+      logf("gpu timing:   %8.1f ms in %5llu calls (longest %.1f ms): %s", total.ms, static_cast<unsigned long long>(total.calls), total.max, name.c_str());
+    }
+  }
   for (size_t k = 0; k < top.size() && k < 12; ++k) {
+    if (top[k].first.rfind("ours: ", 0) == 0) continue;  // listed above
     logf("gpu timing:   %8.1f ms in %5llu calls (longest %.1f ms): %s", top[k].second.ms, static_cast<unsigned long long>(top[k].second.calls),
          top[k].second.max, top[k].first.c_str());
   }
@@ -3251,10 +3263,11 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
                                                                                   : 4u;
   cpu_timing_stop(kCpuIndirectSetup, timed);
   timed = cpu_timing_start();
-  if (!copy_indirect_arguments(list, table, a.indirect.Get(), at, source, static_cast<uint32_t>(records / 4), count_source, max, stride,
-                               kind)) {
-    return skip("no copy program");
-  }
+  const int64_t gpu_timed = timing_begin(list, [] { return std::string("ours: indirect arguments' copy"); });
+  const bool copied = copy_indirect_arguments(list, table, a.indirect.Get(), at, source, static_cast<uint32_t>(records / 4), count_source, max,
+                                              stride, kind);
+  timing_end(list, gpu_timed);
+  if (!copied) return skip("no copy program");
   cpu_timing_stop(kCpuIndirectCopy, timed);
   const char* kind_tag = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH        ? "C "
                          : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
@@ -4904,7 +4917,7 @@ bool record_host_step(
     if (t) host_use(h, t, state);
     textures.push_back(t);
   }
-  const int64_t timed = timing_begin(host, [&] { return std::string(what); });
+  const int64_t timed = timing_begin(host, [&] { return "ours: " + std::string(what); });
   run(host, textures, h.lease->keep);
   timing_end(host, timed);
   // What the step bound is not the list's: its root signatures and heaps are set again.

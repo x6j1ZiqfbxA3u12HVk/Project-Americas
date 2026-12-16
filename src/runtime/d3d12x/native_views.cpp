@@ -1829,6 +1829,12 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
       it->second.push_back(k);
     }
   }
+  const int64_t gpu_timed = by_dst.empty() ? -1 : timing_begin(list, [] { return std::string("ours: buffer views' shadow copies in lists"); });
+  struct GpuStop {
+    ID3D12GraphicsCommandList* list;
+    int64_t n;
+    ~GpuStop() { timing_end(list, n); }
+  } gpu_stop{list, gpu_timed};
   for (const auto& [dst, list_of] : by_dst) {
     shadow_barrier(list, dst, true);
     for (const uint32_t k : list_of) {
@@ -3123,6 +3129,12 @@ static void copy_changed(Native& n, const std::vector<uint32_t>& ks, ID3D12Graph
     if (it == by_dst.end()) it = by_dst.insert(by_dst.end(), {sh->dst, {}});
     it->second.push_back(k);
   }
+  const int64_t gpu_timed = by_dst.empty() ? -1 : timing_begin(list, [] { return std::string("ours: buffer views' shadow copies before submissions"); });
+  struct GpuStop {
+    ID3D12GraphicsCommandList* list;
+    int64_t n;
+    ~GpuStop() { timing_end(list, n); }
+  } gpu_stop{list, gpu_timed};
   for (const auto& [dst, list_of] : by_dst) {
     shadow_barrier(list, dst, true);
     for (const uint32_t k : list_of) {
