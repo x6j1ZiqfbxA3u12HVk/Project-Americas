@@ -161,6 +161,9 @@ struct GpuMemory {
   // all, the descriptor scans' stripes and the title's five recording threads queued on each other.
   std::shared_mutex lock;
   bool started = false, usable = false;
+  // started && usable && !lost, readable without the lock: set (release) after the device objects
+  // are made, cleared before they go. The device objects' getters (read_ready) read it alone.
+  std::atomic<bool> ready_now{false};
   ComPtr<ID3D12Device3> device;
   ComPtr<ID3D12DescriptorHeap> heap;
   // The texture views' CPU-only twins (native heaps copy views from them), with native heaps on.
@@ -1129,6 +1132,7 @@ struct GpuMemory {
     if (!make_device_objects()) return false;
     windows.emplace_back();  // window numbers start at 1: entry 0 means none
     usable = true;
+    ready_now.store(true, std::memory_order_release);
     present::on_gpu_reattach(100, &forget_memory);  // after the views' owners have forgotten theirs
     return true;
   }
@@ -1291,6 +1295,7 @@ struct GpuMemory {
   bool lost = false;
   void forget() {
     if (!usable) return;
+    ready_now.store(false, std::memory_order_release);  // before its objects go (read_ready)
     heap.Reset();
     twins.Reset();
     root.Reset();
@@ -1349,6 +1354,7 @@ struct GpuMemory {
   // the lazy chunks' reserved copies made again with their tiles mapped and every mapped page
   // uploaded again, the page table uploaded again whole. Under lock.
   bool rebuild() {
+    ready_now.store(false, std::memory_order_release);
     lost = false;
     usable = false;
     const uint64_t t0 = GetTickCount64();
@@ -1464,6 +1470,7 @@ struct GpuMemory {
       for (const auto& [chunk, entries] : known) pending.emplace_back(chunk << 10, std::vector<uint32_t>(entries.get(), entries.get() + 1024));
     }
     usable = true;
+    ready_now.store(true, std::memory_order_release);
     logf("gpu memory: rebuilt on the new device in %llu ms: %u windows made again (%u not), %llu lazy pages to upload again, "
          "%zu page-table chunks",
          static_cast<unsigned long long>(GetTickCount64() - t0), made, refused, static_cast<unsigned long long>(pages_again), known.size());
@@ -2611,10 +2618,10 @@ ID3D12DescriptorHeap* translated_shader_heap() {
 template <typename Get>
 auto read_ready(Get get) -> decltype(get(memory())) {
   GpuMemory& mem = memory();
-  {
-    std::shared_lock g(mem.lock);
-    if (mem.started && mem.usable && !mem.lost) return get(mem);
-  }
+  // Without the lock once made: these are taken at every indirect call and lifted bind, and the
+  // lock shared waited behind each exclusive hold (run 1216-0336's CPU sample: 695 samples of the
+  // recording threads waiting in translated_split_root_signature).
+  if (mem.ready_now.load(std::memory_order_acquire)) return get(mem);
   AM_MEMORY_ALONE(g, mem.lock);
   GpuMemory* m = ready();
   return m ? get(*m) : decltype(get(mem)){};

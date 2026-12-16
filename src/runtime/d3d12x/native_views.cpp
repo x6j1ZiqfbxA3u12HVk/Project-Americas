@@ -285,7 +285,11 @@ struct Native {
     const uint64_t k = (reinterpret_cast<uintptr_t>(&h) >> 4) ^ (uint64_t{slot} * 0x9E3779B1u);
     return stripes[(k ^ (k >> 17)) % kStripes];
   }
-  std::mutex cache_lock;
+  // Alone wherever the caches change; shared where binds only read the shadows (refresh_shadows,
+  // mark_bound) or find a shadow made already (make_shadowed, which notes its slot under the
+  // shadow's users_lock): the title's recording threads waited for each other here, one at a time
+  // (run 1216-0532's CPU sample: 2,731 samples of theirs in make_shadowed and refresh_shadows).
+  std::shared_mutex cache_lock;
   std::mutex scan_lock;  // one scan at a time (a heap's `found` is the scan's between its compare and its making)
   uint64_t next_heap_serial = 1;
   std::atomic<uint64_t> buffer_views{0};  // buffer views the title made (native_note_buffer)
@@ -349,6 +353,7 @@ struct Native {
     // outlives them (ShadowGone::users).
     std::shared_ptr<void> users = std::make_shared<char>(char{0});
     std::vector<std::pair<HostHeap*, uint32_t>> slots;  // host slots made on it
+    std::mutex users_lock;  // `slots`, where binds note theirs with cache_lock shared
   };
   uint64_t next_shadow_serial = 1;
   // Per host list being recorded, the shadows copied in it (native_make_tables with a list) and
@@ -889,41 +894,54 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   const BufferKey key{b.address, view_bytes, type, b.raw ? 0u : b.format, b.raw ? 0u : b.stride, b.raw ? 1u : 0u};
   const uint32_t generation = present::gpu_generation();
   uint32_t index = 0;
-  std::lock_guard cache(n.cache_lock);
+  // A view made on a shadow made already (nearly all): with cache_lock shared.
+  std::shared_lock found(n.cache_lock);
+  std::unique_lock<std::shared_mutex> cache;
   if (const auto it = n.shadow_index.find(key); it != n.shadow_index.end() && n.shadows[it->second]->generation == generation) {
     index = it->second;
   } else {
-    if (it != n.shadow_index.end() && t_shared_make) {  // a lost device's, whose slots are others': the lock alone
-      t_need_alone = true;
-      return false;
-    }
-    if (it != n.shadow_index.end()) shadow_free(n, it->second, 0);  // a lost device's
-    auto sh = std::make_unique<Native::Shadow>();
-    sh->key = key;
-    sh->src = src;
-    sh->src_offset = src_offset;
-    // What the title's view holds (a CBV's last 256-byte row only as far as the host's buffer goes).
-    sh->bytes = std::min<uint64_t>(view_bytes, src->GetDesc().Width - src_offset);
-    sh->generation = generation;
-    sh->serial = n.next_shadow_serial++;
-    const uint64_t align = cbv ? D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT : std::max<uint64_t>(element, 16);
-    if (!shadow_place(n, *sh, view_bytes, align)) return false;
-    if (n.free_shadows.empty()) {
-      index = static_cast<uint32_t>(n.shadows.size());
-      n.shadows.push_back(std::move(sh));
+    found.unlock();
+    cache = std::unique_lock(n.cache_lock);
+  }
+  if (cache.owns_lock()) {  // made here with the lock alone (or found: another made it meanwhile)
+    if (const auto it = n.shadow_index.find(key); it != n.shadow_index.end() && n.shadows[it->second]->generation == generation) {
+      index = it->second;
     } else {
-      index = n.free_shadows.back();
-      n.free_shadows.pop_back();
-      n.shadows[index] = std::move(sh);
+      if (it != n.shadow_index.end() && t_shared_make) {  // a lost device's, whose slots are others': the lock alone
+        t_need_alone = true;
+        return false;
+      }
+      if (it != n.shadow_index.end()) shadow_free(n, it->second, 0);  // a lost device's
+      auto sh = std::make_unique<Native::Shadow>();
+      sh->key = key;
+      sh->src = src;
+      sh->src_offset = src_offset;
+      // What the title's view holds (a CBV's last 256-byte row only as far as the host's buffer goes).
+      sh->bytes = std::min<uint64_t>(view_bytes, src->GetDesc().Width - src_offset);
+      sh->generation = generation;
+      sh->serial = n.next_shadow_serial++;
+      const uint64_t align = cbv ? D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT : std::max<uint64_t>(element, 16);
+      if (!shadow_place(n, *sh, view_bytes, align)) return false;
+      if (n.free_shadows.empty()) {
+        index = static_cast<uint32_t>(n.shadows.size());
+        n.shadows.push_back(std::move(sh));
+      } else {
+        index = n.free_shadows.back();
+        n.free_shadows.pop_back();
+        n.shadows[index] = std::move(sh);
+      }
+      n.shadow_index[key] = index;
     }
-    n.shadow_index[key] = index;
   }
   Native::Shadow& sh = *n.shadows[index];
   sh.used = true;
   sh.last_use = GetTickCount64();
   h.slots[i].shadow = index + 1;
   h.slots[i].shadow_gen = shadow_gen(index + 1);
-  add_user(sh.slots, &h, i, [index](const Slot& s) { return s.shadow == index + 1; });
+  {
+    std::lock_guard users(sh.users_lock);
+    add_user(sh.slots, &h, i, [index](const Slot& s) { return s.shadow == index + 1; });
+  }
   if (cbv) {
     const D3D12_CONSTANT_BUFFER_VIEW_DESC c{sh.dst->GetGPUVirtualAddress() + sh.dst_offset, static_cast<UINT>(view_bytes)};
     d->CreateConstantBufferView(&c, h.cpu(i));
@@ -1804,7 +1822,7 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
   } stop{timed};
   const uint32_t generation = present::gpu_generation();
   std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
-  std::lock_guard cache(n.cache_lock);  // (binds with the lock shared make shadows)
+  std::shared_lock cache(n.cache_lock);  // read only (binds with the native lock shared make shadows: alone)
   {
     const uint64_t now = GetTickCount64();
     for (const auto& [k, gen] : due) {
@@ -1816,7 +1834,7 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
       sh->used = true;  // bound (native_record_shadows gives back those not bound for a while)
       sh->last_use = now;
       if (keep) keep->push_back(sh->users);  // its place outlives this list
-      sh->copied = true;  // (here, under cache_lock: native_record_shadows reads it with the lock shared)
+      sh->copied = true;  // (atomic: native_record_shadows reads it with the native lock shared)
       auto it = std::find_if(by_dst.begin(), by_dst.end(), [&](const auto& e) { return e.first == sh->dst; });
       if (it == by_dst.end()) it = by_dst.insert(by_dst.end(), {sh->dst, {}});
       it->second.push_back(k);
@@ -2159,7 +2177,7 @@ static MadeCause tables_made(const Native& n, const RootSignatureDesc& rs, const
 static void mark_bound(Native& n, const std::vector<uint32_t>& stale) {
   if (stale.empty()) return;
   const uint64_t now = GetTickCount64();
-  std::lock_guard cache(n.cache_lock);
+  std::shared_lock cache(n.cache_lock);  // (used and last_use: atomic)
   for (const uint32_t k : stale) {
     if (k < n.shadows.size() && n.shadows[k]) n.shadows[k]->used = true, n.shadows[k]->last_use = now;
   }
