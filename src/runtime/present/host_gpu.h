@@ -48,6 +48,15 @@ struct HostGpu {
   std::mutex submit_lock;  // queue submissions and their fence values stay in order
   uint32_t generation = 0;  // which device this is: 0 the first, +1 at each reattach
 
+  // AMERICAS_GPU_BUSY=1 (diagnosis): each submission between two timestamps, the GPU's busy time
+  // (the submissions' spans less the gaps between them, the queue running one after another)
+  // logged every 5 s, without timing each call (AMERICAS_GPU_TIMING, which keeps calls from
+  // overlapping). Under submit_lock.
+  struct Busy;
+  Busy* busy = nullptr;
+  void execute(UINT count, ID3D12CommandList* const* lists);  // ExecuteCommandLists, stamped when on
+  void busy_signalled(uint64_t value);                        // the submission's fence value
+
   uint64_t next_ = 1;  // the next fence value (a reattached device's fence continues from here)
 };
 

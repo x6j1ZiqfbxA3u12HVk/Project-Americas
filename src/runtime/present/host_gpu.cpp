@@ -70,13 +70,118 @@ uint64_t HostGpu::signal() {
   return v;
 }
 
+struct HostGpu::Busy {
+  static constexpr uint32_t kSlots = 4096;  // submissions in flight at most (the ring)
+  ComPtr<ID3D12QueryHeap> heap;
+  ComPtr<ID3D12Resource> readback;
+  const uint64_t* stamps = nullptr;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  std::vector<ComPtr<ID3D12GraphicsCommandList>> starts, ends;  // recorded once, run again
+  std::vector<uint64_t> fence_of = std::vector<uint64_t>(kSlots, 0);
+  std::vector<uint32_t> waiting;  // stamped slots not read yet, in submission order
+  uint32_t next = 0;
+  int64_t slot_now = -1;  // the slot of the submission being made
+  double ticks_per_ms = 1;
+  uint64_t last_end = 0, busy = 0, span_first = 0, submissions = 0, unstamped = 0;
+  uint64_t since = 0;  // GetTickCount64 at the report's start
+};
+
+void HostGpu::execute(UINT count, ID3D12CommandList* const* lists) {
+  static const bool on = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("AMERICAS_GPU_BUSY", v, sizeof v) && v[0] == '1';
+  }();
+  if (on && !busy) {
+    auto* b = new Busy;
+    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Busy::kSlots * 2, 0};
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, uint64_t{Busy::kSlots} * 16, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    UINT64 frequency = 0;
+    bool made = SUCCEEDED(device->CreateQueryHeap(&qd, IID_PPV_ARGS(&b->heap))) &&
+                SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                          IID_PPV_ARGS(&b->readback))) &&
+                SUCCEEDED(b->readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint64_t**>(&b->stamps)))) &&
+                SUCCEEDED(queue->GetTimestampFrequency(&frequency)) && frequency &&
+                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&b->allocator)));
+    for (uint32_t k = 0; made && k < Busy::kSlots; ++k) {
+      for (const bool end : {false, true}) {
+        ComPtr<ID3D12GraphicsCommandList> l;
+        made = SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, b->allocator.Get(), nullptr, IID_PPV_ARGS(&l)));
+        if (!made) break;
+        l->EndQuery(b->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * k + (end ? 1 : 0));
+        if (end) l->ResolveQueryData(b->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * k, 2, b->readback.Get(), uint64_t{k} * 16);
+        made = SUCCEEDED(l->Close());
+        (end ? b->ends : b->starts).push_back(l);
+      }
+    }
+    b->ticks_per_ms = static_cast<double>(frequency) / 1000.0;
+    b->since = GetTickCount64();
+    logf(made ? "gpu busy: on (each submission between two timestamps)" : "gpu busy: not on (its query heap or lists could not be made)");
+    busy = b;
+    if (!made) b->starts.clear();
+  }
+  Busy* b = busy && !busy->starts.empty() ? busy : nullptr;
+  if (b) b->slot_now = -1;
+  if (!count) return;
+  if (!b || (b->fence_of[b->next % Busy::kSlots] && !done(b->fence_of[b->next % Busy::kSlots]))) {
+    if (b) ++b->unstamped;
+    queue->ExecuteCommandLists(count, lists);
+    return;
+  }
+  const uint32_t k = b->next++ % Busy::kSlots;
+  std::vector<ID3D12CommandList*> all;
+  all.reserve(count + 2);
+  all.push_back(b->starts[k].Get());
+  all.insert(all.end(), lists, lists + count);
+  all.push_back(b->ends[k].Get());
+  queue->ExecuteCommandLists(static_cast<UINT>(all.size()), all.data());
+  b->slot_now = k;
+}
+
+void HostGpu::busy_signalled(uint64_t value) {
+  Busy* b = busy && !busy->starts.empty() ? busy : nullptr;
+  if (!b) return;
+  if (b->slot_now >= 0) {
+    b->fence_of[b->slot_now] = value;
+    b->waiting.push_back(static_cast<uint32_t>(b->slot_now));
+    b->slot_now = -1;
+  }
+  // The submissions the GPU has finished, in order: each one's span past the end of the one before.
+  size_t read = 0;
+  for (; read < b->waiting.size() && done(b->fence_of[b->waiting[read]]); ++read) {
+    const uint32_t k = b->waiting[read];
+    const uint64_t start = b->stamps[2 * k], end = b->stamps[2 * k + 1];
+    if (!b->span_first) b->span_first = start;
+    const uint64_t from = std::max(start, b->last_end);  // (a submission the GPU began before the last ended: its rest)
+    if (end > from) b->busy += end - from;
+    b->last_end = std::max(b->last_end, end);
+    ++b->submissions;
+  }
+  b->waiting.erase(b->waiting.begin(), b->waiting.begin() + static_cast<std::ptrdiff_t>(read));
+  const uint64_t now = GetTickCount64();
+  if (now - b->since >= 5000 && b->submissions) {
+    const double span = static_cast<double>(b->last_end - b->span_first) / b->ticks_per_ms;
+    const double busy_ms = static_cast<double>(b->busy) / b->ticks_per_ms;
+    logf("gpu busy: %.0f ms of the %.0f ms from the first submission's start to the last one's end (%.0f%%), %llu submissions (%llu not "
+         "stamped: the ring full)",
+         busy_ms, span, span > 0 ? 100.0 * busy_ms / span : 0.0, static_cast<unsigned long long>(b->submissions),
+         static_cast<unsigned long long>(b->unstamped));
+    b->busy = b->submissions = b->unstamped = 0;
+    b->span_first = 0;
+    b->since = now;
+  }
+}
+
 uint64_t HostGpu::submit(UINT count, ID3D12CommandList* const* lists) {
   std::lock_guard g(submit_lock);
   check_removed(device.Get(), "the submissions before this one", [] { return std::string("(found at a submission)"); });
-  if (count) queue->ExecuteCommandLists(count, lists);
+  execute(count, lists);
   check_removed(device.Get(), "ExecuteCommandLists", [&] { return describe_lists(count, lists); });
   const uint64_t v = next_++;
   queue->Signal(fence.Get(), v);
+  busy_signalled(v);
   if (FAILED(device->GetDeviceRemovedReason())) note_gpu_lost(device.Get());
   return v;
 }
@@ -84,11 +189,12 @@ uint64_t HostGpu::submit(UINT count, ID3D12CommandList* const* lists) {
 uint64_t HostGpu::submit_then(UINT count, ID3D12CommandList* const* lists, const std::function<void(ID3D12CommandQueue*)>& after) {
   std::lock_guard g(submit_lock);
   check_removed(device.Get(), "the submissions before this one", [] { return std::string("(found at a submission)"); });
-  if (count) queue->ExecuteCommandLists(count, lists);
+  execute(count, lists);
   check_removed(device.Get(), "ExecuteCommandLists", [&] { return describe_lists(count, lists); });
   after(queue.Get());
   const uint64_t v = next_++;
   queue->Signal(fence.Get(), v);
+  busy_signalled(v);
   if (FAILED(device->GetDeviceRemovedReason())) note_gpu_lost(device.Get());
   return v;
 }
