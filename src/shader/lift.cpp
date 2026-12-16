@@ -5068,7 +5068,15 @@ struct Lifter {
       if ((c & 0x7F800000u) == 0) return m.f32c(0.0f);
       if ((c & 0x7F800000u) != 0x7F800000u) return m.bin(dxil::Bin::Mul, p0, p1, dxil::kFastMath);
     }
-    const auto zero = [&](Value f) { return m.cmp(dxil::Pred::IEq, m.and_(i32(f), m.u32(0x7F800000u)), m.u32(0)); };
+    // The PC form tests |x| < FLT_MIN instead of the exponent bits: the same set (zeros and
+    // denormals, whether the compare flushes them or not; NaN compares false), which AMD's PC
+    // compiler makes one compare with an |abs| modifier, where the bits' test is an and, a compare
+    // and a nor (RGA, gfx1201: 2.7 instructions a multiply over the plain product, against 4.1).
+    // The console form keeps the bits' test its round trip matches.
+    const auto zero = [&](Value f) {
+      if (form == LiftForm::Pc) return m.cmp(dxil::Pred::FOlt, dx_f32(6, {f}), m.f32c(1.17549435e-38f));  // FAbs
+      return m.cmp(dxil::Pred::IEq, m.and_(i32(f), m.u32(0x7F800000u)), m.u32(0));
+    };
     // No NaN / infinity assumptions on the product: the select keeps what IEEE makes of them out.
     const Value product = m.bin(dxil::Bin::Mul, p0, p1, 0x18);  // NoSignedZeros | AllowReciprocal
     return m.select(m.or_(zero(p0), zero(p1)), m.f32c(0.0f), product);
