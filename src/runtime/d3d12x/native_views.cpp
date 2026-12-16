@@ -353,6 +353,7 @@ struct Native {
     std::atomic<bool> used{true};       // bound since the last copy check
     std::atomic<uint64_t> last_use{0};  // GetTickCount64
     uint32_t generation = 0;
+    uint32_t kind = 0;    // ShadowKind
     uint64_t serial = 0;  // never reused (an index is): for the lists' refreshed sets (fresh)
     // Held by the allocators of the lists that used it (native_make_tables' `keep`), so its place
     // outlives them (ShadowGone::users).
@@ -412,6 +413,8 @@ struct Native {
   uint32_t shadow_generation = 0;
   uint64_t shadow_bytes = 0, shadow_copies = 0, shadows_freed = 0;
   Tally shadow_copied_bytes;
+  // By ShadowKind: views made on shadows, copies (both kinds of copy) and their bytes.
+  Tally shadow_kind_views[5], shadow_kind_copies[5], shadow_kind_bytes[5];
   Tally counts[kCounts];
   std::atomic<int> told[kCounts] = {};
   // Translated slots given back, taken under `lock` at the next call (their release runs under
@@ -887,6 +890,16 @@ UINT host_elements(const BufferView& b, uint64_t elements) {
   return static_cast<UINT>(kMost);
 }
 
+// Why a view is on a shadow (Native::Shadow::kind; the report's split).
+enum ShadowKind : uint32_t { kShadowCbvMisaligned, kShadowCbvShort, kShadowRaw, kShadowStructured, kShadowTyped };
+constexpr const char* kShadowKindNames[5] = {"CBV off 256 bytes", "CBV under 256 bytes", "raw off 16 bytes", "structured off its stride",
+                                             "typed off its texel"};
+ShadowKind shadow_kind(uint32_t type, const BufferView& b, uint64_t src_offset, ID3D12Resource* src) {
+  if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+    return (src->GetGPUVirtualAddress() + src_offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT ? kShadowCbvMisaligned : kShadowCbvShort;
+  return b.raw ? kShadowRaw : b.stride ? kShadowStructured : kShadowTyped;
+}
+
 // Buffer view `b` of range type `type` at slot i, made on a shadow of its bytes (seen by the host
 // at `src` + `src_offset`), `element` bytes an element; false: none could be made.
 bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const BufferView& b, ID3D12Resource* src, uint64_t src_offset,
@@ -924,6 +937,7 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
       // What the title's view holds (a CBV's last 256-byte row only as far as the host's buffer goes).
       sh->bytes = std::min<uint64_t>(view_bytes, src->GetDesc().Width - src_offset);
       sh->generation = generation;
+      sh->kind = shadow_kind(type, b, src_offset, src);
       sh->serial = n.next_shadow_serial++;
       const uint64_t align = cbv ? D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT : std::max<uint64_t>(element, 16);
       if (!shadow_place(n, *sh, view_bytes, align)) return false;
@@ -964,6 +978,7 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
     present::check_removed(d, "CreateShaderResourceView", [&] { return present::describe_srv(sh.dst, &v); });
   }
   count(kShadowed);
+  ++n.shadow_kind_views[sh.kind];
   return true;
 }
 
@@ -1863,6 +1878,8 @@ static void refresh_shadows(Native& n, const std::vector<uint32_t>& stale, ID3D1
       list->CopyBufferRegion(dst, sh.dst_offset, sh.src, sh.src_offset, sh.bytes);
       ++n.shadow_list_copies;
       n.shadow_copied_bytes += sh.bytes;
+      ++n.shadow_kind_copies[sh.kind];
+      n.shadow_kind_bytes[sh.kind] += sh.bytes;
     }
     shadow_barrier(list, dst, false);
   }
@@ -2276,7 +2293,9 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
 // the tables' slots are made.
 static void note_uav_writes(const Native& n, const RootSignatureDesc& rs, const uint64_t* args, size_t params, CopyBackWrites* out) {
   if (!out) return;
-  CopyBackBind why = (rs.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) ? kBindHeapIndexed : kBindTold;
+  // A heap indexed directly: what its programs write is told by the tables unless they take a UAV
+  // from the heap (their .writes record, RootSignatureDesc::heap_uavs).
+  CopyBackBind why = (rs.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) && rs.heap_uavs ? kBindHeapIndexed : kBindTold;
   bool told = why == kBindTold;
   for (size_t k = 0; k < params && told; ++k) {
     const RootParameter& p = rs.parameters[k];
@@ -3169,6 +3188,8 @@ static void copy_changed(Native& n, const std::vector<uint32_t>& ks, ID3D12Graph
       sh.copied = true;
       ++n.shadow_copies;
       n.shadow_copied_bytes += sh.bytes;
+      ++n.shadow_kind_copies[sh.kind];
+      n.shadow_kind_bytes[sh.kind] += sh.bytes;
     }
     shadow_barrier(list, dst, false);
   }
@@ -3293,6 +3314,10 @@ std::string native_counts() {
     shadow_copied = n.shadow_copied_bytes;
     shadows_freed = n.shadows_freed;
   }
+  std::string shadow_kinds;
+  for (int k = 0; k < 5; ++k)
+    shadow_kinds += std::string(k ? ", " : "") + kShadowKindNames[k] + " " + std::to_string(n.shadow_kind_views[k].load()) + " / " +
+             std::to_string(n.shadow_kind_copies[k].load()) + " / " + format_bytes(n.shadow_kind_bytes[k].load());
   std::string scans;
   if (const uint64_t s = n.scans.load(std::memory_order_relaxed)) {
     char line[600];
@@ -3404,7 +3429,7 @@ std::string native_counts() {
          " alive in " + format_bytes(shadow_bytes) + ", " + std::to_string(shadows_freed) + " given back, copied " + std::to_string(shadow_copies) +
          " times before submissions and " + std::to_string(list_copies) + " in lists before their draws and dispatches (" +
          std::to_string(n.shadow_list_again.load(std::memory_order_relaxed)) + " of them again after a barrier in the same list)" +
-         " (" + format_bytes(shadow_copied) + "); buffers placed for structured views " + std::to_string(host_aligned_buffers()) +
+         " (" + format_bytes(shadow_copied) + "; by kind, views made / copies / bytes: " + shadow_kinds + "); buffers placed for structured views " + std::to_string(host_aligned_buffers()) +
          "; binds that only looked " + std::to_string(n.binds_looked.load(std::memory_order_relaxed)) + " (slots read " +
          std::to_string(n.slots_looked.load(std::memory_order_relaxed)) + "), that made slots with the lock shared " +
          std::to_string(n.binds_shared.load(std::memory_order_relaxed)) + ", with it alone " +

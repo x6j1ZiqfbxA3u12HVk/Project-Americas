@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -95,7 +96,14 @@ struct RootSignatureDesc {
   // A lifted program's root SRVs for hit-triangle positions (mark_ranges): merged after every
   // slot (merge_lifted). Not serialized.
   std::vector<RootParameter> positions;
+  // Whether its programs may take an unordered access view from the resource heap: what they write
+  // is then not told by the tables alone (copy-back, native_views.cpp note_uav_writes). A lifted
+  // program's from its <marker>.writes (load_lifted_writes); true where not known (a title's, a
+  // program installed before the record). Not serialized.
+  bool heap_uavs = true;
 };
+// A lifted program's <marker>.writes beside its .rs (am-shaders lift --install): desc.heap_uavs.
+void load_lifted_writes(const std::filesystem::path& lifted_dir, const std::string& marker, RootSignatureDesc& desc);
 
 // From a D3D12_VERSIONED_ROOT_SIGNATURE_DESC (any of 1.0, 1.1, 1.2).
 bool read_root_signature_desc(const void* versioned, RootSignatureDesc& out, std::string& error);

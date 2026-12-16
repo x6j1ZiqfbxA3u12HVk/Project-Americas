@@ -1,5 +1,6 @@
 #include "runtime/d3d12x/root_signature.h"
 
+#include <fstream>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -508,9 +509,11 @@ bool merge_lifted(const RootSignatureDesc* title, const std::vector<RootSignatur
   out = {};
   out.version = 2;
   out.flags = title ? (title->flags & 0xFFFu) : 0u;
+  out.heap_uavs = false;
   size_t n = title ? title->parameters.size() : 0;
   for (const RootSignatureDesc& p : programs) {
     out.flags |= p.flags & 0xFFFu;
+    out.heap_uavs = out.heap_uavs || p.heap_uavs;
     n = std::max(n, p.parameters.size());
   }
   out.parameters.resize(n);
@@ -629,6 +632,13 @@ const LiftedRoot* lifted_root_signature(const void* title_object, const std::vec
   return lifted_root_signature_of(root_signature_desc(title_object), programs);
 }
 
+void load_lifted_writes(const std::filesystem::path& lifted_dir, const std::string& marker, RootSignatureDesc& desc) {
+  std::ifstream in(lifted_dir / (marker + ".writes"));
+  std::string word;
+  int value = 1;
+  desc.heap_uavs = !(in >> word >> value) || word != "heap-uav" || value != 0;
+}
+
 const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const std::vector<RootSignatureDesc>& programs) {
   present::HostGpu* gpu = present::host_gpu();
   if (!gpu || programs.empty()) return nullptr;
@@ -646,6 +656,7 @@ const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const
   // root signature per blob would bind a structure's or a typed buffer's slots as another
   // program's buffers.
   std::vector<uint8_t> key = blob;
+  key.push_back(d.heap_uavs ? 1 : 0);
   for (const RootParameter& p : d.parameters) {
     for (const RootRange& r : p.ranges) {
       key.push_back(r.structure ? 1 : 0);

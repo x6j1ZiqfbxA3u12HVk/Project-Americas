@@ -354,6 +354,10 @@ class Module {
   const std::vector<MdInfo>& metadata() const { return md_; }
   const std::vector<std::pair<std::string, std::vector<Md>>>& named() const { return named_; }
   uint64_t shader_flags() const { return flags_; }
+  // Whether the program takes an unordered access view from the resource heap (a handle from the
+  // heap with the UAV bit): what it may write is then any heap slot's resource, not only its
+  // tables' (the runtime's copy-back, copy_back.h; written beside the installed program).
+  bool heap_uavs() const { return heap_uavs_; }
   // Flags a front end knows from the source (typed UAV loads of more than one component: bit 13),
   // as DXC sets them.
   void add_flags(uint64_t f) { flags_ |= f; }
@@ -494,6 +498,7 @@ class Module {
   uint32_t mesh_vertices_ = 0, mesh_primitives_ = 0, mesh_topology_ = 2;
   uint32_t gs_input_ = 3, gs_max_vertices_ = 0, gs_topology_ = 5;
   uint64_t flags_ = 0;
+  bool heap_uavs_ = false;
   Md flags_md_ = kNone;
 };
 

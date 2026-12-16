@@ -316,6 +316,7 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
       return;
     }
     mark_ranges(own, code, m);  // as load_lifted_root marks them: the same host root signature
+    load_lifted_writes(lifted, m, own);
     const auto pairs = paired.find(m);
     for (const auto& [hash, title] : titles) {
       if (pairs != paired.end() && !pairs->second.count(hash)) {  // never dispatched with it
@@ -474,6 +475,7 @@ bool load_lifted_root(const std::string& marker, RootSignatureDesc& out) {
   if (!in) return false;
   const std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   if (!parse_root_signature(b.data(), b.size(), out)) return false;
+  load_lifted_writes(p->cache_dir() / "shaders" / "lifted", marker, out);
   // Its structures marked by its own DXIL (no DXIL: no pipeline is made of it anyway).
   std::ifstream code(p->cache_dir() / "shaders" / "lifted" / (marker + ".dxil"), std::ios::binary);
   if (code) mark_ranges(out, std::vector<uint8_t>((std::istreambuf_iterator<char>(code)), std::istreambuf_iterator<char>()), marker);

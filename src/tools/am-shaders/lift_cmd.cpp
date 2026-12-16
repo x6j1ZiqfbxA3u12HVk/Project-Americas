@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "core/file_view.h"
@@ -43,6 +44,21 @@ const char* const kPhaseNames[kPhases] = {"read", "lift pc", "finish pc", "lift 
 // marker: the code's first 24 bytes in hex, as the runtime names programs), where the runtime
 // loads lifted programs from (docs/notes/lifted-runtime.md).
 fs::path install_dir;
+// `@<list>` lines of 48 hex digits: programs by their marker (the runtime's name for a program, as
+// its records give them: cache\shaders\lifted\compiled.tsv), lifted from any container.
+std::unordered_set<std::string> wanted_markers;
+
+// A program's marker: its code's first 24 bytes in hex.
+template <class Bytes>
+std::string marker_of(const Bytes& bytes) {
+  static const char* const kHex = "0123456789abcdef";
+  std::string marker;
+  for (size_t k = 0; k < 24 && k < bytes.size(); ++k) {
+    marker += kHex[static_cast<uint8_t>(bytes[k]) >> 4];
+    marker += kHex[static_cast<uint8_t>(bytes[k]) & 15];
+  }
+  return marker;
+}
 std::atomic<uint64_t> phase_us[kPhases];
 // AMERICAS_LIFT_SEPARATE=1: each form's lift learns on its own (the check of the carried hints).
 const bool separate = [] {
@@ -157,6 +173,10 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
       Result r{stem + "_" + std::to_string(at), shader::hw_stage_name(p.stage)};
       if (only && p.stage != *only) continue;
       if (!picked.empty() && std::find(picked.begin(), picked.end(), at) == picked.end()) continue;
+      if (!wanted_markers.empty()) {
+        const auto head = b.code(p);
+        if (head.size() < 24 || !wanted_markers.contains(marker_of(head))) continue;
+      }
       // A vertex program's interface: its signatures and the fetch shader's attribute map.
       if ((p.stage == shader::HwStage::Vs || p.stage == shader::HwStage::Ms || p.stage == shader::HwStage::Es || p.stage == shader::HwStage::Gs) &&
           !shader::read_vs_io(view->bytes(), b.record(p), info.vs, error)) {
@@ -241,16 +261,15 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
           if (a.ok) {
             write_file(out_dir / widen(r.name + ".pc.dxil"), a.dxil);
             if (!install_dir.empty() && bytes.size() >= 24) {
-              static const char* const kHex = "0123456789abcdef";
-              std::string marker;
-              for (size_t k = 0; k < 24; ++k) {
-                marker += kHex[bytes[k] >> 4];
-                marker += kHex[bytes[k] & 15];
-              }
+              const std::string marker = marker_of(bytes);
               write_file(install_dir / widen(marker + ".dxil"), a.dxil);
               // Its root signature (the registers its code binds, at the title's slots): the
               // runtime builds each lifted pipeline's host root signature from them.
               write_file(install_dir / widen(marker + ".rs"), shader::serialize_root_signature(rs));
+              // What it may write beyond its tables (the runtime's copy-back): "heap-uav 1" if it
+              // takes an unordered access view from the resource heap.
+              const std::string writes = std::string("heap-uav ") + (pc.heap_uavs() ? "1" : "0") + "\n";
+              write_file(install_dir / widen(marker + ".writes"), std::vector<uint8_t>(writes.begin(), writes.end()));
             }
           }
           // The refused PC form's bitcode, to read why (llvm-dis).
@@ -395,6 +414,10 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
       line = line.substr(0, line.find('\t'));
       if (line.empty() || line.starts_with("#")) continue;
       for (char& ch : line) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (line.size() == 48 && line.find_first_not_of("0123456789abcdef") == std::string::npos) {
+        wanted_markers.insert(line);
+        continue;
+      }
       const size_t us = line.rfind('_');
       if (us != std::string::npos && us + 1 < line.size() && line.find_first_not_of("0123456789", us + 1) == std::string::npos) {
         listed[line.substr(0, us)].push_back(std::stoi(line.substr(us + 1)));
@@ -409,7 +432,8 @@ int lift(const std::string& wanted, const fs::path& pack_dir, const fs::path& ou
     std::string stem = narrow(e.path().stem().wstring());
     for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (wanted.starts_with("@")) {
-      const bool by_prefix = std::any_of(prefixes.begin(), prefixes.end(), [&](const std::string& pre) { return stem.starts_with(pre); });
+      const bool by_prefix = !wanted_markers.empty() ||
+                             std::any_of(prefixes.begin(), prefixes.end(), [&](const std::string& pre) { return stem.starts_with(pre); });
       if (by_prefix) listed[stem].clear();
       if (by_prefix || listed.contains(stem)) files.push_back(e.path());
     } else if (only || istarts_with_ascii(narrow(e.path().filename().wstring()), wanted)) {

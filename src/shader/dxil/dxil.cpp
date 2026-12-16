@@ -662,6 +662,7 @@ Value Module::heap_raw_buffer(Value index, bool uav, bool non_uniform) {
 
 Value Module::heap_handle(Value index, bool sampler_heap, bool non_uniform, uint32_t props0, uint32_t props1) {
   flags_ |= sampler_heap ? kFlagHeapSamplers : kFlagHeapResources;
+  if (!sampler_heap && (props0 & kPropsUav)) heap_uavs_ = true;
   // An index the program does not know as a constant: at most the heap's null slot (lift.h).
   if (values_[index].kind != ValueKind::Int) {
     index = dx_call(40, "binary", i32_, i32_, {i32_, i32_}, Attr::ReadNone,
