@@ -14,6 +14,7 @@
 #include <set>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "shader/lift_ps.h"
@@ -5079,8 +5080,62 @@ struct Lifter {
     };
     // No NaN / infinity assumptions on the product: the select keeps what IEEE makes of them out.
     const Value product = m.bin(dxil::Bin::Mul, p0, p1, 0x18);  // NoSignedZeros | AllowReciprocal
+    if (form == LiftForm::Pc) {
+      // The rule changes the result only where one operand is zero and the other infinite or NaN.
+      // An operand known finite needs no test of the other's zero (as with a finite constant
+      // above: zero times it is zero); both finite, none at all (the console form keeps both
+      // tests, which its round trip matches).
+      const bool f0 = finite(p0), f1 = finite(p1);
+      if (f0 && f1) return m.bin(dxil::Bin::Mul, p0, p1, dxil::kFastMath);
+      if (f0 || f1) return m.select(zero(f0 ? p0 : p1), m.f32c(0.0f), product);
+    }
     return m.select(m.or_(zero(p0), zero(p1)), m.f32c(0.0f), product);
   }
+
+  // A float that is neither infinite nor NaN whatever the program's inputs: a finite constant,
+  // saturate (NaN gives 0), an integer converted, the absolute value or negation, a select, sine
+  // or cosine, or rounding of such values, and min / max that are bounded on both sides (D3D's
+  // min and max give the other operand for a NaN: min(max(x, lo), hi), the median of three with
+  // finite bounds). Arithmetic is left out: a product or sum of finite values can overflow.
+  bool finite(Value x, int depth = 0) const {
+    x = peel(x);
+    uint32_t c = 0;
+    if (fconst(x, c)) return (c & 0x7F800000u) != 0x7F800000u;
+    if (depth > 16) return false;
+    if (const auto it = finite_values.find(x); it != finite_values.end()) return it->second;
+    const bool r = finite_of(x, depth);
+    finite_values[x] = r;
+    return r;
+  }
+  bool finite_of(Value x, int depth) const {
+    std::vector<Value> g;
+    Value a, b;
+    uint32_t c = 0;
+    if (dx_args(x, 7, g)) return true;  // Saturate
+    if (cast_of(x, dxil::Cast::UiToFp, a) || cast_of(x, dxil::Cast::SiToFp, a)) return true;
+    if (bin_of(x, dxil::Bin::Sub, a, b)) return fconst(a, c) && c == 0x80000000u && finite(b, depth + 1);  // -b
+    for (const uint32_t op : {6u, 12u, 13u, 26u, 27u, 28u, 29u}) {  // FAbs, Cos, Sin, Round_ne / ni / pi / z
+      if (dx_args(x, op, g)) return g.size() == 1 && finite(g[0], depth + 1);
+    }
+    for (const uint32_t op : {35u, 36u}) {  // FMax, FMin
+      if (!dx_args(x, op, g)) continue;
+      if (g.size() != 2) return false;
+      // max(a, b) is finite when one is finite and the other never +inf (a NaN gives the other
+      // operand): a min with a finite operand; min alike with a max.
+      const bool f0 = finite(g[0], depth + 1), f1 = finite(g[1], depth + 1);
+      if (f0 && f1) return true;
+      if (!f0 && !f1) return false;
+      std::vector<Value> h;
+      if (!dx_args(f0 ? g[1] : g[0], op == 35 ? 36 : 35, h) || h.size() != 2) return false;
+      return finite(h[0], depth + 1) || finite(h[1], depth + 1);
+    }
+    const dxil::ValueInfo& vi = m.value(x);
+    if (vi.kind != dxil::ValueKind::Inst) return false;
+    const dxil::Inst& in = m.inst(static_cast<uint32_t>(vi.bits));
+    if (in.op == dxil::Op::Select && in.ops.size() == 3) return finite(in.ops[1], depth + 1) && finite(in.ops[2], depth + 1);
+    return false;
+  }
+  mutable std::unordered_map<Value, bool> finite_values;  // (finite: values never change once made)
 
   // v_fma_legacy_f32 (the GDK's v_mad_legacy_f32): what the back end makes of 1 - saturate(a * b)
   // (a / b is a * rcp(b)): -a, b, 1.0 clamp, the product's first operand in src0 unless it is a
