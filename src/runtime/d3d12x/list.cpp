@@ -279,6 +279,10 @@ struct CommandList : Object {
   uint32_t desc[4] = {};
   Object* allocator = nullptr;
   Recording rec;
+  // In a traced frame (AMERICAS_TRACE_FRAMES): when the list was reset (QPC), and the time spent
+  // in our forwarding of its commands since, for its "recorded" event at Close.
+  int64_t reset_at = 0;
+  int64_t ours = 0;
   HostList host;
   ListSpace space;  // without an allocator of ours (then reset with the list)
   // Work its queues took while it was still open (executed before Close): filled at Close.
@@ -3665,10 +3669,11 @@ void cpu_timing_report(bool now);
 
 void forward(CommandList* l, Command& c) {
   present::GpuUse use;  // its host work (skipped while a lost device is replaced)
-  const uint64_t t0 = cpu_timing_on() ? cpu_ticks() : 0;
+  const uint64_t t0 = cpu_timing_on() || l->reset_at ? cpu_ticks() : 0;
   forward_command(l, c);
   watch_writes_after(l, c);
-  if (t0) {
+  if (l->reset_at && t0) l->ours += static_cast<int64_t>(cpu_ticks() - t0);
+  if (t0 && cpu_timing_on()) {
     cpu_timing_add(std::min<size_t>(c.op, kMaxSlots - 1), cpu_ticks() - t0);
     cpu_timing_report(false);
   }
@@ -4153,6 +4158,15 @@ void take_closed(CommandList* l, ListWork& w) {
 // Close also submits the work of a list executed before it (its queue waited for this).
 HRESULT WINAPI list_close(CommandList* self) {
   std::vector<std::shared_ptr<ListWork>> waiting;
+  if (self->reset_at && frame_traced()) {
+    // Which thread recorded it, from when to when (the frame's timeline between submissions).
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    trace_frame_event("list %p recorded: %zu commands over %.3f ms since its reset, %.3f ms of it in our forwarding", static_cast<void*>(self),
+                      self->rec.commands.size(), static_cast<double>(t.QuadPart - self->reset_at) * 1000.0 / static_cast<double>(f.QuadPart),
+                      static_cast<double>(self->ours) * 1000.0 / static_cast<double>(f.QuadPart));
+  }
   {
     std::lock_guard g(self->work_lock);
     self->rec.closed = true;
@@ -4217,6 +4231,14 @@ HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeli
   self->rec.data.clear();
   self->rec.queries.clear();
   self->rec.closed = false;
+  self->ours = 0;
+  if (frame_traced()) {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    self->reset_at = t.QuadPart;
+  } else {
+    self->reset_at = 0;
+  }
   {
     std::lock_guard n(g_notes_lock);
     ListNote& note = g_list_notes[self];
