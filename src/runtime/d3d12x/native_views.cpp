@@ -322,6 +322,11 @@ struct Native {
     TKey key;
   };
   std::vector<Pending> pending;
+  // Each slot once in `pending` (its title address -> its place there): a slot noted again before
+  // the scan takes them replaces its entry. Without it the background maker noted the same slots
+  // again on each pass while nothing was submitted (the frame lab, frozen: run 1216-1301 grew it
+  // past 2 GiB and ran out of memory).
+  std::unordered_map<uint64_t, size_t> pending_at;
   std::unordered_map<uint32_t, std::vector<std::pair<HostHeap*, uint32_t>>> copies;  // translated slot -> host slots copied from it
   std::unordered_map<uint32_t, std::vector<TKey>> image_keys;                       // translated slot -> T#s cached with it
   // Buffer views D3D12 cannot place where the title's are (make_buffer): a structured view's
@@ -1411,7 +1416,12 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
       s.shadow = old_shadow;
       s.shadow_gen = old_shadow_gen;
       s.made = type + 1;
-      if (defer == 2) n.pending.push_back({&h, h.address, i, type, key});
+      if (defer == 2) {
+        const Native::Pending p{&h, h.address, i, type, key};
+        const auto [at, fresh] = n.pending_at.try_emplace(h.address + uint64_t{i} * h.size, n.pending.size());
+        if (fresh) n.pending.push_back(p);
+        else n.pending[at->second] = p;
+      }
       return;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -2953,6 +2963,7 @@ static void make_written(bool background) {
   if (!background) {
     std::lock_guard cache(n.cache_lock);  // (make_slot notes them under it)
     pending.swap(n.pending);
+    n.pending_at.clear();
   }
   if (!pending.empty()) {
     // Their T#s asked of the bindings with the native lock let go (the title's threads record
