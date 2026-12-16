@@ -489,11 +489,18 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         int n = 1;
         words >> n;
         n = std::max(n, 1);
+        present::HostGpu* stamped = present::host_gpu();  // (now: a reattach makes another)
+        if (stamped) stamped->take_busy_ms();  // (what ran before)
         for (int k = 0; k < n; ++k) {
           double cpu = 0, all = 0;
           replay(&cpu, &all);
           show(nullptr);
-          logf("lab: frame replayed (%d of %d): translated and submitted in %.1f ms, done on the GPU after %.1f ms", k + 1, n, cpu, all);
+          // AMERICAS_GPU_BUSY: the GPU's time in the replay's submissions (the frame's GPU work,
+          // its barriers' drains with it; the gaps while the CPU translates left out).
+          const double busy = stamped ? stamped->take_busy_ms() : -1;
+          char busy_text[64] = "";
+          if (busy >= 0) std::snprintf(busy_text, sizeof busy_text, ", the GPU busy %.2f ms", busy);
+          logf("lab: frame replayed (%d of %d): translated and submitted in %.1f ms, done on the GPU after %.1f ms%s", k + 1, n, cpu, all, busy_text);
           lab_timing_report();  // AMERICAS_GPU_TIMING: the replay's calls by program
         }
       } else if (what == "profile") {

@@ -196,6 +196,20 @@ struct Alive {
   ~Alive() { Count->fetch_sub(1, std::memory_order_relaxed); }
 };
 
+// An ExecuteIndirect prepared for its argument copy (prepare_indirect): what the host call takes,
+// where its records and count are in title memory, and where the copy puts them (`at` in the
+// allocator's argument buffer `to`). Not `ok`: not run (`why` logged; none: nothing to run).
+struct IndirectCall {
+  bool ok = false;
+  const char* why = nullptr;
+  D3D12_INDIRECT_ARGUMENT_TYPE host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+  ID3D12CommandSignature* signature = nullptr;
+  uint32_t command = 0;  // its place in the recording
+  uint32_t type = 0, stride = 0, kind = 0, max = 0;
+  uint64_t source = 0, count_source = 0, records = 0, need = 0, at = 0;
+  ID3D12Resource* to = nullptr;
+};
+
 struct HostList {
   Alive<&g_host_lists_alive> alive;
   ComPtr<ID3D12GraphicsCommandList> list;
@@ -272,6 +286,12 @@ struct HostList {
   std::vector<std::shared_ptr<QuerySegments>> segments;
   int segment = -1;
   uint32_t last_at = 0;
+  // ExecuteIndirect's argument copies, one batch per barrier segment (forward, flush_held): the commands
+  // held from the segment's first ExecuteIndirect to its end, then the held calls prepared, their
+  // copies made with one barrier after them all, and the calls run in order (next_call).
+  std::vector<uint32_t> held;
+  std::vector<IndirectCall> calls;
+  size_t next_call = 0;
 };
 
 struct CommandList : Object {
@@ -2024,24 +2044,21 @@ bool host_enhanced_barriers() {
   return on;
 }
 
-bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
-                             uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max, uint32_t stride, uint32_t kind) {
+bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, const IndirectCopy* copies,
+                             size_t count) {
   ID3D12PipelineState* copy = copy_arguments_pipeline();
   ID3D12RootSignature* split_root = translated_split_root_signature();
   if (!copy || !split_root || !to) return false;
-  const uint64_t paged = cpu_timing_start();
-  want_helper_pages("an argument copy", source, uint64_t{dwords} * 4);
-  if (count_source) want_helper_pages("an argument count", count_source, 4);
-  cpu_timing_stop(kCpuIndirectPages, paged);
-  // On the GPU in the list's order: the title's barrier before an ExecuteIndirect orders the work
-  // that wrote its arguments (the console's command processor reads them there), so a barrier of
-  // our own only with one after each dispatch. The one after the copy is ours: it wrote them.
+  // The title's barrier before an ExecuteIndirect orders the work that wrote its arguments (the
+  // console's command processor reads them there), so a barrier of our own only with one after
+  // each dispatch.
   D3D12_RESOURCE_BARRIER uav{};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   if (barrier_after_each_dispatch()) list->ResourceBarrier(1, &uav);
   list->SetComputeRootSignature(split_root);
   list->SetComputeRootUnorderedAccessView(1, table);
   list->SetComputeRootUnorderedAccessView(2, to->GetGPUVirtualAddress());
+  list->SetPipelineState(copy);
   // The widest dispatch in x the host runs: AMD's hardware takes the console's 32-bit counts as
   // they are (its dispatch packets are the console's), D3D12 promises 65,535.
   static const uint32_t widest = [] {
@@ -2049,21 +2066,24 @@ bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
     DXGI_ADAPTER_DESC1 d{};
     return gpu && gpu->adapter && SUCCEEDED(gpu->adapter->GetDesc1(&d)) && d.VendorId == 0x1002 ? (1u << 20) : 65535u;
   }();
-  const uint32_t per = std::max<uint32_t>(stride / 4, 1);
-  const uint32_t user[12] = {static_cast<uint32_t>(source), static_cast<uint32_t>(source >> 32), dwords, static_cast<uint32_t>(at),
-                             static_cast<uint32_t>(count_source), static_cast<uint32_t>(count_source >> 32), count_source ? 1u : 0u, max,
-                             per, kind, widest, 0};
-  list->SetComputeRoot32BitConstants(0, 12, user, 0);
-  list->SetPipelineState(copy);
-  const uint64_t named = cpu_timing_start();
-  note_helper_dispatch(list, "argument copy from 0x%llx, %u dwords, count at 0x%llx, max %u", static_cast<unsigned long long>(source), dwords,
-                       static_cast<unsigned long long>(count_source), max);
-  cpu_timing_stop(kCpuIndirectNames, named);
-  list->Dispatch(std::max<UINT>(1, (dwords / per + 63) / 64), 1, 1);
-  // (No barrier of its own after it: the caller's transition of `to` from UAV to indirect
-  // arguments waits for the copy's writes and makes them visible to the call, D3D12's rule for a
-  // transition out of UNORDERED_ACCESS; a UAV barrier there was a second drain of the GPU at every
-  // indirect call, 3,300 a frame in the world.)
+  for (size_t i = 0; i < count; ++i) {
+    const IndirectCopy& k = copies[i];
+    const uint32_t dwords = static_cast<uint32_t>(k.records / 4);
+    const uint64_t paged = cpu_timing_start();
+    want_helper_pages("an argument copy", k.source, k.records);
+    if (k.count_source) want_helper_pages("an argument count", k.count_source, 4);
+    cpu_timing_stop(kCpuIndirectPages, paged);
+    const uint32_t per = std::max<uint32_t>(k.stride / 4, 1);
+    const uint32_t user[12] = {static_cast<uint32_t>(k.source), static_cast<uint32_t>(k.source >> 32), dwords, static_cast<uint32_t>(k.at),
+                               static_cast<uint32_t>(k.count_source), static_cast<uint32_t>(k.count_source >> 32), k.count_source ? 1u : 0u, k.max,
+                               per, k.kind, widest, 0};
+    list->SetComputeRoot32BitConstants(0, 12, user, 0);
+    const uint64_t named = cpu_timing_start();
+    note_helper_dispatch(list, "argument copy from 0x%llx, %u dwords, count at 0x%llx, max %u", static_cast<unsigned long long>(k.source), dwords,
+                         static_cast<unsigned long long>(k.count_source), k.max);
+    cpu_timing_stop(kCpuIndirectNames, named);
+    list->Dispatch(std::max<UINT>(1, (dwords / per + 63) / 64), 1, 1);
+  }
   return true;
 }
 
@@ -3197,50 +3217,81 @@ int trace_indirect(ID3D12GraphicsCommandList* list, ID3D12Resource* args, uint64
 
 void watch_writes_from(uint64_t address);
 
-void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c) {
-  const auto skip = [&h](const char* why) {
-    ++g_indirect_skipped;
-    note_skip("ExecuteIndirect not run (see its log line)");
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 16) logf("gpu: an ExecuteIndirect not run: %s", why);
-  };
-  uint64_t timed = cpu_timing_start();
-  uint32_t stride = 0, type = 0, arguments = 0;
-  if (!command_signature_shape(reinterpret_cast<const void*>(c.a[0]), &stride, &type, &arguments)) return skip("not a command signature of ours");
-  D3D12_INDIRECT_ARGUMENT_TYPE host_type;
+void skip_indirect(const char* why) {
+  ++g_indirect_skipped;
+  note_skip("ExecuteIndirect not run (see its log line)");
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) logf("gpu: an ExecuteIndirect not run: %s", why);
+}
+
+// An ExecuteIndirect (command `command`) before its argument copy: the host signature of its
+// argument type and stride, its records' and count's title addresses, the room its copy takes.
+IndirectCall prepare_indirect(const Command& c, uint32_t command) {
+  IndirectCall k;
+  k.command = command;
+  uint32_t arguments = 0;
+  if (!command_signature_shape(reinterpret_cast<const void*>(c.a[0]), &k.stride, &k.type, &arguments)) {
+    k.why = "not a command signature of ours";
+    return k;
+  }
   uint32_t size;
-  switch (type) {
-    case 0: host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, size = 16; break;
-    case 1: host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, size = 20; break;
+  switch (k.type) {
+    case 0: k.host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, size = 16; break;
+    case 1: k.host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, size = 20; break;
     case 2:
-    case 105: host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, size = 12; break;
-    case 10: host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, size = 12; break;
+    case 105: k.host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, size = 12; break;
+    case 10: k.host_type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, size = 12; break;
     default: {
       static std::atomic<int> told{0};
-      if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: ExecuteIndirect with argument type %u (%u arguments): not run", type, arguments);
-      return skip("an argument type we do not run");
+      if (told.fetch_add(1, std::memory_order_relaxed) < 8) logf("gpu: ExecuteIndirect with argument type %u (%u arguments): not run", k.type, arguments);
+      k.why = "an argument type we do not run";
+      return k;
     }
   }
-  if (arguments != 1 || stride < size || (stride & 3)) return skip("a signature of several arguments");
-  const UINT max = static_cast<UINT>(c.a[1]);
-  if (!max) return;
-  D3D12_RESOURCE_DESC d{};
-  uint64_t source = 0, count_source = 0;
-  if (!resource_memory(reinterpret_cast<const void*>(c.a[2]), &d, &source) || !source) return skip("its argument buffer is not a resource of ours");
-  source += c.a[3];
-  if (c.a[4]) {
-    if (!resource_memory(reinterpret_cast<const void*>(c.a[4]), &d, &count_source) || !count_source) return skip("its count buffer is not a resource of ours");
-    count_source += c.a[5];
+  if (arguments != 1 || k.stride < size || (k.stride & 3)) {
+    k.why = "a signature of several arguments";
+    return k;
   }
-  const uint64_t records = uint64_t{stride} * max;
-  if (records > (uint64_t{16} << 20)) return skip("over 16 MiB of arguments");
-  ID3D12CommandSignature* signature = host_signature(host_type, stride);
-  present::HostGpu* gpu = present::host_gpu();
-  if (!signature || !gpu) return skip("no host signature");
-  // Room in the allocator's argument buffer (records, then the count), 256-byte aligned.
-  HostAllocator& a = *h.lease.get();
-  const uint64_t need = (records + 4 + 255) & ~uint64_t{255};
+  k.max = static_cast<uint32_t>(c.a[1]);
+  if (!k.max) return k;  // nothing to run
+  D3D12_RESOURCE_DESC d{};
+  if (!resource_memory(reinterpret_cast<const void*>(c.a[2]), &d, &k.source) || !k.source) {
+    k.why = "its argument buffer is not a resource of ours";
+    return k;
+  }
+  k.source += c.a[3];
+  if (c.a[4]) {
+    if (!resource_memory(reinterpret_cast<const void*>(c.a[4]), &d, &k.count_source) || !k.count_source) {
+      k.why = "its count buffer is not a resource of ours";
+      return k;
+    }
+    k.count_source += c.a[5];
+  }
+  k.records = uint64_t{k.stride} * k.max;
+  if (k.records > (uint64_t{16} << 20)) {
+    k.why = "over 16 MiB of arguments";
+    return k;
+  }
+  k.signature = host_signature(k.host_type, k.stride);
+  if (!k.signature || !present::host_gpu()) {
+    k.why = "no host signature";
+    return k;
+  }
+  k.kind = k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW           ? 1u
+           : k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? 2u
+           : k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH     ? 3u
+                                                                      : 4u;
+  k.need = (k.records + 4 + 255) & ~uint64_t{255};  // records, then the count, 256-byte aligned
+  k.ok = true;
+  return k;
+}
+
+// Room for `need` bytes in the allocator's argument buffer, which its lists' calls take one after
+// another (from the start again at its reset): their offset, or UINT64_MAX without a buffer.
+uint64_t indirect_room(HostAllocator& a, uint64_t need) {
   if (!a.indirect || a.indirect_used + need > a.indirect->GetDesc().Width) {
+    present::HostGpu* gpu = present::host_gpu();
+    if (!gpu) return UINT64_MAX;
     const uint64_t size_now = a.indirect ? a.indirect->GetDesc().Width : 0;
     // From 64 KiB (a buffer's placement size), doubling: each allocator keeps its own, the lists
     // recorded from it one after another (run 1203-0755, an allocator per host list: 403 of them,
@@ -3257,7 +3308,7 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     b.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ComPtr<ID3D12Resource> r;
     if (FAILED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&r)))) {
-      return skip("no argument buffer");
+      return UINT64_MAX;
     }
     ledger_track(MemoryKind::Scratch, r.Get(), 0, 0, "indirect arguments");
     if (a.indirect) a.indirect_retired.push_back(a.indirect);
@@ -3266,75 +3317,143 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   }
   const uint64_t at = a.indirect_used;
   a.indirect_used += need;
-  const D3D12_GPU_VIRTUAL_ADDRESS table = set_heaps(h, list);
-  if (!table) return skip("no binding table");
-  h.compute_bound = false, h.native_compute_root = nullptr;  // the copy binds the split root signature; the next dispatch binds its own
-  const uint32_t kind = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW            ? 1u
-                        : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? 2u
-                        : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH      ? 3u
-                                                                                  : 4u;
-  cpu_timing_stop(kCpuIndirectSetup, timed);
-  timed = cpu_timing_start();
-  const int64_t gpu_timed = timing_begin(list, [] { return std::string("ours: indirect arguments' copy"); });
-  const bool copied = copy_indirect_arguments(list, table, a.indirect.Get(), at, source, static_cast<uint32_t>(records / 4), count_source, max,
-                                              stride, kind);
-  timing_end(list, gpu_timed);
-  if (!copied) return skip("no copy program");
-  cpu_timing_stop(kCpuIndirectCopy, timed);
-  const char* kind_tag = host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH        ? "C "
-                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
-                         : host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? "I "
-                                                                                   : "D ";
-  const int traced = trace_indirect(list, a.indirect.Get(), at, records, [&] {
-    return kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
-                                                                          : describe_pipeline(h.pipeline).substr(0, 110));
-  });
-  // The copy's writes before the call reads them. With enhanced barriers, from the copy (compute)
-  // to the indirect read: each call's arguments take a region of
-  // the allocator's buffer no other call in its lists takes (the buffer is used again only after
-  // the allocator's reset, the GPU done with them), so nothing reads a region a later copy writes
-  // and no barrier back is needed; the narrow scope leaves the draws before it running. Legacy
-  // barriers (no enhanced ones): the whole buffer to INDIRECT_ARGUMENT and back after the call
-  // (run 1216-0448: these two and the copy, 2.4 us of GPU time at each of ~3,300 calls a frame).
-  ComPtr<ID3D12GraphicsCommandList7> l7;
-  const bool enhanced = host_enhanced_barriers() && SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l7)));
-  D3D12_RESOURCE_BARRIER to_args{};
-  if (enhanced) {
-    D3D12_BUFFER_BARRIER b{};
-    b.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
-    b.SyncAfter = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
-    b.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
-    b.AccessAfter = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
-    b.pResource = a.indirect.Get();
-    b.Offset = 0;  // (D3D12 takes buffer barriers on the whole buffer only: a range removed the device,
-    b.Size = UINT64_MAX;  // DXGI_ERROR_INVALID_CALL, run 1216-0507)
-    D3D12_BARRIER_GROUP g{};
-    g.Type = D3D12_BARRIER_TYPE_BUFFER;
-    g.NumBarriers = 1;
-    g.pBufferBarriers = &b;
-    l7->Barrier(1, &g);
-  } else {
-    to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    to_args.Transition.pResource = a.indirect.Get();
-    to_args.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    to_args.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    to_args.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    list->ResourceBarrier(1, &to_args);
+  return at;
+}
+
+void forward_now(CommandList* l, Command& c);
+
+// The commands held behind a barrier segment's first ExecuteIndirect (forward), given to the
+// host list as the segment ends. The held calls' arguments are copied first, in one batch, with
+// one barrier from the copies' writes to the calls' reads, then the held commands run in order.
+// Per call, a copy and its barrier were a drain of the GPU at each of ~3,100 calls a frame in the
+// world, against ~840 title barriers (issue #12). The batch reads title memory earlier in the
+// segment than the calls do: what the title wrote there for them is ordered by its barrier before
+// the segment (the console's command processor reads them at the call, with no wait of its own
+// for the work just before it).
+void flush_held(CommandList* l) {
+  HostList& h = l->host;
+  if (h.held.empty()) return;
+  std::vector<uint32_t> held;
+  held.swap(h.held);  // (the held commands' own forwarding holds nothing)
+  h.calls.clear();
+  h.next_call = 0;
+  ID3D12GraphicsCommandList* list = host_begin(l);
+  ID3D12Resource* args = nullptr;
+  bool legacy = false;
+  if (list) {
+    uint64_t timed = cpu_timing_start();
+    uint64_t need = 0;
+    for (const uint32_t i : held) {
+      if (l->rec.commands[i].op != kExecuteIndirect) continue;
+      h.calls.push_back(prepare_indirect(l->rec.commands[i], i));
+      if (h.calls.back().ok) need += h.calls.back().need;
+    }
+    const char* why = nullptr;
+    if (need) {
+      const uint64_t at = indirect_room(*h.lease.get(), need);
+      const D3D12_GPU_VIRTUAL_ADDRESS table = at != UINT64_MAX ? set_heaps(h, list) : 0;
+      if (at == UINT64_MAX) why = "no argument buffer";
+      else if (!table) why = "no binding table";
+      if (!why) {
+        args = h.lease.get()->indirect.Get();
+        uint64_t next = at;
+        for (IndirectCall& k : h.calls) {
+          if (!k.ok) continue;
+          k.at = next, k.to = args;
+          next += k.need;
+        }
+        h.compute_bound = false, h.native_compute_root = nullptr;  // the copies bind the split root signature; the next dispatch binds its own
+        cpu_timing_stop(kCpuIndirectSetup, timed);
+        timed = cpu_timing_start();
+        const int64_t gpu_timed = timing_begin(list, [] { return std::string("ours: indirect arguments' copy"); });
+        std::vector<IndirectCopy> copies;
+        for (const IndirectCall& k : h.calls) {
+          if (k.ok) copies.push_back({k.source, k.records, k.count_source, k.at, k.max, k.stride, k.kind});
+        }
+        if (!copy_indirect_arguments(list, table, args, copies.data(), copies.size())) why = "no copy program";
+        timing_end(list, gpu_timed);
+        cpu_timing_stop(kCpuIndirectCopy, timed);
+      }
+    }
+    if (why) {
+      for (IndirectCall& k : h.calls) {
+        if (k.ok) k.ok = false, k.why = why;
+      }
+      args = nullptr;
+    }
+    if (args) {
+      // With enhanced barriers, from the copies (compute) to the indirect reads: each call's
+      // arguments take a region of the allocator's buffer no other call in its lists takes (the
+      // buffer is used again only after the allocator's reset, the GPU done with them), so no
+      // barrier back is needed. Legacy barriers: the whole buffer to INDIRECT_ARGUMENT, and back
+      // after the held commands.
+      ComPtr<ID3D12GraphicsCommandList7> l7;
+      if (host_enhanced_barriers() && SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l7)))) {
+        D3D12_BUFFER_BARRIER b{};
+        b.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        b.SyncAfter = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
+        b.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        b.AccessAfter = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+        b.pResource = args;
+        b.Offset = 0;  // (D3D12 takes buffer barriers on the whole buffer only: a range removed the device,
+        b.Size = UINT64_MAX;  // DXGI_ERROR_INVALID_CALL, run 1216-0507)
+        D3D12_BARRIER_GROUP g{};
+        g.Type = D3D12_BARRIER_TYPE_BUFFER;
+        g.NumBarriers = 1;
+        g.pBufferBarriers = &b;
+        l7->Barrier(1, &g);
+      } else {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {args, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+        list->ResourceBarrier(1, &b);
+        legacy = true;
+      }
+    }
   }
+  for (const uint32_t i : held) forward_now(l, l->rec.commands[i]);
+  if (legacy && h.open && h.list.Get() == list) {  // (the held commands hold no wait: the same host list)
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {args, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    list->ResourceBarrier(1, &b);
+  }
+  h.calls.clear();
+  h.next_call = 0;
+}
+
+// ExecuteIndirect (command `at`), its arguments copied by its segment's batch (flush_held): the
+// host call, set up as a direct draw or dispatch is.
+void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Command& c, uint32_t at) {
+  while (h.next_call < h.calls.size() && h.calls[h.next_call].command < at) ++h.next_call;
+  if (h.next_call >= h.calls.size() || h.calls[h.next_call].command != at) return skip_indirect("not prepared (not held)");
+  const IndirectCall& k = h.calls[h.next_call++];
+  if (!k.ok) {
+    if (k.why) skip_indirect(k.why);
+    return;
+  }
+  const char* kind_tag = k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH        ? "C "
+                         : k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "M "
+                         : k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED  ? "I "
+                                                                                     : "D ";
+  const int traced = trace_indirect(list, k.to, k.at, k.records, [&] {
+    return kind_tag + (k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
+                                                                            : describe_pipeline(h.pipeline).substr(0, 110));
+  });
   Indirect ind;
-  ind.signature = signature;
-  ind.max = max;
-  ind.arguments = a.indirect.Get();
-  ind.offset = at;
-  ind.count = a.indirect.Get();
-  ind.count_offset = at + records;
+  ind.signature = k.signature;
+  ind.max = k.max;
+  ind.arguments = k.to;
+  ind.offset = k.at;
+  ind.count = k.to;
+  ind.count_offset = k.at + k.records;
   {
     // What it runs, with its arguments as the CPU sees them now (the GPU writes them; these are
     // the last ones it wrote): in DRED's breadcrumbs, and the first few of each kind logged. The
     // text only where it goes (built at every call, under one lock for the count of each kind,
     // it held every recording thread's ExecuteIndirect in turn).
     static std::atomic<int> told[128] = {};
-    std::atomic<int>& said = told[std::min<uint32_t>(type, 127)];
+    std::atomic<int>& said = told[std::min<uint32_t>(k.type, 127)];
     const bool tell = said.load(std::memory_order_relaxed) < 6 && said.fetch_add(1, std::memory_order_relaxed) < 6;
     // AMERICAS_WATCH_DRAW: the watched pipelines' argument and count addresses (title memory),
     // for "who writes them".
@@ -3351,12 +3470,12 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
         ~Stop() { cpu_timing_stop(kCpuIndirectNames, t0); }
       } stop{named};
       uint32_t words[8] = {};
-      guarded_copy(words, reinterpret_cast<const void*>(source), std::min<uint32_t>(stride, sizeof words));
+      guarded_copy(words, reinterpret_cast<const void*>(k.source), std::min<uint32_t>(k.stride, sizeof words));
       char text[256];
       // (A dispatch's program by its marker: the pipeline's blocks name no program.)
       const std::string what = describe_pipeline(h.pipeline).substr(0, 120) +
-                               (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
-      std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", type, what.c_str(),
+                               (k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? " program " + compute_marker_of(h.pipeline).substr(0, 16) : std::string());
+      std::snprintf(text, sizeof text, "type %u, %s, arguments %u %u %u %u %u%s", k.type, what.c_str(),
                     words[0], words[1], words[2], words[3], words[4], traced >= 0 ? (", trace " + std::to_string(traced)).c_str() : "");
       // Named as its ExecuteIndirect is recorded (record_indirect). DRED keeps no marker text on
       // this PC: operations are named by their place in the list (no SetMarker, which cost each
@@ -3365,21 +3484,17 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
       if (tell) logf("gpu: ExecuteIndirect %s", text);
       if (watching && watched.fetch_add(1, std::memory_order_relaxed) < 48) {
         uint32_t count_now = 0;
-        if (count_source) guarded_copy(&count_now, reinterpret_cast<const void*>(count_source), 4);
+        if (k.count_source) guarded_copy(&count_now, reinterpret_cast<const void*>(k.count_source), 4);
         logf("gpu: watched ExecuteIndirect: arguments at 0x%llx (stride %u, max %u), count at 0x%llx (now %u); %s",
-             static_cast<unsigned long long>(source), stride, max, static_cast<unsigned long long>(count_source), count_now, text);
-        watch_writes_from(source);  // AMERICAS_WATCH_WRITES=draw: these arguments
+             static_cast<unsigned long long>(k.source), k.stride, k.max, static_cast<unsigned long long>(k.count_source), count_now, text);
+        watch_writes_from(k.source);  // AMERICAS_WATCH_WRITES=draw: these arguments
       }
     }
   }
   const uint64_t before = t_work_run;
-  if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) dispatch(h, list, c, &ind);
-  else if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) mesh_draw(h, list, c, &ind);
+  if (k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) dispatch(h, list, c, &ind);
+  else if (k.host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) mesh_draw(h, list, c, &ind);
   else draw(h, list, c, &ind);
-  if (!enhanced) {
-    std::swap(to_args.Transition.StateBefore, to_args.Transition.StateAfter);
-    list->ResourceBarrier(1, &to_args);
-  }
   if (t_work_run != before) ++g_indirect_run;
   else ++g_indirect_skipped;  // its pipeline is not there yet (counted with the draws and dispatches)
 }
@@ -3719,8 +3834,74 @@ void cpu_timing_add(size_t slot, uint64_t ticks) {
 }
 void cpu_timing_report(bool now);
 
+// Commands that may wait behind a held ExecuteIndirect (flush_held) until its barrier segment
+// ends: draws, dispatches, further indirect calls and the state they take. Any other command
+// (a barrier or sync, a copy, fill or clear, a value write or wait, a query, ...) ends the
+// segment: the held commands go to the host list before it.
+bool holdable(uint16_t op) {
+  switch (op) {
+    case kDrawInstanced:
+    case kDrawIndexedInstanced:
+    case kDispatch:
+    case 80:
+    case 129:  // DispatchMesh
+    case kExecuteIndirect:
+    case kSetPrimitiveTopology:
+    case kSetViewports:
+    case kSetScissorRects:
+    case kSetBlendFactor:
+    case kSetStencilRef:
+    case kSetPipelineState:
+    case kSetDescriptorHeaps:
+    case kSetComputeRootSignature:
+    case kSetGraphicsRootSignature:
+    case kSetComputeRootDescriptorTable:
+    case kSetGraphicsRootDescriptorTable:
+    case kSetComputeRoot32BitConstant:
+    case kSetGraphicsRoot32BitConstant:
+    case kSetComputeRoot32BitConstants:
+    case kSetGraphicsRoot32BitConstants:
+    case kSetComputeRootCbv:
+    case kSetGraphicsRootCbv:
+    case kSetComputeRootSrv:
+    case kSetGraphicsRootSrv:
+    case kSetComputeRootUav:
+    case kSetGraphicsRootUav:
+    case kSetIndexBuffer:
+    case kSetVertexBuffers:
+    case kSetRenderTargets:
+    case kSetMarker:
+    case kBeginEvent:
+    case kEndEvent:
+    case kInsertGpuMarker:
+    case kSetDepthBounds:
+    case kSetPixelShaderZOrder:
+    case kSetShadingRate:
+    case kSetQuadSampleMask: return true;
+    default: return false;
+  }
+}
+
+// Lab replays that place commands in the GPU's order (taps, an op limit: t_op_rank) run each
+// indirect call's batch at once, so each command is given to the host list where it stands.
+thread_local bool t_hold_off = false;
+
+// A command of the title's list, as it records it: given to the host list now, or held behind its
+// barrier segment's first ExecuteIndirect (flush_held).
 void forward(CommandList* l, Command& c) {
   present::GpuUse use;  // its host work (skipped while a lost device is replaced)
+  HostList& h = l->host;
+  const size_t at = static_cast<size_t>(&c - l->rec.commands.data());
+  if (at < l->rec.commands.size() && (c.op == kExecuteIndirect || (!h.held.empty() && holdable(c.op)))) {
+    h.held.push_back(static_cast<uint32_t>(at));
+    if (t_hold_off) flush_held(l);
+    return;
+  }
+  flush_held(l);
+  forward_now(l, c);
+}
+
+void forward_now(CommandList* l, Command& c) {
   const uint64_t t0 = cpu_timing_on() || l->reset_at ? cpu_ticks() : 0;
   forward_command(l, c);
   watch_writes_after(l, c);
@@ -3998,7 +4179,7 @@ void forward_command(CommandList* l, Command& c) {
     case kDispatch:
     case 80: dispatch(h, list, c); return;
     case 129: mesh_draw(h, list, c); return;
-    case kExecuteIndirect: execute_indirect(h, list, c); return;
+    case kExecuteIndirect: execute_indirect(h, list, c, at); return;
     case kCopyBufferRegion:
     case kCopyResource:
     case kCopyMemoryToMemory:
@@ -4210,6 +4391,10 @@ void take_closed(CommandList* l, ListWork& w) {
 // Close also submits the work of a list executed before it (its queue waited for this).
 HRESULT WINAPI list_close(CommandList* self) {
   std::vector<std::shared_ptr<ListWork>> waiting;
+  {
+    present::GpuUse use;
+    flush_held(self);  // the last segment's held commands
+  }
   if (self->reset_at && frame_traced()) {
     // Which thread recorded it, from when to when (the frame's timeline between submissions).
     LARGE_INTEGER t, f;
@@ -4277,6 +4462,9 @@ HRESULT WINAPI list_reset(CommandList* self, Object* allocator, Object* /*pipeli
     for (const auto& w : self->awaiting) w->closed.store(true, std::memory_order_release);
     self->awaiting.clear();
   }
+  self->host.held.clear();  // (a recording dropped: its held commands with it)
+  self->host.calls.clear();
+  self->host.next_call = 0;
   self->space.chunk = 0;  // the list's own (its allocator's goes on until that is reset)
   self->space.used = 0;
   self->rec.commands.clear();
@@ -5147,6 +5335,7 @@ void submit_lists(UINT count, void* const* lists) {
     note_list(l, &ListNote::submitted);
     HostList& h = l->host;
     if (gpu && h.open) {  // the title submits only closed lists; be safe
+      flush_held(l);
       queries_pause(l);
       host_close(h);
     }
@@ -6146,6 +6335,11 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
     const Recording& r = *recordings[i];
     l->rec.data = r.data;
     l->rec.commands.reserve(r.commands.size());
+    // Each command where it stands in the GPU's order; AMERICAS_INDIRECT_PER_CALL=1 (the lab's
+    // `set`, diagnosis): each indirect call's copy and barrier where the call stands, to measure
+    // the batches against.
+    char per_call[4] = {};
+    t_hold_off = !rank.empty() || (GetEnvironmentVariableA("AMERICAS_INDIRECT_PER_CALL", per_call, sizeof per_call) == 1 && per_call[0] == '1');
     for (size_t c = 0; c < r.commands.size(); ++c) {
       l->rec.commands.push_back(r.commands[c]);
       if (!rank.empty()) t_op_rank = rank[i][c];
@@ -6153,6 +6347,7 @@ void replay_recordings(const std::vector<std::shared_ptr<Recording>>& recordings
       if (taps) take_taps(l->host, rank[i][c]);
     }
     t_op_rank = UINT64_MAX;
+    t_hold_off = false;
     t0 = timed ? cpu_ticks() : 0;
     list_close(l);
     if (timed) cpu_timing_add(kMaxSlots + 2, cpu_ticks() - t0);

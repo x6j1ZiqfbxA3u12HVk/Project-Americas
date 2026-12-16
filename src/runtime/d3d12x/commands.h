@@ -273,18 +273,23 @@ bool frame_traced();
 void trace_frame_event(_Printf_format_string_ const char* format, ...);
 uint64_t frames_presented();
 void start_frame_trace_soon();  // AMERICAS_TRACE_FRAMES=auto: 20 frames from now (once)
-// ExecuteIndirect's argument copy (list.cpp): `dwords` dwords from title memory at `source`, records
-// of `stride` bytes, then the count (the dword at `count_source`, or `max` without one; at most
-// `max`), into `to` (a UAV buffer) at `at`, on the GPU in `list`'s order. `kind` (1 draw, 2 indexed
-// draw, 3 dispatch, 4 mesh dispatch; 0 copied as it is): a record whose counts cannot be the
-// title's (all ones: one it has not filled) runs empty. `table`: the binding table. It binds the
-// split root signature. False without the copy program. No barrier after it: the caller's
-// transition of `to` out of UNORDERED_ACCESS orders the copy before what reads it.
+// ExecuteIndirect's argument copy for one call (list.cpp): `records` bytes of title memory at
+// `source`, records of `stride` bytes, then the count (the dword at `count_source`, or `max`
+// without one; at most `max`), into the argument buffer at `at`. `kind` (1 draw, 2 indexed draw,
+// 3 dispatch, 4 mesh dispatch; 0 copied as it is): a record whose counts cannot be the title's
+// (all ones: one it has not filled) runs empty.
+struct IndirectCopy {
+  uint64_t source = 0, records = 0, count_source = 0, at = 0;
+  uint32_t max = 0, stride = 4, kind = 0;
+};
+// The copies of one barrier segment's indirect calls into `to` (a UAV buffer), on the GPU in
+// `list`'s order, one after another with no barrier between them (each writes a region of its
+// own); none after them: the caller's barrier orders them before what reads them. `table`: the
+// binding table. It binds the split root signature. False without the copy program.
+bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, const IndirectCopy* copies,
+                             size_t count);
 // Whether the host device takes enhanced barriers (D3D12_OPTIONS12; asked once, logged when not).
 bool host_enhanced_barriers();
-bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
-                             uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max, uint32_t stride = 4,
-                             uint32_t kind = 0);
 
 // A memory copy or fill (`fill`: `bytes` of the 32-bit pattern `value`) between title addresses,
 // on the GPU in `list`'s order, as translated programs read and write memory (list.cpp; the

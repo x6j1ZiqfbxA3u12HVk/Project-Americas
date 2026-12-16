@@ -56,6 +56,10 @@ struct HostGpu {
   Busy* busy = nullptr;
   void execute(UINT count, ID3D12CommandList* const* lists);  // ExecuteCommandLists, stamped when on
   void busy_signalled(uint64_t value);                        // the submission's fence value
+  void busy_read(Busy* b);                                    // the finished submissions' spans added
+  // AMERICAS_GPU_BUSY: the GPU's busy time (ms) in the submissions it finished since the last take
+  // (the lab: a replayed frame's GPU time, the gaps between its submissions left out); -1 when off.
+  double take_busy_ms();
 
   uint64_t next_ = 1;  // the next fence value (a reattached device's fence continues from here)
 };

@@ -83,6 +83,7 @@ struct HostGpu::Busy {
   int64_t slot_now = -1;  // the slot of the submission being made
   double ticks_per_ms = 1;
   uint64_t last_end = 0, busy = 0, span_first = 0, submissions = 0, unstamped = 0;
+  uint64_t taken = 0;  // busy ticks since the last take_busy_ms
   uint64_t since = 0;  // GetTickCount64 at the report's start
 };
 
@@ -140,6 +141,31 @@ void HostGpu::execute(UINT count, ID3D12CommandList* const* lists) {
   b->slot_now = k;
 }
 
+// The submissions the GPU has finished, in order: each one's span past the end of the one before.
+void HostGpu::busy_read(Busy* b) {
+  size_t read = 0;
+  for (; read < b->waiting.size() && done(b->fence_of[b->waiting[read]]); ++read) {
+    const uint32_t k = b->waiting[read];
+    const uint64_t start = b->stamps[2 * k], end = b->stamps[2 * k + 1];
+    if (!b->span_first) b->span_first = start;
+    const uint64_t from = std::max(start, b->last_end);  // (a submission the GPU began before the last ended: its rest)
+    if (end > from) b->busy += end - from, b->taken += end - from;
+    b->last_end = std::max(b->last_end, end);
+    ++b->submissions;
+  }
+  b->waiting.erase(b->waiting.begin(), b->waiting.begin() + static_cast<std::ptrdiff_t>(read));
+}
+
+double HostGpu::take_busy_ms() {
+  std::lock_guard g(submit_lock);
+  Busy* b = busy && !busy->starts.empty() ? busy : nullptr;
+  if (!b) return -1;
+  busy_read(b);
+  const double ms = static_cast<double>(b->taken) / b->ticks_per_ms;
+  b->taken = 0;
+  return ms;
+}
+
 void HostGpu::busy_signalled(uint64_t value) {
   Busy* b = busy && !busy->starts.empty() ? busy : nullptr;
   if (!b) return;
@@ -148,18 +174,7 @@ void HostGpu::busy_signalled(uint64_t value) {
     b->waiting.push_back(static_cast<uint32_t>(b->slot_now));
     b->slot_now = -1;
   }
-  // The submissions the GPU has finished, in order: each one's span past the end of the one before.
-  size_t read = 0;
-  for (; read < b->waiting.size() && done(b->fence_of[b->waiting[read]]); ++read) {
-    const uint32_t k = b->waiting[read];
-    const uint64_t start = b->stamps[2 * k], end = b->stamps[2 * k + 1];
-    if (!b->span_first) b->span_first = start;
-    const uint64_t from = std::max(start, b->last_end);  // (a submission the GPU began before the last ended: its rest)
-    if (end > from) b->busy += end - from;
-    b->last_end = std::max(b->last_end, end);
-    ++b->submissions;
-  }
-  b->waiting.erase(b->waiting.begin(), b->waiting.begin() + static_cast<std::ptrdiff_t>(read));
+  busy_read(b);
   const uint64_t now = GetTickCount64();
   if (now - b->since >= 5000 && b->submissions) {
     const double span = static_cast<double>(b->last_end - b->span_first) / b->ticks_per_ms;

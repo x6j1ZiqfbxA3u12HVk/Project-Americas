@@ -1569,7 +1569,8 @@ TEST_CASE(d3d12x_indirect_arguments_copied_on_the_gpu) {
   ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
   list->SetDescriptorHeaps(2, heaps);
   const uint64_t base = reinterpret_cast<uint64_t>(mem);
-  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 256, base + 64, 24, base + 400, 2));
+  const IndirectCopy copy{base + 64, 96, base + 400, 256, 2};
+  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), &copy, 1));
   D3D12_RESOURCE_BARRIER t{};
   t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   t.Transition.pResource = args.Get();
@@ -1649,9 +1650,11 @@ TEST_CASE(d3d12x_indirect_records_the_title_left_unfilled_run_empty) {
   ID3D12DescriptorHeap* heaps[] = {translated_shader_heap(), sampler_heap()};
   list->SetDescriptorHeaps(2, heaps);
   const uint64_t base = reinterpret_cast<uint64_t>(mem);
-  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 0, base, 6, 0, 2, 12, 3));          // dispatches
-  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 256, base + 256, 6, 0, 2, 12, 4));  // mesh dispatches
-  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), 512, base + 512, 8, 0, 2, 16, 1));  // draws
+  // One batch, as a barrier segment's calls are copied: no barrier between the copies.
+  const IndirectCopy copies[3] = {{base, 24, 0, 0, 2, 12, 3},               // dispatches
+                                  {base + 256, 24, 0, 256, 2, 12, 4},       // mesh dispatches
+                                  {base + 512, 32, 0, 512, 2, 16, 1}};      // draws
+  CHECK(copy_indirect_arguments(list.Get(), bindings_table(), args.Get(), copies, 3));
   D3D12_RESOURCE_BARRIER to_copy{};
   to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   to_copy.Transition = {args.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
