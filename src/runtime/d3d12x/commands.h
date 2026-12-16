@@ -280,6 +280,8 @@ void start_frame_trace_soon();  // AMERICAS_TRACE_FRAMES=auto: 20 frames from no
 // title's (all ones: one it has not filled) runs empty. `table`: the binding table. It binds the
 // split root signature. False without the copy program. No barrier after it: the caller's
 // transition of `to` out of UNORDERED_ACCESS orders the copy before what reads it.
+// Whether the host device takes enhanced barriers (D3D12_OPTIONS12; asked once, logged when not).
+bool host_enhanced_barriers();
 bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
                              uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max, uint32_t stride = 4,
                              uint32_t kind = 0);

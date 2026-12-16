@@ -2012,6 +2012,18 @@ ID3D12CommandSignature* host_signature(D3D12_INDIRECT_ARGUMENT_TYPE type, uint32
 
 }  // namespace
 
+bool host_enhanced_barriers() {
+  static const bool on = [] {
+    present::HostGpu* gpu = present::host_gpu();
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 o{};
+    const bool yes = gpu && gpu->device && SUCCEEDED(gpu->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o, sizeof o)) &&
+                     o.EnhancedBarriersSupported;
+    if (!yes) logf("gpu: no enhanced barriers on this device: shadow copies and indirect arguments take legacy barriers");
+    return yes;
+  }();
+  return on;
+}
+
 bool copy_indirect_arguments(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS table, ID3D12Resource* to, uint64_t at,
                              uint64_t source, uint32_t dwords, uint64_t count_source, uint32_t max, uint32_t stride, uint32_t kind) {
   ID3D12PipelineState* copy = copy_arguments_pipeline();
@@ -3277,13 +3289,38 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
     return kind_tag + (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? compute_marker_of(h.pipeline).substr(0, 16)
                                                                           : describe_pipeline(h.pipeline).substr(0, 110));
   });
+  // The copy's writes before the call reads them. With enhanced barriers, from the copy (compute)
+  // to the indirect read: each call's arguments take a region of
+  // the allocator's buffer no other call in its lists takes (the buffer is used again only after
+  // the allocator's reset, the GPU done with them), so nothing reads a region a later copy writes
+  // and no barrier back is needed; the narrow scope leaves the draws before it running. Legacy
+  // barriers (no enhanced ones): the whole buffer to INDIRECT_ARGUMENT and back after the call
+  // (run 1216-0448: these two and the copy, 2.4 us of GPU time at each of ~3,300 calls a frame).
+  ComPtr<ID3D12GraphicsCommandList7> l7;
+  const bool enhanced = host_enhanced_barriers() && SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l7)));
   D3D12_RESOURCE_BARRIER to_args{};
-  to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-  to_args.Transition.pResource = a.indirect.Get();
-  to_args.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-  to_args.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  to_args.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-  list->ResourceBarrier(1, &to_args);
+  if (enhanced) {
+    D3D12_BUFFER_BARRIER b{};
+    b.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    b.SyncAfter = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
+    b.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    b.AccessAfter = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+    b.pResource = a.indirect.Get();
+    b.Offset = 0;  // (D3D12 takes buffer barriers on the whole buffer only: a range removed the device,
+    b.Size = UINT64_MAX;  // DXGI_ERROR_INVALID_CALL, run 1216-0507)
+    D3D12_BARRIER_GROUP g{};
+    g.Type = D3D12_BARRIER_TYPE_BUFFER;
+    g.NumBarriers = 1;
+    g.pBufferBarriers = &b;
+    l7->Barrier(1, &g);
+  } else {
+    to_args.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_args.Transition.pResource = a.indirect.Get();
+    to_args.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_args.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    to_args.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    list->ResourceBarrier(1, &to_args);
+  }
   Indirect ind;
   ind.signature = signature;
   ind.max = max;
@@ -3339,8 +3376,10 @@ void execute_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Comman
   if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) dispatch(h, list, c, &ind);
   else if (host_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) mesh_draw(h, list, c, &ind);
   else draw(h, list, c, &ind);
-  std::swap(to_args.Transition.StateBefore, to_args.Transition.StateAfter);
-  list->ResourceBarrier(1, &to_args);
+  if (!enhanced) {
+    std::swap(to_args.Transition.StateBefore, to_args.Transition.StateAfter);
+    list->ResourceBarrier(1, &to_args);
+  }
   if (t_work_run != before) ++g_indirect_run;
   else ++g_indirect_skipped;  // its pipeline is not there yet (counted with the draws and dispatches)
 }

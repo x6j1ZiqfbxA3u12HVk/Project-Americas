@@ -774,15 +774,8 @@ thread_local bool t_need_alone = false;
 // not valid (the debug layer, id 527, run 78; runs 77 and 78 faulted or hung in the draw right
 // after such copies). Legacy barriers only where the device has no enhanced ones.
 void shadow_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, bool to_copy) {
-  static const bool enhanced = [] {
-    D3D12_FEATURE_DATA_D3D12_OPTIONS12 o{};
-    ID3D12Device* d = device();
-    const bool on = d && SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o, sizeof o)) && o.EnhancedBarriersSupported;
-    if (!on) logf("native: no enhanced barriers on this device: copies into aligned copies of views take legacy barriers from COMMON");
-    return on;
-  }();
   ComPtr<ID3D12GraphicsCommandList7> l7;
-  if (enhanced && SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l7)))) {
+  if (host_enhanced_barriers() && SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l7)))) {
     constexpr D3D12_BARRIER_ACCESS reads =
         D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
     D3D12_BUFFER_BARRIER b{};
