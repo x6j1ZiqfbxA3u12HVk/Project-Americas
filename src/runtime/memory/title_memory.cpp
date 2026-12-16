@@ -168,6 +168,12 @@ thread_local Refill t_refill;
 // Views mapped again over the same bytes (remapping_same_bytes), on this thread.
 thread_local bool t_same_bytes = false;
 
+// Microseconds since `start`, added to `to` (the remaps' parts: TitleMemory::remap_us_).
+void add_us(std::atomic<uint64_t>& to, std::chrono::steady_clock::time_point start) {
+  to.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()),
+               std::memory_order_relaxed);
+}
+
 // Every live TitleMemory, for the fault handler (tests make several).
 std::shared_mutex g_instances_mutex;  // shared in the fault handler
 std::vector<TitleMemory*> g_instances;
@@ -954,14 +960,16 @@ bool TitleMemory::commit_room_for(uint64_t fresh) {
   return false;
 }
 
-bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first) {
+bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first, bool same) {
   const uint64_t len = pages * kPage;
   // Make [at, at + len) a placeholder of its own; fails harmlessly when it already is one.
+  auto t0 = std::chrono::steady_clock::now();
   VirtualFree(ptr(at), len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
   uint64_t offset = 0;
   HANDLE section = section_of(first, &offset);
   void* view = placeholders().map_view(section, GetCurrentProcess(), ptr(at), offset, len, MEM_REPLACE_PLACEHOLDER,
                               PAGE_READWRITE, nullptr, 0);
+  add_us(remap_us_[kRemapMap], t0);
   if (view != ptr(at)) {
     logf("memory: cannot map %s of physical pages at 0x%s (error %lu): not a placeholder?", format_bytes(len).c_str(),
          hex(at).c_str(), GetLastError());
@@ -969,12 +977,15 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first) {
     return false;
   }
   views_[at] = View{len, first};
-  {
+  if (!same) {
     std::lock_guard index(slot_views_lock_);
     for (uint64_t k = 0; k < pages && first + k < slot_views_.size(); ++k) slot_views_[first + k].push_back(at + k * kPage);
   }
-  note_view_slots(at, pages, first, true);
-  if (listener_) listener_(at, pages, pool_page_code(first), slot_kind(first) == 2);
+  if (!same) note_view_slots(at, pages, first, true);
+  t0 = std::chrono::steady_clock::now();
+  if (!same && listener_) listener_(at, pages, pool_page_code(first), slot_kind(first) == 2);
+  add_us(remap_us_[kRemapListener], t0);
+  t0 = std::chrono::steady_clock::now();
   uint64_t low = views_low_.load(), high = views_high_.load();
   while (at < low && !views_low_.compare_exchange_weak(low, at)) {
   }
@@ -999,6 +1010,7 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first) {
       k += run;
     }
   }
+  add_us(remap_us_[kRemapProtect], t0);
   return true;
 }
 
@@ -1089,6 +1101,11 @@ int TitleMemory::fault_in(uint64_t address, uint64_t kind, uint64_t rip, const C
   };
   const bool homing = !homed_.empty();
   if (test_bit(committed_, slot) && !(homing && test_bit(homed_, slot))) return committed();
+  if (reuse && homing && slot_kind(slot) == 0 && test_bit(homed_, slot) && !single_page_views(slot)) {
+    // fill_into_idle_slot's rule, told here, before the lock is asked for alone: filled in place.
+    ++refills_in_large_views_;
+    reuse = false;
+  }
   if (reuse && homing && slot_kind(slot) == 0 && test_bit(homed_, slot) && homes_.load(std::memory_order_acquire)) {
     // The card page's bytes read here, with the lock shared (the card read is slow), under its home
     // lock (no write half done) with its write count: fill_into_idle_slot uses them if none since.
@@ -1198,22 +1215,34 @@ void TitleMemory::unmap(uint64_t base, uint64_t size) {
   for (; it != views_.end() && it->first < end; ++it) hit.push_back(*it);
   for (const auto& [at, v] : hit) {
     views_.erase(at);
+    // What goes: the pages of the view inside the range. Only they leave the slots' views, the
+    // views' table and the listener; the parts outside it show the same slots at the same
+    // addresses before and after (Windows unmaps a view whole, so they are mapped again, `same`).
+    // Telling the listener the whole view went made every page cut out of a large view end the
+    // ray-tracing structures and texture copies over all of it, and held the lock alone for it
+    // (run 1216-1710: 0.7 ms a move, 4.6 ms a fill).
+    const uint64_t cut = std::max(base, at), cut_end = std::min(end, at + v.size);
+    const uint64_t cut_first = v.first + (cut - at) / kPage, cut_pages = (cut_end - cut) / kPage;
     {
       std::lock_guard index(slot_views_lock_);
-      for (uint64_t k = 0; k < v.size / kPage && v.first + k < slot_views_.size(); ++k) {
-        std::vector<uint64_t>& l = slot_views_[v.first + k];
-        if (const auto found = std::find(l.begin(), l.end(), at + k * kPage); found != l.end()) {
+      for (uint64_t k = 0; k < cut_pages && cut_first + k < slot_views_.size(); ++k) {
+        std::vector<uint64_t>& l = slot_views_[cut_first + k];
+        if (const auto found = std::find(l.begin(), l.end(), cut + k * kPage); found != l.end()) {
           *found = l.back();
           l.pop_back();
         }
       }
     }
-    note_view_slots(at, v.size / kPage, v.first, false);
-    if (listener_) listener_(at, v.size / kPage, -1, false);
+    note_view_slots(cut, cut_pages, cut_first, false);
+    auto t0 = std::chrono::steady_clock::now();
+    if (listener_) listener_(cut, cut_pages, -1, false);
+    add_us(remap_us_[kRemapListener], t0);
+    t0 = std::chrono::steady_clock::now();
     placeholders().unmap_view(GetCurrentProcess(), ptr(at), MEM_PRESERVE_PLACEHOLDER);
-    // The parts of the view outside the range stay mapped.
-    if (at < base) map_view(at, (base - at) / kPage, v.first);
-    if (at + v.size > end) map_view(end, (at + v.size - end) / kPage, v.first + (end - at) / kPage);
+    add_us(remap_us_[kRemapUnmap], t0);
+    if (at < base || at + v.size > end) ++remap_cuts_;
+    if (at < base) map_view(at, (base - at) / kPage, v.first, true);
+    if (at + v.size > end) map_view(end, (at + v.size - end) / kPage, v.first + (end - at) / kPage, true);
   }
 }
 
@@ -1484,6 +1513,16 @@ uint64_t TitleMemory::free_page_with_fresh_slot() {
   return UINT64_MAX;
 }
 
+bool TitleMemory::single_page_views(uint64_t slot) const {
+  if (slot >= slot_views_.size()) return false;
+  for (const uint64_t view : slot_views_[slot]) {
+    uint64_t start = 0;
+    const View* w = view_at(view, &start);
+    if (!w || w->size != kPage) return false;
+  }
+  return true;
+}
+
 uint64_t TitleMemory::free_page_with_idle_slot() {
   if (idle_none_ || !lazy_pages_) return UINT64_MAX;
   for (uint64_t n = 0; n < lazy_pages_; ++n) {
@@ -1516,17 +1555,25 @@ int TitleMemory::fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTE
     return -1;
   }
   const auto held = std::chrono::steady_clock::now();
+  auto t0 = held;
   uint64_t at = 0;
   const View* v = view_at(address, &at);
   if (!v) return 0;
   const uint64_t from = v->first + (address - at) / kPage;
   // Filled meanwhile by another thread's fault: the caller's way finds it in RAM.
   if (slot_kind(from) != 0 || !test_bit(homed_, from)) return -1;
+  // Only a page a move took to the card (its views cut to one page each, and its RAM slot left idle
+  // with a free page): a page storage homed while never touched sits in the title's large views,
+  // and cutting it out maps all of a view again (run 1216-1710: 5 ms a fill, 35 s of the lock
+  // held alone in 8 minutes); its fill in its own slot is its first commit, and leaves no slot idle.
+  if (!single_page_views(from)) return -1;
   const uint64_t j = free_page_with_idle_slot();
+  add_us(refill_us_[0], t0);
   if (j == UINT64_MAX) {
     ++refills_no_slot_;
     return -1;
   }
+  t0 = std::chrono::steady_clock::now();
   const uint64_t to = lazy_slot_[j], index = lazy_page_of_[from];
   // The card page's bytes into `to`'s RAM page: those read before the lock if no write came since,
   // else read now (by the GPU side, under its lock). Then entries naming `from` name `to`: the GPU
@@ -1534,11 +1581,15 @@ int TitleMemory::fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTE
   const bool read_before = t_refill.slot == from && t_refill.bytes && t_refill.gen == home_gen(from);
   if (read_before) std::memcpy(host_view_of(to), t_refill.bytes.get(), kPage);
   t_refill.slot = UINT64_MAX;
-  const int given = homes->give_back(pool_page_code(from), pool_page_code(to), read_before ? nullptr : host_view_of(to));
+  std::vector<std::pair<uint64_t, uint64_t>> cpu_views;
+  cpu_views_of_slot(from, cpu_views);
+  const int given = homes->give_back(pool_page_code(from), pool_page_code(to), read_before ? nullptr : host_view_of(to), cpu_views);
+  add_us(refill_us_[1], t0);
   if (given <= 0) {
     ++(given < 0 ? refills_busy_ : refills_refused_);
     return -1;
   }
+  t0 = std::chrono::steady_clock::now();
   clear_bit(homed_, from);
   --homed_count_;
   lazy_slot_[index] = static_cast<uint32_t>(to);
@@ -1548,7 +1599,7 @@ int TitleMemory::fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTE
   spare_none_ = false;  // `from`, never committed, is free page j's now: a move can take it
   // The page's views mapped from `to` (with their reservation's protection: the page is committed).
   // The bytes there do not change: what reads them (ray-tracing structures, texture copies) is not
-  // told the memory went (remapping_same_bytes).
+  // told the memory went, and the views' entries were set by give_back (remapping_same_bytes).
   const std::vector<uint64_t> views = slot_views_[from];  // (a copy: unmap changes the list)
   t_same_bytes = true;
   for (const uint64_t view : views) {
@@ -1556,6 +1607,7 @@ int TitleMemory::fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTE
     if (!map_view(view, 1, to)) logf("memory: a view of a page back from the card was not mapped again at 0x%s", hex(view).c_str());
   }
   t_same_bytes = false;
+  add_us(refill_us_[2], t0);
   refills_read_before_ += read_before;
   const auto test = g_title_code_test.load(std::memory_order_acquire);
   const bool game = test && test(rip);
@@ -1623,11 +1675,15 @@ int TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t w
   }
   std::vector<std::pair<uint64_t, uint64_t>> views;
   for (const uint64_t at : slot_views_[from]) views.emplace_back(at, 0);  // (a copy: unmap changes the list)
+  // The views' entries are the GPU side's to set (moved, below), not the view listener's: it would
+  // take the GPU side's locks with this lock held alone (remapping_same_bytes).
+  t_same_bytes = true;
   for (auto& [at, end] : views) {
     unmap(at, kPage);
     if (!map_view(at, 1, to)) logf("memory: a view of a page moved to the card was not mapped again at 0x%s", hex(at).c_str());
     end = at + kPage;
   }
+  t_same_bytes = false;
   homes->moved(pool_page_code(to), true, views);
   const auto t3 = clock::now();
   move_part_us_[2] += us(t2, t3);
@@ -1862,8 +1918,13 @@ std::string TitleMemory::card_homes_line() const {
          " ms; the GPU side busy " + n(moves_busy_) + " times, left in RAM after tries " + n(moves_busy_gave_up_) +
          "), not moved for want of a free fresh slot " + n(moves_no_slot_) + ", refused by the GPU side " + n(moves_refused_) +
          "; fills into a committed slot a move left " + n(refills_) + " (read before the lock " + n(refills_read_before_) + "; the lock held " + std::to_string(refills_held_us_.load() / 1000) +
-         " ms), filled in their own slot instead: the lock or the GPU side busy " + n(refills_busy_) + ", no such slot " +
-         n(refills_no_slot_) + ", refused by the GPU side " + n(refills_refused_);
+         " ms), filled in their own slot instead: in a larger view " + n(refills_in_large_views_) + ", the lock or the GPU side busy " + n(refills_busy_) + ", no such slot " +
+         n(refills_no_slot_) + ", refused by the GPU side " + n(refills_refused_) + "; the fills' parts: the slot's search " +
+         std::to_string(refill_us_[0].load() / 1000) + " ms, bytes and the GPU side " + std::to_string(refill_us_[1].load() / 1000) +
+         " ms, views " + std::to_string(refill_us_[2].load() / 1000) + " ms; every remap's parts: Windows' unmaps " +
+         std::to_string(remap_us_[kRemapUnmap].load() / 1000) + " ms (" + n(remap_cuts_) + " cut a larger view), maps " +
+         std::to_string(remap_us_[kRemapMap].load() / 1000) + " ms, the listener " + std::to_string(remap_us_[kRemapListener].load() / 1000) +
+         " ms, protection " + std::to_string(remap_us_[kRemapProtect].load() / 1000) + " ms";
 }
 
 

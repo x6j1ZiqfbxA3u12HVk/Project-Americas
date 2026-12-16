@@ -45,8 +45,8 @@ namespace am::rt::files {
 struct Roots;
 void configure(const Roots& roots);  // before the title runs
 void add_files(std::vector<hle::Function>& out);
-// For our own readers (DirectStorage): a read-only handle by the title's rules, or
-// INVALID_HANDLE_VALUE with the last error set.
+// For our own readers (DirectStorage): a read-only handle by the title's rules, opened for
+// overlapped reads, or INVALID_HANDLE_VALUE with the last error set.
 void* open_for_reading(const wchar_t* path);
 // Where XGameSave keeps the title's saves: userdata\saves (beside S:\ and T:\); empty before
 // configure.

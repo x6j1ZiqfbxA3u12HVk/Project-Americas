@@ -201,7 +201,7 @@ class TitleMemory {
     // RAM at the next flush. 1 done, 0 refused (copies being recorded or planned read `to`, no chunk
     // for it), -1 the GPU side's lock was held; nothing changed unless 1. Under the title memory's
     // lock (alone).
-    int (*give_back)(int64_t from, int64_t to, uint8_t* to_bytes);
+    int (*give_back)(int64_t from, int64_t to, uint8_t* to_bytes, const std::vector<std::pair<uint64_t, uint64_t>>& views);
   };
   void set_card_homes(const CardHomes* homes) { homes_.store(homes, std::memory_order_release); }
   // Whether the page a title view shows at `address` lives on the card. Without the lock.
@@ -244,7 +244,9 @@ class TitleMemory {
   void cut_regions(uint64_t base, uint64_t size);
   bool ensure_pool();
   bool page_index(uint64_t number, uint64_t* index) const;
-  bool map_view(uint64_t at, uint64_t pages, uint64_t first);
+  // `same`: the part of a view cut around a page, mapped again over the slots it showed: only the
+  // view itself (Windows' and views_), not the slots' views, the views' table or the listener.
+  bool map_view(uint64_t at, uint64_t pages, uint64_t first, bool same = false);
   const View* view_at(uint64_t address, uint64_t* at) const;
   bool commit_page(uint64_t at, const View& view, uint64_t page);
   uint32_t view_protection(uint64_t at) const;
@@ -371,6 +373,9 @@ class TitleMemory {
   // is not on the card and is in no view (UINT64_MAX: none). Searched from where the last stopped;
   // none found is remembered until a page is freed or a move leaves a committed slot.
   uint64_t free_page_with_idle_slot();
+  // Under the lock: every view of `slot` shows that page alone (a move cut them so), so mapping them
+  // from another slot changes nothing else.
+  bool single_page_views(uint64_t slot) const;
   uint64_t idle_hint_ = 0;
   bool idle_none_ = false;
   // A fault on a card page, with no lock held: the page comes back to RAM in a free page's committed
@@ -382,7 +387,13 @@ class TitleMemory {
   // slot; the GPU side busy or refusing): the caller fills the page's own slot as before.
   int fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTEXT* context);
   std::atomic<uint64_t> refills_{0}, refills_busy_{0}, refills_no_slot_{0}, refills_refused_{0}, refills_held_us_{0};
-  std::atomic<uint64_t> refills_read_before_{0};  // of them, filled with the bytes read before the lock (no write since)
+  std::atomic<uint64_t> refills_read_before_{0}, refills_in_large_views_{0};
+  // Where the remaps' time goes, in microseconds (the memory line; map_view and unmap, every caller):
+  // Windows' unmaps and maps, the view listener, the protection put back on committed pages; and
+  // the cuts of a larger view (its parts outside the range mapped again). The fills' own parts: the
+  // idle slot's search, the bytes and the GPU side, the views mapped again.
+  enum : int { kRemapUnmap, kRemapMap, kRemapListener, kRemapProtect, kRemapParts };
+  std::atomic<uint64_t> remap_us_[kRemapParts] = {}, remap_cuts_{0}, refill_us_[3] = {};  // of them, filled with the bytes read before the lock (no write since)
   // Card pages' writes by lazy slot (write_card_page, the moves), so bytes read before the lock is
   // had alone are known to be the page's still (fill_into_idle_slot: a CPU read of the card is about
   // 2 ms, which with the lock alone held stopped every thread's memory calls).
@@ -463,8 +474,10 @@ class TitleMemory {
 
 // The census's test for the game's code (process.cpp sets it: an address in one of its images).
 void set_title_code_test(bool (*test)(uint64_t address));
-// True while title memory maps views again over the same bytes on this thread (a page back from the
-// card in another slot): the view listener's unmap and map are no change of what the title reads.
+// True while title memory maps a page's views from another slot on this thread (a page moved to the
+// card or back from it): the caller tells the GPU side the views' entries itself (CardHomes::moved,
+// give_back), so the view listener has nothing to do (it would take the GPU side's locks under the
+// title memory's lock held alone: run 1216-1743 held it 74 s of 480 in those remaps).
 bool remapping_same_bytes();
 
 // VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2: Windows 10 1803 and later.

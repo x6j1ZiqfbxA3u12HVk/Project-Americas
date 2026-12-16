@@ -2355,13 +2355,14 @@ void forget_memory() {
 
 // The title memory's listener: views of physical pages mapped or unmapped.
 void on_view(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view) {
+  // A page's views mapped from another slot by a move or a fill: their entries come from
+  // card_home_moved or card_home_give_back, and the bytes they show do not go.
+  if (mem::remapping_same_bytes()) return;
   // Ray-tracing structures named in pages unmapped or mapped again end (queued: the listener runs
   // under the title memory's lock); so are our copies of textures there (judged at the frame's end:
-  // bindings_frame_ended). Not when the view is mapped again over the same bytes.
-  if (!mem::remapping_same_bytes()) {
-    rt_title_memory_gone(address, pages * kPage);
-    bindings_title_memory_gone(address, pages * kPage);
-  }
+  // bindings_frame_ended).
+  rt_title_memory_gone(address, pages * kPage);
+  bindings_title_memory_gone(address, pages * kPage);
   GpuMemory& m = memory();
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits)) return;
   std::vector<uint32_t> entries(pages, 0u);
@@ -2592,9 +2593,10 @@ void card_home_wait() { AM_MEMORY_ALONE(g, memory().lock); }
 // The move's reverse (TitleMemory::CardHomes::give_back, a fault on a card page): `from`'s card
 // page into `to_bytes` (the RAM page of `to`, a free page's committed slot), `from` off the card as
 // card_home_moved takes a page off (its tile unmapped at a flush once nothing names it), every
-// page-table entry naming `from` names `to`, and `to`'s copy is uploaded from RAM at the next
-// flush. Under the title memory's lock (alone): the GPU side's lock is not waited for (-1).
-int card_home_give_back(int64_t from, int64_t to, uint8_t* to_bytes) {
+// page-table entry naming `from` names `to`, the CPU views (`views`, which named the card page) name
+// nothing, and `to`'s copy is uploaded from RAM at the next flush. Under the title memory's lock
+// (alone): the GPU side's lock is not waited for (-1).
+int card_home_give_back(int64_t from, int64_t to, uint8_t* to_bytes, const std::vector<std::pair<uint64_t, uint64_t>>& views) {
   if (from > -2 || to > -2) return 0;
   GpuMemory& m = memory();
   const uint64_t fi = static_cast<uint64_t>(-2 - from), ti = static_cast<uint64_t>(-2 - to);
@@ -2633,6 +2635,11 @@ int card_home_give_back(int64_t from, int64_t to, uint8_t* to_bytes) {
   const uint32_t from_entry = (c.window << 16) | static_cast<uint32_t>(fp), to_entry = (ct.window << 16) | static_cast<uint32_t>(tp);
   std::lock_guard p(r->pending_lock);
   r->tile_changes.push_back(from_entry);
+  // The CPU views named the card page; in RAM they name nothing (as card_home_moved leaves them).
+  for (const auto& [first, end] : views) {
+    if ((first >> kAddressBits) || end <= first) continue;
+    r->add_pending(first / kPage, std::vector<uint32_t>((end - first) / kPage, 0u));
+  }
   if (const auto names = r->pool_page_names.find(from_entry); names != r->pool_page_names.end()) {
     const std::vector<uint64_t> pages = names->second;  // (add_pending changes the list)
     for (const uint64_t page : pages) r->add_pending(page, std::vector<uint32_t>(1, to_entry));

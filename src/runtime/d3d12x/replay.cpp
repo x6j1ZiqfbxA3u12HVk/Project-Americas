@@ -69,6 +69,9 @@
 //   upto <k> <texts>   a replay of only the first k draws and dispatches, then "stats <texts>"
 //                      with the named targets' pictures in logs\lab\upto-<k>; names the k-th and
 //                      the next (bisect which operation writes a target)
+//   upto-time <k,...> [n] (AMERICAS_GPU_BUSY) n replays at each k, draws and dispatches past
+//                      the k-th left out as "upto", nothing zeroed: the GPU busy ms of each, so
+//                      a series of k shows where the frame's GPU time goes
 //   texture <address>  the host texture of the GPU-written console texture at that title address
 //                      (hex) read by every later dump, stats and upto as a
 //                      target, labelled "texture 0x<address>" (a frame's target keeps its own

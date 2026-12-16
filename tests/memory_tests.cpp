@@ -424,7 +424,7 @@ int fake_card_move(int64_t, int64_t to, const uint8_t* bytes, bool) {
   return 1;
 }
 void fake_card_wait() {}
-int fake_card_give_back(int64_t from, int64_t, uint8_t* to_bytes) {
+int fake_card_give_back(int64_t from, int64_t, uint8_t* to_bytes, const std::vector<std::pair<uint64_t, uint64_t>>&) {
   if (to_bytes) fake_card_read(from, to_bytes);
   g_card.pages.erase(from);
   ++g_card.given_back;

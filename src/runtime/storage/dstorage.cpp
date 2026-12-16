@@ -141,6 +141,24 @@ struct QueueDesc {
   uint64_t unknown;  // the game sets 1
 };
 
+// A file request's read, started when the request is submitted (start_read) so the disk works on
+// every submitted request at once while the workers decompress; the worker that runs the request
+// waits for its own. Ended (cancelled if still going) before its file is let go: drop().
+struct Read {
+  HANDLE file = INVALID_HANDLE_VALUE;
+  OVERLAPPED ov{};
+  std::vector<uint8_t> bytes;
+  bool pending = false;  // started and not yet waited for
+  ~Read() {
+    if (pending) {
+      CancelIoEx(file, &ov);
+      DWORD got = 0;
+      GetOverlappedResult(file, &ov, &got, TRUE);
+    }
+    if (ov.hEvent) CloseHandle(ov.hEvent);
+  }
+};
+
 struct Command {
   bool status = false;
   bool submitted = false;
@@ -149,6 +167,7 @@ struct Command {
   Request request{};
   File* file = nullptr;          // referenced while the command lives
   StatusArray* array = nullptr;  // referenced while the command lives
+  std::unique_ptr<Read> read;    // a file request's read, once submitted
   uint32_t index = 0;
   std::chrono::steady_clock::time_point at{};  // when submitted (the timing below)
 };
@@ -229,6 +248,7 @@ struct Steps {
 Scheduler& scheduler();
 
 void drop(Command& c) {
+  c.read.reset();  // its read ended before its file can close
   if (c.file) release(c.file);
   if (c.array) release(c.array);
   c.file = nullptr;
@@ -370,7 +390,9 @@ void bcpack_check(int bc, std::span<const uint8_t> packed, std::span<const uint8
   }
 }
 
+// A read on this thread, waited for (the file is opened for overlapped reads: its own event).
 bool read_file(File* f, uint64_t offset, uint32_t size, std::vector<uint8_t>& out, HRESULT& hr) {
+  thread_local HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   out.resize(size);
   uint32_t done = 0;
   while (done < size) {
@@ -378,8 +400,10 @@ bool read_file(File* f, uint64_t offset, uint32_t size, std::vector<uint8_t>& ou
     const uint64_t at = offset + done;
     ov.Offset = static_cast<DWORD>(at);
     ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+    ov.hEvent = event;
     DWORD got = 0;
-    if (!ReadFile(f->handle, out.data() + done, size - done, &got, &ov)) {
+    if ((!ReadFile(f->handle, out.data() + done, size - done, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) ||
+        !GetOverlappedResult(f->handle, &ov, &got, TRUE)) {
       hr = HRESULT_FROM_WIN32(GetLastError());
       return false;
     }
@@ -410,7 +434,38 @@ void log_refused(const Request& r, const char* why) {
   }
 }
 
-HRESULT execute(const Request& r) {
+// Under the scheduler's lock, at submit: a file request's read started (none: the worker reads it).
+void start_read(Command& c) {
+  if (c.status || c.read || !c.file || (c.request.options & (kMemorySource | kTransformMask | kPageSource)) || !c.request.source_size) return;
+  auto r = std::make_unique<Read>();
+  r->file = c.file->handle;
+  r->bytes.resize(c.request.source_size);
+  r->ov.Offset = static_cast<DWORD>(c.request.offset);
+  r->ov.OffsetHigh = static_cast<DWORD>(c.request.offset >> 32);
+  r->ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!r->ov.hEvent) return;
+  if (!ReadFile(r->file, r->bytes.data(), c.request.source_size, nullptr, &r->ov) && GetLastError() != ERROR_IO_PENDING) return;
+  r->pending = true;
+  c.read = std::move(r);
+}
+
+// The bytes of a read started at submit, waited for; false (hr set) when it failed or came short.
+bool finish_read(Read* read, uint32_t size, HRESULT& hr) {
+  DWORD got = 0;
+  const bool ok = GetOverlappedResult(read->file, &read->ov, &got, TRUE) != 0;
+  read->pending = false;
+  if (!ok) {
+    hr = HRESULT_FROM_WIN32(GetLastError());
+    return false;
+  }
+  if (got != size) {
+    hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+    return false;
+  }
+  return true;
+}
+
+HRESULT execute(const Request& r, Read* read) {
   script_on_load();  // AMERICAS_SCRIPT's "next" waits for loading to stop
   if (r.options & (kTransformMask | kPageSource)) {
     log_refused(r, "transform not implemented yet");
@@ -432,12 +487,16 @@ HRESULT execute(const Request& r) {
     if (mem::title_memory().card_homed_any(reinterpret_cast<uint64_t>(r.source), r.source_size)) g_flow.from_card += r.source_size;
     t_source.resize(r.source_size);
     if (!guarded_copy(t_source.data(), r.source, r.source_size)) return E_INVALIDARG;
+    src = t_source.data();
+  } else if (read) {
+    if (!finish_read(read, r.source_size, hr)) return hr;
+    src = read->bytes.data();
   } else {
     auto* f = static_cast<File*>(const_cast<void*>(r.source));
     if (!f || f->kind != Kind::File) return E_INVALIDARG;
     if (!read_file(f, r.offset, r.source_size, t_source, hr)) return hr;
+    src = t_source.data();
   }
-  src = t_source.data();
   steps.mark(kStepRead);
   // What goes to the destination.
   std::span<const uint8_t> data(src, r.source_size);
@@ -608,6 +667,7 @@ void worker() {
     c->state = Command::Running;
     ++q->running;
     const Request request = c->request;
+    Read* const read = c->read.get();  // (the command stays put while it runs)
     const auto started = std::chrono::steady_clock::now();
     {
       const uint64_t us = micros(started - c->at);
@@ -617,7 +677,7 @@ void worker() {
     lock.unlock();
     HRESULT hr;
     try {
-      hr = execute(request);
+      hr = execute(request, read);
     } catch (const std::bad_alloc&) {
       // A request larger than the memory there is: refused, not the end of the run.
       log_refused(request, "out of memory");
@@ -710,7 +770,11 @@ Scheduler& scheduler() {
 void submit_locked(Scheduler& s, Queue* q) {
   const auto now = std::chrono::steady_clock::now();
   for (Command& c : q->commands) {
-    if (!c.submitted) c.submitted = true, c.at = now;
+    if (!c.submitted) {
+      c.submitted = true;
+      c.at = now;
+      start_read(c);
+    }
   }
   retire(q);
   s.work.notify_all();
@@ -732,7 +796,7 @@ void enqueue(Queue* q, Command c) {
     drop(c);
     return;
   }
-  q->commands.push_back(c);
+  q->commands.push_back(std::move(c));
   size_t unsubmitted = 0;
   for (const Command& x : q->commands) unsubmitted += !x.submitted;
   if (unsubmitted >= std::max<uint32_t>(q->capacity / 2, 1)) submit_locked(s, q);
@@ -749,7 +813,7 @@ void WINAPI queue_enqueue_request(Queue* q, const Request* r) {
       c.file = f;
     }
   }
-  enqueue(q, c);
+  enqueue(q, std::move(c));
 }
 void WINAPI queue_enqueue_status(Queue* q, StatusArray* a, uint32_t index) {
   if (!a || a->kind != Kind::StatusArray || index >= a->capacity) return;
@@ -759,7 +823,7 @@ void WINAPI queue_enqueue_status(Queue* q, StatusArray* a, uint32_t index) {
   c.status = true;
   c.array = a;
   c.index = index;
-  enqueue(q, c);
+  enqueue(q, std::move(c));
 }
 void WINAPI queue_submit(Queue* q) {
   Scheduler& s = scheduler();
