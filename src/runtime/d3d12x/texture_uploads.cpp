@@ -397,6 +397,13 @@ bool Bindings::ram_room(uint64_t bytes) {
   return GlobalMemoryStatusEx(&ram) && ram.ullAvailPhys >= reserve + bytes;
 }
 
+bool Bindings::upload_room(uint64_t bytes) {
+  if (!ram_room(bytes) || !within_budget(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) return false;
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof status;
+  return !GlobalMemoryStatusEx(&status) || status.ullAvailPageFile >= bytes;
+}
+
 void Bindings::recycle(ComPtr<ID3D12Resource>& r) {
   if (!r) return;
   const D3D12_RESOURCE_DESC d = r->GetDesc();

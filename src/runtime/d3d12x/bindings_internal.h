@@ -109,9 +109,9 @@ inline std::vector<ReleasedRange> g_released;
 // What marked a texture for upload (docs/notes/larp-comparison.md, "Design: textures by the
 // title's events"): made; a copy, load or CPU write window into its memory (title writes we see);
 // a GPU write or page mapping there; a view of it made again by the title; a video frame decoded
-// into it.
-enum : uint8_t { kWhyMade, kWhyCopy, kWhyGpuWrite, kWhyView, kWhyVideo, kWhyCount };
-constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load/CPU write", "GPU write/map", "view made again", "video frame"};
+// into it; larger levels given to its copy (levels on demand: those levels alone).
+enum : uint8_t { kWhyMade, kWhyCopy, kWhyGpuWrite, kWhyView, kWhyVideo, kWhyLevels, kWhyCount };
+constexpr const char* kWhyNames[kWhyCount] = {"made", "copy/load/CPU write", "GPU write/map", "view made again", "video frame", "larger levels"};
 
 // The fields the upkeep's walk over every texture tests (the dirty ones, end_upkeep; ~64,000
 // textures in the world) come first, in the first cache line of each, which they start (alignas):
@@ -571,7 +571,6 @@ struct Bindings {
     uint64_t ring_end = 0;
     std::vector<uint32_t> views;  // the upload program's views of the textures it wrote (helper slots)
   };
-  static constexpr uint64_t kUploadBudget = uint64_t{512} << 20;
   uint64_t uploads_deferred = 0;
   uint64_t first_uploads_past = 0;  // first uploads made past the allowances (Texture::uploaded)
   std::vector<Retired> retired;
@@ -599,6 +598,9 @@ struct Bindings {
   // what runs out on this PC (15.9 GiB), RAM is (run 1203-0336: 0.4-1.6 GiB free, 1.5 GiB of it
   // in upload buffers, the device reset there with no work of ours stalled).
   static bool ram_room(uint64_t bytes);
+  // Room for `bytes` more upload memory in RAM, as Windows reports it: ram_room, the commit Windows
+  // has left (upload buffers are charged to it), and DXGI's shared budget (within_budget).
+  static bool upload_room(uint64_t bytes);
   // A retired buffer the GPU is done with: kept for upload_buffer, at most two of
   // a size (what the upkeeps use again: a burst's buffer, and the one before it), while its memory
   // is within budget (within_budget); else released with the rest of its pool. Keeping all of it
@@ -834,8 +836,6 @@ struct Bindings {
   uint64_t why_logged_at = 0;
   int why_lines = 0;
   void log_upload_reasons();
-  static constexpr uint64_t kUploadPerSubmission = uint64_t{64} << 20;
-  static constexpr uint64_t kGpuUploadPerSubmission = uint64_t{256} << 20;
 
   // The uploads' own lists, run ahead of the title's in the same submission; each reused once
   // the GPU is past it.

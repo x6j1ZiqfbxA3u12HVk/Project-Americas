@@ -1241,8 +1241,27 @@ void TitleMemory::unmap(uint64_t base, uint64_t size) {
     placeholders().unmap_view(GetCurrentProcess(), ptr(at), MEM_PRESERVE_PLACEHOLDER);
     add_us(remap_us_[kRemapUnmap], t0);
     if (at < base || at + v.size > end) ++remap_cuts_;
-    if (at < base) map_view(at, (base - at) / kPage, v.first, true);
-    if (at + v.size > end) map_view(end, (at + v.size - end) / kPage, v.first + (end - at) / kPage, true);
+    if (at < base) map_aligned_blocks(at, base, at, v.first);
+    if (at + v.size > end) map_aligned_blocks(end, at + v.size, at, v.first);
+  }
+}
+
+// The parts of a cut view mapped again (unmap), as the largest blocks aligned to their own size in
+// pages. Windows unmaps a view whole, its time growing with the view's pages in RAM (about 6 us
+// each in a lone process, 97 ms for a 1 GiB view all touched; a map is 2-20 us whatever its size),
+// and every page of it the title touches again faults back in. Mapped again as one view, each
+// later cut paid for all of it again (run 1216-1820: 18,130 cuts, Windows' unmaps 72 s); in
+// aligned blocks a later cut redoes only the block it falls in, at most half the last one.
+// (A view of its own for every lazy-pool page, run 1216-1839, moved that cost into the title's own
+// maps: as much of Windows' time per storage request, and fewer requests done.)
+void TitleMemory::map_aligned_blocks(uint64_t from, uint64_t to, uint64_t view_at, uint64_t view_first) {
+  for (uint64_t at = from; at < to;) {
+    const uint64_t page = at / kPage, left = (to - at) / kPage;
+    uint64_t block = page ? (page & (~page + 1)) : (uint64_t{1} << 62);  // the alignment of `at`
+    while (block > left) block >>= 1;
+    map_view(at, block, view_first + (at - view_at) / kPage, true);
+    ++remap_blocks_;
+    at += block * kPage;
   }
 }
 
@@ -1255,6 +1274,13 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
   if (!count) return address;
   std::unique_lock lock(mutex_);
   ++map_calls_;
+  // The title's map and unmap calls hold the lock alone: their time, beside the moves' and fills'.
+  struct Held {
+    std::atomic<uint64_t>& us;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~Held() { add_us(us, t0); }
+  } held{pages ? title_maps_us_ : title_unmaps_us_};
+  (pages ? title_map_pages_ : title_unmap_pages_) += count;
   if (GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0)) {
     logf("memory: map %s %llu pages at 0x%s", pages ? "in" : "out", static_cast<unsigned long long>(count), hex(a).c_str());
   }
@@ -1922,9 +1948,11 @@ std::string TitleMemory::card_homes_line() const {
          n(refills_no_slot_) + ", refused by the GPU side " + n(refills_refused_) + "; the fills' parts: the slot's search " +
          std::to_string(refill_us_[0].load() / 1000) + " ms, bytes and the GPU side " + std::to_string(refill_us_[1].load() / 1000) +
          " ms, views " + std::to_string(refill_us_[2].load() / 1000) + " ms; every remap's parts: Windows' unmaps " +
-         std::to_string(remap_us_[kRemapUnmap].load() / 1000) + " ms (" + n(remap_cuts_) + " cut a larger view), maps " +
+         std::to_string(remap_us_[kRemapUnmap].load() / 1000) + " ms (" + n(remap_cuts_) + " cut a larger view, its rest mapped again in " + n(remap_blocks_) + " aligned blocks), maps " +
          std::to_string(remap_us_[kRemapMap].load() / 1000) + " ms, the listener " + std::to_string(remap_us_[kRemapListener].load() / 1000) +
-         " ms, protection " + std::to_string(remap_us_[kRemapProtect].load() / 1000) + " ms";
+         " ms, protection " + std::to_string(remap_us_[kRemapProtect].load() / 1000) + " ms; the title's calls held the lock alone: maps " +
+         std::to_string(title_maps_us_.load() / 1000) + " ms (" + n(title_map_pages_) + " pages), unmaps " + std::to_string(title_unmaps_us_.load() / 1000) +
+         " ms (" + n(title_unmap_pages_) + " pages)";
 }
 
 

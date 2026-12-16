@@ -5,6 +5,7 @@
 #include "runtime/memory/title_memory.h"
 #include "runtime/present/removal_watch.h"
 
+#include <bit>
 #include <chrono>
 #include <fstream>
 
@@ -581,15 +582,6 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   if (traced || timed) QueryPerformanceCounter(&t[3]);
   recording = list;
   const int64_t gpu_timed = timing_begin(list, [] { return std::string("ours: upkeep uploads and readbacks"); });
-  // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
-  // kUploadBudget the remaining textures stay dirty for a later submission. Unbounded, it
-  // reached gigabytes while the GPU was busy, and the process's commit with it.
-  // AMERICAS_UPLOAD_BUDGET_MB: another budget (diagnosis runs that need the shared memory).
-  static const uint64_t budget = [] {
-    char text[16] = {};
-    const uint64_t mb = GetEnvironmentVariableA("AMERICAS_UPLOAD_BUDGET_MB", text, sizeof text) ? std::strtoull(text, nullptr, 10) : 0;
-    return mb ? mb << 20 : kUploadBudget;
-  }();
   // Levels on demand: a texture about to be uploaded whose title memory now holds a larger level
   // than its copy has memory for (the title streams a texture's levels in, the smallest first)
   // gets their memory in place (map_more_levels: a heap of its own and a tile mapping, on every
@@ -697,7 +689,26 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
       for (const void* h : g.heaps) {
         if (std::find(tex.heaps.begin(), tex.heaps.end(), h) == tex.heaps.end()) tex.heaps.push_back(h);
       }
-      tex.mark_whole();  // its new levels' memory holds nothing yet
+      // Its new levels' memory holds nothing yet: those levels are uploaded. The levels it held
+      // keep their bytes (the memory given in place; the title keeps a level's memory as it is
+      // until it releases it, which drops the copy). Uploaded whole, ~1-2 GiB every 5 s went up
+      // again (issue #2).
+      const bool was_dirty = tex.dirty;
+      if (!tex.uploaded || !tex.layout.mips || tex.layout.subresources.size() < tex.layout.mips) {
+        tex.mark_whole();
+      } else {
+        uint64_t lo = UINT64_MAX, hi = 0;
+        for (size_t sub = 0; sub < tex.layout.subresources.size(); ++sub) {
+          const uint32_t level = static_cast<uint32_t>(sub % tex.layout.mips);
+          if (level < g.from || level >= g.first_now) continue;
+          const SubresourceLayout& r = tex.layout.subresources[sub];
+          lo = std::min(lo, r.offset);
+          hi = std::max(hi, r.offset + (r.in_tail ? tex.layout.block_bytes : std::max<uint64_t>(r.size, 1)));
+        }
+        if (lo < hi) tex.mark_range(tex.address + lo, tex.address + hi);
+        else tex.mark_whole();
+      }
+      if (!was_dirty) tex.why = kWhyLevels;
       tex.uploaded = false;  // (their tiles: what the pool's last texture left; the new view shows them)
       table_dirty = true;
       ++grown;
@@ -735,19 +746,17 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   uint64_t in_flight = 0;
   for (const Retired& r : retired) in_flight += r.bytes;
   size_t deferred = 0;
-  // And at most kUploadPerSubmission of them in one upkeep: each is read and detiled on the CPU
-  // under the lock, and the submission waits for it.
-  // On the GPU (gpu_uploads_on) the CPU reads nothing: kGpuUploadPerSubmission.
+  // Uploads read on the GPU (gpu_uploads_on: through the page table) hold no memory of ours: they
+  // all go. Those the CPU reads go into upload memory in RAM, the upkeep's buffer and the ones still
+  // waiting for the GPU: they go while Windows reports room for them (upload_room: RAM, commit and
+  // DXGI's shared budget); past it the rest stay dirty for a later submission. Unbounded, that
+  // memory reached gigabytes while the GPU was busy, and the process's commit with it. (Fixed
+  // allowances before: 256 MiB an upkeep on the GPU, 64 MiB on the CPU, 512 MiB in flight.)
   uint64_t this_upkeep = 0, cpu_end = 0;
   bool any_gpu = false;
   size_t uploaded = 0;
   std::vector<Upload> uploads;
   const bool on_gpu = gpu_uploads_on() && table;
-  const uint64_t per_upkeep = on_gpu ? kGpuUploadPerSubmission : kUploadPerSubmission;
-  // The uploads read on the CPU keep their own allowance (kUploadPerSubmission) when the GPU path
-  // is on: they all go into one upload buffer of the upkeep, sized to a power of two. Counted with
-  // the GPU path's 256 MiB they made 512 MiB buffers in RAM at every busy upkeep (run 1203-0809:
-  // up to 528 MiB in flight, RAM at 0.2 GiB free), as nearly every upload goes on the CPU.
   uint64_t this_upkeep_cpu = 0;
   // Memory the GPU does not see as the CPU does: copied as it lies by the CPU (into the upkeep's
   // upload buffer), detiled on the GPU (Upload::staged). Thick 3D textures are detiled on the CPU,
@@ -775,10 +784,6 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
         ++unnamed_waits;
         unnamed_bytes += tex.size;
       }
-      continue;
-    }
-    if (!first && (in_flight >= budget || this_upkeep >= per_upkeep)) {
-      ++deferred;
       continue;
     }
     // The GPU path reads title memory through the page table; the CPU reads 3D textures (thick
@@ -817,7 +822,11 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
         continue;
       }
     }
-    if (!first && on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission) {
+    // Read on the CPU (no GPU path, a thick 3D texture, or memory the GPU does not see): room for
+    // its bytes beside this upkeep's and those in flight (the upkeep's buffer is a power of two).
+    const bool cpu_read = !on_gpu || !sees;
+    const bool room = !cpu_read || upload_room(std::bit_ceil(this_upkeep_cpu + tex.size));
+    if (!first && !room) {
       ++deferred;
       continue;
     }
@@ -833,8 +842,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
     tex.uploaded = true;
     tex.unnamed = false;
     if (tiles_wanted) tex.mark_whole();  // again once its pages have their tiles (above)
-    first_uploads_past +=
-        first && (in_flight >= budget || this_upkeep >= per_upkeep || (on_gpu && !sees && this_upkeep_cpu >= kUploadPerSubmission));
+    first_uploads_past += first && !room;
     const int path = up.staged ? (gpu_maps(held_from, held_bytes) ? kPathLazyCopy : kPathUnmapped)
                      : up.gpu  ? (lazy_now ? kPathGpuLazy : kPathGpu)
                      : !on_gpu ? kPathCpuOnly

@@ -460,7 +460,19 @@ TEST_CASE(memory_storage_writes_move_pages_in_ram_to_the_card) {
   CHECK(memory.no_ram_page(addr(at(a, kPage64K))));
   CHECK(state(at(a, kPage64K)) == MEM_RESERVE);  // its view now shows a slot never committed
   CHECK(memory.stats().physical_committed == committed);
-  CHECK(memory.stats().views == views + 2);  // the view cut around it
+  {  // the view cut around it: its rest mapped again in blocks aligned to their size in pages
+    const uint64_t p0 = addr(a) / kPage64K;
+    const auto blocks = [](uint64_t page, uint64_t end) {
+      uint64_t n = 0;
+      for (; page < end; ++n) {
+        uint64_t b = page ? (page & (~page + 1)) : (uint64_t{1} << 62);
+        while (b > end - page) b >>= 1;
+        page += b;
+      }
+      return n;
+    };
+    CHECK(memory.stats().views == views - 1 + blocks(p0, p0 + 1) + blocks(p0 + 2, p0 + 4) + 1);
+  }
   // A write of all of page 2: moved without reading RAM.
   std::vector<uint8_t> whole(kPage64K);
   for (uint64_t k = 0; k < whole.size(); ++k) whole[k] = static_cast<uint8_t>(k * 7);

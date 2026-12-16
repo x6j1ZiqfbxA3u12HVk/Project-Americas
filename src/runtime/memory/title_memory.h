@@ -247,6 +247,9 @@ class TitleMemory {
   // `same`: the part of a view cut around a page, mapped again over the slots it showed: only the
   // view itself (Windows' and views_), not the slots' views, the views' table or the listener.
   bool map_view(uint64_t at, uint64_t pages, uint64_t first, bool same = false);
+  // Under the lock: [from, to) of a cut view (at `view_at`, its first slot `view_first`) mapped again
+  // in blocks aligned to their size (unmap).
+  void map_aligned_blocks(uint64_t from, uint64_t to, uint64_t view_at, uint64_t view_first);
   const View* view_at(uint64_t address, uint64_t* at) const;
   bool commit_page(uint64_t at, const View& view, uint64_t page);
   uint32_t view_protection(uint64_t at) const;
@@ -393,7 +396,8 @@ class TitleMemory {
   // the cuts of a larger view (its parts outside the range mapped again). The fills' own parts: the
   // idle slot's search, the bytes and the GPU side, the views mapped again.
   enum : int { kRemapUnmap, kRemapMap, kRemapListener, kRemapProtect, kRemapParts };
-  std::atomic<uint64_t> remap_us_[kRemapParts] = {}, remap_cuts_{0}, refill_us_[3] = {};  // of them, filled with the bytes read before the lock (no write since)
+  std::atomic<uint64_t> remap_us_[kRemapParts] = {}, remap_cuts_{0}, remap_blocks_{0}, refill_us_[3] = {};
+  std::atomic<uint64_t> title_maps_us_{0}, title_unmaps_us_{0}, title_map_pages_{0}, title_unmap_pages_{0};  // map_pages: the title's calls
   // Card pages' writes by lazy slot (write_card_page, the moves), so bytes read before the lock is
   // had alone are known to be the page's still (fill_into_idle_slot: a CPU read of the card is about
   // 2 ms, which with the lock alone held stopped every thread's memory calls).
