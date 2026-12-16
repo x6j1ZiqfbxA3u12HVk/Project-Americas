@@ -192,6 +192,26 @@ void legal_blend(D3D12_BLEND_DESC& b, UINT& targets, DXGI_FORMAT (&formats)[8]);
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
                                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result = nullptr,
                                              const void* root_signature = nullptr, const std::vector<std::string>& markers = {});
+// The same two made from a recorded title root signature (no title object): a recipe's
+// (pipeline_recipes.cpp). Lifted programs' own root signatures merged over it, else nullptr.
+ID3D12RootSignature* lifted_pipeline_root_of(const RootSignatureDesc* title, const std::vector<std::string>& markers, std::vector<uint8_t>& blob,
+                                             const LiftedRoot** used);
+ID3D12PipelineState* make_lifted_graphics_pipeline_of(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const RootSignatureDesc* title,
+                                                      const std::vector<std::string>& markers, const char* what);
+ID3D12PipelineState* make_lifted_mesh_pipeline_of(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
+                                                  const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, const RootSignatureDesc* title,
+                                                  const std::vector<std::string>& markers);
+// pipeline_recipes.cpp (user, 2026-12-16: the game waits at its start while every pipeline runs
+// made is made): each lifted graphics and mesh pipeline a run makes is kept as a recipe in
+// <cache>\d3d12\pipeline-recipes.txt (its states, input layout, the title root signature in
+// title-roots\<hash>.rs, and where each program's DXIL comes from: a lifted program or pair by
+// name, or the geometry shader made of the vertex and pixel programs), so a re-lift's programs
+// make the same pipelines again. build_recorded_pipelines, before the title runs, makes every
+// recipe's pipeline the library lacks on all the CPU's threads, and only then lets the title start.
+void note_graphics_recipe(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const RootSignatureDesc* title, const std::vector<std::string>& markers);
+void note_mesh_recipe(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states,
+                      const RootSignatureDesc* title, const std::vector<std::string>& markers);
+void build_recorded_pipelines();
 // pipeline.cpp: a console pipeline's host pipeline (nullptr when there is none) and its console
 // root signature object. The console's own pipelines (slot 57) are made at their first draw, for
 // the render targets bound then.

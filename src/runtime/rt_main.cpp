@@ -190,6 +190,9 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
   if (char text[16] = {}; GetEnvironmentVariableA("AMERICAS_SAMPLE", text, sizeof text)) {
     g_title->start_sampler(static_cast<unsigned>(std::strtoul(text, nullptr, 10)));
   }
+  // Every pipeline runs made that the library lacks (after a re-lift: all), made before the
+  // title starts rather than in its draws (user, 2026-12-16).
+  rt::d3d12x::build_recorded_pipelines();
   const int code = g_title->run();
   rt::logf("%s returned %d", g_title->executable()->name.c_str(), code);
   g_title->write_report();
