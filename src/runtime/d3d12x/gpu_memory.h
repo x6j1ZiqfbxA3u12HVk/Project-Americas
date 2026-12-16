@@ -66,6 +66,8 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size);
 // own allocation, or the committed page pool where its pages lie in a row there (as
 // host_gpu_address); false when neither (native views, native_views.h).
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset);
+// A submission begins: what host_buffer_at's lookups remember of Windows' answers is forgotten.
+void host_lookups_new_submission();
 // As host_buffer_at, a buffer in which `address` lies a whole number of `element`-byte elements
 // from its start (`offset` a multiple of `element`): one placed on the heap of the window that
 // shows the memory, at a 64 KiB boundary below `address` (D3D12 starts a structured view at a whole

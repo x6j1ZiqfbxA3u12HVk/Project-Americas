@@ -425,6 +425,7 @@ void* TitleMemory::allocate(const ConsoleRequest& request) {
     return nullptr;
   }
   if (commits) {
+    private_commits_.fetch_add(1, std::memory_order_acq_rel);
     const uint64_t after = request.address ? committed_in(lo, hi - lo) : committed_in(reinterpret_cast<uint64_t>(p), (h.size + 4095) & ~uint64_t{4095});
     virtual_committed_.fetch_add(static_cast<int64_t>(after) - static_cast<int64_t>(before), std::memory_order_relaxed);
   }

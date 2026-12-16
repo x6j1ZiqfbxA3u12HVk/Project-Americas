@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -50,6 +51,42 @@ thread_local FoundBy t_found_by = kFoundNone;
 // Lookups with no page-table entry answered by title memory's reservations (buffer_at_shared), and
 // those that asked Windows (VirtualQuery).
 std::atomic<uint64_t> g_lookups_reserved{0}, g_lookups_queried{0};
+// Ranges Windows answered as not committed private memory (free, reserved, mapped or image), each
+// thread's own, kept while one submission is made (host_lookups_new_submission) and the title
+// commits no private memory (TitleMemory::private_commits): the scan of one submission asks the
+// same unmapped ranges again and again (run trace-upkeep-parts: 2.36 million queries, 12.5 us a
+// failed lookup, on the submitting thread under the order lock). An answer is as true as a query
+// made at that moment: memory committed in between by the host's own heap is as unseen by one
+// query made a moment earlier.
+std::atomic<uint64_t> g_lookup_submission{1}, g_lookups_remembered{0}, g_lookups_past_end{0};
+struct NotPrivate {
+  uint64_t submission = 0, commits = 0;
+  std::map<uint64_t, uint64_t> ranges;  // start -> end
+  // Forgotten at a new submission or a commit of the title's (above).
+  void refresh(uint64_t now_submission, uint64_t now_commits) {
+    if (submission == now_submission && commits == now_commits) return;
+    ranges.clear();
+    submission = now_submission;
+    commits = now_commits;
+  }
+};
+thread_local NotPrivate t_not_private;
+// (AMERICAS_CPU_TIMING) allocation(): its spans known by base (two queries) or walked again, and
+// the regions walked.
+std::atomic<uint64_t> g_spans{0}, g_span_ticks{0};  // allocation_span's queries
+std::atomic<uint64_t> g_alloc_known{0}, g_alloc_known_ticks{0}, g_alloc_walked{0}, g_alloc_walk_ticks{0}, g_alloc_regions{0};
+// (AMERICAS_CPU_TIMING) Lookups that found nothing, by the path that answered: the shared one (and
+// its wait for pending_lock within), the exclusive one (open found the range refused lately, or
+// not).
+std::atomic<uint64_t> g_none_shared{0}, g_none_shared_ticks{0}, g_pending_wait_ticks{0};
+std::atomic<uint64_t> g_none_refused{0}, g_none_refused_ticks{0}, g_none_other{0}, g_none_other_ticks{0};
+thread_local bool t_refused_lately = false;
+// (AMERICAS_CPU_TIMING) Why open gave no window, for the exclusive lookups that found nothing.
+enum OpenFail { kOpenNoFail, kOpenNotAllocation, kOpenPastEnd, kOpenBadSpan, kOpenNoRoom, kOpenRefusedBase, kOpenRefusedNow, kOpenFails };
+constexpr const char* kOpenFailNames[kOpenFails] = {"other", "not an allocation", "not private or past its allocation's end", "a span D3D12 takes not",
+                                                    "no room", "its range refused lately", "refused now"};
+thread_local OpenFail t_open_fail = kOpenNoFail;
+std::atomic<uint64_t> g_open_fail_count[kOpenFails] = {}, g_open_fail_ticks[kOpenFails] = {};
 std::atomic<uint64_t> g_lookup_wait{0}, g_lookup_ticks[kFoundKinds] = {}, g_lookup_count[kFoundKinds] = {};
 std::atomic<uint64_t> g_lookup_exclusive{0};
 std::atomic<uint64_t> g_lazy_copied_pages{0};  // lazy-pool pages copied to their tiles from the CPU's side (record_lazy_copies)  // lookups the shared path could not answer (buffer_at_shared's kAsk)
@@ -1392,6 +1429,30 @@ struct GpuMemory {
     return false;
   }
 
+  // The host allocation `address` lies in: [*base, *end) and whether it is private memory, from
+  // Windows' record of the allocation (QueryVirtualMemoryInformation, MemoryRegionInfo), false for
+  // free memory. VirtualQuery's answer for a page sizes the run of like pages from it on by
+  // walking them: in the title's large committed allocations milliseconds a query (run
+  // past-end-memo: 7,751 views past their allocation's end, open's three queries 4.1 ms each
+  // under the exclusive lock, every other lookup waiting 61 s on it in all).
+  static bool allocation_span(uint64_t address, uint64_t* base, uint64_t* end, bool* is_private) {
+    using Query = BOOL(WINAPI*)(HANDLE, const void*, WIN32_MEMORY_INFORMATION_CLASS, void*, SIZE_T, SIZE_T*);
+    static const Query query = [] {
+      HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+      return kernelbase ? reinterpret_cast<Query>(GetProcAddress(kernelbase, "QueryVirtualMemoryInformation")) : nullptr;
+    }();
+    if (!query) return false;
+    const uint64_t s0 = cpu_timing_start();
+    WIN32_MEMORY_REGION_INFORMATION r{};
+    const bool ok = query(GetCurrentProcess(), reinterpret_cast<const void*>(address), MemoryRegionInfo, &r, sizeof r, nullptr) != FALSE;
+    if (s0) g_spans.fetch_add(1, std::memory_order_relaxed), g_span_ticks.fetch_add(lookup_ticks() - s0, std::memory_order_relaxed);
+    if (!ok) return false;
+    *base = reinterpret_cast<uint64_t>(r.AllocationBase);
+    *end = *base + r.RegionSize;
+    *is_private = r.Private != 0;
+    return true;
+  }
+
   // The title allocation around `address`: its base and size (one host allocation).
   // An allocation's reserved span never changes while it lives, so its size is kept by its base and
   // checked with two queries (its last page still its, the page after not) instead of walking its
@@ -1399,6 +1460,7 @@ struct GpuMemory {
   // of other protections, and every new part opened walked them all (run 49: 12 s of thread time in
   // 30 s in open's walk, some of it under the native lock).
   static bool allocation(uint64_t address, uint64_t& base, uint64_t& size) {
+    const uint64_t a0 = cpu_timing_start();
     MEMORY_BASIC_INFORMATION m;
     if (VirtualQuery(reinterpret_cast<void*>(address), &m, sizeof m) != sizeof m || m.State != MEM_COMMIT ||
         m.Type != MEM_PRIVATE) {
@@ -1420,13 +1482,20 @@ struct GpuMemory {
                             reinterpret_cast<uint64_t>(after.AllocationBase) != base || after.State == MEM_FREE;
       if (last_ok && after_ok) {
         size = known;
+        if (a0) g_alloc_known.fetch_add(1, std::memory_order_relaxed), g_alloc_known_ticks.fetch_add(lookup_ticks() - a0, std::memory_order_relaxed);
         return true;
       }
     }
-    uint64_t p = base;
+    uint64_t p = base, regions = 0;
     while (VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof m) == sizeof m && reinterpret_cast<uint64_t>(m.AllocationBase) == base &&
            m.State != MEM_FREE) {
       p = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
+      ++regions;
+    }
+    if (a0) {
+      g_alloc_walked.fetch_add(1, std::memory_order_relaxed);
+      g_alloc_regions.fetch_add(regions, std::memory_order_relaxed);
+      g_alloc_walk_ticks.fetch_add(lookup_ticks() - a0, std::memory_order_relaxed);
     }
     size = p - base;
     if (size) {
@@ -1525,12 +1594,19 @@ struct GpuMemory {
     if (!len) len = 1;
     if (const uint32_t n = title_window_over(address, len, reach)) return n;
     const uint64_t now = GetTickCount64();
-    if (recently_refused(address, len, part, reach, now)) return 0;
+    if (recently_refused(address, len, part, reach, now)) return t_refused_lately = true, 0;
+    if (!reach) {
+      uint64_t span_base = 0, span_end = 0;
+      bool is_private = false;
+      if (allocation_span(address, &span_base, &span_end, &is_private) && (!is_private || address + len > span_end)) {
+        return t_open_fail = kOpenPastEnd, 0;
+      }
+    }
     uint64_t base = 0, size = 0;
-    if ((address >> kAddressBits) || !allocation(address, base, size)) return 0;
+    if ((address >> kAddressBits) || !allocation(address, base, size)) return t_open_fail = kOpenNotAllocation, 0;
     const uint64_t allocation_base = base, allocation_end = base + size;
     if (reach) len = std::min(kRootReach, allocation_end - address);
-    if (address + len > allocation_end) return 0;
+    if (address + len > allocation_end) return t_open_fail = kOpenPastEnd, 0;
     bool whole = true;
     if (window_parts() && size > part) {
       static std::atomic<int> no_parts{-1};  // whether the device opens parts: -1 not asked
@@ -1547,15 +1623,15 @@ struct GpuMemory {
         whole = false;
       }
     }
-    if (base % kPage || (base + size) >> kAddressBits || size > (uint64_t{0xFFFF} + 1) * kPage) return 0;
-    if (windows.size() + 1 >= next_view) return fail("no room for more windows"), 0;
+    if (base % kPage || (base + size) >> kAddressBits || size > (uint64_t{0xFFFF} + 1) * kPage) return t_open_fail = kOpenBadSpan, 0;
+    if (windows.size() + 1 >= next_view) return t_open_fail = kOpenNoRoom, fail("no room for more windows"), 0;
     // A range D3D12 refused to open is not asked again for kRefusedRetryMs: every view into it
     // tried again (release_for_host_write, OpenExistingHeapFromAddress, a walk of its regions), all
     // under the native lock (run 51: 61,496 views not reachable, most into the 108 KiB allocation
     // at 0x100000000, small integers read as a V#'s address; the title's recording threads waited
     // 43% of their time on that lock).
     if (const auto r = refused_ranges.find(base); r != refused_ranges.end()) {
-      if (r->second.size == size && now - r->second.when < kRefusedRetryMs) return 0;
+      if (r->second.size == size && now - r->second.when < kRefusedRetryMs) return t_open_fail = kOpenRefusedBase, 0;
       refused_ranges.erase(r);
     }
     Window w;
@@ -1569,6 +1645,7 @@ struct GpuMemory {
     // released first: reported written, their textures are uploaded again.
     mem::release_for_host_write(reinterpret_cast<const void*>(base), size);
     if (FAILED(open_heap(base, size, whole, w.heap))) {
+      t_open_fail = kOpenRefusedNow;
       refused_ranges[base] = {size, allocation_base, allocation_end, part, now, whole};
       uint64_t committed = 0;
       MEMORY_BASIC_INFORMATION m;
@@ -1817,7 +1894,9 @@ struct GpuMemory {
       return kShown;
     }
     if (!pool_window || pool_window == UINT32_MAX) return kAsk;
+    const uint64_t w0 = cpu_timing_start();
     std::shared_lock p(pending_lock);
+    if (w0) g_pending_wait_ticks.fetch_add(lookup_ticks() - w0, std::memory_order_relaxed);
     const uint64_t page = address / kPage, last = (address + size - 1) / kPage;
     auto it = pool_views.upper_bound(page);
     if (it != pool_views.begin()) {
@@ -1855,11 +1934,35 @@ struct GpuMemory {
         g_lookups_reserved.fetch_add(1, std::memory_order_relaxed);
         return kNotShown;
       }
+      // A view past the end of the title reservation it starts in: open gives no window for it
+      // (past_reservation), nor the table without an entry.
+      NotPrivate& np = t_not_private;
+      np.refresh(g_lookup_submission.load(std::memory_order_acquire), mem::title_memory().private_commits());
+      if (auto r = np.ranges.upper_bound(address); r != np.ranges.begin() && address < (--r)->second) {
+        g_lookups_remembered.fetch_add(1, std::memory_order_relaxed);
+        return kNotShown;
+      }
+      // Not private memory, or a view past the end of its allocation: open gives no window
+      // (its checks, as allocation_span answers them), nor the table without an entry.
+      {
+        uint64_t base = 0, end = 0;
+        bool is_private = false;
+        if (allocation_span(address, &base, &end, &is_private) && (!is_private || (!reach && address + size > end))) {
+          g_lookups_past_end.fetch_add(1, std::memory_order_relaxed);
+          return kNotShown;
+        }
+      }
       g_lookups_queried.fetch_add(1, std::memory_order_relaxed);
       MEMORY_BASIC_INFORMATION mb;
       if (VirtualQuery(reinterpret_cast<void*>(address), &mb, sizeof mb) == sizeof mb && (mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE)) {
+        const uint64_t start = reinterpret_cast<uint64_t>(mb.BaseAddress);
+        np.ranges[start] = start + mb.RegionSize;
         return kNotShown;
       }
+      // Committed private memory open refused lately: buffer_at's open would give no window
+      // without trying again, nor its table without an entry (run miss-paths: 100,882 such lookups
+      // held the lock exclusively).
+      if (recently_refused(address, size, reach ? kWindowPart : kViewPart, reach, GetTickCount64())) return kNotShown;
       return kAsk;
     }
     if (!lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed) || last >= va_segment_end(seg)) return kAsk;
@@ -2491,6 +2594,8 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size) {
   return host_buffer_at(address, size, &resource, &offset) ? resource->GetGPUVirtualAddress() + offset : 0;
 }
 
+void host_lookups_new_submission() { g_lookup_submission.fetch_add(1, std::memory_order_acq_rel); }
+
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset) {
   *resource = nullptr;
   *offset = 0;
@@ -2516,11 +2621,24 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
     if (t0) t1 += lookup_ticks() - w0;  // (the exclusive wait is a wait too; the shared lookup's work counts as work)
     GpuMemory* m = ready();
     t_found_by = kFoundNone;
+    t_refused_lately = false;
+    t_open_fail = kOpenNoFail;
     found = m && m->buffer_at(address, size, false, resource, offset);
   }
   if (t0) {
     const FoundBy by = found ? t_found_by : kFoundNone;
     const uint64_t now = lookup_ticks();
+    if (!found) {
+      auto [count, ticks] = shared ? std::tie(g_none_shared, g_none_shared_ticks)
+                             : t_refused_lately ? std::tie(g_none_refused, g_none_refused_ticks)
+                                                : std::tie(g_none_other, g_none_other_ticks);
+      count.fetch_add(1, std::memory_order_relaxed);
+      ticks.fetch_add(now - t1, std::memory_order_relaxed);
+      if (!shared && !t_refused_lately) {
+        g_open_fail_count[t_open_fail].fetch_add(1, std::memory_order_relaxed);
+        g_open_fail_ticks[t_open_fail].fetch_add(now - t1, std::memory_order_relaxed);
+      }
+    }
     g_lookup_wait.fetch_add(t1 - t0, std::memory_order_relaxed);
     g_lookup_ticks[by].fetch_add(now - t1, std::memory_order_relaxed);
     g_lookup_count[by].fetch_add(1, std::memory_order_relaxed);
@@ -2538,7 +2656,7 @@ std::string host_lookup_report() {
     QueryPerformanceFrequency(&f);
     return static_cast<double>(f.QuadPart) / 1000.0;
   }();
-  char part[160];
+  char part[320];
   std::snprintf(part, sizeof part, "host buffer lookups %llu (%llu exclusive): the memory's lock waited for %.1f ms; by where found:",
                 static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_lookup_exclusive.load(std::memory_order_relaxed)),
                 static_cast<double>(g_lookup_wait.load(std::memory_order_relaxed)) / ticks_per_ms);
@@ -2551,10 +2669,32 @@ std::string host_lookup_report() {
     text += part;
   }
   text.pop_back();
-  std::snprintf(part, sizeof part, "; with no page-table entry: in a physical-page reservation %llu, asked Windows %llu",
+  std::snprintf(part, sizeof part, "; with no page-table entry: in a physical-page reservation %llu, asked Windows %llu, answered as Windows did in this submission %llu",
                 static_cast<unsigned long long>(g_lookups_reserved.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(g_lookups_queried.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(g_lookups_queried.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_lookups_remembered.load(std::memory_order_relaxed)));
   text += part;
+  const auto ms = [&](const std::atomic<uint64_t>& t) { return static_cast<double>(t.load(std::memory_order_relaxed)) / ticks_per_ms; };
+  std::snprintf(part, sizeof part, "; found none: shared %llu in %.1f ms, exclusive refused lately %llu in %.1f ms, exclusive other %llu in %.1f ms; pending_lock waited %.1f ms",
+                static_cast<unsigned long long>(g_none_shared.load(std::memory_order_relaxed)), ms(g_none_shared_ticks),
+                static_cast<unsigned long long>(g_none_refused.load(std::memory_order_relaxed)), ms(g_none_refused_ticks),
+                static_cast<unsigned long long>(g_none_other.load(std::memory_order_relaxed)), ms(g_none_other_ticks), ms(g_pending_wait_ticks));
+  text += part;
+  std::snprintf(part, sizeof part, "; not private or past an allocation's end, answered shared %llu; allocations' spans asked %llu in %.1f ms; allocation spans known %llu in %.1f ms, walked %llu in %.1f ms (%llu regions)",
+                static_cast<unsigned long long>(g_lookups_past_end.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_spans.load(std::memory_order_relaxed)), ms(g_span_ticks),
+                static_cast<unsigned long long>(g_alloc_known.load(std::memory_order_relaxed)), ms(g_alloc_known_ticks),
+                static_cast<unsigned long long>(g_alloc_walked.load(std::memory_order_relaxed)), ms(g_alloc_walk_ticks),
+                static_cast<unsigned long long>(g_alloc_regions.load(std::memory_order_relaxed)));
+  text += part;
+  text += "; the exclusive others by why open gave none:";
+  for (int k = 0; k < kOpenFails; ++k) {
+    if (const uint64_t c = g_open_fail_count[k].load(std::memory_order_relaxed)) {
+      std::snprintf(part, sizeof part, " %s %llu in %.1f ms,", kOpenFailNames[k], static_cast<unsigned long long>(c), ms(g_open_fail_ticks[k]));
+      text += part;
+    }
+  }
+  text.pop_back();
   return text;
 }
 

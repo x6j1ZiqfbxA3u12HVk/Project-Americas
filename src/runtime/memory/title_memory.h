@@ -122,6 +122,9 @@ class TitleMemory {
   // memory is never private (allocate refuses commits there), so the GPU side's failed lookups
   // know it holds nothing to open without asking Windows (VirtualQuery).
   bool in_physical_reservation(uint64_t address) const;
+  // Counts the title's commits of private memory (allocate with MEM_COMMIT): what the GPU side
+  // remembers as not committed private (its failed lookups) holds only while this is unchanged.
+  uint64_t private_commits() const { return private_commits_.load(std::memory_order_acquire); }
   // Every address at which the title sees the pool pages `indices` (sorted, unique), as
   // [first, end) ranges, consecutive pages merged: all the views of each page (the title may
   // write a page through any of them).
@@ -300,6 +303,7 @@ class TitleMemory {
   uint64_t mirrored_count_ = 0;                  // pages mirrored (mirrored_), in all
   // Pages allocated and committed: atomic, commit_room reads them without the lock.
   std::atomic<uint64_t> allocated_count_{0}, committed_count_{0};
+  std::atomic<uint64_t> private_commits_{0};  // private_commits()
   std::atomic<int64_t> virtual_committed_{0};  // committed_bytes(), kept by allocate and free
   uint64_t peak_ = 0, hint_ = 0;
   uint64_t map_calls_ = 0, refused_ = 0;

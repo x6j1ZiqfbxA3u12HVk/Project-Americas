@@ -4987,6 +4987,7 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   if (traced) QueryPerformanceCounter(&t0);
   std::unique_lock in_order(order);
   note_pieces();
+  host_lookups_new_submission();
   if (traced) QueryPerformanceCounter(&t1);
   const uint64_t u0 = c0 ? cpu_ticks() : 0;
   // The host heaps' slots the title changed since (slots read by heap index too),
