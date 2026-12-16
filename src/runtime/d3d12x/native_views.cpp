@@ -1,4 +1,5 @@
 #include "runtime/d3d12x/native_views.h"
+#include "runtime/d3d12x/commands.h"
 #include "core/tally.h"
 #include "runtime/d3d12x/cpu_timing.h"
 #include "runtime/d3d12x/copy_back.h"
@@ -2972,6 +2973,12 @@ static void make_written(bool background) {
     n.maker_made.fetch_add(made, std::memory_order_relaxed);
     n.maker_us.fetch_add(us, std::memory_order_relaxed);
     return;
+  }
+  // In a traced frame (AMERICAS_TRACE_FRAMES): each scan's parts. The submission's upkeep spans
+  // 0-118 ms before its page table (runs clean-cpu-dred, clean-cpu-nodred), the scan among them.
+  if (frame_traced()) {
+    trace_frame_event("scan: %.3f ms (the lock alone waited %.3f, compare %.3f%s, slots made %llu, T#s asked %zu)", us / 1000.0, wait_us / 1000.0,
+                      compare_us / 1000.0, check ? " with the whole-heap check" : "", static_cast<unsigned long long>(made), pending.size());
   }
   n.scan_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
   n.scan_compare_us.fetch_add(compare_us, std::memory_order_relaxed);

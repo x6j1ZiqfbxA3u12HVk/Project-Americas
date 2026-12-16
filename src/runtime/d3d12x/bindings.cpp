@@ -1208,18 +1208,20 @@ void flush_bindings(ID3D12GraphicsCommandList* list) {
 }
 
 ID3D12CommandList* upkeep_for_submission() {
+  const bool traced = frame_traced();
+  LARGE_INTEGER b0{}, t0{}, tp{}, t1{};
+  if (traced) QueryPerformanceCounter(&b0);
   ID3D12GraphicsCommandList* list = nullptr;
   {
     std::lock_guard g(bindings().lock);
     Bindings* b = ready();
     if (!b || !(list = b->begin_upkeep())) return nullptr;
   }
-  LARGE_INTEGER t0{}, t1{};
-  const bool traced = frame_traced();
   if (traced) QueryPerformanceCounter(&t0);
   uint64_t c0 = cpu_timing_start();
   flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
   cpu_timing_stop(kCpuPageTable, c0);
+  if (traced) QueryPerformanceCounter(&tp);
   c0 = cpu_timing_start();
   native_record_shadows(list);  // after the lazy pages' copies: what the mirror shows is current
   cpu_timing_stop(kCpuShadows, c0);
@@ -1227,8 +1229,12 @@ ID3D12CommandList* upkeep_for_submission() {
     QueryPerformanceCounter(&t1);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
-    trace_frame_event("upkeep: page table and buffer views %.3f ms",
-                      1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart));
+    const auto ms = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) {
+      return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart);
+    };
+    trace_frame_event("upkeep: page table and buffer views %.3f ms (begun after %.3f ms: the bindings' lock and begin_upkeep; page table %.3f, "
+                      "buffer views' shadows %.3f)",
+                      ms(t0, t1), ms(b0, t0), ms(t0, tp), ms(tp, t1));
   }
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();

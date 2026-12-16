@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -21,6 +22,7 @@
 
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/copy_back.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/d3d12x/ray_tracing.h"
@@ -3350,23 +3352,34 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   std::vector<int32_t> unmapped;
   std::vector<uint64_t> live;
   std::vector<ComPtr<ID3D12Heap>> given_back;
+  // In a traced frame (AMERICAS_TRACE_FRAMES): each step's time, as the "page table:" event (the
+  // upkeep's page table spans 3-103 ms in runs clean-cpu-dred and measure-upkeep).
+  const bool traced = frame_traced();
+  const auto now_us = [traced] {
+    return traced ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
+  };
+  uint64_t s0 = now_us(), s_lock = 0, s_tiles = 0, s_take = 0, s_flush = 0;
   {
     uint64_t c0 = cpu_timing_start();
     std::lock_guard g(memory().lock);
     cpu_timing_stop(kCpuTableLock, c0);
+    s_lock = now_us();
     if (GpuMemory* m = ready()) {
       again.swap(m->rebuild_plan);
       c0 = cpu_timing_start();
       m->update_tiles();
       cpu_timing_stop(kCpuTableTiles, c0);
+      s_tiles = now_us();
       c0 = cpu_timing_start();
       plan = m->take_lazy();
       cpu_timing_stop(kCpuTableTakeLazy, c0);
+      s_take = now_us();
       m->mark_reading(plan, true);  // (and `again`: read until recorded below)
       m->mark_reading(again, true);
       c0 = cpu_timing_start();
       m->flush(list);
       cpu_timing_stop(kCpuTableUpload, c0);
+      s_flush = now_us();
       unmapped.swap(m->home_unmapped);
       live.swap(m->home_live_pages);
       given_back.swap(m->tiles_given_back_now);
@@ -3410,6 +3423,7 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   uint64_t c0 = cpu_timing_start();
   upload_after_rebuild(again);  // submitted and done before `list`
   cpu_timing_stop(kCpuTableRebuilt, c0);
+  const uint64_t s_rebuilt = now_us();
   c0 = cpu_timing_start();
   record_lazy_copies(list, plan);
   cpu_timing_stop(kCpuTableLazyCopies, c0);
@@ -3417,6 +3431,13 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
     std::lock_guard g(memory().lock);
     memory().mark_reading(plan, false);
     memory().mark_reading(again, false);
+  }
+  if (traced && s_flush) {
+    const uint64_t s_end = now_us();
+    trace_frame_event("page table: %.3f ms (lock wait %.3f, tiles %.3f, lazy pages taken %.3f, entries' upload %.3f, rebuilt copies "
+                      "%.3f, lazy-pool copies %.3f: %zu)",
+                      (s_end - s0) / 1000.0, (s_lock - s0) / 1000.0, (s_tiles - s_lock) / 1000.0, (s_take - s_tiles) / 1000.0, (s_flush - s_take) / 1000.0,
+                      (s_rebuilt - s_flush) / 1000.0, (s_end - s_rebuilt) / 1000.0, plan.size());
   }
 }
 
