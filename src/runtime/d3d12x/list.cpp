@@ -2983,13 +2983,15 @@ void timing_frame(bool report_now) {
        "ours %.0f ms in %llu; the longest:",
        all, static_cast<unsigned long long>(calls), static_cast<double>(now - t->since) / 1000.0, static_cast<unsigned long long>(t->lost),
        all - ours, static_cast<unsigned long long>(calls - our_calls), ours, static_cast<unsigned long long>(our_calls));
-  for (const auto& [name, total] : top) {  // ours, each
-    if (name.rfind("ours: ", 0) == 0) {
+  // Ours and the title's work besides its draws and dispatches (copies, clears), each.
+  const auto listed = [](const std::string& name) { return name.rfind("ours: ", 0) == 0 || name.rfind("title: ", 0) == 0; };
+  for (const auto& [name, total] : top) {
+    if (listed(name)) {
       logf("gpu timing:   %8.1f ms in %5llu calls (longest %.1f ms): %s", total.ms, static_cast<unsigned long long>(total.calls), total.max, name.c_str());
     }
   }
   for (size_t k = 0; k < top.size() && k < 12; ++k) {
-    if (top[k].first.rfind("ours: ", 0) == 0) continue;  // listed above
+    if (listed(top[k].first)) continue;  // listed above
     logf("gpu timing:   %8.1f ms in %5llu calls (longest %.1f ms): %s", top[k].second.ms, static_cast<unsigned long long>(top[k].second.calls),
          top[k].second.max, top[k].first.c_str());
   }
@@ -4047,6 +4049,7 @@ void forward_command(CommandList* l, Command& c) {
   const uint8_t* data = data_of(r, c);
   switch (c.op) {
     case kClearRenderTargetView: {
+      const GpuTimed timed(list, "title: target clears");
       const D3D12_CPU_DESCRIPTOR_HANDLE view = host_view(h, c.a[0], false);
       if (!view.ptr || c.data_size < 16) return;
       const UINT rects = static_cast<UINT>(c.a[2]);
@@ -4065,6 +4068,7 @@ void forward_command(CommandList* l, Command& c) {
       return;
     }
     case kClearDepthStencilView: {
+      const GpuTimed timed(list, "title: depth clears");
       const D3D12_CPU_DESCRIPTOR_HANDLE view = host_view(h, c.a[0], true);
       if (!view.ptr) return;
       const UINT rects = data ? static_cast<UINT>(c.a[4]) : 0;
@@ -4097,6 +4101,7 @@ void forward_command(CommandList* l, Command& c) {
           ID3D12Resource* target = done.Transition.pResource;
           if (!target_has_copies(target)) continue;
           host_use(h, target, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          const GpuTimed timed(list, "ours: targets copied for reads in other formats");
           copy_target(list, target);
         }
       }
@@ -4130,7 +4135,10 @@ void forward_command(CommandList* l, Command& c) {
           const void* console = reinterpret_cast<const void*>(v.resource);
           h.depth_format = host_dsv_format(host_texture(console), v.format);
           // Its depth plane as shaders wrote it (through its twin), before the passes test it.
-          if (ID3D12Resource* twin = host_depth_twin(console, false)) record_plane_pass(l, h, list, host_texture(console), twin, depth, h.depth_format);
+          if (ID3D12Resource* twin = host_depth_twin(console, false)) {
+            const GpuTimed timed(list, "ours: depth plane passes");
+            record_plane_pass(l, h, list, host_texture(console), twin, depth, h.depth_format);
+          }
           if (ID3D12Resource* t = host_texture(console)) h.target_states.emplace_back(t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         }
       }
@@ -4184,6 +4192,7 @@ void forward_command(CommandList* l, Command& c) {
     case kCopyResource:
     case kCopyMemoryToMemory:
     case kFillMemory32: {
+      const GpuTimed timed(list, "title: memory and buffer copies, fills");
       uint64_t to = 0, from = 0, bytes = 0;
       uint32_t value = 0;
       bool fill = false;
@@ -4222,6 +4231,7 @@ void forward_command(CommandList* l, Command& c) {
       return;
     }
     case kCopyTextureRegion: {  // from a texture the GPU writes (copy.cpp does the others)
+      const GpuTimed timed(list, "title: texture region copies");
       HostRegionCopy hc;
       if (plan_host_region_copy(c, r, hc)) {
         c.on_gpu = gpu_copy_host_region(h, list, hc);
@@ -4268,7 +4278,11 @@ void forward_command(CommandList* l, Command& c) {
       return;
     }
     case kClearUavUint:
-    case kClearUavFloat: clear_uav(h, list, c, l->rec); return;
+    case kClearUavFloat: {
+      const GpuTimed timed(list, "title: UAV clears");
+      clear_uav(h, list, c, l->rec);
+      return;
+    }
     // Vertex and index buffers in place: title memory at its host GPU address (null when the
     // memory cannot be reached that way yet).
     case kSetVertexBuffers: {

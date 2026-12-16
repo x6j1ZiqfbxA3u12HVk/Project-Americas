@@ -2306,7 +2306,14 @@ struct GpuMemory {
       ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "page table entries");
     }
     uint8_t* p = nullptr;
-    upload->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    if (FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p))) || !p) {
+      // Not mapped (a lost device: run 1216-1449 wrote the entries through null here): the
+      // entries go back, as above.
+      std::lock_guard back(pending_lock);
+      taken.insert(taken.end(), std::make_move_iterator(pending.begin()), std::make_move_iterator(pending.end()));
+      pending.swap(taken);
+      return;
+    }
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition = {dest.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};

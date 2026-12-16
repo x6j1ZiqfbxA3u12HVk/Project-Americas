@@ -405,7 +405,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
   std::error_code e;
   std::filesystem::remove(file, e);
   logf("lab: frame %llu captured: %zu lists, %llu commands. The title stands still. Commands, one a line, in %s: frame [n], shot "
-       "<name>, dump, stats <texts>, upto <k> <texts>, taps <k,...> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, reupload, peek <address> <bytes>, peek-gpu <address> <bytes>, set NAME=VALUE, profile [n], resume [n], count-live <texts> [n], quit",
+       "<name>, dump, stats <texts>, upto <k> <texts>, upto-time <k,...> [n], taps <k,...> <texts>, region <x0 y0 x1 y1>, texture <address>, reload <marker prefix>, count <texts>, depth-always <text>, depth-normal, snapshots, debug, vram <all|pool|big|n|off>, free <GiB>, reupload, peek <address> <bytes>, peek-gpu <address> <bytes>, set NAME=VALUE, profile [n], resume [n], count-live <texts> [n], quit",
        static_cast<unsigned long long>(frames_presented() + 1), frame.size(), static_cast<unsigned long long>(g_commands),
        file.string().c_str());
   if (gpu) gpu->wait_idle();
@@ -651,6 +651,31 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
         force_target_dumps(false);
         show(nullptr);
         logf("lab: upto %llu (%zu targets zeroed first): %s", static_cast<unsigned long long>(k), cleared, op_limit_report().c_str());
+      } else if (what == "upto-time") {
+        // AMERICAS_GPU_BUSY: the GPU's time in replays of the frame's commands up to the k-th in
+        // the GPU's order (draws and dispatches past it left out, as "upto"; nothing zeroed or
+        // dumped), n replays at each k of the comma-separated list: over a series of k, where the
+        // frame's GPU time goes.
+        std::string ks;
+        int n = 1;
+        words >> ks >> n;
+        n = std::max(n, 1);
+        present::HostGpu* stamped = present::host_gpu();
+        for (size_t from = 0; from < ks.size();) {
+          const size_t end = std::min(ks.find(',', from), ks.size());
+          const uint64_t k = std::strtoull(ks.substr(from, end - from).c_str(), nullptr, 10);
+          from = end + 1;
+          for (int r = 0; r < n; ++r) {
+            if (stamped) stamped->take_busy_ms();  // (what ran before)
+            arm_op_limit(k);
+            double cpu = 0, all = 0;
+            replay(&cpu, &all);
+            const double busy = stamped ? stamped->take_busy_ms() : -1;
+            logf("lab: upto-time %llu (%d of %d): the GPU busy %.2f ms; %s", static_cast<unsigned long long>(k), r + 1, n, busy,
+                 op_limit_report().c_str());
+          }
+        }
+        show(nullptr);
       } else if (what == "taps") {
         // One replay of the whole frame, with the targets whose label holds one of the texts
         // copied right after each of the commands named (numbered as "upto" counts): what each

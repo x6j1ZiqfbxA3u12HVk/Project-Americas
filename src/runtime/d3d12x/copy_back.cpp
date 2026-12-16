@@ -16,6 +16,7 @@
 
 #include "core/text.h"
 #include "runtime/d3d12x/bindings.h"
+#include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/native_views.h"
@@ -284,6 +285,7 @@ bool copy_back_record(const std::vector<const CopyBackWrites*>& written, CopyBac
   }
   // The title's lists left every texture in COMMON (list.cpp states_to_common at their close).
   work.list->ResourceBarrier(static_cast<UINT>(to.size()), to.data());
+  const int64_t gpu_timed = timing_begin(work.list.Get(), [] { return std::string("ours: copy-back of GPU-written textures"); });
   uint64_t done = 0, bytes = 0;
   for (const Copy& c : copies) {
     for (const Sub& sub : c.subs) {
@@ -315,6 +317,7 @@ bool copy_back_record(const std::vector<const CopyBackWrites*>& written, CopyBac
       bytes += sub.bytes;
     }
   }
+  timing_end(work.list.Get(), gpu_timed);
   work.list->ResourceBarrier(static_cast<UINT>(back.size()), back.data());
   if (FAILED(work.list->Close())) {
     work.lease.drop();

@@ -580,6 +580,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   take_cpu_writes();
   if (traced || timed) QueryPerformanceCounter(&t[3]);
   recording = list;
+  const int64_t gpu_timed = timing_begin(list, [] { return std::string("ours: upkeep uploads and readbacks"); });
   // Upload memory (system memory, one buffer an upload) waiting for the GPU is bounded: past
   // kUploadBudget the remaining textures stay dirty for a later submission. Unbounded, it
   // reached gigabytes while the GPU was busy, and the process's commit with it.
@@ -932,6 +933,7 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
                       ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), uploaded, format_bytes(this_upkeep).c_str(), deferred,
                       span(t[3], u0), span(u0, u1), span(u1, t[4]));
   }
+  timing_end(list, gpu_timed);
   if (FAILED(list->Close())) {
     u->fence = 0;  // reusable; what was recorded into it is redone at the next upkeep
     table_dirty = true;
@@ -1219,7 +1221,10 @@ ID3D12CommandList* upkeep_for_submission() {
   }
   if (traced) QueryPerformanceCounter(&t0);
   uint64_t c0 = cpu_timing_start();
-  flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
+  {
+    const GpuTimed timed(list, "ours: page table and lazy-pool copies");
+    flush_page_table(list);  // the GPU memory's lock, not ours (ours comes first where both are held)
+  }
   cpu_timing_stop(kCpuPageTable, c0);
   if (traced) QueryPerformanceCounter(&tp);
   c0 = cpu_timing_start();

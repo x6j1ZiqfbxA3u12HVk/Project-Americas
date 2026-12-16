@@ -266,6 +266,15 @@ void lab_switches_changed();
 // timing is on; -1 without timing. Names of our own work (not the title's) begin "ours: ".
 int64_t timing_begin(ID3D12GraphicsCommandList* list, const std::function<std::string()>& name);
 void timing_end(ID3D12GraphicsCommandList* list, int64_t n);
+// A scope of `list` timed under `name` (AMERICAS_GPU_TIMING; nothing without it).
+struct GpuTimed {
+  GpuTimed(ID3D12GraphicsCommandList* list, const char* name) : list(list), n(timing_begin(list, [name] { return std::string(name); })) {}
+  ~GpuTimed() { timing_end(list, n); }
+  GpuTimed(const GpuTimed&) = delete;
+  GpuTimed& operator=(const GpuTimed&) = delete;
+  ID3D12GraphicsCommandList* list;
+  int64_t n;
+};
 // AMERICAS_TRACE_FRAMES=<frame> (diagnosis): from that frame on, for 3 frames, what the queues,
 // the value writes, the fences and the presents do, each line with the milliseconds since the
 // trace began ("trace:" lines). frame_traced says whether a frame is being traced now.
