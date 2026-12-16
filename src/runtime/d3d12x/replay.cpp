@@ -472,6 +472,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
       logf("lab: %s given back (%s)", name.c_str(), before ? before->c_str() : "unset");
     }
     g_set_before.clear();
+    lab_switches_changed();
   };
   for (;;) {
     Sleep(250);
@@ -789,6 +790,7 @@ void replay_lab(const std::function<void(const char* shot)>& show) {
             g_set_before[name] = got && got < sizeof before ? std::optional<std::string>(before) : std::nullopt;
           }
           SetEnvironmentVariableA(name.c_str(), pair.substr(eq + 1).c_str());
+          lab_switches_changed();
           logf("lab: %s set (switches read once keep their first value; given back at `resume`)", pair.c_str());
         }
       } else if (what == "resume" || what == "count-live") {

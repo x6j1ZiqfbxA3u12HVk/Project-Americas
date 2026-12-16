@@ -262,6 +262,9 @@ void queue_present(void* queue, std::function<void()> present);
 // AMERICAS_TRACE_FRAMES=<frame> (diagnosis): from that frame on, for 3 frames, what the queues,
 // the value writes, the fences and the presents do, each line with the milliseconds since the
 // trace began ("trace:" lines). frame_traced says whether a frame is being traced now.
+// The frame lab set or gave back switches (SetEnvironmentVariable): switches read per call keep
+// their value until then.
+void lab_switches_changed();
 bool frame_traced();
 void trace_frame_event(_Printf_format_string_ const char* format, ...);
 uint64_t frames_presented();

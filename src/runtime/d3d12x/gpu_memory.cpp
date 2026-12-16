@@ -51,6 +51,11 @@ thread_local FoundBy t_found_by = kFoundNone;
 // Lookups with no page-table entry answered by title memory's reservations (buffer_at_shared), and
 // those that asked Windows (VirtualQuery).
 std::atomic<uint64_t> g_lookups_reserved{0}, g_lookups_queried{0};
+uint64_t lookup_ticks() {
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return static_cast<uint64_t>(t.QuadPart);
+}
 // Ranges Windows answered as not committed private memory (free, reserved, mapped or image), each
 // thread's own, kept while one submission is made (host_lookups_new_submission) and the title
 // commits no private memory (TitleMemory::private_commits): the scan of one submission asks the
@@ -71,6 +76,44 @@ struct NotPrivate {
   }
 };
 thread_local NotPrivate t_not_private;
+// (AMERICAS_CPU_TIMING) The memory's lock held alone, by place (AM_MEMORY_ALONE): how often, how
+// long it was waited for and held, the longest hold. Every lookup and every root signature's read
+// waits behind such a hold (run allocation-span: lookups waited 43 s in all).
+struct HoldSite {
+  const char* function;
+  int line;
+  std::atomic<uint64_t> count{0}, waited{0}, held{0}, longest{0};
+  HoldSite* next = nullptr;
+  HoldSite(const char* f, int l);
+};
+std::atomic<HoldSite*> g_hold_sites{nullptr};
+HoldSite::HoldSite(const char* f, int l) : function(f), line(l) {
+  next = g_hold_sites.load(std::memory_order_relaxed);
+  while (!g_hold_sites.compare_exchange_weak(next, this, std::memory_order_release, std::memory_order_relaxed)) {
+  }
+}
+struct AloneHold {
+  HoldSite& site;
+  uint64_t t0, t1 = 0;
+  std::unique_lock<std::shared_mutex> g;
+  AloneHold(std::shared_mutex& m, HoldSite& s) : site(s), t0(cpu_timing_start()), g(m) {
+    if (t0) t1 = lookup_ticks();
+  }
+  ~AloneHold() {
+    if (!t0) return;
+    const uint64_t held = lookup_ticks() - t1;
+    g.unlock();
+    site.count.fetch_add(1, std::memory_order_relaxed);
+    site.waited.fetch_add(t1 - t0, std::memory_order_relaxed);
+    site.held.fetch_add(held, std::memory_order_relaxed);
+    for (uint64_t was = site.longest.load(std::memory_order_relaxed);
+         held > was && !site.longest.compare_exchange_weak(was, held, std::memory_order_relaxed);) {
+    }
+  }
+};
+#define AM_MEMORY_ALONE(var, mutex)                       \
+  static HoldSite var##_site{__func__, __LINE__};         \
+  AloneHold var { mutex, var##_site }
 // (AMERICAS_CPU_TIMING) allocation(): its spans known by base (two queries) or walked again, and
 // the regions walked.
 std::atomic<uint64_t> g_spans{0}, g_span_ticks{0};  // allocation_span's queries
@@ -90,11 +133,6 @@ std::atomic<uint64_t> g_open_fail_count[kOpenFails] = {}, g_open_fail_ticks[kOpe
 std::atomic<uint64_t> g_lookup_wait{0}, g_lookup_ticks[kFoundKinds] = {}, g_lookup_count[kFoundKinds] = {};
 std::atomic<uint64_t> g_lookup_exclusive{0};
 std::atomic<uint64_t> g_lazy_copied_pages{0};  // lazy-pool pages copied to their tiles from the CPU's side (record_lazy_copies)  // lookups the shared path could not answer (buffer_at_shared's kAsk)
-uint64_t lookup_ticks() {
-  LARGE_INTEGER t;
-  QueryPerformanceCounter(&t);
-  return static_cast<uint64_t>(t.QuadPart);
-}
 
 using Microsoft::WRL::ComPtr;
 
@@ -1107,9 +1145,14 @@ struct GpuMemory {
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kTableEntries * 4, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> made_table;
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                               IID_PPV_ARGS(&table)))) {
+                                               IID_PPV_ARGS(&made_table)))) {
       return fail("no page table");
+    }
+    {
+      std::lock_guard p(pending_lock);  // (flush reads it under it alone)
+      table = made_table;
     }
     table->SetName(L"page table");
     ledger_track(MemoryKind::Scratch, table.Get(), 0, 0, "the page table");
@@ -1254,8 +1297,11 @@ struct GpuMemory {
     graphics_root.Reset();
     mesh_root.Reset();
     split_root.Reset();
-    table.Reset();
-    uploads.clear();
+    {
+      std::lock_guard p(pending_lock);  // (flush reads them under it alone)
+      table.Reset();
+      uploads.clear();
+    }
     rebuild_plan.clear();  // for the lost device's copies
     for (Window& w : windows) {
       w.aligned.clear();
@@ -2181,16 +2227,22 @@ struct GpuMemory {
     free_views.push_back(n);
   }
 
-  void flush(ID3D12GraphicsCommandList* list) {
+  // The page table's changed entries uploaded into `list` (to `to`, the table as it was under
+  // lock), and the GPU pages showing card pages mapped at this flush given back in `homes_live`. Under
+  // pending_lock alone, not the memory's lock: under it every lookup and root signature's read
+  // waited behind the upload buffer's making and filling (run lock-holds: flush_page_table held it
+  // alone 20.4 s in all, the longest 268 ms).
+  void flush(ID3D12GraphicsCommandList* list, ID3D12Device* d, ID3D12Resource* to, std::vector<uint64_t>* homes_live) {
     std::lock_guard drain(pending_lock);
     // Card pages' CPU views named since the last flush: their entries go up now, their textures
     // are told after it (flush_page_table).
     home_live_pages.insert(home_live_pages.end(), home_named.begin(), home_named.end());
     home_named.clear();
+    homes_live->swap(home_live_pages);
     if (present::HostGpu* gpu = present::host_gpu()) {
       std::erase_if(uploads, [gpu](const Upload& u) { return u.fence != kPending && gpu->done(u.fence); });
     }
-    if (pending.empty()) return;
+    if (pending.empty() || !table || table.Get() != to) return;
     size_t bytes = 0;
     for (const auto& [first, entries] : pending) bytes += entries.size() * 4;
     D3D12_HEAP_PROPERTIES hp{};
@@ -2199,8 +2251,8 @@ struct GpuMemory {
                            D3D12_RESOURCE_FLAG_NONE};
     ComPtr<ID3D12Resource> upload;
     // Every byte is written below: not zeroed (CREATE_NOT_ZEROED).
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                               IID_PPV_ARGS(&upload)))) {
+    if (FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&upload)))) {
       return;
     }
     upload->SetName(L"page table entries");
@@ -2241,7 +2293,7 @@ GpuMemory* ready() {
 
 void forget_memory() {
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   m.forget();
 }
 
@@ -2261,7 +2313,7 @@ void on_view(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view)
     // allocation (the lazy pool) at its start, and windows over all of it (96 chunks) filled the
     // GPU's shared memory budget and paged the run to a crawl. Those lazy pages get windows where
     // the title maps them for the GPU itself (map_gpu_pages). A lazy page's code counts down.
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     const int64_t step = pool_page >= 0 ? 1 : -1;
     for (uint64_t k = 0; k < pages; ++k) entries[k] = m.pool_entry(pool_page + step * static_cast<int64_t>(k));
   } else if (pool_page <= -2 && m.home_bit_words.load(std::memory_order_acquire)) {
@@ -2270,7 +2322,7 @@ void on_view(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view)
     bool any = false;
     for (uint64_t k = 0; k < pages && !any; ++k) any = m.homed_index(static_cast<uint64_t>(-2 - pool_page) + k);
     if (any) {
-      std::lock_guard g(m.lock);
+      AM_MEMORY_ALONE(g, m.lock);
       for (uint64_t k = 0; k < pages; ++k) {
         const int64_t code = pool_page - static_cast<int64_t>(k);
         if (m.homed_index(static_cast<uint64_t>(-2 - code))) entries[k] = m.pool_entry(code);
@@ -2295,7 +2347,7 @@ bool card_home_write(int64_t code, uint64_t offset, const uint8_t* data, uint64_
   const uint64_t chunk = index / GpuMemory::kLazyChunkPages, page = index % GpuMemory::kLazyChunkPages;
   uint8_t* p = nullptr;
   {
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     GpuMemory* r = ready();
     if (!r || !r->homes_on || r->lazy_window(chunk) == UINT32_MAX) return false;
     GpuMemory::LazyChunk& c = r->lazy_chunks[chunk];
@@ -2346,7 +2398,7 @@ void card_home_read(int64_t code, uint8_t* to) {
   if (code <= -2) {
     GpuMemory& m = memory();
     const uint64_t index = static_cast<uint64_t>(-2 - code);
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     const auto it = m.lazy_chunks.find(index / GpuMemory::kLazyChunkPages);
     const uint64_t page = index % GpuMemory::kLazyChunkPages;
     if (it != m.lazy_chunks.end() && page < it->second.home.size() && it->second.home[page] && it->second.tile[page] >= 0) {
@@ -2366,7 +2418,7 @@ void card_home_moved(int64_t code, bool homed, const std::vector<std::pair<uint6
   const uint64_t index = static_cast<uint64_t>(-2 - code);
   uint32_t entry = 0;
   {
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     if (!m.pool_window || m.pool_window == UINT32_MAX) return;
     const auto it = m.lazy_chunks.find(index / GpuMemory::kLazyChunkPages);
     if (it == m.lazy_chunks.end() || it->second.window == UINT32_MAX) return;
@@ -2477,7 +2529,7 @@ int card_home_move(int64_t from, int64_t to, const uint8_t* bytes, bool whole) {
   return 1;
 }
 
-void card_home_wait() { std::lock_guard g(memory().lock); }
+void card_home_wait() { AM_MEMORY_ALONE(g, memory().lock); }
 
 const mem::TitleMemory::CardHomes kCardHomes{&card_home_write, &card_home_read, &card_home_moved, &card_home_move, &card_home_wait};
 
@@ -2497,7 +2549,7 @@ void open_pool_if_ready() {
   GpuMemory& m = memory();
   if (m.pool_window) return;
   if (!pool_window_wanted()) {
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     if (!m.pool_window) {
       m.pool_window = UINT32_MAX;
       logf("gpu memory: no window over the physical page pool (AMERICAS_NO_GPU_POOL_WINDOW)");
@@ -2512,7 +2564,7 @@ void open_pool_if_ready() {
   HANDLE lazy = tm.lazy_pool_section(&lazy_pages);
   if (!section) return;
   {
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     GpuMemory* r = ready();
     if (!r || r->pool_window) return;
     r->lazy_section = lazy;
@@ -2529,7 +2581,7 @@ void open_pool_if_ready() {
 }  // namespace
 
 bool open_gpu_window(uint64_t address) {
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   GpuMemory* m = ready();
   return m && m->open(address) != 0;
 }
@@ -2542,7 +2594,7 @@ ID3D12DescriptorHeap* translated_shader_heap() {
   if (made_for.load(std::memory_order_acquire) == generation) {
     if (ID3D12DescriptorHeap* h = made.load(std::memory_order_acquire)) return h;
   }
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   GpuMemory* m = ready();
   ID3D12DescriptorHeap* h = m ? m->heap.Get() : nullptr;
   if (h) {
@@ -2563,7 +2615,7 @@ auto read_ready(Get get) -> decltype(get(memory())) {
     std::shared_lock g(mem.lock);
     if (mem.started && mem.usable && !mem.lost) return get(mem);
   }
-  std::lock_guard g(mem.lock);
+  AM_MEMORY_ALONE(g, mem.lock);
   GpuMemory* m = ready();
   return m ? get(*m) : decltype(get(mem)){};
 }
@@ -2617,7 +2669,7 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
     *resource = nullptr;
     *offset = 0;
     const uint64_t w0 = t0 ? lookup_ticks() : 0;
-    std::lock_guard g(mem.lock);
+    AM_MEMORY_ALONE(g, mem.lock);
     if (t0) t1 += lookup_ticks() - w0;  // (the exclusive wait is a wait too; the shared lookup's work counts as work)
     GpuMemory* m = ready();
     t_found_by = kFoundNone;
@@ -2687,6 +2739,23 @@ std::string host_lookup_report() {
                 static_cast<unsigned long long>(g_alloc_walked.load(std::memory_order_relaxed)), ms(g_alloc_walk_ticks),
                 static_cast<unsigned long long>(g_alloc_regions.load(std::memory_order_relaxed)));
   text += part;
+  {
+    std::vector<const HoldSite*> sites;
+    for (const HoldSite* h = g_hold_sites.load(std::memory_order_acquire); h; h = h->next) {
+      if (h->count.load(std::memory_order_relaxed)) sites.push_back(h);
+    }
+    std::sort(sites.begin(), sites.end(), [](const HoldSite* a, const HoldSite* b) {
+      return a->held.load(std::memory_order_relaxed) > b->held.load(std::memory_order_relaxed);
+    });
+    text += "; the memory's lock held alone, by place:";
+    for (size_t k = 0; k < sites.size() && k < 10; ++k) {
+      const HoldSite* h = sites[k];
+      std::snprintf(part, sizeof part, " %s:%d %llu held %.1f ms (the longest %.2f, waited %.1f),", h->function, h->line,
+                    static_cast<unsigned long long>(h->count.load(std::memory_order_relaxed)), ms(h->held), ms(h->longest), ms(h->waited));
+      text += part;
+    }
+    text.pop_back();
+  }
   text += "; the exclusive others by why open gave none:";
   for (int k = 0; k < kOpenFails; ++k) {
     if (const uint64_t c = g_open_fail_count[k].load(std::memory_order_relaxed)) {
@@ -2711,13 +2780,13 @@ bool host_aligned_buffer_at(uint64_t address, uint64_t size, uint32_t element, I
   }
   *resource = nullptr;
   *offset = 0;
-  std::lock_guard g(mem.lock);
+  AM_MEMORY_ALONE(g, mem.lock);
   GpuMemory* m = ready();
   return m && m->aligned_buffer_at(address, size, element, resource, offset);
 }
 
 uint64_t host_aligned_buffers() {
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   return memory().aligned_buffers;
 }
 
@@ -2735,7 +2804,7 @@ bool host_root_buffer_at(uint64_t address, ID3D12Resource** resource, uint64_t* 
   }
   *resource = nullptr;
   *offset = 0;
-  std::lock_guard g(mem.lock);
+  AM_MEMORY_ALONE(g, mem.lock);
   GpuMemory* m = ready();
   return m && m->buffer_at(address, 1, true, resource, offset);
 }
@@ -2788,7 +2857,7 @@ bool host_page_entry_at(uint64_t address, ID3D12Resource** resource, uint64_t* o
   what->clear();
   if (address >> kAddressBits) return *what = "outside the title's addresses", false;
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   if (!ready()) return *what = "no GPU memory", false;
   uint32_t e = 0;
   {
@@ -2822,7 +2891,7 @@ bool host_page_entry_at(uint64_t address, ID3D12Resource** resource, uint64_t* o
 }
 
 std::string host_unreachable_why(uint64_t address, uint64_t size) {
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   GpuMemory* m = ready();
   return m ? m->unreachable_why(address, size) : "no GPU memory";
 }
@@ -2895,7 +2964,7 @@ void twin_srv(uint32_t index, ID3D12Resource* resource, const D3D12_SHADER_RESOU
   if (index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   if (GpuMemory* m = ready()) {
     m->device->CreateShaderResourceView(resource, view, h);
     present::check_removed(m->device, "CreateShaderResourceView", [&] { return present::describe_srv(resource, view); });
@@ -2906,7 +2975,7 @@ void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_AC
   if (index >= kViewSlots) return;  // a lifted view was made in its only slot
   const D3D12_CPU_DESCRIPTOR_HANDLE h = view_slot_twin(index);
   if (!h.ptr) return;
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   if (GpuMemory* m = ready()) {
     m->device->CreateUnorderedAccessView(resource, nullptr, view, h);
     present::check_removed(m->device, "CreateUnorderedAccessView", [&] { return present::describe_uav(resource, nullptr, view); });
@@ -2914,13 +2983,13 @@ void twin_uav(uint32_t index, ID3D12Resource* resource, const D3D12_UNORDERED_AC
 }
 
 uint32_t allocate_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   GpuMemory* m = ready();
   return m ? m->allocate_lifted_view(handle) : 0;
 }
 
 uint32_t allocate_helper_view_slot(D3D12_CPU_DESCRIPTOR_HANDLE* handle) {
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   GpuMemory* m = ready();
   return m ? m->allocate_helper_view(handle) : 0;
 }
@@ -2929,14 +2998,14 @@ void release_view_slot(uint32_t index) {
   if (!index) return;
   native_view_slot_released(index);  // host slots copied from its view: made null at their next use
   copy_back_view_released(index);
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   if (GpuMemory* m = ready()) m->release_view(index);
 }
 
 void release_unused_view_slot(uint32_t index) {
   if (!index) return;
   copy_back_view_released(index);
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   if (GpuMemory* m = ready()) m->release_view(index);
 }
 
@@ -3070,7 +3139,7 @@ void map_gpu_pages(uint64_t address, const int64_t* pages, uint64_t count, uint6
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits) || address % kPage) return;
   std::vector<uint32_t> entries(count, 0u);
   {
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     for (uint64_t k = 0; k < count; ++k) entries[k] = m.pool_entry(pages[k]);
   }
   std::lock_guard p(m.pending_lock);
@@ -3093,7 +3162,7 @@ void storage_pages_written(const int64_t* codes, uint64_t count) {
   GpuMemory& m = memory();
   std::vector<uint64_t> pages;
   {
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     std::lock_guard p(m.pending_lock);
     if (m.pool_page_names.empty()) return;
     for (uint64_t k = 0; k < count; ++k) {
@@ -3126,7 +3195,7 @@ void storage_pages_written(const int64_t* codes, uint64_t count) {
 
 uint64_t lab_lazy_pool_all_written() {
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   uint64_t marked = 0;
   for (auto& [chunk, c] : m.lazy_chunks) {
     if (c.window == UINT32_MAX) continue;
@@ -3143,7 +3212,7 @@ void lazy_pool_gpu_wrote(uint64_t address, uint64_t size) {
   if (!size || (address >> kAddressBits)) return;
   {
     GpuMemory& m = memory();
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     if (m.lazy_chunks.empty()) return;
   }
   const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
@@ -3151,7 +3220,7 @@ void lazy_pool_gpu_wrote(uint64_t address, uint64_t size) {
   std::vector<int64_t> codes(last - first + 1);
   mem::title_memory().gpu_pages_at(first * kPage, codes.size(), codes.data());
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   for (const int64_t code : codes) {
     if (code > -2) continue;
     const uint64_t index = static_cast<uint64_t>(-2 - code);
@@ -3164,7 +3233,7 @@ void lazy_pool_gpu_wrote(uint64_t address, uint64_t size) {
 
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count) {
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   if (m.lazy_chunks.empty()) return;
   for (uint64_t k = 0; k < count; ++k) {
     if (codes[k] <= -2) m.lazy_written(static_cast<uint64_t>(-2 - codes[k]));
@@ -3206,7 +3275,7 @@ void lazy_pool_range_written(uint64_t address, uint64_t size) {
   }
   {
     GpuMemory& m = memory();
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     if (m.lazy_chunks.empty()) return;
   }
   const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
@@ -3268,7 +3337,7 @@ uint64_t want_gpu_pages(uint64_t address, uint64_t size) {
     }
     if (!asks) return untiled;
   }
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   if (m.lazy_chunks.empty()) return 0;
   std::lock_guard p(m.pending_lock);  // after m.lock, as everywhere
   uint64_t untiled = 0;
@@ -3286,7 +3355,7 @@ uint64_t want_gpu_pages(uint64_t address, uint64_t size) {
 }
 
 void page_table_submitted(uint64_t fence_value, const void* list) {
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   for (auto& u : memory().uploads) {
     if (u.fence == GpuMemory::kPending && u.list == list) u.fence = fence_value;
   }
@@ -3476,7 +3545,7 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
   list->ResourceBarrier(1, &alias);
   upload->Unmap(0, nullptr);
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   if (GpuMemory* m = ready()) {
     std::lock_guard p2(m->pending_lock);
     m->uploads.push_back({GpuMemory::kPending, list, std::move(upload)});
@@ -3499,9 +3568,12 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
     return traced ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
   };
   uint64_t s0 = now_us(), s_lock = 0, s_tiles = 0, s_take = 0, s_flush = 0;
+  GpuMemory* flushing = nullptr;  // the entries' upload, after the memory's lock (GpuMemory::flush)
+  ComPtr<ID3D12Device3> flush_device;
+  ComPtr<ID3D12Resource> flush_table;
   {
     uint64_t c0 = cpu_timing_start();
-    std::lock_guard g(memory().lock);
+    AM_MEMORY_ALONE(g, memory().lock);
     cpu_timing_stop(kCpuTableLock, c0);
     s_lock = now_us();
     if (GpuMemory* m = ready()) {
@@ -3516,25 +3588,29 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
       s_take = now_us();
       m->mark_reading(plan, true);  // (and `again`: read until recorded below)
       m->mark_reading(again, true);
-      c0 = cpu_timing_start();
-      m->flush(list);
-      cpu_timing_stop(kCpuTableUpload, c0);
-      s_flush = now_us();
+      flushing = m;
+      flush_device = m->device;
+      flush_table = m->table;
       unmapped.swap(m->home_unmapped);
-      live.swap(m->home_live_pages);
       given_back.swap(m->tiles_given_back_now);
       if (present::HostGpu* gpu = present::host_gpu()) {
         std::erase_if(m->tiles_retiring, [gpu](const auto& r) { return gpu->done(r.first); });
       }
     }
   }
+  if (flushing && flush_device && flush_table) {
+    const uint64_t c0 = cpu_timing_start();
+    flushing->flush(list, flush_device.Get(), flush_table.Get(), &live);
+    cpu_timing_stop(kCpuTableUpload, c0);
+  }
+  s_flush = now_us();
   // Tile heaps given back at this flush: released once the queue has passed it (the work before
   // it read through their tiles).
   if (!given_back.empty()) {
     if (present::HostGpu* gpu = present::host_gpu()) {
       const uint64_t after = gpu->signal();
       GpuMemory& m = memory();
-      std::lock_guard g(m.lock);
+      AM_MEMORY_ALONE(g, m.lock);
       for (auto& h : given_back) m.tiles_retiring.emplace_back(after, std::move(h));
     }
   }
@@ -3544,7 +3620,7 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
     if (present::HostGpu* gpu = present::host_gpu()) {
       const uint64_t after = gpu->signal();
       GpuMemory& m = memory();
-      std::lock_guard g(m.lock);
+      AM_MEMORY_ALONE(g, m.lock);
       for (const int32_t t : unmapped) m.home_retiring.emplace_back(after, t);
     }
   }
@@ -3568,7 +3644,7 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   record_lazy_copies(list, plan);
   cpu_timing_stop(kCpuTableLazyCopies, c0);
   if (!plan.empty() || !again.empty()) {
-    std::lock_guard g(memory().lock);
+    AM_MEMORY_ALONE(g, memory().lock);
     memory().mark_reading(plan, false);
     memory().mark_reading(again, false);
   }
@@ -3598,14 +3674,14 @@ bool lazy_copies_for_upload(uint64_t address, uint64_t size, uint64_t* tiles_wan
       entries[page - first] = it == m.known.end() || !it->second ? 0u : it->second[page & 1023];
     }
   }
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   return ready() && !m.lazy_chunks.empty() && m.take_lazy_for_upload(entries.data(), entries.size(), tiles_wanted);
 }
 
 void record_lazy_for_uploads(ID3D12GraphicsCommandList* list) {
   std::vector<GpuMemory::LazyCopy> plan;
   {
-    std::lock_guard g(memory().lock);
+    AM_MEMORY_ALONE(g, memory().lock);
     if (GpuMemory* m = ready()) {
       plan.swap(m->upload_plan);
       m->mark_reading(plan, true);
@@ -3613,7 +3689,7 @@ void record_lazy_for_uploads(ID3D12GraphicsCommandList* list) {
   }
   if (plan.empty()) return;
   record_lazy_copies(list, plan);
-  std::lock_guard g(memory().lock);
+  AM_MEMORY_ALONE(g, memory().lock);
   memory().mark_reading(plan, false);
 }
 
@@ -3621,7 +3697,7 @@ std::vector<std::pair<uint64_t, uint64_t>> opened_title_ranges() {
   std::vector<std::pair<uint64_t, uint64_t>> r;
   {
     GpuMemory& m = memory();
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     for (uint32_t n = 1; n < m.windows.size(); ++n) {
       const Window& w = m.windows[n];
       if (n == m.pool_window || m.lazy_by_window.count(n) || !w.buffer || !w.size) continue;
@@ -3666,7 +3742,7 @@ std::string gpu_memory_counts() {
   uint64_t pool_mirror = 0, pool_size = 0;
   {
     GpuMemory& m = memory();
-    std::lock_guard g(m.lock);
+    AM_MEMORY_ALONE(g, m.lock);
     if (m.pool_window && m.pool_window != UINT32_MAX && m.pool_window < m.windows.size()) {
       pool_mirror = m.windows[m.pool_window].base;
       pool_size = m.windows[m.pool_window].size;
@@ -3674,7 +3750,7 @@ std::string gpu_memory_counts() {
   }
   const uint64_t pool_resident = pool_mirror ? resident_bytes({{pool_mirror, pool_mirror + pool_size}}) : 0;
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   if (!m.usable) return std::string();
   size_t va_asked = 0, va_root = 0;
   uint64_t not_shown[3] = {};  // asked pages the mirror shows nothing of: the committed pool's, lazy without a tile, unmapped
@@ -3734,7 +3810,7 @@ std::string lab_windows_in_vram(const std::string& asked) {
   const bool force = !asked.empty() && asked.back() == '!';
   const std::string which = force ? asked.substr(0, asked.size() - 1) : asked;
   GpuMemory& m = memory();
-  std::lock_guard g(m.lock);
+  AM_MEMORY_ALONE(g, m.lock);
   present::HostGpu* gpu = present::host_gpu();
   if (!m.usable || !gpu) return "no GPU memory";
   static std::map<uint32_t, ComPtr<ID3D12Resource>> saved;  // window -> its buffer over title memory

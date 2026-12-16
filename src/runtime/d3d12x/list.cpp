@@ -1241,11 +1241,21 @@ void record_indirect(HostList& h, ID3D12GraphicsCommandList* list, const Indirec
 
 // The title's barriers (Barrier, ResourceBarrier, the pipeline syncs) order our work, as the
 // console's: there dispatches run back to back and overlap unless the title asks for a barrier
-// (SDK D3D12_RESOURCE_UAV_BARRIER). AMERICAS_DISPATCH_BARRIERS=1 (read at each use, so the lab's
-// `set` takes it) puts a barrier on every shader write after each dispatch, as before 2026-12-03.
+// (SDK D3D12_RESOURCE_UAV_BARRIER). AMERICAS_DISPATCH_BARRIERS=1 (read again after each of the
+// lab's `set`s, lab_switches_changed) puts a barrier on every shader write after each dispatch, as
+// before 2026-12-03. Read at every dispatch, the environment's lock was taken by every recording
+// thread (run cpu-sample).
+std::atomic<uint64_t> g_lab_switches{1};
 bool barrier_after_each_dispatch() {
-  char v[4] = {};
-  return GetEnvironmentVariableA("AMERICAS_DISPATCH_BARRIERS", v, sizeof v) == 1 && v[0] == '1';
+  static std::atomic<uint64_t> read_at{0};
+  static std::atomic<bool> on{false};
+  const uint64_t now = g_lab_switches.load(std::memory_order_acquire);
+  if (read_at.load(std::memory_order_acquire) != now) {
+    char v[4] = {};
+    on.store(GetEnvironmentVariableA("AMERICAS_DISPATCH_BARRIERS", v, sizeof v) == 1 && v[0] == '1', std::memory_order_relaxed);
+    read_at.store(now, std::memory_order_release);
+  }
+  return on.load(std::memory_order_relaxed);
 }
 
 // AMERICAS_GPU_TIMING (below): a timed call's start and end in a list; -1 without timing.
@@ -6201,5 +6211,7 @@ void lab_timing_report() {
   timing_frame(true);
   if (cpu_timing_on()) cpu_timing_report(true);
 }
+
+void lab_switches_changed() { g_lab_switches.fetch_add(1, std::memory_order_release); }
 
 }  // namespace am::rt::d3d12x
