@@ -157,6 +157,17 @@ void log_commit_failure(uint64_t bytes, DWORD error) {
 // Whether a code address is the game's (set_title_code_test): whose access a fault was.
 std::atomic<bool (*)(uint64_t)> g_title_code_test{nullptr};
 
+// A card page's bytes read by a fault before the lock is had alone (fault_in for
+// fill_into_idle_slot): the slot, its write count then, and the bytes.
+struct Refill {
+  uint64_t slot = UINT64_MAX;
+  uint32_t gen = 0;
+  std::unique_ptr<uint8_t[]> bytes;
+};
+thread_local Refill t_refill;
+// Views mapped again over the same bytes (remapping_same_bytes), on this thread.
+thread_local bool t_same_bytes = false;
+
 // Every live TitleMemory, for the fault handler (tests make several).
 std::shared_mutex g_instances_mutex;  // shared in the fault handler
 std::vector<TitleMemory*> g_instances;
@@ -603,6 +614,8 @@ bool TitleMemory::ensure_pool() {
   mirrored_.assign((capacity_ + 63) / 64, 0);
   lazy_slot_.resize(lazy_pages_);
   for (uint64_t i = 0; i < lazy_pages_; ++i) lazy_slot_[i] = static_cast<uint32_t>(i);
+  lazy_page_of_ = lazy_slot_;
+  home_gen_.assign(lazy_pages_, 0);
   {
     std::lock_guard index(slot_views_lock_);
     slot_views_.assign(slot_end(), {});
@@ -815,6 +828,7 @@ bool TitleMemory::free_pages(uint64_t count, const uint64_t* pages) {
     clear_bit(mirrored_, i);  // (its views keep their slots until unmapped)
     --allocated_count_;
     spare_none_ = false;  // its slot may be one a move can take
+    idle_none_ = false;   // or one a fill can
   }
   if (!ok) SetLastError(ERROR_INVALID_PARAMETER);
   return ok;
@@ -1047,6 +1061,17 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip,
   if (address < views_low_.load(std::memory_order_relaxed) || address >= views_high_.load(std::memory_order_relaxed)) {
     return false;
   }
+  const int done = fault_in(address, kind, rip, context, true);
+  if (done != 2) return done == 1;
+  // A card page: back to RAM in a committed slot a move left, if there is one (fill_into_idle_slot);
+  // else in its own slot, as before.
+  if (const int filled = fill_into_idle_slot(address, rip, context); filled >= 0) return filled == 1;
+  return fault_in(address, kind, rip, context, false) == 1;
+}
+
+// Under no lock: commit_on_fault's work under the lock (shared). 1 the access may run again, 0 a
+// real fault; 2 (only with `reuse`) the page lives on the card and nothing was done.
+int TitleMemory::fault_in(uint64_t address, uint64_t kind, uint64_t rip, const CONTEXT* context, bool reuse) {
   std::shared_lock lock(mutex_);
   uint64_t at = 0;
   const View* v = view_at(address, &at);
@@ -1064,6 +1089,18 @@ bool TitleMemory::commit_on_fault(uint64_t address, uint64_t kind, uint64_t rip,
   };
   const bool homing = !homed_.empty();
   if (test_bit(committed_, slot) && !(homing && test_bit(homed_, slot))) return committed();
+  if (reuse && homing && slot_kind(slot) == 0 && test_bit(homed_, slot) && homes_.load(std::memory_order_acquire)) {
+    // The card page's bytes read here, with the lock shared (the card read is slow), under its home
+    // lock (no write half done) with its write count: fill_into_idle_slot uses them if none since.
+    std::lock_guard home(home_lock(slot));
+    if (test_bit(homed_, slot)) {
+      if (!t_refill.bytes) t_refill.bytes.reset(new uint8_t[kPage]);
+      t_refill.slot = slot;
+      t_refill.gen = home_gen(slot);
+      homes_.load(std::memory_order_acquire)->read(pool_page_code(slot), t_refill.bytes.get());
+      return 2;
+    }
+  }
   // A page that may live on the card: decided under its home lock (write_card_page).
   std::unique_lock<std::mutex> home;
   if (homes_.load(std::memory_order_acquire)) home = std::unique_lock(home_lock(slot));
@@ -1447,6 +1484,89 @@ uint64_t TitleMemory::free_page_with_fresh_slot() {
   return UINT64_MAX;
 }
 
+uint64_t TitleMemory::free_page_with_idle_slot() {
+  if (idle_none_ || !lazy_pages_) return UINT64_MAX;
+  for (uint64_t n = 0; n < lazy_pages_; ++n) {
+    const uint64_t j = (idle_hint_ + n) % lazy_pages_;
+    if ((j & 63) == 0 && j + 64 <= lazy_pages_ && allocated_[j >> 6] == ~uint64_t{0}) {
+      n += 63;
+      continue;
+    }
+    if (test_bit(allocated_, j)) continue;
+    const uint64_t s = lazy_slot_[j];
+    if (!test_bit(committed_, s) || test_bit(homed_, s) || !slot_views_[s].empty()) continue;
+    idle_hint_ = j + 1;
+    return j;
+  }
+  idle_none_ = true;
+  return UINT64_MAX;
+}
+
+int TitleMemory::fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTEXT* context) {
+  const CardHomes* homes = homes_.load(std::memory_order_acquire);
+  if (!homes || !homes->give_back) return -1;
+  // The lock alone, not waited for: the faulting thread may hold it shared already.
+  std::unique_lock lock(mutex_, std::try_to_lock);
+  for (int k = 0; k < 64 && !lock.owns_lock(); ++k) {
+    SwitchToThread();
+    if (lock.try_lock()) break;
+  }
+  if (!lock.owns_lock()) {
+    ++refills_busy_;
+    return -1;
+  }
+  const auto held = std::chrono::steady_clock::now();
+  uint64_t at = 0;
+  const View* v = view_at(address, &at);
+  if (!v) return 0;
+  const uint64_t from = v->first + (address - at) / kPage;
+  // Filled meanwhile by another thread's fault: the caller's way finds it in RAM.
+  if (slot_kind(from) != 0 || !test_bit(homed_, from)) return -1;
+  const uint64_t j = free_page_with_idle_slot();
+  if (j == UINT64_MAX) {
+    ++refills_no_slot_;
+    return -1;
+  }
+  const uint64_t to = lazy_slot_[j], index = lazy_page_of_[from];
+  // The card page's bytes into `to`'s RAM page: those read before the lock if no write came since,
+  // else read now (by the GPU side, under its lock). Then entries naming `from` name `to`: the GPU
+  // side's next flush uploads `to` from RAM, after the bytes are there.
+  const bool read_before = t_refill.slot == from && t_refill.bytes && t_refill.gen == home_gen(from);
+  if (read_before) std::memcpy(host_view_of(to), t_refill.bytes.get(), kPage);
+  t_refill.slot = UINT64_MAX;
+  const int given = homes->give_back(pool_page_code(from), pool_page_code(to), read_before ? nullptr : host_view_of(to));
+  if (given <= 0) {
+    ++(given < 0 ? refills_busy_ : refills_refused_);
+    return -1;
+  }
+  clear_bit(homed_, from);
+  --homed_count_;
+  lazy_slot_[index] = static_cast<uint32_t>(to);
+  lazy_slot_[j] = static_cast<uint32_t>(from);
+  lazy_page_of_[to] = static_cast<uint32_t>(index);
+  lazy_page_of_[from] = static_cast<uint32_t>(j);
+  spare_none_ = false;  // `from`, never committed, is free page j's now: a move can take it
+  // The page's views mapped from `to` (with their reservation's protection: the page is committed).
+  // The bytes there do not change: what reads them (ray-tracing structures, texture copies) is not
+  // told the memory went (remapping_same_bytes).
+  const std::vector<uint64_t> views = slot_views_[from];  // (a copy: unmap changes the list)
+  t_same_bytes = true;
+  for (const uint64_t view : views) {
+    unmap(view, kPage);
+    if (!map_view(view, 1, to)) logf("memory: a view of a page back from the card was not mapped again at 0x%s", hex(view).c_str());
+  }
+  t_same_bytes = false;
+  refills_read_before_ += read_before;
+  const auto test = g_title_code_test.load(std::memory_order_acquire);
+  const bool game = test && test(rip);
+  ++fills_[game ? 1 : 0];
+  if (!game) fill_sites_.add(context);
+  ++refills_;
+  refills_held_us_ += static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - held).count());
+  return 1;
+}
+
 int TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t within, const uint8_t* data, uint64_t n, uint64_t* slot_now) {
   // Where the page is now: another storage thread's move may have taken it to the card already
   // (then this write goes there), or the title freed it meanwhile (its bytes go to RAM, as before).
@@ -1486,10 +1606,14 @@ int TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t w
   }
   set_bit(homed_, to);
   ++homed_count_;
+  home_written(to);
   ++homed_written_;
   homed_bytes_written_ += n;
   lazy_slot_[index] = static_cast<uint32_t>(to);
   lazy_slot_[j] = static_cast<uint32_t>(from);
+  lazy_page_of_[to] = static_cast<uint32_t>(index);
+  lazy_page_of_[from] = static_cast<uint32_t>(j);
+  idle_none_ = false;  // `from`, committed, is free page j's now: a fill can take it
   *slot_now = to;
   // Its views mapped from the new slot, page by page (cut around it): every CPU access faults now,
   // whatever any protection says, and fill_from_card brings the page back. The census's guard on
@@ -1550,6 +1674,7 @@ bool TitleMemory::write_card_page(const CardHomes* homes, uint64_t slot, uint64_
     cpu_views_of_slot(slot, views);
     homes->moved(code, true, views);
   }
+  home_written(slot);
   ++homed_written_;
   homed_bytes_written_ += n;
   return true;
@@ -1735,11 +1860,16 @@ std::string TitleMemory::card_homes_line() const {
          " ms: the partner's search " + std::to_string(move_part_us_[0].load() / 1000) + " ms, the GPU side " + std::to_string(move_part_us_[1].load() / 1000) +
          " ms, views mapped again " + std::to_string(move_part_us_[2].load() / 1000) + " ms, RAM given back " + std::to_string(move_part_us_[3].load() / 1000) +
          " ms; the GPU side busy " + n(moves_busy_) + " times, left in RAM after tries " + n(moves_busy_gave_up_) +
-         "), not moved for want of a free fresh slot " + n(moves_no_slot_) + ", refused by the GPU side " + n(moves_refused_);
+         "), not moved for want of a free fresh slot " + n(moves_no_slot_) + ", refused by the GPU side " + n(moves_refused_) +
+         "; fills into a committed slot a move left " + n(refills_) + " (read before the lock " + n(refills_read_before_) + "; the lock held " + std::to_string(refills_held_us_.load() / 1000) +
+         " ms), filled in their own slot instead: the lock or the GPU side busy " + n(refills_busy_) + ", no such slot " +
+         n(refills_no_slot_) + ", refused by the GPU side " + n(refills_refused_);
 }
 
 
 void set_title_code_test(bool (*test)(uint64_t address)) { g_title_code_test.store(test, std::memory_order_release); }
+
+bool remapping_same_bytes() { return t_same_bytes; }
 
 // Every view of `slot` made inaccessible (guard) or given its region's protection back; the
 // views counted into `views`.

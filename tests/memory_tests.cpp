@@ -402,7 +402,7 @@ namespace {
 // A card in RAM for the card pages' calls (TitleMemory::CardHomes): pages by code.
 struct FakeCard {
   std::map<int64_t, std::vector<uint8_t>> pages;
-  int homed = 0, unhomed = 0, moves = 0;
+  int homed = 0, unhomed = 0, moves = 0, given_back = 0;
 };
 FakeCard g_card;
 
@@ -424,7 +424,14 @@ int fake_card_move(int64_t, int64_t to, const uint8_t* bytes, bool) {
   return 1;
 }
 void fake_card_wait() {}
-const TitleMemory::CardHomes kFakeCard{&fake_card_write, &fake_card_read, &fake_card_moved, &fake_card_move, &fake_card_wait};
+int fake_card_give_back(int64_t from, int64_t, uint8_t* to_bytes) {
+  if (to_bytes) fake_card_read(from, to_bytes);
+  g_card.pages.erase(from);
+  ++g_card.given_back;
+  return 1;
+}
+const TitleMemory::CardHomes kFakeCard{&fake_card_write, &fake_card_read, &fake_card_moved, &fake_card_move, &fake_card_wait,
+                                       &fake_card_give_back};
 
 }  // namespace
 
@@ -465,12 +472,14 @@ TEST_CASE(memory_storage_writes_move_pages_in_ram_to_the_card) {
   CHECK(memory.stats().physical_committed == committed);
   CHECK(memory.card_homes_line().find("moved from RAM to the card by storage writes over them (memory-plan 11) 2") != std::string::npos);
 
-  // The CPU reads page 1: it comes back from the card, the write over the old bytes.
+  // The CPU reads page 1: it comes back from the card, the write over the old bytes, in the
+  // committed slot a move left (fill_into_idle_slot): the commit does not grow.
   CHECK(*at(a, kPage64K) == 0x11 && *at(a, kPage64K + 99) == 0x11 && *at(a, kPage64K + 100) == 0x33);
   CHECK(*at(a, kPage64K + 100 + 16 * kKiB - 1) == 0x33 && *at(a, kPage64K + 100 + 16 * kKiB) == 0x11);
   CHECK(*at(a, kPage64K + 40000) == 0x22);
-  CHECK(!memory.card_homed(addr(at(a, kPage64K))) && g_card.unhomed == 1);
-  CHECK(memory.stats().physical_committed == committed + kPage64K);  // its new slot's
+  CHECK(!memory.card_homed(addr(at(a, kPage64K))) && g_card.given_back == 1 && g_card.unhomed == 0);
+  CHECK(memory.stats().physical_committed == committed);
+  CHECK(memory.card_homes_line().find("fills into a committed slot a move left 1 (read before the lock 1;") != std::string::npos);
   bool same = true;
   for (uint64_t k = 0; k < kPage64K; ++k) same = same && *at(a, 2 * kPage64K + k) == whole[k];
   CHECK(same);
@@ -478,6 +487,12 @@ TEST_CASE(memory_storage_writes_move_pages_in_ram_to_the_card) {
   void* b = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
   CHECK(b && memory.map_pages(b, 1, pages + 2) == b);
   CHECK(*at(b, 1) == whole[1] && *at(b, kPage64K - 1) == whole[kPage64K - 1]);
+  CHECK(g_card.given_back == 2 && memory.stats().physical_committed == committed);
+  // The fills gave the moves their fresh slots back: page 1, in RAM again, moves again.
+  CHECK(memory.write_pages(pages + 1, 1, 0, whole.data(), 64));
+  CHECK(g_card.moves == 3 && memory.card_homed(addr(at(a, kPage64K))));
+  CHECK(*at(a, kPage64K + 63) == whole[63] && *at(a, kPage64K + 64) == 0x11);
+  CHECK(memory.stats().physical_committed == committed);
 
   // The free pages that took the old slots work as any page: mapped, written, read.
   uint64_t more[12] = {};

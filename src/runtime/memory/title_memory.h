@@ -195,6 +195,13 @@ class TitleMemory {
     // 2 ms a move in run index-lock-8workers); `wait` then waits for it with no lock held.
     int (*move)(int64_t from, int64_t to, const uint8_t* bytes, bool whole);
     void (*wait)();
+    // The move's reverse (a fault on a card page): the card page `from` leaves the card and the page
+    // lives in RAM as `to`, a free page's slot whose RAM page is committed: its bytes go to
+    // `to_bytes` (that RAM page; null: title memory wrote them there itself, read before), every page-table entry naming `from` names `to`, and `to`'s copy is uploaded from
+    // RAM at the next flush. 1 done, 0 refused (copies being recorded or planned read `to`, no chunk
+    // for it), -1 the GPU side's lock was held; nothing changed unless 1. Under the title memory's
+    // lock (alone).
+    int (*give_back)(int64_t from, int64_t to, uint8_t* to_bytes);
   };
   void set_card_homes(const CardHomes* homes) { homes_.store(homes, std::memory_order_release); }
   // Whether the page a title view shows at `address` lives on the card. Without the lock.
@@ -353,11 +360,42 @@ class TitleMemory {
   // the moves, which hold mutex_ over their unmaps and maps.
   std::vector<std::vector<uint64_t>> slot_views_;
   mutable std::mutex slot_views_lock_;
+  // Each lazy slot's page (lazy_slot_ the other way), kept with it.
+  std::vector<uint32_t> lazy_page_of_;
   uint64_t spare_hint_ = 0;
   bool spare_none_ = false;  // the last search found no free page with a fresh slot (free_pages clears it)
   // Under the lock alone: a free lazy page whose slot was never committed, is not on the card and is
   // in no view (UINT64_MAX: none).
   uint64_t free_page_with_fresh_slot();
+  // Under the lock alone: a free lazy page whose slot is committed (a move left its RAM page there),
+  // is not on the card and is in no view (UINT64_MAX: none). Searched from where the last stopped;
+  // none found is remembered until a page is freed or a move leaves a committed slot.
+  uint64_t free_page_with_idle_slot();
+  uint64_t idle_hint_ = 0;
+  bool idle_none_ = false;
+  // A fault on a card page, with no lock held: the page comes back to RAM in a free page's committed
+  // slot (free_page_with_idle_slot), which gets its never-committed one, so the commit a move left
+  // behind is used again and the fresh slots the moves need stay (run 1216-1509-play-2: each fill
+  // committed its fresh slot, 68,000 fills took them all, and from frame 11,000 on 861,225 moves
+  // found none: storage writes stayed in RAM and the lazy pool uploaded 255 GiB). 1 filled, 0 the
+  // address is no view's, -1 not done (the lock not had soon: the thread may hold it shared; no idle
+  // slot; the GPU side busy or refusing): the caller fills the page's own slot as before.
+  int fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTEXT* context);
+  std::atomic<uint64_t> refills_{0}, refills_busy_{0}, refills_no_slot_{0}, refills_refused_{0}, refills_held_us_{0};
+  std::atomic<uint64_t> refills_read_before_{0};  // of them, filled with the bytes read before the lock (no write since)
+  // Card pages' writes by lazy slot (write_card_page, the moves), so bytes read before the lock is
+  // had alone are known to be the page's still (fill_into_idle_slot: a CPU read of the card is about
+  // 2 ms, which with the lock alone held stopped every thread's memory calls).
+  std::vector<uint32_t> home_gen_;
+  void home_written(uint64_t slot) {
+    if (slot < home_gen_.size()) std::atomic_ref<uint32_t>(home_gen_[slot]).fetch_add(1, std::memory_order_relaxed);
+  }
+  uint32_t home_gen(uint64_t slot) const {
+    return slot < home_gen_.size() ? std::atomic_ref<const uint32_t>(home_gen_[slot]).load(std::memory_order_relaxed) : 0;
+  }
+  // commit_on_fault's work under the lock (shared): 1 the access may run again, 0 a real fault, 2
+  // (with `reuse`) a card page left for fill_into_idle_slot.
+  int fault_in(uint64_t address, uint64_t kind, uint64_t rip, const CONTEXT* context, bool reuse);
   // Under the lock alone: a storage write by page number into lazy page `index`, committed in RAM:
   // the page swaps slots with a free page whose slot was never committed, its bytes (the RAM page's,
   // the write's over them) go to that slot's card page, its views are mapped from the new slot, and
@@ -425,6 +463,9 @@ class TitleMemory {
 
 // The census's test for the game's code (process.cpp sets it: an address in one of its images).
 void set_title_code_test(bool (*test)(uint64_t address));
+// True while title memory maps views again over the same bytes on this thread (a page back from the
+// card in another slot): the view listener's unmap and map are no change of what the title reads.
+bool remapping_same_bytes();
 
 // VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2: Windows 10 1803 and later.
 bool host_supports_placeholders();

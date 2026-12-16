@@ -49,6 +49,21 @@ FetchContent_Declare(opus
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(opus)
+# libdeflate: DEFLATE/zlib decompression, several times faster than our own decoder (which stays
+# for what it cannot do: a destination that fills before the stream ends keeps what fits, as the
+# console's decompression hardware does). Decompression only, static. MIT licence.
+set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)  # its option()s take the values set here
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF)
+set(LIBDEFLATE_COMPRESSION_SUPPORT OFF)
+set(LIBDEFLATE_GZIP_SUPPORT OFF)
+set(LIBDEFLATE_BUILD_GZIP OFF)
+set(LIBDEFLATE_BUILD_TESTS OFF)
+FetchContent_Declare(libdeflate
+  URL https://github.com/ebiggers/libdeflate/archive/refs/tags/v1.24.tar.gz
+  URL_HASH SHA256=ad8d3723d0065c4723ab738be9723f2ff1cb0f1571e8bfcf0301ff9661f475e8
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(libdeflate)
 
 add_subdirectory(src/core)
 add_subdirectory(src/pe)

@@ -1,8 +1,11 @@
 #include "formats/inflate.h"
 
+#include <libdeflate.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 
 namespace am::formats {
 namespace {
@@ -306,7 +309,40 @@ uint32_t adler32(std::span<const uint8_t> data, uint32_t start) {
   return (b << 16) | a;
 }
 
+namespace {
+
+// libdeflate's decompressor, one a thread (it keeps its tables between calls).
+libdeflate_decompressor* decompressor() {
+  struct Free {
+    void operator()(libdeflate_decompressor* d) const { libdeflate_free_decompressor(d); }
+  };
+  thread_local std::unique_ptr<libdeflate_decompressor, Free> d(libdeflate_alloc_decompressor());
+  return d.get();
+}
+
+// Our decoder, for what libdeflate does not finish: a stream longer than the destination (what fits
+// is kept), a truncated or corrupt one (told as before).
+InflateResult inflate_zlib_own(std::span<const uint8_t> in, std::span<uint8_t> out);
+
+}  // namespace
+
 InflateResult inflate_zlib(std::span<const uint8_t> in, std::span<uint8_t> out) {
+  if (libdeflate_decompressor* d = decompressor()) {
+    size_t used = 0, written = 0;
+    if (libdeflate_zlib_decompress_ex(d, in.data(), in.size(), out.data(), out.size(), &used, &written) == LIBDEFLATE_SUCCESS) {
+      InflateResult r;
+      r.status = InflateStatus::Ok;
+      r.written = written;
+      r.consumed = used;
+      return r;
+    }
+  }
+  return inflate_zlib_own(in, out);
+}
+
+namespace {
+
+InflateResult inflate_zlib_own(std::span<const uint8_t> in, std::span<uint8_t> out) {
   InflateResult r;
   if (in.size() < 6) {
     r.status = InflateStatus::Truncated;
@@ -330,5 +366,7 @@ InflateResult inflate_zlib(std::span<const uint8_t> in, std::span<uint8_t> out) 
   r.consumed = tail + 4;
   return r;
 }
+
+}  // namespace
 
 }  // namespace am::formats

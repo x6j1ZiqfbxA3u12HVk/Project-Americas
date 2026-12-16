@@ -211,6 +211,20 @@ Timing g_timing;
 uint64_t micros(std::chrono::steady_clock::duration d) {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
 }
+// The requests' time by step, in microseconds, summed since the last timing line (taken by it):
+// the source read, zlib, BCPack, and the writes to the destination (the rest of the request).
+enum Step { kStepRead, kStepZlib, kStepBcpack, kStepWrite, kSteps };
+std::atomic<uint64_t> g_step_us[kSteps];
+// Each step's time since the last mark; what follows the last mark counts as the writes.
+struct Steps {
+  std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+  void mark(Step k) {
+    const auto now = std::chrono::steady_clock::now();
+    g_step_us[k].fetch_add(micros(now - last), std::memory_order_relaxed);
+    last = now;
+  }
+  ~Steps() { mark(kStepWrite); }
+};
 
 Scheduler& scheduler();
 
@@ -408,6 +422,7 @@ HRESULT execute(const Request& r) {
     log_refused(r, "no BCPack tables (tools\bcpack\tables.bin)");
     return E_NOTIMPL;
   }
+  Steps steps;
   // The source's bytes.
   const uint8_t* src = nullptr;
   HRESULT hr = S_OK;
@@ -423,6 +438,7 @@ HRESULT execute(const Request& r) {
     if (!read_file(f, r.offset, r.source_size, t_source, hr)) return hr;
   }
   src = t_source.data();
+  steps.mark(kStepRead);
   // What goes to the destination.
   std::span<const uint8_t> data(src, r.source_size);
   // The console's order: zlib first (into the intermediate size when BCPack follows), then BCPack.
@@ -458,6 +474,7 @@ HRESULT execute(const Request& r) {
       return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     data = std::span<const uint8_t>(t_out.data(), full ? t_out.size() : res.written);
+    steps.mark(kStepZlib);
   } else if (!bc && r.source_size != r.destination_size) {
     return E_INVALIDARG;
   }
@@ -473,6 +490,7 @@ HRESULT execute(const Request& r) {
       return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     data = t_blocks;
+    steps.mark(kStepBcpack);
   }
   if (r.options & kPageDestination) {
     // AMERICAS_SKIP_PAGE_WRITES (diagnosis): page destinations are not written, the request
@@ -657,12 +675,15 @@ void worker() {
       const auto avg = [](uint64_t sum, uint64_t count) { return count ? sum / 1000.0 / count : 0.0; };
       logf("dstorage: the last %llu requests in %.1f s (%u workers busy %.0f%%): waited for a worker %.1f ms on average (the "
            "longest %.1f), ran %.2f ms (the longest %.1f); %llu status entries written %.1f ms after their submit on average "
-           "(the longest %.1f); the title held by a full queue %llu times, %.1f ms; %zu waiting now",
+           "(the longest %.1f); the title held by a full queue %llu times, %.1f ms; %zu waiting now; their running by step: "
+           "reading %.0f ms, zlib %.0f ms, BCPack %.0f ms, writing %.0f ms",
            static_cast<unsigned long long>(t.requests), over, static_cast<unsigned>(s.workers.size()),
            over > 0 && !s.workers.empty() ? t.ran_us / 1e4 / over / s.workers.size() : 0.0, avg(t.waited_us, t.requests),
            t.waited_max_us / 1000.0, avg(t.ran_us, t.requests), t.ran_max_us / 1000.0,
            static_cast<unsigned long long>(t.statuses), avg(t.status_us, t.statuses), t.status_max_us / 1000.0,
-           static_cast<unsigned long long>(t.held), t.held_us / 1000.0, waiting);
+           static_cast<unsigned long long>(t.held), t.held_us / 1000.0, waiting, g_step_us[kStepRead].exchange(0) / 1000.0,
+           g_step_us[kStepZlib].exchange(0) / 1000.0, g_step_us[kStepBcpack].exchange(0) / 1000.0,
+           g_step_us[kStepWrite].exchange(0) / 1000.0);
     }
   }
 }

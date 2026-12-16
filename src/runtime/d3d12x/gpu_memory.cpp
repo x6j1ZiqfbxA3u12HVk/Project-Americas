@@ -549,6 +549,7 @@ struct GpuMemory {
   // refused because the page's copy holds GPU writes, copies being recorded read it, an upload plan
   // has it, or there was no card page.
   uint64_t moves = 0, moves_refused[4] = {};
+  uint64_t home_given_back = 0;  // pages a fault took back to RAM in another slot (card_home_give_back)
   std::unique_ptr<std::atomic<uint64_t>[]> home_bits;  // by lazy-pool page: homed (read without the lock)
   std::atomic<uint64_t> home_bit_words{0};             // set once home_bits is made
   bool homed_index(uint64_t index) const {
@@ -2355,10 +2356,12 @@ void forget_memory() {
 // The title memory's listener: views of physical pages mapped or unmapped.
 void on_view(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view) {
   // Ray-tracing structures named in pages unmapped or mapped again end (queued: the listener runs
-  // under the title memory's lock).
-  rt_title_memory_gone(address, pages * kPage);
-  // So are our copies of textures there (judged at the frame's end: bindings_frame_ended).
-  bindings_title_memory_gone(address, pages * kPage);
+  // under the title memory's lock); so are our copies of textures there (judged at the frame's end:
+  // bindings_frame_ended). Not when the view is mapped again over the same bytes.
+  if (!mem::remapping_same_bytes()) {
+    rt_title_memory_gone(address, pages * kPage);
+    bindings_title_memory_gone(address, pages * kPage);
+  }
   GpuMemory& m = memory();
   if (!m.pool_window || m.pool_window == UINT32_MAX || (address >> kAddressBits)) return;
   std::vector<uint32_t> entries(pages, 0u);
@@ -2586,7 +2589,60 @@ int card_home_move(int64_t from, int64_t to, const uint8_t* bytes, bool whole) {
 
 void card_home_wait() { AM_MEMORY_ALONE(g, memory().lock); }
 
-const mem::TitleMemory::CardHomes kCardHomes{&card_home_write, &card_home_read, &card_home_moved, &card_home_move, &card_home_wait};
+// The move's reverse (TitleMemory::CardHomes::give_back, a fault on a card page): `from`'s card
+// page into `to_bytes` (the RAM page of `to`, a free page's committed slot), `from` off the card as
+// card_home_moved takes a page off (its tile unmapped at a flush once nothing names it), every
+// page-table entry naming `from` names `to`, and `to`'s copy is uploaded from RAM at the next
+// flush. Under the title memory's lock (alone): the GPU side's lock is not waited for (-1).
+int card_home_give_back(int64_t from, int64_t to, uint8_t* to_bytes) {
+  if (from > -2 || to > -2) return 0;
+  GpuMemory& m = memory();
+  const uint64_t fi = static_cast<uint64_t>(-2 - from), ti = static_cast<uint64_t>(-2 - to);
+  const uint64_t fc = fi / GpuMemory::kLazyChunkPages, fp = fi % GpuMemory::kLazyChunkPages;
+  const uint64_t tc = ti / GpuMemory::kLazyChunkPages, tp = ti % GpuMemory::kLazyChunkPages;
+  std::unique_lock g(m.lock, std::try_to_lock);
+  if (!g.owns_lock()) return -1;
+  GpuMemory* r = ready();
+  if (!r || !r->homes_on) return 0;
+  // Copies being recorded read `to`'s mirror page without the lock; planned ones will.
+  if (r->lazy_reading.count(ti)) return 0;
+  const auto planned = [ti](const std::vector<GpuMemory::LazyCopy>& plan) {
+    return std::any_of(plan.begin(), plan.end(), [ti](const GpuMemory::LazyCopy& c) { return c.index == ti; });
+  };
+  if (planned(r->upload_plan) || planned(r->rebuild_plan)) return 0;
+  if (r->lazy_window(tc) == UINT32_MAX) return 0;
+  const auto fit = r->lazy_chunks.find(fc);
+  if (fit == r->lazy_chunks.end() || fit->second.window == UINT32_MAX || fp >= fit->second.pages || !fit->second.home[fp]) return 0;
+  GpuMemory::LazyChunk& c = fit->second;
+  GpuMemory::LazyChunk& ct = r->lazy_chunks[tc];
+  if (tp >= ct.pages || ct.home[tp]) return 0;
+  // (No `to_bytes`: title memory read them before and wrote `to` itself.)
+  if (to_bytes) {
+    const int32_t t = c.tile[fp];
+    if (const uint8_t* p = t >= 0 ? r->home_cpu(t) : nullptr) {
+      std::memcpy(to_bytes, p, kPage);
+    } else {
+      std::memset(to_bytes, 0, kPage);
+    }
+  }
+  c.home[fp] = 0;
+  r->set_home_bit(fi, false);
+  --r->homes_now;
+  ct.gpu_wrote[tp] = 0;
+  r->mark_lazy(ct, tc, tp);
+  const uint32_t from_entry = (c.window << 16) | static_cast<uint32_t>(fp), to_entry = (ct.window << 16) | static_cast<uint32_t>(tp);
+  std::lock_guard p(r->pending_lock);
+  r->tile_changes.push_back(from_entry);
+  if (const auto names = r->pool_page_names.find(from_entry); names != r->pool_page_names.end()) {
+    const std::vector<uint64_t> pages = names->second;  // (add_pending changes the list)
+    for (const uint64_t page : pages) r->add_pending(page, std::vector<uint32_t>(1, to_entry));
+  }
+  ++r->home_given_back;
+  return 1;
+}
+
+const mem::TitleMemory::CardHomes kCardHomes{&card_home_write, &card_home_read, &card_home_moved, &card_home_move, &card_home_wait,
+                                             &card_home_give_back};
 
 // Opens the pool once it exists (the title makes it when it first asks for pages). The section
 // is asked for before the GPU memory's lock is taken: the title memory's lock comes first.
@@ -3840,7 +3896,8 @@ std::string gpu_memory_counts() {
                                                  " writes" + (m.homes_lost ? ", " + std::to_string(m.homes_lost) + " lost with a device" : "") +
                                                  ", moved from RAM " + std::to_string(m.moves) + " (refused: GPU writes in the copy " +
                                                  std::to_string(m.moves_refused[0]) + ", copies being recorded " + std::to_string(m.moves_refused[1]) +
-                                                 ", planned " + std::to_string(m.moves_refused[2]) + ", no card page " + std::to_string(m.moves_refused[3]) + ")"
+                                                 ", planned " + std::to_string(m.moves_refused[2]) + ", no card page " + std::to_string(m.moves_refused[3]) + "), back to RAM in another slot " +
+                                                 std::to_string(m.home_given_back)
                                            : std::string("off")) +
          "; lazy-pool copies: " + std::to_string(m.lazy_chunks.size()) + " chunks, pages copied from the CPU's side " +
          std::to_string(g_lazy_copied_pages.load(std::memory_order_relaxed)) + ", tiles in use " + format_bytes(m.tiles_used[0] * kPage) +
