@@ -406,6 +406,14 @@ class PipelineMaker {
 };
 
 std::atomic<uint64_t> g_compute_queued{0}, g_compute_made{0}, g_compute_missing{0}, g_compute_refused{0};
+// Dispatches that waited for their compute pipeline to be made (host_compute_pipeline_waiting):
+// how many, their time in all and the longest, in microseconds. The wait was a Sleep(2) loop, and
+// Sleep(2) lasts a timer tick (~15.6 ms): run measure-upkeep's dispatches spent 4.7 s of every 5 s
+// in their pipeline lookups (1.04 ms a dispatch on average).
+std::atomic<uint64_t> g_compute_waits{0}, g_compute_wait_us{0}, g_compute_wait_max_us{0};
+// Signalled when a compute pipeline's job ends (compute_finished): the dispatches waiting for it.
+std::mutex g_compute_finished_lock;
+std::condition_variable g_compute_finished;
 
 // Threads for making pipelines: as many as the CPU has (they run below normal priority, so the
 // title's own threads come first). Two fixed threads left the world's ~1,000 new pipelines at
@@ -478,6 +486,15 @@ bool dxil_group_size(const std::vector<uint8_t>& dxil, uint32_t out[3]) {
   return false;
 }
 
+// A compute pipeline's job ended (made, not lifted or refused): the dispatches waiting are woken.
+void compute_finished(PipelineState* p) {
+  {
+    std::lock_guard g(g_compute_finished_lock);  // (a waiter between its test and its wait is not missed)
+    p->compute_done = true;
+  }
+  g_compute_finished.notify_all();
+}
+
 // A compute pipeline's host pipeline: its program's lifted DXIL with the title's root signature
 // made on the host (native_views.h); none when the program is not lifted.
 void make_lifted_compute(PipelineState* p, bool large_lane) {
@@ -486,7 +503,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
   if (!load_lifted(marker, code)) {
     ++g_compute_missing;
     p->compute_missing_at = GetTickCount64();
-    p->compute_done = true;
+    compute_finished(p);
     release(p);
     return;
   }
@@ -495,7 +512,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
   }
   if (lifted_compiler_fails_on(marker)) {
     ++g_compute_refused;
-    p->compute_done = true;
+    compute_finished(p);
     release(p);
     return;
   }
@@ -537,7 +554,7 @@ void make_lifted_compute(PipelineState* p, bool large_lane) {
     note_lifted_made({marker}, "CS");
     note_compute_title_root(p->root_signature, marker);  // for prebuilds: the pair, and the lifted programs not run yet
   }
-  p->compute_done = true;
+  compute_finished(p);
   release(p);
 }
 
@@ -596,7 +613,9 @@ void log_first_bytes(const char* how, const void* desc, const PipelineState* p) 
 
 std::string compute_pipeline_counts() {
   return std::to_string(g_compute_made.load()) + " made, " + std::to_string(g_compute_missing.load()) + " not lifted, " +
-         std::to_string(g_compute_refused.load()) + " refused, of " + std::to_string(g_compute_queued.load()) + " queued";
+         std::to_string(g_compute_refused.load()) + " refused, of " + std::to_string(g_compute_queued.load()) + " queued; dispatches that waited for "
+         "theirs " + std::to_string(g_compute_waits.load()) + " (" + std::to_string(g_compute_wait_us.load() / 1000) + " ms in all, the longest " +
+         std::to_string(g_compute_wait_max_us.load() / 1000) + " ms)";
 }
 
 bool compute_group_size(const void* object, uint32_t out[3]) {
@@ -1006,8 +1025,20 @@ ID3D12PipelineState* host_compute_pipeline_waiting(const void* object, const voi
   uint64_t since = 0;
   p->compute_wait_since.compare_exchange_strong(since, start);
   const uint64_t until = (since ? since : start) + max_ms;
-  while (!(host = p->host_compute.load(std::memory_order_acquire)) && !p->compute_done.load() && GetTickCount64() < until) {
-    Sleep(2);
+  const auto t0 = std::chrono::steady_clock::now();
+  {
+    std::unique_lock g(g_compute_finished_lock);
+    const uint64_t now = GetTickCount64();
+    if (now < until) {
+      g_compute_finished.wait_for(g, std::chrono::milliseconds(until - now),
+                                  [&] { return p->host_compute.load(std::memory_order_acquire) || p->compute_done.load(); });
+    }
+  }
+  host = p->host_compute.load(std::memory_order_acquire);
+  const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+  g_compute_waits.fetch_add(1, std::memory_order_relaxed);
+  g_compute_wait_us.fetch_add(us, std::memory_order_relaxed);
+  for (uint64_t m = g_compute_wait_max_us.load(); us > m && !g_compute_wait_max_us.compare_exchange_weak(m, us);) {
   }
   const ULONGLONG took = GetTickCount64() - start;
   static std::atomic<int> told{0};
