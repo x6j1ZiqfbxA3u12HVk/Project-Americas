@@ -3,10 +3,12 @@
 #include "core/tally.h"
 #include "runtime/d3d12x/cpu_timing.h"
 #include "runtime/d3d12x/copy_back.h"
+#include "runtime/constant_ring.h"
 
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 #include <array>
 #include <atomic>
@@ -239,7 +241,7 @@ enum Count {
   kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
   kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kNotTexture, kNullKept,
   kMadeStructure, kStructureLater, kTypedTitle, kTypedNoFormat, kTypedStride, kTypedUavSelects, kTypedUavFormat, kTypedOfUntyped,
-  kTypedNotBuffer, kCounts
+  kTypedNotBuffer, kByteOffset, kByteOffsetRefused, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -266,7 +268,9 @@ constexpr const char* kCountNames[kCounts] = {
     "typed buffer UAVs whose V# selects are not the format's own (a UAV has no mapping: unswizzled)",
     "typed buffer UAVs of a format D3D12 takes no typed UAV of (null)",
     "typed buffer slots holding a raw or structured view of ours (made as it was)",
-    "typed buffer slots holding no buffer descriptor (null)"};
+    "typed buffer slots holding no buffer descriptor (null)",
+    "buffer views placed by byte offset (off their element, on the title's memory in place: no copy)",
+    "buffer views by byte offset the runtime refused (made as before)"};
 
 struct Native {
   // Shared by binds (native_make_tables), by a scan's compare and making, and by the shadows'
@@ -415,6 +419,10 @@ struct Native {
   Tally shadow_copied_bytes;
   // By ShadowKind: views made on shadows, copies (both kinds of copy) and their bytes.
   Tally shadow_kind_views[5], shadow_kind_copies[5], shadow_kind_bytes[5];
+  // CBV views off 256 bytes, by where their address is: in the title's constant ring (its base
+  // and bytes: constant_ring.h) or elsewhere; and by the address's alignment (16 << k).
+  Tally cbv_off_in_ring, cbv_off_elsewhere, cbv_off_align[4];
+  std::atomic<uint32_t> cbv_off_samples{0}, cbv_off_samples_ring{0};
   Tally counts[kCounts];
   std::atomic<int> told[kCounts] = {};
   // Translated slots given back, taken under `lock` at the next call (their release runs under
@@ -900,6 +908,20 @@ ShadowKind shadow_kind(uint32_t type, const BufferView& b, uint64_t src_offset, 
   return b.raw ? kShadowRaw : b.stride ? kShadowStructured : kShadowTyped;
 }
 
+// A CBV view off 256 bytes: where it lies (Native::cbv_off_*), the first ones of each place said.
+void note_cbv_off(Native& n, const BufferView& b) {
+  const uint64_t ring = title_constant_ring_base(), ring_bytes = title_constant_ring_size();
+  const bool in_ring = ring && b.address >= ring && b.address - ring < ring_bytes;
+  ++(in_ring ? n.cbv_off_in_ring : n.cbv_off_elsewhere);
+  const int k = std::min(std::countr_zero(b.address | 256) - 4, 3);
+  if (k >= 0) ++n.cbv_off_align[k];
+  std::atomic<uint32_t>& said = in_ring ? n.cbv_off_samples_ring : n.cbv_off_samples;
+  if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+    logf("native: CBV off 256 bytes: 0x%llx +%llu, %s (the ring: 0x%llx, %s)", static_cast<unsigned long long>(b.address),
+         static_cast<unsigned long long>(b.bytes), in_ring ? ("in the constant ring at +0x" + hex(b.address - ring)).c_str() : "outside the constant ring",
+         static_cast<unsigned long long>(ring), format_bytes(ring_bytes).c_str());
+}
+
 // Buffer view `b` of range type `type` at slot i, made on a shadow of its bytes (seen by the host
 // at `src` + `src_offset`), `element` bytes an element; false: none could be made.
 bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const BufferView& b, ID3D12Resource* src, uint64_t src_offset,
@@ -979,6 +1001,82 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   }
   count(kShadowed);
   ++n.shadow_kind_views[sh.kind];
+  if (sh.kind == kShadowCbvMisaligned) note_cbv_off(n, b);
+  return true;
+}
+
+// D3D12's view call's time (AMERICAS_CPU_TIMING).
+template <class Call>
+void timed_view_call(Call&& call) {
+  const uint64_t c0 = cpu_timing_start();
+  call();
+  if (c0) native().view_call_ticks.fetch_add(cpu_ticks() - c0, std::memory_order_relaxed);
+}
+
+// --- Buffer views placed by byte offset (D3D12RevisedCreateViews: ID3D12Device15's
+// TryCreateShaderResourceView and TryCreateUnorderedAccessView, the Agility SDK's runtime): a
+// view at an offset its element does not divide, on the title's memory in place, where an
+// element-placed view needs a placed buffer (host_aligned_buffer_at) or a copy (make_shadowed).
+
+// The device's ID3D12Device15 if its driver takes byte-offset views (D3D12_OPTIONS22's
+// CreateByteOffsetViewsSupported; this PC's RX 9060 XT does, 2026-12-16), else null. Asked once a
+// device; the device holds the interface (not referenced here: a lost device is let go whole).
+ID3D12Device15* byte_offset_views(ID3D12Device* d) {
+  static std::atomic<ID3D12Device*> s_for{nullptr};
+  static std::atomic<ID3D12Device15*> s_views{nullptr};
+  if (s_for.load(std::memory_order_acquire) == d) return s_views.load(std::memory_order_relaxed);
+  D3D12_FEATURE_DATA_D3D12_OPTIONS22 o{};
+  const HRESULT asked = d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS22, &o, sizeof o);
+  ID3D12Device15* views = nullptr;
+  if (SUCCEEDED(asked) && o.CreateByteOffsetViewsSupported && SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&views)))) views->Release();
+  else views = nullptr;
+  s_views.store(views, std::memory_order_relaxed);
+  if (s_for.exchange(d, std::memory_order_acq_rel) != d)
+    logf("gpu: buffer views by byte offset: %s (D3D12_OPTIONS22 0x%08lx, supported %d)", views ? "on" : "off",
+         static_cast<unsigned long>(asked), SUCCEEDED(asked) ? o.CreateByteOffsetViewsSupported : 0);
+  return views;
+}
+
+// The alignment a byte-offset view of `b` needs (D3D12RevisedCreateViews' runtime validation): a
+// raw view 16 bytes; a structured view the largest of 2, 4, 8 and 16 dividing its stride; a typed
+// view its format's size where that is a power of two, else its channel's (R32G32B32: 4).
+uint64_t byte_offset_align(const BufferView& b, uint32_t element) {
+  if (b.raw) return 16;
+  if (b.stride) return std::min<uint64_t>(uint64_t{1} << std::countr_zero(b.stride), 16);
+  if (std::has_single_bit(element)) return element;
+  return element % 4 == 0 ? 4 : element % 2 == 0 ? 2 : 1;
+}
+
+// Buffer view `b` (`elements` of `element` bytes) of range type `type` at slot i, at `offset` in
+// `resource` by byte offset; false: the runtime refused it (the slot as it was).
+bool make_by_byte_offset(ID3D12Device15* d, HostHeap& h, uint32_t i, uint32_t type, const BufferView& b, ID3D12Resource* resource,
+                         uint64_t offset, uint32_t element, uint64_t elements) {
+  const uint64_t size = uint64_t{host_elements(b, elements)} * element;
+  const DXGI_FORMAT format = b.raw ? DXGI_FORMAT_R32_TYPELESS : b.stride ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(b.format);
+  HRESULT made = E_INVALIDARG;
+  if (type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET;
+    u.Format = format == DXGI_FORMAT_R32_FLOAT ? DXGI_FORMAT_R32_UINT : format;  // atomics: as make_buffer_view
+    u.BufferByteOffset = {offset, size, b.raw ? 0 : b.stride, 0, b.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE};
+    timed_view_call([&] { made = d->TryCreateUnorderedAccessView(resource, nullptr, &u, h.cpu(i)); });
+  } else {
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET;
+    v.Shader4ComponentMapping = b.mapping;
+    v.Format = format;
+    v.BufferByteOffset = {offset, size, b.raw ? 0 : b.stride, b.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE};
+    timed_view_call([&] { made = d->TryCreateShaderResourceView(resource, &v, h.cpu(i)); });
+  }
+  if (FAILED(made)) {
+    count(kByteOffsetRefused, [&] {
+      return "0x" + hex(b.address) + " +" + std::to_string(size) + " offset " + std::to_string(offset) + " element " + std::to_string(element) +
+             " stride " + std::to_string(b.stride) + " format " + std::to_string(b.format) + ": 0x" + hex(static_cast<uint32_t>(made));
+    });
+    return false;
+  }
+  count(kByteOffset);
+  count(type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? kMadeBufferUav : kMadeBufferSrv);
   return true;
 }
 
@@ -996,12 +1094,6 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   const uint64_t l0 = cpu_timing_start();
   const bool found = host_buffer_at(b.address, reach, &resource, &offset);
   if (l0) native().lookup_ticks.fetch_add(cpu_ticks() - l0, std::memory_order_relaxed);
-  // D3D12's view call's time (AMERICAS_CPU_TIMING).
-  const auto timed_call = [](auto&& call) {
-    const uint64_t c0 = cpu_timing_start();
-    call();
-    if (c0) native().view_call_ticks.fetch_add(cpu_ticks() - c0, std::memory_order_relaxed);
-  };
   if (!found) {
     // The first ones with why (a V# of address 0 is no view the title meant: counted only).
     static std::atomic<int> told{0};
@@ -1039,7 +1131,7 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
       return false;
     }
     D3D12_CONSTANT_BUFFER_VIEW_DESC c{at, static_cast<UINT>(bytes)};
-    timed_call([&] { d->CreateConstantBufferView(&c, h.cpu(i)); });
+    timed_view_call([&] { d->CreateConstantBufferView(&c, h.cpu(i)); });
     present::check_removed(d, "CreateConstantBufferView", [&] { return present::describe_cbv(&c); });
     count(kMadeCbv);
     return true;
@@ -1073,6 +1165,13 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
     count(kStrideOverHost, [&] { return "0x" + hex(b.address) + " +" + std::to_string(b.bytes) + " stride " + std::to_string(b.stride); });
     return false;
   }
+  if (offset % align) {
+    // Off its element: by byte offset where the device has it and the offset meets that rule.
+    ID3D12Device15* by_offset = byte_offset_views(d);
+    if (by_offset && (resource->GetGPUVirtualAddress() + offset) % byte_offset_align(b, element) == 0 &&
+        make_by_byte_offset(by_offset, h, i, type, b, resource, offset, element, b.bytes / element))
+      return true;
+  }
   ID3D12Resource* placed = nullptr;
   uint64_t placed_at = 0;
   if (offset % align && (b.stride || b.format) && !b.raw && host_aligned_buffer_at(b.address, b.bytes, element, &placed, &placed_at)) {
@@ -1103,7 +1202,7 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
     u.Buffer.NumElements = host_elements(b, elements);
     u.Buffer.StructureByteStride = b.raw ? 0 : b.stride;
     u.Buffer.Flags = b.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
-    timed_call([&] { d->CreateUnorderedAccessView(resource, nullptr, &u, h.cpu(i)); });
+    timed_view_call([&] { d->CreateUnorderedAccessView(resource, nullptr, &u, h.cpu(i)); });
     present::check_removed(d, "CreateUnorderedAccessView", [&] { return present::describe_uav(resource, nullptr, &u); });
     count(kMadeBufferUav);
     return true;
@@ -1116,7 +1215,7 @@ bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
   v.Buffer.NumElements = host_elements(b, elements);
   v.Buffer.StructureByteStride = b.raw ? 0 : b.stride;
   v.Buffer.Flags = b.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
-  timed_call([&] { d->CreateShaderResourceView(resource, &v, h.cpu(i)); });
+  timed_view_call([&] { d->CreateShaderResourceView(resource, &v, h.cpu(i)); });
   present::check_removed(d, "CreateShaderResourceView", [&] { return present::describe_srv(resource, &v); });
   count(kMadeBufferSrv);
   return true;
@@ -3314,7 +3413,10 @@ std::string native_counts() {
     shadow_copied = n.shadow_copied_bytes;
     shadows_freed = n.shadows_freed;
   }
-  std::string shadow_kinds;
+  std::string shadow_kinds = "CBVs off 256 bytes in the title's constant ring " + std::to_string(n.cbv_off_in_ring.load()) + ", elsewhere " +
+                             std::to_string(n.cbv_off_elsewhere.load()) + ", their addresses on 16/32/64/128 bytes " +
+                             std::to_string(n.cbv_off_align[0].load()) + "/" + std::to_string(n.cbv_off_align[1].load()) + "/" +
+                             std::to_string(n.cbv_off_align[2].load()) + "/" + std::to_string(n.cbv_off_align[3].load()) + "; ";
   for (int k = 0; k < 5; ++k)
     shadow_kinds += std::string(k ? ", " : "") + kShadowKindNames[k] + " " + std::to_string(n.shadow_kind_views[k].load()) + " / " +
              std::to_string(n.shadow_kind_copies[k].load()) + " / " + format_bytes(n.shadow_kind_bytes[k].load());

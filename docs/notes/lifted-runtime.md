@@ -86,8 +86,12 @@ What the SDK says (gdkx-docs, D3D12.X descriptor pages) and what the furthest re
   16 bytes; a D3D12 CBV off 256 bytes removes the device (DXGI_ERROR_INVALID_CALL, with or without
   the debug layer), so they were made null: ~83% of table CBVs in run 5, whose every picture was
   black (mean 0.0). The ring's two allocation entries (+0x4d9f3e0, +0x4e32420; the six places
-  that make per-draw CBVs all call them) now go to a copy of ours that raises the asked alignment
-  to 256 (found by ref\reterrydavis--revictory, crates\victory-loader\src\constant_ring.rs). Run 6
+  that make per-draw CBVs all call them) went to a copy of ours that raises the asked alignment
+  to 256 (found by ref\reterrydavis--revictory, crates\victory-loader\src\constant_ring.rs).
+  Since 2026-12-16 the patch is on the ring's two allocators themselves (+0x4d9f400, +0x4e32440:
+  their 16-byte thunks, every call and jump into the ring found in the executable): the other
+  callers, which skip the entries, made 11.8M CBVs off 256 bytes in run 1216-2058, all bound on
+  copies (shadows). Run 6
   (2026-12-08 09:29): the loading screen draws correctly; by frame 1320, 11,629 CBVs made and 3
   misaligned (run 5: 70 made, 492 misaligned by frame 181); no device loss in 10 min (run 5 hung).
   Still null once the world loads (frame 1481): 4,407 CBVs off 256 bytes from another allocator

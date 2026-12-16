@@ -9,6 +9,8 @@
 
 #include <windows.h>
 
+#include <d3d12.h>
+
 #include <cstdio>
 #include <filesystem>
 
@@ -27,6 +29,13 @@ void NTAPI on_thread(PVOID module, DWORD reason, PVOID) {
 }
 
 }  // namespace
+
+// The D3D12 runtime this process loads: the Agility SDK's, in D3D12\ beside this file (D3D12's
+// loader reads these two exports of the process's executable).
+extern "C" {
+__declspec(dllexport) extern const UINT D3D12SDKVersion = D3D12_SDK_VERSION;
+__declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
 
 #pragma comment(linker, "/INCLUDE:_tls_used")
 #pragma comment(linker, "/INCLUDE:am_tls_callback")

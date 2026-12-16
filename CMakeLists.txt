@@ -64,6 +64,19 @@ FetchContent_Declare(libdeflate
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(libdeflate)
+# The D3D12 Agility SDK: the D3D12 runtime the game loads (bin/D3D12/D3D12Core.dll, named by
+# americas.exe's D3D12SDKVersion and D3D12SDKPath exports) and its headers, for every target of
+# ours. It brings buffer views placed by byte offset (D3D12RevisedCreateViews: the console's V#s
+# take addresses D3D12's element-placed views cannot), which Windows' own runtime lacks. Microsoft
+# licence (redistributable).
+FetchContent_Declare(agility
+  URL https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2
+  URL_HASH SHA256=70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc
+  DOWNLOAD_NAME agility-1.620.2.zip
+  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+FetchContent_MakeAvailable(agility)
+set(AM_AGILITY_BIN "${agility_SOURCE_DIR}/build/native/bin/x64")
+target_include_directories(am_options SYSTEM BEFORE INTERFACE "${agility_SOURCE_DIR}/build/native/include")
 
 add_subdirectory(src/core)
 add_subdirectory(src/pe)

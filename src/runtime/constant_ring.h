@@ -9,13 +9,16 @@
 // and a structured view only on its stride. Bound natively (lifted programs), most of the title's
 // table CBVs were therefore null and some structured views too.
 //
-// The ring's two allocation entries in build 1.0.2.1 (+0x4d9f3e0 graphics, +0x4e32420 compute:
-// `push rsi ; sub rsp, 20h ; call alloc ; mov rcx, rax ; mov rsi, rax ; call count ; mov rax, rsi ;
-// add rsp, 20h ; pop rsi ; ret`, the asked alignment in r8d) go to a copy of ours that first raises
-// any alignment under 256 to 256. The six places that make the per-draw constant buffers all call
-// these two. The places and the title's ring are described by ref\reterrydavis--revictory,
-// crates\victory-loader\src\constant_ring.rs. Each allocation is padded to 256 bytes out of the
-// same ring (the title waits for a page when it has none free, as it does on the console).
+// Every allocation out of the ring goes through one of its two allocators in build 1.0.2.1
+// (+0x4d9f400 graphics, +0x4e32440 compute: each a `jmp` to the next 16 bytes over 11 bytes of
+// int3 padding, the asked alignment in r8d). Those 16 bytes become `cmp r8d, 100h ; jae ; mov r8d,
+// 100h ; nop`, falling into the same code: any alignment under 256 is raised to 256, for every
+// caller. (Until 2026-12-16 the patch went on the two entries that make the per-draw constant
+// buffers, +0x4d9f3e0 and +0x4e32420, as ref\reterrydavis--revictory's constant_ring.rs and
+// ref\vodka's constant_alignments place it; the ring's other callers, which reach the allocators
+// directly, still made 11.8M constant buffer views off 256 bytes in run 1216-2058, each bound on a
+// copy.) Each allocation is padded to 256 bytes out of the same ring (the title waits for a page
+// when it has none free, as it does on the console).
 //
 // On: views are made natively, and D3D12 takes a constant buffer view at 256 bytes only.
 // AMERICAS_TITLE_CBV_ALIGN=0: off.
@@ -29,8 +32,13 @@ namespace am::rt {
 // logs and leaves the title as it is otherwise.
 void install_constant_alignment(uint8_t* base, size_t size);
 
-// The patch itself, for entries of the shape above (each checked first; none changed when one
-// differs): each goes to a copy of ours that raises r8d to 256 first. True when all were patched.
-bool raise_ring_alignment(uint8_t* const* entries, size_t count);
+// The patch itself, for allocators of the shape above (each checked first; none changed when one
+// differs). True when all were patched.
+bool raise_ring_alignment(uint8_t* const* allocs, size_t count);
+
+// The ring's base address (its pool's first byte), 0 before the title made it or in another title.
+uint64_t title_constant_ring_base();
+// Its bytes (its pages' count times their size), 0 likewise.
+uint64_t title_constant_ring_size();
 
 }  // namespace am::rt
