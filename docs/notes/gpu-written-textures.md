@@ -102,7 +102,17 @@ So each bind notes the textures its UAV slots hold (the view's resource, kept by
 the bindings make a texture's UAV) among the list's written textures, as host_use notes targets.
 Where a bind cannot tell, its piece is marked unknown and that submission copies as before: a
 UAV slot not made yet (left to the maker or the scan before the submission), an unbounded UAV
-range, a directly indexed resource heap. The report counts the binds each way.
+range, a directly indexed resource heap. The report counts the binds each way.
+
+Run play-fixes (1216-0045) showed that fallback took every submission: binds told 1,094,894,
+not told 2,819,892 (the title's root signatures index the resource heap directly), and 6,908 of
+6,925 submissions copied in full (80 GiB). So an untold bind no longer means every texture: a
+shader writes a texture only through a host slot made as a UAV from that texture's UAV view
+(scan_type makes directly indexed texture slots as SRVs unless a table made them UAVs), and every
+slot is made before the copies are recorded (native_make_written). Behind a submission with an
+untold bind, a kept texture shaders may write is copied when one of its UAV views sits in a live
+slot made as a UAV now (native_view_in_uav_slot, over the users list of the view). The report
+counts those copied and those left.
 
 ## What the run must show (measured, not assumed)
 

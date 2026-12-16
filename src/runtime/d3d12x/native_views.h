@@ -129,6 +129,11 @@ void native_shadows_stale(const ID3D12GraphicsCommandList* list);
 // thread of ours (a pass every millisecond): the scan finds the last millisecond's.
 void native_make_written();
 
+// Whether a texture view (the bindings' number, as copy_back.h names it) sits in a live host heap
+// slot made as a UAV: a shader may write its texture through that slot (directly indexed texture
+// slots are made as SRVs unless a table made them UAVs: scan_type). Takes the native lock shared.
+bool native_view_in_uav_slot(uint32_t view);
+
 // The ray-tracing structure the title's descriptor `offset` of the table at `table` (a table's
 // handle: title heap memory) names, as a structure slot made from it shows it (rt_structure_view's
 // address); 0: none.

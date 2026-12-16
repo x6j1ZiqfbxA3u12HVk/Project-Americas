@@ -3052,6 +3052,21 @@ uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* 
   return count;
 }
 
+bool native_view_in_uav_slot(uint32_t view) {
+  if (!view) return false;
+  Native& n = native();
+  std::shared_lock g(n.lock);
+  std::lock_guard cache(n.cache_lock);
+  const auto it = n.copies.find(view);
+  if (it == n.copies.end()) return false;
+  for (const auto& [h, i] : it->second) {
+    if (!h->live() || i >= h->host_count) continue;
+    const Slot& slot = h->slots[i];
+    if (slot.source == view && slot.made == D3D12_DESCRIPTOR_RANGE_TYPE_UAV + 1) return true;
+  }
+  return false;
+}
+
 uint64_t native_structure_at(uint64_t table, uint32_t offset) {
   uint32_t w[8] = {};  // a view descriptor's 32 bytes (native_heap_made: HostHeap::size)
   if (!table || !read_title(table + uint64_t{offset} * sizeof w, w, sizeof w)) return 0;

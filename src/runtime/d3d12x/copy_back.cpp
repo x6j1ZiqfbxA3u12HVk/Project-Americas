@@ -18,6 +18,7 @@
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/layout.h"
+#include "runtime/d3d12x/native_views.h"
 #include "runtime/log.h"
 #include "runtime/memory/title_memory.h"
 #include "runtime/present/host_gpu.h"
@@ -72,7 +73,11 @@ struct State {
   // their view, not their texture.
   std::shared_mutex views_lock;
   std::unordered_map<uint32_t, ID3D12Resource*> uav_views;
+  std::unordered_map<ID3D12Resource*, std::vector<uint32_t>> texture_views;  // uav_views the other way
   std::atomic<uint64_t> binds_told{0}, binds_unknown{0}, submissions_full{0};
+  // Behind submissions with an untold bind: the kept textures copied because a live UAV slot holds
+  // one of their views, and those left (none does).
+  std::atomic<uint64_t> unknown_copied{0}, unknown_left{0};
 };
 
 State& state() {
@@ -179,6 +184,7 @@ void copy_back_forget_all() {
   }
   std::unique_lock g(s.views_lock);  // a reattach makes every view again
   s.uav_views.clear();
+  s.texture_views.clear();
 }
 
 bool copy_back_any() { return state().count.load(std::memory_order_acquire) != 0; }
@@ -194,18 +200,19 @@ bool copy_back_record(const std::vector<const CopyBackWrites*>& written, CopyBac
     std::vector<Sub> subs;
   };
   std::vector<Copy> copies;
+  bool unknown = false;
+  std::vector<ID3D12Resource*> maybe;  // kept textures an untold bind may have written
+  const auto take = [&](Kept& k) {  // (under s.lock)
+    if (!k.planned) plan(k, gpu->device.Get());
+    if (!k.told) tell(k);
+    if (k.subs.empty() || !k.cpu_reads) return;
+    for (const Copy& c : copies) {
+      if (c.texture.Get() == k.texture.Get()) return;
+    }
+    copies.push_back({k.texture, k.subs});
+  };
   {
     std::lock_guard g(s.lock);
-    const auto take = [&](Kept& k) {
-      if (!k.planned) plan(k, gpu->device.Get());
-      if (!k.told) tell(k);
-      if (k.subs.empty() || !k.cpu_reads) return;
-      for (const Copy& c : copies) {
-        if (c.texture.Get() == k.texture.Get()) return;
-      }
-      copies.push_back({k.texture, k.subs});
-    };
-    bool unknown = false;
     for (const CopyBackWrites* w : written) {
       if (!w) continue;
       unknown = unknown || w->unknown;
@@ -214,9 +221,36 @@ bool copy_back_record(const std::vector<const CopyBackWrites*>& written, CopyBac
       }
     }
     if (unknown) {
-      s.submissions_full.fetch_add(1, std::memory_order_relaxed);
       for (auto& [t, k] : s.kept) {
-        if (k.shaders_write) take(k);
+        if (k.shaders_write && k.cpu_reads && std::none_of(copies.begin(), copies.end(), [&](const Copy& c) { return c.texture.Get() == t; }))
+          maybe.push_back(t);
+      }
+    }
+  }
+  // An untold bind's slots may hold any texture's UAV view, but a shader writes a texture only
+  // through a slot made as a UAV from its view (a directly indexed texture slot is made as an SRV
+  // unless a table made it a UAV: native_views.cpp scan_type), and the slots are made before this
+  // (native_make_written). So of the kept textures shaders may write, those with such a slot now are
+  // copied. (The native lock is taken with none of ours held: binds take ours under it.)
+  if (unknown) {
+    s.submissions_full.fetch_add(1, std::memory_order_relaxed);
+    std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> views;
+    {
+      std::shared_lock g(s.views_lock);
+      for (ID3D12Resource* t : maybe) {
+        if (const auto it = s.texture_views.find(t); it != s.texture_views.end()) views.emplace_back(t, it->second);
+      }
+    }
+    std::vector<ID3D12Resource*> held;
+    for (const auto& [t, vs] : views) {
+      if (std::any_of(vs.begin(), vs.end(), native_view_in_uav_slot)) held.push_back(t);
+    }
+    s.unknown_copied.fetch_add(held.size(), std::memory_order_relaxed);
+    s.unknown_left.fetch_add(maybe.size() - held.size(), std::memory_order_relaxed);
+    if (!held.empty()) {
+      std::lock_guard g(s.lock);
+      for (ID3D12Resource* t : held) {
+        if (auto it = s.kept.find(t); it != s.kept.end()) take(it->second);
       }
     }
   }
@@ -306,13 +340,23 @@ void copy_back_uav_view(uint32_t view, ID3D12Resource* texture) {
   if (!view || !texture) return;
   State& s = state();
   std::unique_lock g(s.views_lock);
-  s.uav_views[view] = texture;
+  ID3D12Resource*& held = s.uav_views[view];
+  if (held == texture) return;
+  if (held) std::erase(s.texture_views[held], view);
+  held = texture;
+  s.texture_views[texture].push_back(view);
 }
 
 void copy_back_view_released(uint32_t view) {
   State& s = state();
   std::unique_lock g(s.views_lock);
-  s.uav_views.erase(view);
+  const auto it = s.uav_views.find(view);
+  if (it == s.uav_views.end()) return;
+  if (const auto t = s.texture_views.find(it->second); t != s.texture_views.end()) {
+    std::erase(t->second, view);
+    if (t->second.empty()) s.texture_views.erase(t);
+  }
+  s.uav_views.erase(it);
 }
 
 ID3D12Resource* copy_back_view_texture(uint32_t view) {
@@ -384,9 +428,11 @@ std::string copy_back_report() {
   std::snprintf(t, sizeof t, "; the title's read Maps of GPU-written textures: linear %llu, swizzled %llu",
                 static_cast<unsigned long long>(s.read_maps_linear.load()), static_cast<unsigned long long>(s.read_maps_other.load()));
   out += t;
-  std::snprintf(t, sizeof t, "; binds' UAV slots told %llu, not told %llu (submissions copying every texture shaders may write: %llu)",
+  std::snprintf(t, sizeof t, "; binds' UAV slots told %llu, not told %llu (submissions with one: %llu; their textures shaders may write copied as a live UAV slot holds a view of them %llu, "
+                "left %llu)",
                 static_cast<unsigned long long>(s.binds_told.load()), static_cast<unsigned long long>(s.binds_unknown.load()),
-                static_cast<unsigned long long>(s.submissions_full.load()));
+                static_cast<unsigned long long>(s.submissions_full.load()), static_cast<unsigned long long>(s.unknown_copied.load()),
+                static_cast<unsigned long long>(s.unknown_left.load()));
   return out + t;
 }
 
