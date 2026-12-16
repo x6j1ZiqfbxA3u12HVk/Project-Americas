@@ -179,8 +179,15 @@ struct GpuMemory {
     uint64_t fence;
     const void* list;  // the list that copies from it
     ComPtr<ID3D12Resource> resource;
+    bool entries = false;  // the page table's entries' (flush): used again by a later flush once done
   };
-  std::vector<Upload> uploads;
+  std::vector<Upload> uploads;  // (pending_lock)
+  std::vector<ComPtr<ID3D12Resource>> spare_uploads;  // entries' uploads the GPU is done with (pending_lock)
+  // One flush at a time, from taking the entries to recording their upload: submissions' upkeeps
+  // run on more than one thread, and two flushes recording at once could land an older entry's
+  // upload after a newer one's (run 1216-0557 hung in a draw reading a page through the table once
+  // they could). Lookups never take it. Before pending_lock where both are held.
+  std::mutex flush_lock;
   std::vector<Window> windows;
   // Ranges of entries changed since the last flush, and their values. Its own lock: the title
   // memory's view listener adds to it while holding the title memory's lock.
@@ -1306,6 +1313,7 @@ struct GpuMemory {
       std::lock_guard p(pending_lock);  // (flush reads them under it alone)
       table.Reset();
       uploads.clear();
+      spare_uploads.clear();
     }
     rebuild_plan.clear();  // for the lost device's copies
     for (Window& w : windows) {
@@ -2235,54 +2243,87 @@ struct GpuMemory {
   }
 
   // The page table's changed entries uploaded into `list` (to `to`, the table as it was under
-  // lock), and the GPU pages showing card pages mapped at this flush given back in `homes_live`. Under
-  // pending_lock alone, not the memory's lock: under it every lookup and root signature's read
-  // waited behind the upload buffer's making and filling (run lock-holds: flush_page_table held it
-  // alone 20.4 s in all, the longest 268 ms).
+  // lock), and the GPU pages showing card pages mapped at this flush given back in `homes_live`. Not
+  // under the memory's lock: under it every lookup and root signature's read waited behind the
+  // upload buffer's making and filling (run lock-holds: flush_page_table held it alone 20.4 s in
+  // all, the longest 268 ms).
   void flush(ID3D12GraphicsCommandList* list, ID3D12Device* d, ID3D12Resource* to, std::vector<uint64_t>* homes_live) {
-    std::lock_guard drain(pending_lock);
-    // Card pages' CPU views named since the last flush: their entries go up now, their textures
-    // are told after it (flush_page_table).
-    home_live_pages.insert(home_live_pages.end(), home_named.begin(), home_named.end());
-    home_named.clear();
-    homes_live->swap(home_live_pages);
-    if (present::HostGpu* gpu = present::host_gpu()) {
-      std::erase_if(uploads, [gpu](const Upload& u) { return u.fence != kPending && gpu->done(u.fence); });
-    }
-    if (pending.empty() || !table || table.Get() != to) return;
+    // Under pending_lock only what the flush takes: the entries changed since the last one, the
+    // table, an upload buffer of an earlier flush the GPU is done with. Making, filling and
+    // recording the upload outside it: buffer_at_shared takes it shared at every lookup in the
+    // pool, and waited 32.5 s in a run behind flushes that made a new upload buffer each time under
+    // it alone (run 1216-0547: 18,705 flushes).
+    std::lock_guard one(flush_lock);
+    std::vector<std::pair<uint64_t, std::vector<uint32_t>>> taken;
+    ComPtr<ID3D12Resource> dest, upload;
+    std::vector<ComPtr<ID3D12Resource>> let_go;  // released outside the lock
     size_t bytes = 0;
-    for (const auto& [first, entries] : pending) bytes += entries.size() * 4;
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                           D3D12_RESOURCE_FLAG_NONE};
-    ComPtr<ID3D12Resource> upload;
-    // Every byte is written below: not zeroed (CREATE_NOT_ZEROED).
-    if (FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                          IID_PPV_ARGS(&upload)))) {
-      return;
+    {
+      std::lock_guard drain(pending_lock);
+      // Card pages' CPU views named since the last flush: their entries go up now, their textures
+      // are told after it (flush_page_table).
+      home_live_pages.insert(home_live_pages.end(), home_named.begin(), home_named.end());
+      home_named.clear();
+      homes_live->swap(home_live_pages);
+      if (present::HostGpu* gpu = present::host_gpu()) {
+        std::erase_if(uploads, [&](Upload& u) {
+          if (u.fence == kPending || !gpu->done(u.fence)) return false;
+          (u.entries ? spare_uploads : let_go).push_back(std::move(u.resource));
+          return true;
+        });
+      }
+      if (pending.empty() || !table || table.Get() != to) return;
+      taken.swap(pending);
+      dest = table;
+      for (const auto& [first, entries] : taken) bytes += entries.size() * 4;
+      // The smallest done one that holds them; the others let go (what the flushes in flight hold
+      // is all that is kept).
+      auto best = spare_uploads.end();
+      for (auto it = spare_uploads.begin(); it != spare_uploads.end(); ++it) {
+        if ((*it)->GetDesc().Width >= bytes && (best == spare_uploads.end() || (*it)->GetDesc().Width < (*best)->GetDesc().Width)) best = it;
+      }
+      if (best != spare_uploads.end()) upload = std::move(*best);
+      for (auto& r : spare_uploads) {
+        if (r) let_go.push_back(std::move(r));
+      }
+      spare_uploads.clear();
     }
-    upload->SetName(L"page table entries");
-    ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "page table entries");
+    if (!upload) {
+      D3D12_HEAP_PROPERTIES hp{};
+      hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+      D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                             D3D12_RESOURCE_FLAG_NONE};
+      // Every byte is written below: not zeroed (CREATE_NOT_ZEROED).
+      if (FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                            IID_PPV_ARGS(&upload)))) {
+        // None now: the entries go back, ahead of those changed since (the next flush takes them).
+        std::lock_guard back(pending_lock);
+        taken.insert(taken.end(), std::make_move_iterator(pending.begin()), std::make_move_iterator(pending.end()));
+        pending.swap(taken);
+        return;
+      }
+      upload->SetName(L"page table entries");
+      ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "page table entries");
+    }
     uint8_t* p = nullptr;
     upload->Map(0, nullptr, reinterpret_cast<void**>(&p));
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition = {table.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    b.Transition = {dest.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
     list->ResourceBarrier(1, &b);
     size_t at = 0;
-    for (const auto& [first, entries] : pending) {
+    for (const auto& [first, entries] : taken) {
       // A page without a window: the null view's entry on the GPU (shader::kUnmappedEntry).
       uint32_t* out = reinterpret_cast<uint32_t*>(p + at);
       for (size_t k = 0; k < entries.size(); ++k) out[k] = entries[k] ? entries[k] : shader::kUnmappedEntry;
-      list->CopyBufferRegion(table.Get(), first * 4, upload.Get(), at, entries.size() * 4);
+      list->CopyBufferRegion(dest.Get(), first * 4, upload.Get(), at, entries.size() * 4);
       at += entries.size() * 4;
     }
     upload->Unmap(0, nullptr);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     list->ResourceBarrier(1, &b);
-    pending.clear();
-    uploads.push_back({kPending, list, std::move(upload)});
+    std::lock_guard noted(pending_lock);
+    uploads.push_back({kPending, list, std::move(upload), true});
   }
 };
 
@@ -3363,6 +3404,7 @@ uint64_t want_gpu_pages(uint64_t address, uint64_t size) {
 
 void page_table_submitted(uint64_t fence_value, const void* list) {
   AM_MEMORY_ALONE(g, memory().lock);
+  std::lock_guard p(memory().pending_lock);  // (flush changes `uploads` under it alone)
   for (auto& u : memory().uploads) {
     if (u.fence == GpuMemory::kPending && u.list == list) u.fence = fence_value;
   }
