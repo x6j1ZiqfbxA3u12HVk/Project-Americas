@@ -2991,22 +2991,49 @@ IndirectTrace* indirect_trace() {
       IndirectTrace* tr = indirect_trace();
       if (!tr) return;
       std::lock_guard g(tr->lock);
-      const uint64_t first = tr->next > 48 ? tr->next - 48 : 0;
-      logf("gpu: indirect trace: the last %llu of %llu calls (first record x y z ..., then the count the GPU ran)",
-           static_cast<unsigned long long>(tr->next - first), static_cast<unsigned long long>(tr->next));
-      // The calls DRED's markers named where the GPU stopped first, if the ring still holds them
-      // (the stopped call is often older than the last 48).
+      const auto reached_at = [&](uint64_t n) {
+        const uint8_t* q = tr->p + (n % IndirectTrace::kSlots) * IndirectTrace::kSlotBytes;
+        uint32_t w0, w12;
+        std::memcpy(&w0, q, 4);
+        std::memcpy(&w12, q + 48, 4);
+        return w0 != 0xEEEEEEEEu || w12 != 0xEEEEEEEEu;
+      };
+      // Where the GPU stopped: the newest call it reached and the oldest it did not, in the ring
+      // (a hang leaves every submission queued behind it unreached: run diag-hang-water-fps's last
+      // 48 calls were all unreached, 138 submissions behind the stopped one). The calls DRED's
+      // markers name, and 16 on each side of those two, are listed.
+      const uint64_t oldest = tr->next > IndirectTrace::kSlots ? tr->next - IndirectTrace::kSlots : 0;
+      uint64_t newest_reached = UINT64_MAX, oldest_unreached = UINT64_MAX;
+      for (uint64_t n = tr->next; n-- > oldest;) {
+        if (reached_at(n)) {
+          newest_reached = n;
+          break;
+        }
+      }
+      for (uint64_t n = oldest; n < tr->next; ++n) {
+        if (!reached_at(n)) {
+          oldest_unreached = n;
+          break;
+        }
+      }
+      const auto text = [](uint64_t n) { return n == UINT64_MAX ? std::string("none") : std::to_string(n); };
+      logf("gpu: indirect trace: %llu calls; the newest the GPU reached %s, the oldest it did not %s (first record x y z ..., then "
+           "the count the GPU ran)",
+           static_cast<unsigned long long>(tr->next), text(newest_reached).c_str(), text(oldest_unreached).c_str());
       std::vector<uint64_t> calls = present::dred_named_traces();
+      std::erase_if(calls, [&](uint64_t n) { return n >= tr->next || n < oldest; });
+      if (!calls.empty()) logf("gpu: indirect trace: %zu calls DRED's markers name", calls.size());
+      for (const uint64_t at : {newest_reached, oldest_unreached}) {
+        if (at == UINT64_MAX) continue;
+        for (uint64_t n = std::max(at, oldest + 16) - 16; n < std::min(at + 17, tr->next); ++n) calls.push_back(n);
+      }
       std::sort(calls.begin(), calls.end());
       calls.erase(std::unique(calls.begin(), calls.end()), calls.end());
-      std::erase_if(calls, [&](uint64_t n) { return n >= first || n >= tr->next || tr->next - n > IndirectTrace::kSlots; });
-      if (!calls.empty()) logf("gpu: indirect trace: %zu calls DRED's markers name", calls.size());
-      for (uint64_t n = first; n < tr->next; ++n) calls.push_back(n);
       for (const uint64_t n : calls) {
         const uint32_t slot = static_cast<uint32_t>(n % IndirectTrace::kSlots);
         uint32_t w[IndirectTrace::kSlotBytes / 4];
         std::memcpy(w, tr->p + uint64_t{slot} * IndirectTrace::kSlotBytes, sizeof w);
-        const bool reached = w[0] != 0xEEEEEEEEu || w[12] != 0xEEEEEEEEu;
+        const bool reached = reached_at(n);
         logf("gpu: indirect trace %llu (slot %u) %s: %s", static_cast<unsigned long long>(n), slot, tr->names[slot].c_str(),
              reached ? (std::to_string(w[0]) + " " + std::to_string(w[1]) + " " + std::to_string(w[2]) + " " + std::to_string(w[3]) + " " +
                         std::to_string(w[4]) + ", count " + std::to_string(w[12]))
