@@ -480,35 +480,33 @@ bool load_lifted_root(const std::string& marker, RootSignatureDesc& out) {
   return true;
 }
 
-ID3D12RootSignature* lifted_pipeline_root_of(const RootSignatureDesc* title, const std::vector<std::string>& markers, std::vector<uint8_t>& blob,
-                                             const LiftedRoot** used) {
+ID3D12RootSignature* lifted_pipeline_root(const void* title_root, const std::vector<std::string>& markers, std::vector<uint8_t>& blob,
+                                          const LiftedRoot** used) {
   *used = nullptr;
   std::vector<RootSignatureDesc> programs;
+  bool all = true;
   for (const std::string& m : markers) {
     if (m.empty()) continue;
     RootSignatureDesc d;
     if (!load_lifted_root(m, d)) {
+      all = false;
       static std::mutex lock;
       static std::set<std::string> told;
       std::lock_guard g(lock);
       if (told.size() < 32 && told.insert(m).second) {
         logf("gpu: lifted program %s has no root signature of its own (am-shaders install-rs): the title's is used", m.c_str());
       }
-      return nullptr;
+      break;
     }
     programs.push_back(std::move(d));
   }
-  if (programs.empty()) return nullptr;
-  const LiftedRoot* r = lifted_root_signature_of(title, programs);
-  if (!r) return nullptr;
-  blob = r->blob;
-  *used = r;
-  return r->root;
-}
-
-ID3D12RootSignature* lifted_pipeline_root(const void* title_root, const std::vector<std::string>& markers, std::vector<uint8_t>& blob,
-                                          const LiftedRoot** used) {
-  if (ID3D12RootSignature* r = lifted_pipeline_root_of(root_signature_desc(title_root), markers, blob, used)) return r;
+  if (all && !programs.empty()) {
+    if (const LiftedRoot* r = lifted_root_signature(title_root, programs)) {
+      blob = r->blob;
+      *used = r;
+      return r->root;
+    }
+  }
   return host_root_signature(title_root, &blob);
 }
 
@@ -525,14 +523,17 @@ const LiftedRoot* pipeline_root(const ID3D12PipelineState* pso) {
   return it == g_roots.end() ? nullptr : it->second;
 }
 
-namespace {
-
-// A lifted graphics pipeline with its host root signature made (from the library, or compiled).
-ID3D12PipelineState* lifted_graphics_with(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, ID3D12RootSignature* root, const std::vector<uint8_t>& blob,
-                                          const LiftedRoot* lifted, const char* what, HRESULT& hr) {
+ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
+                                                   const std::vector<std::string>& markers, const char* what) {
+  present::GpuUse use;  // the root signature and the pipeline on one device (as above)
+  if (!use.ok()) return nullptr;
+  std::vector<uint8_t> blob;
+  const LiftedRoot* lifted = nullptr;
+  ID3D12RootSignature* root = lifted_pipeline_root(root_signature, markers, blob, &lifted);
+  if (!root) return nullptr;
   desc.pRootSignature = root;
   legal_blend(desc.BlendState, desc.NumRenderTargets, desc.RTVFormats);
-  hr = E_FAIL;
+  HRESULT hr = E_FAIL;
   ID3D12PipelineState* pso = cached_graphics_pipeline(desc, &hr, blob);  // from the library, or compiled
   if (pso) hr = S_OK;
   if (!pso && library_only()) return nullptr;  // not in the library: made elsewhere, not refused
@@ -544,36 +545,6 @@ ID3D12PipelineState* lifted_graphics_with(D3D12_GRAPHICS_PIPELINE_STATE_DESC des
          SUCCEEDED(hr) ? "" : ": ", SUCCEEDED(hr) ? "" : pipeline_result_text(last_pipeline_result()).c_str());
   }
   return SUCCEEDED(hr) ? pso : nullptr;
-}
-
-}  // namespace
-
-ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
-                                                   const std::vector<std::string>& markers, const char* what) {
-  present::GpuUse use;  // the root signature and the pipeline on one device (as above)
-  if (!use.ok()) return nullptr;
-  std::vector<uint8_t> blob;
-  const LiftedRoot* lifted = nullptr;
-  ID3D12RootSignature* root = lifted_pipeline_root(root_signature, markers, blob, &lifted);
-  if (!root) return nullptr;
-  HRESULT hr = E_FAIL;
-  ID3D12PipelineState* pso = lifted_graphics_with(desc, root, blob, lifted, what, hr);
-  // Kept for the next start (pipeline_recipes.cpp) when its root signature is the merged one a
-  // recipe makes again.
-  if (pso && lifted) note_graphics_recipe(desc, root_signature_desc(root_signature), markers);
-  return pso;
-}
-
-ID3D12PipelineState* make_lifted_graphics_pipeline_of(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const RootSignatureDesc* title,
-                                                      const std::vector<std::string>& markers, const char* what) {
-  present::GpuUse use;
-  if (!use.ok()) return nullptr;
-  std::vector<uint8_t> blob;
-  const LiftedRoot* lifted = nullptr;
-  ID3D12RootSignature* root = lifted_pipeline_root_of(title, markers, blob, &lifted);
-  if (!root) return nullptr;
-  HRESULT hr = E_FAIL;
-  return lifted_graphics_with(desc, root, blob, lifted, what, hr);
 }
 
 }  // namespace am::rt::d3d12x

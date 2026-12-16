@@ -2101,11 +2101,15 @@ std::vector<uint8_t> stage_geometry_shader(const std::vector<uint8_t>& vs, const
   return geometry_shader(vs, ps, rect_list, failed);
 }
 
-namespace {
-
-// A mesh pipeline with its root signature made (from the library, or compiled).
-ID3D12PipelineState* mesh_with(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states,
-                               HRESULT* result, ID3D12RootSignature* root, const std::vector<uint8_t>& blob, const char* kind) {
+ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
+                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result, const void* root_signature,
+                                             const std::vector<std::string>& markers) {
+  if (result) *result = E_FAIL;
+  present::GpuUse use;  // the root signature and the pipeline on one device (make_host_graphics_pipeline)
+  if (!use.ok()) return nullptr;
+  std::vector<uint8_t> blob;  // a lifted pipeline's root signature: part of its name
+  const LiftedRoot* lifted = nullptr;
+  ID3D12RootSignature* root = root_signature ? lifted_pipeline_root(root_signature, markers, blob, &lifted) : translated_mesh_root_signature();
   if (!root || ms.empty()) return nullptr;
   MeshStream s{};
   s.root.value = root;
@@ -2133,37 +2137,9 @@ ID3D12PipelineState* mesh_with(const std::vector<uint8_t>& ms, const std::vector
   std::vector<std::span<const uint8_t>> identity = {
       {reinterpret_cast<const uint8_t*>(named.data()), named.size()}, {ms.data(), ms.size()}, {ps.data(), ps.size()}};
   if (!blob.empty()) identity.push_back(blob);
-  return cached_stream_pipeline(kind, desc, identity, ms.size() + ps.size(), result);
-}
-
-}  // namespace
-
-ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
-                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result, const void* root_signature,
-                                             const std::vector<std::string>& markers) {
-  if (result) *result = E_FAIL;
-  present::GpuUse use;  // the root signature and the pipeline on one device (make_host_graphics_pipeline)
-  if (!use.ok()) return nullptr;
-  std::vector<uint8_t> blob;  // a lifted pipeline's root signature: part of its name
-  const LiftedRoot* lifted = nullptr;
-  ID3D12RootSignature* root = root_signature ? lifted_pipeline_root(root_signature, markers, blob, &lifted) : translated_mesh_root_signature();
-  ID3D12PipelineState* pso = mesh_with(ms, ps, states, result, root, blob, root_signature ? "lifted mesh" : "mesh");
+  ID3D12PipelineState* pso = cached_stream_pipeline(root_signature ? "lifted mesh" : "mesh", desc, identity, ms.size() + ps.size(), result);
   if (root_signature) note_pipeline_root(pso, lifted);
-  // Kept for the next start (pipeline_recipes.cpp) when its root signature is the merged one.
-  if (pso && lifted) note_mesh_recipe(ms, ps, states, root_signature_desc(root_signature), markers);
   return pso;
-}
-
-ID3D12PipelineState* make_lifted_mesh_pipeline_of(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
-                                                  const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, const RootSignatureDesc* title,
-                                                  const std::vector<std::string>& markers) {
-  present::GpuUse use;
-  if (!use.ok()) return nullptr;
-  std::vector<uint8_t> blob;
-  const LiftedRoot* lifted = nullptr;
-  ID3D12RootSignature* root = lifted_pipeline_root_of(title, markers, blob, &lifted);
-  if (!root) return nullptr;
-  return mesh_with(ms, ps, states, nullptr, root, blob, "lifted mesh");
 }
 
 namespace {
