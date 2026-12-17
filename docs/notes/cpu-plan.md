@@ -66,3 +66,65 @@ before): the title's CBV descriptors were made as CBVs and every lifted program 
 6. **ExecuteIndirect's argument copy and page checks** (108 us of its 176).
 
 Each step is measured in one run with AMERICAS_CPU_TIMING=1 against these numbers.
+
+## Prepared, waiting for the run that measures 013b0bf..af1e583 (2026-12-17)
+
+The user's order: these are designed, not coded, until the committed changes are measured. Each one
+starts with the number that decides it, read from that run.
+
+### A. on_view's exclusive holds (93k in 1216-1338, 0.2 s held, 1.3 s waited by others)
+- **Decides:** "the memory's lock held alone, by place: on_view" in the run. If its waited time
+  is under ~1 s of 480 s, drop this item.
+- **Design:** of its two holds, the committed pool's branch (pool_page >= 0) only reads
+  pool_window: pool_entry(code >= 0) changes nothing, so take the lock shared there. The lazy
+  branch (pool_entry for code <= -2 calls lazy_window, which may make a chunk) and the card-page
+  branch stay alone. First count the holds by branch, so we know the shared one is the frequent one.
+
+### B. Each distinct buffer view made once (35.5M buffer makes, 130 s of CPU in 1216-1338)
+- **Decides:** the run's "buffer views of ours" and "title V#s" make times after the lock fixes.
+  If the lookup's share has fallen as expected (51 s, 26 s of it waiting), the cache saves only
+  the D3D12 call (7.9 s): not worth a part. Build it only if the lookups themselves still cost
+  most of it.
+- **Design:**
+  - A cache from (the 32 bytes of words, make type) to a CPU-only descriptor (its own
+    non-shader-visible heap), copied into the slot with CopyDescriptorsSimple. GDKX and D3D12:
+    tables are filled by copying descriptors.
+  - Only views make_buffer made directly on a window, the pool or the mirror. Never shadows,
+    placed buffers or byte-offset refusals, whose lifetime or user tracking is their own.
+  - **Validity:** a window's buffer lives until forget or rebuild, but what an address shows can
+    change. on_view remaps pool_views, and the mirror segments change with remap_va. So each entry
+    keeps the generation of its pages, from a table of 64 KiB-page generations hashed to 64k
+    counters. on_view, add_pending and remap_va bump the pages they change; an entry whose sum
+    differs is made again. forget and rebuild clear the cache.
+  - **Before it is kept:** a census in one run (the key looked up and counted, the view still
+    made as now) gives the hit rate. Keep it only above ~80%.
+
+### C. Raw and typed views off their alignment (run 1217-0117: raw 54,685 views copied 15.7 GiB, typed 4,040 copied 9.0 GiB)
+- **Decides:** the run's "shadows by kind" (the CBV shadows, 3.7M views, should be gone since
+  013b0bf) and AMERICAS_GPU_TIMING's "buffer views' shadow copies". Under ~5 ms/s of GPU, drop it.
+- **Why a copy now:** D3D12 takes raw views at 16 bytes, even by byte offset (RevisedCreateViews),
+  and typed views at their texel's size. The console's loads take any dword. Without the
+  program's help, no view can start there.
+- **Design (a lifter interface, for the lift worker; a re-lift and prebuild):**
+  - The lifted program adds a per-slot byte offset (0-12) to its raw loads of heap-indexed
+    buffers. The offsets come from one raw buffer the runtime keeps beside the heap: the slot's
+    index times 4, written where the slot is made (make_buffer sets 0 or the remainder and makes
+    the view at the 16-byte base).
+  - Only programs whose loads may be off 16 read it: the lifter knows whether an address can be
+    off 16, as it knew which programs write heap UAVs (913f080).
+  - Typed views off their texel: their few programs (4,040 views) read the bytes raw and convert,
+    or stay on copies. Decide from the count by program.
+  - Ask the user before the re-lift (no mass recompiles).
+
+### D. Copy-back (#5): 11.9 s of GPU a run left (run 1216-2029), from 96k untold binds of 50 programs
+- **Decides:** AMERICAS_GPU_TIMING's "copy-back of GPU-written textures" in the run.
+- **Design:** the copies exist so the title's CPU sees what the GPU wrote. In listener-skip only
+  53 of the 109 copied textures were read by the title's CPU. Two steps, measured in order:
+  1. **Narrow the 50 programs' binds:** the lifter records which heap ranges (or which root's
+     table) a program's heap UAV writes can index. Where it can bound them, the bind is told
+     those slots alone, not every live UAV slot.
+  2. **Copy on the CPU's read:** a GPU-written texture's pages are protected after its write. The
+     title's first CPU read faults, waits for that write's fence and copies back then (the fault
+     handler's path, as card pages are read, card_home_read). A texture the CPU never reads is
+     never copied. Read GDKX on the console's coherency (the CPU reads GPU writes after a fence)
+     and ref\vodka's handling (larp-gpu) before choosing.
