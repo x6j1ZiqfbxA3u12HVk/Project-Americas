@@ -1,4 +1,4 @@
-# The one way to make the lifted compute pipelines before game runs (HANDOFF.md, "Standard procedures"):
+# The one way to make the lifted pipelines before game runs (HANDOFF.md, "Standard procedures"):
 #   powershell -NoProfile -File scripts\prebuild.ps1               (the compute programs game runs
 #                                                                   dispatched, cache\d3d12\used.txt:
 #                                                                   after a re-lift, so the run does not
@@ -8,8 +8,11 @@
 #                                                                   signature lifted runs used,
 #                                                                   cache\d3d12\title-roots; those runs
 #                                                                   dispatched first)
-# The game then loads them from the pipeline library instead of compiling them. Graphics and mesh
-# pipelines are made by the runs (translated programs and their prebuild are gone, 2026-12-13).
+# Then, either way, the lifted graphics and mesh pipelines runs made (their recipes, kept by the runs
+# in cache\d3d12\lifted-pipelines.bin), with the programs installed now: after a re-lift a run would
+# otherwise make hundreds of them itself, seconds each, its draws skipped meanwhile (run
+# 1217-0056: a black intro, frames of 183 s). The game then loads them all from the pipeline
+# library instead of compiling them.
 # Heavy (driver compiles, GBs of memory): run it when nobody is testing, and never beside a game run
 # (both write the pipeline library, cache\d3d12\host-pipelines.bin: the last to save keeps its own).
 # It runs `americas --compile <what>` (runtime/compile.h) in a window of its own with the live

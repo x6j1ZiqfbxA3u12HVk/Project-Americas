@@ -98,7 +98,18 @@ bool read_psv0(std::span<const uint8_t> d, LiftInfo& out, std::string& error) {
   return true;
 }
 
-bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error) {
+bool lift_raw_cbv(const NativeProgram& program, const LiftResource& r) {
+  if (r.type != 2) return false;
+  bool table = false;
+  for (const UsedResource& u : program.used) {
+    if (u.kind != 2 || u.reg < r.lo || u.reg > r.hi) continue;
+    if (u.root != 3) return false;
+    table = true;
+  }
+  return table;
+}
+
+bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error, LiftForm form) {
   out = {};
   // A VS may have an input layout (the flag does not change its code: lab, decompile-vs.md).
   out.input_layout = program.stage == HwStage::Vs;
@@ -144,6 +155,10 @@ bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, Lif
       range.reg = r.base_register;
       range.type = used ? range_type[used->kind] : 0;
       range.space = psv ? psv->space : spare_space++;
+      if (form == LiftForm::Pc && psv && range.type == 2 && lift_raw_cbv(program, *psv)) {
+        range.type = 0;
+        range.space = psv->space + kLiftRawCbvSpace;
+      }
       // Console descriptors: 32 bytes a resource, 16 a sampler.
       range.offset = range.type == 3 ? r.table_offset / 4 : r.table_offset / 8;
       prm.ranges.push_back(range);

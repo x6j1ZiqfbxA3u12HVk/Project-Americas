@@ -20,6 +20,8 @@
 #include "shader/container.h"
 #include "shader/lift.h"
 
+static_assert(am::rt::d3d12x::kRawCbvSpace == am::shader::kLiftRawCbvSpace, "the lift's raw CBV space");
+
 namespace am::rt::d3d12x {
 namespace {
 
@@ -858,6 +860,11 @@ ID3D12RootSignature* host_root_signature(const void* object, std::vector<uint8_t
     }
   }
   return rs->host.Get();
+}
+
+std::vector<uint8_t> title_root_bytes(const void* object) {
+  Object* o = object_of_kind(const_cast<void*>(object), root_signature_kind());
+  return o ? static_cast<RootSignature*>(o)->bytes : std::vector<uint8_t>{};
 }
 
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* /*riid*/, void** out) {

@@ -258,14 +258,22 @@ void lift_file(const fs::path& file, const fs::path& out_dir, std::optional<shad
           r.status = a.ok ? "lifted" : "pc invalid";
           if (!a.ok) r.message = a.messages.substr(0, 600);
           write_file(out_dir / widen(r.name + ".dxil"), cf.dxil);
+          // The PC form's root signature (table CBVs as raw SRVs: lift.h kLiftRawCbvSpace); `rs`
+          // stays the console form's (the round trip's).
+          shader::LiftRootSignature rs_pc;
+          std::string rs_why;
+          if (!shader::lift_root_signature(p, info, rs_pc, rs_why, shader::LiftForm::Pc)) rs_pc = rs;  // (built once already: not met)
+          rs_pc.static_samplers = rs.static_samplers;
           if (a.ok) {
             write_file(out_dir / widen(r.name + ".pc.dxil"), a.dxil);
+            write_file(out_dir / widen(r.name + ".pc.rs"), shader::serialize_root_signature(rs_pc));
             if (!install_dir.empty() && bytes.size() >= 24) {
               const std::string marker = marker_of(bytes);
               write_file(install_dir / widen(marker + ".dxil"), a.dxil);
-              // Its root signature (the registers its code binds, at the title's slots): the
-              // runtime builds each lifted pipeline's host root signature from them.
-              write_file(install_dir / widen(marker + ".rs"), shader::serialize_root_signature(rs));
+              // Its root signature (the registers its code binds, at the title's slots), the PC
+              // form's (table CBVs as raw SRVs: lift.h kLiftRawCbvSpace): the runtime builds each
+              // lifted pipeline's host root signature from them.
+              write_file(install_dir / widen(marker + ".rs"), shader::serialize_root_signature(rs_pc));
               // What it may write beyond its tables (the runtime's copy-back): "heap-uav 1" if it
               // takes an unordered access view from the resource heap.
               const std::string writes = std::string("heap-uav ") + (pc.heap_uavs() ? "1" : "0") + "\n";
@@ -367,7 +375,9 @@ int install_root_signatures(const std::vector<fs::path>& raw_dirs, const fs::pat
         ++other;
         continue;
       }
-      const std::vector<uint8_t> rs = read_all(fs::path(base.wstring() + L".rs"));
+      // The PC form's root signature where the lift wrote one (.pc.rs), else its only one.
+      std::vector<uint8_t> rs = read_all(fs::path(base.wstring() + L".pc.rs"));
+      if (rs.empty()) rs = read_all(fs::path(base.wstring() + L".rs"));
       const fs::path to = lifted / widen(marker + ".rs");
       if (rs.empty()) continue;
       if (fs::exists(to, ec) && read_all(to) == rs) {

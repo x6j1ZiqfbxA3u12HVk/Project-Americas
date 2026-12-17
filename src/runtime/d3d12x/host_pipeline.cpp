@@ -64,6 +64,18 @@ shader::HwStage hw_stage(uint32_t subobject) {
 
 }  // namespace
 
+// The cache directory: the run's (its process), or a prebuild's (set_prebuild_cache), so the
+// prebuild loads lifted programs and their root signatures as runs do.
+namespace {
+std::filesystem::path g_prebuild_cache;
+std::filesystem::path cache_now() {
+  TitleProcess* p = process();
+  return p && !p->cache_dir().empty() ? p->cache_dir() : g_prebuild_cache;
+}
+}  // namespace
+
+void set_prebuild_cache(const std::filesystem::path& cache) { g_prebuild_cache = cache; }
+
 std::string program_marker(std::span<const uint8_t> container, uint32_t subobject) {
   std::string error;
   const auto c = shader::parse_container(container, error);
@@ -101,9 +113,9 @@ void note_dispatched(const std::string& marker) {
 std::atomic<uint64_t> g_lifted_graphics_made{0}, g_lifted_graphics_refused{0}, g_lifted_missing{0};
 
 bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
-  TitleProcess* p = process();
-  if (marker.empty() || !p || p->cache_dir().empty()) return false;
-  std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (marker + ".dxil"), std::ios::binary);
+  const std::filesystem::path cache = cache_now();
+  if (marker.empty() || cache.empty()) return false;
+  std::ifstream in(cache / "shaders" / "lifted" / (marker + ".dxil"), std::ios::binary);
   if (!in) {
     static std::mutex lock;
     static std::set<std::string> told;
@@ -119,9 +131,9 @@ bool load_lifted(const std::string& marker, std::vector<uint8_t>& dxil) {
 }
 
 bool load_lifted_pair(const std::string& name, std::vector<uint8_t>& dxil) {
-  TitleProcess* p = process();
-  if (name.empty() || !p || p->cache_dir().empty()) return false;
-  std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (name + ".dxil"), std::ios::binary);
+  const std::filesystem::path cache = cache_now();
+  if (name.empty() || cache.empty()) return false;
+  std::ifstream in(cache / "shaders" / "lifted" / (name + ".dxil"), std::ios::binary);
   if (!in) return false;
   dxil.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   return !dxil.empty();
@@ -272,6 +284,15 @@ int prebuild_lifted_compute(const std::wstring& cache_w, const std::string& only
       if (l.rfind("compute ", 0) != 0) continue;
       const std::string m = l.substr(8);
       if (std::filesystem::exists(lifted / (m + ".dxil"), ec) && seen.insert(m).second) list.push_back(m);
+    }
+    // Then every other program a run dispatched (pairs.txt keeps them across runs; used.txt is the
+    // last run's alone): after a re-lift a run otherwise compiles those it meets (run 1217-0117:
+    // 180 in the run, 135 s of dispatches waiting).
+    {
+      std::ifstream pairs(roots / "pairs.txt");
+      for (std::string m, h; pairs >> m >> h;) {
+        if (std::filesystem::exists(lifted / (m + ".dxil"), ec) && seen.insert(m).second) list.push_back(m);
+      }
     }
     std::vector<std::pair<uintmax_t, std::string>> rest;
     for (const auto& e : std::filesystem::directory_iterator(lifted, ec)) {
@@ -469,15 +490,15 @@ std::unordered_map<const ID3D12PipelineState*, const LiftedRoot*> g_roots;
 }  // namespace
 
 bool load_lifted_root(const std::string& marker, RootSignatureDesc& out) {
-  TitleProcess* p = process();
-  if (marker.empty() || !p || p->cache_dir().empty()) return false;
-  std::ifstream in(p->cache_dir() / "shaders" / "lifted" / (marker + ".rs"), std::ios::binary);
+  const std::filesystem::path cache = cache_now();
+  if (marker.empty() || cache.empty()) return false;
+  std::ifstream in(cache / "shaders" / "lifted" / (marker + ".rs"), std::ios::binary);
   if (!in) return false;
   const std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   if (!parse_root_signature(b.data(), b.size(), out)) return false;
-  load_lifted_writes(p->cache_dir() / "shaders" / "lifted", marker, out);
+  load_lifted_writes(cache / "shaders" / "lifted", marker, out);
   // Its structures marked by its own DXIL (no DXIL: no pipeline is made of it anyway).
-  std::ifstream code(p->cache_dir() / "shaders" / "lifted" / (marker + ".dxil"), std::ios::binary);
+  std::ifstream code(cache / "shaders" / "lifted" / (marker + ".dxil"), std::ios::binary);
   if (code) mark_ranges(out, std::vector<uint8_t>((std::istreambuf_iterator<char>(code)), std::istreambuf_iterator<char>()), marker);
   return true;
 }
@@ -526,9 +547,10 @@ const LiftedRoot* pipeline_root(const ID3D12PipelineState* pso) {
 }
 
 ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
-                                                   const std::vector<std::string>& markers, const char* what) {
+                                                   const std::vector<std::string>& markers, bool rect_list, const char* what) {
   present::GpuUse use;  // the root signature and the pipeline on one device (as above)
   if (!use.ok()) return nullptr;
+  const D3D12_GRAPHICS_PIPELINE_STATE_DESC states = desc;  // as asked for (its recipe: made legal again by the prebuild)
   std::vector<uint8_t> blob;
   const LiftedRoot* lifted = nullptr;
   ID3D12RootSignature* root = lifted_pipeline_root(root_signature, markers, blob, &lifted);
@@ -541,6 +563,7 @@ ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE
   if (!pso && library_only()) return nullptr;  // not in the library: made elsewhere, not refused
   ++(pso ? g_lifted_graphics_made : g_lifted_graphics_refused);
   note_pipeline_root(pso, lifted);
+  if (pso) note_lifted_recipe(false, rect_list, states, root_signature, markers);
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < (SUCCEEDED(hr) ? 16 : 64)) {
     logf("gpu: lifted pipeline for %s: %s (0x%08lx)%s%s", what, SUCCEEDED(hr) ? "made" : "refused", static_cast<unsigned long>(hr),

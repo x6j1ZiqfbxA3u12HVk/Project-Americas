@@ -49,12 +49,20 @@ struct RootRange {
 };
 
 // The type a range's slot j is made as (native_views.cpp): its D3D12 range type, kRangeStructure
-// for a structure's, kRangeTypedSrv or kRangeTypedUav for a typed buffer's.
+// for a structure's, kRangeTypedSrv or kRangeTypedUav for a typed buffer's, kRangeRawCbv for a
+// table CBV the lifted program reads as a raw buffer.
 constexpr uint32_t kRangeStructure = 4;
 constexpr uint32_t kRangeTypedSrv = 5;
 constexpr uint32_t kRangeTypedUav = 6;
+constexpr uint32_t kRangeRawCbv = 7;
+// The lifted programs' SRV ranges in spaces from here (to the lift's spare spaces at 1000) are
+// table CBVs read as raw buffers (shader/lift.h kLiftRawCbvSpace): their slots hold the title's
+// CBV descriptors, made as raw SRVs of the same bytes, placed by byte offset on 16 bytes where a
+// CBV needs 256.
+constexpr uint32_t kRawCbvSpace = 500, kRawCbvSpaceEnd = 1000;
 inline uint32_t range_make_type(const RootRange& r, uint32_t j) {
   if (r.structure) return kRangeStructure;
+  if (r.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && r.space >= kRawCbvSpace && r.space < kRawCbvSpaceEnd) return kRangeRawCbv;
   if (!r.typed.empty() && std::binary_search(r.typed.begin(), r.typed.end(), j)) {
     return r.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? kRangeTypedUav : kRangeTypedSrv;
   }
@@ -62,7 +70,7 @@ inline uint32_t range_make_type(const RootRange& r, uint32_t j) {
 }
 // The D3D12 range type of a make type's views (a structure's and a typed SRV's: SRV).
 inline uint32_t range_view_type(uint32_t make) {
-  return make == kRangeStructure || make == kRangeTypedSrv ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+  return make == kRangeStructure || make == kRangeTypedSrv || make == kRangeRawCbv ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
          : make == kRangeTypedUav                          ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                                                            : make;
 }
@@ -166,6 +174,10 @@ struct LiftedRoot {
 const LiftedRoot* lifted_root_signature(const void* title_object, const std::vector<RootSignatureDesc>& programs);
 // The same over a title description (a prebuild: the title's root signatures runs recorded).
 const LiftedRoot* lifted_root_signature_of(const RootSignatureDesc* title, const std::vector<RootSignatureDesc>& programs);
+
+// The bytes the title made a root signature object of ours from (CreateRootSignature); empty
+// for no such object. A prebuild makes the same object again from them (lifted pipeline recipes).
+std::vector<uint8_t> title_root_bytes(const void* object);
 
 // Device slot 16, CreateRootSignature(node mask, blob, size, riid, out).
 HRESULT create_root_signature(uint32_t node_mask, const void* data, size_t size, const GUID* riid, void** out);

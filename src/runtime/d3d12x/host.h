@@ -157,9 +157,28 @@ void note_dispatched(const std::string& marker);
 ID3D12PipelineState* make_host_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* what);
 // A pipeline of lifted programs (`markers`) with a host root signature made from
 // their own root signatures over the title's `root_signature` (an object of ours:
-// lifted_pipeline_root), as make_host_graphics_pipeline.
+// lifted_pipeline_root), as make_host_graphics_pipeline. `rect_list`: drawn as a rect list (its
+// geometry shader adds the fourth corner), kept in its recipe (note_lifted_recipe).
 ID3D12PipelineState* make_lifted_graphics_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const void* root_signature,
-                                                   const std::vector<std::string>& markers, const char* what);
+                                                   const std::vector<std::string>& markers, bool rect_list, const char* what);
+// The cache directory a prebuild works in (no title process): lifted programs, their root
+// signatures and recipes are read from it as a run reads its own.
+void set_prebuild_cache(const std::filesystem::path& cache);
+// What a lifted graphics or mesh pipeline a run made is made from, kept once each across runs in
+// <cache>\d3d12\lifted-pipelines.bin (in first-use order), so a prebuild makes it again after a
+// re-lift changed its programs: the driver takes seconds for each graphics pipeline, and a run
+// that meets hundreds of them skips their draws meanwhile (run 1217-0056: 429 made in the run,
+// frames of 183 s and 100 s). Its programs by marker (as the makers take them: the prebuild loads
+// what is installed then, the mesh program's pair lift where there is one, the geometry shader of
+// a rect list or of stages that do not link made again from them), the title's root signature
+// (its bytes as the title made it), the states with no pointers and the input layout.
+void note_lifted_recipe(bool mesh, bool rect_list, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, const void* title_root,
+                        const std::vector<std::string>& markers);
+// The recorded lifted graphics and mesh pipelines made again (americas --compile lifted-used):
+// each with the programs installed now, through the makers runs use, so under the same library
+// name. `only`: one recipe ("graphics <hash>" or "mesh <hash>", the supervisor's suspect), else
+// all. Returns how many failed.
+int prebuild_lifted_graphics(const std::wstring& cache, const std::string& only = std::string());
 // The geometry shader the host puts between a vertex and a pixel program (DXIL containers): a
 // rect list's fourth corner, or the vertex outputs in the registers the pixel program reads them
 // from when the two do not link. Empty when none is needed, or when it cannot be made (`failed`).

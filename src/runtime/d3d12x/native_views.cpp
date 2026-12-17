@@ -241,7 +241,7 @@ enum Count {
   kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
   kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kNotTexture, kNullKept,
   kMadeStructure, kStructureLater, kTypedTitle, kTypedNoFormat, kTypedStride, kTypedUavSelects, kTypedUavFormat, kTypedOfUntyped,
-  kTypedNotBuffer, kByteOffset, kByteOffsetRefused, kCounts
+  kTypedNotBuffer, kByteOffset, kByteOffsetRefused, kRawCbv, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -270,7 +270,8 @@ constexpr const char* kCountNames[kCounts] = {
     "typed buffer slots holding a raw or structured view of ours (made as it was)",
     "typed buffer slots holding no buffer descriptor (null)",
     "buffer views placed by byte offset (off their element, on the title's memory in place: no copy)",
-    "buffer views by byte offset the runtime refused (made as before)"};
+    "buffer views by byte offset the runtime refused (made as before)",
+    "table CBVs made as raw views (the lifted programs read them as raw buffers)"};
 
 struct Native {
   // Shared by binds (native_make_tables), by a scan's compare and making, and by the shadows'
@@ -518,6 +519,15 @@ void write_null(ID3D12Device* d, uint32_t heap_type, uint32_t type, D3D12_CPU_DE
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     d->CreateUnorderedAccessView(nullptr, nullptr, &u, at);
     present::check_removed(d, "CreateUnorderedAccessView", [&] { return present::describe_uav(nullptr, nullptr, &u); });
+  } else if (type == kRangeRawCbv) {
+    // A table CBV read as a raw buffer: a raw view of no buffer (reads 0).
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.Format = DXGI_FORMAT_R32_TYPELESS;
+    v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    d->CreateShaderResourceView(nullptr, &v, at);
+    present::check_removed(d, "CreateShaderResourceView", [&] { return present::describe_srv(nullptr, &v); });
   } else if (type == kRangeTypedSrv) {
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.Format = DXGI_FORMAT_R32_UINT;
@@ -1082,6 +1092,17 @@ bool make_by_byte_offset(ID3D12Device15* d, HostHeap& h, uint32_t i, uint32_t ty
 
 // A buffer view of entry `b` as range type `type` at slot i; false: made null (counted).
 bool make_buffer(HostHeap& h, uint32_t i, uint32_t type, const BufferView& b) {
+  if (type == kRangeRawCbv) {
+    // A table CBV the lifted program reads as a raw buffer (kRangeRawCbv): the raw SRV of the
+    // bytes its CBV would show (its rows of 16 bytes, 64 KiB at most, as a CBV's view below).
+    BufferView raw = b;
+    raw.raw = true;
+    raw.stride = 0;
+    raw.format = 0;
+    raw.bytes = std::min<uint64_t>((b.bytes + 15) & ~uint64_t{15}, 65536);
+    count(kRawCbv);
+    return make_buffer(h, i, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, raw);
+  }
   ID3D12Resource* resource = nullptr;
   uint64_t offset = 0;
   if (!b.bytes) {  // (a V# of no records: made null, as the console reads nothing there)
@@ -1437,6 +1458,9 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   // The D3D12 range type of the slot's view (a typed buffer's: its SRV or UAV).
   const uint32_t view_type = range_view_type(type);
   const bool typed = type == kRangeTypedSrv || type == kRangeTypedUav;
+  // A table CBV read as a raw buffer (kRangeRawCbv): its words read as a CBV's, its view made by
+  // make_buffer as the raw SRV of the same bytes.
+  const uint32_t read_type = type == kRangeRawCbv ? static_cast<uint32_t>(D3D12_DESCRIPTOR_RANGE_TYPE_CBV) : type;
   if (h.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
     timer.kind = kMakeSampler;
     if (w[0] == kRecordMagic && (w[1] & 0xFFFF) == kRecordSampler) {
@@ -1467,7 +1491,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     if (typed && (ours.raw || ours.stride)) {
       count(kTypedOfUntyped, [&] { return std::string(ours.raw ? "raw" : "structured") + " view at 0x" + hex(ours.address) + " +" + std::to_string(ours.bytes); });
     }
-    made = make_buffer(h, i, view_type, ours);
+    made = make_buffer(h, i, type == kRangeRawCbv ? kRangeRawCbv : view_type, ours);
   } else if (w[0] == kRecordMagic) {
     timer.kind = kMakeRecord;
     if ((w[1] & 0xFFFF) != kRecordNull) count(kRecordView, [&] { return "kind " + std::to_string(w[1] & 0xFFFF) + " as range type " + std::to_string(type); });
@@ -1488,10 +1512,10 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     } else {
       b.raw = b.stride == 0;
       b.bytes = uint64_t{w[2]} * std::max(b.stride, 1u);
-      b.kind = type;
+      b.kind = read_type;
       made = make_buffer(h, i, type, b);
     }
-  } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && (w[3] >> 30) == 0) {
+  } else if (read_type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && (w[3] >> 30) == 0) {
     // A CBV range's slot: the console's program loads its first 4 dwords (a V#) and reads
     // through them; the other 16 bytes are no part of it, and the title leaves other words there
     // (run 18: 15,872 such slots made null, their V#s pointing into its 174 MiB GPU buffer).
@@ -1500,11 +1524,11 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     b.stride = (w[1] >> 16) & 0x3FFFu;
     b.raw = true;
     b.bytes = uint64_t{w[2]} * std::max(b.stride, 1u);
-    b.kind = type;
+    b.kind = read_type;
     timer.kind = kMakeCbvWords;
     count(kCbvUpperWords, [&] { return "V# " + hex_bytes(w, 32); });
     made = make_buffer(h, i, type, b);
-  } else if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+  } else if (read_type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
     count(kTextureOnCbv, [&] { return "slot " + std::to_string(i) + ": " + hex_bytes(w, 32); });
   } else if (typed) {
     // A typed buffer's slot holding an image's T# or other words: the program reads a buffer.
@@ -1652,7 +1676,7 @@ uint32_t scan_type(const HostHeap& h, uint32_t i, const uint32_t* w) {
   const Slot& s = h.slots[i];
   if (const uint32_t want = s.want) return want - 1;  // as a bind read it since its last make
   const uint32_t made = s.made;
-  if (made == kRangeStructure + 1 || made == kRangeTypedSrv + 1 || made == kRangeTypedUav + 1) return made - 1;
+  if (made == kRangeStructure + 1 || made == kRangeTypedSrv + 1 || made == kRangeTypedUav + 1 || made == kRangeRawCbv + 1) return made - 1;
   // Its words as it was made from: as it was made (a bind made them as the type its range reads; made
   // over as the title's type, a list already recorded read it as a type its range does not have).
   if (made && std::memcmp(h.words(i), w, h.size) == 0) return made - 1;

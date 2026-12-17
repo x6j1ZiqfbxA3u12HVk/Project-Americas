@@ -52,8 +52,9 @@ std::string env(const char* name) {
 // ---- the worker: the compiles themselves ----
 
 // Lifted programs are compiled already (am-shaders lift --install): only the driver's part, the
-// compute pipelines the game will ask for (prebuild_lifted_compute). `lifted`: every installed
-// lifted compute program; `lifted-used`: only those game runs dispatched (used.txt), after a
+// compute pipelines the game will ask for (prebuild_lifted_compute), then the graphics and mesh
+// pipelines runs made (prebuild_lifted_graphics: their recipes). `lifted`: every installed
+// lifted compute program; `lifted-used`: those game runs dispatched (the last run's used.txt first, then every run's pairs.txt), after a
 // re-lift (user, 2026-12-08: not every lifted program with every root signature).
 int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   log_console(false);  // the console shows the progress view; the log file has every line
@@ -66,11 +67,16 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
 
   const std::string one = env(kOneEnv);
   if (!one.empty()) {
-    // A suspect alone: "lifted <marker> with <title root>".
+    // A suspect alone: "lifted <marker> with <title root>", "graphics <hash>" or "mesh <hash>".
     logf("compile: %s alone", one.c_str());
     progress.line("compile: trying " + one + " alone");
+    if (one.rfind("graphics ", 0) == 0 || one.rfind("mesh ", 0) == 0) {
+      const int failed = d3d12x::prebuild_lifted_graphics(cache_w, one);
+      progress.dashboard(true);
+      return failed ? 1 : 0;
+    }
     if (one.rfind("lifted ", 0) != 0) {
-      logf("compile: %s is not a lifted compute pipeline", one.c_str());
+      logf("compile: %s is not a lifted pipeline", one.c_str());
       return 1;
     }
     const std::string marker = one.substr(7, one.find(' ', 7) == std::string::npos ? std::string::npos : one.find(' ', 7) - 7);
@@ -93,10 +99,13 @@ int work(const std::string& mode, const fs::path& cache, const fs::path& logs) {
   progress.set_phase(used_only ? "lifted compute pipelines: the compute programs game runs used, with the title's root signatures runs used"
                                : "lifted compute pipelines: every lifted compute program with the title's root signatures runs used");
   d3d12x::prebuild_lifted_compute(cache_w, std::string(), used_only);
+  // Then the graphics and mesh pipelines runs made (their recipes), with the programs installed now.
+  progress.set_phase("lifted graphics and mesh pipelines: those runs made, with the programs installed now");
+  d3d12x::prebuild_lifted_graphics(cache_w);
   const size_t failures = progress.write_failures(failures_file);
   progress.set_phase("finished");
   progress.set_activity(failures ? "finished: " + std::to_string(failures) + " items failed (logs\\compile-failures.txt); this window can be closed"
-                                 : "finished: every lifted compute pipeline is made; this window can be closed");
+                                 : "finished: every lifted compute, graphics and mesh pipeline is made; this window can be closed");
   progress.dashboard(true);
   logf("compile: %s: finished, %zu failed", mode.c_str(), failures);
   return 0;

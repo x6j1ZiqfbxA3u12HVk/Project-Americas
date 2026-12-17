@@ -887,7 +887,7 @@ void make_stream_host(PipelineState* p) {
   }
   for (size_t k = 0; k < s.elements.size(); ++k) s.elements[k].SemanticName = s.names[k].c_str();
   host.InputLayout = {s.elements.empty() ? nullptr : s.elements.data(), static_cast<UINT>(s.elements.size())};
-  p->host.Attach(make_lifted_graphics_pipeline(host, p->root_signature, {vs_marker, ps_marker}, "a stream pipeline"));
+  p->host.Attach(make_lifted_graphics_pipeline(host, p->root_signature, {vs_marker, ps_marker}, s.rect_list, "a stream pipeline"));
   if (p->host) {
     note_lifted_made({vs_marker, ps_marker}, "graphics");
   } else if (last_pipeline_result().outcome != PipelineOutcome::kDeviceLost) {
@@ -2101,6 +2101,356 @@ std::vector<uint8_t> stage_geometry_shader(const std::vector<uint8_t>& vs, const
   return geometry_shader(vs, ps, rect_list, failed);
 }
 
+// ---- lifted pipeline recipes (note_lifted_recipe, prebuild_lifted_graphics) ----
+
+namespace {
+
+constexpr uint32_t kRecipeMagic = 0x50524c41;  // "ALRP"
+constexpr uint32_t kRecipeVersion = 1;
+// Every pointer a recipe's states leave out (programs, root signature, input layout, stream
+// output, cached blob): those are made again from the recipe.
+constexpr const char* kRecipeFile = "lifted-pipelines.bin";
+
+struct Recipe {
+  bool mesh = false, rect_list = false;
+  std::vector<std::string> markers;
+  std::vector<uint8_t> title_root;
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC states{};
+  std::vector<D3D12_INPUT_ELEMENT_DESC> elements;  // SemanticName from `names`
+  std::vector<std::string> names;
+  std::string hash;  // of its bytes: its name ("graphics <hash>", "mesh <hash>")
+};
+
+std::string recipe_name(const Recipe& r) { return std::string(r.mesh ? "mesh " : "graphics ") + r.hash; }
+
+std::string bytes_hash(const std::vector<uint8_t>& bytes) {
+  uint64_t h = 0xCBF29CE484222325ull;
+  for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001B3ull;
+  char text[17];
+  std::snprintf(text, sizeof text, "%016llx", static_cast<unsigned long long>(h));
+  return text;
+}
+
+struct RecipeWriter {
+  std::vector<uint8_t> out;
+  template <class T>
+  void put(const T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    const auto* b = reinterpret_cast<const uint8_t*>(&v);
+    out.insert(out.end(), b, b + sizeof v);
+  }
+  void put_bytes(const std::vector<uint8_t>& b) {
+    put(static_cast<uint32_t>(b.size()));
+    out.insert(out.end(), b.begin(), b.end());
+  }
+  void put_text(const std::string& t) { put_bytes(std::vector<uint8_t>(t.begin(), t.end())); }
+};
+
+struct RecipeReader {
+  const uint8_t* at;
+  const uint8_t* end;
+  bool ok = true;
+  template <class T>
+  T get() {
+    T v{};
+    if (static_cast<size_t>(end - at) < sizeof v) {
+      ok = false;
+      return v;
+    }
+    std::memcpy(&v, at, sizeof v);
+    at += sizeof v;
+    return v;
+  }
+  std::vector<uint8_t> get_bytes() {
+    const uint32_t n = get<uint32_t>();
+    if (!ok || static_cast<size_t>(end - at) < n) {
+      ok = false;
+      return {};
+    }
+    std::vector<uint8_t> b(at, at + n);
+    at += n;
+    return b;
+  }
+  std::string get_text() {
+    const std::vector<uint8_t> b = get_bytes();
+    return std::string(b.begin(), b.end());
+  }
+};
+
+// The states with every pointer and the padding left out: field by field into zeroed memory, so
+// one pipeline's recipe is the same bytes each time.
+D3D12_GRAPHICS_PIPELINE_STATE_DESC recipe_states(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC z;
+  std::memset(&z, 0, sizeof z);
+  z.BlendState.AlphaToCoverageEnable = d.BlendState.AlphaToCoverageEnable;
+  z.BlendState.IndependentBlendEnable = d.BlendState.IndependentBlendEnable;
+  for (int k = 0; k < 8; ++k) {
+    const D3D12_RENDER_TARGET_BLEND_DESC& a = d.BlendState.RenderTarget[k];
+    D3D12_RENDER_TARGET_BLEND_DESC& b = z.BlendState.RenderTarget[k];
+    b.BlendEnable = a.BlendEnable;
+    b.LogicOpEnable = a.LogicOpEnable;
+    b.SrcBlend = a.SrcBlend;
+    b.DestBlend = a.DestBlend;
+    b.BlendOp = a.BlendOp;
+    b.SrcBlendAlpha = a.SrcBlendAlpha;
+    b.DestBlendAlpha = a.DestBlendAlpha;
+    b.BlendOpAlpha = a.BlendOpAlpha;
+    b.LogicOp = a.LogicOp;
+    b.RenderTargetWriteMask = a.RenderTargetWriteMask;
+  }
+  z.SampleMask = d.SampleMask;
+  z.RasterizerState = d.RasterizerState;  // no padding (enums, BOOLs, INT, FLOATs, UINTs)
+  z.DepthStencilState.DepthEnable = d.DepthStencilState.DepthEnable;
+  z.DepthStencilState.DepthWriteMask = d.DepthStencilState.DepthWriteMask;
+  z.DepthStencilState.DepthFunc = d.DepthStencilState.DepthFunc;
+  z.DepthStencilState.StencilEnable = d.DepthStencilState.StencilEnable;
+  z.DepthStencilState.StencilReadMask = d.DepthStencilState.StencilReadMask;
+  z.DepthStencilState.StencilWriteMask = d.DepthStencilState.StencilWriteMask;
+  z.DepthStencilState.FrontFace = d.DepthStencilState.FrontFace;
+  z.DepthStencilState.BackFace = d.DepthStencilState.BackFace;
+  z.IBStripCutValue = d.IBStripCutValue;
+  z.PrimitiveTopologyType = d.PrimitiveTopologyType;
+  z.NumRenderTargets = d.NumRenderTargets;
+  for (int k = 0; k < 8; ++k) z.RTVFormats[k] = d.RTVFormats[k];
+  z.DSVFormat = d.DSVFormat;
+  z.SampleDesc = d.SampleDesc;
+  z.NodeMask = d.NodeMask;
+  z.Flags = d.Flags;
+  return z;
+}
+
+std::vector<uint8_t> recipe_bytes(const Recipe& r) {
+  RecipeWriter w;
+  w.put(kRecipeMagic);
+  w.put(kRecipeVersion);
+  w.put(static_cast<uint8_t>(r.mesh));
+  w.put(static_cast<uint8_t>(r.rect_list));
+  w.put(static_cast<uint32_t>(r.markers.size()));
+  for (const std::string& m : r.markers) w.put_text(m);
+  w.put_bytes(r.title_root);
+  w.put(r.states);
+  w.put(static_cast<uint32_t>(r.elements.size()));
+  for (size_t k = 0; k < r.elements.size(); ++k) {
+    const D3D12_INPUT_ELEMENT_DESC& e = r.elements[k];
+    w.put_text(r.names[k]);
+    w.put(static_cast<uint32_t>(e.SemanticIndex));
+    w.put(static_cast<uint32_t>(e.Format));
+    w.put(static_cast<uint32_t>(e.InputSlot));
+    w.put(static_cast<uint32_t>(e.AlignedByteOffset));
+    w.put(static_cast<uint32_t>(e.InputSlotClass));
+    w.put(static_cast<uint32_t>(e.InstanceDataStepRate));
+  }
+  return w.out;
+}
+
+bool parse_recipe(const std::vector<uint8_t>& b, Recipe& r) {
+  RecipeReader in{b.data(), b.data() + b.size()};
+  if (in.get<uint32_t>() != kRecipeMagic || in.get<uint32_t>() != kRecipeVersion) return false;
+  r.mesh = in.get<uint8_t>() != 0;
+  r.rect_list = in.get<uint8_t>() != 0;
+  const uint32_t markers = in.get<uint32_t>();
+  for (uint32_t k = 0; in.ok && k < markers && k < 16; ++k) r.markers.push_back(in.get_text());
+  r.title_root = in.get_bytes();
+  r.states = in.get<D3D12_GRAPHICS_PIPELINE_STATE_DESC>();
+  const uint32_t elements = in.get<uint32_t>();
+  for (uint32_t k = 0; in.ok && k < elements && k < D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT; ++k) {
+    r.names.push_back(in.get_text());
+    D3D12_INPUT_ELEMENT_DESC e{};
+    e.SemanticIndex = in.get<uint32_t>();
+    e.Format = static_cast<DXGI_FORMAT>(in.get<uint32_t>());
+    e.InputSlot = in.get<uint32_t>();
+    e.AlignedByteOffset = in.get<uint32_t>();
+    e.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(in.get<uint32_t>());
+    e.InstanceDataStepRate = in.get<uint32_t>();
+    r.elements.push_back(e);
+  }
+  r.hash = bytes_hash(b);
+  return in.ok && in.at == in.end && markers <= 16 && elements <= D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
+}
+
+// The file: records of <u32 size><recipe bytes>, appended.
+std::vector<Recipe> read_recipes(const std::filesystem::path& file) {
+  std::vector<Recipe> out;
+  std::ifstream in(file, std::ios::binary);
+  for (uint32_t n = 0; in.read(reinterpret_cast<char*>(&n), sizeof n);) {
+    if (n > (1u << 24)) break;  // not a recipe file's record
+    std::vector<uint8_t> b(n);
+    if (!in.read(reinterpret_cast<char*>(b.data()), n)) break;
+    Recipe r;
+    if (parse_recipe(b, r)) out.push_back(std::move(r));
+  }
+  return out;
+}
+
+bool debug_programs_on() {
+  return GetEnvironmentVariableA("AMERICAS_DEBUG_PS", nullptr, 0) || GetEnvironmentVariableA("AMERICAS_DEBUG_VS", nullptr, 0);
+}
+
+}  // namespace
+
+void note_lifted_recipe(bool mesh, bool rect_list, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, const void* title_root,
+                        const std::vector<std::string>& markers) {
+  TitleProcess* p = process();
+  if (!p || p->cache_dir().empty() || debug_programs_on()) return;  // (debug programs stand in for the lifted ones)
+  Recipe r;
+  r.mesh = mesh;
+  r.rect_list = rect_list;
+  r.markers = markers;
+  r.title_root = title_root_bytes(title_root);
+  if (r.title_root.empty()) return;
+  r.states = recipe_states(states);
+  if (!mesh) {
+    const D3D12_INPUT_LAYOUT_DESC& l = states.InputLayout;
+    for (UINT k = 0; l.pInputElementDescs && k < l.NumElements; ++k) {
+      r.elements.push_back(l.pInputElementDescs[k]);
+      r.names.emplace_back(l.pInputElementDescs[k].SemanticName ? l.pInputElementDescs[k].SemanticName : "");
+    }
+  }
+  const std::vector<uint8_t> bytes = recipe_bytes(r);
+  const std::string hash = bytes_hash(bytes);
+  static std::mutex lock;
+  static std::set<std::string> known;
+  static bool read = false;
+  const std::filesystem::path file = p->cache_dir() / "d3d12" / kRecipeFile;
+  std::lock_guard g(lock);
+  if (!read) {  // those earlier runs kept
+    read = true;
+    for (const Recipe& old : read_recipes(file)) known.insert(old.hash);
+  }
+  if (!known.insert(hash).second) return;
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  std::ofstream out(file, std::ios::binary | std::ios::app);
+  const uint32_t n = static_cast<uint32_t>(bytes.size());
+  out.write(reinterpret_cast<const char*>(&n), sizeof n);
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+int prebuild_lifted_graphics(const std::wstring& cache_w, const std::string& only) {
+  if (!present::host_gpu()) {
+    logf("prebuild: no host GPU");
+    return 1;
+  }
+  const std::filesystem::path cache(cache_w);
+  set_pipeline_cache_dir(cache_w);
+  set_prebuild_cache(cache);
+  std::vector<Recipe> recipes = read_recipes(cache / "d3d12" / kRecipeFile);
+  if (!only.empty()) {
+    std::erase_if(recipes, [&](const Recipe& r) { return recipe_name(r) != only; });
+  }
+  const std::set<std::string> skip = skip_list(cache);
+  size_t mesh_count = 0;
+  for (const Recipe& r : recipes) mesh_count += r.mesh;
+  logf("prebuild: lifted graphics: %zu recipes (%zu mesh), %zu on the skip list", recipes.size(), mesh_count, skip.size());
+  core::Progress& progress = core::Progress::get();
+  progress.set_total(core::Progress::kGraphics, recipes.size() - mesh_count);
+  progress.set_total(core::Progress::kMesh, mesh_count);
+  // The title's root signatures as objects of ours, each once (as the title made them).
+  std::mutex roots_lock;
+  std::map<std::string, void*> roots;
+  const auto root_of = [&](const std::vector<uint8_t>& bytes) -> const void* {
+    std::lock_guard g(roots_lock);
+    const std::string h = bytes_hash(bytes);
+    if (auto it = roots.find(h); it != roots.end()) return it->second;
+    void* object = nullptr;
+    if (FAILED(create_root_signature(0, bytes.data(), bytes.size(), nullptr, &object))) object = nullptr;
+    roots[h] = object;
+    return object;
+  };
+  std::atomic<int> failed{0}, gone{0};
+  const auto handle = [&](Recipe& r) {
+    const core::Progress::Kind kind = r.mesh ? core::Progress::kMesh : core::Progress::kGraphics;
+    const std::string name = recipe_name(r);
+    if (skip.count(name)) {
+      progress.failed_item(kind, name, "not tried: a compile crashed or ran out of memory on it before (prebuild-skip.txt)");
+      return;
+    }
+    // Its programs as the makers' callers load them (console_host_pipeline, make_stream_host).
+    std::vector<uint8_t> vs, ps, ms, gs;
+    std::string ps_marker, ms_marker;
+    bool all = true;
+    for (const std::string& m : r.markers) {
+      if (m.empty()) continue;
+      std::vector<uint8_t> code;
+      if (!load_lifted(m, code)) {
+        all = false;
+        break;
+      }
+      const int k = dxil_kind(code);
+      if (k == 1 && vs.empty()) {
+        vs = std::move(code);
+      } else if (k == 0 && ps.empty()) {
+        ps = std::move(code);
+        ps_marker = m;
+      } else if (k == 13 && ms.empty()) {
+        ms = std::move(code);
+        ms_marker = m;
+      } else if (k == 2 && gs.empty()) {
+        gs = std::move(code);
+      } else {
+        all = false;
+        break;
+      }
+    }
+    const void* root = all ? root_of(r.title_root) : nullptr;
+    if (!all || !root || (r.mesh ? ms.empty() : vs.empty())) {
+      ++gone;  // a program no longer installed (or its kind changed): not made, not a failure
+      progress.drop(kind);
+      return;
+    }
+    logf("prebuild: building %s", name.c_str());  // the supervisor's suspect if the compiler crashes
+    const ULONGLONG t0 = GetTickCount64();
+    const uint64_t item = progress.begin(kind, name.substr(0, 24), vs.size() + ps.size() + ms.size());
+    ID3D12PipelineState* pso = nullptr;
+    if (r.mesh) {
+      if (!ps_marker.empty()) {
+        std::vector<uint8_t> pair;
+        if (load_lifted_pair(ms_marker + "." + ps_marker, pair)) ms = std::move(pair);
+      }
+      HRESULT hr = E_FAIL;
+      pso = make_host_mesh_pipeline(ms, ps, r.states, &hr, root, r.markers);
+    } else {
+      bool gs_failed = false;
+      if (gs.empty()) gs = geometry_shader(vs, ps, r.rect_list, gs_failed);
+      else gs_failed = r.rect_list;  // the title's geometry program and a rect list's: not both
+      if (!gs_failed) {
+        for (size_t k = 0; k < r.elements.size(); ++k) r.elements[k].SemanticName = r.names[k].c_str();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = r.states;
+        d.VS = {vs.data(), vs.size()};
+        if (!ps.empty()) d.PS = {ps.data(), ps.size()};
+        if (!gs.empty()) d.GS = {gs.data(), gs.size()};
+        d.InputLayout = {r.elements.empty() ? nullptr : r.elements.data(), static_cast<UINT>(r.elements.size())};
+        pso = make_lifted_graphics_pipeline(d, root, r.markers, r.rect_list, "a prebuild");
+      }
+    }
+    const PipelineResult res = last_pipeline_result();
+    progress.end(item, !pso ? (res.outcome == PipelineOutcome::kDeviceLost ? core::Progress::kLost : core::Progress::kFailed) : res.outcome == PipelineOutcome::kBuiltBefore ? core::Progress::kBuiltBefore : core::Progress::kCompiled,
+                 pipeline_result_text(res));
+    logf("prebuild: %s: %s in %.1f s", name.c_str(), pso ? (res.outcome == PipelineOutcome::kBuiltBefore ? "in the library" : "built") : "FAILED",
+         (GetTickCount64() - t0) / 1000.0);
+    if (!pso) {
+      ++failed;
+      return;
+    }
+    if (res.outcome != PipelineOutcome::kBuiltBefore) save_pipeline_cache();
+    pso->Release();
+  };
+  const int workers = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
+  set_compile_slots(workers);
+  progress.set_workers(workers);
+  std::atomic<size_t> next{0};
+  const auto work = [&] {
+    for (size_t at; (at = next.fetch_add(1)) < recipes.size();) handle(recipes[at]);
+  };
+  std::vector<std::thread> others;
+  for (int k = 1; k < workers; ++k) others.emplace_back(work);
+  work();
+  for (std::thread& t : others) t.join();
+  save_pipeline_cache();
+  logf("prebuild: lifted graphics: done, %d failed, %d with a program no longer installed", failed.load(), gone.load());
+  return failed.load();
+}
+
 ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, const std::vector<uint8_t>& ps,
                                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC& states, HRESULT* result, const void* root_signature,
                                              const std::vector<std::string>& markers) {
@@ -2139,6 +2489,7 @@ ID3D12PipelineState* make_host_mesh_pipeline(const std::vector<uint8_t>& ms, con
   if (!blob.empty()) identity.push_back(blob);
   ID3D12PipelineState* pso = cached_stream_pipeline(root_signature ? "lifted mesh" : "mesh", desc, identity, ms.size() + ps.size(), result);
   if (root_signature) note_pipeline_root(pso, lifted);
+  if (root_signature && pso) note_lifted_recipe(true, false, states, root_signature, markers);
   return pso;
 }
 
@@ -2372,8 +2723,9 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
     std::vector<uint32_t> key;
     const void* root_object = nullptr;  // the title's root signature (the owner's)
     std::vector<std::string> markers;   // its programs (note_lifted_made)
+    bool rect_list = false;
     ID3D12PipelineState* make(const char* what) const {
-      ID3D12PipelineState* made = make_lifted_graphics_pipeline(d, root_object, markers, what);
+      ID3D12PipelineState* made = make_lifted_graphics_pipeline(d, root_object, markers, rect_list, what);
       if (made) note_lifted_made(markers, "graphics");
       return made;
     }
@@ -2381,6 +2733,7 @@ ID3D12PipelineState* console_host_pipeline(PipelineState* owner, ConsolePipeline
   auto job = std::make_shared<Job>();
   job->root_object = owner->root_signature;
   job->markers = c.markers;
+  job->rect_list = rect_list;
   job->vs = std::move(vs);
   job->ps = std::move(ps);
   job->gs = gs;

@@ -104,13 +104,24 @@ struct LiftRootSignature {
   bool resource_heap = false, sampler_heap = false;  // directly indexed heaps
   bool input_layout = false;  // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT (a VS)
 };
-bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error);
+enum class LiftForm : uint8_t { Console, Pc };
+// Table constant buffers in the PC form: read as raw buffers (ByteAddressBuffer), declared as
+// SRVs at their register in space kLiftRawCbvSpace + their space, and so in the PC form's root
+// signature (the runtime makes those ranges' slots raw views of the CBV's bytes: root_signature.h
+// kRangeRawCbv). D3D12 places a CBV on 256 bytes only, a raw view by byte offset on 16; the
+// console reads a V# anywhere, and the title's constant buffers lie on 16 bytes (run 1216-2122:
+// 7.5M CBV views bound on copies). Root constants and root CBVs stay constant buffers.
+constexpr uint32_t kLiftRawCbvSpace = 500;
+// Whether PSV0 CBV `r` is read through descriptor tables only (its used resources' root type 3).
+bool lift_raw_cbv(const NativeProgram& program, const LiftResource& r);
+// `form`: the PC form's (table CBVs as raw SRVs, lift_raw_cbv) or the console form's.
+bool lift_root_signature(const NativeProgram& program, const LiftInfo& info, LiftRootSignature& out, std::string& error,
+                         LiftForm form = LiftForm::Console);
 // As D3D12 serializes it: a DXBC container with one RTS0 part (version 1.1), for
 // ID3D12Device::CreateRootSignature.
 std::vector<uint8_t> serialize_root_signature(const LiftRootSignature& rs);
 
 // Lifts `program` (`code`: its code) into `m` (then m.finish() and dxil::write_bitcode).
-enum class LiftForm : uint8_t { Console, Pc };
 // What lift() learned about a program over its attempts (a loop header's registers, a heap's
 // kind, 16-bit and 64-bit resources, quad reads): facts of the program, not of the form. Given to
 // the console form's lift after the PC form's, it starts where the PC form ended instead of

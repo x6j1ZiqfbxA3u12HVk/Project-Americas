@@ -2343,6 +2343,7 @@ struct Lifter {
     // (Shared where the first one dominates; past a branch, a new one.)
     if (shared[k] == kNone || !dominates(shared_at[k], m.current())) {
       shared[k] = m.annotate(handle[k], decl[k]);
+      if (raw_cbv.count(k)) raw_cbv_handles.insert(shared[k]);
       shared_at[k] = m.current();
     }
     return shared[k];
@@ -2353,7 +2354,8 @@ struct Lifter {
   Value cb_row(Value h, Value row) {
     const auto key = std::make_pair(h, row);
     if (const auto it = rows.find(key); it != rows.end() && dominates(it->second.first, m.current())) return it->second.second;
-    const Value r = m.cbuffer_row(h, row);
+    // A table's constant buffer in the PC form (raw_cbv): the row's 16 bytes by a raw load.
+    const Value r = raw_cbv_handles.count(h) ? m.raw_load(m.i32(), h, shift(dxil::Bin::Shl, row, m.u32(4)), 0xF, 4) : m.cbuffer_row(h, row);
     rows[key] = {m.current(), r};
     return r;
   }
@@ -2421,6 +2423,9 @@ struct Lifter {
   // `s_sleep` loop on src_pops_exiting_wave_id); DXIL has no wait, the UAVs are declared
   // rasterizer ordered. The id is lifted as "no overlap" (0), which folds the wait away.
   bool pops = false;
+  // PSV0 resources (their index) the PC form reads as raw buffers (lift_raw_cbv), and their handles.
+  std::set<size_t> raw_cbv;
+  std::set<Value> raw_cbv_handles;
   LiftVsIo ms_io;  // a mesh program's interface (info.vs; the PC form's outputs left out: drop)
   bool declare_resources() {
     for (const LiftResource& r : info.resources) {
@@ -2432,6 +2437,12 @@ struct Lifter {
         d.c = dxil::ResourceClass::Sampler;
         // A comparison sampler, as an earlier attempt learned from a compare sample.
         d.cmp = hints && hints->count({0, kSamplerCmpHint + static_cast<uint32_t>(&r - info.resources.data())}) != 0;
+      } else if (r.type == 2 && form == LiftForm::Pc && lift_raw_cbv(p, r)) {
+        // A table's constant buffer in the PC form: a ByteAddressBuffer (lift.h kLiftRawCbvSpace).
+        d.c = dxil::ResourceClass::Srv;
+        d.kind = dxil::ResourceKind::RawBuffer;
+        d.space = r.space + kLiftRawCbvSpace;
+        raw_cbv.insert(static_cast<size_t>(&r - info.resources.data()));
       } else if (r.type == 2) {
         d.c = dxil::ResourceClass::CBuffer;
         // Root constants: their count; a buffer: the largest a CBV can be (the code reads within it).
@@ -2479,7 +2490,9 @@ struct Lifter {
     for (size_t k = decl.size(); k-- > 0;) handle[k] = m.resource_handle(decl[k]);
     // Constant buffers annotated once, right after the handles (before the system values).
     for (size_t k = decl.size(); k-- > 0;) {
-      if (info.resources[k].kind == static_cast<uint32_t>(dxil::ResourceKind::CBuffer)) shared[k] = m.annotate(handle[k], decl[k]);
+      if (info.resources[k].kind != static_cast<uint32_t>(dxil::ResourceKind::CBuffer)) continue;
+      shared[k] = m.annotate(handle[k], decl[k]);
+      if (raw_cbv.count(k)) raw_cbv_handles.insert(shared[k]);
     }
     return true;
   }
