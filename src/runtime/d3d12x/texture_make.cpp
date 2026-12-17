@@ -276,7 +276,7 @@ size_t drop_least_used(Bindings* b, uint64_t bytes) {
   for (size_t k = 0; k < b->textures.size(); ++k) {
     const Texture& t = b->textures[k];
     if (!droppable(b, t, now)) continue;
-    const int rank = !copy_held(t) ? 0 : named_slots(t) == 0 ? 1 : 2;
+    const int rank = t.released_event > t.named_event || !copy_held(t) ? 0 : named_slots(t) == 0 ? 1 : 2;
     ++ranked[rank];
     order.push_back({k, rank, t.last_use});
   }
@@ -371,11 +371,14 @@ void drop_given_away(Bindings* b) {
 
 // Under the bindings' lock, at each frame's end: the title released the memory these copies were
 // made from (the streaming pager's chunks, title_hooks.h). On the console nothing reads that memory
-// as these textures any more: the title makes a view before it reads memory as a texture, and a
-// copy made or named by a view after the release (a later event) is kept. Whether a slot still
-// names one says nothing: its host slots are made null and made again at their next use
-// (native_view_slot_released). Before (run 248), copies over reused memory stayed until the
-// commit limit: 40,422 of them, many over memory another texture held by then.
+// as these textures any more until the title makes a view of it again: a copy made or named by a
+// view after the release (a later event) is left as it is. The others are kept, marked released:
+// dropped at once (run 248's rule until 2026-12-18), 62% of them were made again within 60 s (run
+// 1218-0000: 96,589 of 156,765), each a new texture, its tiles, its view slot and the scans' ask of
+// its T# (443,561 asks, 148 s). Kept, the view that names one again finds it (and reads its bytes
+// again, as for any view made again); a released copy no slot names uploads nothing (end_upkeep's
+// unnamed wait). Those no view names within kReleasedKeepMs are dropped (expire_released); the
+// budget drops released ones first (drop_least_used).
 void drop_released(Bindings* b) {
   std::vector<ReleasedRange> released;
   {
@@ -383,19 +386,39 @@ void drop_released(Bindings* b) {
     released.swap(g_released);
   }
   if (released.empty()) return;
-  std::vector<std::pair<size_t, int>> picked;
-  std::unordered_set<size_t> taken;
+  const uint64_t now = GetTickCount64();
   uint64_t bytes = 0;
   for (const ReleasedRange& r : released) {
     b->each_texture_over(r.address, r.end, [&](size_t k) {
-      const Texture& t = b->textures[k];
-      if (t.named_event >= r.event || !taken.insert(k).second) return;
-      picked.emplace_back(k, 4);
+      Texture& t = b->textures[k];
+      if (t.named_event >= r.event || t.released_event > t.named_event) return;
+      t.released_event = r.event;
+      b->released_kept.push_back({t.view, r.event, now});
+      ++b->released_kept_count;
       bytes += t.host_bytes ? t.host_bytes : t.size;
     });
   }
-  drop_picked(b, picked);
   b->released_bytes += bytes;
+}
+
+// Under the bindings' lock, at each frame's end: kept released copies no view named again within
+// kReleasedKeepMs are dropped (as drop_released did at once before).
+void expire_released(Bindings* b) {
+  const uint64_t now = GetTickCount64();
+  std::vector<std::pair<size_t, int>> picked;
+  std::unordered_set<size_t> taken;
+  while (!b->released_kept.empty() && now - b->released_kept.front().tick >= kReleasedKeepMs) {
+    const Bindings::ReleasedKept kept = b->released_kept.front();
+    b->released_kept.pop_front();
+    const uint32_t view = kept.view;
+    const auto it = b->by_view.find(view);
+    if (it == b->by_view.end()) continue;  // gone meanwhile
+    const Texture& t = b->textures[it->second];
+    if (t.released_event != kept.event || t.released_event <= t.named_event) continue;  // named again, or another texture or release since
+    if (!droppable(b, t, now) || !taken.insert(it->second).second) continue;
+    picked.emplace_back(it->second, 4);
+  }
+  b->released_expired += drop_picked(b, picked);
 }
 
 namespace {
@@ -1268,6 +1291,7 @@ bool share_copy(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_SH
     // for a view made again (add_texture); this upkeep also gives the copy the larger levels this
     // T# reads, should the title hold them (end_upkeep, first_read_level).
     t.last_use = b->frames;
+    if (t.released_event > t.named_event) ++b->released_renamed;
     t.named_event = g_texture_events.fetch_add(1, std::memory_order_relaxed) + 1;
     t.mark_whole();
     t.why = kWhyView;
@@ -1325,6 +1349,7 @@ void add_texture(Bindings* b, const D3D12_RESOURCE_DESC& resource, const D3D12_S
       // the same description at the same place is filled again).
       if (Texture* t = b->texture_of_view(it->srv)) {
         t->last_use = b->frames;
+        if (t->released_event > t->named_event) ++b->released_renamed;
         t->named_event = g_texture_events.fetch_add(1, std::memory_order_relaxed) + 1;
         if (!host) {
           t->mark_whole();

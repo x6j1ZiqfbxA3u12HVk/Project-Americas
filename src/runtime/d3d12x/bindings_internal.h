@@ -188,6 +188,9 @@ struct alignas(64) Texture {
   // screen): the budget does not drop it before this tick (GetTickCount64). As the reference's
   // `slot_evict` (ref\Xiaohu-Victory-Nvidia-v1.9.14, resource.rs PROTECT_MS).
   uint64_t protect_until = 0;
+  // The title's release of its memory (g_texture_events) when no view had named it since: kept,
+  // not dropped (drop_released), until a view names it again or kReleasedKeepMs pass. 0: none.
+  uint64_t released_event = 0;
   // Other T#s of this copy (the same host description, layout and bytes, read in its format or one
   // it casts to: add_texture's share_copy): a view of it each, no copy of their own
   // (docs/notes/memory-plan.md section 10). Run live-commit made 72,000 second copies so, 816 MiB
@@ -203,6 +206,10 @@ struct alignas(64) Texture {
 #pragma warning(pop)
 static_assert(offsetof(Texture, named_event) + sizeof(uint64_t) <= 64, "the walked fields in one cache line");
 constexpr uint64_t kProtectMs = 60000;
+// How long a copy over memory the title released is kept for a view to name it again: the window
+// the drop census measures re-makes in (run 1218-0000: of 156,765 such copies dropped at once,
+// 96,589 were made again within it).
+constexpr uint64_t kReleasedKeepMs = kProtectMs;
 // A texture made, named or written this recently is taken to be in use (the frames a miss takes to
 // come back as a texture and be read; #1 keeps its hosted textures idle 4 frames before they go).
 constexpr uint64_t kIdleFrames = 4;
@@ -246,6 +253,7 @@ void drop_given_away(Bindings* b);
 // Under the bindings' lock, at each frame's end (texture_make.cpp): the copies over memory the
 // title released (bindings_title_memory_released) that no view named since.
 void drop_released(Bindings* b);
+void expire_released(Bindings* b);
 void look_at_room(Bindings* b);
 // For the memory line (texture_make.cpp): what keeping the pool's free tiles to one chunk would give
 // back now, and the chunks textures in use that cannot move keep.
@@ -720,6 +728,15 @@ struct Bindings {
   std::unordered_set<uint32_t> gone_views;
   uint64_t gone_drops = 0, gone_bytes = 0;
   uint64_t released_bytes = 0;  // of the copies over memory the title released (drop_released)
+  // Copies over memory the title released, kept (drop_released), by view, with the tick of the
+  // release, oldest first; how many were kept, named again by a view (found, not made again), and
+  // dropped unnamed after kReleasedKeepMs.
+  struct ReleasedKept {
+    uint32_t view;
+    uint64_t event, tick;  // the release (Texture::released_event) and its GetTickCount64
+  };
+  std::deque<ReleasedKept> released_kept;
+  uint64_t released_kept_count = 0, released_renamed = 0, released_expired = 0;
   uint64_t chunks_drained = 0;  // pool chunks the safety net set draining (look_at_room)
   uint64_t moved_textures = 0, moved_bytes = 0;  // textures in use moved out of them (move_textures)
   // Lists of those moves' copies, each with the fence after it (reused once the GPU is past it).

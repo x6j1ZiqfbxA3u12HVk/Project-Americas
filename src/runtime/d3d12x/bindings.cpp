@@ -183,9 +183,13 @@ uint32_t first_read_level(const Texture& t) {
 std::string Bindings::drop_line() const {
   std::string text;
   for (int k = 0; k < kDropCauses; ++k) {
-    if (!drops_by[k]) continue;
+    if (!drops_by[k] && !(k == kDropReleased && released_kept_count)) continue;
     text += (text.empty() ? "" : ", ") + std::string(kDropNames[k]) + " " + std::to_string(drops_by[k]);
-    if (k == kDropReleased) text += " (" + format_bytes(released_bytes) + ")";
+    if (k == kDropReleased) {
+      text += " (" + format_bytes(released_bytes) + "; kept " + std::to_string(released_kept_count) + ", named again " +
+              std::to_string(released_renamed) + ", dropped unnamed after " + std::to_string(kReleasedKeepMs / 1000) + " s " +
+              std::to_string(released_expired) + ")";
+    }
     if (k <= kDropReleased) text += " (" + std::to_string(refaults_by[k]) + " made again within " + std::to_string(kProtectMs / 1000) + " s)";
   }
   return text.empty() ? "none" : text;
@@ -1416,6 +1420,7 @@ void bindings_frame_ended() {
   }
   drop_given_away(&b);
   drop_released(&b);
+  expire_released(&b);
   look_at_room(&b);
 }
 
