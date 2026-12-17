@@ -2,6 +2,8 @@
 
 #include <intrin.h>
 #include <tlhelp32.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
 
 #include <algorithm>
 #include <csignal>
@@ -980,6 +982,20 @@ long TitleProcess::crash_filter(EXCEPTION_POINTERS* info) {
     log_line(text);
     std::ofstream(options_.logs_dir / L"crash.txt", std::ios::binary) << text << '\n';
     write_report();
+    // crash.dmp: the threads, their registers and the memory their stacks and registers point at
+    // (a few MiB), so what the title read can be looked at afterwards; the log has only registers.
+    {
+      const HANDLE file = CreateFileW((options_.logs_dir / L"crash.dmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION exception{GetCurrentThreadId(), info, FALSE};
+        const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory | MiniDumpScanMemory |
+                                                     MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules);
+        if (!MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, type, &exception, nullptr, nullptr))
+          log_line("crash: crash.dmp not written, error " + std::to_string(GetLastError()));
+        CloseHandle(file);
+      }
+    }
     // Every other thread's stack too (hang.txt): the title's own fatals (its watchdog) are about
     // what another thread is stuck on.
     dump_threads();
