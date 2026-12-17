@@ -141,14 +141,20 @@ struct QueueDesc {
   uint64_t unknown;  // the game sets 1
 };
 
-// A file request's read, started when the request is submitted (start_read) so the disk works on
-// every submitted request at once while the workers decompress; the worker that runs the request
-// waits for its own. Ended (cancelled if still going) before its file is let go: drop().
+// A file request's read, made when the request is submitted (make_read, under the scheduler's
+// lock: no system call, no buffer fill) and issued right after by the submitting thread with the
+// lock let go (issue_reads), so the disk works on every submitted request at once while the
+// workers decompress, and the workers never wait on the lock for it. The worker that runs the
+// request waits for its read to be issued, then for its bytes. Ended (cancelled if still going)
+// before its file is let go: drop().
 struct Read {
   HANDLE file = INVALID_HANDLE_VALUE;
   OVERLAPPED ov{};
-  std::vector<uint8_t> bytes;
-  bool pending = false;  // started and not yet waited for
+  std::unique_ptr<uint8_t[]> bytes;  // not filled first: the read writes all of it
+  uint32_t size = 0;
+  enum : int { kNotIssued, kIssued, kNotStarted };  // kNotStarted: the worker reads it itself
+  std::atomic<int> issued{kNotIssued};
+  bool pending = false;  // issued and not yet waited for
   ~Read() {
     if (pending) {
       CancelIoEx(file, &ov);
@@ -179,6 +185,8 @@ struct Queue : Object {
   HRESULT failure = S_OK;  // the first since the previous status entry
   std::deque<Command> commands;
   size_t running = 0;
+  size_t next = 0;     // commands before this index were taken by a worker, or are status entries
+  size_t issuing = 0;  // submits issuing reads outside the lock (close waits for them)
 };
 
 void close_queue(Queue* q);
@@ -225,6 +233,7 @@ struct Timing {
   std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
   uint64_t requests = 0, waited_us = 0, waited_max_us = 0, ran_us = 0, ran_max_us = 0;
   uint64_t statuses = 0, status_us = 0, status_max_us = 0, held = 0, held_us = 0;
+  uint64_t issued = 0, issue_us = 0;  // reads issued by the submitting threads, and their time
 };
 Timing g_timing;
 uint64_t micros(std::chrono::steady_clock::duration d) {
@@ -273,6 +282,7 @@ void retire(Queue* q) {
     }
     drop(c);
     q->commands.pop_front();
+    if (q->next) --q->next;
   }
 }
 
@@ -434,23 +444,41 @@ void log_refused(const Request& r, const char* why) {
   }
 }
 
-// Under the scheduler's lock, at submit: a file request's read started (none: the worker reads it).
-void start_read(Command& c) {
-  if (c.status || c.read || !c.file || (c.request.options & (kMemorySource | kTransformMask | kPageSource)) || !c.request.source_size) return;
+// Under the scheduler's lock, at submit: a file request's read made, to be issued once the lock is
+// let go (none: the worker reads it).
+Read* make_read(Command& c) {
+  if (c.status || c.read || !c.file || (c.request.options & (kMemorySource | kTransformMask | kPageSource)) || !c.request.source_size) return nullptr;
   auto r = std::make_unique<Read>();
   r->file = c.file->handle;
-  r->bytes.resize(c.request.source_size);
+  r->size = c.request.source_size;
   r->ov.Offset = static_cast<DWORD>(c.request.offset);
   r->ov.OffsetHigh = static_cast<DWORD>(c.request.offset >> 32);
-  r->ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!r->ov.hEvent) return;
-  if (!ReadFile(r->file, r->bytes.data(), c.request.source_size, nullptr, &r->ov) && GetLastError() != ERROR_IO_PENDING) return;
-  r->pending = true;
   c.read = std::move(r);
+  return c.read.get();
 }
 
-// The bytes of a read started at submit, waited for; false (hr set) when it failed or came short.
+// Outside the lock, in submit order: each read's buffer, event and ReadFile; a worker that took the
+// request waits for this (Read::issued).
+void issue_read(Read* r) {
+  int state = Read::kNotStarted;
+  r->bytes.reset(new (std::nothrow) uint8_t[r->size]);
+  r->ov.hEvent = r->bytes ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+  if (r->ov.hEvent && (ReadFile(r->file, r->bytes.get(), r->size, nullptr, &r->ov) || GetLastError() == ERROR_IO_PENDING)) {
+    r->pending = true;
+    state = Read::kIssued;
+  }
+  r->issued.store(state, std::memory_order_release);
+  r->issued.notify_all();
+}
+
+// The bytes of a read issued at submit, waited for; false (hr set) when it failed or came short,
+// or was never started (the caller reads the file itself).
 bool finish_read(Read* read, uint32_t size, HRESULT& hr) {
+  read->issued.wait(Read::kNotIssued, std::memory_order_acquire);
+  if (read->issued.load(std::memory_order_acquire) == Read::kNotStarted) {
+    hr = E_PENDING;
+    return false;
+  }
   DWORD got = 0;
   const bool ok = GetOverlappedResult(read->file, &read->ov, &got, TRUE) != 0;
   read->pending = false;
@@ -488,10 +516,11 @@ HRESULT execute(const Request& r, Read* read) {
     t_source.resize(r.source_size);
     if (!guarded_copy(t_source.data(), r.source, r.source_size)) return E_INVALIDARG;
     src = t_source.data();
-  } else if (read) {
-    if (!finish_read(read, r.source_size, hr)) return hr;
-    src = read->bytes.data();
+  } else if (read && (finish_read(read, r.source_size, hr) || hr != E_PENDING)) {
+    if (FAILED(hr)) return hr;
+    src = read->bytes.get();
   } else {
+    hr = S_OK;  // (a read never started: read here)
     auto* f = static_cast<File*>(const_cast<void*>(r.source));
     if (!f || f->kind != Kind::File) return E_INVALIDARG;
     if (!read_file(f, r.offset, r.source_size, t_source, hr)) return hr;
@@ -648,8 +677,12 @@ void worker() {
     Command* c = nullptr;
     for (size_t n = 0; n < s.queues.size() && !c; ++n) {
       Queue* candidate = s.queues[(s.next_queue + n) % s.queues.size()];
-      for (Command& x : candidate->commands) {
+      // Requests start in queue order: from the queue's cursor, past status entries and requests
+      // a close ended.
+      while (candidate->next < candidate->commands.size()) {
+        Command& x = candidate->commands[candidate->next];
         if (!x.submitted) break;
+        ++candidate->next;
         if (!x.status && x.state == Command::Waiting) {
           q = candidate;
           c = &x;
@@ -735,13 +768,15 @@ void worker() {
       const auto avg = [](uint64_t sum, uint64_t count) { return count ? sum / 1000.0 / count : 0.0; };
       logf("dstorage: the last %llu requests in %.1f s (%u workers busy %.0f%%): waited for a worker %.1f ms on average (the "
            "longest %.1f), ran %.2f ms (the longest %.1f); %llu status entries written %.1f ms after their submit on average "
-           "(the longest %.1f); the title held by a full queue %llu times, %.1f ms; %zu waiting now; their running by step: "
+           "(the longest %.1f); the title held by a full queue %llu times, %.1f ms; %zu waiting now; %llu reads issued by the "
+           "submitting threads in %.1f ms (outside the lock); their running by step: "
            "reading %.0f ms, zlib %.0f ms, BCPack %.0f ms, writing %.0f ms",
            static_cast<unsigned long long>(t.requests), over, static_cast<unsigned>(s.workers.size()),
            over > 0 && !s.workers.empty() ? t.ran_us / 1e4 / over / s.workers.size() : 0.0, avg(t.waited_us, t.requests),
            t.waited_max_us / 1000.0, avg(t.ran_us, t.requests), t.ran_max_us / 1000.0,
            static_cast<unsigned long long>(t.statuses), avg(t.status_us, t.statuses), t.status_max_us / 1000.0,
-           static_cast<unsigned long long>(t.held), t.held_us / 1000.0, waiting, g_step_us[kStepRead].exchange(0) / 1000.0,
+           static_cast<unsigned long long>(t.held), t.held_us / 1000.0, waiting, static_cast<unsigned long long>(t.issued),
+           t.issue_us / 1000.0, g_step_us[kStepRead].exchange(0) / 1000.0,
            g_step_us[kStepZlib].exchange(0) / 1000.0, g_step_us[kStepBcpack].exchange(0) / 1000.0,
            g_step_us[kStepWrite].exchange(0) / 1000.0);
     }
@@ -758,6 +793,10 @@ Scheduler& scheduler() {
     for (unsigned i = 0; i < n; ++i) {
       sch->workers.emplace_back(&worker);
       SetThreadDescription(sch->workers.back().native_handle(), L"americas dstorage");
+      // Above the runtime's busy threads: a worker mostly waits on the disk, and a request it is
+      // late to take holds the title's load (run 1217-1853: 10-45 ms waits with the workers 1-25%
+      // busy on this PC's 8 hardware threads).
+      SetThreadPriority(sch->workers.back().native_handle(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     for (auto& t : sch->workers) t.detach();
     return sch;
@@ -767,17 +806,42 @@ Scheduler& scheduler() {
 
 // ---- queue methods ----
 
-void submit_locked(Scheduler& s, Queue* q) {
+// Under the lock: the queue's unsubmitted commands submitted, their reads made (returned, to be
+// issued by issue_reads once the lock is let go) and a worker woken for each request.
+std::vector<Read*> submit_locked(Scheduler& s, Queue* q) {
   const auto now = std::chrono::steady_clock::now();
-  for (Command& c : q->commands) {
-    if (!c.submitted) {
-      c.submitted = true;
-      c.at = now;
-      start_read(c);
-    }
+  std::vector<Read*> reads;
+  size_t requests = 0;
+  for (size_t k = q->commands.size(); k-- > 0;) {  // the unsubmitted are at the back
+    Command& c = q->commands[k];
+    if (c.submitted) break;
+    requests += !c.status;
   }
+  for (Command& c : q->commands) {
+    if (c.submitted) continue;
+    c.submitted = true;
+    c.at = now;
+    if (Read* r = make_read(c)) reads.push_back(r);
+  }
+  if (!reads.empty()) ++q->issuing;
   retire(q);
-  s.work.notify_all();
+  if (requests >= s.workers.size()) s.work.notify_all();
+  else for (size_t k = 0; k < requests; ++k) s.work.notify_one();
+  s.finished.notify_all();
+  return reads;
+}
+
+// With the lock held on entry and on return: the reads submit_locked made, issued with it let go.
+void issue_reads(Scheduler& s, Queue* q, const std::vector<Read*>& reads, std::unique_lock<std::mutex>& lock) {
+  if (reads.empty()) return;
+  lock.unlock();
+  const auto started = std::chrono::steady_clock::now();
+  for (Read* r : reads) issue_read(r);
+  const uint64_t us = micros(std::chrono::steady_clock::now() - started);
+  lock.lock();
+  g_timing.issued += reads.size();
+  g_timing.issue_us += us;
+  --q->issuing;
   s.finished.notify_all();
 }
 
@@ -799,7 +863,7 @@ void enqueue(Queue* q, Command c) {
   q->commands.push_back(std::move(c));
   size_t unsubmitted = 0;
   for (const Command& x : q->commands) unsubmitted += !x.submitted;
-  if (unsubmitted >= std::max<uint32_t>(q->capacity / 2, 1)) submit_locked(s, q);
+  if (unsubmitted >= std::max<uint32_t>(q->capacity / 2, 1)) issue_reads(s, q, submit_locked(s, q), lock);
 }
 
 void WINAPI queue_enqueue_request(Queue* q, const Request* r) {
@@ -827,8 +891,8 @@ void WINAPI queue_enqueue_status(Queue* q, StatusArray* a, uint32_t index) {
 }
 void WINAPI queue_submit(Queue* q) {
   Scheduler& s = scheduler();
-  std::lock_guard<std::mutex> lock(s.lock);
-  submit_locked(s, q);
+  std::unique_lock<std::mutex> lock(s.lock);
+  issue_reads(s, q, submit_locked(s, q), lock);
 }
 // Ends the queue: what was not started never completes; returns once what runs has finished.
 void close_queue(Queue* q) {
@@ -839,9 +903,10 @@ void close_queue(Queue* q) {
   for (Command& c : q->commands) {
     if (c.state == Command::Waiting) c.state = Command::Done, c.result = E_ABORT;
   }
-  s.finished.wait(lock, [&] { return q->running == 0; });
+  s.finished.wait(lock, [&] { return q->running == 0 && q->issuing == 0; });
   for (Command& c : q->commands) drop(c);
   q->commands.clear();
+  q->next = 0;
   s.queues.erase(std::remove(s.queues.begin(), s.queues.end(), q), s.queues.end());
   s.next_queue = 0;
   s.finished.notify_all();
