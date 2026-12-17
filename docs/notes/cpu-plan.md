@@ -128,3 +128,23 @@ starts with the number that decides it, read from that run.
      handler's path, as card pages are read, card_home_read). A texture the CPU never reads is
      never copied. Read GDKX on the console's coherency (the CPU reads GPU writes after a fence)
      and ref\vodka's handling (larp-gpu) before choosing.
+
+## Measured: run 1217-1758-cpu-batch-clean (8 min, CPU and GPU timing, 013b0bf..af1e583)
+
+- The runtime's recording: 17-21 s of CPU a 5 s window in the world (26-35 s in 1216-1338): about
+  1.6x less, not 10x. GPU busy ~50% (2.6 s of 5 s). No device loss. Commit 16.5 GiB.
+- Run 1217-1747 had AMERICAS_FIND_REMOVAL: it calls GetDeviceRemovedReason after every view call
+  and made every make ~3x slower (world ~3.8 fps). Keep it out of measuring runs.
+- CBV shadows: 3.7M views -> 3.5k (raw heap CBVs). card_home_write's holds 217k -> 16k. A lookup's
+  longest exclusive hold 214 ms -> 26 ms.
+- **The lookups still waited 24.5 s (48.1M lookups, 16.6k exclusive).** The exclusive holds were
+  not the cause. It is the shared hold itself: 48M acquisitions of one SRW lock's cache line by
+  every recording thread (~0.5 us each). The fix is fewer lookups, or none under a lock:
+  - **B above** (each distinct view made once), now justified: finding the host buffer is 54.8 s of
+    the buffer views' 63.5 s.
+  - Or the lookup reading a published snapshot without the lock.
+- Still large: scans 78 s (10,916), the maker 98 s (131,730 passes), slot makes ~170 s in all.
+- Slots made again of the same words as another range type: still 2.7M (1217-1747). The census by
+  type pair (native_views.cpp retyped_pair) goes into the next run.
+- The world's frame rate cannot be compared between these runs (the view differs): a fixed
+  benchmark is wanted (the frame lab; a standing run from one save).

@@ -467,6 +467,9 @@ struct Native {
   Tally view_calls, copies_copied, copies_made;
   mutable Tally slots_looked;  // slots the binds' looks read (tables_made)
   Tally retyped_same, retyped_new;  // (census) make_slot
+  // (census) Of retyped_same, by the make types (was, now: kRange* 0-7) and whether the words were
+  // a buffer view of ours (0), a title V# (1) or other (2): which readings of one slot disagree.
+  std::atomic<uint64_t> retyped_pair[8][8][3] = {};
   // (census, run 100) Why a bind took the lock alone: the first thing tables_made found (a
   // MadeCause), and of the slots it found made as another range type than the table reads, the
   // type made by the type read (SRV, UAV, CBV, sampler).
@@ -1443,7 +1446,13 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   // (census) A slot made as another range type: the same words (one console descriptor read as
   // two range types, which one host slot cannot hold) or new ones (a ring's slot reused).
   if (const uint32_t was = s.made; was && was != type + 1) {
-    (std::memcmp(h.words(i), w, h.size) == 0 ? n.retyped_same : n.retyped_new).fetch_add(1, std::memory_order_relaxed);
+    const bool same = std::memcmp(h.words(i), w, h.size) == 0;
+    (same ? n.retyped_same : n.retyped_new).fetch_add(1, std::memory_order_relaxed);
+    if (same) {
+      BufferView ours;
+      const int kind = buffer_of(w, &ours) ? 0 : w[0] != kRecordMagic && (w[3] >> 30) == 0 && !(w[4] | w[5] | w[6] | w[7]) ? 1 : 2;
+      n.retyped_pair[std::min<uint32_t>(was - 1, 7)][std::min<uint32_t>(type, 7)][kind].fetch_add(1, std::memory_order_relaxed);
+    }
   }
   std::memcpy(h.words(i), w, h.size);
   // Made (s.made) once its view is written: a bind with the lock shared that finds it made takes
@@ -3573,6 +3582,18 @@ std::string native_counts() {
   if (!retyped.empty()) scans += "; slots made as one type and read as another: " + retyped;
   scans += "; slots made again as another range type, their words the same " + std::to_string(n.retyped_same.load(std::memory_order_relaxed)) +
            ", new " + std::to_string(n.retyped_new.load(std::memory_order_relaxed));
+  {
+    static constexpr const char* kKinds[3] = {"ours", "title V#", "other"};
+    std::string pairs;
+    for (int a = 0; a < 8; ++a)
+      for (int b = 0; b < 8; ++b)
+        for (int k = 0; k < 3; ++k) {
+          if (const uint64_t c = n.retyped_pair[a][b][k].load(std::memory_order_relaxed)) {
+            pairs += (pairs.empty() ? "" : ", ") + std::to_string(a) + "->" + std::to_string(b) + " " + kKinds[k] + " " + std::to_string(c);
+          }
+        }
+    if (!pairs.empty()) scans += " (by make type, was->now: " + pairs + ")";
+  }
   return "slots made: " + (text.empty() ? std::string("none") : text) + "; buffer views the title made " + std::to_string(buffers) +
          " (each in its descriptor), samplers known " + std::to_string(samplers) + "; title heaps " + std::to_string(heaps) + "; aligned copies of views: " + std::to_string(shadows) +
          " alive in " + format_bytes(shadow_bytes) + ", " + std::to_string(shadows_freed) + " given back, copied " + std::to_string(shadow_copies) +
