@@ -1349,6 +1349,7 @@ struct Job {
   std::vector<std::pair<uint64_t, uint32_t>> posts;  // the title's post-build descriptions: destination, type
   bool rehydrate = false;
   bool refused = false;
+  bool prepared = false;  // prepare ran (before the state's lock; a rehydrated job's under it)
   bool top = false;
   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
   std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> host;
@@ -1641,6 +1642,24 @@ std::shared_ptr<void> held(const ComPtr<T>& p) {
   return p ? std::make_shared<ComPtr<T>>(p) : nullptr;
 }
 
+// Job `j`'s host inputs, shape and sizes: title memory read and the driver asked, none of the
+// state's (run 1217-2041: views of structures waited 40-80 us each for the state's lock, which
+// record held while it read every geometry and asked every build's sizes).
+void prepare(ID3D12Device5* d, const Passes& p, Job& j) {
+  j.prepared = true;
+  if (!host_inputs(j)) {
+    j.refused = true;
+    return;
+  }
+  if (j.top && !p.root) {
+    refuse(kNoDevice);
+    j.refused = true;
+    return;
+  }
+  j.shape = shape_of(j);
+  d->GetRaytracingAccelerationStructurePrebuildInfo(&j.desc.Inputs, &j.sizes);
+}
+
 // The jobs of one call of the title's, recorded on its list `list` at this point.
 void record(void* list, std::vector<Job>& jobs) {
   ID3D12Device5* d = dxr_device();
@@ -1649,6 +1668,7 @@ void record(void* list, std::vector<Job>& jobs) {
     return;
   }
   const Passes p = passes();  // (made at the first call: compiled outside the lock)
+  for (Job& j : jobs) prepare(d, p, j);
   State& s = state();
   std::unique_lock g(s.lock);
   begin(s);
@@ -1677,19 +1697,10 @@ void record(void* list, std::vector<Job>& jobs) {
   bool any_top = false;
   std::unordered_set<const Lease*> built_here;  // places this call's earlier jobs build whole or copy into
   for (Job& j : jobs) {
-    if (!host_inputs(j)) {
-      j.refused = true;
-      continue;
-    }
+    if (!j.prepared) prepare(d, p, j);  // (a rehydrated bottom level)
+    if (j.refused) continue;
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in = j.desc.Inputs;
-    if (j.top && !p.root) {
-      refuse(kNoDevice);
-      j.refused = true;
-      continue;
-    }
     any_top = any_top || j.top;
-    j.shape = shape_of(j);
-    d->GetRaytracingAccelerationStructurePrebuildInfo(&in, &j.sizes);
     if (in.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) {
       const auto src = s.structures.find(j.source ? j.source : j.dest);
       // An update writes as many bytes as its source holds (D3D12: the output's memory is the
