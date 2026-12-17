@@ -356,6 +356,59 @@ bool is_shader(uint32_t type) {
          type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
 }
 
+// Priority inheritance for the pipeline makers. They run below normal, so the title's threads come
+// first; but in a run every pipeline is made because a draw or dispatch asked for it (compute ones
+// only at their first dispatch), and that draw or dispatch waits for it on one of the title's
+// threads (priority up to time-critical on this PC: run 1217-1922, 8 threads at 15, 14 at 10).
+// Below normal, the makers then waited behind every busy thread while the title waited on them
+// (that run: 88 pipelines compiled while flying, 14 waits up to 5 s, 58 s of dispatches in their
+// pipeline lookups). While any thread waits for a pipeline, every maker runs at the highest
+// waiting thread's priority (from normal up to highest); with none waiting, below normal again.
+class MakerPriority {
+ public:
+  // On a maker thread, at its start.
+  void join() {
+    HANDLE self = nullptr;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
+                    FALSE, 0);
+    std::lock_guard g(lock_);
+    SetThreadPriority(GetCurrentThread(), waiters_ ? level_ : THREAD_PRIORITY_BELOW_NORMAL);
+    if (self) makers_.push_back(self);
+  }
+  // Around a wait for a pipeline, on the waiting thread.
+  void enter() {
+    const int mine = GetThreadPriority(GetCurrentThread());
+    std::lock_guard g(lock_);
+    // At most highest: eight makers time-critical would hold every processor of this PC from the
+    // storage workers, the audio and the presenter (time-critical or highest) for the wait.
+    const int lent = std::clamp(mine, int{THREAD_PRIORITY_NORMAL}, int{THREAD_PRIORITY_HIGHEST});
+    const int want = std::max(waiters_++ ? level_ : THREAD_PRIORITY_BELOW_NORMAL, lent);
+    if (want != level_ || waiters_ == 1) set(want);
+  }
+  void leave() {
+    std::lock_guard g(lock_);
+    if (--waiters_ == 0) set(THREAD_PRIORITY_BELOW_NORMAL);
+  }
+
+ private:
+  void set(int level) {
+    level_ = level;
+    for (HANDLE h : makers_) SetThreadPriority(h, level);
+  }
+  std::mutex lock_;
+  std::vector<HANDLE> makers_;
+  int waiters_ = 0;
+  int level_ = THREAD_PRIORITY_BELOW_NORMAL;
+};
+MakerPriority& maker_priority() {
+  static MakerPriority* const m = new MakerPriority;
+  return *m;
+}
+struct WaitingForPipeline {
+  WaitingForPipeline() { maker_priority().enter(); }
+  ~WaitingForPipeline() { maker_priority().leave(); }
+};
+
 // Host compute pipelines are made by two worker threads, in the order asked for: the driver can
 // take very long over some programs (the game's watchdog ended the run while one was made on
 // its thread), and the game asks for about 2,700 at start-up (a thread each ran the driver out
@@ -369,7 +422,7 @@ class PipelineMaker {
       started_ = true;
       for (int k = 0; k < threads_; ++k) {
         std::thread([this] {
-          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+          maker_priority().join();  // below normal, raised while the title waits for a pipeline
           for (;;) {
             std::function<void()> next;
             {
@@ -968,7 +1021,10 @@ ID3D12PipelineState* host_pipeline(const void* object, const void** root_signatu
   std::unique_lock g(c.lock);
   if (!c.making.count(key)) return nullptr;  // not queued: failed, or its programs not compiled yet
   const uint64_t from = GetTickCount64();
-  c.made_signal.wait_for(g, std::chrono::milliseconds(wait_ms), [&] { return !c.making.count(key); });
+  {
+    WaitingForPipeline lend;
+    c.made_signal.wait_for(g, std::chrono::milliseconds(wait_ms), [&] { return !c.making.count(key); });
+  }
   const auto it = c.made.find(key);
   ID3D12PipelineState* made = it != c.made.end() ? it->second.Get() : nullptr;
   static std::atomic<int> told{0};
@@ -1027,6 +1083,7 @@ ID3D12PipelineState* host_compute_pipeline_waiting(const void* object, const voi
   const uint64_t until = (since ? since : start) + max_ms;
   const auto t0 = std::chrono::steady_clock::now();
   {
+    WaitingForPipeline lend;
     std::unique_lock g(g_compute_finished_lock);
     const uint64_t now = GetTickCount64();
     if (now < until) {
