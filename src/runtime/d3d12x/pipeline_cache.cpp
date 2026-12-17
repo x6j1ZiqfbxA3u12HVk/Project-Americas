@@ -124,6 +124,11 @@ ID3D12PipelineLibrary* library() {
 void save_locked() {
   Cache& c = cache();
   if (!c.library || !c.stored_since_save) return;
+  // Not under AMD's GPU profiler (run-game.ps1 -GpuProfile): run 1217-2307 found the library
+  // refused (0x887e0002, the driver's version) after profiled runs, compiled every pipeline anew
+  // and wrote its own 190 KiB library over the 2,700 pipelines of the user's runs.
+  static const bool profiled = GetEnvironmentVariableA("AMERICAS_RGP_PROFILE", nullptr, 0) != 0;
+  if (profiled) return;
   const SIZE_T size = c.library->GetSerializedSize();
   std::vector<uint8_t> bytes(size);
   if (!size || FAILED(c.library->Serialize(bytes.data(), size))) return;
