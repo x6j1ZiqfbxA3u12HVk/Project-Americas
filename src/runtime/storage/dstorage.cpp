@@ -728,13 +728,13 @@ void worker() {
     if (n % 1000 == 0) {
       logf("dstorage: %llu requests so far, %llu MiB, %llu failed (last %s); written to physical pages by number %llu MiB, to "
            "addresses in their views %llu MiB (to card pages %llu), elsewhere %llu MiB; read from memory %llu MiB (in physical pages' views %llu, on "
-           "card pages %llu)",
+           "card pages %llu); at %.1f s",
            static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_bytes.load() >> 20),
            static_cast<unsigned long long>(g_failures.load()),
            (request.options & kMemorySource) ? "from memory" : static_cast<const File*>(request.source)->name.c_str(),
            static_cast<unsigned long long>(g_flow.to_pages.load() >> 20), static_cast<unsigned long long>(g_flow.to_views.load() >> 20),
            static_cast<unsigned long long>(g_flow.views_to_card.load() >> 20), static_cast<unsigned long long>(g_flow.to_other.load() >> 20), static_cast<unsigned long long>(g_flow.from_memory.load() >> 20),
-           static_cast<unsigned long long>(g_flow.from_views.load() >> 20), static_cast<unsigned long long>(g_flow.from_card.load() >> 20));
+           static_cast<unsigned long long>(g_flow.from_views.load() >> 20), static_cast<unsigned long long>(g_flow.from_card.load() >> 20), run_seconds());
     }
     g_bytes.fetch_add(request.destination_size, std::memory_order_relaxed);
     if (FAILED(hr) && g_failures.fetch_add(1, std::memory_order_relaxed) < 16) {

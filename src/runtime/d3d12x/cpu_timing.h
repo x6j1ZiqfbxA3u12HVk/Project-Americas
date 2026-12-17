@@ -54,6 +54,8 @@ enum CpuPart : size_t {
   kCpuLevelsHeld,     // the upkeep: the dirty textures' held levels found (inside levels grown)
   kCpuShadowCopies,   // a bind's shadows refreshed: the copies (the cache lock, then the list's copies and barriers)
   kCpuLazyViewsFound, // of the views watched: the pages' views found (TitleMemory::views_of_pages, a walk of every view)
+  kCpuTableTileCalls, // the page table's flush: its tile mappings made on the queue, after the GPU memory's lock
+  kCpuStructureLockWait, // a ray-tracing structure's view: the wait for the ray-tracing state's lock (rt_structure_view)
   kCpuParts
 };
 

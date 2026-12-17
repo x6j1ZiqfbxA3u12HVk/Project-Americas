@@ -39,4 +39,8 @@ uint64_t audio_usec_now();
 // device, and for a failed setup the COM step that fails on it (audio_output.cpp).
 void audio_output_set_up(bool succeeded, void* device, uint32_t headphones, uint32_t device_changed, uint32_t force_stereo);
 
+// F10 (input/game_input.cpp): the title's sound muted if it plays, else played again (the process's
+// audio session on the title's output device, as AMERICAS_MUTE sets it at each setup).
+void audio_toggle_mute();
+
 }  // namespace am::rt::hle

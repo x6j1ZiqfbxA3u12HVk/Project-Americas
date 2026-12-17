@@ -99,6 +99,24 @@ starts with the number that decides it, read from that run.
   - **Before it is kept:** a census in one run (the key looked up and counted, the view still
     made as now) gives the hit rate. Keep it only above ~80%.
 
+- **Compared with pengvin (2026-12-17, `ref\pengvin` d3d12x/slot_map.rs, release_slots.rs,
+  descriptors/).** pengvin translates a descriptor when the title writes it (`view_written`:
+  native words published into the slot, the words -> image record kept in 64 lock-sharded maps)
+  and never at a bind; its GPU reads the slots as they are. Its lookups (`view_of`) go through a
+  per-thread two-way cache of 2048 sets keyed by the 32 bytes of words, validated by two global
+  generations (`VIEW_GEN` for hits, bumped when a record is replaced or removed; `VIEW_ANY_GEN`
+  for misses, bumped on any change). Our path already has the same shape: the title's view calls
+  are made at the call (22.7M in run 1217-1947) and its table fills copy the record's view
+  (78.1M of 78.2M entries copied). So the words-keyed cache of item B would repeat what the
+  records do.
+- **What run 1217-1947 (benchmark baseline) showed instead:** of the buffer views' 48.5 s finding
+  their host buffer, 34.2 s was waiting for the GPU memory's lock, and flush_page_table held that
+  lock alone 13.4 s of the 15.8 s anyone held it (longest 258 ms): its UpdateTileMappings calls
+  were made under it. pengvin keeps its shard locks around map updates only. **Done instead of B:**
+  the tile mappings are planned under the lock and made on the queue after it (in plan order,
+  under g_tile_queue); a lookup needs which buffer covers an address, never the tile under it.
+  B stays dropped unless the lookups still cost most after that.
+
 ### C. Raw and typed views off their alignment (run 1217-0117: raw 54,685 views copied 15.7 GiB, typed 4,040 copied 9.0 GiB)
 - **Decides:** the run's "shadows by kind" (the CBV shadows, 3.7M views, should be gone since
   013b0bf) and AMERICAS_GPU_TIMING's "buffer views' shadow copies". Under ~5 ms/s of GPU, drop it.

@@ -121,6 +121,18 @@ void log_line(const std::string& line) {
   ReleaseSRWLockExclusive(&g_lock);
 }
 
+double run_seconds() {
+  static const uint64_t created = [] {
+    FILETIME c{}, e{}, k{}, u{};
+    GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+    return (uint64_t{c.dwHighDateTime} << 32) | c.dwLowDateTime;
+  }();
+  FILETIME now{};
+  GetSystemTimePreciseAsFileTime(&now);
+  const uint64_t t = (uint64_t{now.dwHighDateTime} << 32) | now.dwLowDateTime;
+  return t > created ? static_cast<double>(t - created) / 1e7 : 0.0;
+}
+
 void logf(const char* format, ...) {
   // Lines of any length (the frame's memory line passed 2,048 bytes and lost its tail: what
   // the targets' title memory is and the ledger's largest reasons).

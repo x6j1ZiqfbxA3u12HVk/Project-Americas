@@ -124,6 +124,10 @@ struct AloneHold {
 #define AM_MEMORY_ALONE(var, mutex)                       \
   static HoldSite var##_site{__func__, __LINE__};         \
   AloneHold var { mutex, var##_site }
+// Tile mappings on the host queue, in the order they were planned under the GPU memory's lock:
+// taken before that lock is let go and held while the calls are made (GpuMemory::tile_calls).
+// After the memory's lock where both are held; never the memory's lock while holding it.
+std::mutex g_tile_queue;
 // (AMERICAS_CPU_TIMING) allocation(): its spans known by base (two queries) or walked again, and
 // the regions walked.
 std::atomic<uint64_t> g_spans{0}, g_span_ticks{0};  // allocation_span's queries
@@ -341,18 +345,28 @@ struct GpuMemory {
     if (e && lazy_ids[(e >> 16) & 0xFFFF].load(std::memory_order_relaxed)) want_lazy(e);
   }
   uint64_t va_mapped = 0;  // mirror pages showing a tile (the memory line)
+  // Tile mappings planned under lock and made on the host queue once it is let go
+  // (flush_page_table: in plan order, under g_tile_queue). UpdateTileMappings is a queue call
+  // that can take milliseconds, and every recording thread's buffer lookups waited for the lock it
+  // was made under (run 1217-1947: flush_page_table held the lock alone 13.4 s, the lookups waited
+  // 34.2 s). A lookup asks which buffer covers an address, never which tile is under it. `heap`
+  // null: the pages mapped to nothing; else each page onto the heap's tile in `offsets`.
+  struct TileCall {
+    ComPtr<ID3D12Resource> resource;
+    ComPtr<ID3D12Heap> heap;
+    std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
+    std::vector<UINT> offsets;
+    const char* what = nullptr;
+  };
+  std::vector<TileCall> tile_calls;
   // The mirror's pages in `pages` onto the tiles their entries' lazy pages have now (none: null),
-  // on the host queue. Under lock.
-  void remap_va(std::vector<uint64_t>& pages, ID3D12CommandQueue* queue) {
+  // planned in tile_calls. Under lock.
+  void remap_va(std::vector<uint64_t>& pages) {
     if (pages.empty()) return;
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-    struct Group {
-      std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
-      std::vector<UINT> offsets;
-    };
-    std::map<std::pair<uint64_t, int32_t>, Group> maps;  // by segment and tile heap
-    std::map<uint64_t, Group> nulls;                     // by segment
+    std::map<std::pair<uint64_t, int32_t>, TileCall> maps;  // by segment and tile heap
+    std::map<uint64_t, TileCall> nulls;                     // by segment
     {
       std::lock_guard p(pending_lock);
       for (const uint64_t page : pages) {
@@ -378,7 +392,7 @@ struct GpuMemory {
               --va_mapped;
             }
           } else {
-            Group& g = maps[{seg, t / static_cast<int32_t>(kTilesPerHeap)}];
+            TileCall& g = maps[{seg, t / static_cast<int32_t>(kTilesPerHeap)}];
             g.at.push_back(at);
             g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
             if (now == va_tile.end()) ++va_mapped;
@@ -388,27 +402,15 @@ struct GpuMemory {
       }
     }
     for (auto& [seg, g] : nulls) {
-      const UINT count = static_cast<UINT>(g.at.size());
-      std::vector<D3D12_TILE_REGION_SIZE> ones(count, D3D12_TILE_REGION_SIZE{1, FALSE, 0, 0, 0});
-      std::vector<D3D12_TILE_RANGE_FLAGS> flags(count, D3D12_TILE_RANGE_FLAG_NULL);
-      std::vector<UINT> counts(count, 1u);
-      queue->UpdateTileMappings(va_segments[seg].Get(), count, g.at.data(), ones.data(), nullptr, count, flags.data(), nullptr, counts.data(),
-                                D3D12_TILE_MAPPING_FLAG_NONE);
-      present::check_queue_removed(queue, "UpdateTileMappings (address space pages to null)", [&] {
-        return present::describe_tiles(va_segments[seg].Get(), count, g.at.data(), ones.data(), nullptr, count, flags.data(), nullptr,
-                                       counts.data());
-      });
+      g.resource = va_segments[seg];
+      g.what = "UpdateTileMappings (address space pages to null)";
+      tile_calls.push_back(std::move(g));
     }
     for (auto& [key, g] : maps) {
-      const UINT count = static_cast<UINT>(g.at.size());
-      std::vector<D3D12_TILE_REGION_SIZE> ones(count, D3D12_TILE_REGION_SIZE{1, FALSE, 0, 0, 0});
-      std::vector<UINT> counts(count, 1u);
-      queue->UpdateTileMappings(va_segments[key.first].Get(), count, g.at.data(), ones.data(), tile_heaps[key.second].heap.Get(), count, nullptr,
-                                g.offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
-      present::check_queue_removed(queue, "UpdateTileMappings (address space pages)", [&] {
-        return present::describe_tiles(va_segments[key.first].Get(), count, g.at.data(), ones.data(), tile_heaps[key.second].heap.Get(), count,
-                                       nullptr, g.offsets.data(), counts.data());
-      });
+      g.resource = va_segments[key.first];
+      g.heap = tile_heaps[key.second].heap;
+      g.what = "UpdateTileMappings (address space pages)";
+      tile_calls.push_back(std::move(g));
     }
   }
   // Which pages of the GPU's address space show each pool page (by its entry value: the pool's
@@ -897,19 +899,17 @@ struct GpuMemory {
     if (!gpu) return;
     std::vector<uint32_t> retiled;  // entries whose tile changed: the mirror pages showing them follow
     // One call per buffer and heap (mapping) or per buffer (unmapping).
-    struct Group {
-      std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
-      std::vector<UINT> offsets;
-    };
-    std::map<std::pair<ID3D12Resource*, int32_t>, Group> maps;
-    std::map<ID3D12Resource*, Group> unmaps;
+    std::map<std::pair<ID3D12Resource*, int32_t>, TileCall> maps;
+    std::map<ID3D12Resource*, TileCall> unmaps;
     for (const uint32_t e : unmap) {
       const auto w = lazy_by_window.find(e >> 16);
       if (w == lazy_by_window.end()) continue;
       LazyChunk& c = lazy_chunks[w->second];
       const uint32_t page = e & 0xFFFF;
       if (page >= c.pages || c.tile[page] < 0 || c.home[page]) continue;  // a card page stays while the page lives there
-      unmaps[c.vram.Get()].at.push_back({page, 0, 0, 0});
+      TileCall& u = unmaps[c.vram.Get()];
+      u.resource = c.vram;
+      u.at.push_back({page, 0, 0, 0});
       retiled.push_back(e);
       --tiles_used[tile_heaps[c.tile[page] / kTilesPerHeap].kind];
       // A later mapping of it comes after this unmapping on the queue; a card page is written by
@@ -934,7 +934,8 @@ struct GpuMemory {
       free_tiles.pop_back();
       c.tile[page] = t;
       ++tiles_used[tile_heaps[t / kTilesPerHeap].kind];
-      Group& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+      TileCall& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+      g.resource = c.vram;
       g.at.push_back({page, 0, 0, 0});
       g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
       mark_lazy(c, w->second, page, true);  // its bytes, before work that reads it
@@ -952,7 +953,8 @@ struct GpuMemory {
       const uint32_t page = e & 0xFFFF;
       if (page >= c.pages || !c.home[page] || c.tile[page] < 0 || !c.vram) continue;
       const int32_t t = c.tile[page];
-      Group& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+      TileCall& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+      g.resource = c.vram;
       g.at.push_back({page, 0, 0, 0});
       g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
       retiled.push_back(e);
@@ -998,7 +1000,8 @@ struct GpuMemory {
           --tiles_used[tile_heaps[h].kind];
           ++tiles_used[tile_heaps[t / kTilesPerHeap].kind];
           c.tile[k] = t;
-          Group& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+          TileCall& g = maps[{c.vram.Get(), t / static_cast<int32_t>(kTilesPerHeap)}];
+          g.resource = c.vram;
           g.at.push_back({k, 0, 0, 0});
           g.offsets.push_back(static_cast<UINT>(t % kTilesPerHeap));
           mark_lazy(c, chunk, k, true);
@@ -1034,25 +1037,15 @@ struct GpuMemory {
       va_now.swap(va_changes);
     }
     for (auto& [resource, g] : unmaps) {
-      const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
-      const UINT count = static_cast<UINT>(g.at.size());
-      gpu->queue->UpdateTileMappings(resource, count, g.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count,
-                                     D3D12_TILE_MAPPING_FLAG_NONE);
-      present::check_queue_removed(gpu->queue.Get(), "UpdateTileMappings (pages to null)", [&] {
-        return present::describe_tiles(resource, count, g.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count);
-      });
+      g.what = "UpdateTileMappings (pages to null)";
+      tile_calls.push_back(std::move(g));
     }
     for (auto& [key, g] : maps) {
-      const std::vector<UINT> ones(g.at.size(), 1u);
-      gpu->queue->UpdateTileMappings(key.first, static_cast<UINT>(g.at.size()), g.at.data(), nullptr, tile_heaps[key.second].heap.Get(),
-                                     static_cast<UINT>(g.offsets.size()), nullptr, g.offsets.data(), ones.data(),
-                                     D3D12_TILE_MAPPING_FLAG_NONE);
-      present::check_queue_removed(gpu->queue.Get(), "UpdateTileMappings (pages)", [&] {
-        return present::describe_tiles(key.first, static_cast<UINT>(g.at.size()), g.at.data(), nullptr, tile_heaps[key.second].heap.Get(),
-                                       static_cast<UINT>(g.offsets.size()), nullptr, g.offsets.data(), ones.data());
-      });
+      g.heap = tile_heaps[key.second].heap;
+      g.what = "UpdateTileMappings (pages)";
+      tile_calls.push_back(std::move(g));
     }
-    remap_va(va_now, gpu->queue.Get());
+    remap_va(va_now);
   }
   std::vector<LazyCopy> take_lazy() {
     std::vector<LazyCopy> plan;
@@ -1468,6 +1461,7 @@ struct GpuMemory {
               ++pages_again;
             }
           }
+          std::lock_guard q(g_tile_queue);  // after the flushes planned before it
           for (auto& [h, g] : by_heap) {
             const std::vector<UINT> ones(g.first.size(), 1u);
             gpu->queue->UpdateTileMappings(c.vram.Get(), static_cast<UINT>(g.first.size()), g.first.data(), nullptr,
@@ -3832,6 +3826,8 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   GpuMemory* flushing = nullptr;  // the entries' upload, after the memory's lock (GpuMemory::flush)
   ComPtr<ID3D12Device3> flush_device;
   ComPtr<ID3D12Resource> flush_table;
+  std::vector<GpuMemory::TileCall> tile_calls;
+  std::unique_lock<std::mutex> tile_queue(g_tile_queue, std::defer_lock);
   {
     uint64_t c0 = cpu_timing_start();
     AM_MEMORY_ALONE(g, memory().lock);
@@ -3854,10 +3850,41 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
       flush_table = m->table;
       unmapped.swap(m->home_unmapped);
       given_back.swap(m->tiles_given_back_now);
+      tile_calls.swap(m->tile_calls);
+      // Taken even with no calls of our own: work this submission records may use tiles another
+      // flush planned (lazy copies into them), so it waits until that flush's calls are made.
+      tile_queue.lock();
       if (present::HostGpu* gpu = present::host_gpu()) {
         std::erase_if(m->tiles_retiring, [gpu](const auto& r) { return gpu->done(r.first); });
       }
     }
+  }
+  if (tile_queue.owns_lock()) {
+    const uint64_t c0 = cpu_timing_start();
+    if (present::HostGpu* gpu = present::host_gpu()) {
+      ID3D12CommandQueue* queue = gpu->queue.Get();
+      for (const GpuMemory::TileCall& t : tile_calls) {
+        const UINT count = static_cast<UINT>(t.at.size());
+        if (!count || !t.resource) continue;
+        if (!t.heap) {
+          const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
+          queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count,
+                                    D3D12_TILE_MAPPING_FLAG_NONE);
+          present::check_queue_removed(queue, t.what, [&] {
+            return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count);
+          });
+          continue;
+        }
+        const std::vector<UINT> ones(count, 1u);
+        queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data(),
+                                  D3D12_TILE_MAPPING_FLAG_NONE);
+        present::check_queue_removed(queue, t.what, [&] {
+          return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data());
+        });
+      }
+    }
+    tile_queue.unlock();
+    cpu_timing_stop(kCpuTableTileCalls, c0);
   }
   if (flushing && flush_device && flush_table) {
     const uint64_t c0 = cpu_timing_start();

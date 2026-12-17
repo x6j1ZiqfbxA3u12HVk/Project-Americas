@@ -165,6 +165,16 @@ constexpr uint32_t kScriptedCamera = 0x019286a9;  // DEFAULT_SCRIPTED_CAMERA
 constexpr float kFov = 60.0f;
 constexpr double kSettleSeconds = 20, kLogEvery = 5;
 constexpr double kArriveMetres = 5;    // the player is at the start within this
+// A player the title put elsewhere once the place loaded is sent again, after kResendSeconds, at
+// most kMostSends times in all: run 1217-2008 sent them nine times in a few seconds and the title
+// faulted in its own code; a title that keeps them elsewhere ends the run with that verdict.
+constexpr double kResendSeconds = 5;
+// The first send waits until the title has placed the player itself: standing within kStillMetres
+// for kStillSeconds with the collision around them loaded. Runs 1217-2008 and 2013 sent them while
+// the title was still moving them to their save position: it moved them back as the teleport
+// ended, refused the sends after it and faulted.
+constexpr double kStillSeconds = 10, kStillMetres = 1;
+constexpr uint32_t kMostSends = 4;
 constexpr double kElsewhereMetres = 30;  // the rendered camera this far from every recent placed pose: not ours
 
 enum NativeId : uint32_t {
@@ -315,6 +325,9 @@ struct Flight {
   size_t area = SIZE_MAX;
   double phase_since = 0;  // when the teleport or the load began
   uint32_t retakes = 0;
+  uint32_t sends = 0;  // teleports asked (kMostSends)
+  double still_since = 0;  // the player standing at still_at since (kStillSeconds)
+  double still_at[3] = {};
   // The rendered camera against the last poses placed (it shows a frame or two late).
   float placed[4][3] = {};
   uint32_t placed_count = 0;
@@ -504,17 +517,26 @@ void teleport(Flight& f) {
   const Area& a = g_areas[0];
   uint64_t v0 = 0, v1 = 0;
   vector_cells(a.player, v0, v1);
+  player(f);  // (the title may have made the player's ped again since the last send)
   call(kFreeze, {f.ped[0], f.ped[1], 0}, 0);
+  ++f.sends;
   call(kStartTeleport, {0, v0, v1, bits(a.poses[0].heading * 3.14159265358979f / 180.0f), 0, 0, 0, 0, 0}, 0);
   f.state = State::kTeleporting;
   f.phase_since = f.logged = now_seconds();
   logf("bench: the player sent to (%.1f, %.1f, %.1f)", a.player[0], a.player[1], a.player[2]);
 }
 
-double from_start(const Flight& f) {
+void position(const Flight& f, double out[3]) {
   const Cells at = call(kEntityCoords, {f.ped[0], f.ped[1], 1}, 2);
-  const double dx = from_bits(at.v[0]) - g_areas[0].player[0], dy = from_bits(at.v[0] >> 32) - g_areas[0].player[1],
-               dz = from_bits(at.v[1]) - g_areas[0].player[2];
+  out[0] = from_bits(at.v[0]);
+  out[1] = from_bits(at.v[0] >> 32);
+  out[2] = from_bits(at.v[1]);
+}
+
+double from_start(const Flight& f) {
+  double at[3];
+  position(f, at);
+  const double dx = at[0] - g_areas[0].player[0], dy = at[1] - g_areas[0].player[1], dz = at[2] - g_areas[0].player[2];
   return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
@@ -631,10 +653,24 @@ void tick(uint32_t frame) {
       }
       if (!f.settle_since) {
         f.settle_since = now;
-        logf("bench: the player is in the world (title frame %u); the benchmark starts in %.0f s", frame, kSettleSeconds);
+        logf("bench: the player is in the world (title frame %u, at %.1f s); the benchmark starts in %.0f s", frame, run_seconds(), kSettleSeconds);
       }
       if (now - f.settle_since < kSettleSeconds) return;
       player(f);
+      if (g_areas[0].has_player) {
+        double at[3];
+        position(f, at);
+        const double dx = at[0] - f.still_at[0], dy = at[1] - f.still_at[1], dz = at[2] - f.still_at[2];
+        const bool loaded = (call(kCollisionLoaded, {f.ped[0], f.ped[1]}, 1).v[0] & 0xFF) != 0;
+        if (!f.still_since || !loaded || std::sqrt(dx * dx + dy * dy + dz * dz) > kStillMetres) {
+          f.still_since = now;
+          std::copy(at, at + 3, f.still_at);
+          return;
+        }
+        if (now - f.still_since < kStillSeconds) return;
+        logf("bench: the player has stood at (%.1f, %.1f, %.1f) for %.0f s, %.0f s after entering the world", at[0], at[1], at[2],
+             now - f.still_since, now - f.settle_since);
+      }
       conditions(f, true);
       if (g_areas[0].has_player) return teleport(f);
       return begin(f);
@@ -654,13 +690,18 @@ void tick(uint32_t frame) {
       }
       return;
     case State::kLoading: {
+      player(f);  // the ped the title has now, not the one at the send
       const bool loaded = (call(kCollisionLoaded, {f.ped[0], f.ped[1]}, 1).v[0] & 0xFF) != 0;
       const double off = from_start(f);
       if (loaded && off <= kArriveMetres) {
         logf("bench: the place loaded after %.1f s (the player %.1f m from it)", now - f.phase_since, off);
         return begin(f);
       }
-      if (loaded) {  // the title put the player elsewhere (its save position): again
+      if (loaded && now - f.phase_since >= kResendSeconds) {  // the title put the player elsewhere (its save position)
+        if (f.sends >= kMostSends) {
+          logf("bench: the player is %.0f m from the start after %u sends", off, f.sends);
+          return finish(f, "the title kept the player away from the start");
+        }
         logf("bench: the player is %.0f m from the start once loaded: sent again", off);
         return teleport(f);
       }

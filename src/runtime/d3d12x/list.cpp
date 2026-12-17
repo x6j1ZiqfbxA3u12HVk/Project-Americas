@@ -5965,8 +5965,8 @@ static void log_frame_pacing() {
   last = now.QuadPart;
   const double span = static_cast<double>(now.QuadPart - window) / static_cast<double>(frequency);
   if (span < 5.0) return;
-  logf("frames: %llu in %.1f s (%.1f a second), the longest %.0f ms, %llu over 66.7 ms (under 15 a second)", static_cast<unsigned long long>(frames),
-       span, static_cast<double>(frames) / span, longest, static_cast<unsigned long long>(slow));
+  logf("frames: %llu in %.1f s (%.1f a second), the longest %.0f ms, %llu over 66.7 ms (under 15 a second); at %.1f s", static_cast<unsigned long long>(frames),
+       span, static_cast<double>(frames) / span, longest, static_cast<unsigned long long>(slow), run_seconds());
   // AMERICAS_TRACE_FRAMES=fps:N: in the world (the world frame seen) and at N a second or more.
   frame_traced();  // reads the setting
   if (g_trace_at_fps > 0 && static_cast<double>(frames) / span >= g_trace_at_fps && g_world_summary.load() != UINT64_MAX) {
@@ -6474,7 +6474,7 @@ void cpu_timing_report(bool now) {
                                                             "(table fills: slots copied or made)", "(table fills: a slot's users noted)",
                                                             "(indirect: pages wanted)", "(indirect: DRED names)", "(table fills: lock wait)",
                                                             "(uploads: dirty walk)", "(uploads: held levels found)", "(native tables: shadows' copies)",
-                                                            "(lazy copies: views found)"};
+                                                            "(lazy copies: views found)", "(page table: tile calls, the lock let go)", "(structure views: lock wait)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

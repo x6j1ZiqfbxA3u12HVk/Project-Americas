@@ -50,6 +50,7 @@
 #include "host/dxc_compile.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/commands.h"
+#include "runtime/d3d12x/cpu_timing.h"
 #include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/memory_ledger.h"
 #include "runtime/log.h"
@@ -2216,7 +2217,9 @@ bool rt_structure_view(const void* heap, uint32_t slot, uint64_t title, D3D12_CP
   ID3D12Device5* d = dxr_device();
   if (!d) return false;
   State& s = state();
+  const uint64_t waited = cpu_timing_start();
   std::lock_guard g(s.lock);
+  cpu_timing_stop(kCpuStructureLockWait, waited);
   begin(s);
   const std::pair<const void*, uint32_t> key(heap, slot);
   if (const auto shows = s.slot_shows.find(key); shows == s.slot_shows.end() || shows->second != title) {
