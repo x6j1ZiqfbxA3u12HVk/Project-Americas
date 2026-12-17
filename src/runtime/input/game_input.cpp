@@ -324,12 +324,18 @@ PadState stand_in(const std::vector<KeyState>& keys) {
     int vk;
     uint32_t button;
   };
+  // The user's control map (issue #20), as far as a pad button means the same: Shift sprint (A),
+  // R reload / melee (B), Space jump / climb (X), F enter vehicle (Y), Tab weapon wheel (LB), Q cover
+  // (RB), Ctrl crouch (LS), C look behind (RS), Caps focus (LS+RS), Esc and P pause (Menu), M map
+  // (View), N and Up the phone (d-pad up), E interact (d-pad right). The PC-only actions (G quick
+  // throw, T detonate, X holster, Z radar, B ping, V camera, the wheel's weapons, Left switch
+  // shoulder) have no pad button: they need the title's own keyboard device (#20).
   static const Key kMap[] = {
       {VK_LSHIFT, kA},       {VK_RSHIFT, kA},        {VK_RETURN, kA},       {'R', kB},
-      {VK_BACK, kB},         {VK_SPACE, kX},         {'X', kX},             {'F', kY},
+      {VK_BACK, kB},         {VK_SPACE, kX},         {'F', kY},
       {VK_TAB, kLeftShoulder}, {'Q', kRightShoulder}, {VK_LCONTROL, kLeftStick}, {VK_RCONTROL, kLeftStick},
-      {'C', kRightStick},    {VK_CAPITAL, kLeftStick | kRightStick}, {VK_ESCAPE, kMenu}, {'V', kView},
-      {VK_UP, kUp},          {VK_DOWN, kDown},       {VK_LEFT, kLeft},      {VK_RIGHT, kRight},
+      {'C', kRightStick},    {VK_CAPITAL, kLeftStick | kRightStick}, {VK_ESCAPE, kMenu}, {'P', kMenu}, {'M', kView},
+      {VK_UP, kUp},          {'N', kUp},             {VK_DOWN, kDown},      {VK_LEFT, kLeft},      {VK_RIGHT, kRight},
       {'E', kRight},
   };
   PadState p;

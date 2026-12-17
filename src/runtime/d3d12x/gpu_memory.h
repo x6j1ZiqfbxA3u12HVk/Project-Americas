@@ -136,6 +136,11 @@ void release_view_slot(uint32_t index);
 // A slot whose view nothing was given (no table, heap or copy named it): free again at once, no
 // release pass of the native heaps (whose pass would make null the copies of the slot's next view).
 void release_unused_view_slot(uint32_t index);
+// The same for several slots in one hold of the memory's lock: every hold of it alone makes the
+// host lookups wait (run 1216-1338: 1.69M single releases, the lookups waited 25.8 s in all).
+void release_unused_view_slots(const uint32_t* views, size_t count);
+// Up to `count` helper slots (allocate_helper_view_slot) in one hold of the lock; how many it took.
+size_t allocate_helper_view_slots(size_t count, uint32_t* views, D3D12_CPU_DESCRIPTOR_HANDLE* handles);
 // Records the page table's pending updates into `list` (before work that reads them): the
 // runtime does it in each submission's upkeep (upkeep_for_submission), tests on their lists.
 void flush_page_table(ID3D12GraphicsCommandList* list);

@@ -544,7 +544,8 @@ struct GpuMemory {
   std::vector<uint32_t> home_maps;          // entries whose card page the next flush maps in their chunk
   std::vector<uint64_t> home_live_pages;    // GPU pages showing card pages mapped at this flush: their textures told after it
   std::vector<uint64_t> home_named;         // CPU views given card pages' entries since the last flush (pending_lock)
-  uint64_t home_bytes = 0, homes_now = 0, home_writes = 0, homes_lost = 0;
+  uint64_t home_bytes = 0, homes_now = 0, homes_lost = 0;
+  std::atomic<uint64_t> home_writes{0};  // counted under the lock shared too (card_home_write's page that has its card page)
   // One home (memory-plan.md 11, the move: card_home_move): pages moved to the card, and moves
   // refused because the page's copy holds GPU writes, copies being recorded read it, an upload plan
   // has it, or there was no card page.
@@ -2406,6 +2407,24 @@ bool card_home_write(int64_t code, uint64_t offset, const uint8_t* data, uint64_
   const uint64_t chunk = index / GpuMemory::kLazyChunkPages, page = index % GpuMemory::kLazyChunkPages;
   uint8_t* p = nullptr;
   {
+    // A page that has its card page already (most writes: run 1216-1338 held the lock alone 217k
+    // times here, the host lookups waiting behind each) is only read: the lock shared.
+    std::shared_lock g(m.lock);
+    GpuMemory* r = m.started && m.usable && !m.lost ? &m : nullptr;  // (not ready(): it may start or rebuild, a change)
+    if (r && r->homes_on) {
+      const auto it = r->lazy_chunks.find(chunk);
+      if (it != r->lazy_chunks.end() && it->second.window != UINT32_MAX && it->second.vram && page < it->second.pages && it->second.home[page] &&
+          it->second.tile[page] >= 0) {
+        p = r->home_cpu(it->second.tile[page]);
+        if (p) r->home_writes.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+  if (p) {
+    std::memcpy(p + offset, data, size);
+    return true;
+  }
+  {
     AM_MEMORY_ALONE(g, m.lock);
     GpuMemory* r = ready();
     if (!r || !r->homes_on || r->lazy_window(chunk) == UINT32_MAX) return false;
@@ -3127,6 +3146,31 @@ void release_unused_view_slot(uint32_t index) {
   if (GpuMemory* m = ready()) m->release_view(index);
 }
 
+void release_unused_view_slots(const uint32_t* views, size_t count) {
+  if (!count) return;
+  for (size_t k = 0; k < count; ++k) {
+    if (views[k]) copy_back_view_released(views[k]);
+  }
+  AM_MEMORY_ALONE(g, memory().lock);
+  if (GpuMemory* m = ready()) {
+    for (size_t k = 0; k < count; ++k) {
+      if (views[k]) m->release_view(views[k]);
+    }
+  }
+}
+
+size_t allocate_helper_view_slots(size_t count, uint32_t* views, D3D12_CPU_DESCRIPTOR_HANDLE* handles) {
+  if (!count) return 0;
+  AM_MEMORY_ALONE(g, memory().lock);
+  GpuMemory* m = ready();
+  if (!m) return 0;
+  size_t n = 0;
+  for (; n < count; ++n) {
+    if (!(views[n] = m->allocate_helper_view(&handles[n]))) break;
+  }
+  return n;
+}
+
 namespace {
 
 // Drops the runs' pages in [first, first + count), cutting the runs that reach into it.
@@ -3350,6 +3394,9 @@ void lazy_pool_gpu_wrote(uint64_t address, uint64_t size) {
 }
 
 void lazy_pool_pages_written(const int64_t* codes, uint64_t count) {
+  // Most writes name no lazy-pool page (codes -2 and below): no hold of the lock for them (run
+  // 1216-1338: 547k holds alone here, each one making every host lookup wait).
+  if (std::none_of(codes, codes + count, [](int64_t c) { return c <= -2; })) return;
   GpuMemory& m = memory();
   AM_MEMORY_ALONE(g, m.lock);
   if (m.lazy_chunks.empty()) return;
@@ -3393,7 +3440,7 @@ void lazy_pool_range_written(uint64_t address, uint64_t size) {
   }
   {
     GpuMemory& m = memory();
-    AM_MEMORY_ALONE(g, m.lock);
+    std::shared_lock g(m.lock);  // a read: shared, as the lookups (held alone it made them all wait)
     if (m.lazy_chunks.empty()) return;
   }
   const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
@@ -3899,7 +3946,7 @@ std::string gpu_memory_counts() {
          std::to_string(not_shown[0]) + ", lazy without a tile " + std::to_string(not_shown[1]) + ", unmapped " + std::to_string(not_shown[2]) +
          "); card pages: " + (m.homes_on ? std::to_string(m.homes_now) + " title pages (" + format_bytes(m.homes_now * kPage) + "), heaps " +
                                                  format_bytes(m.home_bytes) + ", " + std::to_string(m.free_home_tiles.size()) + " free, " +
-                                                 std::to_string(m.home_retiring.size()) + " waiting for the GPU, " + std::to_string(m.home_writes) +
+                                                 std::to_string(m.home_retiring.size()) + " waiting for the GPU, " + std::to_string(m.home_writes.load(std::memory_order_relaxed)) +
                                                  " writes" + (m.homes_lost ? ", " + std::to_string(m.homes_lost) + " lost with a device" : "") +
                                                  ", moved from RAM " + std::to_string(m.moves) + " (refused: GPU writes in the copy " +
                                                  std::to_string(m.moves_refused[0]) + ", copies being recorded " + std::to_string(m.moves_refused[1]) +

@@ -1667,6 +1667,13 @@ void take_released(Native& n) {
   }
 }
 
+// The range type a heap slot of class CBV is made as: the raw view lifted programs read it by
+// (kRangeRawCbv). Every lifted program's table CBVs are raw buffers (the installed .rs files hold no
+// table CBV range: 10,822 raw ones in 4,231 programs, 2026-12-17), so a CBV made as a CBV is made
+// again at its first bind: 11.7M slots made again of the same words in run 1217-0106, where 3.0M
+// before the raw CBVs (run 1216-2122). Root CBVs take no heap slot.
+constexpr uint32_t kHeapCbvType = kRangeRawCbv;
+
 // What a slot a scan found changed is made as: a structure's or a typed buffer's as before (its
 // bind said so), or its words unchanged since it was made; a buffer view as the title made it; else
 // what the slot was made as before (a table's range type); else an SRV (what e7afa6cb declares for each of the 16 textures it picks by
@@ -1681,7 +1688,7 @@ uint32_t scan_type(const HostHeap& h, uint32_t i, const uint32_t* w) {
   // over as the title's type, a list already recorded read it as a type its range does not have).
   if (made && std::memcmp(h.words(i), w, h.size) == 0) return made - 1;
   BufferView b;
-  if (buffer_of(w, &b)) return b.kind;
+  if (buffer_of(w, &b)) return b.kind == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? kHeapCbvType : b.kind;
   return s.made ? s.made - 1 : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 }
 
@@ -2047,9 +2054,18 @@ bool made_for(const HostHeap& h, uint32_t i, uint32_t want) {
 }
 
 // The range type a slot of class `type` is made as from its words: a structure's record as a
-// structure (its view follows the builds: rt_structure_view), else `type`.
+// structure (its view follows the builds: rt_structure_view), a CBV as kHeapCbvType, else `type`.
 uint32_t make_type_of(const uint32_t* w, uint32_t type) {
+  if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) return kHeapCbvType;
   return type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && w[0] == kRecordMagic && (w[1] & 0xFFFF) == kRecordStructure ? kRangeStructure : type;
+}
+
+// Whether a slot made as range type `made` serves a slot of make type `want`: the same view class,
+// and a raw CBV only for a raw CBV (its view, a raw SRV of the CBV's bytes, is not the SRV a V#
+// of the same words makes).
+bool same_make_class(uint32_t made, uint32_t want) {
+  if ((made == kRangeRawCbv) != (want == kRangeRawCbv)) return false;
+  return range_view_type(made) == range_view_type(want);
 }
 
 // Slot r of `from` holds the view of title words `w` (it was made from them on this device), as a
@@ -2059,7 +2075,7 @@ bool holds(const HostHeap& from, uint32_t r, const uint32_t* w, int cls) {
   const Slot& s = from.slots[r];
   const uint32_t made = s.made;
   if (!made || made == kRangeStructure + 1 || !source_current(s)) return false;
-  if (cls >= 0 && range_view_type(made - 1) != static_cast<uint32_t>(cls)) return false;
+  if (cls >= 0 && !same_make_class(made - 1, static_cast<uint32_t>(cls))) return false;
   return std::memcmp(from.words(r), w, from.size) == 0;
 }
 
@@ -2233,10 +2249,11 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
       const FillEntry& e = entries[k];
       const uint32_t i = first + e.slot;
       if (i >= h->count || e.run > 2) continue;
-      const uint32_t cls = kClass[e.run];
+      const uint32_t run_class = kClass[e.run];
+      const uint32_t cls = run_class == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? kHeapCbvType : run_class;  // as the record's slot is made
       uint32_t w[8] = {};
       if (!read_title(h->address + uint64_t{i} * 32, w, 32)) continue;
-      const uint32_t type = make_type_of(w, cls);
+      const uint32_t type = make_type_of(w, run_class);
       uint32_t j = 0;
       HostHeap* from = heap_at(n, e.record, &j);  // (the image's null records too: copied when their view was made)
       if (from && from->type == h->type && type != kRangeStructure && usable(*from, generation) && !(from == h && j == i)) {
@@ -2250,7 +2267,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
         // names): made now as the run's class, then copied. One made as another class (a view read
         // both ways) is left as it is; the table's slot made from the words.
         const uint32_t made = from->slots[j].made;
-        if (!made || range_view_type(made - 1) == cls) {
+        if (!made || same_make_class(made - 1, cls)) {
           make_shared_slot(n, *from, j, cls);
           if (holds(*from, j, w, static_cast<int>(cls))) {
             copy_slot(n, *h, i, *from, j, false);

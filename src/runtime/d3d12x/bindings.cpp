@@ -430,9 +430,10 @@ std::atomic<uint64_t> g_later_count{0};
 void Bindings::reclaim() {
   present::HostGpu* gpu = present::host_gpu();
   std::vector<ComPtr<ID3D12Resource>> dead;
-  std::erase_if(retired, [this, gpu, &dead](Retired& r) {
+  std::vector<uint32_t> free_views;  // given back together below: one hold of the memory's lock
+  std::erase_if(retired, [this, gpu, &dead, &free_views](Retired& r) {
     if (r.fence == kPending || !gpu->done(r.fence)) return false;
-    for (const uint32_t view : r.views) release_unused_view_slot(view);  // (no native heap copies helper slots)
+    free_views.insert(free_views.end(), r.views.begin(), r.views.end());  // (no native heap copies helper slots)
     if (r.ring) {
       r.resource.Reset();  // placed: no memory of its own
       ring_done(*r.ring, r.ring_heap.Get(), r.ring_end);
@@ -442,6 +443,7 @@ void Bindings::reclaim() {
     if (r.resource) dead.push_back(std::move(r.resource));  // not kept for reuse: released on its own thread
     return true;
   });
+  release_unused_view_slots(free_views.data(), free_views.size());
   std::erase_if(version_uploads, [this, gpu](const VersionUpload& v) {
     if (v.fence == kPending || !gpu->done(v.fence)) return false;
     version_done = std::max(version_done, v.version);

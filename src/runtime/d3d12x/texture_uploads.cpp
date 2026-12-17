@@ -647,19 +647,12 @@ bool Bindings::record_gpu_uploads(ID3D12GraphicsCommandList* list, std::vector<U
   // not have them all: then none is used, and the uploads wait for the next upkeep).
   size_t needed = 0;
   for (const Upload& u : uploads) needed += u.gpu ? u.which.size() : 0;
-  std::vector<uint32_t> views;
-  std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> slots;
-  views.reserve(needed);
-  slots.reserve(needed);
-  while (views.size() < needed) {
-    D3D12_CPU_DESCRIPTOR_HANDLE h{};
-    const uint32_t view = allocate_helper_view_slot(&h);
-    if (!view) break;
-    views.push_back(view);
-    slots.push_back(h);
-  }
+  std::vector<uint32_t> views(needed);
+  std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> slots(needed);
+  views.resize(allocate_helper_view_slots(needed, views.data(), slots.data()));
+  slots.resize(views.size());
   if (views.size() < needed) {
-    for (const uint32_t view : views) release_unused_view_slot(view);
+    release_unused_view_slots(views.data(), views.size());
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
       logf("bindings: the translated heap has not the %zu views an upkeep's GPU uploads need: they wait for the next upkeep", needed);
