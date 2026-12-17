@@ -105,7 +105,7 @@ BOOL WINAPI my_SetThreadGroupAffinity(HANDLE thread, const GROUP_AFFINITY* affin
 // Thread priorities (2026-12-17). On the console a title's threads share its own cores only, so
 // its levels rank them against each other. On a PC they rank them against everything else too: the
 // title asks time-critical for 8 threads and highest for 14 (this PC has 8 hardware threads), and
-// our threads that its frames wait on (the storage workers, the tile mapper, the pipeline makers)
+// our threads that its frames wait on (the storage workers, the pipeline makers)
 // waited for a ready one to block or end its quantum: storage requests waited 10-45 ms for an idle
 // worker (runs 1217-1853, -1913, -2037: workers 1-25% busy) whatever level they ran at. ref\pengvin
 // records the level (crates\pengvin-win32\src\thread.rs, SetThreadPriority: "record-only") and

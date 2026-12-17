@@ -278,7 +278,6 @@ std::string peek_gpu(uint64_t address, uint64_t bytes, const std::filesystem::pa
   }
   if (FAILED(list->Close())) return "the list did not close";
   ID3D12CommandList* lists[] = {list.Get()};
-  wait_tile_calls();  // the page table's mappings on the queue first
   gpu->wait(gpu->submit(1, lists));
   uint8_t* p = nullptr;
   if (FAILED(back->Map(0, nullptr, reinterpret_cast<void**>(&p)))) return "the readback did not map";

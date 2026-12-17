@@ -5294,7 +5294,6 @@ void submit_pieces(const std::vector<Piece>& pieces) {
   if (c0) cpu_timing_add(kMaxSlots + 7 + kCpuScans, scanned - u0);  // (until 2026-12-09 counted in the upkeep's)
   if (c0) cpu_timing_add(kMaxSlots + 5, u1 - scanned);
   if (traced) QueryPerformanceCounter(&t2);
-  wait_tile_calls();  // the page table's mappings on the queue first (flush_page_table)
   const uint64_t done = gpu->submit(static_cast<UINT>(host_lists.size()), host_lists.data());
   copy_back_submitted(back, done);
   if (c0) cpu_timing_add(kMaxSlots + 6, cpu_ticks() - u1);

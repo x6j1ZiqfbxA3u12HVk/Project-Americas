@@ -1207,7 +1207,6 @@ std::string lab_save_texture(uint64_t address, const std::string& dir) {
     }
     if (FAILED(list->Close())) return out + "copy " + std::to_string(k) + ": the list did not close";
     ID3D12CommandList* lists[] = {list.Get()};
-    wait_tile_calls();  // the page table's mappings on the queue first
     if (!gpu->wait_for(gpu->submit(1, lists), 5000)) {
       static std::vector<ComPtr<IUnknown>> kept;  // still the GPU's: kept for good
       kept.push_back(back);

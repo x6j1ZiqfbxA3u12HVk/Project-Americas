@@ -1301,7 +1301,6 @@ bool ensure_empties(ID3D12Device5* d) {
   list->BuildRaytracingAccelerationStructure(&b, 0, nullptr);
   if (FAILED(list->Close())) return false;
   ID3D12CommandList* lists[] = {list.Get()};
-  wait_tile_calls();  // the page table's mappings on the queue first
   gpu->wait(gpu->submit(1, lists));
   {
     std::lock_guard g(s.lock);

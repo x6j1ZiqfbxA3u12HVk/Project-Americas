@@ -4,9 +4,6 @@
 #include <psapi.h>
 #include <wrl/client.h>
 
-#include <condition_variable>
-#include <deque>
-#include <thread>
 #include <algorithm>
 #include <chrono>
 #include <array>
@@ -127,12 +124,10 @@ struct AloneHold {
 #define AM_MEMORY_ALONE(var, mutex)                       \
   static HoldSite var##_site{__func__, __LINE__};         \
   AloneHold var { mutex, var##_site }
-// The tile mapper (GpuMemory::tile_calls, after the GpuMemory definition): every flush's planned
-// mappings made on the host queue by a thread of their own, in plan order; a submission waits for
-// those posted before it (wait_tile_calls). What waits for the queue to pass a flush's
-// unmappings comes back through take_tile_retired (under the GPU memory's lock; the mapper never
-// takes that lock, so a holder of it may wait for the mapper).
-void take_tile_retired(std::vector<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Heap>>>& heaps, std::vector<std::pair<uint64_t, int32_t>>& tiles);
+// Tile mappings on the host queue, in the order they were planned under the GPU memory's lock:
+// taken before that lock is let go and held while the calls are made (GpuMemory::tile_calls).
+// After the memory's lock where both are held; never the memory's lock while holding it.
+std::mutex g_tile_queue;
 // (AMERICAS_CPU_TIMING) allocation(): its spans known by base (two queries) or walked again, and
 // the regions walked.
 std::atomic<uint64_t> g_spans{0}, g_span_ticks{0};  // allocation_span's queries
@@ -660,7 +655,6 @@ struct GpuMemory {
   }
   // A free card page: one whose last unmapping the host queue has passed, else a new heap's.
   int32_t take_home_tile() {
-    if (free_home_tiles.empty()) take_tile_retired(tiles_retiring, home_retiring);
     if (free_home_tiles.empty() && !home_retiring.empty()) {
       if (present::HostGpu* gpu = present::host_gpu()) {
         std::erase_if(home_retiring, [&](const std::pair<uint64_t, int32_t>& r) {
@@ -1354,7 +1348,6 @@ struct GpuMemory {
       t.cpu = nullptr;
     }
     tiles_given_back_now.clear();  // the lost device's heaps
-    take_tile_retired(tiles_retiring, home_retiring);  // (those the mapper made before the loss)
     tiles_retiring.clear();
     // Card pages are lost with the device: the title's pages they held read zeros on the new one.
     // (Completing the reattach means replaying their storage requests: memory-plan 2a.)
@@ -1468,7 +1461,7 @@ struct GpuMemory {
               ++pages_again;
             }
           }
-          wait_tile_calls();  // after the flushes planned before it
+          std::lock_guard q(g_tile_queue);  // after the flushes planned before it
           for (auto& [h, g] : by_heap) {
             const std::vector<UINT> ones(g.first.size(), 1u);
             gpu->queue->UpdateTileMappings(c.vram.Get(), static_cast<UINT>(g.first.size()), g.first.data(), nullptr,
@@ -3653,7 +3646,6 @@ void watch_lazy_views(const std::vector<GpuMemory::LazyCopy>& plan) {
 void upload_after_rebuild(const std::vector<GpuMemory::LazyCopy>& plan) {
   present::HostGpu* gpu = present::host_gpu();
   if (plan.empty() || !gpu) return;
-  wait_tile_calls();  // its copies write tiles the rebuild's flush mapped
   const uint64_t t0 = GetTickCount64();
   watch_lazy_views(plan);
   uint64_t room = GpuMemory::kLazyChunkPages * kPage;
@@ -3818,126 +3810,12 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
 
 }  // namespace
 
-// ---- the tile mapper ----
-
-namespace {
-
-// A flush's mappings (GpuMemory::tile_calls) and what is let go once the queue has passed them:
-// tile heaps given back (the work before read through their tiles) and card pages unmapped.
-struct TileJob {
-  std::vector<GpuMemory::TileCall> calls;
-  std::vector<ComPtr<ID3D12Heap>> given_back;
-  std::vector<int32_t> unmapped;
-  uint32_t generation = 0;  // the device's they were planned on
-};
-
-// UpdateTileMappings took 9.6 ms of each submission on the submitting thread (run 1217-2037),
-// which waited on it before the rest of its upkeep (shadows, uploads: ~10 ms) could start. The
-// calls only have to be on the queue before the submission: a thread of their own makes them, in
-// the order flushes post them (under the GPU memory's lock), while the upkeep goes on, and the
-// submission waits for those posted before it (wait_tile_calls).
-struct TileMapper {
-  std::mutex lock;
-  std::condition_variable work, finished;
-  std::deque<TileJob> jobs;
-  uint64_t posted = 0, done = 0;
-  // (fence value, heap given back / card page unmapped) once their calls are on the queue.
-  std::vector<std::pair<uint64_t, ComPtr<ID3D12Heap>>> heaps_retiring;
-  std::vector<std::pair<uint64_t, int32_t>> tiles_retiring;
-};
-
-TileMapper& tile_mapper();
-
-void make_tile_calls(TileJob& job) {
-  present::HostGpu* gpu = present::host_gpu();
-  if (!gpu || job.generation != present::gpu_generation()) return;  // a lost device's: gone with it
-  const uint64_t c0 = cpu_timing_start();
-  ID3D12CommandQueue* queue = gpu->queue.Get();
-  for (const GpuMemory::TileCall& t : job.calls) {
-    const UINT count = static_cast<UINT>(t.at.size());
-    if (!count || !t.resource) continue;
-    if (!t.heap) {
-      const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
-      queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count, D3D12_TILE_MAPPING_FLAG_NONE);
-      present::check_queue_removed(queue, t.what, [&] {
-        return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count);
-      });
-      continue;
-    }
-    const std::vector<UINT> ones(count, 1u);
-    queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data(),
-                              D3D12_TILE_MAPPING_FLAG_NONE);
-    present::check_queue_removed(queue, t.what, [&] {
-      return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data());
-    });
-  }
-  cpu_timing_stop(kCpuTableTileCalls, c0);
-  // Heaps given back and card pages unmapped: free once the queue has passed the unmappings.
-  if (job.given_back.empty() && job.unmapped.empty()) return;
-  const uint64_t after = gpu->signal();
-  TileMapper& tm = tile_mapper();
-  std::lock_guard g(tm.lock);
-  for (auto& h : job.given_back) tm.heaps_retiring.emplace_back(after, std::move(h));
-  for (const int32_t t : job.unmapped) tm.tiles_retiring.emplace_back(after, t);
-}
-
-TileMapper& tile_mapper() {
-  static TileMapper* const t = [] {
-    auto* m = new TileMapper;  // never destroyed: the thread runs until the process ends
-    std::thread([m] {
-      SetThreadDescription(GetCurrentThread(), L"americas tile mapper");
-      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);  // a submission waits for it
-      std::unique_lock g(m->lock);
-      for (;;) {
-        m->work.wait(g, [m] { return !m->jobs.empty(); });
-        TileJob job = std::move(m->jobs.front());
-        m->jobs.pop_front();
-        g.unlock();
-        make_tile_calls(job);
-        job = {};  // (its resources let go before the next is counted done)
-        g.lock();
-        ++m->done;
-        m->finished.notify_all();
-      }
-    }).detach();
-    return m;
-  }();
-  return *t;
-}
-
-// Under the GPU memory's lock (the order of the plans).
-void post_tile_job(TileJob&& job) {
-  if (job.calls.empty() && job.given_back.empty() && job.unmapped.empty()) return;
-  job.generation = present::gpu_generation();
-  TileMapper& t = tile_mapper();
-  std::lock_guard g(t.lock);
-  t.jobs.push_back(std::move(job));
-  ++t.posted;
-  t.work.notify_one();
-}
-
-void take_tile_retired(std::vector<std::pair<uint64_t, ComPtr<ID3D12Heap>>>& heaps, std::vector<std::pair<uint64_t, int32_t>>& tiles) {
-  TileMapper& t = tile_mapper();
-  std::lock_guard g(t.lock);
-  for (auto& h : t.heaps_retiring) heaps.push_back(std::move(h));
-  tiles.insert(tiles.end(), t.tiles_retiring.begin(), t.tiles_retiring.end());
-  t.heaps_retiring.clear();
-  t.tiles_retiring.clear();
-}
-
-}  // namespace
-
-void wait_tile_calls() {
-  TileMapper& t = tile_mapper();
-  std::unique_lock g(t.lock);
-  const uint64_t until = t.posted;
-  t.finished.wait(g, [&] { return t.done >= until; });
-}
-
 void flush_page_table(ID3D12GraphicsCommandList* list) {
   open_pool_if_ready();
   std::vector<GpuMemory::LazyCopy> plan, again;
+  std::vector<int32_t> unmapped;
   std::vector<uint64_t> live;
+  std::vector<ComPtr<ID3D12Heap>> given_back;
   // In a traced frame (AMERICAS_TRACE_FRAMES): each step's time, as the "page table:" event (the
   // upkeep's page table spans 3-103 ms in runs clean-cpu-dred and measure-upkeep).
   const bool traced = frame_traced();
@@ -3948,6 +3826,8 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
   GpuMemory* flushing = nullptr;  // the entries' upload, after the memory's lock (GpuMemory::flush)
   ComPtr<ID3D12Device3> flush_device;
   ComPtr<ID3D12Resource> flush_table;
+  std::vector<GpuMemory::TileCall> tile_calls;
+  std::unique_lock<std::mutex> tile_queue(g_tile_queue, std::defer_lock);
   {
     uint64_t c0 = cpu_timing_start();
     AM_MEMORY_ALONE(g, memory().lock);
@@ -3968,18 +3848,43 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
       flushing = m;
       flush_device = m->device;
       flush_table = m->table;
-      // The mappings, and what waits for the queue to pass them (heaps given back, card pages
-      // unmapped), to the mapper: posted under the lock, so in plan order with other flushes.
-      TileJob job;
-      job.calls.swap(m->tile_calls);
-      job.given_back.swap(m->tiles_given_back_now);
-      job.unmapped.swap(m->home_unmapped);
-      post_tile_job(std::move(job));
-      take_tile_retired(m->tiles_retiring, m->home_retiring);
+      unmapped.swap(m->home_unmapped);
+      given_back.swap(m->tiles_given_back_now);
+      tile_calls.swap(m->tile_calls);
+      // Taken even with no calls of our own: work this submission records may use tiles another
+      // flush planned (lazy copies into them), so it waits until that flush's calls are made.
+      tile_queue.lock();
       if (present::HostGpu* gpu = present::host_gpu()) {
         std::erase_if(m->tiles_retiring, [gpu](const auto& r) { return gpu->done(r.first); });
       }
     }
+  }
+  if (tile_queue.owns_lock()) {
+    const uint64_t c0 = cpu_timing_start();
+    if (present::HostGpu* gpu = present::host_gpu()) {
+      ID3D12CommandQueue* queue = gpu->queue.Get();
+      for (const GpuMemory::TileCall& t : tile_calls) {
+        const UINT count = static_cast<UINT>(t.at.size());
+        if (!count || !t.resource) continue;
+        if (!t.heap) {
+          const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
+          queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count,
+                                    D3D12_TILE_MAPPING_FLAG_NONE);
+          present::check_queue_removed(queue, t.what, [&] {
+            return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count);
+          });
+          continue;
+        }
+        const std::vector<UINT> ones(count, 1u);
+        queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data(),
+                                  D3D12_TILE_MAPPING_FLAG_NONE);
+        present::check_queue_removed(queue, t.what, [&] {
+          return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data());
+        });
+      }
+    }
+    tile_queue.unlock();
+    cpu_timing_stop(kCpuTableTileCalls, c0);
   }
   if (flushing && flush_device && flush_table) {
     const uint64_t c0 = cpu_timing_start();
@@ -3987,6 +3892,26 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
     cpu_timing_stop(kCpuTableUpload, c0);
   }
   s_flush = now_us();
+  // Tile heaps given back at this flush: released once the queue has passed it (the work before
+  // it read through their tiles).
+  if (!given_back.empty()) {
+    if (present::HostGpu* gpu = present::host_gpu()) {
+      const uint64_t after = gpu->signal();
+      GpuMemory& m = memory();
+      AM_MEMORY_ALONE(g, m.lock);
+      for (auto& h : given_back) m.tiles_retiring.emplace_back(after, std::move(h));
+    }
+  }
+  // Card pages unmapped just now: free once the queue has passed this point (the fence is signalled
+  // after the unmappings, ahead of this submission).
+  if (!unmapped.empty()) {
+    if (present::HostGpu* gpu = present::host_gpu()) {
+      const uint64_t after = gpu->signal();
+      GpuMemory& m = memory();
+      AM_MEMORY_ALONE(g, m.lock);
+      for (const int32_t t : unmapped) m.home_retiring.emplace_back(after, t);
+    }
+  }
   // Textures over card pages mapped at this flush: uploaded again, behind it (apply_title_writes
   // runs later in this upkeep).
   if (!live.empty()) {
@@ -4239,7 +4164,6 @@ std::string lab_windows_in_vram(const std::string& asked) {
   if (FAILED(list->Close())) return "the list did not close";
   ID3D12CommandList* lists[] = {list.Get()};
   const uint64_t t0 = GetTickCount64();
-  wait_tile_calls();  // the page table's mappings on the queue first
   gpu->wait(gpu->submit(1, lists));
   for (auto& [n, copy] : copies) {
     saved[n] = m.windows[n].buffer;

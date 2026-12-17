@@ -166,10 +166,11 @@ constexpr uint32_t kScriptedCamera = 0x019286a9;  // DEFAULT_SCRIPTED_CAMERA
 constexpr float kFov = 60.0f;
 constexpr double kSettleSeconds = 20, kLogEvery = 5;
 constexpr double kArriveMetres = 5;    // the player is at the start within this
-// A player the title put elsewhere once the place loaded is sent again, after kResendSeconds, at
-// most kMostSends times in all: run 1217-2008 sent them nine times in a few seconds and the title
-// faulted in its own code; a title that keeps them elsewhere ends the run with that verdict.
-constexpr double kResendSeconds = 5;
+// A player the title put elsewhere once the place loaded (its save position) is not sent again:
+// every second send faulted in the title's own code (runs 1217-2008, -2013, -2245). The flight
+// does not need them at the start (the camera and the streaming focus are ours): after
+// kElsewhereSeconds loaded, it begins with the player where the title keeps them.
+constexpr double kElsewhereSeconds = 5;
 // The first send waits until the title has placed the player itself: standing within kStillMetres
 // for kStillSeconds with the collision around them loaded. Runs 1217-2008 and 2013 sent them while
 // the title was still moving them to their save position: it moved them back as the teleport
@@ -183,7 +184,6 @@ constexpr double kStartLimitSeconds = 120;
 // the view needs as it sees it), at most kAreaLoadLimit. The wait is the area's load time, a result
 // of its own; frames while loading are not counted (a half-loaded world draws fast and says nothing).
 constexpr double kQuietSeconds = 3, kAreaLoadLimit = 90;
-constexpr uint32_t kMostSends = 4;
 constexpr double kElsewhereMetres = 30;  // the rendered camera this far from every recent placed pose: not ours
 
 enum NativeId : uint32_t {
@@ -336,7 +336,7 @@ struct Flight {
   size_t area = SIZE_MAX;
   double phase_since = 0;  // when the teleport or the load began
   uint32_t retakes = 0;
-  uint32_t sends = 0;  // teleports asked (kMostSends)
+  uint32_t sends = 0;  // teleports asked (one at the start)
   // The area loading (kQuietSeconds): since when, the last change of the storage count and the
   // count then; the flight's clock stopped meanwhile (paused: seconds taken out of it).
   bool loading_area = false;
@@ -761,13 +761,9 @@ void tick(uint32_t frame) {
         logf("bench: the place loaded after %.1f s (the player %.1f m from it)", now - f.phase_since, off);
         return begin(f);
       }
-      if (loaded && now - f.phase_since >= kResendSeconds) {  // the title put the player elsewhere (its save position)
-        if (f.sends >= kMostSends) {
-          logf("bench: the player is %.0f m from the start after %u sends", off, f.sends);
-          return finish(f, "the title kept the player away from the start");
-        }
-        logf("bench: the player is %.0f m from the start once loaded: sent again", off);
-        return teleport(f);
+      if (loaded && now - f.phase_since >= kElsewhereSeconds) {  // the title put the player elsewhere (its save position)
+        logf("bench: the player is %.0f m from the start once loaded (the title placed them): the flight begins without them", off);
+        return begin(f);
       }
       if (now - f.phase_since >= kStartLimitSeconds) return finish(f, "the start did not load");
       if (now - f.logged >= kLogEvery) {

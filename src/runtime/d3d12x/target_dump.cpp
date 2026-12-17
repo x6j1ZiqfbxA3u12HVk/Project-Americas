@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "runtime/d3d12x/commands.h"
-#include "runtime/d3d12x/gpu_memory.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
@@ -320,7 +319,6 @@ size_t clear_dumped_targets(const std::string& only) {
   }
   if (FAILED(list->Close())) return 0;
   ID3D12CommandList* lists[] = {list.Get()};
-  wait_tile_calls();  // the page table's mappings on the queue first
   gpu->wait(gpu->submit(1, lists));
   return zeroing.size();
 }
@@ -389,7 +387,6 @@ void dump_frame_targets() {
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);  // from COMMON (the lists leave targets so), promoted
     if (FAILED(list->Close())) continue;
     ID3D12CommandList* lists[] = {list.Get()};
-    wait_tile_calls();  // the page table's mappings on the queue first
     if (!gpu->wait_for(gpu->submit(1, lists), 5000)) {
       // Kept until the GPU is done with them, whenever that is.
       static std::vector<ComPtr<ID3D12Resource>> kept_back;
