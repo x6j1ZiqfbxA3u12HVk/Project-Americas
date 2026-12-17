@@ -164,11 +164,13 @@ constexpr uint32_t kRenderState = 0x258;
 constexpr uint32_t kScriptedCamera = 0x019286a9;  // DEFAULT_SCRIPTED_CAMERA
 constexpr float kFov = 60.0f;
 constexpr double kSettleSeconds = 20, kLogEvery = 5;
-constexpr uint32_t kTeleportTicks = 900;
+constexpr double kArriveMetres = 5;    // the player is at the start within this
+constexpr double kElsewhereMetres = 30;  // the rendered camera this far from every recent placed pose: not ours
 
 enum NativeId : uint32_t {
   kSetCamActive, kSetCamCoord, kSetCamRot, kSetCamFov, kRenderedCamCoord, kPlayerPedId, kFreeze, kRequestCollision,
-  kSetMaxWanted, kSetInvincible, kSetClockTime, kSetWeatherType, kStartTeleport, kUpdateTeleport, kStopTeleport, kNativeCount
+  kSetMaxWanted, kSetInvincible, kSetClockTime, kSetWeatherType, kStartTeleport, kUpdateTeleport, kStopTeleport, kEntityCoords,
+  kCollisionLoaded, kCamExists, kNativeCount
 };
 struct NativeSite {
   const char* name;
@@ -191,6 +193,9 @@ constexpr NativeSite kNatives[kNativeCount] = {
     {"START_PLAYER_TELEPORT", 0xA12259A42077DD3A, 0x4509330},
     {"UPDATE_PLAYER_TELEPORT", 0x8D34043E3C6231B9, 0x450AC70},
     {"STOP_PLAYER_TELEPORT", 0xB99FE417F7A7479E, 0x45093D0},
+    {"GET_ENTITY_COORDS", 0x6C660BB25792A0F9, 0x3C09D00},
+    {"HAS_COLLISION_LOADED_AROUND_ENTITY", 0xAD4630A3414E9FF6, 0x3C0CE60},
+    {"DOES_CAM_EXIST", 0x89B028FBEAC52BA8, 0x3CD0250},
 };
 
 // A handler's argument: {cells, result cells, count, result count}.
@@ -297,10 +302,10 @@ struct AreaResult {
   double cpu_seconds = 0;
   uint64_t compiles = 0;
   uint32_t retakes = 0;
-  bool teleport_unfinished = false;
+  uint32_t elsewhere = 0;  // ticks the rendered camera was not ours
 };
 
-enum class State { kWaiting, kFlying, kDone };
+enum class State { kWaiting, kTeleporting, kLoading, kFlying, kDone };
 struct Flight {
   State state = State::kWaiting;
   double settle_since = 0, started = 0, logged = 0;
@@ -308,14 +313,19 @@ struct Flight {
   int32_t camera = -1;
   uint64_t ped[2] = {};
   size_t area = SIZE_MAX;
-  bool teleporting = false;
-  uint32_t teleport_ticks = 0;
+  double phase_since = 0;  // when the teleport or the load began
   uint32_t retakes = 0;
+  // The rendered camera against the last poses placed (it shows a frame or two late).
+  float placed[4][3] = {};
+  uint32_t placed_count = 0;
+  uint32_t elsewhere = 0;
+  bool captured_mid = false;
   // The open segment.
   uint32_t segment = 0;
   double segment_cpu = 0;
   uint64_t segment_compiles = 0;
   uint32_t segment_retakes = 0;
+  uint32_t segment_elsewhere = 0;
   std::vector<AreaResult> results;
 };
 Flight g_flight;
@@ -354,6 +364,17 @@ void conditions(Flight& f, bool on) {
   call(kSetWeatherType, {joaat("sunny"), 1, 1, 0, 0, 0, 0}, 0);  // instant, held
 }
 
+// A picture of the next frame shown (logs\<name>.bmp), taken by the presenter (wants_capture).
+std::mutex g_capture_lock;
+std::string g_capture;
+std::atomic<bool> g_capture_wanted{false};
+
+void capture(const std::string& name) {
+  std::lock_guard g(g_capture_lock);
+  g_capture = name;
+  g_capture_wanted.store(true, std::memory_order_release);
+}
+
 void open_segment(Flight& f, uint32_t segment) {
   {
     std::lock_guard g(g_frames_lock);
@@ -364,6 +385,7 @@ void open_segment(Flight& f, uint32_t segment) {
   f.segment_cpu = process_cpu_seconds();
   f.segment_compiles = d3d12x::pipelines_compiled();
   f.segment_retakes = f.retakes;
+  f.segment_elsewhere = f.elsewhere;
   g_measuring.store(segment, std::memory_order_release);
 }
 
@@ -380,10 +402,12 @@ void close_segment(Flight& f) {
   r.cpu_seconds = process_cpu_seconds() - f.segment_cpu;
   r.compiles = d3d12x::pipelines_compiled() - f.segment_compiles;
   r.retakes = f.retakes - f.segment_retakes;
-  logf("bench: %s: %zu frames, %.1f fps (1%% low %.1f), median %.1f ms, p99 %.1f ms, max %.1f ms; CPU %.1f ms a frame; %llu compiles",
+  r.elsewhere = f.elsewhere - f.segment_elsewhere;
+  logf("bench: %s: %zu frames, %.1f fps (1%% low %.1f), median %.1f ms, p99 %.1f ms, max %.1f ms; CPU %.1f ms a frame; %llu compiles; "
+       "the camera elsewhere %u ticks",
        g_areas[f.segment - 1].name.c_str(), r.stats.frames, r.stats.mean_fps, r.stats.low1_fps, r.stats.median_ms, r.stats.p99_ms,
        r.stats.max_ms, r.stats.frames ? 1000.0 * r.cpu_seconds / static_cast<double>(r.stats.frames) : 0.0,
-       static_cast<unsigned long long>(r.compiles));
+       static_cast<unsigned long long>(r.compiles), r.elsewhere);
   f.segment = 0;
 }
 
@@ -422,11 +446,9 @@ void end_camera(Flight& f) {
 
 void finish(Flight& f, const char* failed) {
   close_segment(f);
-  if (f.state == State::kFlying) {
-    if (f.teleporting) call(kStopTeleport, {}, 0);
-    end_camera(f);
-    conditions(f, false);
-  }
+  if (f.state == State::kTeleporting) call(kStopTeleport, {}, 0);
+  if (f.state == State::kFlying) end_camera(f);
+  if (f.state != State::kWaiting) conditions(f, false);
   f.state = State::kDone;
   g_finished.store(true);
   if (failed) {
@@ -435,8 +457,7 @@ void finish(Flight& f, const char* failed) {
     std::vector<double> all;
     double cpu = 0;
     uint64_t compiles = 0;
-    uint32_t retakes = 0;
-    bool teleports = true;
+    uint32_t retakes = 0, elsewhere = 0;
     std::string areas;
     for (size_t k = 0; k < f.results.size(); ++k) {
       const AreaResult& r = f.results[k];
@@ -444,31 +465,57 @@ void finish(Flight& f, const char* failed) {
       cpu += r.cpu_seconds;
       compiles += r.compiles;
       retakes += r.retakes;
-      teleports = teleports && !r.teleport_unfinished;
-      char extra[160];
-      std::snprintf(extra, sizeof extra, ",\"cpu_ms_per_frame\":%.2f,\"compiles\":%llu,\"retakes\":%u",
+      elsewhere += r.elsewhere;
+      char extra[200];
+      std::snprintf(extra, sizeof extra, ",\"cpu_ms_per_frame\":%.2f,\"compiles\":%llu,\"retakes\":%u,\"elsewhere\":%u",
                     r.stats.frames ? 1000.0 * r.cpu_seconds / static_cast<double>(r.stats.frames) : 0.0,
-                    static_cast<unsigned long long>(r.compiles), r.retakes);
+                    static_cast<unsigned long long>(r.compiles), r.retakes, r.elsewhere);
       areas += std::string(k ? "," : "") + "{\"area\":\"" + g_areas[k].name + "\"," + json_stats(r.stats) + extra + "}";
     }
     const Stats total = frame_stats(all);
     std::string verdict;
     if (retakes) verdict += "camera retaken; ";
+    if (elsewhere) verdict += "the camera rendered elsewhere; ";
     if (compiles) verdict += "pipelines compiled while measured; ";
-    if (!teleports) verdict += "a teleport unfinished; ";
     if (total.frames < 100) verdict += "fewer than 100 frames; ";
     if (verdict.empty()) verdict = "counts";
     else verdict.resize(verdict.size() - 2);
-    char extra[200];
-    std::snprintf(extra, sizeof extra, ",\"cpu_ms_per_frame\":%.2f,\"compiles\":%llu,\"retakes\":%u,\"held_back\":%u",
+    char extra[240];
+    std::snprintf(extra, sizeof extra, ",\"cpu_ms_per_frame\":%.2f,\"compiles\":%llu,\"retakes\":%u,\"elsewhere\":%u,\"held_back\":%u",
                   total.frames ? 1000.0 * cpu / static_cast<double>(total.frames) : 0.0, static_cast<unsigned long long>(compiles),
-                  retakes, g_held_back.load());
+                  retakes, elsewhere, g_held_back.load());
     logf("bench: total: %zu frames, %.1f fps (1%% low %.1f, 0.1%% low %.1f), median %.1f ms, p99 %.1f ms, max %.1f ms; %s",
          total.frames, total.mean_fps, total.low1_fps, total.low01_fps, total.median_ms, total.p99_ms, total.max_ms, verdict.c_str());
     logf("bench: result {\"total\":{%s%s},\"verdict\":\"%s\",\"areas\":[%s]}", json_stats(total).c_str(), extra, verdict.c_str(),
          areas.c_str());
   }
   logf("bench: done");
+}
+
+void player(Flight& f) {
+  const Cells ped = call(kPlayerPedId, {}, 2);
+  f.ped[0] = ped.v[0];
+  f.ped[1] = ped.v[1];
+}
+
+// The player, once, to the first area's place (pengvin's benchmark does the same: the player stays
+// there for the whole flight); the camera is made only once the place has loaded around them.
+void teleport(Flight& f) {
+  const Area& a = g_areas[0];
+  uint64_t v0 = 0, v1 = 0;
+  vector_cells(a.player, v0, v1);
+  call(kFreeze, {f.ped[0], f.ped[1], 0}, 0);
+  call(kStartTeleport, {0, v0, v1, bits(a.poses[0].heading * 3.14159265358979f / 180.0f), 0, 0, 0, 0, 0}, 0);
+  f.state = State::kTeleporting;
+  f.phase_since = f.logged = now_seconds();
+  logf("bench: the player sent to (%.1f, %.1f, %.1f)", a.player[0], a.player[1], a.player[2]);
+}
+
+double from_start(const Flight& f) {
+  const Cells at = call(kEntityCoords, {f.ped[0], f.ped[1], 1}, 2);
+  const double dx = from_bits(at.v[0]) - g_areas[0].player[0], dy = from_bits(at.v[0] >> 32) - g_areas[0].player[1],
+               dz = from_bits(at.v[1]) - g_areas[0].player[2];
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 void begin(Flight& f) {
@@ -485,12 +532,9 @@ void begin(Flight& f) {
   }, &arg);
   if (arg.camera < 0) return finish(f, "the title made no script camera");
   f.camera = arg.camera;
-  const Cells ped = call(kPlayerPedId, {}, 2);
-  f.ped[0] = ped.v[0];
-  f.ped[1] = ped.v[1];
   f.results.assign(g_areas.size(), {});
   f.state = State::kFlying;
-  conditions(f, true);
+  call(kFreeze, {f.ped[0], f.ped[1], 1}, 0);
   const Placed p = pose_at(g_areas, 0);
   call(kSetCamFov, {static_cast<uint32_t>(f.camera), bits(kFov)}, 0);
   place(f.camera, p);
@@ -504,41 +548,64 @@ void begin(Flight& f) {
 }
 
 void start_area(Flight& f, size_t k) {
-  const Area& a = g_areas[k];
   f.area = k;
+  f.captured_mid = false;
   call(kSetClockTime, {12, 0, 0, 0}, 0);
-  if (a.has_player) {
-    if (f.teleporting) call(kStopTeleport, {}, 0);
-    uint64_t v0 = 0, v1 = 0;
-    vector_cells(a.player, v0, v1);
-    call(kFreeze, {f.ped[0], f.ped[1], 0}, 0);
-    call(kRequestCollision, {v0, v1}, 0);
-    call(kStartTeleport, {0, v0, v1, bits(0), 0, 0, 0, 0, 0}, 0);
-    f.teleporting = true;
-    f.teleport_ticks = 0;
+  logf("bench: area %s", g_areas[k].name.c_str());
+}
+
+// Whether the frame's rendered camera is one of the last poses placed (it shows them a frame or two
+// late); else the title rendered from another camera.
+bool rendered_ours(Flight& f, const Placed& p, float seen[3]) {
+  const Cells c = call(kRenderedCamCoord, {}, 2);
+  seen[0] = from_bits(c.v[0]);
+  seen[1] = from_bits(c.v[0] >> 32);
+  seen[2] = from_bits(c.v[1]);
+  bool ours = f.placed_count == 0;
+  for (uint32_t k = 0; k < std::min<uint32_t>(f.placed_count, 4); ++k) {
+    const double dx = seen[0] - f.placed[k][0], dy = seen[1] - f.placed[k][1], dz = seen[2] - f.placed[k][2];
+    ours = ours || dx * dx + dy * dy + dz * dz <= kElsewhereMetres * kElsewhereMetres;
   }
-  logf("bench: area %s", a.name.c_str());
+  std::memcpy(f.placed[f.placed_count++ % 4], p.at, sizeof p.at);
+  return ours;
 }
 
 void fly(Flight& f) {
   const double now = now_seconds();
+  if ((call(kCamExists, {static_cast<uint32_t>(f.camera)}, 1).v[0] & 0xFF) == 0) {
+    f.camera = -1;
+    return finish(f, "the title removed the script camera");
+  }
   const Placed p = pose_at(g_areas, now - f.started);
   if (p.done) return finish(f, nullptr);
   if (p.area != f.area) {
     close_segment(f);
     start_area(f, p.area);
   }
-  if (f.teleporting) {
-    const bool arrived = (call(kUpdateTeleport, {0}, 1).v[0] & 0xFF) != 0;
-    if (arrived || ++f.teleport_ticks >= kTeleportTicks) {
-      call(kStopTeleport, {}, 0);
-      call(kFreeze, {f.ped[0], f.ped[1], 1}, 0);
-      f.teleporting = false;
-      if (!arrived) f.results[f.area].teleport_unfinished = true;
-      logf("bench: the player %s", arrived ? "is in place" : "did not arrive in time");
+  float seen[3];
+  if (!rendered_ours(f, p, seen) && f.segment) {
+    if (++f.elsewhere <= 10) {
+      logf("bench: %s %.1f s: the title rendered from (%.1f, %.1f, %.1f), not our camera at (%.1f, %.1f, %.1f); the director's state %u",
+           g_areas[p.area].name.c_str(), now - f.started, seen[0], seen[1], seen[2], p.at[0], p.at[1], p.at[2],
+           *reinterpret_cast<const volatile uint32_t*>(f.director + kRenderState));
     }
   }
-  if (!p.holding && !f.segment) open_segment(f, static_cast<uint32_t>(p.area + 1));
+  if (!p.holding && !f.segment) {
+    open_segment(f, static_cast<uint32_t>(p.area + 1));
+    capture("bench-" + g_areas[p.area].name + "-start");
+  }
+  if (f.segment && !f.captured_mid) {
+    // Halfway through the area's moving part.
+    double hold_end = 0, area_end = 0;
+    for (size_t k = 0; k <= p.area; ++k) {
+      hold_end = area_end + g_areas[k].poses[0].seconds;
+      for (const Pose& q : g_areas[k].poses) area_end += q.seconds;
+    }
+    if (now - f.started >= (hold_end + area_end) / 2) {
+      f.captured_mid = true;
+      capture("bench-" + g_areas[p.area].name + "-mid");
+    }
+  }
   place(f.camera, p);
   focus(p);
   if (*reinterpret_cast<const volatile uint32_t*>(f.director + kRenderState) > 1) {
@@ -547,28 +614,60 @@ void fly(Flight& f) {
   }
   if (now - f.logged >= kLogEvery) {
     f.logged = now;
-    const Cells seen = call(kRenderedCamCoord, {}, 2);
     logf("bench: %s %.0f s: placed (%.1f, %.1f, %.1f), rendered from (%.1f, %.1f, %.1f)%s", g_areas[p.area].name.c_str(),
-         now - f.started, p.at[0], p.at[1], p.at[2], from_bits(seen.v[0]), from_bits(seen.v[0] >> 32), from_bits(seen.v[1]),
-         p.holding ? ", holding" : "");
+         now - f.started, p.at[0], p.at[1], p.at[2], seen[0], seen[1], seen[2], p.holding ? ", holding" : "");
   }
 }
 
 void tick(uint32_t frame) {
   Flight& f = g_flight;
+  const double now = now_seconds();
   switch (f.state) {
     case State::kWaiting: {
       const uint64_t ped = *reinterpret_cast<const volatile uint64_t*>(g_base + kPlayerPed);
-      const double now = now_seconds();
       if (!ped) {
         f.settle_since = 0;
         return;
       }
       if (!f.settle_since) {
         f.settle_since = now;
-        logf("bench: the player is in the world (title frame %u); flying in %.0f s", frame, kSettleSeconds);
+        logf("bench: the player is in the world (title frame %u); the benchmark starts in %.0f s", frame, kSettleSeconds);
       }
-      if (now - f.settle_since >= kSettleSeconds) begin(f);
+      if (now - f.settle_since < kSettleSeconds) return;
+      player(f);
+      conditions(f, true);
+      if (g_areas[0].has_player) return teleport(f);
+      return begin(f);
+    }
+    case State::kTeleporting:
+      if ((call(kUpdateTeleport, {0}, 1).v[0] & 0xFF) != 0) {
+        call(kStopTeleport, {}, 0);
+        uint64_t v0 = 0, v1 = 0;
+        vector_cells(g_areas[0].player, v0, v1);
+        call(kRequestCollision, {v0, v1}, 0);
+        logf("bench: the teleport ended after %.1f s; waiting for the place to load", now - f.phase_since);
+        f.state = State::kLoading;
+        f.phase_since = now;
+      } else if (now - f.logged >= kLogEvery) {
+        f.logged = now;
+        logf("bench: teleporting, %.0f s", now - f.phase_since);
+      }
+      return;
+    case State::kLoading: {
+      const bool loaded = (call(kCollisionLoaded, {f.ped[0], f.ped[1]}, 1).v[0] & 0xFF) != 0;
+      const double off = from_start(f);
+      if (loaded && off <= kArriveMetres) {
+        logf("bench: the place loaded after %.1f s (the player %.1f m from it)", now - f.phase_since, off);
+        return begin(f);
+      }
+      if (loaded) {  // the title put the player elsewhere (its save position): again
+        logf("bench: the player is %.0f m from the start once loaded: sent again", off);
+        return teleport(f);
+      }
+      if (now - f.logged >= kLogEvery) {
+        f.logged = now;
+        logf("bench: loading the start, %.0f s (the player %.1f m from it)", now - f.phase_since, off);
+      }
       return;
     }
     case State::kFlying:
@@ -685,6 +784,14 @@ void frame_presented() {
   if (m == g_last_segment) g_intervals.push_back(1000.0 * (now - g_last_shown));
   g_last_segment = m;
   g_last_shown = now;
+}
+
+bool wants_capture(std::string& name) {
+  if (!g_capture_wanted.load(std::memory_order_acquire)) return false;
+  std::lock_guard g(g_capture_lock);
+  if (!g_capture_wanted.exchange(false)) return false;
+  name = g_capture;
+  return true;
 }
 
 void install(uint8_t* base, size_t size) {

@@ -37,6 +37,7 @@
 #include "runtime/present/host_gpu.h"
 #include "runtime/d3d12x/layout.h"
 #include "runtime/d3d12x/object.h"
+#include "runtime/bench.h"
 #include "runtime/log.h"
 #include "runtime/script.h"
 #include "runtime/process.h"
@@ -223,7 +224,9 @@ static bool show_planes(UINT plane_count, const PlaneParameters* planes, const c
   uint32_t shot = 0;
   if (!lab_shot) script_on_frame();                                 // AMERICAS_SCRIPT's "next" watches frames
   const bool scripted = !lab_shot && script_wants_capture(shot);  // AMERICAS_SCRIPT's "capture"
-  const bool capture = (lab_shot || capture_wanted(frame) || scripted) &&
+  std::string bench_shot;
+  const bool benched = !lab_shot && !scripted && bench::wants_capture(bench_shot);  // AMERICAS_BENCH's pictures
+  const bool capture = (lab_shot || capture_wanted(frame) || scripted || benched) &&
                        (shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_B8G8R8A8_UNORM || shown_as == DXGI_FORMAT_R10G10B10A2_UNORM);
   std::vector<uint8_t> pixels;
   bool shown = false;
@@ -243,7 +246,7 @@ static bool show_planes(UINT plane_count, const PlaneParameters* planes, const c
     }
   }
   if (capture && shown) {
-    save_bmp(lab_shot ? std::string(lab_shot) : scripted ? "script-" + std::to_string(shot) : "frame-" + std::to_string(frame), pixels, width, height,
+    save_bmp(lab_shot ? std::string(lab_shot) : scripted ? "script-" + std::to_string(shot) : benched ? bench_shot : "frame-" + std::to_string(frame), pixels, width, height,
              shown_as == DXGI_FORMAT_R8G8B8A8_UNORM || shown_as == DXGI_FORMAT_R10G10B10A2_UNORM);
     if (scripted) logf("script: saved script-%u.bmp (frame %llu)", shot, static_cast<unsigned long long>(frame));
   }

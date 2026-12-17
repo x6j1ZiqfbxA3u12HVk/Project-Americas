@@ -66,4 +66,8 @@ void install(uint8_t* base, size_t size);
 // From the presenter, after each Present: timed while a measured segment flies.
 void frame_presented();
 
+// A picture the flight asked for (the start and middle of each area's moving part): its name
+// (bench-<area>-start, -mid), once; the presenter saves the next frame shown as logs\<name>.bmp.
+bool wants_capture(std::string& name);
+
 }  // namespace am::rt::bench
