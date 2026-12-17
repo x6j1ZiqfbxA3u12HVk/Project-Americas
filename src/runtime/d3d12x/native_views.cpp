@@ -461,7 +461,7 @@ struct Native {
   // twin, of them after the record's slot was made (new or stale); made from their words: the
   // record of another class, the image's null record, a record in no host heap; fills of a
   // table whose host heap was not made (left to the marks).
-  Tally fills, fill_entries, fill_copied, fill_record_made, fill_other_class, fill_image, fill_elsewhere, fill_unready;
+  Tally fills, fill_entries, fill_kept, fill_copied, fill_record_made, fill_other_class, fill_image, fill_elsewhere, fill_unready;
   // The title's view calls made at the call (native_view_written), its copies (native_views_copied):
   // slots copied from the source's twin, made from their words.
   Tally view_calls, copies_copied, copies_made;
@@ -2141,6 +2141,20 @@ void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32
   t.made = f.made.load();
 }
 
+// Slot i of `to` holds what copy_slot from slot r of `from` would give it already: the same words,
+// made as the record's slot is, from the same texture view and shadow at the same generations,
+// not asked for as another type since. The title fills its tables from its descriptor rings, and a
+// ring's slot is often filled again with the record it held (run 1217-2337: 163 million entries
+// copied, 4 s of the recording threads' CPU in each 5); such a slot needs no copy (fills to the GPU
+// heap are seen by lists recorded after them, and this slot's view has not changed).
+bool already_copied(const HostHeap& to, uint32_t i, const HostHeap& from, uint32_t r) {
+  const Slot& t = to.slots[i];
+  const Slot& f = from.slots[r];
+  return t.made.load() == f.made.load() && t.want.load() == 0 && t.null.load() == f.null.load() && t.source.load() == f.source.load() &&
+         t.source_gen.load() == f.source_gen.load() && t.shadow.load() == f.shadow.load() &&
+         t.shadow_gen.load() == f.shadow_gen.load() && std::memcmp(to.words(i), from.words(r), to.size) == 0;
+}
+
 // Two slots' stripes, held together (one when they share it).
 struct TwoStripes {
   std::unique_lock<std::mutex> a, b;
@@ -2246,7 +2260,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
   const uint64_t timed = cpu_timing_start();
   const uint32_t generation = present::gpu_generation();
   static constexpr uint32_t kClass[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE_TYPE_CBV};
-  uint64_t copied = 0, record_made = 0, other = 0, image = 0, elsewhere = 0;
+  uint64_t kept = 0, copied = 0, record_made = 0, other = 0, image = 0, elsewhere = 0;
   {
     const uint64_t waited = cpu_timing_start();
     std::shared_lock r(n.lock);
@@ -2274,6 +2288,10 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
       if (from && from->type == h->type && type != kRangeStructure && usable(*from, generation) && !(from == h && j == i)) {
         const TwoStripes held(n.stripe_of(*h, i), n.stripe_of(*from, j));
         if (holds(*from, j, w, static_cast<int>(cls))) {
+          if (already_copied(*h, i, *from, j)) {
+            ++kept;
+            continue;
+          }
           copy_slot(n, *h, i, *from, j, false);
           ++copied;
           continue;
@@ -2301,6 +2319,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
   }
   n.fills.fetch_add(1, std::memory_order_relaxed);
   n.fill_entries.fetch_add(count, std::memory_order_relaxed);
+  n.fill_kept.fetch_add(kept, std::memory_order_relaxed);
   n.fill_copied.fetch_add(copied, std::memory_order_relaxed);
   n.fill_record_made.fetch_add(record_made, std::memory_order_relaxed);
   n.fill_other_class.fetch_add(other, std::memory_order_relaxed);
@@ -3503,12 +3522,13 @@ std::string native_counts() {
     }
   }
   if (const uint64_t fills = n.fills.load(std::memory_order_relaxed); fills || n.view_calls.load(std::memory_order_relaxed)) {
-    char line[520];
+    char line[600];
     std::snprintf(line, sizeof line,
-                  "; the title's fills %llu (entries %llu: copied from their record's view %llu, of them after making the record's %llu; made from "
+                  "; the title's fills %llu (entries %llu: already holding their record's view %llu, copied from it %llu, of them after making the record's %llu; made from "
                   "their words: another class's record %llu, the image's null records %llu, records in no host heap %llu), fills of unmade heaps %llu; "
                   "view calls made at the call %llu, copies copied %llu, made %llu",
                   static_cast<unsigned long long>(fills), static_cast<unsigned long long>(n.fill_entries.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(n.fill_kept.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(n.fill_copied.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(n.fill_record_made.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(n.fill_other_class.load(std::memory_order_relaxed)),
