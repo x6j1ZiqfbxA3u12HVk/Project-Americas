@@ -623,6 +623,23 @@ HRESULT execute(const Request& r, Read* read) {
       }
       return HRESULT_FROM_WIN32(error);
     }
+    // The title may move what the list names while the request runs (its pages handed elsewhere
+    // and the list rewritten; run 1217-2328 found lists rewritten 15-94 ms after their requests
+    // were enqueued, then crashed on a resource whose pointers read null). The list is read again
+    // after the write and the bytes written to its new pages too, until it holds still: what the
+    // title reads after the status entry is what the list names then (pengvin's land() does the same).
+    std::vector<uint64_t> now(pages);
+    for (int again = 0; again < 3; ++again) {
+      if (!guarded_copy(now.data(), r.destination, pages * sizeof(uint64_t))) break;
+      if (now == numbers || std::find(now.begin(), now.end(), uint64_t{0}) != now.end()) break;
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1) < 16) {
+        logf("dstorage: a page list changed during its write (first page 0x%llx, now 0x%llx): written to its new pages too",
+             static_cast<unsigned long long>(numbers[0]), static_cast<unsigned long long>(now[0]));
+      }
+      numbers.swap(now);
+      if (!mem::title_memory().write_pages(numbers.data(), pages, within, data.data(), data.size())) break;
+    }
     return S_OK;
   }
   // Into the title's views of physical pages: the bytes of pages that live on the card, or never
