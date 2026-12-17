@@ -18,6 +18,8 @@ param(
   [switch]$Dred,                                # DRED on (diagnosis: a lost device names its work; off by default as in a
                                                 # shipped game: it names every draw, dispatch and ExecuteIndirect, user 2026-12-17)
   [switch]$Mute,                                # the game's sound muted (AMERICAS_MUTE=1; test runs, user 2026-12-14)
+  [string]$Bench = '',                          # the benchmark: a camera flight along this route file (AMERICAS_BENCH,
+                                                # src\runtime\bench.h); muted, and the run ends at its `bench: done`
   [string]$StopWhen = '',                       # end the run once its log has this many lines matching (regex) ...
   [int]$StopCount = 1,                          # ... (scripts\stop-run-when.ps1)
   [int]$StopAtStorage = 130000,                 # or once this many storage requests were made (the world is in by then; 0: off)
@@ -29,6 +31,12 @@ param(
                                                 # beside it (where the video memory is, the driver's included)
 )
 $ErrorActionPreference = 'Stop'
+if ($Bench) {
+  $Bench = (Resolve-Path $Bench).Path
+  $Mute = $true
+  if (-not $StopWhen) { $StopWhen = '^bench: done'; $StopCount = 1 }
+  $StopAtStorage = 0
+}
 # One game run at a time, and none beside a compile (americas --compile, scripts\prebuild.ps1):
 # both save the pipeline library (cache\d3d12\host-pipelines.bin), and the last to save drops what
 # the other added since it opened it.
@@ -84,6 +92,7 @@ $trace = "$root\logs\rmv\run-$stamp-$safe.rmv"
 if ($MemoryTrace) { $lines += "set AMERICAS_RMV_TRACE=$trace" }
 if ($Dred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
 if ($Mute) { $lines += 'set AMERICAS_MUTE=1' }
+if ($Bench) { $lines += "set AMERICAS_BENCH=$Bench" }
 foreach ($item in $Set) {
   foreach ($s in ($item -split ',(?=\s*AMERICAS_)')) {  # a value's own commas stay (AMERICAS_SKIP_DRAWS=a,b)
     $s = $s.Trim()

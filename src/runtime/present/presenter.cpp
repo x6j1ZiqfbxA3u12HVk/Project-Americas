@@ -14,6 +14,7 @@
 #include <string>
 
 #include "host/dxc_compile.h"
+#include "runtime/bench.h"
 #include "runtime/log.h"
 #include "runtime/present/host_gpu.h"
 
@@ -497,6 +498,7 @@ bool Presenter::present(const Image& image, std::vector<uint8_t>* capture) {
   }
   slot.fence_value = s.gpu->signal();
   ++s.frame;
+  bench::frame_presented();
   lose_device_for_test(s.frame, s.gpu->device.Get());
   if (FAILED(hr)) {
     logf("present: Present failed (0x%08lx)", static_cast<unsigned long>(hr));
@@ -692,6 +694,7 @@ bool Presenter::present(const Image* images, uint32_t count, std::vector<uint8_t
       }
       slot.fence_value = s.gpu->signal();
       ++s.frame;
+      bench::frame_presented();
       if (FAILED(hr)) {
         logf("present: Present failed (0x%08lx)", static_cast<unsigned long>(hr));
         if (HostGpu* gpu = host_gpu(); gpu && FAILED(gpu->device->GetDeviceRemovedReason())) report_device_removed(gpu->device.Get());

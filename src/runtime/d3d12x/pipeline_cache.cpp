@@ -642,6 +642,8 @@ void save_pipeline_cache() {
   save_locked();
 }
 
+uint64_t pipelines_compiled() { return cache().made.load(std::memory_order_relaxed); }
+
 std::string pipeline_cache_counts() {
   Cache& c = cache();
   return "pipelines loaded from the library " + std::to_string(c.loaded.load()) + ", compiled " + std::to_string(c.made.load());

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <vector>
 
+#include "runtime/bench.h"
 #include "runtime/d3d12x/bindings.h"
 #include "runtime/d3d12x/copy_back.h"
 #include "runtime/d3d12x/native_views.h"
@@ -334,6 +335,7 @@ void install_title_hooks(uint8_t* base, size_t size) {
       logf("title hooks: %s not hooked: %s", h.f.name, h.without);
     }
   }
+  bench::install(base, size);  // AMERICAS_BENCH: the camera flight (bench.h)
 }
 
 uint64_t title_gpu_address(uint64_t cpu) {

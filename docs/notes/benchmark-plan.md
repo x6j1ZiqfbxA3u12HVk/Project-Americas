@@ -78,6 +78,48 @@ their route file are not copied: we write our own C++ in our own detour framewor
   5. Our route: authored by flying it (a recorder writes `x y z heading pitch` from
      GET_FINAL_RENDERED_CAM_COORD/ROT once a second), smoothed by a script that checks the same
      limits (`scripts\bench-route.py`).
+## Read in our dump (2026-12-17, capstone over game_scarlett_master.exe), before the code
+
+- `script_call` (+0x3de1f10) takes six integer arguments (rcx the script thread, rdx, r8d, r9,
+  and two on the stack: it reads [rsp+0x90] and [rsp+0x98] after 0x68 bytes of frame). Its first 14
+  bytes (seven pushes, `sub rsp, 30h`) are whole instructions with nothing relative, so a C++ hook
+  with six `uint64_t` parameters forwards it exactly. It reads the title's TLS block as
+  `gs:[58h]` then `[rax]`, which is index 0 (our launcher's slot, runtime/tls.cpp), and it itself
+  stores the thread at +0x1478 and the id at +0xf38 around the interpreter.
+- The frame counter +0xa9437ac: one `inc dword [rip]` (+0x24747c0), 140 reads.
+- The natives: each handler is `push; ...; cmp dword [rcx+10h], 0; js` (the negative count is the
+  registration path that writes the hash), takes the script lock itself (+0x4b40 / +0x4d9dab0) and
+  reads 8-byte cells: an entity is two cells (16 bytes), a vector x|y then z (two cells), a bool or
+  int one. Each hash's `mov rcx, imm64` occurs once in the image, inside its handler. Cells read:
+  SET_CAM_COORD cam, vector, bool; SET_CAM_ROT cam, vector, order, bool; SET_CAM_FOV cam, float;
+  SET_CAM_ACTIVE cam, bool; SET_CLOCK_TIME h, m, s, bool; SET_WEATHER_TYPE hash, 3 bools, float,
+  int, bool; START_PLAYER_TELEPORT player byte, vector, heading, five flags (9 cells).
+- The camera sites, disassembled: the director getter is `mov rax, [rip]; ret`; CreateCamera checks
+  a byte (`cmp byte [rip], 1; jne`) then its body at +0xf (`mov rdi, rcx; mov ecx, edx`); start and
+  stop write the director's +0x258 (1 start, 3 stop) for a zero blend; the one stop held back is
+  called at +0x18edde1 (returns to +0x18edde6); the focus setter stores 2 in +0xab56f20 and the two
+  16-byte vectors; the clear stores 0 there.
+
+## Our design (2026-12-17)
+
+- `src/runtime/bench.{h,cpp}`: the route parser, the pose on the timeline, the statistics (all
+  pure, unit-tested) and the title side: installed only when AMERICAS_BENCH names a route, every
+  site checked against the bytes above first (any mismatch: nothing hooked, logged).
+- The route file is pengvin's format (`area`, `player x y z`, `name x y z heading pitch seconds`;
+  an area's first pose's seconds are a hold, not measured), read at run time from the path given,
+  so the user's own copy of a route is flown and nothing of theirs enters our repo. Ours is
+  recorded later (step 5).
+- The tick: the `script_call` hook, on a new title frame, on an outermost call (the thread's calls
+  0, the VM ready byte set), swaps the TLS script thread and id, runs the state machine, restores.
+  States: wait (the player's ped set for 20 s), begin (camera, conditions), fly (pose by our clock,
+  per-area teleport of the player during the hold, retake check), end (stop, destroy, clear focus,
+  unfreeze), done.
+- The statistics: the present thread records an interval only when both presents fall in the same
+  measured segment (an area's moving part); per area and in total: frames, mean fps, 1% and 0.1%
+  lows, median, p99, p99.9 and max frame time, process CPU seconds per frame (GetProcessTimes),
+  pipelines compiled in the window, and the verdict. One `bench: result {json}` line in the run log,
+  then `bench: done`, on which `run-game.ps1 -Bench <route>` ends the run (-StopWhen).
+
 - **Before code:** read the GDKX pages on the title's input and presentation timing where the
   statistics touch them (PresentX), and the title's handler of each native (as pengvin did), to
   confirm each address in our dump before it is called.

@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -527,4 +528,68 @@ TEST_CASE(descriptor_copies_marked) {
   am::rt::descriptor_marks_heap_gone(table);
   VirtualFree(code, 0, MEM_RELEASE);  // (its stub stays)
   VirtualFree(buffer, 0, MEM_RELEASE);
+}
+
+// The benchmark's route, timeline and statistics (runtime/bench.h).
+#include "runtime/bench.h"
+
+namespace {
+
+constexpr const char* kTwoAreas =
+    "# a comment\n"
+    "area first\n"
+    "player 1 2 3\n"
+    "a 0 0 5 -90 -3 10   # the hold\n"
+    "b 10 0 5 -90 -3 1\n"
+    "c 10 20 5 170 -3 2\n"
+    "area second\n"
+    "d 100 0 5 0 0 0\n"
+    "e 100 50 5 0 10 5\n";
+
+bool about(double a, double b) { return std::abs(a - b) < 1e-3; }
+
+}  // namespace
+
+TEST_CASE(bench_route_is_read_with_its_areas_players_and_holds) {
+  std::vector<am::rt::bench::Area> areas;
+  std::string error;
+  CHECK(am::rt::bench::parse_route(kTwoAreas, areas, error));
+  CHECK(areas.size() == 2);
+  CHECK(areas[0].name == "first" && areas[0].has_player && areas[0].player[2] == 3.0f && areas[0].poses.size() == 3);
+  CHECK(!areas[1].has_player && areas[1].poses.size() == 2);
+  CHECK(about(am::rt::bench::route_seconds(areas), 18));
+  CHECK(!am::rt::bench::parse_route("a 0 0 0 0 0 1\n", areas, error));                  // a pose before any area
+  CHECK(!am::rt::bench::parse_route("area x\na 0 0 0 0 0 1\n", areas, error));           // one pose
+  CHECK(!am::rt::bench::parse_route("area x\na 0 0 0 0 0 1\nb 0 0 0 0 0 0\n", areas, error));  // no time to the next
+}
+
+TEST_CASE(bench_pose_holds_then_moves_and_turns_the_short_way) {
+  std::vector<am::rt::bench::Area> areas;
+  std::string error;
+  CHECK(am::rt::bench::parse_route(kTwoAreas, areas, error));
+  using am::rt::bench::pose_at;
+  const auto hold = pose_at(areas, 5);
+  CHECK(hold.holding && hold.area == 0 && hold.at[0] == 0.0f && hold.velocity[0] == 0.0f);
+  const auto move = pose_at(areas, 10.5);
+  CHECK(!move.holding && about(move.at[0], 5) && about(move.velocity[0], 10));
+  // -90 to 170 is 100 degrees the other way round: halfway is -140.
+  const auto turn = pose_at(areas, 12);
+  CHECK(about(turn.at[1], 10) && about(turn.heading, -140));
+  const auto second = pose_at(areas, 13.5);
+  CHECK(second.area == 1 && !second.holding && about(second.at[1], 5) && about(second.pitch, 1));
+  CHECK(pose_at(areas, 18.5).done);
+}
+
+TEST_CASE(bench_statistics_are_rates_of_the_slowest_and_ranks) {
+  std::vector<double> ms(1000, 10.0);
+  for (int k = 0; k < 10; ++k) ms[k * 7] = 50.0;  // the slowest 1%
+  ms[500] = 100.0;                                // and one slower still
+  const auto s = am::rt::bench::frame_stats(ms);
+  CHECK(s.frames == 1000);
+  CHECK(about(s.median_ms, 10) && about(s.max_ms, 100) && about(s.p999_ms, 50) && about(s.p99_ms, 50));
+  // The slowest 10: 100 and nine of 50 -> 550 ms over 10 frames.
+  CHECK(about(s.low1_fps, 1000.0 * 10 / 550));
+  CHECK(about(s.low01_fps, 10));
+  CHECK(about(s.mean_fps, 1000.0 * 1000 / (989 * 10.0 + 10 * 50 + 100)));
+  CHECK(am::rt::bench::frame_stats(std::vector<double>(50, 16.0)).low1_fps < 0);  // too few for a 1% low
 }

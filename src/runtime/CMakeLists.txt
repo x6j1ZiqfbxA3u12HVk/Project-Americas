@@ -5,6 +5,7 @@ add_library(am_runtime STATIC
   cpu_compat.cpp
   host_patch.cpp
   image.cpp
+  bench.cpp
   log.cpp
   script.cpp
   process.cpp

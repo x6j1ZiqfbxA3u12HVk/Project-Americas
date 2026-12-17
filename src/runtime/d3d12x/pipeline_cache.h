@@ -44,6 +44,8 @@ void set_pipeline_cache_dir(const std::filesystem::path& dir);
 void set_compile_slots(int slots);
 // "pipelines loaded from the library N, compiled M", for the frame summary.
 std::string pipeline_cache_counts();
+// Pipelines compiled by the driver in this run so far (the benchmark: compiles in its window).
+uint64_t pipelines_compiled();
 
 // cache\d3d12\prebuild-skip.txt: what a compile crashed on or ran out of memory on, one a line,
 // "<name><TAB><unix seconds>" (names: "graphics <VS16> / <PS16>", "mesh <MS16> / <PS16>", a
