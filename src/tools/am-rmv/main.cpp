@@ -4,8 +4,9 @@
 //   am-rmv <trace.rmv> [--top N] [--made-within S]
 //                                         what the trace's process had where at the dump, and what it
 //                                         made in its last S seconds (report.cpp)
-//   am-rmv --record <trace.rmv> --cli <RadeonDeveloperPanelCLI.exe> [--process americas] [--minutes N]
-//                                         records one run's trace (record.cpp); run-game.ps1 starts it
+//   am-rmv --record <trace> --cli <RadeonDeveloperPanelCLI.exe> [--process americas] [--minutes N]
+//          [--mode memory|profiling]      records one run's memory trace (.rmv), or with profiling a GPU
+//                                         profile of one frame (.rgp) (record.cpp); run-game.ps1 starts it
 
 #include "am_rmv.h"
 
@@ -21,7 +22,8 @@ namespace {
 int usage() {
   std::fprintf(stderr,
                "usage: am-rmv <trace.rmv> [--top N] [--made-within S]\n"
-               "       am-rmv --record <trace.rmv> --cli <RadeonDeveloperPanelCLI.exe> [--process americas] [--minutes N]\n");
+               "       am-rmv --record <trace> --cli <RadeonDeveloperPanelCLI.exe> [--process americas] [--minutes N]\n"
+               "              [--mode memory|profiling]\n");
   return 2;
 }
 
@@ -31,6 +33,7 @@ int wmain(int argc, wchar_t** argv) {
   const wchar_t* trace = nullptr;
   const wchar_t* cli = nullptr;
   const wchar_t* process = L"americas";
+  const wchar_t* mode = L"memory";
   bool recording = false;
   unsigned minutes = 60;
   size_t top = 30;
@@ -45,6 +48,9 @@ int wmain(int argc, wchar_t** argv) {
       cli = argv[++i];
     } else if (arg == L"--process" && has_value) {
       process = argv[++i];
+    } else if (arg == L"--mode" && has_value) {
+      mode = argv[++i];
+      if (std::wcscmp(mode, L"memory") != 0 && std::wcscmp(mode, L"profiling") != 0) return usage();
     } else if (arg == L"--minutes" && has_value) {
       minutes = static_cast<unsigned>(std::wcstoul(argv[++i], nullptr, 10));
     } else if (arg == L"--made-within" && has_value) {
@@ -58,7 +64,7 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   if (!trace || (recording && !cli)) return usage();
-  if (recording) return record(cli, trace, process, minutes);
+  if (recording) return record(cli, trace, process, minutes, mode);
 
   // RMV opens files by narrow (ANSI) paths.
   const int n = WideCharToMultiByte(CP_ACP, 0, trace, -1, nullptr, 0, nullptr, nullptr);

@@ -1,5 +1,7 @@
-// am-rmv's recorder: a Radeon Memory Visualizer trace of one run, taken with AMD's
-// RadeonDeveloperPanelCLI in memory mode.
+// am-rmv's recorder: a Radeon Memory Visualizer trace of one run, or a Radeon GPU Profiler capture of
+// one of its frames, taken with AMD's RadeonDeveloperPanelCLI in memory or profiling mode. Both modes
+// say the same words at the three states below (the CLI's strings: "feature enabled", "Process
+// connected: ", "Trace saved to: ", "Capture failed"; read from the binary, 2026-12-17).
 //
 // The CLI runs under a pseudo console of ours: to a pipe it writes its words only in buffered blocks
 // (all of them at its exit), so its state could not be followed; to a console it writes them as they
@@ -20,6 +22,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -131,7 +134,8 @@ void say(std::FILE* log, const char* text) {
 
 }  // namespace
 
-int record(const wchar_t* cli, const wchar_t* trace, const wchar_t* process, unsigned minutes) {
+int record(const wchar_t* cli, const wchar_t* trace, const wchar_t* process, unsigned minutes, const wchar_t* mode) {
+  const bool memory = std::wcscmp(mode, L"memory") == 0;
   const fs::path trace_path(trace);
   const fs::path ready = fs::path(trace_path).concat(L".ready");
   const fs::path request = fs::path(trace_path).concat(L".dump");
@@ -174,7 +178,7 @@ int record(const wchar_t* cli, const wchar_t* trace, const wchar_t* process, uns
   InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attribute_bytes);
   UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console, sizeof(console),
                             nullptr, nullptr);
-  std::wstring command = L"\"" + std::wstring(cli) + L"\" -m memory -p " + process + L" -o \"" + trace + L"\" --verbose";
+  std::wstring command = L"\"" + std::wstring(cli) + L"\" -m " + mode + L" -p " + process + L" -o \"" + trace + L"\" --verbose";
   PROCESS_INFORMATION child{};
   const bool started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT,
                                       nullptr, nullptr, &startup.StartupInfo, &child);
@@ -270,7 +274,9 @@ int record(const wchar_t* cli, const wchar_t* trace, const wchar_t* process, uns
   fs::remove(ready, ignored);
   fs::remove(request, ignored);
 
-  if (saved) {
+  if (saved && !memory) {
+    say(log, "trace saved");
+  } else if (saved) {
     say(log, "trace saved; the report follows in its .txt");
     if (std::FILE* out = open_file(report_path)) {
       report(narrow(trace_path.wstring()).c_str(), 30, 0, out);

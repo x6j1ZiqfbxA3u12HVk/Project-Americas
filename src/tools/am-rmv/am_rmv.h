@@ -10,8 +10,9 @@
 int report(const char* path, size_t top, double made_within, std::FILE* out);
 
 // Records a trace of one run of `process` (record.cpp): AMD's RadeonDeveloperPanelCLI at `cli`, in
-// memory mode, under a pseudo console. <trace>.ready appears once it traces programs that start;
+// `mode` (L"memory": a Radeon Memory Visualizer trace; L"profiling": a Radeon GPU Profiler capture
+// of one frame), under a pseudo console. <trace>.ready appears once it traces programs that start;
 // <trace>.dump (made by scripts\stop-run-when.ps1) has it dump the trace while the program still
-// runs. The report goes to <trace minus .rmv>.txt, the CLI's words to .cli.txt. Returns 0 when a
-// trace was saved.
-int record(const wchar_t* cli, const wchar_t* trace, const wchar_t* process, unsigned minutes);
+// runs (for a profile: the frame after it is captured). A memory trace's report goes to
+// <trace minus .rmv>.txt; the CLI's words go to .cli.txt. Returns 0 when a trace was saved.
+int record(const wchar_t* cli, const wchar_t* trace, const wchar_t* process, unsigned minutes, const wchar_t* mode);

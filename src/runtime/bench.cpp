@@ -404,6 +404,28 @@ void capture(const std::string& name) {
   g_capture_wanted.store(true, std::memory_order_release);
 }
 
+// A GPU profile of one frame (run-game.ps1 -GpuProfile sets AMERICAS_RGP_PROFILE to its file): asked
+// of the recorder (am-rmv --record --mode profiling) by <profile>.dump, once, at the midpoint of the
+// first area whose load ended quiet (fixed work, the area loaded), where the "-mid" picture is taken. The recorder
+// captures the next frame and deletes the request; the flight does not wait for it.
+void ask_gpu_profile(const std::string& area) {
+  static bool asked = false;
+  if (asked) return;
+  asked = true;
+  const DWORD length = GetEnvironmentVariableW(L"AMERICAS_RGP_PROFILE", nullptr, 0);
+  if (!length) return;
+  std::wstring request(length, L'\0');
+  request.resize(GetEnvironmentVariableW(L"AMERICAS_RGP_PROFILE", request.data(), length));
+  request += L".dump";
+  HANDLE file = CreateFileW(request.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    logf("bench: no GPU profile asked for in %s (error %lu)", area.c_str(), GetLastError());
+    return;
+  }
+  CloseHandle(file);
+  logf("bench: a GPU profile of the next frame asked for in %s", area.c_str());
+}
+
 void open_segment(Flight& f, uint32_t segment) {
   {
     std::lock_guard g(g_frames_lock);
@@ -663,6 +685,7 @@ void fly(Flight& f) {
     if (now - f.started - f.paused >= (hold_end + area_end) / 2) {
       f.captured_mid = true;
       capture("bench-" + g_areas[p.area].name + "-mid");
+      if (p.area < f.results.size() && f.results[p.area].loaded) ask_gpu_profile(g_areas[p.area].name);
     }
   }
   place(f.camera, p);

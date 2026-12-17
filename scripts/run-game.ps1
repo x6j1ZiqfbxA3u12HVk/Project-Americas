@@ -25,10 +25,13 @@ param(
   [int]$StopAtStorage = 130000,                 # or once this many storage requests were made (the world is in by then; 0: off)
   [int[]]$CaptureAtStorage = @(),               # pictures (logs\script-N.bmp) at these storage counts, not every 30 s:
                                                 # the menu script up to its first capture, then `storage N` + `capture` each
-  [switch]$MemoryTrace                          # a Radeon Memory Visualizer trace of the run, dumped when -StopWhen or
+  [switch]$MemoryTrace,                         # a Radeon Memory Visualizer trace of the run, dumped when -StopWhen or
                                                 # -StopAtStorage ends it, or at the first commit refused for the memory
                                                 # limit: logs\rmv\run-<stamp>-<Name>.rmv, read by am-rmv into .txt
                                                 # beside it (where the video memory is, the driver's included)
+  [switch]$GpuProfile                           # with -Bench: a Radeon GPU Profiler capture of one frame at the first
+                                                # loaded area's midpoint: logs\rgp\run-<stamp>-<Name>.rgp (open it in
+                                                # RadeonGPUProfiler.exe in tools\rdts\...)
 )
 $ErrorActionPreference = 'Stop'
 if ($Bench) {
@@ -49,6 +52,8 @@ if ($compiles.Count) {
   throw 'a compile (scripts\prebuild.ps1) is going: let it finish first (a run beside it would lose pipelines from the library)'
 }
 $root = 'C:\Project Americas'
+if ($GpuProfile -and -not $Bench) { throw '-GpuProfile needs -Bench: the flight asks for the capture in a loaded area' }
+if ($GpuProfile -and $MemoryTrace) { throw '-GpuProfile and -MemoryTrace each need the CLI: one at a time' }
 if ($MemoryTrace -and $Minutes -le 0) { throw '-MemoryTrace needs a time limit (-Minutes): its recorder records that long' }
 if ($MemoryTrace -and -not ($StopWhen -or $StopAtStorage -gt 0)) {
   throw '-MemoryTrace needs -StopWhen or -StopAtStorage: the trace is dumped when they end the run, while the game still runs'
@@ -90,6 +95,9 @@ if ($Start) {
 # runs is lost).
 $trace = "$root\logs\rmv\run-$stamp-$safe.rmv"
 if ($MemoryTrace) { $lines += "set AMERICAS_RMV_TRACE=$trace" }
+# The GPU profile (-GpuProfile): the bench asks for it (<profile>.dump) at its first loaded area's midpoint.
+$rgp = "$root\logs\rgp\run-$stamp-$safe.rgp"
+if ($GpuProfile) { $lines += "set AMERICAS_RGP_PROFILE=$rgp" }
 if ($Dred) { $lines += 'set AMERICAS_D3D12_DRED=1' }
 if ($Mute) { $lines += 'set AMERICAS_MUTE=1' }
 if ($Bench) { $lines += "set AMERICAS_BENCH=$Bench" }
@@ -113,12 +121,15 @@ Set-Content -Path $cmd -Value $lines -Encoding ASCII
 # The memory trace's recorder (am-rmv --record: AMD's RadeonDeveloperPanelCLI under a pseudo console)
 # traces the game only if the game creates its device after the CLI enabled tracing: it says so
 # with <trace>.ready, and the game starts after that.
-if ($MemoryTrace) {
+# The GPU profile's recorder is the same, in profiling mode.
+if ($MemoryTrace -or $GpuProfile) {
   $cli = "$root\tools\rdts\RadeonDeveloperToolSuite-2026-10-02-1872\RadeonDeveloperPanelCLI.exe"
+  $recorded = if ($GpuProfile) { $rgp } else { $trace }
   $recorder = Start-Process -PassThru -WindowStyle Hidden -FilePath "$root\build\release\bin\am-rmv.exe" -ArgumentList @(
-    '--record', "`"$trace`"", '--cli', "`"$cli`"", '--process', 'americas', '--minutes', ($Minutes + 5))
-  while (-not (Test-Path "$trace.ready")) {
-    if ($recorder.HasExited) { throw "the memory trace's recorder ended before the game started (see $([System.IO.Path]::ChangeExtension($trace, '.cli.txt')))" }
+    '--record', "`"$recorded`"", '--cli', "`"$cli`"", '--process', 'americas', '--minutes', ($Minutes + 5),
+    '--mode', $(if ($GpuProfile) { 'profiling' } else { 'memory' }))
+  while (-not (Test-Path "$recorded.ready")) {
+    if ($recorder.HasExited) { throw "the recorder ended before the game started (see $([System.IO.Path]::ChangeExtension($recorded, '.cli.txt')))" }
     Start-Sleep -Milliseconds 100
   }
 }
@@ -150,4 +161,4 @@ if ($StopWhen -or $StopAtStorage -gt 0) {
   if ($MemoryTrace) { $watch += @('-MemoryTrace', "`"$trace`"") }
   Start-Process -FilePath powershell.exe -ArgumentList $watch -WindowStyle Hidden
 }
-"started $stamp '$safe' ($(if ($Minutes -gt 0) { "$Minutes min" } else { 'no time limit' }), $MemoryMiB MiB, switches: $($Set -join ',')); ends at: $(if ($StopWhen) { "$StopCount x '$StopWhen' or " })$(if ($StopAtStorage) { "$StopAtStorage storage requests or " })$(if ($Minutes -gt 0) { "$Minutes min" } else { 'its window closed' }); log kept as $keep when it ends$(if ($MemoryTrace) { "; memory trace $trace" })"
+"started $stamp '$safe' ($(if ($Minutes -gt 0) { "$Minutes min" } else { 'no time limit' }), $MemoryMiB MiB, switches: $($Set -join ',')); ends at: $(if ($StopWhen) { "$StopCount x '$StopWhen' or " })$(if ($StopAtStorage) { "$StopAtStorage storage requests or " })$(if ($Minutes -gt 0) { "$Minutes min" } else { 'its window closed' }); log kept as $keep when it ends$(if ($MemoryTrace) { "; memory trace $trace" })$(if ($GpuProfile) { "; GPU profile $rgp" })"
