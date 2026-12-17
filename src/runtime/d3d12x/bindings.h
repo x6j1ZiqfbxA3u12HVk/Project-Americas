@@ -130,6 +130,10 @@ uint32_t tsharp_selects(uint32_t format, uint32_t mapping);
 // cube's 2D array) and uav slots in the shader heap (0: none), made from title memory first if the
 // table has no image of it; false when none can be made.
 bool bindings_image_views(const uint32_t words[8], uint32_t views[3], uint32_t* flags);
+// Words that describe no texture whatever memory holds (texture_from_descriptor refuses them: no
+// format, size or layer count a texture has), and not one of our own T#s (format 256 and up, which
+// the bindings know by their words): no view can ever be made of them. A pure test, no lock.
+bool bindings_words_name_no_texture(const uint32_t words[8]);
 
 // (Diagnosis) The T#s made so far whose memory starts in [at, at + size): logged.
 void bindings_report_views_in(uint64_t at, uint64_t size, const char* what);

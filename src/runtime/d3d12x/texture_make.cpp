@@ -2094,6 +2094,13 @@ void bind_texture_view(const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_R
   add_texture(b, resource, view, address, words, host, layout, &g);
 }
 
+bool bindings_words_name_no_texture(const uint32_t words[8]) {
+  if (((words[1] >> 20) & 0x1FF) >= 256) return false;  // one of our own T#s (bind_texture_view's)
+  D3D12_RESOURCE_DESC desc{};
+  uint64_t address = 0;
+  return !texture_from_descriptor(words, desc, address);
+}
+
 bool bindings_image_views(const uint32_t words[8], uint32_t views[3], uint32_t* flags) {
   views[0] = views[1] = views[2] = 0;
   std::unique_lock g(bindings().lock);

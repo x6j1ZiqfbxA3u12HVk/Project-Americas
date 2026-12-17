@@ -241,7 +241,7 @@ enum Count {
   kUnreadable, kHeapFailed, kPastHostHeap, kTitleBuffer, kBufferEmpty, kShadowed, kCbvUpperWords, kPlaced, kBufferUnderElement, kStrideOverHost,
   kTypedClamped, kNoImage2D, kNoImage3D, kNoImageCube, kNoImageArray, kNoImageOther, kTextureDeferred, kNotTexture, kNullKept,
   kMadeStructure, kStructureLater, kTypedTitle, kTypedNoFormat, kTypedStride, kTypedUavSelects, kTypedUavFormat, kTypedOfUntyped,
-  kTypedNotBuffer, kByteOffset, kByteOffsetRefused, kRawCbv, kCounts
+  kTypedNotBuffer, kByteOffset, kByteOffsetRefused, kRawCbv, kNoTextureWords, kCounts
 };
 constexpr const char* kCountNames[kCounts] = {
     "texture SRVs", "texture UAVs", "buffer SRVs", "buffer UAVs", "CBVs", "samplers", "null", "unchanged",
@@ -271,7 +271,8 @@ constexpr const char* kCountNames[kCounts] = {
     "typed buffer slots holding no buffer descriptor (null)",
     "buffer views placed by byte offset (off their element, on the title's memory in place: no copy)",
     "buffer views by byte offset the runtime refused (made as before)",
-    "table CBVs made as raw views (the lifted programs read them as raw buffers)"};
+    "table CBVs made as raw views (the lifted programs read them as raw buffers)",
+    "words of a texture kind that describe no texture (no format, size or layer count one has: null, the bindings not asked)"};
 
 struct Native {
   // Shared by binds (native_make_tables), by a scan's compare and making, and by the shadows'
@@ -1539,6 +1540,11 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
     // (floats: 1.0 is 0x3f800000), rewritten every frame. Null, as the bindings would answer,
     // without asking them (run 54: 335,504 such asks).
     count(kNotTexture, [&] { return "words " + hex_bytes(w, 32); });
+  } else if (bindings_words_name_no_texture(w)) {
+    // Of a texture kind but describing none (mostly the title's constants whose top bits read as a
+    // cube: 191,903 cube T#s asked of the bindings in run 1217-0117, again every 2 s, each under the
+    // bindings' lock): null, as the bindings would answer, without asking them.
+    count(kNoTextureWords, [&] { return "words " + hex_bytes(w, 32); });
   } else {
     timer.kind = kMakeTexture;
     TKey key;
