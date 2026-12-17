@@ -94,17 +94,27 @@ HoldSite::HoldSite(const char* f, int l) : function(f), line(l) {
 }
 struct AloneHold {
   HoldSite& site;
-  uint64_t t0, t1 = 0;
+  uint64_t t0, t1 = 0, waited = 0, held_before = 0;
   std::unique_lock<std::shared_mutex> g;
   AloneHold(std::shared_mutex& m, HoldSite& s) : site(s), t0(cpu_timing_start()), g(m) {
-    if (t0) t1 = lookup_ticks();
+    if (t0) t1 = lookup_ticks(), waited = t1 - t0;
+  }
+  // Let go meanwhile (buffer_at_planned: a window made outside it), and taken again.
+  void unlock() {
+    if (t0) held_before += lookup_ticks() - t1;
+    g.unlock();
+  }
+  void lock() {
+    const uint64_t w = t0 ? lookup_ticks() : 0;
+    g.lock();
+    if (t0) t1 = lookup_ticks(), waited += t1 - w;
   }
   ~AloneHold() {
-    if (!t0) return;
-    const uint64_t held = lookup_ticks() - t1;
+    if (!t0 || !g.owns_lock()) return;
+    const uint64_t held = held_before + lookup_ticks() - t1;
     g.unlock();
     site.count.fetch_add(1, std::memory_order_relaxed);
-    site.waited.fetch_add(t1 - t0, std::memory_order_relaxed);
+    site.waited.fetch_add(waited, std::memory_order_relaxed);
     site.held.fetch_add(held, std::memory_order_relaxed);
     for (uint64_t was = site.longest.load(std::memory_order_relaxed);
          held > was && !site.longest.compare_exchange_weak(was, held, std::memory_order_relaxed);) {
@@ -154,6 +164,20 @@ struct Window {
 };
 
 void forget_memory();  // at a reattach (GpuMemory::forget)
+
+// A title window host_buffer_at wants opened, its heap and buffer made outside the memory's lock
+// (open_planned): OpenExistingHeapFromAddress and CreatePlacedResource took 8.5 ms a window under it
+// alone (run 1216-1338: 307 windows, 2.6 s, the longest hold 214 ms), every lookup waiting. Decided
+// under the lock (open's checks), made with open_lock held (one maker at a time: a second asker of
+// the same range finds it opened), published under the lock again if the device is the same.
+struct OpenPlan {
+  bool wanted = false;
+  uint64_t address = 0, len = 0, part = 0, base = 0, size = 0, allocation_base = 0, allocation_end = 0, when = 0, epoch = 0;
+  bool whole = true, reach = false, refused = false;
+  Microsoft::WRL::ComPtr<ID3D12Device3> device;
+  Window w;
+};
+thread_local OpenPlan* t_open_plan = nullptr;  // set: open plans a new window instead of making it
 
 struct GpuMemory {
   // Exclusive for every change; shared for the host lookups that change nothing (host_buffer_at
@@ -1304,6 +1328,7 @@ struct GpuMemory {
   bool lost = false;
   void forget() {
     if (!usable) return;
+    ++device_epoch;
     ready_now.store(false, std::memory_order_release);  // before its objects go (read_ready)
     heap.Reset();
     twins.Reset();
@@ -1364,6 +1389,7 @@ struct GpuMemory {
   // the lazy chunks' reserved copies made again with their tiles mapped and every mapped page
   // uploaded again, the page table uploaded again whole. Under lock.
   bool rebuild() {
+    ++device_epoch;
     ready_now.store(false, std::memory_order_release);
     lost = false;
     usable = false;
@@ -1458,7 +1484,7 @@ struct GpuMemory {
         if (n != pool_window) mem::release_for_host_write(reinterpret_cast<const void*>(w.base), w.size);
         D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, w.size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                                D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        if (FAILED(open_heap(w.base, w.size, !w.part, w.heap)) ||
+        if (FAILED(open_heap(device.Get(), w.base, w.size, !w.part, w.heap)) ||
             FAILED(device->CreatePlacedResource(w.heap.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&w.buffer)))) {
           w.heap.Reset();
           w.buffer.Reset();
@@ -1609,6 +1635,8 @@ struct GpuMemory {
     bool whole;
   };
   std::map<uint64_t, Refused> refused_ranges;
+  std::mutex open_lock;        // one window made outside the lock at a time (OpenPlan)
+  uint64_t device_epoch = 0;   // counted at each forget and rebuild: a plan of another device is dropped
   // Whether open(address, len, part, reach) would ask for a range D3D12 refused under
   // kRefusedRetryMs ago, told from that refusal without a VirtualQuery (a refused allocation's
   // views asked three each, under the native lock).
@@ -1643,10 +1671,10 @@ struct GpuMemory {
 
   // A heap over title memory [base, base + size): the whole allocation from its base, or with
   // Device13 any committed part of one.
-  HRESULT open_heap(uint64_t base, uint64_t size, bool whole, ComPtr<ID3D12Heap>& out) {
+  static HRESULT open_heap(ID3D12Device3* device, uint64_t base, uint64_t size, bool whole, ComPtr<ID3D12Heap>& out) {
     if (whole) return device->OpenExistingHeapFromAddress(reinterpret_cast<void*>(base), IID_PPV_ARGS(&out));
     ComPtr<ID3D12Device13> d13;
-    if (FAILED(device.As(&d13))) return E_NOINTERFACE;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d13)))) return E_NOINTERFACE;
     return d13->OpenExistingHeapFromAddress1(reinterpret_cast<void*>(base), size, IID_PPV_ARGS(&out));
   }
 
@@ -1697,19 +1725,36 @@ struct GpuMemory {
       if (r->second.size == size && now - r->second.when < kRefusedRetryMs) return t_open_fail = kOpenRefusedBase, 0;
       refused_ranges.erase(r);
     }
-    Window w;
+    OpenPlan local;
+    OpenPlan& plan = t_open_plan ? *t_open_plan : local;
+    plan.wanted = true;
+    plan.address = address, plan.len = len, plan.part = part, plan.reach = reach;
+    plan.base = base, plan.size = size, plan.whole = whole, plan.when = now;
+    plan.allocation_base = allocation_base, plan.allocation_end = allocation_end;
+    plan.device = device;
+    plan.epoch = device_epoch;
+    if (t_open_plan) return t_open_fail = kOpenNoFail, 0;  // made outside the lock (open_then_find)
+    make_window(plan);
+    return publish_window(plan);
+  }
+
+  // The plan's heap and buffer (open's), on its device; no member state: run with or without the
+  // memory's lock. plan.refused: D3D12 would not open the range.
+  static void make_window(OpenPlan& plan) {
+    const uint64_t base = plan.base, size = plan.size;
+    const bool whole = plan.whole;
+    Window& w = plan.w;
     w.base = base;
     w.size = size;
     w.part = !whole;
-    w.allocation_end = allocation_end;
+    w.allocation_end = plan.allocation_end;
     // D3D12 opens only an allocation whose pages are all read-write: one read-only page (a write
     // watch leaves watched pages so) and it refuses the whole allocation (the
     // title's 2.1 GiB allocation, full of textures, was refused so). Watched ranges in it are
     // released first: reported written, their textures are uploaded again.
     mem::release_for_host_write(reinterpret_cast<const void*>(base), size);
-    if (FAILED(open_heap(base, size, whole, w.heap))) {
-      t_open_fail = kOpenRefusedNow;
-      refused_ranges[base] = {size, allocation_base, allocation_end, part, now, whole};
+    if (FAILED(open_heap(plan.device.Get(), base, size, whole, w.heap))) {
+      plan.refused = true;
       uint64_t committed = 0;
       MEMORY_BASIC_INFORMATION m;
       for (uint64_t p = base; p < base + size && VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof m) == sizeof m;
@@ -1721,24 +1766,43 @@ struct GpuMemory {
         logf("gpu memory: cannot open the allocation at 0x%s (%s, %s of it committed) for the GPU", hex(base).c_str(),
              format_bytes(size).c_str(), format_bytes(committed).c_str());
       }
-      return 0;
+      return;
     }
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                            D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    if (FAILED(device->CreatePlacedResource(w.heap.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&w.buffer)))) {
-      return fail("no buffer over an opened allocation"), 0;
+    if (FAILED(plan.device->CreatePlacedResource(w.heap.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&w.buffer)))) {
+      logf("gpu memory: no buffer over an opened allocation");
+      w.heap.Reset();
+      return;
     }
     w.buffer->SetName(widen("window over 0x" + hex(base) + " (" + format_bytes(size) + ")").c_str());
     ledger_track(MemoryKind::Window, w.heap.Get(), size, base, whole ? "a title allocation opened" : "a part of a title allocation opened");
     ledger_name_addresses(MemoryKind::Window, w.buffer.Get(), base, "a window over title memory");
-    const uint64_t gpu_at = w.buffer->GetGPUVirtualAddress();  // for a page fault's address
-    const uint32_t n = add_window(std::move(w));
+  }
+
+  // The plan's window made a window (its number), under lock: refused ranges noted; dropped (0) if
+  // the device changed meanwhile, or the window that another made meanwhile given instead.
+  uint32_t publish_window(OpenPlan& plan) {
+    plan.wanted = false;
+    if (plan.epoch != device_epoch || !usable || lost) return 0;
+    if (plan.refused) {
+      t_open_fail = kOpenRefusedNow;
+      refused_ranges[plan.base] = {plan.size, plan.allocation_base, plan.allocation_end, plan.part, plan.when, plan.whole};
+      return 0;
+    }
+    if (!plan.w.buffer) return 0;
+    if (const uint32_t n = title_window_over(plan.address, plan.len, plan.reach)) return n;
+    if (windows.size() + 1 >= next_view) return t_open_fail = kOpenNoRoom, fail("no room for more windows"), 0;
+    const uint64_t base = plan.base, size = plan.size;
+    const bool whole = plan.whole;
+    const uint64_t gpu_at = plan.w.buffer->GetGPUVirtualAddress();  // for a page fault's address
+    const uint32_t n = add_window(std::move(plan.w));
     title_windows.emplace(base, n);
     largest_title_window = std::max(largest_title_window, size);
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
       logf("gpu memory: window %u over %s at 0x%s (%s%s), at GPU 0x%s", n, whole ? "the allocation" : "a part of the allocation", hex(base).c_str(),
-           format_bytes(size).c_str(), reach ? ", a root view's reach" : "", hex(gpu_at).c_str());
+           format_bytes(size).c_str(), plan.reach ? ", a root view's reach" : "", hex(gpu_at).c_str());
     }
     std::vector<uint32_t> entries(size / kPage);
     for (uint32_t k = 0; k < entries.size(); ++k) entries[k] = (n << 16) | k;
@@ -1929,6 +1993,7 @@ struct GpuMemory {
     }
     p.unlock();  // (open as before, outside it)
     if (const uint32_t n = open(address, size, reach ? kWindowPart : kViewPart, reach)) return t_found_by = kFoundOpened, from_window(n);
+    if (t_open_plan && t_open_plan->wanted) return false;  // the window first, as here (open_then_find)
     p.lock();
     uint32_t n = 0;
     if (!window_by_table(address, size, reach, &n, offset)) return false;
@@ -2785,6 +2850,38 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size) {
 
 void host_lookups_new_submission() { g_lookup_submission.fetch_add(1, std::memory_order_acq_rel); }
 
+namespace {
+// buffer_at with the memory's lock held alone (`held`), a window it would open made with the lock let
+// go (OpenPlan), then published and asked again under it. `held` is held again on return.
+bool buffer_at_planned(GpuMemory& mem, AloneHold& held, uint64_t address, uint64_t size, bool reach, ID3D12Resource** resource, uint64_t* offset) {
+  GpuMemory* m = ready();
+  if (!m) return false;
+  OpenPlan plan;
+  t_open_plan = &plan;
+  bool found = m->buffer_at(address, size, reach, resource, offset);
+  t_open_plan = nullptr;
+  if (found || !plan.wanted) return found;
+  held.unlock();
+  {
+    std::lock_guard o(mem.open_lock);
+    {
+      std::shared_lock g(mem.lock);
+      if (mem.title_window_over(plan.address, plan.len, plan.reach)) plan.wanted = false;  // made by another meanwhile
+    }
+    if (plan.wanted) GpuMemory::make_window(plan);
+    held.lock();
+    if (plan.wanted) mem.publish_window(plan);
+  }
+  // Asked again (with no plan: anything else it needs is done under the lock, as before).
+  if (!(m = ready())) return false;
+  *resource = nullptr;
+  *offset = 0;
+  found = m->buffer_at(address, size, reach, resource, offset);
+  if (found && t_found_by == kFoundTitleWindow) t_found_by = kFoundOpened;
+  return found;
+}
+}  // namespace
+
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset) {
   *resource = nullptr;
   *offset = 0;
@@ -2808,11 +2905,10 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
     const uint64_t w0 = t0 ? lookup_ticks() : 0;
     AM_MEMORY_ALONE(g, mem.lock);
     if (t0) t1 += lookup_ticks() - w0;  // (the exclusive wait is a wait too; the shared lookup's work counts as work)
-    GpuMemory* m = ready();
     t_found_by = kFoundNone;
     t_refused_lately = false;
     t_open_fail = kOpenNoFail;
-    found = m && m->buffer_at(address, size, false, resource, offset);
+    found = buffer_at_planned(mem, g, address, size, false, resource, offset);
   }
   if (t0) {
     const FoundBy by = found ? t_found_by : kFoundNone;
@@ -2942,8 +3038,7 @@ bool host_root_buffer_at(uint64_t address, ID3D12Resource** resource, uint64_t* 
   *resource = nullptr;
   *offset = 0;
   AM_MEMORY_ALONE(g, mem.lock);
-  GpuMemory* m = ready();
-  return m && m->buffer_at(address, 1, true, resource, offset);
+  return buffer_at_planned(mem, g, address, 1, true, resource, offset);
 }
 
 std::string host_memory_fault_owner(uint64_t va) {

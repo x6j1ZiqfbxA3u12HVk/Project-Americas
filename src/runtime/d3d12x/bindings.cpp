@@ -81,6 +81,10 @@ void Bindings::push_texture(Texture&& t) {
   for (const Texture::SharedView& v : t.shared) by_view[v.view] = k;
   const auto [first, last] = blocks_of(t, kBlockShift);
   for (uint64_t b = first; b <= last; ++b) by_block[b].push_back({t.address, t.address + t.size, k});
+  t.index = k;
+  t.listed = false;
+  t.dirty_list = &dirty_textures;
+  if (t.dirty) t.list_dirty();
   textures.push_back(std::move(t));
 }
 
@@ -137,12 +141,15 @@ void Bindings::erase_texture(size_t k) {
       }
     }
     textures[k] = std::move(textures[last]);
+    textures[k].index = static_cast<uint32_t>(k);
+    if (textures[k].listed) dirty_textures.push_back(static_cast<uint32_t>(k));  // (its entry at `last` goes stale)
   }
   textures.pop_back();
 }
 
 void Bindings::clear_textures() {
   textures.clear();
+  dirty_textures.clear();
   by_address.clear();
   by_view.clear();
   by_block.clear();
@@ -598,10 +605,24 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
   std::vector<uint32_t> dirty;
   const auto find_dirty = [&] {
     const uint64_t walked = cpu_timing_start();
+    // From the list of marked ones (Texture::list_dirty), in index order as the walk over all of
+    // them gave; the ones clean again leave it.
     dirty.clear();
-    for (size_t k = 0; k < textures.size(); ++k) {
-      if (textures[k].dirty && textures[k].resource) dirty.push_back(static_cast<uint32_t>(k));
+    std::sort(dirty_textures.begin(), dirty_textures.end());
+    dirty_textures.erase(std::unique(dirty_textures.begin(), dirty_textures.end()), dirty_textures.end());
+    size_t kept = 0;
+    for (const uint32_t k : dirty_textures) {
+      if (k >= textures.size()) continue;
+      Texture& t = textures[k];
+      if (!t.listed || t.index != k) continue;  // a stale entry (an erase moved another texture here)
+      if (!t.dirty) {
+        t.listed = false;
+        continue;
+      }
+      dirty_textures[kept++] = k;
+      if (t.resource) dirty.push_back(k);
     }
+    dirty_textures.resize(kept);
     cpu_timing_stop(kCpuDirtyWalk, walked);
   };
   find_dirty();

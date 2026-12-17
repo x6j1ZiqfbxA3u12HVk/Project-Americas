@@ -137,10 +137,16 @@ struct alignas(64) Texture {
   // writes mark their range; everything else marks the whole. Only the subresources there are
   // uploaded again (on the GPU path).
   uint64_t dirty_lo = 0, dirty_hi = UINT64_MAX;
+  void list_dirty() {  // (into Bindings::dirty_textures: index, listed, dirty_list below)
+    if (listed || !dirty_list) return;
+    listed = true;
+    dirty_list->push_back(index);
+  }
   void mark_whole() {
     dirty = true;
     dirty_lo = 0;
     dirty_hi = UINT64_MAX;
+    list_dirty();
   }
   void mark_range(uint64_t from, uint64_t to) {  // title addresses
     const uint64_t lo = from > address ? from - address : 0, hi = std::min(to - address, size);
@@ -152,8 +158,15 @@ struct alignas(64) Texture {
       dirty_hi = std::max(dirty_hi, hi);
     }
     dirty = true;
+    list_dirty();
   }
   uint64_t named_event = 0;  // the title's event (g_texture_events) that made it or last named it by a view
+  // Its place in Bindings::textures and the list of changed ones (Bindings::dirty_textures, where
+  // it is put at its first mark: the upkeep reads that list, not every texture; push_texture and
+  // erase_texture keep both).
+  uint32_t index = 0;
+  bool listed = false;
+  std::vector<uint32_t>* dirty_list = nullptr;
   uint64_t host_bytes = 0;  // our copy's video memory
   // The pool's chunks (their heaps) its tiles lie in: the safety net gives chunks back whole
   // (look_at_room). Empty for a committed copy.
@@ -451,6 +464,10 @@ struct Bindings {
   ImageList images;
   std::vector<shader::SamplerBinding> sampler_bindings;
   std::vector<Texture> textures;
+  // The textures marked changed since the upkeep last found them clean (Texture::list_dirty), by
+  // index: what the upkeep walks (it walked all ~64,000 world textures, 0.5 ms a submission). May
+  // hold an index twice or one no longer listed (an erase's move): the upkeep sorts them out.
+  std::vector<uint32_t> dirty_textures;
   // `textures` by title address (several may start at one), by view slot, and by 64 KiB block of
   // title memory (each block's textures: those with a byte in it, with their range, so a lookup
   // reads no Texture), as indices. Kept by push_texture and erase_texture: an erase moves the last

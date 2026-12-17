@@ -44,7 +44,11 @@ before): the title's CBV descriptors were made as CBVs and every lifted program 
    that has its card page), lazy_pool_range_written's empty check. Now: helper views taken and given
    back in one hold per upkeep (allocate_helper_view_slots, release_unused_view_slots), no hold when
    no lazy page is named, the card page's write and the empty check under the lock shared.
-   Still alone: windows opened in a lookup (307 in 2.6 s, the longest 214 ms), on_view (93k).
+   Windows opened in a lookup (307 in 2.6 s, the longest hold 214 ms): now planned under the lock,
+   their heap and buffer made with it let go (open_lock: one maker at a time), published under it
+   again (OpenPlan, buffer_at_planned). Still alone: on_view (93k).
+   The upkeep found its dirty textures by walking all ~64,000 (0.5 ms a submission): now a list
+   of the marked ones (Bindings::dirty_textures, Texture::list_dirty).
    Earlier idea, measured first after the run above:
    **The memory lock out of the lookup** (51.4 s, 25.8 s of it waiting): the page table's flush
    holds it alone while it updates tiles and takes the lazy pages; every recording thread's lookup
