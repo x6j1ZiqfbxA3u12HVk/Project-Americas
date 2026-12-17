@@ -793,10 +793,12 @@ Scheduler& scheduler() {
     for (unsigned i = 0; i < n; ++i) {
       sch->workers.emplace_back(&worker);
       SetThreadDescription(sch->workers.back().native_handle(), L"americas dstorage");
-      // Above the runtime's busy threads: a worker mostly waits on the disk, and a request it is
-      // late to take holds the title's load (run 1217-1853: 10-45 ms waits with the workers 1-25%
-      // busy on this PC's 8 hardware threads).
-      SetThreadPriority(sch->workers.back().native_handle(), THREAD_PRIORITY_ABOVE_NORMAL);
+      // Time-critical: a request it is late to take holds the title's load, and a worker runs ~1 ms
+      // a request and otherwise waits on the disk, so it starves nothing. Runs 1217-1853 and -1913:
+      // 10-45 ms waits with the workers 1-25% busy, at normal and at above normal alike; the title
+      // runs 8 threads time-critical and 14 at highest on this PC's 8 hardware threads, and a ready
+      // thread of a lower level waits until they block or end their quantum (~30 ms).
+      SetThreadPriority(sch->workers.back().native_handle(), THREAD_PRIORITY_TIME_CRITICAL);
     }
     for (auto& t : sch->workers) t.detach();
     return sch;
