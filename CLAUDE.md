@@ -19,7 +19,7 @@ The four principles (user, 2026-12-09), for every change, always:
    code) before writing any code, and write the design down first.
 
 The essentials, so they are never missed:
-- **The only reference is `ref\vodka`** (user, 2026-12-15: "only use Vodka now as the reference").
+- **The references are `ref\pengvin` (the best, user 2026-12-17; GPL-3: never copy its code or data) and `ref\vodka`** (user, 2026-12-15: "only use Vodka now as the reference", before pengvin came).
   `larp` (LarpCity) and every earlier reference (victory-xmem, revictory, vesper, larp-main and the
   rest) are retired; old notes and commits that name them are history.
 - Ask the user before every game run (user, 2026-12-09).
