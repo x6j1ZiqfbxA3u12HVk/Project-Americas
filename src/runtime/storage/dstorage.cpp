@@ -793,12 +793,13 @@ Scheduler& scheduler() {
     for (unsigned i = 0; i < n; ++i) {
       sch->workers.emplace_back(&worker);
       SetThreadDescription(sch->workers.back().native_handle(), L"americas dstorage");
-      // Time-critical: a request it is late to take holds the title's load, and a worker runs ~1 ms
-      // a request and otherwise waits on the disk, so it starves nothing. Runs 1217-1853 and -1913:
-      // 10-45 ms waits with the workers 1-25% busy, at normal and at above normal alike; the title
-      // runs 8 threads time-critical and 14 at highest on this PC's 8 hardware threads, and a ready
-      // thread of a lower level waits until they block or end their quantum (~30 ms).
-      SetThreadPriority(sch->workers.back().native_handle(), THREAD_PRIORITY_TIME_CRITICAL);
+      // Highest: a request it is late to take holds the title's load, and a worker runs ~1 ms a
+      // request and otherwise waits on the disk, so it starves nothing. Runs 1217-1853, -1913 and
+      // -2037: 10-45 ms waits with the workers 1-25% busy, at normal, above normal and time-critical
+      // alike, while the title's threads ran at the levels it asked (8 time-critical, 14 highest on
+      // this PC's 8 hardware threads). Its levels are kept, not passed on, since (hle system.cpp):
+      // its threads run at normal, and highest is above every one of them.
+      SetThreadPriority(sch->workers.back().native_handle(), THREAD_PRIORITY_HIGHEST);
     }
     for (auto& t : sch->workers) t.detach();
     return sch;

@@ -182,3 +182,38 @@ starts with the number that decides it, read from that run.
   for 3 s (90 s at most; the wait is logged and kept out of the flight clock). A start or teleport
   that takes longer than 120 s ends the run. No teleport is made when the player already stands
   at the start.
+
+## 2026-12-17: the title's thread priorities kept, not passed on
+
+- **Evidence.** Storage requests waited 10-45 ms for a worker while the 8 workers were 1-25% busy
+  (runs 1217-1853, -1913, -2037). That held at normal, above normal and time-critical alike. The
+  title asks time-critical for 8 threads and highest for 14, on a PC with 8 hardware threads.
+- **Sources.** The GDK docs say nothing about how console levels map onto a shared PC. On the
+  console the title owns its cores, so its levels rank only its own threads. ref\pengvin's
+  `SetThreadPriority` is record-only (pengvin-win32 thread.rs). Its threads stay at the host's
+  normal level, and its xmem `lift_thread` raises only the streaming thread the title put below
+  normal.
+- **Change.** hle system.cpp keeps the asked level per thread (by id and creation time) for
+  GetThreadPriority. Background mode follows Windows' errors. Our own threads keep their levels:
+  storage workers at highest (time-critical was only there to beat the title's time-critical
+  threads), the tile mapper at highest. The xmem lift now reads the title's asked level.
+- **Measure at the next run.** Storage "waited for a worker" should drop to near zero, the load
+  timeline should get shorter, and fps should not fall.
+
+## 2026-12-17: GPU barriers measured on this PC (standalone microbenchmark, not a game run)
+
+720p RGBA16F target and D32S8 depth, one full-screen draw per iteration, RX 9060 XT:
+
+| Per iteration | Cost |
+|---|---|
+| draw, no barrier | 14.4 µs |
+| draw + global UAV barrier | 16.4 µs (+2.0) |
+| + RENDER_TARGET/DEPTH_WRITE → COMMON → back | 19.1 µs (+2.7) |
+| + → shader-read states → back | 18.3 µs (+1.9) |
+
+At ~800 title barriers a frame, all barrier work is at most ~4 ms of the ~60 ms GPU frame
+(runs 1216-1338 and -1415: GPU busy 82-93% at 12-15 fps). This agrees with title-barriers.md:
+barriers are not where the GPU time goes. The GPU frame is the title's lifted programs and the
+~1,400 indirect calls. 60 fps needs the GPU-side work in pengvin-study.md (A: buffers by address
+in the program; the wave-uniform scalars). Those are lab prototypes on the hottest programs first,
+then a re-lift with the user's agreement.

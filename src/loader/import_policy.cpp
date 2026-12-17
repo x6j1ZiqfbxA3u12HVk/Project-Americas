@@ -65,6 +65,7 @@ constexpr std::string_view kThreadFunctions[] = {
     "CreateThread", "_beginthread", "_beginthreadex", "ExitThread", "_endthreadex", "SetThreadAffinityMask",
     "SetThreadGroupAffinity", "GetThreadGroupAffinity", "SetThreadIdealProcessor", "SetThreadIdealProcessorEx",
     "GetThreadIdealProcessorEx", "SetThreadSelectedCpuSets", "SetProcessAffinityMask", "GetProcessAffinityMask",
+    "SetThreadPriority", "GetThreadPriority",
 };
 constexpr std::string_view kSystemFunctions[] = {
     "GlobalMemoryStatusEx", "GetLogicalProcessorInformation", "GetLogicalProcessorInformationEx", "GetSystemInfo",

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/console.h"
@@ -101,7 +102,97 @@ BOOL WINAPI my_SetThreadGroupAffinity(HANDLE thread, const GROUP_AFFINITY* affin
   return TRUE;
 }
 
+// Thread priorities (2026-12-17). On the console a title's threads share its own cores only, so
+// its levels rank them against each other. On a PC they rank them against everything else too: the
+// title asks time-critical for 8 threads and highest for 14 (this PC has 8 hardware threads), and
+// our threads that its frames wait on (the storage workers, the tile mapper, the pipeline makers)
+// waited for a ready one to block or end its quantum: storage requests waited 10-45 ms for an idle
+// worker (runs 1217-1853, -1913, -2037: workers 1-25% busy) whatever level they ran at. ref\pengvin
+// records the level (crates\pengvin-win32\src\thread.rs, SetThreadPriority: "record-only") and
+// leaves every title thread at the host's normal level, and runs 90 fps. So here: the level is kept
+// for GetThreadPriority, the thread stays as Windows made it. Kept by thread id with the thread's
+// creation time, so a later thread given the same id is not answered for. Background mode (asked
+// of the current thread only) is kept the same way.
+struct Asked {
+  int priority = THREAD_PRIORITY_NORMAL;
+  bool background = false;
+  FILETIME created{};
+};
+std::mutex g_asked_lock;
+std::unordered_map<DWORD, Asked> g_asked;  // by thread id
+
+bool created_at(HANDLE thread, FILETIME* created) {
+  FILETIME exited, kernel, user;
+  return GetThreadTimes(thread, created, &exited, &kernel, &user) != 0;
+}
+
+bool same_time(const FILETIME& a, const FILETIME& b) { return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime; }
+
+// The entry for `thread` (one made now if missing or another thread's), or null: not a thread.
+Asked* asked_for(HANDLE thread, DWORD* id) {
+  *id = GetThreadId(thread);
+  FILETIME created{};
+  if (!*id || !created_at(thread, &created)) return nullptr;
+  Asked& a = g_asked[*id];
+  if (!same_time(a.created, created)) {
+    a = Asked{};
+    a.priority = GetThreadPriority(thread);  // (the level Windows has: normal unless we set it)
+    if (a.priority == THREAD_PRIORITY_ERROR_RETURN) a.priority = THREAD_PRIORITY_NORMAL;
+    a.created = created;
+  }
+  return &a;
+}
+
+BOOL WINAPI my_SetThreadPriority(HANDLE thread, int priority) {
+  const bool begin = priority == THREAD_MODE_BACKGROUND_BEGIN, end = priority == THREAD_MODE_BACKGROUND_END;
+  if (!begin && !end && priority != THREAD_PRIORITY_IDLE && priority != THREAD_PRIORITY_TIME_CRITICAL &&
+      (priority < THREAD_PRIORITY_LOWEST || priority > THREAD_PRIORITY_HIGHEST)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  DWORD id = 0;
+  {
+    std::lock_guard g(g_asked_lock);
+    Asked* a = asked_for(thread, &id);
+    if (!a) {
+      SetLastError(ERROR_INVALID_HANDLE);
+      return FALSE;
+    }
+    if (begin || end) {
+      if (id != GetCurrentThreadId()) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+      }
+      if (a->background == begin) {
+        SetLastError(begin ? ERROR_THREAD_MODE_ALREADY_BACKGROUND : ERROR_THREAD_MODE_NOT_BACKGROUND);
+        return FALSE;
+      }
+      a->background = begin;
+    } else {
+      a->priority = priority;
+    }
+  }
+  static std::mutex lock;
+  static std::vector<int> said;
+  std::lock_guard g(lock);
+  if (std::find(said.begin(), said.end(), priority) == said.end()) {
+    said.push_back(priority);
+    logf("system: the game asks thread priority %d: kept for GetThreadPriority, not passed on (its threads run at the host's normal level)", priority);
+  }
+  return TRUE;
+}
+
+int WINAPI my_GetThreadPriority(HANDLE thread) {
+  std::lock_guard g(g_asked_lock);
+  DWORD id = 0;
+  const Asked* a = asked_for(thread, &id);
+  if (!a) return GetThreadPriority(thread);  // not a thread: the host's failure
+  return a->priority;
+}
+
 }  // namespace
+
+int title_thread_priority() { return my_GetThreadPriority(GetCurrentThread()); }
 
 void add_system(std::vector<Function>& out) {
 #define AM_PASS(name) Function{nullptr, #name, reinterpret_cast<void*>(&::name), true}
@@ -116,6 +207,8 @@ void add_system(std::vector<Function>& out) {
 #undef AM_PASS
   out.push_back(Function{nullptr, "SetThreadAffinityMask", reinterpret_cast<void*>(&my_SetThreadAffinityMask)});
   out.push_back(Function{nullptr, "SetThreadGroupAffinity", reinterpret_cast<void*>(&my_SetThreadGroupAffinity)});
+  out.push_back(Function{nullptr, "SetThreadPriority", reinterpret_cast<void*>(&my_SetThreadPriority)});
+  out.push_back(Function{nullptr, "GetThreadPriority", reinterpret_cast<void*>(&my_GetThreadPriority)});
   out.push_back(Function{"advapi32.dll", "RegOpenKeyW", reinterpret_cast<void*>(&my_RegOpenKeyW)});
   out.push_back(Function{"advapi32.dll", "RegQueryValueExW", reinterpret_cast<void*>(&my_RegQueryValueExW)});
   out.push_back(Function{"advapi32.dll", "RegCloseKey", reinterpret_cast<void*>(&my_RegCloseKey)});

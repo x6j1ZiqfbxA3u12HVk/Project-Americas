@@ -39,6 +39,10 @@ void add_malloc_trace(std::vector<Function>& out);   // the title's CRT heap: co
 void add_wait_trace(std::vector<Function>& out);     // AMERICAS_TRACE_WAITS: the title's long kernel waits
 void add_audio_streams(std::vector<Function>& out);  // xapu.dll, chad.dll
 
+// The priority the title asked for the current thread (SetThreadPriority, kept and not passed on:
+// system.cpp), else the one Windows has.
+int title_thread_priority();
+
 }  // namespace am::rt::hle
 
 namespace am::rt::files {

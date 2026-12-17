@@ -258,12 +258,16 @@ BOOL WINAPI my_XMemAllocatePhysicalPages(ULONG64 flags, ULONG64* count, ULONG64*
   return TRUE;
 }
 BOOL WINAPI my_XMemFreePhysicalPages(ULONG64 count, const ULONG64* pages) { return title_memory().free_pages(count, pages); }
-// The title's streaming thread, which maps the pages it loads, runs below normal priority (as on
+// The title's streaming thread, which maps the pages it loads, asks below normal priority (as on
 // the console, where its seven cores are the title's own); on a PC every busy thread of the
 // title's and ours runs above it, and loads wait (run 1217-1853: 15-20 MiB/s while flying). It is
-// lifted to above normal when it maps, as ref\pengvin does (pengvin-hle xmem.rs lift_thread).
+// lifted to above normal when it maps, as ref\pengvin does (pengvin-hle xmem.rs lift_thread): a
+// thread the title asked below normal for (its asked level: the title's levels are kept, not
+// passed on, system.cpp), once.
 void lift_streaming_thread() {
-  if (GetThreadPriority(GetCurrentThread()) >= THREAD_PRIORITY_NORMAL) return;
+  const int asked = title_thread_priority();
+  if (asked >= THREAD_PRIORITY_NORMAL || asked < THREAD_PRIORITY_LOWEST) return;
+  if (GetThreadPriority(GetCurrentThread()) >= THREAD_PRIORITY_ABOVE_NORMAL) return;  // lifted already
   if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
     static std::atomic<bool> told{false};
     if (!told.exchange(true)) logf("xmem: the thread mapping the title's loads (thread %lu) lifted above normal priority", GetCurrentThreadId());

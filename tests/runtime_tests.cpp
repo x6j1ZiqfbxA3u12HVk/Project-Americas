@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "runtime/constant_ring.h"
@@ -592,4 +593,38 @@ TEST_CASE(bench_statistics_are_rates_of_the_slowest_and_ranks) {
   CHECK(about(s.low01_fps, 10));
   CHECK(about(s.mean_fps, 1000.0 * 1000 / (989 * 10.0 + 10 * 50 + 100)));
   CHECK(am::rt::bench::frame_stats(std::vector<double>(50, 16.0)).low1_fps < 0);  // too few for a 1% low
+}
+
+// The title's thread priorities are kept for GetThreadPriority and not passed on to Windows (hle
+// system.cpp); background mode is asked of the current thread only, and twice in a row fails.
+TEST_CASE(thread_priority_kept_not_passed_on) {
+  const am::rt::hle::Registry registry;
+  const auto* set_f = registry.find_wrapper("SetThreadPriority");
+  const auto* get_f = registry.find_wrapper("GetThreadPriority");
+  CHECK(set_f && get_f);
+  if (!set_f || !get_f) return;
+  const auto set = reinterpret_cast<BOOL(WINAPI*)(HANDLE, int)>(set_f->address);
+  const auto get = reinterpret_cast<int(WINAPI*)(HANDLE)>(get_f->address);
+  std::atomic<int> windows_level{-100}, asked{-100}, after_bad{-100};
+  std::atomic<BOOL> begin1{FALSE}, begin2{TRUE}, end1{FALSE}, bad{TRUE};
+  std::atomic<DWORD> begin2_error{0};
+  std::thread t([&] {
+    HANDLE self = GetCurrentThread();
+    CHECK(set(self, THREAD_PRIORITY_TIME_CRITICAL));
+    asked = get(self);
+    windows_level = GetThreadPriority(self);
+    bad = set(self, 7);  // no such level
+    after_bad = get(self);
+    begin1 = set(self, THREAD_MODE_BACKGROUND_BEGIN);
+    begin2 = set(self, THREAD_MODE_BACKGROUND_BEGIN);
+    begin2_error = GetLastError();
+    end1 = set(self, THREAD_MODE_BACKGROUND_END);
+  });
+  t.join();
+  CHECK(asked == THREAD_PRIORITY_TIME_CRITICAL);
+  CHECK(windows_level == THREAD_PRIORITY_NORMAL);
+  CHECK(!bad);
+  CHECK(after_bad == THREAD_PRIORITY_TIME_CRITICAL);
+  CHECK(begin1 && !begin2 && end1);
+  CHECK(begin2_error == ERROR_THREAD_MODE_ALREADY_BACKGROUND);
 }
