@@ -59,6 +59,7 @@ class JsonWriter;
 namespace am::rt::storage {
 void add_storage(std::vector<hle::Function>& out);  // XCRDAPI.dll
 void write_storage_report(JsonWriter& j);
+uint64_t requests_made();  // the storage requests made so far
 }
 
 namespace am::rt::input {

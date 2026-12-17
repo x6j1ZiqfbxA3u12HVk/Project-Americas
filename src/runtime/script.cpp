@@ -14,12 +14,10 @@
 #include <unordered_set>
 #include <vector>
 
+#include "runtime/hle/registry.h"
 #include "runtime/log.h"
 
 namespace am::rt {
-namespace storage {
-uint64_t requests_made();  // dstorage.cpp
-}
 namespace {
 
 // The stand-in pad's buttons, as GameInput numbers them.

@@ -15,6 +15,7 @@
 #include <sstream>
 
 #include "runtime/d3d12x/pipeline_cache.h"
+#include "runtime/hle/registry.h"
 #include "runtime/log.h"
 #include "runtime/title_hooks.h"
 
@@ -174,6 +175,14 @@ constexpr double kResendSeconds = 5;
 // the title was still moving them to their save position: it moved them back as the teleport
 // ended, refused the sends after it and faulted.
 constexpr double kStillSeconds = 10, kStillMetres = 1;
+// A teleport or a load at the start that takes longer ends the run with that verdict, never a wait
+// for good (run 1217-2050 waited 460 s, sending the player about while the user played).
+constexpr double kStartLimitSeconds = 120;
+// Each area is measured once it has loaded: the camera held at its first pose, the flight's clock
+// stopped, until the title's storage requests have been quiet for kQuietSeconds (it asks for what
+// the view needs as it sees it), at most kAreaLoadLimit. The wait is the area's load time, a result
+// of its own; frames while loading are not counted (a half-loaded world draws fast and says nothing).
+constexpr double kQuietSeconds = 3, kAreaLoadLimit = 90;
 constexpr uint32_t kMostSends = 4;
 constexpr double kElsewhereMetres = 30;  // the rendered camera this far from every recent placed pose: not ours
 
@@ -313,6 +322,8 @@ struct AreaResult {
   uint64_t compiles = 0;
   uint32_t retakes = 0;
   uint32_t elsewhere = 0;  // ticks the rendered camera was not ours
+  double load_seconds = 0;   // its wait for the title's storage to go quiet
+  bool loaded = false;       // quiet within kAreaLoadLimit
 };
 
 enum class State { kWaiting, kTeleporting, kLoading, kFlying, kDone };
@@ -326,6 +337,11 @@ struct Flight {
   double phase_since = 0;  // when the teleport or the load began
   uint32_t retakes = 0;
   uint32_t sends = 0;  // teleports asked (kMostSends)
+  // The area loading (kQuietSeconds): since when, the last change of the storage count and the
+  // count then; the flight's clock stopped meanwhile (paused: seconds taken out of it).
+  bool loading_area = false;
+  double load_since = 0, quiet_since = 0, frozen_at = 0, paused = 0;
+  uint64_t last_requests = 0, load_requests = 0;
   double still_since = 0;  // the player standing at still_at since (kStillSeconds)
   double still_at[3] = {};
   // The rendered camera against the last poses placed (it shows a frame or two late).
@@ -416,9 +432,9 @@ void close_segment(Flight& f) {
   r.compiles = d3d12x::pipelines_compiled() - f.segment_compiles;
   r.retakes = f.retakes - f.segment_retakes;
   r.elsewhere = f.elsewhere - f.segment_elsewhere;
-  logf("bench: %s: %zu frames, %.1f fps (1%% low %.1f), median %.1f ms, p99 %.1f ms, max %.1f ms; CPU %.1f ms a frame; %llu compiles; "
+  logf("bench: %s: loaded in %.1f s%s; %zu frames, %.1f fps (1%% low %.1f), median %.1f ms, p99 %.1f ms, max %.1f ms; CPU %.1f ms a frame; %llu compiles; "
        "the camera elsewhere %u ticks",
-       g_areas[f.segment - 1].name.c_str(), r.stats.frames, r.stats.mean_fps, r.stats.low1_fps, r.stats.median_ms, r.stats.p99_ms,
+       g_areas[f.segment - 1].name.c_str(), r.load_seconds, r.loaded ? "" : " (not quiet: measured anyway)", r.stats.frames, r.stats.mean_fps, r.stats.low1_fps, r.stats.median_ms, r.stats.p99_ms,
        r.stats.max_ms, r.stats.frames ? 1000.0 * r.cpu_seconds / static_cast<double>(r.stats.frames) : 0.0,
        static_cast<unsigned long long>(r.compiles), r.elsewhere);
   f.segment = 0;
@@ -479,10 +495,10 @@ void finish(Flight& f, const char* failed) {
       compiles += r.compiles;
       retakes += r.retakes;
       elsewhere += r.elsewhere;
-      char extra[200];
-      std::snprintf(extra, sizeof extra, ",\"cpu_ms_per_frame\":%.2f,\"compiles\":%llu,\"retakes\":%u,\"elsewhere\":%u",
+      char extra[240];
+      std::snprintf(extra, sizeof extra, ",\"cpu_ms_per_frame\":%.2f,\"compiles\":%llu,\"retakes\":%u,\"elsewhere\":%u,\"load_s\":%.1f,\"loaded\":%s",
                     r.stats.frames ? 1000.0 * r.cpu_seconds / static_cast<double>(r.stats.frames) : 0.0,
-                    static_cast<unsigned long long>(r.compiles), r.retakes, r.elsewhere);
+                    static_cast<unsigned long long>(r.compiles), r.retakes, r.elsewhere, r.load_seconds, r.loaded ? "true" : "false");
       areas += std::string(k ? "," : "") + "{\"area\":\"" + g_areas[k].name + "\"," + json_stats(r.stats) + extra + "}";
     }
     const Stats total = frame_stats(all);
@@ -569,11 +585,31 @@ void begin(Flight& f) {
   logf("bench: flying %zu areas, %.0f s, camera %d", g_areas.size(), route_seconds(g_areas), f.camera);
 }
 
-void start_area(Flight& f, size_t k) {
+void start_area(Flight& f, size_t k, double now) {
   f.area = k;
   f.captured_mid = false;
   call(kSetClockTime, {12, 0, 0, 0}, 0);
   logf("bench: area %s", g_areas[k].name.c_str());
+  f.loading_area = true;
+  f.load_since = f.quiet_since = now;
+  f.frozen_at = now - f.started - f.paused;
+  f.last_requests = f.load_requests = storage::requests_made();
+}
+
+// The area's load (kQuietSeconds): true once over, the clock going again.
+bool area_loaded(Flight& f, double now) {
+  const uint64_t n = storage::requests_made();
+  if (n != f.last_requests) f.last_requests = n, f.quiet_since = now;
+  const bool quiet = now - f.quiet_since >= kQuietSeconds;
+  if (!quiet && now - f.load_since < kAreaLoadLimit) return false;
+  AreaResult& r = f.results[f.area];
+  r.load_seconds = quiet ? f.quiet_since - f.load_since : now - f.load_since;
+  r.loaded = quiet;
+  logf("bench: %s %s after %.1f s (%llu storage requests)", g_areas[f.area].name.c_str(), quiet ? "loaded" : "still loading",
+       r.load_seconds, static_cast<unsigned long long>(n - f.load_requests));
+  f.paused += now - f.load_since;
+  f.loading_area = false;
+  return true;
 }
 
 // Whether the frame's rendered camera is one of the last poses placed (it shows them a frame or two
@@ -598,12 +634,13 @@ void fly(Flight& f) {
     f.camera = -1;
     return finish(f, "the title removed the script camera");
   }
-  const Placed p = pose_at(g_areas, now - f.started);
+  Placed p = pose_at(g_areas, f.loading_area ? f.frozen_at : now - f.started - f.paused);
   if (p.done) return finish(f, nullptr);
   if (p.area != f.area) {
     close_segment(f);
-    start_area(f, p.area);
+    start_area(f, p.area, now);
   }
+  if (f.loading_area && area_loaded(f, now)) p = pose_at(g_areas, now - f.started - f.paused);
   float seen[3];
   if (!rendered_ours(f, p, seen) && f.segment) {
     if (++f.elsewhere <= 10) {
@@ -612,7 +649,7 @@ void fly(Flight& f) {
            *reinterpret_cast<const volatile uint32_t*>(f.director + kRenderState));
     }
   }
-  if (!p.holding && !f.segment) {
+  if (!p.holding && !f.segment && !f.loading_area) {
     open_segment(f, static_cast<uint32_t>(p.area + 1));
     capture("bench-" + g_areas[p.area].name + "-start");
   }
@@ -623,7 +660,7 @@ void fly(Flight& f) {
       hold_end = area_end + g_areas[k].poses[0].seconds;
       for (const Pose& q : g_areas[k].poses) area_end += q.seconds;
     }
-    if (now - f.started >= (hold_end + area_end) / 2) {
+    if (now - f.started - f.paused >= (hold_end + area_end) / 2) {
       f.captured_mid = true;
       capture("bench-" + g_areas[p.area].name + "-mid");
     }
@@ -672,7 +709,9 @@ void tick(uint32_t frame) {
              now - f.still_since, now - f.settle_since);
       }
       conditions(f, true);
-      if (g_areas[0].has_player) return teleport(f);
+      // Standing at the start already (a save made there: run 1217-2050), the flight begins: a
+      // teleport to where they stand had the title move them 5.6 km away.
+      if (g_areas[0].has_player && from_start(f) > kArriveMetres) return teleport(f);
       return begin(f);
     }
     case State::kTeleporting:
@@ -684,6 +723,8 @@ void tick(uint32_t frame) {
         logf("bench: the teleport ended after %.1f s; waiting for the place to load", now - f.phase_since);
         f.state = State::kLoading;
         f.phase_since = now;
+      } else if (now - f.phase_since >= kStartLimitSeconds) {
+        return finish(f, "the teleport to the start did not end");
       } else if (now - f.logged >= kLogEvery) {
         f.logged = now;
         logf("bench: teleporting, %.0f s", now - f.phase_since);
@@ -705,6 +746,7 @@ void tick(uint32_t frame) {
         logf("bench: the player is %.0f m from the start once loaded: sent again", off);
         return teleport(f);
       }
+      if (now - f.phase_since >= kStartLimitSeconds) return finish(f, "the start did not load");
       if (now - f.logged >= kLogEvery) {
         f.logged = now;
         logf("bench: loading the start, %.0f s (the player %.1f m from it)", now - f.phase_since, off);

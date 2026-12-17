@@ -66,6 +66,9 @@ D3D12_GPU_VIRTUAL_ADDRESS host_gpu_address(uint64_t address, uint64_t size);
 // own allocation, or the committed page pool where its pages lie in a row there (as
 // host_gpu_address); false when neither (native views, native_views.h).
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset);
+// Before a submission reaches the queue: the tile mappings every page-table flush before it planned
+// are on the queue (they are made on a thread of their own, flush_page_table).
+void wait_tile_calls();
 // A submission begins: what host_buffer_at's lookups remember of Windows' answers is forgotten.
 void host_lookups_new_submission();
 // As host_buffer_at, a buffer in which `address` lies a whole number of `element`-byte elements

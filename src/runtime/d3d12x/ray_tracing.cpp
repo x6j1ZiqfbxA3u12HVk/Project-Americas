@@ -1059,10 +1059,20 @@ struct Ticket {
   ~Ticket();
 };
 
+using SlotKey = std::pair<const void*, uint32_t>;  // a host heap and a slot of it
+struct SlotKeyHash {
+  size_t operator()(const SlotKey& k) const noexcept {
+    return std::hash<uint64_t>()(reinterpret_cast<uint64_t>(k.first) * 0x9e3779b97f4a7c15ull ^ k.second);
+  }
+};
+
 struct State {
   std::mutex lock;
   std::map<uint64_t, Structure> structures;
-  std::map<uint64_t, std::vector<std::pair<const void*, uint32_t>>> shown;  // the slots showing each address
+  // The slots showing each address: a set, as a slot leaves one at each of its moves (a table
+  // fill's slot shows another address at each fill), and ~30,000 slots showed one address (run
+  // 1217-2037: a vector's search on each leave held the lock ~100 us a view).
+  std::map<uint64_t, std::unordered_set<SlotKey, SlotKeyHash>> shown;
   // Which address each slot of `shown` shows: a slot is in one list at most, and leaves it when it
   // shows another address or no structure (rt_slots_not_shown). Before, a slot stayed in every
   // list it was ever in, and each move of a top level made all of them again: 113 million slots
@@ -1109,12 +1119,8 @@ void slot_leaves(State& s, const std::pair<const void*, uint32_t>& key) {
   const auto it = s.slot_shows.find(key);
   if (it == s.slot_shows.end()) return;
   if (const auto list = s.shown.find(it->second); list != s.shown.end()) {
-    std::vector<std::pair<const void*, uint32_t>>& slots = list->second;
-    if (const auto at = std::find(slots.begin(), slots.end(), key); at != slots.end()) {
-      *at = slots.back();
-      slots.pop_back();
-    }
-    if (slots.empty()) s.shown.erase(list);
+    list->second.erase(key);
+    if (list->second.empty()) s.shown.erase(list);
   }
   s.slot_shows.erase(it);
 }
@@ -1295,6 +1301,7 @@ bool ensure_empties(ID3D12Device5* d) {
   list->BuildRaytracingAccelerationStructure(&b, 0, nullptr);
   if (FAILED(list->Close())) return false;
   ID3D12CommandList* lists[] = {list.Get()};
+  wait_tile_calls();  // the page table's mappings on the queue first
   gpu->wait(gpu->submit(1, lists));
   {
     std::lock_guard g(s.lock);
@@ -2235,7 +2242,7 @@ bool rt_structure_view(const void* heap, uint32_t slot, uint64_t title, D3D12_CP
   const std::pair<const void*, uint32_t> key(heap, slot);
   if (const auto shows = s.slot_shows.find(key); shows == s.slot_shows.end() || shows->second != title) {
     slot_leaves(s, key);
-    s.shown[title].push_back(key);
+    s.shown[title].insert(key);
     s.slot_shows.emplace(key, title);
   }
   if (!s.empty_top) return false;  // made null: made again once the empty top level is built (ensure_empties)

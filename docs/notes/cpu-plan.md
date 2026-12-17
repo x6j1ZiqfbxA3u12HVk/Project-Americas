@@ -166,3 +166,19 @@ starts with the number that decides it, read from that run.
   type pair (native_views.cpp retyped_pair) goes into the next run.
 - The world's frame rate cannot be compared between these runs (the view differs): a fixed
   benchmark is wanted (the frame lab; a standing run from one save).
+
+## 2026-12-17: tile mapper, bench load wait (not yet measured: no runs allowed)
+
+- **Tile mapper** (gpu_memory.cpp). UpdateTileMappings took 9.6 ms of each submission on the
+  submitting thread (run 1217-2037). D3D12 only needs them on the queue before the work that reads
+  the tiles. flush_page_table now posts each flush's calls (plus the heaps given back and the card
+  pages unmapped) to one thread, in plan order, under the GPU memory's lock. Every queue
+  submission calls `wait_tile_calls()` first. The mapper never takes the memory lock (what it
+  frees comes back through `take_tile_retired`), so a holder of that lock may wait for it.
+  Expected: the 9.6 ms overlaps the rest of the upkeep (~10 ms of shadows and uploads).
+- **Ray-tracing `shown`** is a hash set per address. ~30k slots showed one address, and the
+  linear erase held the state's lock ~100 µs per view.
+- **Bench**: fps is measured only in loaded areas. Each area waits until storage has been quiet
+  for 3 s (90 s at most; the wait is logged and kept out of the flight clock). A start or teleport
+  that takes longer than 120 s ends the run. No teleport is made when the player already stands
+  at the start.
