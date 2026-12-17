@@ -6,6 +6,7 @@ arrows for where things go. Start here when debugging; each box names its file.
 | Page | System |
 |---|---|
 | [bindings.md](bindings.md) | How a draw's textures and buffers reach the GPU |
+| [submit.md](submit.md) | What runs between the game's submit and the GPU |
 
 The whole, in one line:
 
