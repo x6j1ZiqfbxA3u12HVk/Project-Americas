@@ -978,6 +978,28 @@ long TitleProcess::crash_filter(EXCEPTION_POINTERS* info) {
                   ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15);
     text += regs;
     text += describe_objects(ctx);
+    // The title memory's view of the faulting address and of every register holding one of its
+    // addresses: reservation, view, page state and the page's last mapping changes.
+    {
+      const auto describe = [this](uint64_t rip) { return describe_address(rip); };
+      if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
+        if (std::string m = mem::title_memory().explain(r->ExceptionInformation[1], describe); !m.empty()) {
+          text += "\n  the address 0x" + hex(r->ExceptionInformation[1]) + m;
+        }
+      }
+      const struct {
+        const char* name;
+        uint64_t value;
+      } held[] = {{"rax", ctx.Rax}, {"rbx", ctx.Rbx}, {"rcx", ctx.Rcx}, {"rdx", ctx.Rdx}, {"rsi", ctx.Rsi}, {"rdi", ctx.Rdi},
+                  {"rbp", ctx.Rbp}, {"r8", ctx.R8},   {"r9", ctx.R9},   {"r10", ctx.R10}, {"r11", ctx.R11}, {"r12", ctx.R12},
+                  {"r13", ctx.R13}, {"r14", ctx.R14}, {"r15", ctx.R15}};
+      for (const auto& h : held) {
+        if (h.value < 0x10000) continue;
+        if (std::string m = mem::title_memory().explain(h.value, describe); !m.empty()) {
+          text += std::string("\n  ") + h.name + " 0x" + hex(h.value) + m;
+        }
+      }
+    }
     text += describe_stack(ctx);
     log_line(text);
     std::ofstream(options_.logs_dir / L"crash.txt", std::ios::binary) << text << '\n';

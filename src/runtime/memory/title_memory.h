@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -129,6 +130,12 @@ class TitleMemory {
   // [first, end) ranges, consecutive pages merged: all the views of each page (the title may
   // write a page through any of them).
   void views_of_pages(const std::vector<uint64_t>& indices, std::vector<std::pair<uint64_t, uint64_t>>& out) const;
+
+  // For crash reports: what `address` is to us (its reservation, view, pool slot and that page's
+  // state) and the last changes of the mappings over its page (the title's and ours, newest first,
+  // with how long before now, which thread and, for the title's, its code described by
+  // `describe`). Empty when the address is in none of them. Does not wait for the lock.
+  std::string explain(uint64_t address, const std::function<std::string(uint64_t)>& describe) const;
 
   MemoryStats stats() const;
   // The commit left for our own memory once every physical page the game holds is touched (pages
@@ -351,6 +358,8 @@ class TitleMemory {
   // Fills of a page the title maps at more than one address: its other views see it from the commit
   // until their protection is taken away, before its bytes are there (fill_from_card).
   std::atomic<uint64_t> fills_aliased_{0};
+  // Releases of a physical-page reservation with pages still mapped in it (free: unmapped first).
+  std::atomic<uint64_t> releases_shown_{0};
   // A lazy page's way between RAM and the card is decided under its home lock (one of these, by
   // slot), taken under the lock (shared): a storage write's test (homed, or never committed) with
   // its card write and claim, and a fault's or kernel call's test (homed) with its fill or first

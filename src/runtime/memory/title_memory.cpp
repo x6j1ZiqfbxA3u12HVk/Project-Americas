@@ -157,6 +157,76 @@ void log_commit_failure(uint64_t bytes, DWORD error) {
 // Whether a code address is the game's (set_title_code_test): whose access a fault was.
 std::atomic<bool (*)(uint64_t)> g_title_code_test{nullptr};
 
+// ---- the mapping history (crash reports: TitleMemory::explain) ----
+//
+// The last 32,768 changes to what title addresses show: the title's maps, unmaps, decommits and
+// releases, and our own remaps (moves to the card, fills back, views cut around a page). A crash
+// report sets each register naming title memory against them (issue #23: objects at page bases
+// whose memory held zeros or other data when the game deleted them, with card pages on and off).
+// One relaxed store sequence a change, its own entry; a reader skips an entry being written.
+enum MapOp : uint32_t {
+  kOpTitleMap = 1,
+  kOpTitleUnmap,
+  kOpTitleDecommit,
+  kOpTitleRelease,
+  kOpTitleReleaseShown,  // a physical-page reservation released with pages still mapped in it
+  kOpTitleFreeShown,     // a physical page freed while still mapped
+  kOpOurMove,
+  kOpOurFillSlot,
+  kOpOurFillInPlace,
+  kOpOurCut,
+};
+const char* map_op_name(uint32_t op) {
+  switch (op) {
+    case kOpTitleMap: return "the title mapped pages at";
+    case kOpTitleUnmap: return "the title unmapped";
+    case kOpTitleDecommit: return "the title decommitted";
+    case kOpTitleRelease: return "the title released the reservation";
+    case kOpTitleReleaseShown: return "the title released the physical-page reservation, pages still mapped in it,";
+    case kOpTitleFreeShown: return "the title freed a physical page still mapped at";
+    case kOpOurMove: return "we moved the page to the card (its views mapped from another slot) at";
+    case kOpOurFillSlot: return "we filled the page back from the card into another slot at";
+    case kOpOurFillInPlace: return "we filled the page back from the card in place at";
+    case kOpOurCut: return "we cut a larger view around a change, its rest mapped again:";
+    default: return "?";
+  }
+}
+struct MapEvent {
+  std::atomic<uint64_t> n{0};  // 0 while written; else its number + 1
+  uint64_t at = 0, size = 0, slot = 0, rip = 0, ms = 0;
+  uint32_t op = 0, thread = 0;
+};
+constexpr size_t kMapEvents = size_t{1} << 15;
+MapEvent g_map_events[kMapEvents];
+std::atomic<uint64_t> g_map_event_count{0};
+
+// The title's code that asked (its first frame on this thread's stack), 0 for none.
+uint64_t title_caller() {
+  const auto test = g_title_code_test.load(std::memory_order_acquire);
+  if (!test) return 0;
+  void* frames[24];
+  const USHORT got = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
+  for (USHORT k = 0; k < got; ++k) {
+    if (test(reinterpret_cast<uint64_t>(frames[k]))) return reinterpret_cast<uint64_t>(frames[k]);
+  }
+  return 0;
+}
+
+void note_map_event(uint32_t op, uint64_t at, uint64_t size, uint64_t slot, bool title) {
+  const uint64_t n = g_map_event_count.fetch_add(1, std::memory_order_relaxed);
+  MapEvent& e = g_map_events[n % kMapEvents];
+  e.n.store(0, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  e.at = at;
+  e.size = size;
+  e.slot = slot;
+  e.rip = title ? title_caller() : 0;
+  e.ms = GetTickCount64();
+  e.op = op;
+  e.thread = GetCurrentThreadId();
+  e.n.store(n + 1, std::memory_order_release);
+}
+
 // A card page's bytes read by a fault before the lock is had alone (fault_in for
 // fill_into_idle_slot): the slot, its write count then, and the bytes.
 struct Refill {
@@ -461,6 +531,7 @@ bool TitleMemory::free(void* address, uint64_t size, uint32_t type) {
     const uint64_t lo = size ? a & ~uint64_t{4095} : a, hi = size ? (a + size + 4095) & ~uint64_t{4095} : a + allocation_extent(a);
     const uint64_t before = committed_in(lo, hi - lo);
     if (!VirtualFree(address, size, type)) return false;
+    note_map_event(kOpTitleDecommit, lo, hi - lo, 0, true);
     virtual_committed_.fetch_sub(static_cast<int64_t>(before) - static_cast<int64_t>(committed_in(lo, hi - lo)), std::memory_order_relaxed);
     return true;
   }
@@ -472,12 +543,32 @@ bool TitleMemory::free(void* address, uint64_t size, uint32_t type) {
     }
     regions_.erase(it);
     note_physical(a, region_size, false);
+    // Pages still mapped in it: unmapped first (release_physical), but the title's pointers into
+    // it go on naming an address Windows may give out again (pengvin's #226 saw the same).
+    uint64_t shown = 0;
+    {
+      auto v = views_.upper_bound(a);
+      if (v != views_.begin() && std::prev(v)->first + std::prev(v)->second.size > a) --v;
+      for (; v != views_.end() && v->first < a + region_size; ++v) {
+        shown += (std::min(v->first + v->second.size, a + region_size) - std::max(v->first, a)) / kPage;
+      }
+    }
+    note_map_event(shown ? kOpTitleReleaseShown : kOpTitleRelease, a, region_size, shown, true);
+    if (shown) {
+      const uint64_t n = ++releases_shown_;
+      if (n <= 16 || (n & (n - 1)) == 0) {
+        logf("memory: the title releases its physical-page reservation 0x%s +0x%s with %llu pages still mapped in it (unmapped "
+             "first; %llu such releases so far)",
+             hex(a).c_str(), hex(region_size).c_str(), static_cast<unsigned long long>(shown), static_cast<unsigned long long>(n));
+      }
+    }
     return release_physical(a, region_size);
   }
   const uint64_t extent = allocation_extent(a);
   if (size && size == extent) size = 0;  // the console accepts the allocation's own size
   const uint64_t held = committed_in(a, extent);
   if (!VirtualFree(address, size, type)) return false;
+  note_map_event(kOpTitleRelease, a, extent, 0, true);
   virtual_committed_.fetch_sub(static_cast<int64_t>(held), std::memory_order_relaxed);
   if (extent) cut_regions(a, extent);
   return true;
@@ -829,6 +920,9 @@ bool TitleMemory::free_pages(uint64_t count, const uint64_t* pages) {
       cpu_views_of_slot(s, views);
       if (const CardHomes* homes = homes_.load(std::memory_order_acquire)) homes->moved(pool_page_code(s), false, views);
     }
+    if (const uint64_t s = slot(i); s < slot_views_.size() && !slot_views_[s].empty()) {
+      note_map_event(kOpTitleFreeShown, slot_views_[s].front(), kPage, s, true);
+    }
     clear_bit(allocated_, i);
     clear_bit(fresh_, i);
     clear_bit(mirrored_, i);  // (its views keep their slots until unmapped)
@@ -1014,6 +1108,53 @@ bool TitleMemory::map_view(uint64_t at, uint64_t pages, uint64_t first, bool sam
   }
   add_us(remap_us_[kRemapProtect], t0);
   return true;
+}
+
+std::string TitleMemory::explain(uint64_t address, const std::function<std::string(uint64_t)>& describe) const {
+  std::string text;
+  bool known = false;
+  const uint64_t page = address & ~(kPage - 1);
+  std::shared_lock lock(mutex_, std::try_to_lock);
+  if (lock.owns_lock()) {
+    uint64_t base = 0, at = 0;
+    if (const Region* r = region_at(address, &base)) {
+      known = true;
+      text += "\n    in the reservation 0x" + hex(base) + " +0x" + hex(r->size) + (r->physical ? " (physical pages)" : "");
+      if (r->origin) text += ", cut from 0x" + hex(r->origin) + " +0x" + hex(r->origin_size);
+    }
+    if (const View* v = view_at(address, &at)) {
+      known = true;
+      const uint64_t s = v->first + (page - at) / kPage;
+      static const char* const kKinds[] = {"lazy pool", "committed pool", "spare"};
+      text += "\n    in our view 0x" + hex(at) + " +0x" + hex(v->size) + ", its page at slot " + std::to_string(s) + " (" +
+              kKinds[slot_kind(s)] + "), " + (s < slot_end() && test_bit(committed_, s) ? "committed" : "not committed");
+      if (!homed_.empty() && s < slot_end() && test_bit(homed_, s)) text += ", living on the card";
+    } else if (known) {
+      text += "\n    no physical page mapped there";
+    }
+  } else {
+    text += "\n    (the memory lock is held: the reservation and view not looked up)";
+  }
+  // The history, newest first: entries still being written (n == 0) or overwritten are skipped.
+  const uint64_t count = g_map_event_count.load(std::memory_order_acquire);
+  const uint64_t now = GetTickCount64();
+  int shown = 0;
+  for (uint64_t k = 0; k < count && k < kMapEvents && shown < 12; ++k) {
+    const uint64_t n = count - 1 - k;
+    const MapEvent& e = g_map_events[n % kMapEvents];
+    if (e.n.load(std::memory_order_acquire) != n + 1) continue;
+    const MapEvent copy{.at = e.at, .size = e.size, .slot = e.slot, .rip = e.rip, .ms = e.ms, .op = e.op, .thread = e.thread};
+    if (e.n.load(std::memory_order_acquire) != n + 1) continue;
+    if (page + kPage <= copy.at || page >= copy.at + copy.size) continue;
+    if (shown++ == 0) text += "\n    its page's mapping changes, newest first:";
+    text += "\n      " + std::to_string(now >= copy.ms ? now - copy.ms : 0) + " ms before: " + map_op_name(copy.op) + " 0x" +
+            hex(copy.at) + " +0x" + hex(copy.size);
+    if (copy.op == kOpTitleMap || copy.op >= kOpOurMove) text += " (slot " + std::to_string(copy.slot) + ")";
+    if (copy.op == kOpTitleReleaseShown) text += " (" + std::to_string(copy.slot) + " pages)";
+    text += ", thread " + std::to_string(copy.thread);
+    if (copy.rip) text += ", from " + describe(copy.rip);
+  }
+  return known || shown ? text : std::string();
 }
 
 uint32_t TitleMemory::view_protection(uint64_t at) const {
@@ -1243,7 +1384,10 @@ void TitleMemory::unmap(uint64_t base, uint64_t size) {
     t0 = std::chrono::steady_clock::now();
     placeholders().unmap_view(GetCurrentProcess(), ptr(at), MEM_PRESERVE_PLACEHOLDER);
     add_us(remap_us_[kRemapUnmap], t0);
-    if (at < base || at + v.size > end) ++remap_cuts_;
+    if (at < base || at + v.size > end) {
+      ++remap_cuts_;
+      note_map_event(kOpOurCut, at, v.size, v.first, false);
+    }
     if (at < base) map_aligned_blocks(at, base, at, v.first);
     if (at + v.size > end) map_aligned_blocks(end, at + v.size, at, v.first);
   }
@@ -1290,6 +1434,7 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
     logf("memory: map %s %llu pages at 0x%s", pages ? "in" : "out", static_cast<unsigned long long>(count), hex(a).c_str());
   }
   if (!pages) {
+    note_map_event(kOpTitleUnmap, a, count * kPage, 0, true);
     unmap(a, count * kPage);
     return address;
   }
@@ -1321,6 +1466,7 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
     k += run;
     ++runs;
   }
+  note_map_event(kOpTitleMap, a, count * kPage, at[0], true);
   // Large mappings in parts of the committed pool: the GPU reaches such a range through the pool
   // window only up to the first break.
   static std::atomic<int> told{0};
@@ -1634,6 +1780,7 @@ int TitleMemory::fill_into_idle_slot(uint64_t address, uint64_t rip, const CONTE
   const std::vector<uint64_t> views = slot_views_[from];  // (a copy: unmap changes the list)
   t_same_bytes = true;
   for (const uint64_t view : views) {
+    note_map_event(kOpOurFillSlot, view, kPage, to, false);
     unmap(view, kPage);
     if (!map_view(view, 1, to)) logf("memory: a view of a page back from the card was not mapped again at 0x%s", hex(view).c_str());
   }
@@ -1710,6 +1857,7 @@ int TitleMemory::move_to_card(const CardHomes* homes, uint64_t index, uint64_t w
   // take the GPU side's locks with this lock held alone (remapping_same_bytes).
   t_same_bytes = true;
   for (auto& [at, end] : views) {
+    note_map_event(kOpOurMove, at, kPage, to, false);
     unmap(at, kPage);
     if (!map_view(at, 1, to)) logf("memory: a view of a page moved to the card was not mapped again at 0x%s", hex(at).c_str());
     end = at + kPage;
@@ -1867,6 +2015,7 @@ bool TitleMemory::fill_from_card(uint64_t at, const View& view, uint64_t page, u
   const int64_t code = pool_page_code(slot);
   homes->read(code, bytes.get());
   const uint64_t gate = at + page * kPage;
+  note_map_event(kOpOurFillInPlace, gate, kPage, slot, false);
   if (!commit_page(at, view, page, true)) return false;
   std::vector<std::pair<uint64_t, uint64_t>> views;
   cpu_views_of_slot(slot, views);

@@ -547,6 +547,30 @@ TEST_CASE(memory_card_page_fill_through_one_of_two_views) {
   CHECK(memory.free(a, 0, MEM_RELEASE) && memory.free(b, 0, MEM_RELEASE) && memory.free_pages(1, &page));
 }
 
+// Crash reports: an address's reservation, view and page state, and its page's mapping changes,
+// including a release of a physical-page reservation with pages still mapped in it.
+TEST_CASE(memory_explain_tells_mapping_history) {
+  TitleMemory memory({16 * kPage64K, 0});
+  void* a = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
+  uint64_t pages[2] = {};
+  CHECK(a && memory.allocate_pages(0x380, 2, pages));
+  CHECK(memory.map_pages(at(a, kPage64K), 2, pages) == at(a, kPage64K));
+  const auto none = [](uint64_t) { return std::string("code"); };
+  std::string text = memory.explain(addr(at(a, kPage64K + 8)), none);
+  CHECK(text.find("in our view") != std::string::npos && text.find("the title mapped pages at") != std::string::npos);
+  CHECK(memory.map_pages(at(a, kPage64K), 1, nullptr) == at(a, kPage64K));
+  text = memory.explain(addr(at(a, kPage64K)), none);
+  CHECK(text.find("the title unmapped") != std::string::npos && text.find("no physical page mapped there") != std::string::npos);
+  CHECK(text.find("the title unmapped") < text.find("the title mapped pages at"));  // newest first
+  CHECK(memory.free(a, 0, MEM_RELEASE));  // the second page still mapped
+  text = memory.explain(addr(at(a, 2 * kPage64K)), none);
+  CHECK(text.find("pages still mapped in it, 0x") != std::string::npos && text.find("(1 pages)") != std::string::npos);
+  CHECK(memory.explain(addr(at(a, 8 * kPage64K)), none).find("the title released") != std::string::npos);
+  int local = 0;
+  CHECK(memory.explain(reinterpret_cast<uint64_t>(&local), none).empty());  // none of the title's
+  CHECK(memory.free_pages(2, pages));
+}
+
 // Physical-page reservations are known without the lock (the GPU side's failed lookups ask), and
 // only they: plain allocations, freed reservations and the memory past them are not.
 TEST_CASE(memory_physical_reservations_known_without_the_lock) {
