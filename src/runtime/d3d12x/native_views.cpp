@@ -839,7 +839,7 @@ bool ready(HostHeap& h) {
   const bool null = fill_null(d, h);
   if (null) {
     const uint32_t kind = (sampler ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : D3D12_DESCRIPTOR_RANGE_TYPE_SRV) + 1;
-    for (uint32_t i = 0; i < h.host_count; ++i) h.slots[i].null = kind;
+    for (uint32_t i = 0; i < h.host_count; ++i) h.slots[i].null.store(kind, std::memory_order_release);
   }
   if (!h.visible) return true;
   const uint64_t gpu_at = h.heap->GetGPUDescriptorHandleForHeapStart().ptr;
@@ -861,7 +861,7 @@ bool make_null(HostHeap& h, uint32_t i, uint32_t type) {
   if (!d) return false;
   write_null(d, h.type, type, h.cpu(i));
   publish(h, i);
-  s.null = null;
+  s.null.store(null, std::memory_order_release);
   return true;
 }
 
@@ -979,8 +979,8 @@ void shadow_free(Native& n, uint32_t index, uint64_t fence) {
     Slot& s = heap->slots[slot];
     if (s.shadow != index + 1 || !heap->live()) continue;
     make_null(*heap, slot, s.made ? s.made - 1 : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
-    s.made = 0;
-    s.shadow = 0;
+    s.made.store(0, std::memory_order_release);
+    s.shadow.store(0, std::memory_order_release);
     std::memset(heap->words(slot), 0, heap->size);  // (not made: zeros, so a scan or bind makes it again)
     if (heap->marked) descriptors_written(heap->address + uint64_t{slot} * heap->size, heap->size);
   }
@@ -1079,8 +1079,8 @@ bool make_shadowed(Native& n, HostHeap& h, uint32_t i, uint32_t type, const Buff
   Native::Shadow& sh = *n.shadows[index];
   sh.used = true;
   sh.last_use = GetTickCount64();
-  h.slots[i].shadow = index + 1;
-  h.slots[i].shadow_gen = shadow_gen(index + 1);
+  h.slots[i].shadow.store(index + 1, std::memory_order_release);
+  h.slots[i].shadow_gen.store(shadow_gen(index + 1), std::memory_order_release);
   {
     std::lock_guard users(sh.users_lock);
     add_user(sh.slots, &h, i, [index](const Slot& s) { return s.shadow == index + 1; });
@@ -1527,7 +1527,7 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
         sh.last_use = GetTickCount64();
       }
     }
-    s.want = 0;
+    s.want.store(0, std::memory_order_release);
     count(kUnchanged);
     return;
   }
@@ -1545,10 +1545,10 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   std::memcpy(h.words(i), w, h.size);
   // Made (s.made) once its view is written: a bind with the lock shared that finds it made takes
   // the view as written (one finding it unmade waits for this make at its stripe lock).
-  s.made = 0;
+  s.made.store(0, std::memory_order_release);
   const uint32_t old_source = s.source, old_gen = s.source_gen, old_shadow = s.shadow, old_shadow_gen = s.shadow_gen;  // kept if the slot is left for later (defer)
   set_source(s, 0);
-  s.shadow = 0;
+  s.shadow.store(0, std::memory_order_release);
   ID3D12Device* d = device();
   if (!d) return;
   bool made = false;
@@ -1654,9 +1654,9 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
       std::memset(h.words(i), 0, h.size);
       if (h.marked) descriptors_written(h.address + uint64_t{i} * h.size, h.size);
       set_source(s, old_source, old_gen);
-      s.shadow = old_shadow;
-      s.shadow_gen = old_shadow_gen;
-      s.made = type + 1;
+      s.shadow.store(old_shadow, std::memory_order_release);
+      s.shadow_gen.store(old_shadow_gen, std::memory_order_release);
+      s.made.store(type + 1, std::memory_order_release);
       if (defer == 2) {
         const Native::Pending p{&h, h.address, i, type, key};
         const auto [at, fresh] = n.pending_at.try_emplace(h.address + uint64_t{i} * h.size, n.pending.size());
@@ -1688,18 +1688,18 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
   if (t_need_alone) {  // left for the native lock alone (make_shadowed): unmade
     std::memset(h.words(i), 0, h.size);
     set_source(s, old_source, old_gen);
-    s.shadow = old_shadow;
-    s.shadow_gen = old_shadow_gen;
+    s.shadow.store(old_shadow, std::memory_order_release);
+    s.shadow_gen.store(old_shadow_gen, std::memory_order_release);
     return;
   }
   if (made) {
-    s.null = 0;
+    s.null.store(0, std::memory_order_release);
     publish(h, i);
   } else {
     count(make_null(h, i, type) ? kMadeNull : kNullKept);
   }
-  s.made = type + 1;
-  s.want = 0;
+  s.made.store(type + 1, std::memory_order_release);
+  s.want.store(0, std::memory_order_release);
 }
 
 // Translated slots given back since the last call: host slots copied from them made null (and
@@ -1757,7 +1757,7 @@ void take_released(Native& n) {
         Slot& s = heap->slots[slot];
         if (s.source != index || !heap->live()) continue;
         make_null(*heap, slot, s.made ? s.made - 1 : 0);
-        s.made = 0;
+        s.made.store(0, std::memory_order_release);
         set_source(s, 0);
         std::memset(heap->words(slot), 0, heap->size);  // (not made: zeros, so a scan makes it again)
         if (heap->marked) descriptors_written(heap->address + uint64_t{slot} * heap->size, heap->size);
@@ -2576,7 +2576,7 @@ static bool make_tables_shared(Native& n, const RootSignatureDesc& rs, const uin
             // reads and marked. A make here costs a host buffer lookup on the title's recording
             // thread (descriptor-fills.md, "The binds leave their slots to the maker").
             if (s.want != type + 1) {
-              s.want = type + 1;
+              s.want.store(type + 1, std::memory_order_release);
               descriptors_written(h.address + uint64_t{i} * h.size, h.size);
               n.slots_left.fetch_add(1, std::memory_order_relaxed);
             }
