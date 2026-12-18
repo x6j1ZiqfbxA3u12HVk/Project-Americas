@@ -519,6 +519,34 @@ TEST_CASE(memory_storage_writes_move_pages_in_ram_to_the_card) {
   CHECK(memory.free_pages(4, pages) && memory.free_pages(12, more));
 }
 
+// A page storage wrote to the card while never touched, mapped at two addresses: a read through
+// one brings it back (committed through the faulting view with no access, the other view's taken
+// away, the bytes put in through our own view, then both opened: fill_from_card), and both views
+// show its bytes and take writes.
+TEST_CASE(memory_card_page_fill_through_one_of_two_views) {
+  g_card = FakeCard{};
+  TitleMemory memory({16 * kPage64K, 0});
+  memory.set_card_homes(&kFakeCard);
+  std::vector<uint8_t> bytes(kPage64K);
+  for (uint64_t k = 0; k < bytes.size(); ++k) bytes[k] = static_cast<uint8_t>(0xA5 ^ (k * 13));
+  void* a = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
+  void* b = memory.allocate(request(0, kMiB, 0x20402000, 0x21, PAGE_READWRITE));
+  uint64_t page = 0;
+  CHECK(a && b && memory.allocate_pages(0x380, 1, &page));
+  CHECK(memory.map_pages(a, 1, &page) == a && memory.map_pages(b, 1, &page) == b);
+  CHECK(memory.write_pages(&page, 1, 0, bytes.data(), bytes.size()));
+  CHECK(memory.card_homed(addr(a)) && memory.card_homed(addr(b)));
+  CHECK(*at(a, 7) == bytes[7] && *at(b, kPage64K - 1) == bytes[kPage64K - 1]);
+  CHECK(!memory.card_homed(addr(a)) && !memory.card_homed(addr(b)));
+  *at(b, 3) = 0x5A;
+  CHECK(*at(a, 3) == 0x5A);
+  *at(a, 4) = 0x6B;
+  CHECK(*at(b, 4) == 0x6B);
+  CHECK(memory.card_homes_line().find("of pages at more than one address 1") != std::string::npos);
+  memory.set_card_homes(nullptr);
+  CHECK(memory.free(a, 0, MEM_RELEASE) && memory.free(b, 0, MEM_RELEASE) && memory.free_pages(1, &page));
+}
+
 // Physical-page reservations are known without the lock (the GPU side's failed lookups ask), and
 // only they: plain allocations, freed reservations and the memory past them are not.
 TEST_CASE(memory_physical_reservations_known_without_the_lock) {

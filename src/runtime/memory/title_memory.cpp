@@ -1034,7 +1034,7 @@ const TitleMemory::View* TitleMemory::view_at(uint64_t address, uint64_t* at) co
 // Under the shared lock (or alone): the page is claimed in committed_ before it is committed, so
 // two threads never commit one page; a thread that finds it claimed waits for the claimer's commit
 // (or its claim given back). True once the page is committed.
-bool TitleMemory::commit_page(uint64_t at, const View& view, uint64_t page) {
+bool TitleMemory::commit_page(uint64_t at, const View& view, uint64_t page, bool gate) {
   const uint64_t index = view.first + page;
   void* p = ptr(at + page * kPage);
   ++commits_in_flight_;
@@ -1043,17 +1043,17 @@ bool TitleMemory::commit_page(uint64_t at, const View& view, uint64_t page) {
     if (commits_in_flight_.load() == 1 && test_bit(committed_, index)) {
       // No commit but ours under way, the bit still set: its claimer committed the page.
       --commits_in_flight_;
-      return true;
+      return !gate;
     }
     MEMORY_BASIC_INFORMATION mbi;
     if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT) {
       --commits_in_flight_;
-      return true;
+      return !gate;
     }
     if (!test_bit(committed_, index)) continue;  // its claim was given back: try ours
     SwitchToThread();
   }
-  if (!commit_room_for(1) || !VirtualAlloc(p, kPage, MEM_COMMIT, PAGE_READWRITE)) {
+  if (!commit_room_for(1) || !VirtualAlloc(p, kPage, MEM_COMMIT, gate ? PAGE_NOACCESS : PAGE_READWRITE)) {
     const DWORD error = GetLastError();
     clear_bit(committed_, index);
     --commits_in_flight_;
@@ -1063,6 +1063,7 @@ bool TitleMemory::commit_page(uint64_t at, const View& view, uint64_t page) {
   }
   ++committed_count_;
   --commits_in_flight_;
+  if (gate) return true;
   const uint32_t protection = view_protection(at);
   if (protection != PAGE_READWRITE) {
     DWORD old = 0;
@@ -1849,11 +1850,14 @@ bool TitleMemory::card_homed_any(uint64_t address, uint64_t size) const {
   return false;
 }
 
-// Under the shared lock: the access faulted on a card-homed page (its RAM page uncommitted).
-// The card page is read first, while every view still faults (other threads' accesses wait
-// here), then the RAM page is committed and filled and the page leaves its card home. Another
-// thread's access between the commit and the fill (a copy in RAM, microseconds) reads the page
-// before it is filled: only a race of the title's own (or ours) on a page storage just wrote.
+// Under the shared lock and the page's home lock: the access faulted on a card-homed page (its RAM
+// page uncommitted). A commit shows the page in every view of it at once (a section's pages have
+// no protection of their own before it), so before, another thread's access between the commit
+// and the copy read zeros: the title's objects at page bases read a null vtable (run 1218-1241,
+// game+0x10823c `call [rax]`; issue #23). Now the page is committed through the faulting view
+// with no access, the title's other views of it lose theirs, the bytes go in through our own view,
+// and then the views get their protection back, before the page stops being on the card: an
+// access meanwhile faults, waits here for the home lock, finds the page in RAM and runs again.
 bool TitleMemory::fill_from_card(uint64_t at, const View& view, uint64_t page, uint64_t rip, const CONTEXT* context) {
   const uint64_t slot = view.first + page;
   const CardHomes* homes = homes_.load(std::memory_order_acquire);
@@ -1862,12 +1866,25 @@ bool TitleMemory::fill_from_card(uint64_t at, const View& view, uint64_t page, u
   if (!bytes) bytes.reset(new uint8_t[kPage]);
   const int64_t code = pool_page_code(slot);
   homes->read(code, bytes.get());
-  if (!commit_page(at, view, page)) return false;
-  std::memcpy(host_view_of(slot), bytes.get(), kPage);
-  clear_bit(homed_, slot);
-  --homed_count_;
+  const uint64_t gate = at + page * kPage;
+  if (!commit_page(at, view, page, true)) return false;
   std::vector<std::pair<uint64_t, uint64_t>> views;
   cpu_views_of_slot(slot, views);
+  DWORD old = 0;
+  bool aliased = false;
+  for (const auto& [from, end] : views) {
+    if (from == gate) continue;
+    VirtualProtect(ptr(from), kPage, PAGE_NOACCESS, &old);
+    aliased = true;
+  }
+  fills_aliased_ += aliased;
+  std::memcpy(host_view_of(slot), bytes.get(), kPage);
+  VirtualProtect(ptr(gate), kPage, view_protection(gate), &old);
+  for (const auto& [from, end] : views) {
+    if (from != gate) VirtualProtect(ptr(from), kPage, view_protection(from), &old);
+  }
+  clear_bit(homed_, slot);
+  --homed_count_;
   homes->moved(code, false, views);
   const auto test = g_title_code_test.load(std::memory_order_acquire);
   const bool game = test && test(rip);
@@ -1935,6 +1952,7 @@ std::string TitleMemory::card_homes_line() const {
   return "card pages: " + n(homed_count_) + " title pages on the card now (" + format_bytes(homed_count_.load() * kPage) + "), " +
          std::to_string(written) + " storage writes there (" + format_bytes(homed_bytes_written_.load()) +
          "); brought back to RAM by a fault: the game's code " + n(fills_[1]) + ", ours " + n(fills_[0]) +
+         ", of pages at more than one address " + n(fills_aliased_) +
          (fills.empty() ? "" : " (" + fills + ")") + "; pages first committed by: the game's code " + n(first_commits_[kByGame]) +
          ", our code " + n(first_commits_[kByUs]) + (firsts.empty() ? "" : " (" + firsts + ")") + ", storage writes to RAM " +
          n(first_commits_[kByStorage]) + ", kernel calls " + n(first_commits_[kByKernel]) + ", fills " + n(first_commits_[kByFill]) +

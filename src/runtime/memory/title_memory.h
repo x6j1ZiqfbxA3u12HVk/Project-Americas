@@ -251,7 +251,10 @@ class TitleMemory {
   // in blocks aligned to their size (unmap).
   void map_aligned_blocks(uint64_t from, uint64_t to, uint64_t view_at, uint64_t view_first);
   const View* view_at(uint64_t address, uint64_t* at) const;
-  bool commit_page(uint64_t at, const View& view, uint64_t page);
+  // `gate`: committed through this view with no access, its protection left to the caller (the
+  // page's bytes are written through our own view first: fill_from_card). False also when it is
+  // committed already: no gate made.
+  bool commit_page(uint64_t at, const View& view, uint64_t page, bool gate = false);
   uint32_t view_protection(uint64_t at) const;
   void unmap(uint64_t base, uint64_t size);
   bool release_physical(uint64_t base, uint64_t size);
@@ -345,6 +348,9 @@ class TitleMemory {
   std::vector<uint64_t> homed_;
   std::atomic<uint64_t> homed_count_{0}, homed_written_{0}, homed_bytes_written_{0};
   std::atomic<uint64_t> fills_[2] = {};  // [the game's code]
+  // Fills of a page the title maps at more than one address: its other views see it from the commit
+  // until their protection is taken away, before its bytes are there (fill_from_card).
+  std::atomic<uint64_t> fills_aliased_{0};
   // A lazy page's way between RAM and the card is decided under its home lock (one of these, by
   // slot), taken under the lock (shared): a storage write's test (homed, or never committed) with
   // its card write and claim, and a fault's or kernel call's test (homed) with its fill or first
