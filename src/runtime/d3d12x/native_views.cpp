@@ -60,6 +60,15 @@ uint64_t cpu_ticks() {
   return static_cast<uint64_t>(t.QuadPart);
 }
 
+uint64_t ticks_per_second() {
+  static const uint64_t f = [] {
+    LARGE_INTEGER q;
+    QueryPerformanceFrequency(&q);
+    return static_cast<uint64_t>(q.QuadPart);
+  }();
+  return f;
+}
+
 // Per texture view, the host slots holding a copy of it (Slot::source): kept at every change of
 // a slot's source (set_source), read apart from the native lock (native_view_refs).
 // In blocks of 65536 made at a view's first count: the title's views are numbered past the translated
@@ -751,8 +760,8 @@ void set_source(Slot& s, uint32_t view, uint32_t gen = kGenNow) {
   if (gen == kGenNow) gen = now;
   if (old == view && s.source_gen == gen) return;
   if (old && s.source_gen == view_gen(old)) view_refs(old, true)->fetch_sub(1, std::memory_order_relaxed);
-  s.source = view;
-  s.source_gen = view ? gen : 0;
+  s.source.store(view, std::memory_order_release);
+  s.source_gen.store(view ? gen : 0, std::memory_order_release);
   if (view && gen == now && view_refs(view, true)->fetch_add(1, std::memory_order_relaxed) == 0) note_named(view);
 }
 
@@ -1656,10 +1665,11 @@ void make_slot(Native& n, HostHeap& h, uint32_t i, uint32_t type, int defer) {
       }
       return;
     }
-    const auto t0 = std::chrono::steady_clock::now();
+    // Timed under AMERICAS_CPU_TIMING only: two clock reads and an add to one shared line at every
+    // texture slot made cost more than the lookup they timed when it found the image.
+    const uint64_t t0 = cpu_timing_start();
     const Native::Image* image = image_of(n, key);
-    n.image_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
-                         std::memory_order_relaxed);
+    if (t0) n.image_us.fetch_add((cpu_ticks() - t0) * 1000000 / ticks_per_second(), std::memory_order_relaxed);
     const uint32_t view = !image ? 0 : type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? image->views[2] : image->views[0];
     if (!view) cache.unlock();
     const D3D12_CPU_DESCRIPTOR_HANDLE from = view ? view_slot_twin(view) : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -2205,18 +2215,18 @@ void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32
   if (!d) return;
   Slot& t = to.slots[i];
   const Slot& f = from.slots[r];
-  t.made = 0;  // (made again below: a look meanwhile finds it unmade)
+  t.made.store(0, std::memory_order_release);  // (made again below: a look meanwhile finds it unmade)
   d->CopyDescriptorsSimple(1, to.cpu(i), from.cpu(r), static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(to.type));
   publish(to, i);
   std::memcpy(to.words(i), from.words(r), to.size);
-  t.null = f.null.load();
+  t.null.store(f.null.load(std::memory_order_relaxed), std::memory_order_release);
   const uint32_t view = f.source, gen = f.source_gen, shadow = f.shadow;
   if (!listed) {
     // A fill's slot: in no users list, its generations say (made_for); the bind after the fill
     // marks its shadow used and keeps it for its list (refresh_shadows).
     set_source(t, view, gen);
-    t.shadow = shadow;
-    t.shadow_gen = f.shadow_gen.load();
+    t.shadow.store(shadow, std::memory_order_release);
+    t.shadow_gen.store(f.shadow_gen.load(std::memory_order_relaxed), std::memory_order_release);
   } else if (view || t.source || shadow || t.shadow) {
     const uint64_t users = cpu_timing_start();
     struct Stop {
@@ -2226,8 +2236,8 @@ void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32
     std::lock_guard cache(n.cache_lock);
     set_source(t, view, gen);
     if (view) add_user(n.copies[view], &to, i, [view](const Slot& slot) { return slot.source == view; });
-    t.shadow = shadow;
-    t.shadow_gen = f.shadow_gen.load();
+    t.shadow.store(shadow, std::memory_order_release);
+    t.shadow_gen.store(f.shadow_gen.load(std::memory_order_relaxed), std::memory_order_release);
     if (shadow && shadow <= n.shadows.size() && n.shadows[shadow - 1]) {
       Native::Shadow& sh = *n.shadows[shadow - 1];
       sh.used = true;
@@ -2235,8 +2245,8 @@ void copy_slot(Native& n, HostHeap& to, uint32_t i, const HostHeap& from, uint32
       add_user(sh.slots, &to, i, [shadow](const Slot& slot) { return slot.shadow == shadow; });
     }
   }
-  t.want = 0;
-  t.made = f.made.load();
+  t.want.store(0, std::memory_order_release);
+  t.made.store(f.made.load(std::memory_order_relaxed), std::memory_order_release);
 }
 
 // Slot i of `to` holds what copy_slot from slot r of `from` would give it already: the same words,
