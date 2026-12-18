@@ -6031,16 +6031,18 @@ void frame_present() {
   timing_frame(false);
   FrameLog& f = frame_log();
   {
-    // The memory thread: who holds the process's memory (log_memory_owners, a walk of the
-    // address space) every 60 s (each walk ~200,000 regions, 0.5 s of a core in the stress flight:
-    // 1.3% of the CPU at every 10 s), at once when a commit is refused for the memory limit, and with
-    // the memory line every 2 s while commit grows by 1 GiB or more (during loading the title
-    // presents no frames for long stretches, and commit jumped there unseen).
+    // The memory thread: the memory line every 2 s while commit grows by 1 GiB or more (during
+    // loading the title presents no frames for long stretches, and commit jumped there unseen), and
+    // who holds the process's memory (log_memory_owners, a walk of the address space) when a commit
+    // is refused for the memory limit. The walk every 60 s and at each 1 GiB only with
+    // AMERICAS_MEMORY_OWNERS=1: each is ~200,000 regions, 0.5-0.9 s of a core (run 1218-1734: 2.0%
+    // of the CPU's running samples in the stress flight).
     static std::once_flag once;
     std::call_once(once, [] {
       std::thread([] {
         uint64_t logged_at = 0;
         ULONGLONG owners_at = 0;
+        const bool owners = GetEnvironmentVariableA("AMERICAS_MEMORY_OWNERS", nullptr, 0) != 0;
         for (;;) {
           const bool limit = WaitForSingleObject(mem::memory_limit_event(), 2000) == WAIT_OBJECT_0;
           PROCESS_MEMORY_COUNTERS_EX pm{};
@@ -6053,7 +6055,7 @@ void frame_present() {
             watch_large_commits();
             log_heap_profile();
           }
-          if (limit || grew || GetTickCount64() >= owners_at + 60000) {
+          if (limit || (owners && (grew || GetTickCount64() >= owners_at + 60000))) {
             owners_at = GetTickCount64();
             log_memory_owners(limit ? "a commit refused for the memory limit" : grew ? "commit grew 1 GiB" : nullptr);
             if (limit) Sleep(5000);  // one breakdown per refusal burst
