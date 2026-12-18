@@ -2392,7 +2392,30 @@ struct GpuMemory {
         std::erase_if(spare_uploads, idle);
       }
       if (pending.empty() || !table || table.Get() != to) return;
-      taken.swap(pending);
+      // The chunks (1024 entries) the changes touched, uploaded whole from the table as the CPU
+      // knows it, runs of consecutive chunks in one copy: the changes one by one were a copy each,
+      // thousands a flush (run 1218-1056: 21.5 ms of a submission's upkeep in the entries' upload).
+      // `known` holds every change pending names (add_pending), so its chunks are their values.
+      std::vector<uint64_t> chunks;
+      for (const auto& [first, entries] : pending) {
+        if (entries.empty()) continue;
+        for (uint64_t c = first >> 10, last = (first + entries.size() - 1) >> 10; c <= last; ++c) chunks.push_back(c);
+      }
+      pending.clear();
+      std::sort(chunks.begin(), chunks.end());
+      chunks.erase(std::unique(chunks.begin(), chunks.end()), chunks.end());
+      for (size_t k = 0; k < chunks.size();) {
+        size_t run = 1;
+        while (k + run < chunks.size() && chunks[k + run] == chunks[k] + run) ++run;
+        std::vector<uint32_t> values(run * 1024, 0u);
+        for (size_t r = 0; r < run; ++r) {
+          if (const auto it = known.find(chunks[k + r]); it != known.end() && it->second) {
+            std::memcpy(values.data() + r * 1024, it->second.get(), 1024 * sizeof(uint32_t));
+          }
+        }
+        taken.emplace_back(chunks[k] << 10, std::move(values));
+        k += run;
+      }
       dest = table;
       for (const auto& [first, entries] : taken) bytes += entries.size() * 4;
       // The smallest done one that holds them; the others let go (what the flushes in flight hold
