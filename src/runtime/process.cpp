@@ -1070,6 +1070,13 @@ void TitleProcess::start_sampler(unsigned seconds) {
       // The thread's kernel and user times (100 ns) at its last sample, and over the window.
       uint64_t last_kernel = 0, last_user = 0, kernel = 0, user = 0;
       bool timed = false;
+      // Where it stood at its last sample: a thread with no CPU time since then still waits there,
+      // counted again without being stopped (each stop is two system calls and, for a thread on a
+      // core, an interrupt of that core: 117 threads stopped 60 times a second, run 1218-0726).
+      std::string last_place;
+      // Its running samples by function (as the "sample-running:" lines), for the busiest threads'
+      // own lines: what a thread the frame waits on spends its time in.
+      std::map<std::string, uint64_t> running;
     };
     std::map<DWORD, Seen> seen;
     // The kernel's CPU time by place: each thread's kernel time since its previous sample, given
@@ -1118,6 +1125,17 @@ void TitleProcess::start_sampler(unsigned seconds) {
         }
       }
       for (auto& [id, t] : threads) {
+        Seen& seen_now = seen[id];
+        if (FILETIME c{}, e{}, k{}, u{}; seen_now.timed && !seen_now.last_place.empty() && GetThreadTimes(t, &c, &e, &k, &u)) {
+          const uint64_t kt = (uint64_t{k.dwHighDateTime} << 32) | k.dwLowDateTime;
+          const uint64_t ut = (uint64_t{u.dwHighDateTime} << 32) | u.dwLowDateTime;
+          if (kt == seen_now.last_kernel && ut == seen_now.last_user) {
+            ++seen_now.samples;
+            ++seen_now.places[seen_now.last_place];
+            ++all_samples;
+            continue;
+          }
+        }
         // Deep enough to leave a driver's compiler (run 38: AMD's held 4.4 GiB of the heap from
         // frames 12 deep that never left it).
         uint64_t frames[64];
@@ -1161,6 +1179,7 @@ void TitleProcess::start_sampler(unsigned seconds) {
               ++callers;
             }
           }
+          ++seen_now.running[fn];
           ++running_places[fn];
           ++running_samples;
         }
@@ -1184,9 +1203,12 @@ void TitleProcess::start_sampler(unsigned seconds) {
             place += " <<< base " + base;
           }
         }
-        Seen& s = seen[id];
+        Seen& s = seen_now;
         ++s.samples;
         ++s.places[place];
+        // Kept only for a wait: a thread that ran is stopped and looked at again next time.
+        if (in_call) s.last_place = place;
+        else s.last_place.clear();
         ++all_samples;
         if (FILETIME c{}, e{}, k{}, u{}; GetThreadTimes(t, &c, &e, &k, &u)) {
           const uint64_t kt = (uint64_t{k.dwHighDateTime} << 32) | k.dwLowDateTime;
@@ -1223,6 +1245,14 @@ void TitleProcess::start_sampler(unsigned seconds) {
         for (size_t k = 0; k < top.size() && k < 4 && top[k].first * 50 >= s.samples; ++k) {
           logf("sample:     %5.1f%% %s", 100.0 * static_cast<double>(top[k].first) / static_cast<double>(s.samples), top[k].second.c_str());
         }
+        if (i < 4) {  // the four busiest: where their running samples are
+          std::vector<std::pair<uint64_t, std::string>> fns;
+          for (auto& [fn, n] : s.running) fns.emplace_back(n, fn);
+          std::sort(fns.rbegin(), fns.rend());
+          for (size_t k = 0; k < fns.size() && k < 12; ++k) {
+            logf("sample-thread: %s: %llu %s", s.label.c_str(), static_cast<unsigned long long>(fns[k].first), fns[k].second.c_str());
+          }
+        }
       }
       // Where the running samples are, over all threads, by function (the CPU's time, not the
       // waits).
@@ -1254,6 +1284,7 @@ void TitleProcess::start_sampler(unsigned seconds) {
       for (auto& [id, s] : seen) {
         s.samples = 0;
         s.places.clear();
+        s.running.clear();
         s.kernel = s.user = 0;
       }
     }

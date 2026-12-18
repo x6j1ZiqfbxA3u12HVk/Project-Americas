@@ -315,6 +315,8 @@ constexpr const char* kCountNames[kCounts] = {
     "table CBVs made as raw views (the lifted programs read them as raw buffers)",
     "words of a texture kind that describe no texture (no format, size or layer count one has: null, the bindings not asked)"};
 
+// (Native holds cache-line-aligned stripes, so it is padded too: the point, not a fault.)
+#pragma warning(disable : 4324)
 struct Native {
   // Shared by binds (native_make_tables), by a scan's compare and making, and by the shadows'
   // copies (native_record_shadows); alone where heaps are made or let go, released views taken,
@@ -327,8 +329,17 @@ struct Native {
   // handed to another kind of view (run 100).
   std::shared_mutex lock;
   static constexpr uint32_t kStripes = 512;
-  std::mutex stripes[kStripes];
-  std::mutex& stripe_of(const HostHeap& h, uint32_t slot) {
+  // A slot's lock: an SRW lock on a cache line of its own. As std::mutex (80 bytes, packed) two
+  // stripes shared a line, which every recording thread's lock and unlock took from the others
+  // (run 1218-0726: 3% of the CPU's running samples in the fills' lock and unlock).
+  struct alignas(64) Stripe {
+    SRWLOCK l = SRWLOCK_INIT;
+    void lock() { AcquireSRWLockExclusive(&l); }
+    void unlock() { ReleaseSRWLockExclusive(&l); }
+    bool try_lock() { return TryAcquireSRWLockExclusive(&l) != 0; }
+  };
+  Stripe stripes[kStripes];
+  Stripe& stripe_of(const HostHeap& h, uint32_t slot) {
     const uint64_t k = (reinterpret_cast<uintptr_t>(&h) >> 4) ^ (uint64_t{slot} * 0x9E3779B1u);
     return stripes[(k ^ (k >> 17)) % kStripes];
   }
@@ -2265,8 +2276,8 @@ bool already_copied(const HostHeap& to, uint32_t i, const HostHeap& from, uint32
 
 // Two slots' stripes, held together (one when they share it).
 struct TwoStripes {
-  std::unique_lock<std::mutex> a, b;
-  TwoStripes(std::mutex& x, std::mutex& y) {
+  std::unique_lock<Native::Stripe> a, b;
+  TwoStripes(Native::Stripe& x, Native::Stripe& y) {
     if (&x == &y) {
       a = std::unique_lock(x);
     } else {
