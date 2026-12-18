@@ -9,7 +9,8 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_set>
+#include <memory>
+#include <vector>
 #include <utility>
 
 #include "runtime/log.h"
@@ -22,10 +23,28 @@ static_assert(sizeof(Header) == 64, "the header keeps objects 64-byte aligned");
 
 namespace {
 
-std::shared_mutex g_objects_lock;
-std::unordered_set<const void*>& objects() {
-  static auto* s = new std::unordered_set<const void*>;
-  return *s;
+// The live objects: an open-addressed table of their addresses that lookups read without a lock
+// (is_object is asked by every probe and object_of_kind, from every recording thread: as a
+// std::unordered_set under a shared lock, the set's lookup and the lock's cache line were 2-3% of
+// the CPU's running samples in the stress flight, run 1218-1734). Registering and unregistering
+// (each object's making and end) take g_objects_lock; a table half full is copied into one of four
+// times its live objects, published, and the old one kept (a lookup may still read it; they are few and small).
+// Slots: 0 empty, 1 an object gone (passed over by lookups, reused by inserts).
+struct ObjectTable {
+  size_t mask = 0;
+  std::unique_ptr<std::atomic<uintptr_t>[]> slots;
+  explicit ObjectTable(size_t capacity) : mask(capacity - 1), slots(new std::atomic<uintptr_t>[capacity]) {
+    for (size_t i = 0; i < capacity; ++i) slots[i].store(0, std::memory_order_relaxed);
+  }
+};
+constexpr uintptr_t kGone = 1;
+std::mutex g_objects_lock;
+std::atomic<ObjectTable*> g_objects{nullptr};
+size_t g_objects_used = 0;  // slots not empty (objects and gone ones), under the lock
+size_t object_hash(uintptr_t p) { return static_cast<size_t>(((p >> 6) * 0x9E3779B97F4A7C15ull) >> 20); }
+std::vector<std::unique_ptr<ObjectTable>>& object_tables() {
+  static auto* v = new std::vector<std::unique_ptr<ObjectTable>>;
+  return *v;
 }
 
 std::mutex g_kinds_lock;
@@ -129,19 +148,70 @@ uint32_t Kind::missing_calls(int slot) const {
 }
 
 void register_object(Object* o) {
-  std::unique_lock lock(g_objects_lock);
-  objects().insert(o);
+  const uintptr_t p = reinterpret_cast<uintptr_t>(o);
+  std::lock_guard lock(g_objects_lock);
+  ObjectTable* t = g_objects.load(std::memory_order_relaxed);
+  if (!t || (g_objects_used + 1) * 2 > t->mask + 1) {
+    // A new table: the live objects copied into one at least four times their count (gone slots
+    // left behind), published once whole.
+    size_t live = 0;
+    if (t) {
+      for (size_t i = 0; i <= t->mask; ++i) live += t->slots[i].load(std::memory_order_relaxed) > kGone;
+    }
+    size_t capacity = 1024;
+    while (capacity < (live + 1) * 4) capacity *= 2;
+    auto fresh = std::make_unique<ObjectTable>(capacity);
+    if (t) {
+      for (size_t i = 0; i <= t->mask; ++i) {
+        const uintptr_t v = t->slots[i].load(std::memory_order_relaxed);
+        if (v <= kGone) continue;
+        size_t k = object_hash(v) & fresh->mask;
+        while (fresh->slots[k].load(std::memory_order_relaxed)) k = (k + 1) & fresh->mask;
+        fresh->slots[k].store(v, std::memory_order_relaxed);
+      }
+    }
+    g_objects_used = live;
+    t = fresh.get();
+    object_tables().push_back(std::move(fresh));
+    g_objects.store(t, std::memory_order_release);
+  }
+  size_t k = object_hash(p) & t->mask;
+  for (;;) {
+    const uintptr_t v = t->slots[k].load(std::memory_order_relaxed);
+    if (v == 0 || v == kGone) {
+      if (v == 0) ++g_objects_used;
+      t->slots[k].store(p, std::memory_order_release);
+      return;
+    }
+    k = (k + 1) & t->mask;
+  }
 }
 
 void unregister_object(Object* o) {
-  std::unique_lock lock(g_objects_lock);
-  objects().erase(o);
+  const uintptr_t p = reinterpret_cast<uintptr_t>(o);
+  std::lock_guard lock(g_objects_lock);
+  ObjectTable* t = g_objects.load(std::memory_order_relaxed);
+  if (!t) return;
+  for (size_t k = object_hash(p) & t->mask;; k = (k + 1) & t->mask) {
+    const uintptr_t v = t->slots[k].load(std::memory_order_relaxed);
+    if (v == 0) return;
+    if (v == p) {
+      t->slots[k].store(kGone, std::memory_order_release);
+      return;
+    }
+  }
 }
 
 bool is_object(const void* p) {
   if (!p) return false;
-  std::shared_lock lock(g_objects_lock);
-  return objects().count(p) != 0;
+  const ObjectTable* t = g_objects.load(std::memory_order_acquire);
+  if (!t) return false;
+  const uintptr_t want = reinterpret_cast<uintptr_t>(p);
+  for (size_t k = object_hash(want) & t->mask;; k = (k + 1) & t->mask) {
+    const uintptr_t v = t->slots[k].load(std::memory_order_acquire);
+    if (v == want) return true;
+    if (v == 0) return false;
+  }
 }
 
 Object* object_of_kind(const void* p, const Kind& kind) {
