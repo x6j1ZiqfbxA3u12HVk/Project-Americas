@@ -380,11 +380,14 @@ struct GpuMemory {
   // was made under (run 1217-1947: flush_page_table held the lock alone 13.4 s, the lookups waited
   // 34.2 s). A lookup asks which buffer covers an address, never which tile is under it. `heap`
   // null: the pages mapped to nothing; else each page onto the heap's tile in `offsets`.
+  // `nulls`: pages of the same resource mapped to nothing first, in the same call (a flush's
+  // unmapping of a resource folded into its first mapping: flush_page_table).
   struct TileCall {
     ComPtr<ID3D12Resource> resource;
     ComPtr<ID3D12Heap> heap;
     std::vector<D3D12_TILED_RESOURCE_COORDINATE> at;
     std::vector<UINT> offsets;
+    std::vector<D3D12_TILED_RESOURCE_COORDINATE> nulls;
     const char* what = nullptr;
   };
   std::vector<TileCall> tile_calls;
@@ -539,7 +542,15 @@ struct GpuMemory {
   // written since (storage requests' page writes, the copies and loads we make into views of
   // them: lazy_pages_written), up to kLazyUploadBytes at each page-table flush, before the
   // submission's work. Writes the GPU makes stay in the copy.
-  static constexpr uint64_t kLazyChunkPages = 1024;  // 64 MiB
+  // 1 GiB (16384 pages: a table entry's page field holds 65536; the physical page pool's window
+  // is as large). A chunk is a reserved buffer, memory only under its tiles, so its size costs
+  // nothing; but a flush makes a tile call per buffer it changes, and with 64 MiB chunks (123 in
+  // the stress route) the calls, ~0.1 ms each whatever their size, followed the chunks touched
+  // (run 1218-1225: 106,583 calls of the lazy chunks', 2.4 regions each).
+  static constexpr uint64_t kLazyChunkPages = 16384;
+  // The lazy-pool copies' batches (record_lazy_copies' upload buffers, upload_after_rebuild's
+  // least room): 64 MiB.
+  static constexpr uint64_t kLazyCopyBatchPages = 1024;
   static constexpr uint64_t kLazyUploadBytes = uint64_t{96} << 20;
   HANDLE lazy_section = nullptr;
   uint64_t lazy_pages = 0;
@@ -3910,7 +3921,7 @@ void upload_after_rebuild(const std::vector<GpuMemory::LazyCopy>& plan) {
   if (plan.empty() || !gpu) return;
   const uint64_t t0 = GetTickCount64();
   watch_lazy_views(plan);
-  uint64_t room = GpuMemory::kLazyChunkPages * kPage;
+  uint64_t room = GpuMemory::kLazyCopyBatchPages * kPage;
   ComPtr<IDXGIAdapter3> a3;
   DXGI_QUERY_VIDEO_MEMORY_INFO shared{};
   if (SUCCEEDED(gpu->adapter.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared)) &&
@@ -3986,10 +3997,10 @@ void upload_after_rebuild(const std::vector<GpuMemory::LazyCopy>& plan) {
 void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMemory::LazyCopy>& plan) {
   present::HostGpu* gpu = present::host_gpu();
   if (plan.empty() || !gpu) return;
-  // In upload buffers of a chunk's size at most (the world's first frames take gigabytes at once).
-  if (plan.size() > GpuMemory::kLazyChunkPages) {
-    for (size_t at = 0; at < plan.size(); at += GpuMemory::kLazyChunkPages) {
-      const size_t end = std::min(plan.size(), at + static_cast<size_t>(GpuMemory::kLazyChunkPages));
+  // In upload buffers of 64 MiB at most (the world's first frames take gigabytes at once).
+  if (plan.size() > GpuMemory::kLazyCopyBatchPages) {
+    for (size_t at = 0; at < plan.size(); at += GpuMemory::kLazyCopyBatchPages) {
+      const size_t end = std::min(plan.size(), at + static_cast<size_t>(GpuMemory::kLazyCopyBatchPages));
       record_lazy_copies(list, std::vector<GpuMemory::LazyCopy>(plan.begin() + static_cast<std::ptrdiff_t>(at),
                                                                 plan.begin() + static_cast<std::ptrdiff_t>(end)));
     }
@@ -4150,6 +4161,23 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
       std::vector<D3D12_TILED_RESOURCE_COORDINATE> starts;
       std::vector<D3D12_TILE_REGION_SIZE> sizes;
       std::vector<UINT> offsets, counts;
+      // A resource's unmapping folded into its first mapping after it, the nulls first (a call's
+      // regions apply in order, as the two calls did): one call fewer per resource that has both
+      // (run 1218-1225: 68,494 of the run's 259,356 calls unmapped).
+      for (size_t k = 0; k < tile_calls.size(); ++k) {
+        GpuMemory::TileCall& u = tile_calls[k];
+        if (u.heap || u.at.empty() || !u.resource) continue;
+        for (size_t j = k + 1; j < tile_calls.size(); ++j) {
+          GpuMemory::TileCall& g = tile_calls[j];
+          if (g.resource != u.resource) continue;
+          if (g.heap) {
+            g.nulls = std::move(u.at);
+            u.at.clear();
+          }
+          break;  // (the next call over it: folded into it, or kept apart when another unmapping)
+        }
+      }
+      std::vector<D3D12_TILE_RANGE_FLAGS> flags;
       for (const GpuMemory::TileCall& t : tile_calls) {
         const UINT count = static_cast<UINT>(t.at.size());
         if (!count || !t.resource) continue;
@@ -4157,12 +4185,33 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
         sizes.clear();
         offsets.clear();
         counts.clear();
+        flags.clear();
+        // The nulls' runs first: one range each, mapped to nothing.
+        for (size_t k = 0; k < t.nulls.size(); ++k) {
+          const D3D12_TILED_RESOURCE_COORDINATE& c = t.nulls[k];
+          if (k) {
+            const D3D12_TILED_RESOURCE_COORDINATE& p = t.nulls[k - 1];
+            if (c.Subresource == p.Subresource && c.Z == p.Z && c.Y == p.Y && c.X == p.X + 1) {
+              ++sizes.back().NumTiles;
+              ++counts.back();
+              continue;
+            }
+          }
+          starts.push_back(c);
+          D3D12_TILE_REGION_SIZE size{};
+          size.NumTiles = 1;
+          sizes.push_back(size);
+          offsets.push_back(0);
+          counts.push_back(1);
+          flags.push_back(D3D12_TILE_RANGE_FLAG_NULL);
+        }
+        const size_t null_regions = starts.size();
         for (UINT k = 0; k < count; ++k) {
           const D3D12_TILED_RESOURCE_COORDINATE& c = t.at[k];
           if (k) {
             const D3D12_TILED_RESOURCE_COORDINATE& p = t.at[k - 1];
             const bool next = c.Subresource == p.Subresource && c.Z == p.Z && c.Y == p.Y && c.X == p.X + 1;
-            if (next && (!t.heap || t.offsets[k] == t.offsets[k - 1] + 1)) {
+            if (next && starts.size() > null_regions && (!t.heap || t.offsets[k] == t.offsets[k - 1] + 1)) {
               ++sizes.back().NumTiles;
               if (t.heap) ++counts.back();
               continue;
@@ -4175,14 +4224,19 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
           if (t.heap) {
             offsets.push_back(t.offsets[k]);
             counts.push_back(1);
+            flags.push_back(D3D12_TILE_RANGE_FLAG_NONE);
           }
         }
         const UINT regions = static_cast<UINT>(starts.size());
         if (flushing) {
           const int kind = std::strstr(t.what, "address space") ? 0 : 1, mapped = t.heap ? 1 : 0;
           flushing->tile_call_count[kind][mapped].fetch_add(1, std::memory_order_relaxed);
-          flushing->tile_call_regions[kind][mapped].fetch_add(regions, std::memory_order_relaxed);
+          flushing->tile_call_regions[kind][mapped].fetch_add(regions - null_regions, std::memory_order_relaxed);
           flushing->tile_call_tiles[kind][mapped].fetch_add(count, std::memory_order_relaxed);
+          if (null_regions) {  // (counted with the unmappings: their regions and tiles, in another's call)
+            flushing->tile_call_regions[kind][0].fetch_add(null_regions, std::memory_order_relaxed);
+            flushing->tile_call_tiles[kind][0].fetch_add(t.nulls.size(), std::memory_order_relaxed);
+          }
         }
         if (!t.heap) {
           const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
@@ -4193,11 +4247,12 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
           });
           continue;
         }
-        queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
+        const D3D12_TILE_RANGE_FLAGS* range_flags = null_regions ? flags.data() : nullptr;
+        queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, range_flags, offsets.data(),
                                   counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
         present::check_queue_removed(queue, t.what, [&] {
-          return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
-                                         counts.data());
+          return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, range_flags,
+                                         offsets.data(), counts.data());
         });
       }
     }
@@ -4270,7 +4325,7 @@ bool lazy_copies_for_upload(uint64_t address, uint64_t size, uint64_t* tiles_wan
   }();
   if (!on || !size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   const uint64_t first = address / kPage, last = (address + size - 1) / kPage;
-  if (last - first >= GpuMemory::kLazyChunkPages) return false;
+  if (last - first >= GpuMemory::kLazyCopyBatchPages) return false;
   GpuMemory& m = memory();
   std::vector<uint32_t> entries(last - first + 1);
   {
