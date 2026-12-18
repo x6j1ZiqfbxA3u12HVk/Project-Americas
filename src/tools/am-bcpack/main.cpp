@@ -4,12 +4,13 @@
 //
 //   am-bcpack <dump file> [tables.bin] [BCPack.dll]
 //
-// AM_BCPACK_PROFILE=1: our decoding thread sampled every ~0.5 ms; the hottest instruction
-// addresses (offsets in the exe) printed, for dumpbin /disasm.
+// AM_BCPACK_PROFILE=1: our decoding thread sampled every ~0.5 ms; the samples by function (from
+// the exe's PDB), then the hottest instruction addresses (offsets in the exe), for dumpbin /disasm.
 //
 // tables.bin defaults to C:\Project Americas\tools\bcpack\tables.bin; without a DLL only ours runs.
 
 #include <windows.h>
+#include <dbghelp.h>
 
 #include <algorithm>
 #include <atomic>
@@ -103,8 +104,11 @@ int main(int argc, char** argv) {
   std::vector<std::vector<uint8_t>> ours(streams.size());
   size_t failed = 0;
   double best = 1e30;
+  uint64_t best_cycles = UINT64_MAX;  // the thread's own (QueryThreadCycleTime): not its time descheduled
   for (int rep = 0; rep < 3; ++rep) {
     const double t0 = now_s();
+    ULONG64 c0 = 0, c1 = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c0);
     for (size_t k = 0; k < streams.size(); ++k) {
       ours[k].assign(streams[k].size, 0);
       if (am::formats::bcpack::decode(streams[k].bc, streams[k].packed, ours[k], *tables) != am::formats::bcpack::Status::Ok) {
@@ -113,8 +117,11 @@ int main(int argc, char** argv) {
       }
     }
     best = std::min(best, now_s() - t0);
+    QueryThreadCycleTime(GetCurrentThread(), &c1);
+    best_cycles = std::min<uint64_t>(best_cycles, c1 - c0);
   }
-  std::printf("ours: %.3f s (%.1f MiB/s of blocks), %zu failed\n", best, blocks / 1048576.0 / best, failed);
+  std::printf("ours: %.3f s (%.1f MiB/s of blocks), %.2f cycles a block byte, %zu failed\n", best, blocks / 1048576.0 / best,
+              static_cast<double>(best_cycles) / blocks, failed);
   if (sampler.joinable()) {
     profiling = false;
     sampler.join();
@@ -124,7 +131,44 @@ int main(int argc, char** argv) {
     std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
     uint64_t all = 0;
     for (const auto& [at, n] : top) all += n;
-    for (size_t k = 0; k < top.size() && k < 60; ++k) std::printf("  +0x%llx %llu (%.1f%%)\n", static_cast<unsigned long long>(top[k].first),
+    // By function: inlined code counts as the function it was inlined into.
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+    if (SymInitialize(GetCurrentProcess(), nullptr, TRUE)) {
+      const uint64_t image = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
+      std::map<std::string, uint64_t> by_function;
+      alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 256];
+      for (const auto& [at, n] : top) {
+        auto* symbol = reinterpret_cast<SYMBOL_INFO*>(buffer);
+        symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+        symbol->MaxNameLen = 255;
+        DWORD64 displacement = 0;
+        by_function[SymFromAddr(GetCurrentProcess(), image + at, &displacement, symbol) ? std::string(symbol->Name) : "?"] += n;
+      }
+      std::vector<std::pair<std::string, uint64_t>> functions(by_function.begin(), by_function.end());
+      std::sort(functions.begin(), functions.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+      for (size_t k = 0; k < functions.size() && k < 20; ++k) {
+        std::printf("  %5.1f%%  %s\n", 100.0 * functions[k].second / all, functions[k].first.c_str());
+      }
+      // By source line (inlined code: its own line).
+      SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+      std::map<std::string, uint64_t> by_line;
+      for (const auto& [at, n] : top) {
+        IMAGEHLP_LINE64 line{};
+        line.SizeOfStruct = sizeof line;
+        DWORD displacement = 0;
+        std::string key = "?";
+        if (SymGetLineFromAddr64(GetCurrentProcess(), image + at, &displacement, &line)) {
+          const char* file = std::strrchr(line.FileName, '\\');
+          key = std::string(file ? file + 1 : line.FileName) + ":" + std::to_string(line.LineNumber);
+        }
+        by_line[key] += n;
+      }
+      std::vector<std::pair<std::string, uint64_t>> lines(by_line.begin(), by_line.end());
+      std::sort(lines.begin(), lines.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+      for (size_t k = 0; k < lines.size() && k < 40; ++k) std::printf("  %5.1f%%  %s\n", 100.0 * lines[k].second / all, lines[k].first.c_str());
+      SymCleanup(GetCurrentProcess());
+    }
+    for (size_t k = 0; k < top.size() && k < 30; ++k) std::printf("  +0x%llx %llu (%.1f%%)\n", static_cast<unsigned long long>(top[k].first),
                                                                     static_cast<unsigned long long>(top[k].second), 100.0 * top[k].second / all);
   }
   if (argc <= 3) return 0;
