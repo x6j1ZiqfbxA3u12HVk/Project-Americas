@@ -874,7 +874,7 @@ void audio_report() {
   SYSTEMTIME t;
   GetLocalTime(&t);
   logf("audio: %02u:%02u:%02u, %.1f s: Opus %llu packets (%llu refused, %llu cut short), %llu frames, %llu converted, peak %u, "
-       "%llu samples not finite, %.1f ms; "
+       "%llu samples not finite (peaks and those of one block in 32), %.1f ms; "
        "XMA %llu frames (%llu bad), %llu blocks, peak %u, %.1f ms, carries %llu kept, %llu gone on from; "
        "DSP %llu blocks, peak %u, %llu samples not finite, %.1f ms",
        t.wHour, t.wMinute, t.wSecond, seconds, static_cast<unsigned long long>(packets), static_cast<unsigned long long>(refused),

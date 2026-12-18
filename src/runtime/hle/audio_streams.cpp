@@ -160,10 +160,12 @@ HRESULT WINAPI my_XApuDisconnect(Connection* c) {
 }
 
 // The loudest finite one of `n` samples, scaled to 16 bits; those that are not finite are added
-// to `nonfinite`. On the samples' bits, without a branch (positive floats order as their bits do;
-// an exponent of all ones is not finite), so the loop is vectorized: with a branch a sample it was
-// 0.9% of the CPU's running samples in the stress flight (run 1218-0518).
+// to `nonfinite`. Of one block in 32 on each thread (0 for the rest): a level meter for the audio
+// line, and a stream gone to NaN stays so. At every block it was 0.9% of the CPU's running samples
+// in the stress flight (run 1218-0518), 0.75% on the samples' bits without a branch (run 1218-0552).
 uint32_t peak_of(const float* s, size_t n, std::atomic<uint64_t>& nonfinite) {
+  thread_local uint32_t blocks = 0;
+  if (++blocks % 32) return 0;
   uint32_t peak = 0, bad = 0;
   for (size_t i = 0; i < n; ++i) {
     uint32_t bits;
