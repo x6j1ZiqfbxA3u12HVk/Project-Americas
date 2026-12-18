@@ -160,18 +160,22 @@ HRESULT WINAPI my_XApuDisconnect(Connection* c) {
 }
 
 // The loudest finite one of `n` samples, scaled to 16 bits; those that are not finite are added
-// to `nonfinite`.
+// to `nonfinite`. On the samples' bits, without a branch (positive floats order as their bits do;
+// an exponent of all ones is not finite), so the loop is vectorized: with a branch a sample it was
+// 0.9% of the CPU's running samples in the stress flight (run 1218-0518).
 uint32_t peak_of(const float* s, size_t n, std::atomic<uint64_t>& nonfinite) {
-  float m = 0;
-  uint64_t bad = 0;
+  uint32_t peak = 0, bad = 0;
   for (size_t i = 0; i < n; ++i) {
-    if (std::isfinite(s[i])) {
-      m = std::max(m, std::fabs(s[i]));
-    } else {
-      ++bad;
-    }
+    uint32_t bits;
+    std::memcpy(&bits, s + i, 4);
+    const uint32_t magnitude = bits & 0x7FFFFFFFu;
+    const uint32_t finite = magnitude < 0x7F800000u;
+    bad += finite ^ 1u;
+    peak = std::max(peak, magnitude * finite);
   }
   if (bad) nonfinite.fetch_add(bad, std::memory_order_relaxed);
+  float m;
+  std::memcpy(&m, &peak, 4);
   return static_cast<uint32_t>(std::min(m, 4.0f) * 32767.0f);
 }
 

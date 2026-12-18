@@ -710,36 +710,49 @@ DXGI_FORMAT texel_write_format(DXGI_FORMAT f) {
 }
 
 bool title_texture_writable(ID3D12Device* device, DXGI_FORMAT f, std::vector<DXGI_FORMAT>* casts) {
-  const auto typeless = [](uint32_t n) {
-    switch (n) {
-      case 1: case 5: case 9: case 15: case 19: case 23: case 27: case 33: case 39: case 44: case 48: case 53: case 60: case 70:
-      case 73: case 76: case 79: case 82: case 90: case 92: case 94: case 97: return true;
-      default: return false;
-    }
+  // Per format, whether the upload program can write it and the formats its views may be cast to:
+  // worked out once for every format (asked at each texture made: the walk over the formats was
+  // 1.4% of the CPU's running samples in the stress flight, run 1218-0504).
+  struct Writable {
+    bool ok = false;
+    std::vector<DXGI_FORMAT> casts;
   };
-  // Depth formats and the depth-with-stencil families take no unordered access (their views are
-  // of planes).
-  const auto depth = [](uint32_t n) {
-    const uint32_t family = format_family(static_cast<DXGI_FORMAT>(n));
-    return n == DXGI_FORMAT_D32_FLOAT || n == DXGI_FORMAT_D16_UNORM || family == DXGI_FORMAT_R32G8X24_TYPELESS || family == DXGI_FORMAT_R24G8_TYPELESS;
-  };
-  // Formats of one element a texel (block-compressed: a block of 4x4); not the packed pairs
-  // (R8G8_B8G8, G8R8_G8B8) nor R1.
-  const FormatSize size = format_size(f);
-  const bool compressed = (f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM) || (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB);
-  const bool elements = compressed ? size.block == 4 : size.block == 1 && f != DXGI_FORMAT_R8G8_B8G8_UNORM && f != DXGI_FORMAT_G8R8_G8B8_UNORM;
-  const DXGI_FORMAT as = texel_write_format(f);
-  if (as == DXGI_FORMAT_UNKNOWN || !elements || f > DXGI_FORMAT_B4G4R4A4_UNORM || depth(f) || !relaxed_format_casting(device)) {
-    return false;
-  }
-  if (casts) {
-    casts->clear();
-    if (as != f) casts->push_back(as);
-    for (uint32_t n = 1; n <= DXGI_FORMAT_B4G4R4A4_UNORM; ++n) {
-      if (n == static_cast<uint32_t>(f) || n == static_cast<uint32_t>(as) || typeless(n) || depth(n)) continue;
-      if (format_family(static_cast<DXGI_FORMAT>(n)) == format_family(f)) casts->push_back(static_cast<DXGI_FORMAT>(n));
+  static const std::vector<Writable> table = [] {
+    const auto typeless = [](uint32_t n) {
+      switch (n) {
+        case 1: case 5: case 9: case 15: case 19: case 23: case 27: case 33: case 39: case 44: case 48: case 53: case 60: case 70:
+        case 73: case 76: case 79: case 82: case 90: case 92: case 94: case 97: return true;
+        default: return false;
+      }
+    };
+    // Depth formats and the depth-with-stencil families take no unordered access (their views are
+    // of planes).
+    const auto depth = [](uint32_t n) {
+      const uint32_t family = format_family(static_cast<DXGI_FORMAT>(n));
+      return n == DXGI_FORMAT_D32_FLOAT || n == DXGI_FORMAT_D16_UNORM || family == DXGI_FORMAT_R32G8X24_TYPELESS || family == DXGI_FORMAT_R24G8_TYPELESS;
+    };
+    std::vector<Writable> t(DXGI_FORMAT_B4G4R4A4_UNORM + 1);
+    for (uint32_t k = 1; k <= DXGI_FORMAT_B4G4R4A4_UNORM; ++k) {
+      const DXGI_FORMAT f = static_cast<DXGI_FORMAT>(k);
+      // Formats of one element a texel (block-compressed: a block of 4x4); not the packed pairs
+      // (R8G8_B8G8, G8R8_G8B8) nor R1.
+      const FormatSize size = format_size(f);
+      const bool compressed = (f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM) || (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB);
+      const bool elements = compressed ? size.block == 4 : size.block == 1 && f != DXGI_FORMAT_R8G8_B8G8_UNORM && f != DXGI_FORMAT_G8R8_G8B8_UNORM;
+      const DXGI_FORMAT as = texel_write_format(f);
+      if (as == DXGI_FORMAT_UNKNOWN || !elements || depth(k)) continue;
+      Writable& w = t[k];
+      w.ok = true;
+      if (as != f) w.casts.push_back(as);
+      for (uint32_t n = 1; n <= DXGI_FORMAT_B4G4R4A4_UNORM; ++n) {
+        if (n == k || n == static_cast<uint32_t>(as) || typeless(n) || depth(n)) continue;
+        if (format_family(static_cast<DXGI_FORMAT>(n)) == format_family(f)) w.casts.push_back(static_cast<DXGI_FORMAT>(n));
+      }
     }
-  }
+    return t;
+  }();
+  if (f <= DXGI_FORMAT_UNKNOWN || f > DXGI_FORMAT_B4G4R4A4_UNORM || !table[f].ok || !relaxed_format_casting(device)) return false;
+  if (casts) *casts = table[f].casts;
   return true;
 }
 

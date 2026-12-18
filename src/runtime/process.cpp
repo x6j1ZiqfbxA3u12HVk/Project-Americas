@@ -1151,14 +1151,14 @@ void TitleProcess::start_sampler(unsigned seconds) {
         // Running: counted by the function it runs in (the start of the leaf's function as its
         // unwind data names it), and for the system's code by the first function outside it that
         // called it, over all threads ("sample-running:" lines).
+        // Our function and its caller (for the system's code, its first three callers outside it): a
+        // generic helper (operator new and its allocate, a copy, a counter) told apart by who called it.
         if (!in_call) {
           std::string fn = function_of(frames[0]);
-          if (leaf_system) {
-            for (int k = 1; k < count; ++k) {
-              if (std::string caller = function_of(frames[k]); !system_module(caller)) {
-                fn += " < " + caller;
-                break;
-              }
+          for (int k = 1, callers = 0; k < count && callers < (leaf_system ? 3 : 2); ++k) {
+            if (std::string caller = function_of(frames[k]); !system_module(caller)) {
+              fn += " < " + caller;
+              ++callers;
             }
           }
           ++running_places[fn];
@@ -1232,7 +1232,7 @@ void TitleProcess::start_sampler(unsigned seconds) {
         std::vector<std::pair<uint64_t, std::string>> top;
         for (auto& [fn, n] : running_places) top.emplace_back(n, fn);
         std::sort(top.rbegin(), top.rend());
-        for (size_t k = 0; k < top.size() && k < 60; ++k) {
+        for (size_t k = 0; k < top.size() && k < 150; ++k) {
           logf("sample-running: %llu %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
         }
       }

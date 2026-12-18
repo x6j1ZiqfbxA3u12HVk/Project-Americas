@@ -19,8 +19,38 @@ std::atomic<bool> g_cursor_hidden{false};
 std::mutex g_status_lock;
 std::wstring g_status;
 
+// The keys held, from the window's keyboard messages (keys_held). Asked of the system key by key
+// (GetAsyncKeyState for 247 keys at each of the input thread's polls, 250 a second) it was 62,000
+// system calls a second: 16.7 s of kernel time in the stress flight (run 1218-0532).
+std::atomic<uint64_t> g_keys[4];
+
+void note_key(WPARAM w, LPARAM l, bool down) {
+  UINT vk = static_cast<UINT>(w);
+  const UINT scan = (static_cast<UINT>(l) >> 16) & 0xFF;
+  const bool extended = (l >> 24) & 1;
+  if (vk == VK_SHIFT) vk = MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX);  // left or right, by its scan code
+  else if (vk == VK_CONTROL) vk = extended ? VK_RCONTROL : VK_LCONTROL;
+  else if (vk == VK_MENU) vk = extended ? VK_RMENU : VK_LMENU;
+  if (vk >= 256) return;
+  const uint64_t bit = uint64_t{1} << (vk & 63);
+  if (down) {
+    g_keys[vk >> 6].fetch_or(bit, std::memory_order_relaxed);
+  } else {
+    g_keys[vk >> 6].fetch_and(~bit, std::memory_order_relaxed);
+  }
+}
+
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
   switch (message) {
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+      note_key(w, l, message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
+      return DefWindowProcW(hwnd, message, w, l);
+    case WM_KILLFOCUS:
+      for (auto& k : g_keys) k.store(0, std::memory_order_relaxed);  // its key-ups go elsewhere
+      return DefWindowProcW(hwnd, message, w, l);
     case WM_CLOSE:
       logf("window: closed; ending the run");
       if (TitleProcess* p = process()) p->write_report();
@@ -120,6 +150,10 @@ void set_cursor_hidden(bool hidden) {
   // The cursor's shape is set again at its next move; nudged now so it changes at once.
   POINT p;
   if (GetCursorPos(&p)) SetCursorPos(p.x, p.y);
+}
+
+void keys_held(uint64_t out[4]) {
+  for (int k = 0; k < 4; ++k) out[k] = g_keys[k].load(std::memory_order_relaxed);
 }
 
 void set_window_status(const std::wstring& status) {

@@ -350,7 +350,31 @@ ID3D12Resource* host_texture(const void* console_resource, bool create) {
   return t.Get();
 }
 
+namespace {
+std::string target_cover_now();
+}  // namespace
+
+// Worked out at most once a minute, the last answer given between (with its age): a census of the
+// targets' title memory region by region (VirtualQuery, QueryWorkingSetEx over ~2 GiB in a process
+// of 100,000 views) took ~1.4 s of kernel time, and the memory line went out 36 times in a run
+// (run 1218-0532: 14.4 s of the flight's kernel time).
 std::string host_target_cover() {
+  static std::mutex lock;
+  static std::string last;
+  static ULONGLONG at = 0;
+  std::lock_guard g(lock);
+  const ULONGLONG now = GetTickCount64();
+  if (last.empty() || now - at >= 60000) {
+    last = target_cover_now();
+    at = now;
+    return last;
+  }
+  return last + " (" + std::to_string((now - at) / 1000) + " s ago)";
+}
+
+namespace {
+
+std::string target_cover_now() {
   std::vector<std::pair<uint64_t, uint64_t>> ranges;  // title memory [start, end) of each live target
   {
     Host& h = host();
@@ -423,6 +447,8 @@ std::string host_target_cover() {
          ", locked " + format_bytes(locked[1]) + "), not committed " +
          format_bytes(kinds[2]) + ")";
 }
+
+}  // namespace
 
 namespace {
 // The subresource a target view draws into, within `d`: its mip, first slice and slice count
