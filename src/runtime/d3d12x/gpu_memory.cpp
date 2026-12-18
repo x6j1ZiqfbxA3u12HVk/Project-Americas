@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -3920,6 +3923,172 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   cpu_timing_stop(kCpuLazyRecord, c0);
 }
 
+// One flush's tile calls made as runs of tiles on `queue` (UpdateTileMappings): tiles next to each
+// other in the resource (the same row, slice and subresource, x one on) form one region, and,
+// mapped, those also next to each other in the heap one range. The driver's cost follows the
+// ranges: one a tile before (run 1218-0039: 8.1 ms of tile calls a submission). Counted in `m`.
+void make_tile_calls(ID3D12CommandQueue* queue, const std::vector<GpuMemory::TileCall>& tile_calls, GpuMemory* m) {
+  std::vector<D3D12_TILED_RESOURCE_COORDINATE> starts;
+  std::vector<D3D12_TILE_REGION_SIZE> sizes;
+  std::vector<UINT> offsets, counts;
+  for (const GpuMemory::TileCall& t : tile_calls) {
+    const UINT count = static_cast<UINT>(t.at.size());
+    if (!count || !t.resource) continue;
+    starts.clear();
+    sizes.clear();
+    offsets.clear();
+    counts.clear();
+    for (UINT k = 0; k < count; ++k) {
+      const D3D12_TILED_RESOURCE_COORDINATE& c = t.at[k];
+      if (k) {
+        const D3D12_TILED_RESOURCE_COORDINATE& p = t.at[k - 1];
+        const bool next = c.Subresource == p.Subresource && c.Z == p.Z && c.Y == p.Y && c.X == p.X + 1;
+        if (next && (!t.heap || t.offsets[k] == t.offsets[k - 1] + 1)) {
+          ++sizes.back().NumTiles;
+          if (t.heap) ++counts.back();
+          continue;
+        }
+      }
+      starts.push_back(c);
+      D3D12_TILE_REGION_SIZE size{};
+      size.NumTiles = 1;
+      sizes.push_back(size);
+      if (t.heap) {
+        offsets.push_back(t.offsets[k]);
+        counts.push_back(1);
+      }
+    }
+    const UINT regions = static_cast<UINT>(starts.size());
+    if (m) {
+      const int kind = std::strstr(t.what, "address space") ? 0 : 1, mapped = t.heap ? 1 : 0;
+      m->tile_call_count[kind][mapped].fetch_add(1, std::memory_order_relaxed);
+      m->tile_call_regions[kind][mapped].fetch_add(regions, std::memory_order_relaxed);
+      m->tile_call_tiles[kind][mapped].fetch_add(count, std::memory_order_relaxed);
+    }
+    if (!t.heap) {
+      const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
+      queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), nullptr, 1, &null_range, nullptr, &count,
+                                D3D12_TILE_MAPPING_FLAG_NONE);
+      present::check_queue_removed(queue, t.what, [&] {
+        return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), nullptr, 1, &null_range, nullptr, &count);
+      });
+      continue;
+    }
+    queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
+                              counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+    present::check_queue_removed(queue, t.what, [&] {
+      return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
+                                     counts.data());
+    });
+  }
+}
+
+// The tile mapper: the flushes' tile calls made on a queue of their own, on a thread of their own.
+// Made on the host queue by the submitting thread, under the order every submission takes, they
+// held it 7-8 ms a submission in the busy parts of the world (run 1218-0207: ~14 calls a flush,
+// ~0.5 ms each, the cost per call, not per tile). The order stays the host queue's: at the flush,
+// the host queue's work so far is signalled (the mapper's queue waits for it: the work before
+// reads through the old mappings) and the host queue waits for the mapper's fence value of this
+// flush (everything submitted after, this submission's lazy copies and draws among them, reads
+// through the new ones), where the calls were made before. The mapper takes the flushes in turn.
+struct TileMapper {
+  struct Job {
+    uint32_t generation = 0;
+    uint64_t after = 0, value = 0;  // the host queue's fence value it waits for; its own it signals
+    std::vector<GpuMemory::TileCall> calls;
+  };
+  std::mutex lock;
+  std::condition_variable wake;
+  std::deque<Job> jobs;
+  bool started = false;
+  // The mapper's queue and fence, made for the host device of `generation` (under `lock`: made by
+  // the flush, which waits on the fence; the thread takes them with its job).
+  uint32_t generation = UINT32_MAX;
+  ComPtr<ID3D12CommandQueue> queue;
+  ComPtr<ID3D12Fence> fence;
+  uint64_t next = 1;
+
+  // Under lock: the queue and fence for the current device, made when it changed.
+  bool ready(present::HostGpu* gpu) {
+    if (generation == gpu->generation && queue && fence) return true;
+    queue.Reset();
+    fence.Reset();
+    generation = gpu->generation;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if (FAILED(gpu->device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4) logf("gpu memory: the tile mapper's queue not made: tile calls on the host queue");
+      queue.Reset();
+      fence.Reset();
+      return false;
+    }
+    queue->SetName(L"tile mappings");
+    next = 1;
+    return true;
+  }
+
+  void run() {
+    for (;;) {
+      Job job;
+      ComPtr<ID3D12CommandQueue> q;
+      ComPtr<ID3D12Fence> f;
+      {
+        std::unique_lock g(lock);
+        wake.wait(g, [&] { return !jobs.empty(); });
+        job = std::move(jobs.front());
+        jobs.pop_front();
+        if (job.generation != generation) continue;  // a lost device's: its queues are gone
+        q = queue;
+        f = fence;
+      }
+      present::GpuUse use;
+      present::HostGpu* gpu = present::host_gpu();
+      if (!use.ok() || !gpu || gpu->generation != job.generation || !q || !f) continue;
+      const uint64_t c0 = cpu_timing_start();
+      q->Wait(gpu->fence.Get(), job.after);
+      make_tile_calls(q.Get(), job.calls, &memory());  // (its counts only: atomics)
+      q->Signal(f.Get(), job.value);
+      cpu_timing_stop(kCpuTableTileCalls, c0);
+    }
+  }
+
+  // A flush's calls, under g_tile_queue (the flushes' order): given to the mapper, the host queue
+  // waiting for them from here on. False when there is no mapper queue (made on the host queue).
+  bool give(present::HostGpu* gpu, std::vector<GpuMemory::TileCall>&& calls) {
+    std::lock_guard g(lock);
+    if (!ready(gpu)) return false;
+    if (!started) {
+      started = true;
+      std::thread([this] {
+        SetThreadDescription(GetCurrentThread(), L"americas tile mapper");
+        run();
+      }).detach();
+    }
+    Job job;
+    job.generation = generation;
+    job.value = next++;
+    job.calls = std::move(calls);
+    {
+      // The signal and the wait as one step of the host queue: no other submission between them
+      // (it would run while the mapper's calls change what it reads).
+      std::lock_guard q(gpu->submit_lock);
+      job.after = gpu->next_++;
+      gpu->queue->Signal(gpu->fence.Get(), job.after);
+      gpu->queue->Wait(fence.Get(), job.value);
+    }
+    jobs.push_back(std::move(job));
+    wake.notify_one();
+    return true;
+  }
+};
+
+TileMapper& tile_mapper() {
+  static TileMapper* const m = new TileMapper;  // (its thread runs to the process's end)
+  return *m;
+}
+
 }  // namespace
 
 void flush_page_table(ID3D12GraphicsCommandList* list) {
@@ -3972,69 +4141,16 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
     }
   }
   if (tile_queue.owns_lock()) {
-    const uint64_t c0 = cpu_timing_start();
-    if (present::HostGpu* gpu = present::host_gpu()) {
-      ID3D12CommandQueue* queue = gpu->queue.Get();
-      // Each call's tiles as runs: tiles next to each other in the resource (the same row, slice
-      // and subresource, x one on) form one region, and, mapped, those also next to each other in
-      // the heap one range. The driver's cost follows the ranges: one a tile before (run 1218-0039:
-      // 8.1 ms of tile calls a submission).
-      std::vector<D3D12_TILED_RESOURCE_COORDINATE> starts;
-      std::vector<D3D12_TILE_REGION_SIZE> sizes;
-      std::vector<UINT> offsets, counts;
-      for (const GpuMemory::TileCall& t : tile_calls) {
-        const UINT count = static_cast<UINT>(t.at.size());
-        if (!count || !t.resource) continue;
-        starts.clear();
-        sizes.clear();
-        offsets.clear();
-        counts.clear();
-        for (UINT k = 0; k < count; ++k) {
-          const D3D12_TILED_RESOURCE_COORDINATE& c = t.at[k];
-          if (k) {
-            const D3D12_TILED_RESOURCE_COORDINATE& p = t.at[k - 1];
-            const bool next = c.Subresource == p.Subresource && c.Z == p.Z && c.Y == p.Y && c.X == p.X + 1;
-            if (next && (!t.heap || t.offsets[k] == t.offsets[k - 1] + 1)) {
-              ++sizes.back().NumTiles;
-              if (t.heap) ++counts.back();
-              continue;
-            }
-          }
-          starts.push_back(c);
-          D3D12_TILE_REGION_SIZE size{};
-          size.NumTiles = 1;
-          sizes.push_back(size);
-          if (t.heap) {
-            offsets.push_back(t.offsets[k]);
-            counts.push_back(1);
-          }
-        }
-        const UINT regions = static_cast<UINT>(starts.size());
-        if (flushing) {
-          const int kind = std::strstr(t.what, "address space") ? 0 : 1, mapped = t.heap ? 1 : 0;
-          flushing->tile_call_count[kind][mapped].fetch_add(1, std::memory_order_relaxed);
-          flushing->tile_call_regions[kind][mapped].fetch_add(regions, std::memory_order_relaxed);
-          flushing->tile_call_tiles[kind][mapped].fetch_add(count, std::memory_order_relaxed);
-        }
-        if (!t.heap) {
-          const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
-          queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), nullptr, 1, &null_range, nullptr, &count,
-                                    D3D12_TILE_MAPPING_FLAG_NONE);
-          present::check_queue_removed(queue, t.what, [&] {
-            return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), nullptr, 1, &null_range, nullptr, &count);
-          });
-          continue;
-        }
-        queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
-                                  counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
-        present::check_queue_removed(queue, t.what, [&] {
-          return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
-                                         counts.data());
-        });
+    if (present::HostGpu* gpu = present::host_gpu(); gpu && !tile_calls.empty()) {
+      // On the tile mapper's queue, the host queue waiting for them here (TileMapper); on the host
+      // queue itself only when the mapper has none.
+      if (!tile_mapper().give(gpu, std::move(tile_calls))) {
+        const uint64_t c0 = cpu_timing_start();
+        make_tile_calls(gpu->queue.Get(), tile_calls, flushing);
+        cpu_timing_stop(kCpuTableTileCalls, c0);
       }
     }
     tile_queue.unlock();
-    cpu_timing_stop(kCpuTableTileCalls, c0);
   }
   if (flushing && flush_device && flush_table) {
     const uint64_t c0 = cpu_timing_start();
