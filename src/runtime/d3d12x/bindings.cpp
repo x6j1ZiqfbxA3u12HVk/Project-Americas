@@ -623,12 +623,36 @@ ID3D12CommandList* Bindings::end_upkeep(ID3D12GraphicsCommandList* list) {
         t.listed = false;
         continue;
       }
+      // Changed since its upload, but named by no slot of the title's heaps: it waits, dirty, off
+      // the list (below, "named by no slot"); a slot naming it again lists it again
+      // (native_views_named_again, taken before this walk). Left on the list, every such texture
+      // was walked at every submission (run 1218-0039: 4.2 ms a submission).
+      if (t.uploaded && t.resource && named_slots(t) == 0) {
+        if (!t.unnamed) {
+          t.unnamed = true;
+          ++unnamed_waits;
+          unnamed_bytes += t.size;
+        }
+        t.listed = false;
+        continue;
+      }
       dirty_textures[kept++] = k;
       if (t.resource) dirty.push_back(k);
     }
     dirty_textures.resize(kept);
     cpu_timing_stop(kCpuDirtyWalk, walked);
   };
+  {
+    // Textures a slot names again, waiting changed off the list (find_dirty): listed again.
+    named_again.clear();
+    native_views_named_again(named_again);
+    for (const uint32_t view : named_again) {
+      const auto it = by_view.find(view);
+      if (it == by_view.end()) continue;
+      Texture& named = textures[it->second];
+      if (named.dirty) named.list_dirty();
+    }
+  }
   find_dirty();
   if (levels_on_demand()) {
     struct Grow {

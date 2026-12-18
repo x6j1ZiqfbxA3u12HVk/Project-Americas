@@ -3863,23 +3863,55 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
     const uint64_t c0 = cpu_timing_start();
     if (present::HostGpu* gpu = present::host_gpu()) {
       ID3D12CommandQueue* queue = gpu->queue.Get();
+      // Each call's tiles as runs: tiles next to each other in the resource (the same row, slice
+      // and subresource, x one on) form one region, and, mapped, those also next to each other in
+      // the heap one range. The driver's cost follows the ranges: one a tile before (run 1218-0039:
+      // 8.1 ms of tile calls a submission).
+      std::vector<D3D12_TILED_RESOURCE_COORDINATE> starts;
+      std::vector<D3D12_TILE_REGION_SIZE> sizes;
+      std::vector<UINT> offsets, counts;
       for (const GpuMemory::TileCall& t : tile_calls) {
         const UINT count = static_cast<UINT>(t.at.size());
         if (!count || !t.resource) continue;
+        starts.clear();
+        sizes.clear();
+        offsets.clear();
+        counts.clear();
+        for (UINT k = 0; k < count; ++k) {
+          const D3D12_TILED_RESOURCE_COORDINATE& c = t.at[k];
+          if (k) {
+            const D3D12_TILED_RESOURCE_COORDINATE& p = t.at[k - 1];
+            const bool next = c.Subresource == p.Subresource && c.Z == p.Z && c.Y == p.Y && c.X == p.X + 1;
+            if (next && (!t.heap || t.offsets[k] == t.offsets[k - 1] + 1)) {
+              ++sizes.back().NumTiles;
+              if (t.heap) ++counts.back();
+              continue;
+            }
+          }
+          starts.push_back(c);
+          D3D12_TILE_REGION_SIZE size{};
+          size.NumTiles = 1;
+          sizes.push_back(size);
+          if (t.heap) {
+            offsets.push_back(t.offsets[k]);
+            counts.push_back(1);
+          }
+        }
+        const UINT regions = static_cast<UINT>(starts.size());
         if (!t.heap) {
           const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
-          queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count,
+          queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), nullptr, 1, &null_range, nullptr, &count,
                                     D3D12_TILE_MAPPING_FLAG_NONE);
           present::check_queue_removed(queue, t.what, [&] {
-            return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, nullptr, 1, &null_range, nullptr, &count);
+            return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), nullptr, 1, &null_range, nullptr, &count);
           });
           continue;
         }
-        const std::vector<UINT> ones(count, 1u);
-        queue->UpdateTileMappings(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data(),
-                                  D3D12_TILE_MAPPING_FLAG_NONE);
+        queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
+                                  counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
         present::check_queue_removed(queue, t.what, [&] {
-          return present::describe_tiles(t.resource.Get(), count, t.at.data(), nullptr, t.heap.Get(), count, nullptr, t.offsets.data(), ones.data());
+          return present::describe_tiles(t.resource.Get(), regions, starts.data(), sizes.data(), t.heap.Get(), regions, nullptr, offsets.data(),
+                                         counts.data());
         });
       }
     }

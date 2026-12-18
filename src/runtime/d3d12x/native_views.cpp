@@ -93,6 +93,31 @@ uint32_t view_gen(uint32_t view) {
   return g ? g->load(std::memory_order_acquire) : 0;
 }
 
+// Views whose count of naming slots went from 0 to 1 since the upkeep last took them (a bit each,
+// in blocks made on demand as view_refs' are): the upkeep lists their textures again when they wait
+// changed but unnamed (bindings.cpp end_upkeep), so it does not walk every such texture each time.
+constexpr uint32_t kNamedBlock = 1u << 16;  // views a block
+std::atomic<std::atomic<uint64_t>*> g_named[(uint64_t{1} << 32) / kNamedBlock];
+std::atomic<uint32_t> g_named_blocks{0};  // the highest block made + 1
+std::atomic<bool> g_named_any{false};
+
+void note_named(uint32_t view) {
+  const uint32_t b = view / kNamedBlock;
+  std::atomic<std::atomic<uint64_t>*>& block = g_named[b];
+  std::atomic<uint64_t>* p = block.load(std::memory_order_acquire);
+  if (!p) {
+    auto* fresh = new std::atomic<uint64_t>[kNamedBlock / 64]();
+    if (block.compare_exchange_strong(p, fresh, std::memory_order_acq_rel)) p = fresh;
+    else delete[] fresh;
+    uint32_t top = g_named_blocks.load(std::memory_order_relaxed);
+    while (top < b + 1 && !g_named_blocks.compare_exchange_weak(top, b + 1, std::memory_order_acq_rel)) {
+    }
+  }
+  const uint32_t in = view % kNamedBlock;
+  p[in / 64].fetch_or(uint64_t{1} << (in % 64), std::memory_order_release);
+  g_named_any.store(true, std::memory_order_release);
+}
+
 std::atomic<uint32_t>* view_refs(uint32_t view, bool make) {
   std::atomic<std::atomic<uint32_t>*>& block = g_view_refs[view / kRefBlock];
   std::atomic<uint32_t>* p = block.load(std::memory_order_acquire);
@@ -674,7 +699,7 @@ void set_source(Slot& s, uint32_t view, uint32_t gen = kGenNow) {
   if (old && s.source_gen == view_gen(old)) view_refs(old, true)->fetch_sub(1, std::memory_order_relaxed);
   s.source = view;
   s.source_gen = view ? gen : 0;
-  if (view && gen == now) view_refs(view, true)->fetch_add(1, std::memory_order_relaxed);
+  if (view && gen == now && view_refs(view, true)->fetch_add(1, std::memory_order_relaxed) == 0) note_named(view);
 }
 
 // A host heap's slots let go of their views (the heap forgotten or made again).
@@ -1906,6 +1931,24 @@ void native_heap_gone(uint64_t address) {
 }
 
 uint64_t native_release_epoch() { return g_release_done.load(std::memory_order_acquire); }
+
+void native_views_named_again(std::vector<uint32_t>& out) {
+  if (!g_named_any.exchange(false, std::memory_order_acq_rel)) return;
+  const uint32_t blocks = g_named_blocks.load(std::memory_order_acquire);
+  for (uint32_t b = 0; b < blocks; ++b) {
+    std::atomic<uint64_t>* p = g_named[b].load(std::memory_order_acquire);
+    if (!p) continue;
+    for (uint32_t w = 0; w < kNamedBlock / 64; ++w) {
+      if (!p[w].load(std::memory_order_relaxed)) continue;
+      uint64_t bits = p[w].exchange(0, std::memory_order_acq_rel);
+      while (bits) {
+        const unsigned long bit = static_cast<unsigned long>(std::countr_zero(bits));
+        bits &= bits - 1;
+        out.push_back(b * kNamedBlock + w * 64 + bit);
+      }
+    }
+  }
+}
 
 uint32_t native_view_refs(uint32_t index) {
   const std::atomic<uint32_t>* r = view_refs(index, false);

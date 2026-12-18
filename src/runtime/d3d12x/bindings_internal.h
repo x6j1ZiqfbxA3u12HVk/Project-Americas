@@ -867,6 +867,7 @@ struct Bindings {
   // Textures whose upload began to wait for a slot to name them (Texture::unnamed), since the
   // last line: uploads not made while no program could read them.
   uint64_t unnamed_waits = 0, unnamed_bytes = 0;
+  std::vector<uint32_t> named_again;  // (end_upkeep: native_views_named_again's, reused)
   uint64_t why_logged_at = 0;
   int why_lines = 0;
   void log_upload_reasons();

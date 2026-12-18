@@ -84,6 +84,9 @@ uint64_t native_view_slot_released(uint32_t index);
 // slots hold a copy of it): the game's own record of the textures it binds. 0: the game names
 // it in no heap now (it overwrote those slots). Without the native lock (bindings.cpp's drops).
 uint32_t native_view_refs(uint32_t index);
+// The views a slot came to name since the last call, when none had (their count of naming slots
+// went from 0 to 1): appended to `out`. For the upkeep (bindings.cpp end_upkeep).
+void native_views_named_again(std::vector<uint32_t>& out);
 // Before each submission's work (the upkeep list, after the page table's): the aligned copies of
 // buffer views D3D12 cannot place where the title's are (offset off their element, or a CBV off
 // 256 bytes), refreshed where the lists since bound them and the title's bytes changed.
