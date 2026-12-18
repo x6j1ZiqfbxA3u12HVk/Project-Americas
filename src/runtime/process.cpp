@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <unordered_map>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -1106,6 +1107,9 @@ void TitleProcess::start_sampler(unsigned seconds) {
     // the kernel may be busy for it (page faults, protections, the graphics kernel's work).
     std::map<std::string, uint64_t> kernel_places;
     std::map<std::string, uint64_t> running_places;
+    // The running samples' exact instructions outside the system's code ("sample-pc:" lines), for
+    // the cost of a function's lines (the PDB's line table names them afterwards).
+    std::unordered_map<uint64_t, uint64_t> running_pcs;
     uint64_t running_samples = 0, all_samples = 0;
     // The start of the function `pc` is in (its unwind data's), named as describe_address names
     // addresses; `pc` itself where there is none (a leaf function).
@@ -1204,6 +1208,7 @@ void TitleProcess::start_sampler(unsigned seconds) {
           ++seen_now.running[fn];
           ++running_places[fn];
           ++running_samples;
+          if (!leaf_system) ++running_pcs[frames[0]];
         }
         // (Not for the title's threads: their stacks are deep and theirs.)
         if (outside == 4 && place.find("americas_rt.dll") == std::string::npos && place.find("game_scarlett") == std::string::npos) {
@@ -1287,6 +1292,15 @@ void TitleProcess::start_sampler(unsigned seconds) {
         for (size_t k = 0; k < top.size() && k < 150; ++k) {
           logf("sample-running: %llu %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
         }
+      }
+      {
+        std::vector<std::pair<uint64_t, uint64_t>> top;
+        for (const auto& [pc, n] : running_pcs) top.emplace_back(n, pc);
+        std::sort(top.rbegin(), top.rend());
+        for (size_t k = 0; k < top.size() && k < 400; ++k) {
+          logf("sample-pc: %llu %s", static_cast<unsigned long long>(top[k].first), describe_address(top[k].second).c_str());
+        }
+        running_pcs.clear();
       }
       {
         uint64_t kernel_all = 0, user_all = 0;
