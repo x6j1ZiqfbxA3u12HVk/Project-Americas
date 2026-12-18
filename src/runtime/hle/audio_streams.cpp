@@ -4,15 +4,14 @@
 //   Opus decoding then rate conversion, or rate conversion of float PCM), gets a block of memory
 //   for its packets and output, queues per-stream commands (activate, process, reset, deactivate,
 //   notify) and dequeues one result per command, in command order. Each command is done when it
-//   is queued: Opus through libopus, rate conversion through audio::RateConverter.
+//   is queued: Opus through libopus (each sound decoded once: audio::OpusDecodeCache), rate
+//   conversion through audio::RateConverter.
 // * chad.dll, the audio DSP: block transforms (convolution reverb and others) on streams of
 //   float blocks. Activation hands back a status block the title polls (submitted, completed,
 //   result); a command completes when it is submitted. Mono convolution, all the title asks for
 //   (it connects for one channel), runs through audio::Convolver; other streams give silence.
 
 #include <windows.h>
-
-#include <opus.h>
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +28,7 @@
 #include <vector>
 
 #include "audio/convolution.h"
+#include "audio/opus_cache.h"
 #include "audio/rate_converter.h"
 #include "runtime/hle/audio.h"
 #include "runtime/hle/registry.h"
@@ -99,14 +99,10 @@ struct ApuResult {
 static_assert(sizeof(ApuResult) == 0x50);
 static_assert(sizeof(Process) == 64);
 
-struct OpusFree {
-  void operator()(OpusDecoder* d) const { opus_decoder_destroy(d); }
-};
-
 // An active stream: its Opus decoder (decoding kinds) and its converter (converting kinds).
 struct Stream {
   uint32_t channels = 0;  // 0: not active
-  std::unique_ptr<OpusDecoder, OpusFree> opus;
+  audio::OpusStream opus;
   std::unique_ptr<audio::RateConverter> converter;
 };
 
@@ -121,6 +117,7 @@ struct Connection {
   std::deque<ApuResult> results;
   uint32_t commands = 0, dequeued = 0;
   std::vector<float> pcm, staging;  // a decoded packet; a converted output before it is copied out
+  audio::OpusDecodeCache cache;     // its streams' output by sound (under `lock`)
 };
 
 HRESULT WINAPI my_XApuConnect(const ConnectInput* in, ConnectOutput* out, Connection** handle) {
@@ -229,7 +226,10 @@ void opus_dump(uint32_t kind, const Connection& c, uint32_t stream, uint32_t val
 // start at *kept. Returns the count, or -1 for a packet libopus refuses.
 int decode_packet(Connection& c, Stream& s, const Process& p, const float** kept) {
   opus_dump(kProcess, c, p.id.stream, p.input_length, p.input);
-  const int n = opus_decode_float(s.opus.get(), p.input, static_cast<opus_int32>(p.input_length), c.pcm.data(), kMaxOpusFrames, 0);
+  const uint64_t served = s.opus.served(), caught_up = s.opus.caught_up();
+  const int n = s.opus.decode(p.input, p.input_length, c.pcm.data(), &c.cache);
+  if (const uint64_t k = s.opus.served() - served) audio_counters().opus_cached.fetch_add(k, std::memory_order_relaxed);
+  if (const uint64_t k = s.opus.caught_up() - caught_up) audio_counters().opus_redecoded.fetch_add(k, std::memory_order_relaxed);
   if (n < 0) return -1;
   const uint32_t first = std::min<uint32_t>(p.first_frame, static_cast<uint32_t>(n));
   const uint32_t count = std::min<uint32_t>(p.frame_count, static_cast<uint32_t>(n) - first);
@@ -273,7 +273,7 @@ void convert(Connection& c, Stream& s, const Process& p, ApuResult& r) {
   audio::RateConverter& conv = *s.converter;
   const uint32_t ch = s.channels;
   if (p.input_length) {
-    if (s.opus) {
+    if (s.opus.is_open()) {
       const float* kept = nullptr;
       const int count = decode_packet(c, s, p, &kept);
       if (count < 0) {
@@ -353,9 +353,7 @@ HRESULT WINAPI my_XApuEnqueueCommand(Connection* c, const CommandId* command, UI
       } else if (a.channels < 1 || a.channels > 2) {
         r.error = kInvalidArg;
       } else {
-        int err = OPUS_OK;
-        if (c->process != kConvertPcm) s.opus.reset(opus_decoder_create(48000, static_cast<int>(a.channels), &err));
-        if (err != OPUS_OK || (c->process != kConvertPcm && !s.opus)) {
+        if (c->process != kConvertPcm && !s.opus.open(static_cast<int>(a.channels))) {
           r.error = kOutOfMemory;
         } else {
           if (c->process != kDecodeOpus) s.converter = std::make_unique<audio::RateConverter>(a.channels, a.start_pitch);
@@ -371,8 +369,8 @@ HRESULT WINAPI my_XApuEnqueueCommand(Connection* c, const CommandId* command, UI
       break;
     case kReset:
       // The decoder and the converter back to as activated; with Decoder, the decoder only.
-      if (s.opus) {
-        opus_decoder_ctl(s.opus.get(), OPUS_RESET_STATE);
+      if (s.opus.is_open()) {
+        s.opus.reset();
         opus_dump(kReset, *c, id.stream, 0, nullptr);
       }
       if (s.converter && !(id.options & kDecoderOption)) s.converter->reset();

@@ -16,6 +16,7 @@ uint64_t apu_heap_bytes();
 // 16 bits; samples that are NaN or infinite are counted apart (the title's mix carries them on).
 struct AudioCounters {
   std::atomic<uint64_t> opus_packets{0}, opus_refused{0}, opus_frames{0}, opus_cut{0}, opus_usec{0};
+  std::atomic<uint64_t> opus_cached{0}, opus_redecoded{0};  // packets the decode cache gave; skipped ones decoded on leaving it
   std::atomic<uint64_t> converted_frames{0}, opus_nonfinite{0};
   std::atomic<uint32_t> opus_peak{0};
   std::atomic<uint64_t> xma_frames{0}, xma_bad_frames{0}, xma_blocks{0}, xma_usec{0};

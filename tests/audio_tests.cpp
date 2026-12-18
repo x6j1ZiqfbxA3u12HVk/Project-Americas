@@ -14,6 +14,7 @@
 #include <numbers>
 #include <vector>
 
+#include "audio/opus_cache.h"
 #include "audio/convolution.h"
 #include "audio/rate_converter.h"
 #include "audio/xma.h"
@@ -191,6 +192,38 @@ std::vector<std::vector<uint8_t>> opus_packets(size_t count) {
 }
 
 }  // namespace
+
+// The decode cache gives each packet the output plain decoding gives: a sound played three times
+// (the third from the cache), a fourth play that leaves the cached path part way (its decoder
+// decodes what it skipped), and a reset.
+TEST_CASE(opus_decode_cache_output_is_the_decoders) {
+  const std::vector<std::vector<uint8_t>> sound = opus_packets(12);
+  std::vector<std::vector<uint8_t>> other(sound.size());  // the same packets in another order
+  for (size_t i = 0; i < sound.size(); ++i) other[i] = sound[(i + 3) % sound.size()];
+  am::audio::OpusDecodeCache cache;
+  am::audio::OpusStream cached, plain;
+  CHECK(cached.open(2) && plain.open(2));
+  std::vector<float> a(size_t{am::audio::OpusStream::kMaxFrames} * 2), b(a.size());
+  bool same = true;
+  const auto play = [&](const std::vector<std::vector<uint8_t>>& packets, size_t from_other) {
+    cached.reset();
+    plain.reset();
+    for (size_t i = 0; i < packets.size(); ++i) {
+      const std::vector<uint8_t>& p = i >= from_other ? other[i] : packets[i];
+      const int n = cached.decode(p.data(), p.size(), a.data(), &cache), m = plain.decode(p.data(), p.size(), b.data(), nullptr);
+      same = same && n == m && n == 960 && std::memcmp(a.data(), b.data(), size_t(n) * 2 * sizeof(float)) == 0;
+    }
+  };
+  play(sound, SIZE_MAX);
+  play(sound, SIZE_MAX);
+  CHECK(cached.served() == 0);
+  play(sound, SIZE_MAX);
+  CHECK(cached.served() == sound.size());
+  play(sound, 7);  // the first 7 from the cache, then off it
+  CHECK(same);
+  CHECK(cached.served() == sound.size() + 7 && cached.caught_up() == 7);
+  CHECK(cache.entries() == sound.size() && cache.bytes() > sound.size() * 960 * 2 * sizeof(float));
+}
 
 TEST_CASE(xapu_decodes_opus_as_the_title_drives_it) {
   const Xapu x = xapu();
