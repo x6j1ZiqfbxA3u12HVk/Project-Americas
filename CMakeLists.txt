@@ -93,6 +93,7 @@ add_subdirectory(src/tools/am-probe)
 add_subdirectory(src/tools/am-inspect)
 add_subdirectory(src/tools/am-cpuscan)
 add_subdirectory(src/tools/am-bcpack)
+add_subdirectory(src/tools/am-opus)
 add_subdirectory(src/tools/am-shaders)
 # Lab only: the console compiler's round trip, where the GDK's PC-side tools are unpacked.
 set(AM_GDKX_DEVPC "C:/Project Americas/tools/gdkx-tools/Microsoft GDK/261000/xbox" CACHE PATH "The GDK's xbox folder (devpctools)")

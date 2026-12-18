@@ -111,6 +111,7 @@ struct Stream {
 };
 
 struct Connection {
+  uint32_t number = 0;  // in connect order, from 0 (opus_dump)
   std::vector<uint8_t> memory;
   HANDLE event = nullptr;
   uint32_t process = 0, chunk = 0, options = 0, per_stream = 0;
@@ -137,6 +138,8 @@ HRESULT WINAPI my_XApuConnect(const ConnectInput* in, ConnectOutput* out, Connec
   }
   Connection* c = new (std::nothrow) Connection;
   if (!c) return kOutOfMemory;
+  static std::atomic<uint32_t> connections{0};
+  c->number = connections.fetch_add(1, std::memory_order_relaxed);
   c->memory.assign(size_t{in->memory} + 16, 0);
   c->process = in->process;
   c->chunk = f;
@@ -191,9 +194,41 @@ void note_first(uint32_t process, const Process& p) {
        double(p.pitch_ramp), p.id.options);
 }
 
+// AMERICAS_OPUS_DUMP=<file> (measurement): what the decoders are asked, appended to <file> as
+// records (u32 kind: 1 activate, 2 deactivate, 3 packet, 5 reset; u32 stream: connection << 16 |
+// stream; u32 channels for an activation, else the packet's bytes; the packet's bytes), the first
+// 400000 of the run: real streams for the decoder's bench (am-opus).
+void opus_dump(uint32_t kind, const Connection& c, uint32_t stream, uint32_t value, const uint8_t* bytes) {
+  static const std::wstring path = [] {
+    wchar_t text[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"AMERICAS_OPUS_DUMP", text, MAX_PATH);
+    return n && n < MAX_PATH ? std::wstring(text, n) : std::wstring();
+  }();
+  if (path.empty() || c.process == kConvertPcm) return;
+  constexpr uint32_t kRecords = 400000;
+  static std::mutex lock;
+  static FILE* f = nullptr;
+  static uint32_t records = 0;
+  std::lock_guard g(lock);
+  if (records >= kRecords) return;
+  if (!f && (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f)) {
+    records = kRecords;
+    logf("audio: AMERICAS_OPUS_DUMP: the file was not opened");
+    return;
+  }
+  const uint32_t head[3] = {kind, c.number << 16 | stream, value};
+  std::fwrite(head, sizeof head, 1, f);
+  if (kind == kProcess) std::fwrite(bytes, 1, value, f);
+  if (++records == kRecords) {
+    std::fclose(f);
+    logf("audio: AMERICAS_OPUS_DUMP: %u records written", kRecords);
+  }
+}
+
 // One Opus packet decoded into c.pcm: the frames kept (from `first_frame`, at most `frame_count`)
 // start at *kept. Returns the count, or -1 for a packet libopus refuses.
 int decode_packet(Connection& c, Stream& s, const Process& p, const float** kept) {
+  opus_dump(kProcess, c, p.id.stream, p.input_length, p.input);
   const int n = opus_decode_float(s.opus.get(), p.input, static_cast<opus_int32>(p.input_length), c.pcm.data(), kMaxOpusFrames, 0);
   if (n < 0) return -1;
   const uint32_t first = std::min<uint32_t>(p.first_frame, static_cast<uint32_t>(n));
@@ -325,16 +360,21 @@ HRESULT WINAPI my_XApuEnqueueCommand(Connection* c, const CommandId* command, UI
         } else {
           if (c->process != kDecodeOpus) s.converter = std::make_unique<audio::RateConverter>(a.channels, a.start_pitch);
           s.channels = a.channels;
+          opus_dump(kActivate, *c, id.stream, a.channels, nullptr);
         }
       }
       break;
     }
     case kDeactivate:
+      if (s.channels) opus_dump(kDeactivate, *c, id.stream, 0, nullptr);
       s = Stream{};
       break;
     case kReset:
       // The decoder and the converter back to as activated; with Decoder, the decoder only.
-      if (s.opus) opus_decoder_ctl(s.opus.get(), OPUS_RESET_STATE);
+      if (s.opus) {
+        opus_decoder_ctl(s.opus.get(), OPUS_RESET_STATE);
+        opus_dump(kReset, *c, id.stream, 0, nullptr);
+      }
       if (s.converter && !(id.options & kDecoderOption)) s.converter->reset();
       break;
     case kNotify:
