@@ -226,7 +226,6 @@ struct GpuMemory {
     bool lazy = false;     // lazy-pool pages' (record_lazy_copies): used again once done
   };
   std::vector<Upload> uploads;  // (pending_lock)
-  std::vector<ComPtr<ID3D12Resource>> spare_uploads;  // entries' uploads the GPU is done with (pending_lock)
   // Lazy-pool pages' uploads the GPU is done with, each with the tick it was done (pending_lock):
   // the next copies take one that fits; one unused for kSpareIdleMs is let go (the bindings' pools'
   // rule, kPoolIdleMs). Made anew for each upkeep's copies before (run trace-frames: 1.9 ms each).
@@ -235,6 +234,10 @@ struct GpuMemory {
     uint64_t since;
   };
   std::vector<SpareLazy> spare_lazy;
+  // The page table entries' uploads likewise (flush): only the smallest that fit was kept before,
+  // the others let go, and most flushes made a new one (run 1218-0345: the entries' upload 4.4 ms
+  // a submission). Made at sizes of powers of two, so one fits the next flushes.
+  std::vector<SpareLazy> spare_uploads;
   static constexpr uint64_t kSpareIdleMs = 1000;
   // One flush at a time, from taking the entries to recording their upload: submissions' upkeeps
   // run on more than one thread, and two flushes recording at once could land an older entry's
@@ -562,7 +565,10 @@ struct GpuMemory {
   // card has room (lazy_room), else in system memory the GPU reads over the bus. Tiles are mapped
   // and unmapped on the host queue (UpdateTileMappings), in order with the submissions: the
   // console's queues all submit to that one queue.
-  static constexpr uint32_t kTilesPerHeap = 1024;  // 64 MiB
+  // 256 MiB: a flush makes one tile call per heap a resource's pages land in, and with 64 MiB heaps
+  // (15 under the stress route's 960 MiB) a flush of scattered pages made ~23 calls at ~0.4 ms
+  // each (run 1218-0345: tile calls 8.5 ms a submission, the cost following the calls).
+  static constexpr uint32_t kTilesPerHeap = 4096;
   struct TileHeap {
     ComPtr<ID3D12Heap> heap;
     // 0 video memory, 1 system memory, 2 card pages: a GPU upload heap (Resizable BAR) the CPU
@@ -2372,14 +2378,17 @@ struct GpuMemory {
         std::erase_if(uploads, [&](Upload& u) {
           if (u.fence == kPending || !gpu->done(u.fence)) return false;
           if (u.lazy) spare_lazy.push_back({std::move(u.resource), tick});
-          else (u.entries ? spare_uploads : let_go).push_back(std::move(u.resource));
+          else if (u.entries) spare_uploads.push_back({std::move(u.resource), tick});
+          else let_go.push_back(std::move(u.resource));
           return true;
         });
-        std::erase_if(spare_lazy, [&](SpareLazy& s) {
+        const auto idle = [&](SpareLazy& s) {
           if (tick - s.since < kSpareIdleMs) return false;
           let_go.push_back(std::move(s.resource));
           return true;
-        });
+        };
+        std::erase_if(spare_lazy, idle);
+        std::erase_if(spare_uploads, idle);
       }
       if (pending.empty() || !table || table.Get() != to) return;
       taken.swap(pending);
@@ -2389,20 +2398,20 @@ struct GpuMemory {
       // is all that is kept).
       auto best = spare_uploads.end();
       for (auto it = spare_uploads.begin(); it != spare_uploads.end(); ++it) {
-        if ((*it)->GetDesc().Width >= bytes && (best == spare_uploads.end() || (*it)->GetDesc().Width < (*best)->GetDesc().Width)) best = it;
+        const uint64_t width = it->resource->GetDesc().Width;
+        if (width >= bytes && (best == spare_uploads.end() || width < best->resource->GetDesc().Width)) best = it;
       }
-      if (best != spare_uploads.end()) upload = std::move(*best);
-      for (auto& r : spare_uploads) {
-        if (r) let_go.push_back(std::move(r));
+      if (best != spare_uploads.end()) {
+        upload = std::move(best->resource);
+        spare_uploads.erase(best);
       }
-      spare_uploads.clear();
     }
     if (!upload) {
       D3D12_HEAP_PROPERTIES hp{};
       hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-      D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                             D3D12_RESOURCE_FLAG_NONE};
-      // Every byte is written below: not zeroed (CREATE_NOT_ZEROED).
+      D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, std::bit_ceil(std::max<uint64_t>(bytes, 65536)), 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                             D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+      // The bytes used are written below: not zeroed (CREATE_NOT_ZEROED).
       if (FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                             IID_PPV_ARGS(&upload)))) {
         // None now: the entries go back, ahead of those changed since (the next flush takes them).
