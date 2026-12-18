@@ -1,6 +1,7 @@
 #include "runtime/d3d12x/gpu_memory.h"
 
 #include <dxgi1_4.h>
+#include <smmintrin.h>
 #include <psapi.h>
 #include <wrl/client.h>
 
@@ -2588,9 +2589,134 @@ bool card_home_write(int64_t code, uint64_t offset, const uint8_t* data, uint64_
   return true;
 }
 
-// A card page's bytes (the fault handler's fill: a CPU read of video memory, about 2 ms a page).
+// `size` bytes (a multiple of 64) of write-combined memory (a GPU upload heap: card pages) at
+// `from` (64-byte aligned) to cached memory: streaming loads (SSE4.1 MOVNTDQA), which read a
+// write-combined line whole. An ordinary copy reads it uncached a few bytes at a time: the fault
+// handler's fills of card pages took 17% of the CPU in the stress flight (run 1218-0359: 26,546
+// pages the title's code brought back, ~3.5 ms each).
+static void read_write_combined(uint8_t* to, const uint8_t* from, size_t size) {
+  _mm_mfence();  // (the CPU's earlier writes there are seen by these loads)
+  auto* src = reinterpret_cast<__m128i*>(const_cast<uint8_t*>(from));
+  auto* dst = reinterpret_cast<__m128i*>(to);
+  for (size_t k = 0; k < size / 16; k += 4) {
+    const __m128i a = _mm_stream_load_si128(src + k), b = _mm_stream_load_si128(src + k + 1);
+    const __m128i c = _mm_stream_load_si128(src + k + 2), d = _mm_stream_load_si128(src + k + 3);
+    _mm_storeu_si128(dst + k, a);
+    _mm_storeu_si128(dst + k + 1, b);
+    _mm_storeu_si128(dst + k + 2, c);
+    _mm_storeu_si128(dst + k + 3, d);
+  }
+}
+
+// Card pages read by the GPU: a copy queue's copy of the page into a readback buffer (cached
+// system memory), then an ordinary copy. The CPU reads the card's memory uncached however it
+// reads it: streaming loads took as long as a plain copy (run 1218-0412: ~7 ms a page, 20% of the
+// CPU in the stress flight); the copy queue's DMA moves the page in a fraction of that.
+struct CardReader {
+  struct Slot {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Resource> readback;
+    uint8_t* mapped = nullptr;
+    uint32_t generation = 0;
+  };
+  std::mutex lock;
+  uint32_t generation = UINT32_MAX;
+  ComPtr<ID3D12CommandQueue> queue;
+  ComPtr<ID3D12Fence> fence;
+  uint64_t next = 1;
+  std::vector<std::unique_ptr<Slot>> free;
+
+  // A slot, its list recorded and submitted under `lock` (the fence's values in order); the
+  // value it signals in `value`. Null when the copy queue or a slot cannot be made.
+  std::unique_ptr<Slot> submit(present::HostGpu* gpu, ID3D12Resource* from, uint64_t offset, uint64_t* value) {
+    std::lock_guard g(lock);
+    if (generation != gpu->generation || !queue || !fence) {
+      queue.Reset();
+      fence.Reset();
+      free.clear();  // (an older device's)
+      generation = gpu->generation;
+      D3D12_COMMAND_QUEUE_DESC qd{};
+      qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+      if (FAILED(gpu->device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+          FAILED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        queue.Reset();
+        fence.Reset();
+        return nullptr;
+      }
+      queue->SetName(L"card page reads");
+      next = 1;
+    }
+    std::unique_ptr<Slot> s;
+    if (!free.empty()) {
+      s = std::move(free.back());
+      free.pop_back();
+      if (FAILED(s->allocator->Reset()) || FAILED(s->list->Reset(s->allocator.Get(), nullptr))) return nullptr;
+    } else {
+      s = std::make_unique<Slot>();
+      s->generation = generation;
+      D3D12_HEAP_PROPERTIES hp{};
+      hp.Type = D3D12_HEAP_TYPE_READBACK;
+      const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kPage, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+      if (FAILED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&s->allocator))) ||
+          FAILED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, s->allocator.Get(), nullptr, IID_PPV_ARGS(&s->list))) ||
+          FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                      IID_PPV_ARGS(&s->readback))) ||
+          FAILED(s->readback->Map(0, nullptr, reinterpret_cast<void**>(&s->mapped)))) {
+        return nullptr;
+      }
+      s->readback->SetName(L"card page read");
+    }
+    s->list->CopyBufferRegion(s->readback.Get(), 0, from, offset, kPage);
+    if (FAILED(s->list->Close())) return nullptr;
+    _mm_sfence();  // the CPU's writes to the card page (storage) out of its write-combining buffers first
+    ID3D12CommandList* lists[] = {s->list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    *value = next++;
+    queue->Signal(fence.Get(), *value);
+    return s;
+  }
+
+  // The page at `offset` of `from` (a card heap's buffer) into `to`; false when the GPU could not
+  // (no copy queue, or no answer in 2 s: a lost device), the caller then reading it itself.
+  bool read(ID3D12Resource* from, uint64_t offset, uint8_t* to) {
+    present::GpuUse use;
+    present::HostGpu* gpu = present::host_gpu();
+    if (!use.ok() || !gpu || !from) return false;
+    uint64_t value = 0;
+    std::unique_ptr<Slot> s = submit(gpu, from, offset, &value);
+    if (!s) return false;
+    ComPtr<ID3D12Fence> f;
+    {
+      std::lock_guard g(lock);
+      f = fence;
+    }
+    thread_local HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (f->GetCompletedValue() < value) {
+      if (FAILED(f->SetEventOnCompletion(value, event)) || WaitForSingleObject(event, 2000) != WAIT_OBJECT_0) {
+        s.release();  // (the GPU may still write its buffer: kept, not reused)
+        return false;
+      }
+    }
+    std::memcpy(to, s->mapped, kPage);
+    std::lock_guard g(lock);
+    if (s->generation == generation) free.push_back(std::move(s));
+    return true;
+  }
+};
+
+CardReader& card_reader() {
+  static CardReader* const r = new CardReader;
+  return *r;
+}
+
+// A card page's bytes (the fault handler's fill): copied by the GPU (CardReader), else read by
+// the CPU.
 void card_home_read(int64_t code, uint8_t* to) {
   const uint8_t* p = nullptr;
+  ComPtr<ID3D12Resource> buffer;
+  uint64_t offset = 0;
   if (code <= -2) {
     GpuMemory& m = memory();
     const uint64_t index = static_cast<uint64_t>(-2 - code);
@@ -2598,11 +2724,21 @@ void card_home_read(int64_t code, uint8_t* to) {
     const auto it = m.lazy_chunks.find(index / GpuMemory::kLazyChunkPages);
     const uint64_t page = index % GpuMemory::kLazyChunkPages;
     if (it != m.lazy_chunks.end() && page < it->second.home.size() && it->second.home[page] && it->second.tile[page] >= 0) {
-      p = m.home_cpu(it->second.tile[page]);
+      const int32_t t = it->second.tile[page];
+      p = m.home_cpu(t);
+      if (p) {
+        buffer = m.tile_heaps[t / GpuMemory::kTilesPerHeap].cpu_buffer;
+        offset = uint64_t(t % GpuMemory::kTilesPerHeap) * kPage;
+      }
     }
   }
-  if (p) std::memcpy(to, p, kPage);
-  else std::memset(to, 0, kPage);
+  if (!p) {
+    std::memset(to, 0, kPage);
+    return;
+  }
+  const uint64_t c0 = cpu_timing_start();
+  if (!card_reader().read(buffer.Get(), offset, to)) read_write_combined(to, p, kPage);
+  cpu_timing_stop(kCpuCardRead, c0);
 }
 
 // A page moved onto the card or off it: its CPU views' entries follow (named, the textures

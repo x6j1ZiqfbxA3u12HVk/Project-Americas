@@ -5991,7 +5991,8 @@ void frame_present() {
   FrameLog& f = frame_log();
   {
     // The memory thread: who holds the process's memory (log_memory_owners, a walk of the
-    // address space) every 10 s, at once when a commit is refused for the memory limit, and with
+    // address space) every 60 s (each walk ~200,000 regions, 0.5 s of a core in the stress flight:
+    // 1.3% of the CPU at every 10 s), at once when a commit is refused for the memory limit, and with
     // the memory line every 2 s while commit grows by 1 GiB or more (during loading the title
     // presents no frames for long stretches, and commit jumped there unseen).
     static std::once_flag once;
@@ -6011,7 +6012,7 @@ void frame_present() {
             watch_large_commits();
             log_heap_profile();
           }
-          if (limit || grew || GetTickCount64() >= owners_at + 10000) {
+          if (limit || grew || GetTickCount64() >= owners_at + 60000) {
             owners_at = GetTickCount64();
             log_memory_owners(limit ? "a commit refused for the memory limit" : grew ? "commit grew 1 GiB" : nullptr);
             if (limit) Sleep(5000);  // one breakdown per refusal burst
@@ -6475,7 +6476,8 @@ void cpu_timing_report(bool now) {
                                                             "(indirect: pages wanted)", "(indirect: DRED names)", "(table fills: lock wait)",
                                                             "(uploads: dirty walk)", "(uploads: held levels found)", "(native tables: shadows' copies)",
                                                             "(lazy copies: views found)", "(page table: tile calls, the lock let go)", "(structure views: lock wait)",
-                                                            "(structures: lock held planning)", "(structures: lock held for finished builds)"};
+                                                            "(structures: lock held planning)", "(structures: lock held for finished builds)",
+                                                            "(card pages: read back for a fault)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

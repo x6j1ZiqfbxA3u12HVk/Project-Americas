@@ -221,7 +221,7 @@ void log_memory_owners(const char* why) {
     std::snprintf(part, sizeof part, format, args...);
     text += part;
   };
-  add_text("memory owners (%s; %llu regions walked in %.0f ms): process commit %s = ", why ? why : "every 10 s",
+  add_text("memory owners (%s; %llu regions walked in %.0f ms): process commit %s = ", why ? why : "every 60 s",
            static_cast<unsigned long long>(w.regions), ms, bytes(commit).c_str());
   add_text("video memory %s (ours in the ledger %s, the rest %s: pipelines, descriptor heaps, the driver's)", bytes(video).c_str(),
            bytes(std::min(ledger_video, video)).c_str(), bytes(minus(video, ledger_video)).c_str());
