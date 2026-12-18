@@ -1284,7 +1284,8 @@ void* TitleMemory::map_pages(void* address, uint64_t count, const uint64_t* page
   } held{pages ? title_maps_us_ : title_unmaps_us_};
   (pages ? title_map_pages_ : title_unmap_pages_) += count;
   ++(pages ? title_map_calls_ : title_unmap_calls_);
-  if (GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0)) {
+  static const bool traced = GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0) != 0;  // (once: every map call asked)
+  if (traced) {
     logf("memory: map %s %llu pages at 0x%s", pages ? "in" : "out", static_cast<unsigned long long>(count), hex(a).c_str());
   }
   if (!pages) {

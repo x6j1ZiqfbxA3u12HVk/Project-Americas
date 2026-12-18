@@ -233,7 +233,8 @@ void* WINAPI my_XMemAlloc(SIZE_T size, ULONG64 attributes) {
   void* p = nullptr;
   if (void* const* t = hook_table(); t && t[0] && t[1]) p = reinterpret_cast<AllocHook>(t[0])(size, attributes);
   else p = my_XMemAllocDefault(size, attributes);
-  if (GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0)) {
+  static const bool traced = GetEnvironmentVariableA("AMERICAS_TRACE_MAPS", nullptr, 0) != 0;  // (once: every allocation asked)
+  if (traced) {
     logf("XMemAlloc(%s, attributes 0x%s) = %p (from %p)", format_bytes(size).c_str(), hex(attributes).c_str(), p, _ReturnAddress());
   }
   return p;
