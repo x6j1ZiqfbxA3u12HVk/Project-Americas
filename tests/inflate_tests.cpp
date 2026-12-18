@@ -80,8 +80,12 @@ TEST_CASE(inflate_zlib_stream_and_adler32) {
   CHECK(r.status == InflateStatus::Ok);
   CHECK(r.written == 5 && std::string(reinterpret_cast<char*>(out.data()), 5) == "hello");
   CHECK(r.consumed == z.size());
+  // The trailer is not summed (inflate_zlib); a bad header is refused.
+  std::vector<uint8_t> trailer = z;
+  trailer.back() ^= 1;
+  CHECK(inflate_zlib(trailer, out).status == InflateStatus::Ok);
   std::vector<uint8_t> bad = z;
-  bad.back() ^= 1;
+  bad[1] ^= 1;
   CHECK(inflate_zlib(bad, out).status == InflateStatus::Corrupt);
   const std::string hello = "hello";
   CHECK(adler32({reinterpret_cast<const uint8_t*>(hello.data()), hello.size()}) == 0x062C0215u);

@@ -326,14 +326,20 @@ InflateResult inflate_zlib_own(std::span<const uint8_t> in, std::span<uint8_t> o
 
 }  // namespace
 
+// The zlib header checked, the deflate stream decoded by libdeflate, the Adler-32 trailer not
+// summed: the streams come from the game's archives on a local disk, and summing every byte a
+// second time was a twelfth of the decompression's CPU (run 1218-1651: adler32 0.5% of the running
+// samples, deflate 6.6%). A stream libdeflate refuses goes to our decoder, which checks it all.
 InflateResult inflate_zlib(std::span<const uint8_t> in, std::span<uint8_t> out) {
-  if (libdeflate_decompressor* d = decompressor()) {
+  const bool header = in.size() >= 6 && (in[0] & 0x0F) == 8 && (in[0] >> 4) <= 7 && ((in[0] << 8) | in[1]) % 31 == 0 && !(in[1] & 0x20);
+  if (libdeflate_decompressor* d = header ? decompressor() : nullptr) {
     size_t used = 0, written = 0;
-    if (libdeflate_zlib_decompress_ex(d, in.data(), in.size(), out.data(), out.size(), &used, &written) == LIBDEFLATE_SUCCESS) {
+    if (libdeflate_deflate_decompress_ex(d, in.data() + 2, in.size() - 2, out.data(), out.size(), &used, &written) == LIBDEFLATE_SUCCESS &&
+        2 + used + 4 <= in.size()) {
       InflateResult r;
       r.status = InflateStatus::Ok;
       r.written = written;
-      r.consumed = used;
+      r.consumed = 2 + used + 4;
       return r;
     }
   }
