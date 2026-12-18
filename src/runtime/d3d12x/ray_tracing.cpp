@@ -1180,6 +1180,10 @@ void end_over(State& s, uint64_t at, uint64_t bytes) {
 // make their structures ready, and the views of a top level at a new place are made again.
 void take_queues(State& s) {
   if (!s.queued.exchange(false)) return;
+  struct Timed {
+    uint64_t c0 = cpu_timing_start();
+    ~Timed() { cpu_timing_stop(kCpuStructureQueues, c0); }
+  } timed;
   std::vector<std::pair<uint64_t, uint64_t>> gone;
   std::vector<std::pair<uint64_t, std::weak_ptr<Lease>>> built;
   {
@@ -1677,6 +1681,7 @@ void record(void* list, std::vector<Job>& jobs) {
   for (Job& j : jobs) prepare(d, p, j);
   State& s = state();
   std::unique_lock g(s.lock);
+  const uint64_t planning = cpu_timing_start();
   begin(s);
   if (!s.empty_top || !ensure_stats(s, d)) {
     refuse(kNoDevice, jobs.size());
@@ -1878,6 +1883,7 @@ void record(void* list, std::vector<Job>& jobs) {
   const ComPtr<ID3D12Resource> stats = s.stats, stats_readback = s.stats_readback;
   const std::shared_ptr<Lease> empty_bottom = s.empty_bottom;
   const D3D12_GPU_VIRTUAL_ADDRESS arena_va = c.triangles.empty() && !c.instances && stamped.empty() && checked.empty() ? 0 : rt_positions_arena();
+  cpu_timing_stop(kCpuStructurePlanHeld, planning);
   g.unlock();
 
   const bool recorded = record_host_step(

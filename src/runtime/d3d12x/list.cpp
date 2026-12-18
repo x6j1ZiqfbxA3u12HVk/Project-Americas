@@ -6474,7 +6474,8 @@ void cpu_timing_report(bool now) {
                                                             "(table fills: slots copied or made)", "(table fills: a slot's users noted)",
                                                             "(indirect: pages wanted)", "(indirect: DRED names)", "(table fills: lock wait)",
                                                             "(uploads: dirty walk)", "(uploads: held levels found)", "(native tables: shadows' copies)",
-                                                            "(lazy copies: views found)", "(page table: tile calls, the lock let go)", "(structure views: lock wait)"};
+                                                            "(lazy copies: views found)", "(page table: tile calls, the lock let go)", "(structure views: lock wait)",
+                                                            "(structures: lock held planning)", "(structures: lock held for finished builds)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

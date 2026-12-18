@@ -56,6 +56,8 @@ enum CpuPart : size_t {
   kCpuLazyViewsFound, // of the views watched: the pages' views found (TitleMemory::views_of_pages, a walk of every view)
   kCpuTableTileCalls, // the page table's flush: its tile mappings made on the queue, after the GPU memory's lock
   kCpuStructureLockWait, // a ray-tracing structure's view: the wait for the ray-tracing state's lock (rt_structure_view)
+  kCpuStructurePlanHeld, // a structures' build call: the ray-tracing state's lock held while planning (record, before recording)
+  kCpuStructureQueues,   // the ray-tracing state's lock held for the GPU's finished builds and unmapped places (take_queues)
   kCpuParts
 };
 

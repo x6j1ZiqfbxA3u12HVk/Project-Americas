@@ -377,6 +377,9 @@ struct GpuMemory {
     const char* what = nullptr;
   };
   std::vector<TileCall> tile_calls;
+  // The tile calls made (flush_page_table): calls, regions (runs) and tiles, by kind (0 the
+  // address space's pages, 1 the lazy chunks' pages), mapped and to null.
+  std::atomic<uint64_t> tile_call_count[2][2] = {}, tile_call_regions[2][2] = {}, tile_call_tiles[2][2] = {};
   // The mirror's pages in `pages` onto the tiles their entries' lazy pages have now (none: null),
   // planned in tile_calls. Under lock.
   void remap_va(std::vector<uint64_t>& pages) {
@@ -3984,6 +3987,12 @@ void flush_page_table(ID3D12GraphicsCommandList* list) {
           }
         }
         const UINT regions = static_cast<UINT>(starts.size());
+        if (flushing) {
+          const int kind = std::strstr(t.what, "address space") ? 0 : 1, mapped = t.heap ? 1 : 0;
+          flushing->tile_call_count[kind][mapped].fetch_add(1, std::memory_order_relaxed);
+          flushing->tile_call_regions[kind][mapped].fetch_add(regions, std::memory_order_relaxed);
+          flushing->tile_call_tiles[kind][mapped].fetch_add(count, std::memory_order_relaxed);
+        }
         if (!t.heap) {
           const D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
           queue->UpdateTileMappings(t.resource.Get(), regions, starts.data(), sizes.data(), nullptr, 1, &null_range, nullptr, &count,
@@ -4137,6 +4146,13 @@ uint64_t resident_bytes(const std::vector<std::pair<uint64_t, uint64_t>>& ranges
 }
 }  // namespace
 
+// One kind of tile calls' counts: "calls/runs/tiles".
+static std::string tile_calls_text(const GpuMemory& m, int kind, int mapped) {
+  return std::to_string(m.tile_call_count[kind][mapped].load(std::memory_order_relaxed)) + "/" +
+         std::to_string(m.tile_call_regions[kind][mapped].load(std::memory_order_relaxed)) + "/" +
+         std::to_string(m.tile_call_tiles[kind][mapped].load(std::memory_order_relaxed));
+}
+
 // What GPU memory of ours is alive, for the memory line: the lazy-pool copies' tiles (in use,
 // in video and in system memory, of the heaps made), the windows over title memory (and how much
 // of what they cover is in RAM: opening may pin pages the title never touched), the page table.
@@ -4198,7 +4214,8 @@ std::string gpu_memory_counts() {
          " in video memory (of " + format_bytes(m.lazy_bytes) + "), " + format_bytes(m.tiles_used[1] * kPage) + " in system memory (of " +
          format_bytes(m.lazy_system_bytes) + "; heaps given back " + std::to_string(m.tile_heaps_given_back) + " (" +
          std::to_string(m.tile_pages_moved) + " pages moved), passed over for a page the GPU wrote " + std::to_string(m.tile_heaps_pinned) +
-         "); other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
+         "); tile calls (calls/runs/tiles): address space mapped " + tile_calls_text(m, 0, 1) + ", to null " + tile_calls_text(m, 0, 0) +
+         "; lazy chunks mapped " + tile_calls_text(m, 1, 1) + ", to null " + tile_calls_text(m, 1, 0) + "; other windows " + std::to_string(windows) + " (" + format_bytes(window_bytes) +
          "; title memory they open " + format_bytes(opened_bytes) + ", in RAM about " + format_bytes(opened_resident) + "; the pool's " +
          format_bytes(pool_size) + ", in RAM about " + format_bytes(pool_resident) + "); page table " + format_bytes(kTableEntries * 4) + "; lazy pages copied for GPU-path uploads " +
          format_bytes(m.upload_plan_pages * kPage) + " (uploads that waited for tiles over pages our GPU copies wrote, no card page among them, " +
