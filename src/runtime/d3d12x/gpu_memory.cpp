@@ -2587,7 +2587,7 @@ bool card_home_write(int64_t code, uint64_t offset, const uint8_t* data, uint64_
     if (c.home[page]) {
       p = t >= 0 ? r->home_cpu(t) : nullptr;
     } else {
-      // A card page it kept as its copy (it lived on the card before) holds its bytes; else a new
+      // A card page it kept as its copy (it lived on the card before) is used again; else a new
       // one, and a copy in video or system memory it had goes back (the chunk maps the card page
       // over it at the next flush, ahead of any later mapping of the old tile).
       const bool keep = t >= 0 && r->home_cpu(t);
@@ -2611,7 +2611,11 @@ bool card_home_write(int64_t code, uint64_t offset, const uint8_t* data, uint64_
         c.dirty[page] = 0;
         if (--c.dirty_count == 0) std::erase(r->dirty_chunks, chunk);
       }
-      if (!keep && p) {  // the page before this write: zeros (its RAM page was never committed)
+      // The page before this write: zeros, its RAM page never committed (TitleMemory homes only such
+      // a page here). A kept card page too: it holds the bytes of the page's slot before, another
+      // page's once a fill gave it back (the title's reads of the rest found them: run 1218-1621,
+      // crash at game+0x4da63f8).
+      if (p) {
         std::memset(p, 0, offset);
         std::memset(p + offset + size, 0, kPage - offset - size);
       }
