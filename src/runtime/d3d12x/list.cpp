@@ -1096,11 +1096,19 @@ bool bind_lifted(HostList& h, ID3D12GraphicsCommandList* list, const RootSignatu
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
-        std::vector<uint32_t> values = constants[k];
-        values.resize(p.constants, 0u);
-        if (values.empty()) break;
-        if (compute) list->SetComputeRoot32BitConstants(slot, p.constants, values.data(), 0);
-        else list->SetGraphicsRoot32BitConstants(slot, p.constants, values.data(), 0);
+        if (!p.constants) break;
+        // The title's values, zeros past those it set: from its own array when it set them all (a
+        // copy into a vector each draw was a heap block a draw).
+        const std::vector<uint32_t>& set = constants[k];
+        const uint32_t* values = set.data();
+        uint32_t padded[64];  // (a root signature holds 64 words in all)
+        if (set.size() < p.constants) {
+          std::memset(padded, 0, sizeof padded);
+          std::memcpy(padded, set.data(), set.size() * sizeof(uint32_t));
+          values = padded;
+        }
+        if (compute) list->SetComputeRoot32BitConstants(slot, p.constants, values, 0);
+        else list->SetGraphicsRoot32BitConstants(slot, p.constants, values, 0);
         break;
       }
       case D3D12_ROOT_PARAMETER_TYPE_CBV:

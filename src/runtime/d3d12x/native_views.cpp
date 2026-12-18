@@ -677,9 +677,56 @@ struct HeapPlace {
 };
 std::shared_mutex g_places_lock;
 std::map<uint64_t, HeapPlace> g_places;  // by title address
+// One on at each change of g_places (under its lock): the binds' per-thread places (PlaceCache)
+// are taken again after one. Each table of each draw asked the map under the lock.
+std::atomic<uint64_t> g_places_epoch{1};
+
+// A recording thread's last heap places: the heaps a list sets stay the same from draw to draw.
+struct PlaceCache {
+  uint64_t epoch = 0;
+  uint64_t address[2] = {};
+  HeapPlace place[2];
+  int next = 0;  // the entry the next miss replaces
+  const HeapPlace* find(uint64_t at, uint64_t* base) const {
+    for (int k = 0; k < 2; ++k) {
+      if (place[k].bytes && at - address[k] < place[k].bytes) {
+        *base = address[k];
+        return &place[k];
+      }
+    }
+    return nullptr;
+  }
+};
+thread_local PlaceCache t_places;
+
+// The place of the heap holding `at` and its address, from the thread's cache or the map; false:
+// in no heap made yet.
+bool place_of(uint64_t at, HeapPlace* out, uint64_t* base) {
+  PlaceCache& c = t_places;
+  const uint64_t epoch = g_places_epoch.load(std::memory_order_acquire);
+  if (c.epoch != epoch) c = PlaceCache{epoch};
+  if (const HeapPlace* p = c.find(at, base)) {
+    *out = *p;
+    return true;
+  }
+  std::shared_lock r(g_places_lock);
+  const auto it = g_places.upper_bound(at);
+  if (it == g_places.begin()) return false;
+  const auto& [address, place] = *std::prev(it);
+  if (at - address >= place.bytes) return false;
+  if (g_places_epoch.load(std::memory_order_relaxed) == epoch) {  // (else a change since: not kept)
+    c.address[c.next] = address;
+    c.place[c.next] = place;
+    c.next ^= 1;
+  }
+  *out = place;
+  *base = address;
+  return true;
+}
 
 void note_heap_place(const HostHeap& h) {
   std::unique_lock g(g_places_lock);
+  g_places_epoch.fetch_add(1, std::memory_order_acq_rel);
   if (!h.heap) {
     g_places.erase(h.address);
     return;
@@ -1905,6 +1952,7 @@ static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>
   note_heap_range(it->first, 0, 0, 0, 0);
   {
     std::unique_lock g(g_places_lock);
+    g_places_epoch.fetch_add(1, std::memory_order_acq_rel);
     g_places.erase(it->first);
   }
   if (it->second->heap) bindings_release_after_lists(std::shared_ptr<void>(std::make_shared<ComPtr<ID3D12DescriptorHeap>>(std::move(it->second->heap))));
@@ -3337,14 +3385,14 @@ uint32_t native_heaps_for(const uint64_t heap_address[2], ID3D12DescriptorHeap* 
   {
     // Heaps made on this device: from their places, without the native lock.
     const uint32_t generation = present::gpu_generation();
-    std::shared_lock r(g_places_lock);
     uint32_t count = 0;
     bool all = true;
     for (int k = 0; k < 2 && all; ++k) {
       if (!heap_address[k]) continue;
-      const auto it = g_places.find(heap_address[k]);
-      all = it != g_places.end() && it->second.generation == generation;
-      if (all) out[count++] = it->second.heap;
+      HeapPlace place;
+      uint64_t base = 0;
+      all = place_of(heap_address[k], &place, &base) && base == heap_address[k] && place.generation == generation;
+      if (all) out[count++] = place.heap;
     }
     if (all) return count;
   }
@@ -3384,15 +3432,12 @@ D3D12_GPU_DESCRIPTOR_HANDLE native_gpu_handle(uint64_t title_handle) {
   if (!title_handle) return {};
   {
     // In a heap made on this device: from its place, without the native lock.
-    std::shared_lock r(g_places_lock);
-    const auto it = g_places.upper_bound(title_handle);
-    if (it != g_places.begin()) {
-      const auto& [address, place] = *std::prev(it);
-      if (title_handle - address < place.bytes && place.generation == present::gpu_generation()) {
-        const uint64_t slot = (title_handle - address) / place.size;
-        if (slot >= place.host_count) return {};  // past the host heap (counted where its slots are made)
-        return {place.gpu_start + slot * place.step};
-      }
+    HeapPlace place;
+    uint64_t address = 0;
+    if (place_of(title_handle, &place, &address) && place.generation == present::gpu_generation()) {
+      const uint64_t slot = (title_handle - address) / place.size;
+      if (slot >= place.host_count) return {};  // past the host heap (counted where its slots are made)
+      return {place.gpu_start + slot * place.step};
     }
   }
   Native& n = native();
