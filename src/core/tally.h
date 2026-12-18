@@ -6,12 +6,17 @@
 // of a line another core holds waits for it to come over. An add here lands on the cell of the
 // processor the thread runs on, which no other thread is adding to at that moment.
 //
-// The cells: as many as the logical processors Windows reports. Reads are relaxed sums: a count
-// read while threads add is some value it held or passes through, as with one atomic.
+// The cells: four for each logical processor Windows reports (a power of two), each thread on one
+// of them, given in turn at its first add. Asked of the system at each add (GetCurrentProcessorNumberEx
+// and a division), the cell cost more than the add: 6% of the CPU's running samples in the stress
+// flight (run 1218-0452), the title's recording threads adding at every slot. A thread keeps its
+// cell, so two share one only past four threads a processor. Reads are relaxed sums: a count read
+// while threads add is some value it held or passes through, as with one atomic.
 
 #include <windows.h>
 
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <memory>
 
@@ -50,7 +55,7 @@ class Tally {
   static uint32_t cells() {
     static const uint32_t n = [] {
       const DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-      return count ? static_cast<uint32_t>(count) : 1u;
+      return std::bit_ceil(4u * (count ? static_cast<uint32_t>(count) : 1u));
     }();
     return n;
   }
@@ -63,9 +68,11 @@ class Tally {
   };
 #pragma warning(pop)
   static uint32_t cell() {
-    PROCESSOR_NUMBER p;
-    GetCurrentProcessorNumberEx(&p);
-    return (uint32_t{p.Group} * 64u + p.Number) % cells();
+    thread_local const uint32_t mine = [] {
+      static std::atomic<uint32_t> next{0};
+      return next.fetch_add(1, std::memory_order_relaxed) & (cells() - 1);
+    }();
+    return mine;
   }
   std::unique_ptr<Cell[]> cells_;
 };

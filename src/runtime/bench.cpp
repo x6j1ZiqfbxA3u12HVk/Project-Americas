@@ -298,11 +298,13 @@ double now_seconds() {
   return static_cast<double>(c.QuadPart) * per;
 }
 
-double process_cpu_seconds() {
+// The process's CPU time in seconds, all of it or (`kernel_only`) the part spent in the kernel
+// (system calls, page faults, the graphics kernel's work for the driver).
+double process_cpu_seconds(bool kernel_only = false) {
   FILETIME created, exited, kernel, user;
   if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
   const auto v = [](FILETIME f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-  return static_cast<double>(v(kernel) + v(user)) * 1e-7;
+  return static_cast<double>(v(kernel) + (kernel_only ? 0 : v(user))) * 1e-7;
 }
 
 // ---- the frames shown, from the presenter
@@ -319,6 +321,7 @@ struct AreaResult {
   Stats stats;
   std::vector<double> intervals;
   double cpu_seconds = 0;
+  double kernel_seconds = 0;  // of cpu_seconds, in the kernel
   uint64_t compiles = 0;
   uint32_t retakes = 0;
   uint32_t elsewhere = 0;  // ticks the rendered camera was not ours
@@ -352,6 +355,7 @@ struct Flight {
   // The open segment.
   uint32_t segment = 0;
   double segment_cpu = 0;
+  double segment_kernel = 0;
   uint64_t segment_compiles = 0;
   uint32_t segment_retakes = 0;
   uint32_t segment_elsewhere = 0;
@@ -434,6 +438,7 @@ void open_segment(Flight& f, uint32_t segment) {
   }
   f.segment = segment;
   f.segment_cpu = process_cpu_seconds();
+  f.segment_kernel = process_cpu_seconds(true);
   f.segment_compiles = d3d12x::pipelines_compiled();
   f.segment_retakes = f.retakes;
   f.segment_elsewhere = f.elsewhere;
@@ -451,14 +456,15 @@ void close_segment(Flight& f) {
   }
   r.stats = frame_stats(r.intervals);
   r.cpu_seconds = process_cpu_seconds() - f.segment_cpu;
+  r.kernel_seconds = process_cpu_seconds(true) - f.segment_kernel;
   r.compiles = d3d12x::pipelines_compiled() - f.segment_compiles;
   r.retakes = f.retakes - f.segment_retakes;
   r.elsewhere = f.elsewhere - f.segment_elsewhere;
-  logf("bench: %s: loaded in %.1f s%s; %zu frames, %.1f fps (1%% low %.1f), median %.1f ms, p99 %.1f ms, max %.1f ms; CPU %.1f ms a frame; %llu compiles; "
+  logf("bench: %s: loaded in %.1f s%s; %zu frames, %.1f fps (1%% low %.1f), median %.1f ms, p99 %.1f ms, max %.1f ms; CPU %.1f ms a frame (%.1f of it in the kernel); %llu compiles; "
        "the camera elsewhere %u ticks",
        g_areas[f.segment - 1].name.c_str(), r.load_seconds, r.loaded ? "" : " (not quiet: measured anyway)", r.stats.frames, r.stats.mean_fps, r.stats.low1_fps, r.stats.median_ms, r.stats.p99_ms,
        r.stats.max_ms, r.stats.frames ? 1000.0 * r.cpu_seconds / static_cast<double>(r.stats.frames) : 0.0,
-       static_cast<unsigned long long>(r.compiles), r.elsewhere);
+       r.stats.frames ? 1000.0 * r.kernel_seconds / static_cast<double>(r.stats.frames) : 0.0, static_cast<unsigned long long>(r.compiles), r.elsewhere);
   f.segment = 0;
 }
 

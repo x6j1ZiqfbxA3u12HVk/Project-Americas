@@ -440,6 +440,7 @@ std::atomic<uint64_t> g_later_count{0};
 
 void Bindings::reclaim() {
   present::HostGpu* gpu = present::host_gpu();
+  uint64_t c0 = cpu_timing_start();
   std::vector<ComPtr<ID3D12Resource>> dead;
   std::vector<uint32_t> free_views;  // given back together below: one hold of the memory's lock
   std::erase_if(retired, [this, gpu, &dead, &free_views](Retired& r) {
@@ -460,6 +461,8 @@ void Bindings::reclaim() {
     version_done = std::max(version_done, v.version);
     return true;
   });
+  cpu_timing_stop(kCpuReclaimRetired, c0);
+  c0 = cpu_timing_start();
   const uint64_t oldest_held = oldest_held_list_epoch();
   uint64_t signalled = 0;
   // Native heaps: the views of every drop not yet seen are given to the native heaps first,
@@ -481,7 +484,9 @@ void Bindings::reclaim() {
       }
     }
   }
-  for (auto it = evicted.begin(); it != evicted.end();) {
+  // One pass, in order (erased one by one, each a move of the rest: thousands drop at the world's
+  // load and in a dense flight).
+  std::erase_if(evicted, [&](Evicted& e) {
     // The title's textures (their view made again, or dropped) are reached only through the binding
     // table: once the GPU has run a table version without one, no work it runs later finds it
     // (upkeeps run in submission order, so tables only move forward), and the fence covers the
@@ -489,33 +494,32 @@ void Bindings::reclaim() {
     // those wait 3 frames and for held lists recorded before the drop as well. (Waiting 3 frames
     // for every texture held ~12,000 dropped ones at the world load, frames seconds apart there,
     // and ran the process into its memory cap.)
-    const bool by_table_only = it->why == 1 || it->why == 2;
+    const bool by_table_only = e.why == 1 || e.why == 2;
     // No frame wait for those: at the world load frames are seconds apart, and a 2-frame wait
     // (tried 2026-12-02) kept ~600 MiB "on its way out" while the budget refused new textures
     // (it counts what is leaving) and video memory spilled into shared memory until the run's
     // commit cap (run 1202-2243). The lost devices it was meant for were 868f80d5 running past
     // the GPU timeout (5 s a call), not releases. Never a wait for held lists without bound
     // either (run 1202-2046: 3.7 GiB never freed, the driver hung).
-    const bool unnamed = by_table_only || (frames >= it->frame + 3 && oldest_held > it->epoch);
+    const bool unnamed = by_table_only || (frames >= e.frame + 3 && oldest_held > e.epoch);
     // Native heaps: lifted programs reach a texture through host heap slots copied
     // from its view, not the binding table, and those stayed until the release: lists recorded
     // after the drop still copied its view, ran after the fence and read freed memory (run 16:
     // the device hung, a page fault owned by no allocation, in an instanced draw). So its copies
     // are made null as soon as it is dropped, and the fence is signalled only once the heaps have
     // them null (a later release epoch): work submitted after it reads null views.
-    const bool copies_null = it->native_epoch == UINT64_MAX || native_release_epoch() > it->native_epoch;
-    if (!it->fence && version_done >= it->version && unnamed && copies_null) {
+    const bool copies_null = e.native_epoch == UINT64_MAX || native_release_epoch() > e.native_epoch;
+    if (!e.fence && version_done >= e.version && unnamed && copies_null) {
       if (!signalled) signalled = gpu->signal();  // one fence for all that go now
-      it->fence = signalled;
+      e.fence = signalled;
     }
-    if (it->fence && gpu->done(it->fence)) {
-      if (it->view) release_view_slot(it->view);
-      if (it->resource) dead.push_back(std::move(it->resource));
-      it = evicted.erase(it);
-    } else {
-      ++it;
-    }
-  }
+    if (!e.fence || !gpu->done(e.fence)) return false;
+    if (e.view) release_view_slot(e.view);
+    if (e.resource) dead.push_back(std::move(e.resource));
+    return true;
+  });
+  cpu_timing_stop(kCpuReclaimEvicted, c0);
+  c0 = cpu_timing_start();
   // Objects let go by their owners: the same wait for held lists, then the GPU.
   {
     std::vector<std::pair<uint64_t, std::shared_ptr<void>>> fresh;
@@ -525,18 +529,17 @@ void Bindings::reclaim() {
     }
     for (auto& [epoch, keep] : fresh) let_go.push_back({epoch, 0, std::move(keep)});
   }
-  for (auto it = let_go.begin(); it != let_go.end();) {
-    if (!it->fence && oldest_held > it->epoch) {
+  std::erase_if(let_go, [&](Later& l) {
+    if (!l.fence && oldest_held > l.epoch) {
       if (!signalled) signalled = gpu->signal();
-      it->fence = signalled;
+      l.fence = signalled;
     }
-    if (it->fence && gpu->done(it->fence)) {
-      it = let_go.erase(it);
-    } else {
-      ++it;
-    }
-  }
+    return l.fence && gpu->done(l.fence);
+  });
+  cpu_timing_stop(kCpuReclaimLetGo, c0);
+  c0 = cpu_timing_start();
   trim_pools_under_pressure(dead);
+  cpu_timing_stop(kCpuReclaimTrim, c0);
   static size_t told = 64;
   if (retired.size() >= told) {
     uint64_t bytes = 0, pending = 0;
@@ -1287,7 +1290,7 @@ ID3D12CommandList* upkeep_for_submission() {
   cpu_timing_stop(kCpuPageTable, c0);
   if (traced) QueryPerformanceCounter(&tp);
   c0 = cpu_timing_start();
-  native_record_shadows(list);  // after the lazy pages' copies: what the mirror shows is current
+  const ShadowPass shadows = native_record_shadows(list);  // after the lazy pages' copies: what the mirror shows is current
   cpu_timing_stop(kCpuShadows, c0);
   if (traced) {
     QueryPerformanceCounter(&t1);
@@ -1297,8 +1300,9 @@ ID3D12CommandList* upkeep_for_submission() {
       return 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart);
     };
     trace_frame_event("upkeep: page table and buffer views %.3f ms (begun after %.3f ms: the bindings' lock and begin_upkeep; page table %.3f, "
-                      "buffer views' shadows %.3f)",
-                      ms(t0, t1), ms(b0, t0), ms(t0, tp), ms(tp, t1));
+                      "buffer views' shadows %.3f: the locks waited %.3f, %u looked at, %.1f KiB summed, %u copied, %.1f KiB; idle ones looked at %u)",
+                      ms(t0, t1), ms(b0, t0), ms(t0, tp), ms(tp, t1), 1000.0 * static_cast<double>(shadows.lock_wait_ticks) / static_cast<double>(f.QuadPart), shadows.looked, static_cast<double>(shadows.summed_bytes) / 1024.0, shadows.copied,
+                      static_cast<double>(shadows.copied_bytes) / 1024.0, shadows.idle);
   }
   std::lock_guard g(bindings().lock);
   Bindings* b = ready();

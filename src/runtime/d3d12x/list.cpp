@@ -5980,6 +5980,39 @@ static void log_frame_pacing() {
   window = now.QuadPart;
 }
 
+// The frame summaries' thread: what the presents report (the memory line, the library saved,
+// the counts and the frame's pipelines and draws) is written here, not in the present: that runs
+// as the graphics queue's op with the queue's lock held, and the queue took no work while a
+// summary ran (run 1218-0437's trace: nothing submitted for 1,123 ms at frame 1348's summary).
+void post_summary(std::function<void()> job) {
+  struct Summaries {
+    std::mutex lock;
+    std::condition_variable posted;
+    std::deque<std::function<void()>> jobs;
+  };
+  static Summaries* const s = [] {
+    auto* made = new Summaries;
+    std::thread([made] {
+      for (;;) {
+        std::function<void()> next;
+        {
+          std::unique_lock g(made->lock);
+          made->posted.wait(g, [&] { return !made->jobs.empty(); });
+          next = std::move(made->jobs.front());
+          made->jobs.pop_front();
+        }
+        next();
+      }
+    }).detach();
+    return made;
+  }();
+  {
+    std::lock_guard g(s->lock);
+    s->jobs.push_back(std::move(job));
+  }
+  s->posted.notify_one();
+}
+
 void frame_present() {
   g_frames_presented.fetch_add(1, std::memory_order_relaxed);
   log_frame_pacing();
@@ -6033,8 +6066,14 @@ void frame_present() {
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm);
     if (pm.PrivateUsage >= logged_at + (uint64_t{2} << 30)) {
       logged_at = pm.PrivateUsage;
-      log_memory(f.frame);
+      post_summary([frame = f.frame] { log_memory(frame); });
     }
+  }
+  if (summarized(f.frame) && traced_summary(f.frame)) {
+    // At the frame's end, with the GPU's state as the frame left it (diagnosis settings only).
+    report_pipeline_stats();  // AMERICAS_PIPELINE_STATS
+    report_debug_buffer();    // AMERICAS_DEBUG_BUFFER
+    dump_frame_targets();     // AMERICAS_DUMP_TARGETS
   }
   if (summarized(f.frame)) {
     std::string ops;
@@ -6044,42 +6083,40 @@ void frame_present() {
       ops += (ops.empty() ? "" : ", ") + (name ? std::string(name) : "slot " + std::to_string(op)) + " " +
              std::to_string(f.counts[op]);
     }
-    logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu, "
-         "waiting %llu; list waits let go %llu; ExecuteIndirect run %llu, not run %llu; lists executed before Close %llu, "
-         "taken by held queues %llu",
-         static_cast<unsigned long long>(f.frame), f.lists, f.commands, ops.c_str(),
-         static_cast<unsigned long long>(g_draws_run.load()), static_cast<unsigned long long>(g_draws_skipped.load()),
-         static_cast<unsigned long long>(g_dispatches_run.load()),
-         static_cast<unsigned long long>(g_dispatches_skipped.load()), static_cast<unsigned long long>(g_waits_let_go.load()),
-         static_cast<unsigned long long>(g_indirect_run.load()), static_cast<unsigned long long>(g_indirect_skipped.load()),
-         static_cast<unsigned long long>(g_executed_open.load()), static_cast<unsigned long long>(g_works_taken.load()));
-    log_memory(f.frame);
-    save_pipeline_cache();  // what this run compiled, for the next one
-    logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), pipeline_cache_counts().c_str());
-    logf("frame %llu: compute pipelines %s; copies done on the GPU %llu, in title memory %llu, not done %llu; UAV clears done %llu, "
-         "not done %llu; copies, clears and argument copies over lazy-pool pages without a tile when recorded %llu (%llu pages)",
-         static_cast<unsigned long long>(f.frame), compute_pipeline_counts().c_str(),
-         static_cast<unsigned long long>(g_gpu_copies.load() + g_texel_copies.load()),
-         static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
-         static_cast<unsigned long long>(g_clears_skipped.load()), static_cast<unsigned long long>(g_untiled_helpers.load()),
-         static_cast<unsigned long long>(g_untiled_helper_pages.load()));
-    logf("frame %llu: lifted pipelines: %s", static_cast<unsigned long long>(f.frame), lifted_pipeline_counts().c_str());
-    logf("frame %llu: %s", static_cast<unsigned long long>(f.frame), copy_back_report().c_str());
-    logf("frame %llu: occlusion queries: begun %llu, counted in %llu segments (most open at once %llu), resolved %llu (%llu with samples)",
-         static_cast<unsigned long long>(f.frame), static_cast<unsigned long long>(g_queries_begun.load()),
-         static_cast<unsigned long long>(g_query_segments.load()), static_cast<unsigned long long>(g_queries_open_most.load()),
-         static_cast<unsigned long long>(g_queries_resolved.load()), static_cast<unsigned long long>(g_queries_seen.load()));
-    logf("frame %llu: skipped so far: %s", static_cast<unsigned long long>(f.frame), skip_counts().c_str());
-    if (traced_summary(f.frame)) {
-      report_pipeline_stats();  // AMERICAS_PIPELINE_STATS
-      report_debug_buffer();    // AMERICAS_DEBUG_BUFFER
-      dump_frame_targets();     // AMERICAS_DUMP_TARGETS
-    }
-    if (!f.clears.empty()) logf("frame %llu: render-target clears:%s", static_cast<unsigned long long>(f.frame), f.clears.c_str());
-    // In pieces: a log line holds 2 KiB, a world frame's description hundreds.
-    for (size_t at = 0, part = 1; at < f.pipelines.size(); at += 1800, ++part) {
-      logf("frame %llu: pipelines and draws (%zu):%s", static_cast<unsigned long long>(f.frame), part, f.pipelines.substr(at, 1800).c_str());
-    }
+    post_summary([frame = f.frame, lists = f.lists, commands = f.commands, ops = std::move(ops), clears = std::move(f.clears),
+                  pipelines = std::move(f.pipelines)] {
+      logf("frame %llu: %u lists, %u commands: %s; draws so far on the GPU %llu, waiting for shaders %llu; dispatches %llu, "
+           "waiting %llu; list waits let go %llu; ExecuteIndirect run %llu, not run %llu; lists executed before Close %llu, "
+           "taken by held queues %llu",
+           static_cast<unsigned long long>(frame), lists, commands, ops.c_str(),
+           static_cast<unsigned long long>(g_draws_run.load()), static_cast<unsigned long long>(g_draws_skipped.load()),
+           static_cast<unsigned long long>(g_dispatches_run.load()),
+           static_cast<unsigned long long>(g_dispatches_skipped.load()), static_cast<unsigned long long>(g_waits_let_go.load()),
+           static_cast<unsigned long long>(g_indirect_run.load()), static_cast<unsigned long long>(g_indirect_skipped.load()),
+           static_cast<unsigned long long>(g_executed_open.load()), static_cast<unsigned long long>(g_works_taken.load()));
+      log_memory(frame);
+      save_pipeline_cache();  // what this run compiled, for the next one
+      logf("frame %llu: %s", static_cast<unsigned long long>(frame), pipeline_cache_counts().c_str());
+      logf("frame %llu: compute pipelines %s; copies done on the GPU %llu, in title memory %llu, not done %llu; UAV clears done %llu, "
+           "not done %llu; copies, clears and argument copies over lazy-pool pages without a tile when recorded %llu (%llu pages)",
+           static_cast<unsigned long long>(frame), compute_pipeline_counts().c_str(),
+           static_cast<unsigned long long>(g_gpu_copies.load() + g_texel_copies.load()),
+           static_cast<unsigned long long>(copies_done()), static_cast<unsigned long long>(copies_skipped()), static_cast<unsigned long long>(g_clears_done.load()),
+           static_cast<unsigned long long>(g_clears_skipped.load()), static_cast<unsigned long long>(g_untiled_helpers.load()),
+           static_cast<unsigned long long>(g_untiled_helper_pages.load()));
+      logf("frame %llu: lifted pipelines: %s", static_cast<unsigned long long>(frame), lifted_pipeline_counts().c_str());
+      logf("frame %llu: %s", static_cast<unsigned long long>(frame), copy_back_report().c_str());
+      logf("frame %llu: occlusion queries: begun %llu, counted in %llu segments (most open at once %llu), resolved %llu (%llu with samples)",
+           static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_queries_begun.load()),
+           static_cast<unsigned long long>(g_query_segments.load()), static_cast<unsigned long long>(g_queries_open_most.load()),
+           static_cast<unsigned long long>(g_queries_resolved.load()), static_cast<unsigned long long>(g_queries_seen.load()));
+      logf("frame %llu: skipped so far: %s", static_cast<unsigned long long>(frame), skip_counts().c_str());
+      if (!clears.empty()) logf("frame %llu: render-target clears:%s", static_cast<unsigned long long>(frame), clears.c_str());
+      // In pieces: a log line holds 2 KiB, a world frame's description hundreds.
+      for (size_t at = 0, part = 1; at < pipelines.size(); at += 1800, ++part) {
+        logf("frame %llu: pipelines and draws (%zu):%s", static_cast<unsigned long long>(frame), part, pipelines.substr(at, 1800).c_str());
+      }
+    });
   }
   // The world's frames have 150-250 lists; the last loading screens already over 100.
   static uint32_t busy_frames = 0;
@@ -6477,7 +6514,8 @@ void cpu_timing_report(bool now) {
                                                             "(uploads: dirty walk)", "(uploads: held levels found)", "(native tables: shadows' copies)",
                                                             "(lazy copies: views found)", "(page table: tile calls, the lock let go)", "(structure views: lock wait)",
                                                             "(structures: lock held planning)", "(structures: lock held for finished builds)",
-                                                            "(card pages: read back for a fault)"};
+                                                            "(card pages: read back for a fault)", "(reclaim: buffers done)", "(reclaim: dropped textures)",
+                                                            "(reclaim: objects let go)", "(reclaim: pools trimmed)"};
     static_assert(CpuTiming::kExtra == 7 + kCpuParts, "a name for every part");
     const char* name = slot >= kMaxSlots ? extra[slot - kMaxSlots] : op_name(static_cast<uint16_t>(slot));
     char part[160];

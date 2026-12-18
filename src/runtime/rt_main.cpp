@@ -16,6 +16,7 @@
 // Without --title it runs the executable MicrosoftGame.Config names in game_dir (americas.ini).
 
 #include <windows.h>
+#include <timeapi.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -208,6 +209,20 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
   }
 
   CloseHandle(CreateThread(nullptr, 0, &hang_watch, nullptr, 0, nullptr));
+
+  // The system timer at 1 ms, as the console's: the title calls the system's Sleep and waits with
+  // timeouts itself (a Sleep(1) retry loop in its job code, game+0x4b01), and at Windows' default
+  // of 15.6 ms each such sleep lasted 15 times the console's. Kept when the window is covered or
+  // minimized (Windows 11 drops a process's resolution then unless told otherwise).
+  {
+    PROCESS_POWER_THROTTLING_STATE throttling{};
+    throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    throttling.StateMask = 0;  // (not ignored)
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof throttling);
+    const MMRESULT timer = timeBeginPeriod(1);
+    rt::logf("system timer: 1 ms asked (%s)", timer == TIMERR_NOERROR ? "set" : "refused");
+  }
 
   g_title = new rt::TitleProcess(options);  // lives until the process ends
   std::string error;

@@ -59,6 +59,10 @@ enum CpuPart : size_t {
   kCpuStructurePlanHeld, // a structures' build call: the ray-tracing state's lock held while planning (record, before recording)
   kCpuStructureQueues,   // the ray-tracing state's lock held for the GPU's finished builds and unmapped places (take_queues)
   kCpuCardRead,          // a card page read back for the fault handler's fill (card_home_read: the GPU's copy, or the CPU's read)
+  kCpuReclaimRetired,    // reclaim: buffers the GPU is done with (recycled or let go) and their view slots given back
+  kCpuReclaimEvicted,    // reclaim: dropped textures' views made null in the native heaps, and those past their fence let go
+  kCpuReclaimLetGo,      // reclaim: objects their owners let go, freed past their fence (their destructors run here)
+  kCpuReclaimTrim,       // reclaim: the pools trimmed under memory pressure
   kCpuParts
 };
 

@@ -23,3 +23,8 @@ flowchart TD
 
 Where the time went (run 1217-2337, per submission): scans 7.7 ms (most of it textures made
 again after the game released their memory), page table 7.4 ms, uploads 4.7 ms.
+
+The present (present.cpp `queue_present_x`) runs as an op of the graphics queue, with the queue's
+lock held: nothing else the queue holds goes while it runs. So the frame summaries (the memory line,
+the pipeline library saved, the counts; every 300 frames) are only handed to their own thread there
+(list.cpp `post_summary`). Run 1218-0437 traced 1,123 ms with nothing submitted while one ran in the present.

@@ -89,6 +89,6 @@ target_link_libraries(am_runtime PUBLIC am_core am_pe am_loader am_x86 am_format
 # The runtime proper, loaded by americas.exe.
 # runtime_new.cpp: this DLL's operator new and delete, counted (memory/heap_counts.h).
 add_library(americas_rt SHARED rt_main.cpp runtime_new.cpp)
-target_link_libraries(americas_rt PRIVATE am_runtime am_host am_tls_1 am_tls_2 am_tls_3 am_tls_4)
+target_link_libraries(americas_rt PRIVATE am_runtime am_host am_tls_1 am_tls_2 am_tls_3 am_tls_4 winmm)
 # A map file beside the DLL: crash and hang reports give its addresses as americas_rt.dll+offset.
 target_link_options(americas_rt PRIVATE /MAP)

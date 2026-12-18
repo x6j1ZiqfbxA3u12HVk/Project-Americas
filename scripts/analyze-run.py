@@ -280,7 +280,7 @@ def parse_place(text):
 
 def section_threads(lines, opt):
     window = re.compile(r'^sample: the last (\d+) s, threads by samples')
-    thread = re.compile(r'^sample: (\S.*): (\d+) of (\d+) running$')
+    thread = re.compile(r'^sample: (\S.*): (\d+) of (\d+) running(?:;.*)?$')
     place = re.compile(r'^sample:\s+([\d.]+)% (.*)$')
     running_head = re.compile(r'^sample-running: the last \d+ s: (\d+) running samples of (\d+)')
     running_line = re.compile(r'^sample-running: (\d+) (.*)$')

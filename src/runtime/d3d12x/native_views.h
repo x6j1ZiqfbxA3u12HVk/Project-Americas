@@ -90,7 +90,14 @@ void native_views_named_again(std::vector<uint32_t>& out);
 // Before each submission's work (the upkeep list, after the page table's): the aligned copies of
 // buffer views D3D12 cannot place where the title's are (offset off their element, or a CBV off
 // 256 bytes), refreshed where the lists since bound them and the title's bytes changed.
-void native_record_shadows(ID3D12GraphicsCommandList* list);
+// What a pass did (for the frame trace): shadows looked at, their bytes summed, those copied and
+// their bytes, and the idle ones looked at after.
+struct ShadowPass {
+  uint32_t looked = 0, copied = 0, idle = 0;
+  uint64_t summed_bytes = 0, copied_bytes = 0;
+  uint64_t lock_wait_ticks = 0;  // waiting for the native lock and cache_lock (QueryPerformanceCounter's)
+};
+ShadowPass native_record_shadows(ID3D12GraphicsCommandList* list);
 // The last pass that made released views' host slots null: past the number a release returned,
 // its copies are null in the heaps the GPU reads (bindings.cpp: a dropped texture is let go only
 // after that, and after work submitted until then).

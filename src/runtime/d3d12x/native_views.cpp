@@ -184,10 +184,17 @@ bool buffer_of(const uint32_t* w, BufferView* out) {
 }
 
 using TKey = std::array<uint32_t, 8>;
+// FNV over the words, then mixed down: a multiply carries bits only upward, so without the mix the
+// hash's low bits (the buckets the maps take) came from the words' low bits alone, and T#s told
+// apart by their high bits (their addresses) shared buckets: the images lookup's key compares were
+// 2.8% of the CPU's running samples in the stress flight (run 1218-0452).
 struct TKeyHash {
   size_t operator()(const TKey& k) const {
     uint64_t h = 0xCBF29CE484222325ull;
     for (uint32_t w : k) h = (h ^ w) * 0x100000001B3ull;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
     return static_cast<size_t>(h);
   }
 };
@@ -2317,6 +2324,22 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
       return;
     }
     const SharedMake shared;
+    // The records' heap: a fill's records are mostly in one (the title's descriptor ring), found
+    // once and not by a walk of the heaps' map an entry (the map holds while the lock is shared).
+    HostHeap* last_from = nullptr;
+    const auto record_heap = [&](uint64_t at, uint32_t* slot) -> HostHeap* {
+      if (last_from && at >= last_from->address) {
+        const uint64_t off = at - last_from->address;
+        if (off < uint64_t{last_from->count} * last_from->size) {
+          if (off % last_from->size) return nullptr;
+          *slot = static_cast<uint32_t>(off / last_from->size);
+          return last_from;
+        }
+      }
+      HostHeap* found = heap_at(n, at, slot);
+      if (found) last_from = found;
+      return found;
+    };
     for (size_t k = 0; k < count; ++k) {
       const FillEntry& e = entries[k];
       const uint32_t i = first + e.slot;
@@ -2327,7 +2350,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
       if (!read_title(h->address + uint64_t{i} * 32, w, 32)) continue;
       const uint32_t type = make_type_of(w, run_class);
       uint32_t j = 0;
-      HostHeap* from = heap_at(n, e.record, &j);  // (the image's null records too: copied when their view was made)
+      HostHeap* from = record_heap(e.record, &j);  // (the image's null records too: copied when their view was made)
       if (from && from->type == h->type && type != kRangeStructure && usable(*from, generation) && !(from == h && j == i)) {
         const TwoStripes held(n.stripe_of(*h, i), n.stripe_of(*from, j));
         if (holds(*from, j, w, static_cast<int>(cls))) {
@@ -3378,11 +3401,13 @@ D3D12_GPU_DESCRIPTOR_HANDLE native_gpu_handle(uint64_t title_handle) {
 // Shadows `ks` (bound since the last submission, or kept after an idle while): their copies
 // recorded in `list` where the title's bytes changed since their last, grouped by their buffer.
 // Under the native lock shared with cache_lock, or alone.
-static void copy_changed(Native& n, const std::vector<uint32_t>& ks, ID3D12GraphicsCommandList* list) {
+static void copy_changed(Native& n, const std::vector<uint32_t>& ks, ID3D12GraphicsCommandList* list, ShadowPass& pass) {
   std::vector<std::pair<ID3D12Resource*, std::vector<uint32_t>>> by_dst;
   for (const uint32_t k : ks) {
     Native::Shadow* sh = n.shadows[k].get();
     sh->used = false;
+    ++pass.looked;
+    pass.summed_bytes += sh->bytes;
     // (The checksum takes whole 8-byte words: a view of under 64 bytes is copied each time.)
     const uint64_t hash = binding::checksum_of(sh->key.address, (sh->bytes + 7) & ~uint64_t{7});
     if (sh->copied && sh->bytes >= 64 && hash && hash == sh->hash) continue;
@@ -3403,6 +3428,8 @@ static void copy_changed(Native& n, const std::vector<uint32_t>& ks, ID3D12Graph
       Native::Shadow& sh = *n.shadows[k];
       list->CopyBufferRegion(dst, sh.dst_offset, sh.src, sh.src_offset, sh.bytes);
       sh.copied = true;
+      ++pass.copied;
+      pass.copied_bytes += sh.bytes;
       ++n.shadow_copies;
       n.shadow_copied_bytes += sh.bytes;
       ++n.shadow_kind_copies[sh.kind];
@@ -3424,11 +3451,12 @@ static void free_gone(Native& n, present::HostGpu& gpu) {
   });
 }
 
-void native_record_shadows(ID3D12GraphicsCommandList* list) {
-  if (!list) return;
+ShadowPass native_record_shadows(ID3D12GraphicsCommandList* list) {
+  ShadowPass pass;
+  if (!list) return pass;
   Native& n = native();
   present::HostGpu* gpu = present::host_gpu();
-  if (!gpu) return;
+  if (!gpu) return pass;
   const uint32_t generation = present::gpu_generation();
   // Those bound since the last submission, copied when the title's bytes changed, with the lock
   // shared (binds mark and make shadows under cache_lock): alone, before each of the 13
@@ -3439,8 +3467,12 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
   const uint64_t now = GetTickCount64();
   std::vector<uint32_t> idle;
   {
+    LARGE_INTEGER w0, w1;
+    QueryPerformanceCounter(&w0);
     std::shared_lock r(n.lock);
     std::lock_guard cache(n.cache_lock);
+    QueryPerformanceCounter(&w1);
+    pass.lock_wait_ticks = static_cast<uint64_t>(w1.QuadPart - w0.QuadPart);
     if (generation == n.shadow_generation) {
       free_gone(n, *gpu);
       std::vector<uint32_t> bound;
@@ -3450,15 +3482,15 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
         if (sh->used) bound.push_back(k);
         else if (now - sh->last_use >= kIdleMs) idle.push_back(k);
       }
-      copy_changed(n, bound, list);
-      if (idle.empty()) return;
+      copy_changed(n, bound, list, pass);
+      if (idle.empty()) return pass;
     }
   }
   if (generation != n.shadow_generation) {
     // A new device: the old one's buffers and places go (views on them were made again by now),
     // their slots made null: with the lock alone.
     Alone g(n, kCpuAloneShadows);
-    if (generation == n.shadow_generation) return;  // done by another submission's pass meanwhile
+    if (generation == n.shadow_generation) return pass;  // done by another submission's pass meanwhile
     free_gone(n, *gpu);
     for (uint32_t k = 0; k < n.shadows.size(); ++k) {
       if (n.shadows[k]) shadow_free(n, k, 0);
@@ -3467,7 +3499,7 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
     for (Native::ShadowClass& c : n.shadow_classes) c = {};
     n.shadow_bytes = 0;
     n.shadow_generation = generation;
-    return;  // (none left)
+    return pass;  // (none left)
   }
   // Those no host slot is made on any more (the title wrote them over) and not bound for a while,
   // given back. Not one a slot is still made on: giving it back made that slot null at once, and
@@ -3505,7 +3537,9 @@ void native_record_shadows(ID3D12GraphicsCommandList* list) {
     sh->last_use = now;
     kept.push_back(k);
   }
-  copy_changed(n, kept, list);
+  pass.idle = static_cast<uint32_t>(idle.size());
+  copy_changed(n, kept, list, pass);
+  return pass;
 }
 
 std::string native_counts() {

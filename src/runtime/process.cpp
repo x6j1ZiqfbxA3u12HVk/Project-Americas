@@ -1067,8 +1067,15 @@ void TitleProcess::start_sampler(unsigned seconds) {
       std::string label;
       uint64_t samples = 0;
       std::map<std::string, uint64_t> places;
+      // The thread's kernel and user times (100 ns) at its last sample, and over the window.
+      uint64_t last_kernel = 0, last_user = 0, kernel = 0, user = 0;
+      bool timed = false;
     };
     std::map<DWORD, Seen> seen;
+    // The kernel's CPU time by place: each thread's kernel time since its previous sample, given
+    // to where it stands now. A thread in a system call counts as waiting in the samples, while
+    // the kernel may be busy for it (page faults, protections, the graphics kernel's work).
+    std::map<std::string, uint64_t> kernel_places;
     std::map<std::string, uint64_t> running_places;
     uint64_t running_samples = 0, all_samples = 0;
     // The start of the function `pc` is in (its unwind data's), named as describe_address names
@@ -1181,6 +1188,17 @@ void TitleProcess::start_sampler(unsigned seconds) {
         ++s.samples;
         ++s.places[place];
         ++all_samples;
+        if (FILETIME c{}, e{}, k{}, u{}; GetThreadTimes(t, &c, &e, &k, &u)) {
+          const uint64_t kt = (uint64_t{k.dwHighDateTime} << 32) | k.dwLowDateTime;
+          const uint64_t ut = (uint64_t{u.dwHighDateTime} << 32) | u.dwLowDateTime;
+          if (s.timed) {
+            const uint64_t dk = kt - s.last_kernel;
+            s.kernel += dk;
+            s.user += ut - s.last_user;
+            if (dk) kernel_places[place] += dk;
+          }
+          s.last_kernel = kt, s.last_user = ut, s.timed = true;
+        }
       }
       if (now - last_log < uint64_t{seconds} * 1000) continue;
       last_log = now;
@@ -1197,8 +1215,8 @@ void TitleProcess::start_sampler(unsigned seconds) {
       logf("sample: the last %u s, threads by samples not in a system call:", seconds);
       for (size_t i = 0; i < busy.size() && i < 48; ++i) {
         Seen& s = seen[busy[i].second];
-        logf("sample: %s: %llu of %llu running", s.label.c_str(), static_cast<unsigned long long>(busy[i].first),
-             static_cast<unsigned long long>(s.samples));
+        logf("sample: %s: %llu of %llu running; CPU %.0f ms in user mode, %.0f ms in the kernel", s.label.c_str(), static_cast<unsigned long long>(busy[i].first),
+             static_cast<unsigned long long>(s.samples), static_cast<double>(s.user) / 1e4, static_cast<double>(s.kernel) / 1e4);
         std::vector<std::pair<uint64_t, std::string>> top;
         for (auto& [place, n] : s.places) top.emplace_back(n, place);
         std::sort(top.rbegin(), top.rend());
@@ -1218,11 +1236,25 @@ void TitleProcess::start_sampler(unsigned seconds) {
           logf("sample-running: %llu %s", static_cast<unsigned long long>(top[k].first), top[k].second.c_str());
         }
       }
+      {
+        uint64_t kernel_all = 0, user_all = 0;
+        for (auto& [id, s] : seen) kernel_all += s.kernel, user_all += s.user;
+        logf("sample-kernel: the last %u s: CPU %.0f ms in user mode, %.0f ms in the kernel; the kernel's by where its threads stood", seconds,
+             static_cast<double>(user_all) / 1e4, static_cast<double>(kernel_all) / 1e4);
+        std::vector<std::pair<uint64_t, std::string>> top;
+        for (auto& [place, n] : kernel_places) top.emplace_back(n, place);
+        std::sort(top.rbegin(), top.rend());
+        for (size_t k = 0; k < top.size() && k < 30; ++k) {
+          logf("sample-kernel: %.1f ms %s", static_cast<double>(top[k].first) / 1e4, top[k].second.c_str());
+        }
+      }
       running_places.clear();
+      kernel_places.clear();
       running_samples = all_samples = 0;
       for (auto& [id, s] : seen) {
         s.samples = 0;
         s.places.clear();
+        s.kernel = s.user = 0;
       }
     }
   }).detach();
