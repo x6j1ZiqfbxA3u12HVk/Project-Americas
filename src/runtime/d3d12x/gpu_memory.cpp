@@ -49,6 +49,12 @@ enum FoundBy { kFoundNone, kFoundTitleWindow, kFoundOpened, kFoundPool, kFoundMi
 constexpr const char* kFoundNames[kFoundKinds] = {"none", "a title window open", "a title window opened now", "the pool's window",
                                                   "the mirror", "the page table"};
 thread_local FoundBy t_found_by = kFoundNone;
+// With kFoundPool: the run of pool views the answer came from (pages first.. first + count, onto
+// the pool's pages from `pool` on), for host_buffer_at's thread cache.
+struct PoolRun {
+  uint64_t first = 0, count = 0, pool = 0;
+};
+thread_local PoolRun t_pool_run;
 // Lookups with no page-table entry answered by title memory's reservations (buffer_at_shared), and
 // those that asked Windows (VirtualQuery).
 std::atomic<uint64_t> g_lookups_reserved{0}, g_lookups_queried{0};
@@ -97,6 +103,7 @@ HoldSite::HoldSite(const char* f, int l) : function(f), line(l) {
 // windows change only so, and a lookup's answer remembered under one value (host_buffer_at's
 // thread cache) holds while it is the same.
 std::atomic<uint64_t> g_alone_epoch{0};
+std::atomic<uint64_t> g_pool_view_changes{0};  // (on_view's changes of the pool's views: they too move it on)
 
 struct AloneHold {
   HoldSite& site;
@@ -2069,6 +2076,7 @@ struct GpuMemory {
           *offset = (pool + (page - first)) * kPage + address % kPage;
           *window = pool_window;
           t_found_by = kFoundPool;
+          t_pool_run = {first, count, pool};
           return kShown;
         }
       }
@@ -2490,6 +2498,8 @@ void on_view(uint64_t address, uint64_t pages, int64_t pool_page, bool gpu_view)
   }
   std::lock_guard p(m.pending_lock);
   const uint64_t first = address / kPage;
+  g_alone_epoch.fetch_add(1, std::memory_order_acq_rel);  // (host_buffer_at's thread caches: pool views change)
+  g_pool_view_changes.fetch_add(1, std::memory_order_relaxed);
   m.pool_views.erase(m.pool_views.lower_bound(first), m.pool_views.lower_bound(first + pages));
   if (pool_page >= 0) m.pool_views[first] = {pages, static_cast<uint64_t>(pool_page)};  // (the committed pool's: host addresses)
   m.add_pending(first, std::move(entries));
@@ -2920,8 +2930,11 @@ bool buffer_at_planned(GpuMemory& mem, AloneHold& held, uint64_t address, uint64
 // the next title window above it, its buffer, and the exclusive holds' count it was found under.
 // The scans look up runs of V#s in the same few windows (the title's constant rings): 137 million
 // lookups in run 1218-0103, 85.6 s, 28.8 s of it waiting for the lock shared each took.
+// Or the last run of the pool's views one found: [base, end) shows the pool's window from `at` on
+// (next: UINT64_MAX; title windows open private memory, pool views are mapped physical pages, so
+// no title window comes before it inside the run). Both change only with the count moved on.
 struct LookupCache {
-  uint64_t epoch = UINT64_MAX, base = 0, end = 0, next = 0;
+  uint64_t epoch = UINT64_MAX, base = 0, end = 0, next = 0, at = 0;
   ID3D12Resource* buffer = nullptr;
 };
 thread_local LookupCache t_lookup_cache;
@@ -2938,7 +2951,7 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
     if (c.buffer && address >= c.base && address < c.next && address + size <= c.end &&
         g_alone_epoch.load(std::memory_order_acquire) == c.epoch) {
       *resource = c.buffer;
-      *offset = address - c.base;
+      *offset = c.at + (address - c.base);
       thread_local uint32_t hits = 0;  // (counted in fours of thousands: one shared line for every thread)
       if (++hits == 4096) g_lookups_cached.fetch_add(hits, std::memory_order_relaxed), hits = 0;
       return true;
@@ -2959,6 +2972,15 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
     if (found && t_found_by == kFoundTitleWindow && window) {
       LookupCache& c = t_lookup_cache;
       mem.title_window_bounds(window, &c.base, &c.end, &c.next);
+      c.at = 0;
+      c.buffer = *resource;
+      c.epoch = epoch;
+    } else if (found && t_found_by == kFoundPool) {
+      LookupCache& c = t_lookup_cache;
+      c.base = t_pool_run.first * kPage;
+      c.end = (t_pool_run.first + t_pool_run.count) * kPage;
+      c.next = UINT64_MAX;
+      c.at = t_pool_run.pool * kPage;
       c.buffer = *resource;
       c.epoch = epoch;
     }
@@ -3007,8 +3029,9 @@ std::string host_lookup_report() {
     return static_cast<double>(f.QuadPart) / 1000.0;
   }();
   char part[320];
-  std::snprintf(part, sizeof part, "host buffer lookups %llu answered by the thread's last window, %llu more (%llu exclusive): the memory's lock waited for %.1f ms; by where found:",
-                static_cast<unsigned long long>(cached), static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_lookup_exclusive.load(std::memory_order_relaxed)),
+  std::snprintf(part, sizeof part, "host buffer lookups %llu answered by the thread's last window or pool run (pool views changed %llu times), %llu more (%llu exclusive): the memory's lock waited for %.1f ms; by where found:",
+                static_cast<unsigned long long>(cached), static_cast<unsigned long long>(g_pool_view_changes.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_lookup_exclusive.load(std::memory_order_relaxed)),
                 static_cast<double>(g_lookup_wait.load(std::memory_order_relaxed)) / ticks_per_ms);
   std::string text = part;
   for (int k = 0; k < kFoundKinds; ++k) {

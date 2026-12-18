@@ -1783,6 +1783,7 @@ void record(void* list, std::vector<Job>& jobs) {
   std::shared_ptr<Pooled> table;
   uint32_t entries = 0;
   std::shared_ptr<Pins> pins;
+  std::vector<std::array<uint32_t, 10>> rows;  // the table's rows (its buffer taken after the lock)
   if (any_top) {
     // A row of the instances pass's table (40 bytes, the pass's comment): the place's host address;
     // for a place not known built, its stamp, token and the earlier place (the structure's last
@@ -1817,7 +1818,6 @@ void record(void* list, std::vector<Job>& jobs) {
       add(j.dest, j.lease, j.positions, j.check_source && j.lease == j.from, st != s.structures.end() ? st->second.ready_lease : nullptr);
     }
     pins = std::move(held);
-    std::vector<std::array<uint32_t, 10>> rows;
     rows.reserve(bottoms.size() + 1);
     const auto row = [](uint64_t at, const Bottom& b) {
       return std::array<uint32_t, 10>{static_cast<uint32_t>(at),        static_cast<uint32_t>(at >> 32),        static_cast<uint32_t>(b.va),
@@ -1828,6 +1828,16 @@ void record(void* list, std::vector<Job>& jobs) {
     for (const auto& [at, b] : bottoms) rows.push_back(row(at, b));
     rows.push_back(row(0, Bottom{s.empty_bottom->va, s.empty_bottom->va}));
     static_assert(sizeof(rows[0]) == 40);
+  }
+  const ComPtr<ID3D12Resource> stats = s.stats, stats_readback = s.stats_readback;
+  const std::shared_ptr<Lease> empty_bottom = s.empty_bottom;
+  // The rest of the plan reads only the jobs and takes buffers of the pool (its own lock): with the
+  // ray-tracing lock let go, as while recording. Held through it, the lock was held 26 ms a call
+  // (run 1218-0146: 894 ms in 5 s), and the scans' and binds' structure views waited for it
+  // (rt_structure_view: 245 us each, 1.1 s in 5 s, the submission's scan among them).
+  cpu_timing_stop(kCpuStructurePlanHeld, planning);
+  g.unlock();
+  if (any_top) {
     table = take_buffer(d, rows.size() * 40, true);
     if (!table) {
       refuse(kNoMemory, jobs.size());
@@ -1880,11 +1890,7 @@ void record(void* list, std::vector<Job>& jobs) {
       ticket->sized.push_back(j.lease);
     }
   }
-  const ComPtr<ID3D12Resource> stats = s.stats, stats_readback = s.stats_readback;
-  const std::shared_ptr<Lease> empty_bottom = s.empty_bottom;
   const D3D12_GPU_VIRTUAL_ADDRESS arena_va = c.triangles.empty() && !c.instances && stamped.empty() && checked.empty() ? 0 : rt_positions_arena();
-  cpu_timing_stop(kCpuStructurePlanHeld, planning);
-  g.unlock();
 
   const bool recorded = record_host_step(
       list, "ray tracing: builds", {}, [&](ID3D12GraphicsCommandList* l, const std::vector<ID3D12Resource*>&, std::vector<std::shared_ptr<void>>& keep) {
