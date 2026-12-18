@@ -27,6 +27,7 @@
 #include "host/system.h"
 #include "runtime/compile.h"
 #include "runtime/console.h"
+#include "runtime/d3d12x/commands.h"
 #include "runtime/d3d12x/host.h"
 #include "runtime/files/console_paths.h"
 #include "runtime/hle/registry.h"
@@ -80,6 +81,33 @@ DWORD WINAPI watchdog(void* seconds) {
   }
   TerminateProcess(GetCurrentProcess(), 3);
   return 0;
+}
+
+// A hang: once frames are presented, none for kHangSeconds (the GPU or the title stopped for good:
+// runs 1218-0245 and 1218-0257 sat with the GPU idle and the log going on, until ended by hand).
+// Every thread's stack to hang.txt, the report, and the run ended, as at the timeout. A long load
+// presents its loading screen meanwhile; a pipeline the driver compiles holds a frame 5 s at most.
+DWORD WINAPI hang_watch(void*) {
+  constexpr uint64_t kHangSeconds = 90;
+  uint64_t seen = 0, since = GetTickCount64();
+  for (;;) {
+    Sleep(5000);
+    const uint64_t now = rt::d3d12x::frames_presented();
+    if (now != seen) {
+      seen = now;
+      since = GetTickCount64();
+      continue;
+    }
+    if (seen < 100 || GetTickCount64() - since < kHangSeconds * 1000) continue;  // (armed once frames go)
+    rt::logf("hang: no frame presented for %llu s (after frame %llu): every thread's stack to hang.txt, the run ended",
+             static_cast<unsigned long long>(kHangSeconds), static_cast<unsigned long long>(seen));
+    if (g_title) {
+      g_title->dump_threads();
+      g_title->write_report();
+    }
+    TerminateProcess(GetCurrentProcess(), 4);
+    return 0;
+  }
 }
 
 }  // namespace
@@ -178,6 +206,8 @@ extern "C" __declspec(dllexport) int am_launch(const rt::LauncherInfo* info) {
   if (timeout_s) {
     CloseHandle(CreateThread(nullptr, 0, &watchdog, reinterpret_cast<void*>(static_cast<uintptr_t>(timeout_s)), 0, nullptr));
   }
+
+  CloseHandle(CreateThread(nullptr, 0, &hang_watch, nullptr, 0, nullptr));
 
   g_title = new rt::TitleProcess(options);  // lives until the process ends
   std::string error;
