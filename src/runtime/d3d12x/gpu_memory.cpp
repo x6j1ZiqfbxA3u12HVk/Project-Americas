@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <array>
 #include <atomic>
@@ -92,11 +93,17 @@ HoldSite::HoldSite(const char* f, int l) : function(f), line(l) {
   while (!g_hold_sites.compare_exchange_weak(next, this, std::memory_order_release, std::memory_order_relaxed)) {
   }
 }
+// One on at every exclusive hold of the GPU memory's lock (AloneHold, taken or taken again): the
+// windows change only so, and a lookup's answer remembered under one value (host_buffer_at's
+// thread cache) holds while it is the same.
+std::atomic<uint64_t> g_alone_epoch{0};
+
 struct AloneHold {
   HoldSite& site;
   uint64_t t0, t1 = 0, waited = 0, held_before = 0;
   std::unique_lock<std::shared_mutex> g;
   AloneHold(std::shared_mutex& m, HoldSite& s) : site(s), t0(cpu_timing_start()), g(m) {
+    g_alone_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (t0) t1 = lookup_ticks(), waited = t1 - t0;
   }
   // Let go meanwhile (buffer_at_planned: a window made outside it), and taken again.
@@ -107,6 +114,7 @@ struct AloneHold {
   void lock() {
     const uint64_t w = t0 ? lookup_ticks() : 0;
     g.lock();
+    g_alone_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (t0) t1 = lookup_ticks(), waited += t1 - w;
   }
   ~AloneHold() {
@@ -208,9 +216,19 @@ struct GpuMemory {
     const void* list;  // the list that copies from it
     ComPtr<ID3D12Resource> resource;
     bool entries = false;  // the page table's entries' (flush): used again by a later flush once done
+    bool lazy = false;     // lazy-pool pages' (record_lazy_copies): used again once done
   };
   std::vector<Upload> uploads;  // (pending_lock)
   std::vector<ComPtr<ID3D12Resource>> spare_uploads;  // entries' uploads the GPU is done with (pending_lock)
+  // Lazy-pool pages' uploads the GPU is done with, each with the tick it was done (pending_lock):
+  // the next copies take one that fits; one unused for kSpareIdleMs is let go (the bindings' pools'
+  // rule, kPoolIdleMs). Made anew for each upkeep's copies before (run trace-frames: 1.9 ms each).
+  struct SpareLazy {
+    ComPtr<ID3D12Resource> resource;
+    uint64_t since;
+  };
+  std::vector<SpareLazy> spare_lazy;
+  static constexpr uint64_t kSpareIdleMs = 1000;
   // One flush at a time, from taking the entries to recording their upload: submissions' upkeeps
   // run on more than one thread, and two flushes recording at once could land an older entry's
   // upload after a newer one's (run 1216-0557 hung in a draw reading a page through the table once
@@ -1334,6 +1352,7 @@ struct GpuMemory {
       table.Reset();
       uploads.clear();
       spare_uploads.clear();
+      spare_lazy.clear();
     }
     rebuild_plan.clear();  // for the lost device's copies
     for (Window& w : windows) {
@@ -1651,6 +1670,17 @@ struct GpuMemory {
   }
   // The title window holding [address, address + len), or with `reach` one holding `address` and
   // reaching kRootReach past it or to its allocation's end; 0 when none does.
+  // For host_buffer_at's thread cache: window n's range and the base of the next title window
+  // above it (UINT64_MAX: none). A range inside the window and below that base is answered by
+  // title_window_over with window n (it takes the highest base at or below the address first).
+  void title_window_bounds(uint32_t n, uint64_t* base, uint64_t* end, uint64_t* next) const {
+    const Window& w = windows[n];
+    *base = w.base;
+    *end = w.base + w.size;
+    const auto it = title_windows.upper_bound(w.base);
+    *next = it == title_windows.end() ? UINT64_MAX : it->first;
+  }
+
   uint32_t title_window_over(uint64_t address, uint64_t len, bool reach) const {
     for (auto it = title_windows.upper_bound(address); it != title_windows.begin();) {
       --it;
@@ -2327,9 +2357,16 @@ struct GpuMemory {
       home_named.clear();
       homes_live->swap(home_live_pages);
       if (present::HostGpu* gpu = present::host_gpu()) {
+        const uint64_t tick = GetTickCount64();
         std::erase_if(uploads, [&](Upload& u) {
           if (u.fence == kPending || !gpu->done(u.fence)) return false;
-          (u.entries ? spare_uploads : let_go).push_back(std::move(u.resource));
+          if (u.lazy) spare_lazy.push_back({std::move(u.resource), tick});
+          else (u.entries ? spare_uploads : let_go).push_back(std::move(u.resource));
+          return true;
+        });
+        std::erase_if(spare_lazy, [&](SpareLazy& s) {
+          if (tick - s.since < kSpareIdleMs) return false;
+          let_go.push_back(std::move(s.resource));
           return true;
         });
       }
@@ -2876,11 +2913,34 @@ bool buffer_at_planned(GpuMemory& mem, AloneHold& held, uint64_t address, uint64
 }
 }  // namespace
 
+// The last title window a lookup of this thread found (host_buffer_at): its range, the base of
+// the next title window above it, its buffer, and the exclusive holds' count it was found under.
+// The scans look up runs of V#s in the same few windows (the title's constant rings): 137 million
+// lookups in run 1218-0103, 85.6 s, 28.8 s of it waiting for the lock shared each took.
+struct LookupCache {
+  uint64_t epoch = UINT64_MAX, base = 0, end = 0, next = 0;
+  ID3D12Resource* buffer = nullptr;
+};
+thread_local LookupCache t_lookup_cache;
+std::atomic<uint64_t> g_lookups_cached{0};
+
 bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, uint64_t* offset) {
   *resource = nullptr;
   *offset = 0;
   if (!size || (address >> kAddressBits) || ((address + size - 1) >> kAddressBits)) return false;
   open_pool_if_ready();
+  {
+    // The same answer title_window_over gives, while no exclusive hold has changed the windows.
+    const LookupCache& c = t_lookup_cache;
+    if (c.buffer && address >= c.base && address < c.next && address + size <= c.end &&
+        g_alone_epoch.load(std::memory_order_acquire) == c.epoch) {
+      *resource = c.buffer;
+      *offset = address - c.base;
+      thread_local uint32_t hits = 0;  // (counted in fours of thousands: one shared line for every thread)
+      if (++hits == 4096) g_lookups_cached.fetch_add(hits, std::memory_order_relaxed), hits = 0;
+      return true;
+    }
+  }
   const uint64_t t0 = cpu_timing_start();
   GpuMemory& mem = memory();
   uint64_t t1 = 0;
@@ -2888,10 +2948,17 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
   {
     std::shared_lock g(mem.lock);
     t1 = t0 ? lookup_ticks() : 0;
+    const uint64_t epoch = g_alone_epoch.load(std::memory_order_acquire);  // (no exclusive hold while this one is held)
     uint32_t window = 0;
     const GpuMemory::Shared answer = mem.buffer_at_shared(address, size, false, resource, offset, &window);
     shared = answer != GpuMemory::kAsk;
     found = answer == GpuMemory::kShown;
+    if (found && t_found_by == kFoundTitleWindow && window) {
+      LookupCache& c = t_lookup_cache;
+      mem.title_window_bounds(window, &c.base, &c.end, &c.next);
+      c.buffer = *resource;
+      c.epoch = epoch;
+    }
   }
   if (!shared) {
     *resource = nullptr;
@@ -2929,15 +2996,16 @@ bool host_buffer_at(uint64_t address, uint64_t size, ID3D12Resource** resource, 
 std::string host_lookup_report() {
   uint64_t calls = 0;
   for (const auto& c : g_lookup_count) calls += c.load(std::memory_order_relaxed);
-  if (!calls) return {};
+  const uint64_t cached = g_lookups_cached.load(std::memory_order_relaxed);
+  if (!calls && !cached) return {};
   static const double ticks_per_ms = [] {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     return static_cast<double>(f.QuadPart) / 1000.0;
   }();
   char part[320];
-  std::snprintf(part, sizeof part, "host buffer lookups %llu (%llu exclusive): the memory's lock waited for %.1f ms; by where found:",
-                static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_lookup_exclusive.load(std::memory_order_relaxed)),
+  std::snprintf(part, sizeof part, "host buffer lookups %llu answered by the thread's last window, %llu more (%llu exclusive): the memory's lock waited for %.1f ms; by where found:",
+                static_cast<unsigned long long>(cached), static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_lookup_exclusive.load(std::memory_order_relaxed)),
                 static_cast<double>(g_lookup_wait.load(std::memory_order_relaxed)) / ticks_per_ms);
   std::string text = part;
   for (int k = 0; k < kFoundKinds; ++k) {
@@ -3736,20 +3804,38 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   const uint64_t bytes = plan.size() * kPage;
   g_lazy_copied_pages.fetch_add(plan.size(), std::memory_order_relaxed);
   uint64_t c0 = cpu_timing_start();
-  D3D12_HEAP_PROPERTIES hp{};
-  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-  D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                         D3D12_RESOURCE_FLAG_NONE};
   ComPtr<ID3D12Resource> upload;
-  uint8_t* p = nullptr;
-  // Every page is copied in below: not zeroed (CREATE_NOT_ZEROED).
-  if (FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                  IID_PPV_ARGS(&upload))) ||
-      FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p)))) {
-    return;
+  {
+    // A spare that fits, the smallest (one made for these copies before, the GPU done with it).
+    GpuMemory& mem = memory();
+    std::lock_guard spares(mem.pending_lock);
+    auto best = mem.spare_lazy.end();
+    for (auto it = mem.spare_lazy.begin(); it != mem.spare_lazy.end(); ++it) {
+      const uint64_t width = it->resource->GetDesc().Width;
+      if (width >= bytes && (best == mem.spare_lazy.end() || width < best->resource->GetDesc().Width)) best = it;
+    }
+    if (best != mem.spare_lazy.end()) {
+      upload = std::move(best->resource);
+      mem.spare_lazy.erase(best);
+    }
   }
-  upload->SetName(L"lazy pool pages");
-  ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "lazy pool pages");
+  if (!upload) {
+    // Made at a power of two of pages (up to a chunk's), so later copies of other sizes fit it.
+    const uint64_t made = std::bit_ceil(plan.size()) * kPage;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, made, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_NONE};
+    // Every page is copied in before it is read: not zeroed (CREATE_NOT_ZEROED).
+    if (FAILED(gpu->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                    IID_PPV_ARGS(&upload)))) {
+      return;
+    }
+    upload->SetName(L"lazy pool pages");
+    ledger_track(MemoryKind::Upload, upload.Get(), 0, 0, "lazy pool pages");
+  }
+  uint8_t* p = nullptr;
+  if (FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&p)))) return;
   ID3D12Resource* open = nullptr;  // the copy in COPY_DEST now
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3803,7 +3889,7 @@ void record_lazy_copies(ID3D12GraphicsCommandList* list, const std::vector<GpuMe
   AM_MEMORY_ALONE(g, memory().lock);
   if (GpuMemory* m = ready()) {
     std::lock_guard p2(m->pending_lock);
-    m->uploads.push_back({GpuMemory::kPending, list, std::move(upload)});
+    m->uploads.push_back({GpuMemory::kPending, list, std::move(upload), false, true});
   }
   cpu_timing_stop(kCpuLazyRecord, c0);
 }
