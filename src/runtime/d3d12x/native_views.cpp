@@ -354,6 +354,7 @@ struct Native {
   std::vector<D3D12_SAMPLER_DESC> samplers = std::vector<D3D12_SAMPLER_DESC>(1);
   std::map<std::array<uint8_t, sizeof(D3D12_SAMPLER_DESC)>, uint32_t> sampler_index;
   std::map<uint64_t, std::unique_ptr<HostHeap>> heaps;  // by title address
+  std::atomic<uint64_t> heaps_epoch{1};  // one on at each change of `heaps` (under the lock alone)
   struct Image {
     uint32_t views[3];  // the bindings' srv, alt and uav slots
     uint32_t flags;
@@ -1977,6 +1978,7 @@ static void forget_heap(Native& n, std::map<uint64_t, std::unique_ptr<HostHeap>>
     g_places.erase(it->first);
   }
   if (it->second->heap) bindings_release_after_lists(std::shared_ptr<void>(std::make_shared<ComPtr<ID3D12DescriptorHeap>>(std::move(it->second->heap))));
+  n.heaps_epoch.fetch_add(1, std::memory_order_relaxed);
   n.heaps.erase(it);
 }
 
@@ -1997,6 +1999,7 @@ void native_heap_made(uint64_t address, uint32_t count, uint32_t type, bool visi
   if (const auto it = n.heaps.find(address); it != n.heaps.end()) forget_heap(n, it);
   if (visible && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h->marked = descriptor_marks_heap(address, count);
   if (h->marked) start_descriptor_maker();
+  n.heaps_epoch.fetch_add(1, std::memory_order_relaxed);
   n.heaps[address] = std::move(h);
 }
 
@@ -2160,6 +2163,37 @@ HostHeap* heap_at(Native& n, uint64_t at, uint32_t* slot) {
   if (off >= uint64_t{h.count} * h.size || off % h.size) return nullptr;
   *slot = static_cast<uint32_t>(off / h.size);
   return &h;
+}
+
+// heap_at through the thread's last two heaps (with the native lock held, shared or alone; the
+// cache holds while `heaps` is unchanged): the title's fills name the same table and record heaps
+// fill after fill, and each looked them up in the map (run 1218-1734: 1% of the CPU's running
+// samples in heap_at).
+HostHeap* heap_at_cached(Native& n, uint64_t at, uint32_t* slot) {
+  struct Cache {
+    uint64_t epoch = 0;
+    HostHeap* heap[2] = {};
+    int next = 0;
+  };
+  thread_local Cache c;
+  const uint64_t epoch = n.heaps_epoch.load(std::memory_order_relaxed);
+  if (c.epoch != epoch) c = Cache{epoch};
+  for (HostHeap* h : c.heap) {
+    if (h && at >= h->address) {
+      const uint64_t off = at - h->address;
+      if (off < uint64_t{h->count} * h->size) {
+        if (off % h->size) return nullptr;
+        *slot = static_cast<uint32_t>(off / h->size);
+        return h;
+      }
+    }
+  }
+  HostHeap* h = heap_at(n, at, slot);
+  if (h) {
+    c.heap[c.next] = h;
+    c.next ^= 1;
+  }
+  return h;
 }
 
 bool usable(const HostHeap& h, uint32_t generation) { return h.live() && h.generation == generation && h.slots; }
@@ -2385,7 +2419,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
     std::shared_lock r(n.lock);
     cpu_timing_stop(kCpuFillLockWait, waited);
     uint32_t first = 0;
-    HostHeap* h = heap_at(n, table, &first);
+    HostHeap* h = heap_at_cached(n, table, &first);
     if (!h || !h->visible || h->type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !usable(*h, generation)) {
       // Not made yet (the first frames, a reattach): the slots marked, made by the maker or the scan.
       for (size_t k = 0; k < count; ++k) descriptors_written(table + uint64_t{entries[k].slot} * 32, 32);
@@ -2405,7 +2439,7 @@ void native_table_filled(uint64_t table, const FillEntry* entries, size_t count)
           return last_from;
         }
       }
-      HostHeap* found = heap_at(n, at, slot);
+      HostHeap* found = heap_at_cached(n, at, slot);
       if (found) last_from = found;
       return found;
     };
