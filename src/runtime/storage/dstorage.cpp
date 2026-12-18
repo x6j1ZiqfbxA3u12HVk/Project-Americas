@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -358,6 +359,36 @@ BcpackCheck& bcpack_check_counts() {
   return c;
 }
 
+// AMERICAS_BCPACK_DUMP=<file> (measurement): the streams BCPack decodes, appended to <file> as
+// records (u32 BC format, u32 packed bytes, u32 block bytes, the packed bytes), the first 20000 of
+// the run: real streams for the decoder's bench (am-bcpack), which times ours and checks it against
+// the GDK's decoder.
+void bcpack_dump(int bc, std::span<const uint8_t> packed, size_t size) {
+  static const std::wstring path = [] {
+    wchar_t text[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"AMERICAS_BCPACK_DUMP", text, MAX_PATH);
+    return n && n < MAX_PATH ? std::wstring(text, n) : std::wstring();
+  }();
+  if (path.empty()) return;
+  static std::mutex lock;
+  static FILE* f = nullptr;
+  static uint32_t streams = 0;
+  std::lock_guard g(lock);
+  if (streams >= 20000) return;
+  if (!f && (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f)) {
+    streams = 20000;
+    logf("dstorage: AMERICAS_BCPACK_DUMP: %s not opened", narrow(path).c_str());
+    return;
+  }
+  const uint32_t head[3] = {static_cast<uint32_t>(bc), static_cast<uint32_t>(packed.size()), static_cast<uint32_t>(size)};
+  std::fwrite(head, sizeof head, 1, f);
+  std::fwrite(packed.data(), 1, packed.size(), f);
+  if (++streams == 20000) {
+    std::fclose(f);
+    logf("dstorage: AMERICAS_BCPACK_DUMP: 20000 streams written to %s", narrow(path).c_str());
+  }
+}
+
 // `ours`: our decoder's blocks (empty when it failed).
 void bcpack_check(int bc, std::span<const uint8_t> packed, std::span<const uint8_t> ours, size_t size, const char* source, uint64_t offset) {
   const BcpackDecompress gdk = gdk_bcpack();
@@ -569,6 +600,7 @@ HRESULT execute(const Request& r, Read* read) {
   if (bc) {
     t_blocks.resize(r.destination_size);
     const formats::bcpack::Status st = formats::bcpack::decode(bc, data, t_blocks, *tables);
+    bcpack_dump(bc, data, t_blocks.size());
     bcpack_check(bc, data, st == formats::bcpack::Status::Ok ? std::span<const uint8_t>(t_blocks) : std::span<const uint8_t>(), t_blocks.size(),
                  (r.options & kMemorySource) ? "memory" : static_cast<const File*>(r.source)->name.c_str(), r.offset);
     if (st != formats::bcpack::Status::Ok) {

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <iterator>
 #include <cstring>
 #include <vector>
 
@@ -51,6 +53,13 @@ struct TableData {
   uint32_t start[kModels][kBuckets + 1] = {};  // each bucket's first slot; 65536 past the last
   uint8_t bucket[kModels][256] = {};           // the bucket of each 256-slot window's first slot
   uint64_t recip[kModels][kBuckets] = {};      // ceil(2^32 / freq): exact division below 2^16
+  // The decoder's view of the same: each bucket's start, frequency and reciprocal side by side
+  // (one cache line or two a symbol, not three tables'); start of the bucket after the last 65536.
+  struct Bucket {
+    uint32_t start, freq;
+    uint64_t recip;
+  };
+  Bucket buckets[kModels][kBuckets + 1] = {};
   uint8_t rank1[256] = {}, rank3a[64] = {}, rank3c[256] = {}, rank4[64] = {}, rank5[64] = {};
   uint16_t ctrl7[512] = {};
   std::vector<Plain> bc1, bc3, bc4, bc5;
@@ -83,127 +92,139 @@ struct Reader {
 
 // ---- the lanes ----
 
-struct Lane {
-  uint8_t width = 0;  // symbol bits - 1 at the full alphabet
-  uint8_t phase = 0;  // 0 header, 1 length (low byte), 2 length's high byte, 3 payload
-  bool long_length = false, reset = false, need = false, stalled = false;
-  uint8_t model = 0;
-  int latch = -1;  // the byte taken, or -1
-  int out = -1;    // the symbol decoded, or -1
-  uint32_t x = 0, left = 0;
+// The lanes' states, a field an array (lane j at [j]) and the flags as bit masks (bit j).
+struct Lanes {
+  uint32_t x[16] = {}, left[16] = {};
+  int16_t latch[16];  // the byte taken, or -1
+  uint8_t out[16] = {};  // the symbol decoded (when its bit is in `outs`)
+  uint8_t width[16] = {}, phase[16] = {}, model[16] = {};  // phase: 0 header, 1 length (low byte), 2 its high byte, 3 payload
+  uint32_t long_length = 0, reset = 0, need = 0, stalled = 0, outs = 0;
 
-  // The bucket holding `slot`: the last whose start is at or below it.
-  static int bucket_of(const TableData& t, int model, uint32_t slot) {
-    const uint32_t* start = t.start[model];
-    int b = t.bucket[model][slot >> 8];
-    while (start[b + 1] <= slot) ++b;
-    return b;
-  }
+  Lanes() { std::fill(std::begin(latch), std::end(latch), int16_t{-1}); }
 
-  // One step: takes the latched byte (header, length or payload) and decodes at most one symbol.
-  bool step(const TableData& t) {
-    if (phase != 3) {
-      if (latch < 0) return true;
-      const uint8_t b = static_cast<uint8_t>(latch);
-      latch = -1;
-      need = true;
-      if (phase == 0) {
+  // Lane j's step: takes the latched byte (header, length or payload) and decodes at most one
+  // symbol.
+  bool step(const TableData& t, int j) {
+    const uint32_t bit = 1u << j;
+    if (phase[j] != 3) {
+      if (latch[j] < 0) return true;
+      const uint8_t b = static_cast<uint8_t>(latch[j]);
+      latch[j] = -1;
+      need |= bit;
+      if (phase[j] == 0) {
         const int shrink = b >> 6;  // the top two bits shrink the alphabet
-        if (shrink > width) return false;
-        model = static_cast<uint8_t>((width - shrink) * 16 + (b & 15));
-        reset = (b & 0x10) != 0;
-        long_length = (b & 0x20) != 0;
-        left = 0;
-        phase = 1;
-      } else if (phase == 1 && long_length) {
-        left = b;
-        phase = 2;
-      } else if (phase == 1) {
-        left = uint32_t{b} + 1;
-        phase = 3;
+        if (shrink > width[j]) return false;
+        model[j] = static_cast<uint8_t>((width[j] - shrink) * 16 + (b & 15));
+        reset = (b & 0x10) ? reset | bit : reset & ~bit;
+        long_length = (b & 0x20) ? long_length | bit : long_length & ~bit;
+        left[j] = 0;
+        phase[j] = 1;
+      } else if (phase[j] == 1 && (long_length & bit)) {
+        left[j] = b;
+        phase[j] = 2;
+      } else if (phase[j] == 1) {
+        left[j] = uint32_t{b} + 1;
+        phase[j] = 3;
       } else {
-        left = ((uint32_t{b} << 8) | left) + 257;
-        phase = 3;
+        left[j] = ((uint32_t{b} << 8) | left[j]) + 257;
+        phase[j] = 3;
       }
       return true;
     }
-    uint32_t state = x;
-    if (state < kLow && latch >= 0) {
-      --left;
-      state = (state << 8) | static_cast<uint32_t>(latch);
-      latch = -1;
+    uint32_t state = x[j];
+    if (state < kLow && latch[j] >= 0) {
+      --left[j];
+      state = (state << 8) | static_cast<uint32_t>(latch[j]);
+      latch[j] = -1;
     }
-    need = left != 0 && latch < 0;
+    need = left[j] != 0 && latch[j] < 0 ? need | bit : need & ~bit;
     if (state > kLow) {
+      const int m = model[j];
       const uint32_t slot = state & 0xFFFF;
-      const int b = bucket_of(t, model, slot);
+      const TableData::Bucket* bk = t.buckets[m];
+      int b = t.bucket[m][slot >> 8];
+      while (bk[b + 1].start <= slot) ++b;  // the last bucket starting at or below the slot
       uint32_t sym, f, rem;
       if (b == 0) {  // symbol 0 owns slots 1 .. f[0] - 1 (slot 0 is never used)
         sym = 0;
-        f = t.freq[model][0] - 1;
+        f = bk[0].freq - 1;
         rem = slot - 1;
       } else {  // bucket b holds 2^(b-1) symbols of frequency f[b] from start[b] on
-        const uint32_t offset = slot - t.start[model][b];
-        const uint32_t q = static_cast<uint32_t>((uint64_t{offset} * t.recip[model][b]) >> 32);
+        const uint32_t offset = slot - bk[b].start;
+        const uint32_t q = static_cast<uint32_t>((uint64_t{offset} * bk[b].recip) >> 32);
         sym = (1u << (b - 1)) + q;
-        f = t.freq[model][b];
+        f = bk[b].freq;
         rem = offset - q * f;
       }
-      x = (state >> 16) * f + rem;
-      out = static_cast<int>(sym & 0xFF);
-    } else if (left != 0) {
-      x = state;  // at exactly 2^24 a lane neither reads nor decodes again
+      x[j] = (state >> 16) * f + rem;
+      out[j] = static_cast<uint8_t>(sym);
+      outs |= bit;
+    } else if (left[j] != 0) {
+      x[j] = state;  // at exactly 2^24 a lane neither reads nor decodes again
     } else {
       // The fragment ends; a byte read in this step does not reach the carried state.
-      phase = 0;
-      need = latch < 0;
-      if (reset) x = 0;
+      phase[j] = 0;
+      need = latch[j] < 0 ? need | bit : need & ~bit;
+      if (reset & bit) x[j] = 0;
     }
     return true;
   }
 };
 
-// Decodes `per` symbols a block on every lane into `records` (one record of
-// lanes * per symbols a block). Each round the lanes step in order and take at most 8 input
-// bytes between them.
+// Decodes `per` symbols a block on every lane into `records` (one record of lanes * per symbols
+// a block). Each round every lane not stalled steps; then the lanes in order take the input's
+// next bytes, at most 8 a round, each that needs one and has not delivered its symbol for this
+// record yet; a lane that needed one after the 8th was taken stalls, as does one waiting for the
+// others' symbols. A step reads only its own lane and the byte it took the round before, so the
+// steps go first and the bytes are handed out by the lanes' masks (the first eight wanting).
+// Lane by lane, with a division a record, it ran at 31.7 MiB/s of blocks over a run's 4056
+// streams (run 1218-1241; the GDK's decoder 24.8).
 bool run_lanes(const TableData& t, std::span<const uint8_t> widths, int per, size_t blocks, std::span<const uint8_t> src,
                std::vector<uint8_t>& records) {
-  std::array<Lane, 16> lanes{};
+  Lanes l;
   const size_t n = widths.size();
-  for (size_t j = 0; j < n; ++j) {
-    lanes[j].width = widths[j];
-    lanes[j].need = true;
-  }
+  for (size_t j = 0; j < n; ++j) l.width[j] = widths[j];
+  const uint32_t full = (1u << n) - 1;
+  l.need = full;
   const size_t stride = n * per;
   records.assign(blocks * stride, 0);
-  const uint32_t full = (1u << n) - 1;
+  const size_t symbols = blocks * per;
   size_t pos = 0, at = 0, next = 0;
+  int sub = 0;  // pos % per
   uint32_t done = 0;
   int idle = 0;
-  while (pos < blocks * per) {
+  while (pos < symbols) {
+    for (uint32_t m = full & ~l.stalled; m; m &= m - 1) {
+      if (!l.step(t, std::countr_zero(m))) return false;
+    }
+    const uint32_t waiting = l.outs & done;
     int taken = 0;
-    bool moved = false;
-    for (size_t j = 0; j < n; ++j) {
-      Lane& lane = lanes[j];
-      const uint32_t bit = 1u << j;
-      const int before = taken;
-      if (!lane.stalled && !lane.step(t)) return false;
-      const bool waiting = lane.out >= 0 && (done & bit);
-      if (lane.need && !waiting && taken < kRoundBytes && next < src.size()) {
-        lane.latch = src[next++];
-        ++taken;
-      }
-      lane.stalled = (lane.need && before >= kRoundBytes) || waiting;
-      if (!lane.stalled && lane.out >= 0) {
-        records[at + j * per] = static_cast<uint8_t>(lane.out);
-        lane.out = -1;
-        done |= bit;
-        moved = true;
+    uint32_t after_eighth = 0;
+    for (uint32_t e = l.need & ~waiting; e && next < src.size(); e &= e - 1) {
+      const int j = std::countr_zero(e);
+      l.latch[j] = src[next++];
+      if (++taken == kRoundBytes) {
+        after_eighth = full & ~((2u << j) - 1);
+        break;
       }
     }
+    l.stalled = (l.need & after_eighth) | waiting;
+    const uint32_t deliver = l.outs & ~l.stalled;
+    for (uint32_t d = deliver; d; d &= d - 1) {
+      const int j = std::countr_zero(d);
+      records[at + static_cast<size_t>(j) * per] = l.out[j];
+    }
+    l.outs &= ~deliver;
+    done |= deliver;
+    bool moved = deliver != 0;
     if (done == full) {
       ++pos;
-      at += pos % per == 0 ? stride - per + 1 : 1;
+      if (++sub == per) {
+        sub = 0;
+        at += stride - per + 1;
+      } else {
+        at += 1;
+      }
       done = 0;
       moved = true;
     }
@@ -733,6 +754,11 @@ std::unique_ptr<Tables> Tables::load(std::span<const uint8_t> bytes, std::string
       return nullptr;
     }
     for (int b = used; b <= kBuckets; ++b) t.start[m][b] = 1u << 16;
+    for (int b = 0; b <= kBuckets; ++b) {
+      t.buckets[m][b].start = t.start[m][b];
+      t.buckets[m][b].freq = b < kBuckets ? t.freq[m][b] : 0;
+      t.buckets[m][b].recip = b < kBuckets ? t.recip[m][b] : 0;
+    }
     for (int window = 0; window < 256; ++window) {
       const uint32_t first = static_cast<uint32_t>(window) << 8;
       int count = 0;
