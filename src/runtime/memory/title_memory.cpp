@@ -1558,6 +1558,14 @@ bool TitleMemory::write_pages(const uint64_t* pages, uint64_t page_count, uint64
       uint64_t within = 0, done = 0;
       const uint64_t n = part(k, &within, &done);
       std::shared_lock lock(mutex_);
+      // The page's slot now: a fill (fill_into_idle_slot, under the lock alone) may have taken it
+      // off the card since the slots were read, its old slot a free page's from then on. Written
+      // there, the bytes homed the free page and the page itself never had them (run
+      // 1218-1751-objtable: the title's object read as zeros at game+0x4e8b4be, 0 ms after a fill).
+      if (const uint64_t s = slot(page[k]); s != index[k]) {
+        index[k] = s;
+        codes[k] = pool_page_code(s);
+      }
       card[k] = write_card_page(homes, index[k], within, data + done, n, true);
       if (!card[k] && slot_kind(index[k]) == 0 && test_bit(committed_, index[k])) in_ram.push_back(k);
     }
@@ -1945,7 +1953,13 @@ void TitleMemory::write_to_card(uint64_t address, const uint8_t* data, uint64_t 
       // A page never touched stays for RAM: the game's code reads most pages written to addresses
       // (run 215 homed them all: it brought 16,331 of 27,000 back, 2 ms each).
       std::shared_lock lock(mutex_);
-      card = write_card_page(homes, slots[k], within, data + done, n, false);
+      // The slot read again under this lock: a fill or a move since may have given the one read
+      // above to another page (as write_pages).
+      uint64_t at = 0;
+      if (const View* v = view_at((first + k) * kPage, &at)) {
+        slots[k] = v->first + ((first + k) * kPage - at) / kPage;
+        card = write_card_page(homes, slots[k], within, data + done, n, false);
+      }
     }
     if (!card) {
       if (!left.empty() && left.back().second == done) {
